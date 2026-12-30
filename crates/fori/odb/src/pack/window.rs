@@ -104,6 +104,34 @@ pub(super) struct Cursor<'a, H: HashKind> {
     pub(super) region: Region<'a>,
     pub(super) refills: Option<&'a mut super::decode_work::Refills>,
 }
+// After slot selection the buffer about to be overwritten may already
+// cover one edge of the new span. Keep that edge in its final position.
+fn overlap(bytes: &mut Vec<u8>, old: u64, start: u64, pos: u64, len: usize) -> (usize, usize) {
+    if bytes.is_empty() {
+        return (0, 0);
+    }
+    if old <= start {
+        let skip = start - old;
+        if skip < bytes.len() as u64 {
+            let keep = bytes.len() - skip as usize;
+            if keep as u64 <= pos - start {
+                bytes.copy_within(skip as usize.., 0);
+                return (keep, 0);
+            }
+        }
+    } else if pos < old && old - start < len as u64 {
+        let offset = (old - start) as usize;
+        let keep = len - offset;
+        // A clipped span leaving another hole would cost an extra read.
+        if keep <= bytes.len() {
+            bytes.resize(len, 0);
+            bytes.copy_within(..keep, offset);
+            return (0, keep);
+        }
+    }
+    (0, 0)
+}
+
 impl<H: HashKind> Cursor<'_, H> {
     // Limit hits to this cursor's region without changing either span.
     pub(super) fn current_span(&self) -> &[u8] {
@@ -234,14 +262,43 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             std::mem::swap(old, &mut w.bytes);
             std::mem::swap(old_start, &mut w.start);
         }
+        let mut suffix = 0;
+        if retained == 0 {
+            let len = (capacity as u64).min(self.region.end - start) as usize;
+            (retained, suffix) = overlap(&mut w.bytes, w.start, start, pos, len);
+            start += retained as u64;
+            // An aligned probe can end inside the first unaligned page.
+            // Keep a full page so the next descending probe still promotes.
+            if !scan
+                && backward
+                && retained == 0
+                && suffix == 0
+                && let Some((other, bytes)) = &w.previous
+                && pos < *other
+                && *other - start < len as u64
+                && let Some(tail) = bytes.get(..len - (*other - start) as usize)
+            {
+                suffix = tail.len();
+                w.bytes.resize(len, 0);
+                w.bytes[len - suffix..].copy_from_slice(tail);
+            }
+            if suffix != 0 {
+                capacity = len;
+            }
+        }
         loop {
             let clock = self.refills.as_ref().map(|_| std::time::Instant::now());
-            if retained != 0 || w.bytes.capacity() > capacity {
+            if retained != 0 || suffix != 0 || w.bytes.capacity() > capacity {
                 // spare_capacity would read the full allocation, even for one random header.
                 w.bytes.resize(capacity, 0);
-                let n = rustix::io::pread(self.region.file, &mut w.bytes[retained..], start)
+                let stop = capacity - suffix;
+                let n = rustix::io::pread(self.region.file, &mut w.bytes[retained..stop], start)
                     .inspect_err(|_| w.bytes.clear())?;
-                w.bytes.truncate(retained + n);
+                // Never splice a cached suffix across a short read.
+                if retained + n != stop {
+                    suffix = 0;
+                    w.bytes.truncate(retained + n);
+                }
             } else {
                 w.bytes.clear();
                 w.bytes.reserve_exact(capacity);
@@ -250,7 +307,7 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             // Never expose trailer bytes or growth past the pinned end.
             w.start = start - retained as u64;
             w.bytes.truncate(usize::try_from(self.region.end - w.start).unwrap_or(usize::MAX));
-            let loaded = w.bytes.len() - retained;
+            let loaded = w.bytes.len() - retained - suffix;
             if let (Some(work), Some(clock)) = (&mut self.refills, clock) {
                 work.calls += 1;
                 work.bytes += loaded as u64;
@@ -262,6 +319,8 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
                 return Ok(&w.bytes[retained + offset..]);
             }
             // A short pread of the page prefix says nothing about the target.
+            // The retained prefix belongs to the old start, not this retry.
+            retained = 0;
             start = pos;
         }
     }
@@ -521,6 +580,161 @@ fn nearby_disjoint_scans_do_not_reload_each_other() -> io::Result<()> {
                 assert_eq!(window.previous.as_ref().map(|(p, b)| (*p, b.len())), Some((other, 65536)));
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn displaced_edges_match_a_bytewise_oracle() {
+    // Try every placement, including spans clipped a byte short, and a
+    // requested offset on either side of each join.
+    let wire: Vec<_> = (0..48u8).collect();
+    for old in 0..=24usize {
+        for used in 0..=16usize {
+            for start in [0, 8, 16, 24] {
+                for len in [1, 7, 16] {
+                    for pos in start..start + len {
+                        if (old..old + used).contains(&pos) {
+                            continue;
+                        }
+                        let mut bytes = wire[old..old + used].to_vec();
+                        let (prefix, suffix) = overlap(&mut bytes, old as u64, start as u64, pos as u64, len);
+                        let cached = |p: &usize| (old..old + used).contains(p);
+                        assert_eq!(prefix, (start..pos).take_while(cached).count());
+                        assert_eq!(suffix, (pos + 1..start + len).rev().take_while(cached).count());
+                        assert!((prefix..len - suffix).contains(&(pos - start)));
+                        bytes.resize(len, 0);
+                        bytes[prefix..len - suffix].copy_from_slice(&wire[start + prefix..start + len - suffix]);
+                        assert_eq!(bytes, wire[start..start + len]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn short_gap_reads_do_not_move_cached_bytes_across_eof() -> io::Result<()> {
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let eof = file.metadata()?.len();
+    let start = eof - 4096;
+    let right = start + 65536;
+    let end = right + 65536;
+    for prefix in [false, true] {
+        for requested in [2048, 4096, 8191] {
+            // Model a descriptor truncated after both slots were filled.
+            let old = if prefix { start - 65536 + 1024 } else { start + 8192 };
+            let mut window = Window::<fori_core::Sha1> {
+                pack: Some(Id::null()),
+                start: right,
+                bytes: vec![0xaa; 65536],
+                previous: Some((old, vec![0xbb; 65536])),
+                ..Default::default()
+            };
+            let pos = start + requested;
+            let mut reads = super::decode_work::Refills::default();
+            let mut cursor = window.cursor(Id::null(), Region { file: &file, pos, end });
+            cursor.refills = Some(&mut reads);
+            let mut expected = vec![0; eof.saturating_sub(pos) as usize];
+            file.read_exact_at(&mut expected, pos)?;
+            assert_eq!(cursor.fill_buf()?, expected);
+            assert_eq!(reads.bytes, if prefix { 3072 } else { 4096 });
+            if pos >= eof {
+                assert_eq!(reads.calls, 2);
+                assert_eq!(window.start, pos);
+                assert!(window.bytes.is_empty());
+            } else {
+                assert_eq!(reads.calls, 1);
+                assert_eq!(window.start + window.bytes.len() as u64, eof);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_gap_reads_invalidate_repositioned_edges() -> io::Result<()> {
+    let file = std::fs::File::open(std::env::temp_dir())?;
+    for old in [20_000, 100_000] {
+        let mut window = Window::<fori_core::Sha256> {
+            pack: Some(Id::null()),
+            start: 150_000,
+            bytes: vec![0xaa; 65536],
+            previous: Some((old, vec![0xbb; 65536])),
+            ..Default::default()
+        };
+        let mut cursor = window.cursor(Id::null(), Region { file: &file, pos: 90_000, end: 300_000 });
+        assert!(cursor.fill_buf().is_err());
+        assert!(window.bytes.is_empty());
+        assert_eq!(window.previous.as_ref().map(|(at, b)| (*at, b.len())), Some((150_000, 65536)));
+    }
+    Ok(())
+}
+
+#[test]
+fn descending_into_a_resident_scan_reads_only_the_gap() -> io::Result<()> {
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = 500_000;
+    let left = 80_000;
+    for gap in [4096, 32_768, 65_535] {
+        let right = left + 65536 + gap;
+        for pos in [right - 1, left + 65536, right - gap / 2] {
+            let mut window = Window::<fori_core::Sha1>::default();
+            for pos in [left - 4096, left, right] {
+                window.cursor(Id::null(), Region { file: &file, pos, end }).fill_buf()?;
+            }
+            let mut reads = super::decode_work::Refills::default();
+            // Cross both joins, then check the far ends of both slots.
+            for pos in [pos, (left + 65536 - 32).max(right - 65536), right - 32, right + 65536 - 64, right - 65536] {
+                let mut expected = [0; 64];
+                let mut actual = [0; 64];
+                file.read_exact_at(&mut expected, pos)?;
+                let mut cursor = window.cursor(Id::null(), Region { file: &file, pos, end });
+                cursor.refills = Some(&mut reads);
+                cursor.read_exact(&mut actual)?;
+                assert_eq!(actual, expected);
+                assert_eq!((reads.calls, reads.bytes), (1, gap));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn backward_page_probes_borrow_the_unaligned_next_page() -> io::Result<()> {
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = 200_000;
+    for split in [64, 2048, 4059, 4095] {
+        let mut window = Window::<fori_core::Sha1>::default();
+        window.cursor(Id::null(), Region { file: &file, pos: split, end }).fill_buf()?;
+        let mut reads = super::decode_work::Refills::default();
+        let mut cursor = window.cursor(Id::null(), Region { file: &file, pos: 12, end });
+        cursor.refills = Some(&mut reads);
+        let mut expected = [0; 4096 - 12];
+        file.read_exact_at(&mut expected, 12)?;
+        assert_eq!(cursor.fill_buf()?, expected);
+        assert_eq!((reads.calls, reads.bytes), (1, split));
+        assert_eq!(window.previous.as_ref().map(|(p, b)| (*p, b.len())), Some((split, 4096)));
+    }
+    Ok(())
+}
+
+#[test]
+fn moving_back_to_the_pack_start_keeps_the_resident_suffix() -> io::Result<()> {
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    for start in [4200, 12422, 61440] {
+        let mut window = Window::<fori_core::Sha256>::default();
+        let end = 200_000;
+        for pos in [start - 4096, start] {
+            window.cursor(Id::null(), Region { file: &file, pos, end }).fill_buf()?;
+        }
+        let mut reads = super::decode_work::Refills::default();
+        let mut cursor = window.cursor(Id::null(), Region { file: &file, pos: 12, end });
+        cursor.refills = Some(&mut reads);
+        let mut expected = vec![0; 65536 - 12];
+        file.read_exact_at(&mut expected, 12)?;
+        assert_eq!(cursor.fill_buf()?, expected);
+        assert_eq!((reads.calls, reads.bytes), (1, start));
     }
     Ok(())
 }
