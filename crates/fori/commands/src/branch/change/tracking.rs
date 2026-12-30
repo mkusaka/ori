@@ -31,11 +31,9 @@ impl Mode {
     }
 }
 
-pub(crate) struct Tracking {
-    remote: Vec<u8>,
-    merge: Vec<u8>,
-    rebase: bool,
-    inherited: bool,
+pub(crate) enum Tracking {
+    Direct { origin: Option<Vec<u8>>, merge: Vec<u8> },
+    Inherit(Vec<u8>),
 }
 
 fn field<'a>(config: &'a Config, name: &[u8], suffix: &[u8]) -> Option<&'a [u8]> {
@@ -131,45 +129,29 @@ pub(super) fn resolved(
         return if requested == Mode::Direct { Err(invalid()) } else { Ok(None) };
     };
     let local = full.strip_prefix(b"refs/heads/");
-    let (remote, merge) = if mode == Mode::Inherit {
+    if mode == Mode::Inherit {
         if local.is_none() && mappings(config, full, true)?.is_none() {
             return Ok(None);
         }
-        let branch = local.unwrap_or(full);
-        let warn = |missing: &str| {
-            eprintln!(
-                "warning: asked to inherit tracking from '{}', but no {missing} is set",
-                String::from_utf8_lossy(branch)
-            );
-            Ok(None)
-        };
-        let Some(remote) = field(config, branch, b".remote") else { return warn("remote") };
-        let Some(merge) = field(config, branch, b".merge") else { return warn("merge configuration") };
-        (remote, merge.to_vec())
-    } else if let Some((remote, merge)) = mappings(config, full, false)? {
+        return Ok(Some(Tracking::Inherit(local.unwrap_or(full).to_vec())));
+    }
+    let (origin, merge) = if let Some((remote, merge)) = mappings(config, full, false)? {
         if mode == Mode::Simple && merge.strip_prefix(b"refs/heads/") != Some(name) {
             return Ok(None);
         }
-        (remote, merge)
+        (Some(remote.to_vec()), merge)
     } else if local.is_some() && matches!(mode, Mode::Direct | Mode::Always) {
-        (b".".as_slice(), full.to_vec())
+        (None, full.to_vec())
     } else if mode == Mode::Direct {
         return Err(invalid());
     } else {
         return Ok(None);
     };
-    if remote == b"." && merge.strip_prefix(b"refs/heads/") == Some(name) {
+    if origin.is_none() && merge.strip_prefix(b"refs/heads/") == Some(name) {
         eprintln!("warning: not setting branch '{}' as its own upstream", String::from_utf8_lossy(name));
         return Ok(None);
     }
-    let rebase = match config.get("branch.autosetuprebase") {
-        None | Some(b"never") => false,
-        Some(b"always") => true,
-        Some(b"local") => remote == b".",
-        Some(b"remote") => remote != b".",
-        _ => return Err(Error::invalid("invalid branch.autosetuprebase value")),
-    };
-    Ok(Some(Tracking { remote: remote.to_vec(), merge, rebase, inherited: mode == Mode::Inherit }))
+    Ok(Some(Tracking::Direct { origin, merge }))
 }
 
 fn locked(ctx: &Context<'_>) {
@@ -181,48 +163,146 @@ fn locked(ctx: &Context<'_>) {
 }
 
 impl Tracking {
-    pub(crate) fn install_branch(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<ExitStatus> {
-        let branch = self.merge.strip_prefix(b"refs/heads/").unwrap_or(&self.merge);
-        let upstream =
-            if self.remote == b"." { branch.to_vec() } else { [self.remote.as_slice(), b"/", branch].concat() };
-        match self.install(ctx, name, quiet) {
-            Ok(()) => Ok(ExitStatus::Success),
-            Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => {
-                locked(ctx);
-                eprintln!("error: unable to write upstream branch configuration");
-                eprintln!(
-                    "hint:\nhint: After fixing the error cause you may try to fix up\nhint: the remote tracking information by invoking:\nhint:   git branch --set-upstream-to={}",
-                    String::from_utf8_lossy(&upstream)
-                );
-                Ok(ExitStatus::Failure)
-            }
-            Err(e) => Err(e),
-        }
+    pub(super) fn warning(&self, config: &Config) -> Option<String> {
+        let Self::Inherit(branch) = self else { return None };
+        let missing = if config.branch_values(branch, b".remote").next().is_none() {
+            "remote"
+        } else if config.branch_values(branch, b".merge").next().is_none() {
+            "merge configuration"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "warning: asked to inherit tracking from '{}', but no {missing} is set",
+            String::from_utf8_lossy(branch)
+        ))
     }
 
-    pub(crate) fn install(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<()> {
-        let key = |suffix: &[u8]| [b"branch.".as_slice(), name, suffix].concat();
-        let remote = key(b".remote");
-        let merge = key(b".merge");
-        let rebase = key(b".rebase");
-        use config::LocalPair::{Append, Single};
-        // Git warns on a multivalued merge key, then appends the new upstream.
-        let mut changes = vec![Single(&remote, Some(&self.remote)), Single(&merge, None), Append(&merge, &self.merge)];
-        if self.rebase {
-            changes.push(Single(&rebase, Some(b"true")));
-        }
-        config::set_local_checked(ctx, &changes)?;
-        if !quiet {
-            let mut msg = [b"branch '".as_slice(), name, b"' set up to track '"].concat();
-            if self.remote != b"." || self.inherited {
-                msg.extend_from_slice(&self.remote);
-                msg.push(b'/');
-            }
-            msg.extend_from_slice(self.merge.strip_prefix(b"refs/heads/").unwrap_or(&self.merge));
-            msg.extend_from_slice(if self.rebase { b"' by rebasing." } else { b"'." });
-            ctx.line(&msg)?;
+    pub(super) fn check_source(&self, ctx: &Context<'_>, name: &[u8], child: bool) -> Result<()> {
+        let Self::Inherit(source) = self else { return Ok(()) };
+        let layout = &ctx.repo.layout;
+        let fresh = if child {
+            fori_repo::Repository::discover_child(&ctx.cwd, &ctx.overrides)?
+        } else {
+            let options = fori_repo::DiscoverOptions {
+                git_dir: Some(&layout.git_dir),
+                worktree: layout.worktree.as_deref(),
+                overrides: &ctx.overrides,
+            };
+            fori_repo::Repository::discover_with_ref_dirs(&ctx.cwd, &options)?
+        };
+        let original = &ctx.repo.config;
+        let current = &fresh.config;
+        let changed = |branch: &[u8], suffix: &[u8]| {
+            !original.branch_values(branch, suffix).eq(current.branch_values(branch, suffix))
+        };
+        if fresh.layout.ref_dirs() != layout.ref_dirs()
+            || fresh.layout.ref_storage != layout.ref_storage
+            || fresh.layout.format != layout.format
+            || original.raw("branch.autosetupmerge") != current.raw("branch.autosetupmerge")
+            || original.raw("branch.autosetuprebase") != current.raw("branch.autosetuprebase")
+            || changed(source, b".remote")
+            || changed(source, b".merge")
+            || changed(name, b".remote")
+            || changed(name, b".merge")
+            || changed(name, b".rebase")
+        {
+            return Err(Error::invalid("branch configuration changed during inheritance"));
         }
         Ok(())
+    }
+
+    pub(crate) fn install_branch(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<ExitStatus> {
+        let config = &ctx.repo.config;
+        // Git sets up tracking after publishing the ref. An inherited '.' is an
+        // explicit origin, unlike a direct local start with no origin.
+        let (origin, merges) = match &self {
+            Self::Direct { origin, merge } => (origin.as_deref(), vec![merge.as_slice()]),
+            Self::Inherit(branch) => {
+                crate::transfer::config::check_services(config, Some(&ctx.repo.layout))?;
+                if let Some(warning) = self.warning(config) {
+                    eprintln!("{warning}");
+                    return Ok(ExitStatus::Success);
+                }
+                let remote =
+                    field(config, branch, b".remote").ok_or_else(|| Error::invalid("missing branch remote"))?;
+                (Some(remote), config.branch_values(branch, b".merge").flatten().collect())
+            }
+        };
+        let rebase = match config.get("branch.autosetuprebase") {
+            None | Some(b"never") => false,
+            Some(b"always") => true,
+            Some(b"local") => origin.is_none(),
+            Some(b"remote") => origin.is_some(),
+            _ => return Err(Error::invalid("invalid branch.autosetuprebase value")),
+        };
+        if rebase && merges.len() > 1 {
+            return Err(Error::invalid(
+                "cannot inherit upstream tracking configuration of multiple refs when rebasing is requested",
+            ));
+        }
+        let key = |branch: &[u8], suffix: &[u8]| [b"branch.".as_slice(), branch, suffix].concat();
+        let remote = key(name, b".remote");
+        let merge = key(name, b".merge");
+        let rebase_key = key(name, b".rebase");
+        use config::LocalPair::{Append, Check, Single};
+        let mut changes = vec![Check(b"branch.autosetuprebase"), Check(b"branch.autosetupmerge")];
+        let (source_remote, source_merge);
+        if let Self::Inherit(source) = &self {
+            source_remote = key(source, b".remote");
+            source_merge = key(source, b".merge");
+            changes.extend([Check(&source_remote), Check(&source_merge)]);
+        }
+        let owner = origin.unwrap_or(b".");
+        // Keep Git's single unset (including its warning for multiple old values).
+        changes.extend([Single(&remote, Some(owner)), Single(&merge, None)]);
+        changes.extend(merges.iter().map(|value| Append(&merge, value)));
+        if rebase {
+            changes.push(Single(&rebase_key, Some(b"true")));
+        }
+        let friendly = |value: &[u8]| {
+            let short = value.strip_prefix(b"refs/heads/").unwrap_or(value);
+            match origin {
+                Some(remote) => [remote, b"/", short].concat(),
+                None => short.to_vec(),
+            }
+        };
+        if let Err(error) = config::set_local_checked(ctx, &changes) {
+            if !matches!(error.reason(), fori_core::Reason::Locked(_)) {
+                return Err(error);
+            }
+            locked(ctx);
+            eprintln!("error: unable to write upstream branch configuration");
+            eprintln!(
+                "hint:\nhint: After fixing the error cause you may try to fix up\nhint: the remote tracking information by invoking:"
+            );
+            if let [value] = merges.as_slice() {
+                eprintln!("hint:   git branch --set-upstream-to={}", String::from_utf8_lossy(&friendly(value)));
+            } else {
+                let local = String::from_utf8_lossy(name);
+                eprintln!("hint:   git config --add branch.\"{local}\".remote {}", String::from_utf8_lossy(owner));
+                for value in merges {
+                    eprintln!("hint:   git config --add branch.\"{local}\".merge {}", String::from_utf8_lossy(value));
+                }
+            }
+            return Ok(ExitStatus::Failure);
+        }
+        if !quiet {
+            let mut msg = [b"branch '".as_slice(), name, b"' set up to track"].concat();
+            if let [value] = merges.as_slice() {
+                msg.extend_from_slice(b" '");
+                msg.extend(friendly(value));
+                msg.extend_from_slice(if rebase { b"' by rebasing." } else { b"'." });
+            } else {
+                msg.push(b':');
+                for value in merges {
+                    msg.extend_from_slice(b"\n  ");
+                    msg.extend(friendly(value));
+                }
+            }
+            ctx.line(&msg)?;
+        }
+        Ok(ExitStatus::Success)
     }
 }
 

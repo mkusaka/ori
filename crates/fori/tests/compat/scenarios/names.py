@@ -2632,6 +2632,110 @@ def tracking_maps(r):
     yield step('config', 'branch.first.merge')
 
 
+def inherit_multiple(r):
+    seed(r)
+    r.setup('branch', 'old')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'parent')
+    r.setup('config', 'branch.parent.remote', '.')
+    for tip in ('old', 'main'):
+        r.setup('config', '--add', 'branch.parent.merge', 'refs/heads/' + tip)
+    yield step('branch', '--track=inherit', 'child', 'parent')
+    yield step('config', '--get-all', 'branch.child.merge')
+    yield step('branch', '--format=%(refname):%(upstream):%(upstream:track)', '--list', 'child')
+    # The first upstream, not the last, decides whether an ordinary delete is safe.
+    yield step('branch', '-d', 'child')
+    yield step('show-ref', '--verify', 'refs/heads/child')
+    yield step('config', '--get-all', 'branch.child.merge')
+    yield step('branch', '--unset-upstream', 'child')
+    yield step('config', '--get-all', 'branch.child.merge')
+    yield step('branch', '-d', 'child')
+
+
+def inherit_order(r):
+    seed(r)
+    r.setup('branch', 'parent')
+    r.setup('config', 'branch.parent.remote', 'team')
+    r.setup('config', 'branch.parent.merge', 'refs/heads/one')
+    r.write('.git/tracking', b'[branch "parent"]\n\tmerge = refs/heads/two\n\tmerge = refs/heads/one\n')
+    r.setup('config', 'include.path', 'tracking')
+    yield step('-c', 'branch.parent.merge=refs/tags/label', 'branch', '-tinherit', 'ordered', 'parent')
+    yield step('config', '--get-all', 'branch.ordered.merge')
+    yield step('-c', 'branch.autoSetupMerge=inherit', 'branch', '-q', 'quiet', 'parent')
+    yield step('config', '--get-regexp', '^branch[.]quiet[.]')
+    yield step('branch', '--track=inherit', 'grandchild', 'ordered')
+    yield step('config', '--get-all', 'branch.grandchild.merge')
+    yield step('branch', '--track', 'direct', 'parent')
+    yield step('branch', '-ftinherit', 'direct', 'parent')
+    yield step('config', '--get-regexp', '^branch[.]direct[.]')
+    yield step('branch', '--unset-upstream', 'ordered')
+    yield step('config', '--get-regexp', '^branch[.]ordered[.]')
+
+
+def inherit_children(r):
+    from .switch import registered_child
+
+    registered_child(r)
+    r.setup('config', 'submodule.propagateBranches', 'true')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/one')
+    r.setup('-C', 'sub', 'config', 'branch.main.remote', 'team')
+    r.setup('-C', 'sub', 'config', 'branch.main.merge', 'refs/heads/first')
+    r.setup('-C', 'sub', 'config', '--add', 'branch.main.merge', 'refs/heads/second')
+    args = ('branch', '--recurse-submodules', '--track=inherit')
+    yield step(*args, 'child', 'main')
+    assert r.setup('-C', 'sub', 'config', '--get-all', 'branch.child.merge') == b'refs/heads/first\nrefs/heads/second\n'
+    r.setup('-C', 'sub', 'config', '--unset-all', 'branch.main.merge')
+    lock = r.write('.git/modules/sub/config.lock', b'held')
+    yield step(*args, '-q', 'quiet', 'main')
+    assert lock.read_bytes() == b'held'
+    lock.unlink()
+    r.setup('-C', 'sub', 'config', '--unset', 'branch.main.remote')
+    yield step(*args, 'missing', 'main')
+    for name in ('child', 'quiet', 'missing'):
+        assert r.setup('-C', 'sub', 'rev-parse', name) == r.setup('rev-parse', 'main:sub')
+
+
+def inherit_rebase(r):
+    seed(r)
+    r.setup('branch', 'parent')
+    r.setup('config', 'branch.parent.remote', '.')
+    r.setup('config', 'branch.parent.merge', 'refs/heads/main')
+    for policy in ('local', 'remote'):
+        for track in ('inherit', 'direct'):
+            child = track + '-' + policy
+            yield step('-c', 'branch.autoSetupRebase=' + policy, 'branch', '--track=' + track, child, 'parent')
+            yield step('config', '--get-regexp', '^branch[.]' + child + '[.]')
+    yield step('-c', 'branch.parent.merge=refs/heads/second', '-c', 'branch.autoSetupRebase=local',
+               'branch', '--track=inherit', 'many', 'parent')
+    r.setup('config', '--add', 'branch.parent.merge', 'refs/heads/second')
+    for policy in ('remote', 'always'):
+        yield step('-c', 'branch.autoSetupRebase=' + policy, 'branch', '-tinherit', policy, 'parent')
+        yield step('show-ref', '--verify', 'refs/heads/' + policy)
+        yield step('config', '--get-regexp', '^branch[.]' + policy + '[.]')
+    yield step('config', '--get-regexp', '^branch[.]many[.]')
+
+
+def inherit_failures(r):
+    seed(r)
+    r.setup('branch', 'parent')
+    r.setup('config', 'branch.parent.remote', '.')
+    r.setup('config', 'branch.parent.merge', 'refs/heads/self')
+    yield step('branch', '--track=inherit', 'self', 'parent')
+    yield step('config', '--get-regexp', '^branch[.]self[.]')
+    for key in ('merge', 'remote'):
+        yield step('-c', 'branch.parent.' + key, 'branch', '--track=inherit', key, 'parent')
+        yield step('show-ref', '--verify', 'refs/heads/' + key)
+        yield step('config', '--get-regexp', '^branch[.]' + key + '[.]')
+    lock = r.write('.git/config.lock', b'held')
+    yield step('branch', '--track=inherit', 'blocked', 'parent')
+    yield step('-c', 'branch.parent.merge=refs/heads/two', 'branch', '--track=inherit', 'both', 'parent')
+    assert lock.read_bytes() == b'held'
+    lock.unlink()
+    yield step('show-ref', '--verify', 'refs/heads/blocked', 'refs/heads/both')
+    yield step('config', '--get-regexp', '^branch[.](blocked|both)[.]')
+
+
 def auto_tracking(r):
     seed(r)
     r.setup('config', 'branch.autoSetupMerge', 'always')
@@ -3783,6 +3887,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
+         'names.inherit-multiple': inherit_multiple, 'names.inherit-order': inherit_order,
+         'names.inherit-rebase': inherit_rebase, 'names.inherit-failures': inherit_failures,
+         'names.inherit-children': inherit_children,
          'names.delete-upstream': delete_upstream,
          'names.local-merge-target': local_merge_target,
          'names.tracking-maps': tracking_maps,

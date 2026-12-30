@@ -72,7 +72,7 @@ pub(super) fn plan<H: HashKind>(
             Some(full) => tracking::resolved(&child.repo.config, short, full, opts.track, Some(full))?,
             None => None,
         };
-        if tracking.is_some() {
+        if tracking.as_ref().is_some_and(|plan| plan.warning(&child.repo.config).is_none()) {
             let dir = &child.repo.layout.common_dir;
             child.repo.config.integer("core.configlocktimeout", 1000)?;
             if !dir.join("config").symlink_metadata().is_ok_and(|m| m.is_file())
@@ -90,13 +90,18 @@ pub(super) fn plan<H: HashKind>(
 }
 
 // A refusal while preparing a later child aborts all earlier lock holders.
-pub(super) fn publish<H: HashKind>(children: &mut Vec<Child<H>>, name: RefName<'_>, log: bool) -> Result<()> {
+pub(super) fn publish<H: HashKind>(
+    children: &mut Vec<Child<H>>,
+    name: RefName<'_>,
+    log: bool,
+    overrides: &[std::ffi::OsString],
+) -> Result<()> {
     let Some(mut entry) = children.pop() else { return Ok(()) };
     if Repository::resolve_child_git_dir(&entry.cwd)?.as_ref() != Some(&entry.repo.layout.git_dir) {
         return Err(Error::invalid("submodule changed during branch creation"));
     }
     let mut sink = std::io::sink();
-    let child = children::context(entry.repo, entry.cwd.clone(), &[], &mut sink);
+    let child = children::context(entry.repo, entry.cwd.clone(), overrides, &mut sink);
     let store = refs::store::<H>(&child)?;
     let action = if entry.old.is_some() { "Reset to" } else { "Created from" };
     let message = format!("branch: {action} {}", entry.target);
@@ -111,7 +116,11 @@ pub(super) fn publish<H: HashKind>(children: &mut Vec<Child<H>>, name: RefName<'
         if in_use(&child, &*store, name.as_bytes())?.is_some() {
             return Err(Error::invalid("submodule branch became occupied during creation"));
         }
-        publish(children, name, log)
+        if let Some(plan) = &entry.tracking {
+            let short = name.as_bytes().strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
+            plan.check_source(&child, short, true)?;
+        }
+        publish(children, name, log, overrides)
     })?;
     entry.repo = child.repo;
     children.push(entry);
@@ -127,10 +136,15 @@ pub(super) fn finish<H: HashKind>(
     for entry in entries {
         let path = entry.cwd.strip_prefix(ctx.root()?).map_err(|_| Error::invalid("unexpected submodule path"))?;
         let prefix = format!("submodule '{}': ", path.display());
+        let mut tracking = entry.tracking;
+        if let Some(warning) = tracking.as_ref().and_then(|plan| plan.warning(&entry.repo.config)) {
+            ctx.line(format!("{prefix}{warning}").as_bytes())?;
+            tracking = None;
+        }
         if !quiet {
             ctx.line(format!("{prefix}creating branch '{}'", String::from_utf8_lossy(short)).as_bytes())?;
         }
-        if let Some(tracking) = entry.tracking {
+        if let Some(tracking) = tracking {
             let mut out = Vec::new();
             let mut child = children::context(entry.repo, entry.cwd, &ctx.overrides, &mut out);
             let status = tracking.install_branch(&mut child, short, quiet)?;

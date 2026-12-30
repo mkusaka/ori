@@ -2277,6 +2277,8 @@ def overwrite_races(base, trace, table, algorithm):
         ('child-checkout', 'branch --recurse-submodules -f topic HEAD', '-C sub checkout -q topic'),
         ('child-alias', 'branch --recurse-submodules -f topic HEAD',
          '-C sub symbolic-ref refs/heads/topic refs/heads/other'),
+        ('child-inherit', 'branch --recurse-submodules -ftinherit topic main',
+         '-C sub config --add branch.main.merge refs/heads/peer'),
     ):
         r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
         child = case.startswith('child-')
@@ -2328,6 +2330,7 @@ def overwrite_races(base, trace, table, algorithm):
             result = [r.snapshot(), (r.dot / 'config').read_bytes()]
             if child:
                 result.append(r.snapshot(r.root / 'sub'))
+                result.append((r.dot / 'modules/sub/config').read_bytes())
             result.append({p.relative_to(r.dot): p.read_bytes()
                            for directory in ('logs', 'refs', 'reftable', 'modules/sub/logs', 'modules/sub/refs')
                            for p in (r.dot / directory).rglob('*') if p.is_file() and not p.name.endswith('.lock')})
@@ -2533,6 +2536,52 @@ def current_reservations(base, table, algorithm):
             check(result.returncode and r.oid('mid') == r.b and r.git(log) == before, (case, result))
             if case == 'peer':
                 check((journal / 'update-refs').read_bytes() == saved, case)
+        r.git('fsck --full --strict')
+
+
+def inheritance_races(base, trace, table, algorithm):
+    gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/child.lock')
+    for case, peer in (
+        ('source', 'config --add branch.parent.merge refs/heads/peer'),
+        ('include', 'config --file .git/tracking branch.parent.merge refs/heads/peer'),
+        ('policy', 'config branch.autoSetupRebase always'),
+        ('destination', 'config branch.child.remote peer'),
+        ('late-source', 'config --add branch.parent.merge refs/heads/peer'),
+        ('late-remote', 'config branch.parent.remote peer'),
+        ('late-policy', 'config branch.autoSetupMerge false'),
+        ('late-destination', 'config branch.child.merge refs/heads/peer'),
+        ('other', 'config branch.parent.description peer'),
+    ):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        r.git('branch parent HEAD~')
+        r.git('branch child HEAD')
+        r.git('config branch.autoSetupMerge inherit')
+        r.git('config branch.parent.remote .')
+        r.git('config branch.parent.merge refs/heads/main')
+        r.git('config --file .git/tracking branch.parent.merge refs/heads/second')
+        r.git('config include.path tracking')
+        late = case.startswith('late-')
+        success = case == 'other'
+        saved = []
+
+        def state():
+            files = [r.dot / 'config', r.dot / 'tracking']
+            for directory in ('logs', 'refs', 'reftable'):
+                files.extend((r.dot / directory).rglob('*'))
+            return {p: p.read_bytes() for p in files if p.is_file() and not p.name.endswith('.lock')}
+
+        status = r.overlap('branch -qf child parent', 'create config.lock' if late else gate, peer,
+                           pause_candidate=True, success=(success, True), expected_stdout=b'',
+                           receipt=lambda: saved.append(state()))
+        check(status == (0 if success else 128, 0) and not r.errors, (case, status, r.errors))
+        if success:
+            check(r.git('config branch.parent.description') == b'peer', case)
+            check(r.git('config --get-all branch.child.merge') == b'refs/heads/main\nrefs/heads/second', case)
+        else:
+            check(saved == [state()], case)
+        # A late conflict preserves both the already committed reset and the peer's config.
+        check(r.oid('child') == (r.a if late or success else r.b), case)
+        check(not list(r.dot.rglob('*.lock')), case)
         r.git('fsck --full --strict')
 
 
@@ -2929,6 +2978,7 @@ if __name__ == '__main__':
             for tables in (False, True):
                 deletion_config(root / f'delete-config-{algo}-{tables}', trace, tables, algo)
                 current_reservations(root / f'reserve-{algo}-{tables}', tables, algo)
+                inheritance_races(root / f'inherit-{algo}-{tables}', trace, tables, algo)
                 literal_upstream_races(root / f'literal-{algo}-{tables}', trace, tables, algo)
                 head_branch_races(root / f'head-{algo}-{tables}', trace, tables, algo)
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)

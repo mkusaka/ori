@@ -216,6 +216,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     let message = [prefix, start].concat();
     let edit = update.edit(name, if existing { Follow::Dereference } else { Follow::NoDeref }, &message);
     let check = || {
+        if let Some(plan) = &tracking {
+            plan.check_source(ctx, short, false)?;
+        }
         if input.windows(2).any(|s| s == b"@{") && local_name(ctx, &*store, input)? != full {
             return Err(Error::invalid("branch selector changed during creation"));
         }
@@ -238,7 +241,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
         recursive::plan(ctx, id, opts, short, upstream.as_deref(), &mut children, 0)?;
         refs::publish_with(ctx, &*store, &[edit], opts.log, || {
             check()?;
-            recursive::publish(&mut children, name, opts.log)
+            recursive::publish(&mut children, name, opts.log, &ctx.overrides)
         })?;
         if let Some(plan) = tracking {
             let status = plan.install_branch(ctx, short, opts.quiet)?;
