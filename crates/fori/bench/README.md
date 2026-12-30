@@ -91,6 +91,31 @@ The median of `fori wall − Git wall / 0.95` computed
 within pairs estimates the typical reduction needed at fixed Git time.
 It is not the threshold test, a confidence bound or removable CPU time.
 
+For `fetch-ssh-little`, check how many pairs fall strictly below 0.95 and
+how often those misses coincide with both higher CPU and longer post-service
+wall time for fori. These counts distinguish a persistent gap from an isolated
+stall; they do not replace the job-level estimates or establish causation.
+Then inspect both ends of the paired after-service gap.
+The comparison names the source archive and one-based pair even in CPU
+subsets. Each extreme shows wall, service, after-service and total CPU for
+both arms of **that pair**, not independent extremes. Ties show the first
+occurrence. These diagnostics do not remove samples or change the estimates.
+
+New warm single-start rows retain `fetch_first`: one `a` (Git first) or
+`b` (fori first) per pair. Each two-pair block reverses the initial random
+order. Compare median paired wall and after-service gaps by order to check
+whether going second matters. Old rows report unknown order; JSON member
+order is not evidence. The hour reader rejects incomplete or unbalanced
+order records and missing or mixed resource evidence within a run.
+
+The launcher already collects `wait4` counters. Both arms now keep system
+CPU (part of total CPU), minor and major faults, input blocks and voluntary
+and involuntary context switches. These describe the whole command and
+waited children, not just its post-service work. CPU can exceed wall time.
+A long wall interval with little extra CPU does not identify a scheduler,
+storage or network cause. Compare against other pairs on the same CPU
+model before investigating; do not subtract CPU or service to infer idle time.
+
 For the corresponding ARM transfer profiles use
 `python3 hour_compare.py transfer BEFORE AFTER` with the manifests and all
 three `transfer-profile-*.zip` files per run. These are ratios of full-command

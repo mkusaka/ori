@@ -599,6 +599,10 @@ def run(row, commands, data, restore, args, *, faults=False):
         )
         return
     pairs = row["pairs"] = []
+    # JSON object member order is not a durable record of execution order.
+    fetch = '/fetch-ssh-little/' in row['name'] and row['starts'] == 1 and not row['cold']
+    if fetch:
+        row['fetch_first'] = []
     for i in range(args.pairs):
         if i % 2 == 0:
             first = random.randrange(2)
@@ -612,7 +616,8 @@ def run(row, commands, data, restore, args, *, faults=False):
                 if server:
                     server = Path(server)
                     server.unlink(missing_ok=True)
-                sample = measure(args.exe, commands[j], data, row['starts'], row['cold'], faults=faults, server=server)
+                sample = measure(args.exe, commands[j], data, row['starts'], row['cold'],
+                                 faults=faults or fetch, server=server)
                 if server and 'server_ns' not in sample:
                     if j == 1 and row['name'].startswith(('small/clone-local/', 'go-200/clone-local/')):
                         sample.update(server_ns=0, server_rss_bytes=0, server_calls=0)
@@ -624,6 +629,8 @@ def run(row, commands, data, restore, args, *, faults=False):
                 row.update(state='invalid', error=f'pair {i+1}, {"ab"[j]} {e}')
                 return
         pairs.append(pair)
+        if fetch:
+            row['fetch_first'].append('ab'[first])
     # Repeat the same snapshot after all native pairs. Never trace a timing or its output control.
     if commands[1][1:] == ['fetch', 'origin'] and os.getenv('FORI_SERVER_LOG'):
         restore[1]()
