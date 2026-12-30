@@ -175,7 +175,11 @@ pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn fresh_rebase_total(ctx: &Context<'_>, data: &[u8], check: impl FnOnce() -> Result<()>) -> Result<()> {
-    fresh_rebase_file(ctx, "end", data, check).map(drop)
+    fresh_rebase_file(ctx, "rebase-merge/end", data, check).map(drop)
+}
+
+pub(crate) fn fresh_apply_mapping(ctx: &Context<'_>, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    fresh_rebase_file(ctx, "rebase-apply/rewritten", b"", check).map(drop)
 }
 
 pub(crate) fn fresh_rebase_start(
@@ -208,7 +212,7 @@ pub(crate) fn fresh_rebase_start(
     ) {
         return Err(Error::invalid("unexpected initial rebase file"));
     }
-    fresh_rebase_file(ctx, name, data, || Ok(()))
+    fresh_rebase_file(ctx, &format!("rebase-merge/{name}"), data, || Ok(()))
 }
 
 fn fresh_rebase_file(
@@ -218,12 +222,11 @@ fn fresh_rebase_file(
     check: impl FnOnce() -> Result<()>,
 ) -> Result<crate::prune_packed::Stamp> {
     let dir = &ctx.repo.layout.git_dir;
-    let name = format!("rebase-merge/{name}");
-    let lock = draft(dir, &name, data)?;
+    let lock = draft(dir, name, data)?;
     let before = lock.path().symlink_metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
     check()?;
     lock.commit_new()?;
-    crate::prune_packed::Stamp::get(&dir.join(&name))?
+    crate::prune_packed::Stamp::get(&dir.join(name))?
         .filter(|s| before.is_file() && s.published_from(&before))
         .ok_or_else(|| Error::invalid(format!("{name} changed during publication")))
 }
@@ -428,7 +431,8 @@ pub(crate) fn set_operation<H: HashKind>(
     let update = Edit {
         name: RefName::new(name)?,
         change: Change::Set(id),
-        expected: Expected::Any,
+        // Apply rebase clears its operation ref before staging each successive mail.
+        expected: if name == b"REBASE_HEAD" { Expected::Missing } else { Expected::Any },
         follow: Follow::NoDeref,
         message: b"",
     };

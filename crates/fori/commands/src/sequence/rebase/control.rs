@@ -152,25 +152,33 @@ fn refresh_start<H: HashKind>(ctx: &Context<'_>, refs: &dyn fori_refs::RefStore<
     }
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
     let Some(tip) = head.id else { return Ok(()) };
-    if head.name != branch
-        || read(&dir, "orig-head")?.is_some_and(|line| line != format!("{tip}\n").as_bytes())
-        || super::has_hook(ctx, "post-index-change")?
-        || ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"filter."))
-    {
+    if head.name != branch || read(&dir, "orig-head")?.is_some_and(|line| line != format!("{tip}\n").as_bytes()) {
         return Ok(());
     }
-    let objects = ctx.objects::<H>()?;
-    let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if snapshot.index.conflicts().next().is_some()
-        || crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?.0
-            != revision::tree(&objects, tip, &mut Vec::new())?
-        || super::edit::unstaged(ctx, &objects, &snapshot)?
+    refresh_clean(ctx, refs, branch, tip, &ctx.objects::<H>()?, stage::Snapshot::read(&ctx.repo.layout.index_file)?)
+        .map(drop)
+}
+
+pub(super) fn refresh_clean<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn fori_refs::RefStore<H>,
+    branch: &[u8],
+    tip: Id<H>,
+    objects: &fori_odb::ObjectStore<H>,
+    snapshot: stage::Snapshot<H>,
+) -> Result<bool> {
+    if super::has_hook(ctx, "post-index-change")?
+        || ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"filter."))
+        || snapshot.index.conflicts().next().is_some()
+        || crate::sequence::plan::preview_index(ctx, objects, &snapshot.index)?.0
+            != revision::tree(objects, tip, &mut Vec::new())?
+        || super::edit::unstaged(ctx, objects, &snapshot)?
     {
-        return Ok(());
+        return Ok(false);
     }
     super::check_checkout(refs, branch, tip)?;
-    state::refresh_snapshot(ctx, &objects, snapshot)?;
-    Ok(())
+    let refresh = state::refresh_snapshot(ctx, objects, snapshot)?;
+    Ok(refresh.clean && refresh.blocked.is_none())
 }
 
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<ExitStatus> {
@@ -218,6 +226,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         fori_core::trace::builtin("show", &args);
         return crate::log::show(ctx, &args);
     }
+    let mail = apply.then(|| super::apply::Journal::read(&dir)).transpose()?;
     let saved = read(&dir, "autostash")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
     if saved.is_some() {
         crate::pull::autostash::check(ctx)?;
@@ -230,7 +239,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     };
     let remove = |ctx: &Context<'_>| {
         super::check_saved(ctx, apply, saved)?;
-        state::retire_rebase_checked(&dir, saved)
+        state::retire_rebase_with(&dir, saved, || match &mail {
+            Some(journal) => journal.verify(),
+            None => Ok(()),
+        })
     };
     if command == b"--quit" {
         if let Some(id) = saved {
@@ -402,9 +414,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         ctx.line(b"You must edit all merge conflicts and then\nmark them as resolved using git add")?;
         return Ok(ExitStatus::Failure);
     }
-    if apply {
+    if let Some(journal) = mail {
         let session = super::apply::Session { dir: &dir, branch, original, onto, before: Ready { tip, tree }, saved };
-        return match session.resume(ctx, &objects, &*refs, snapshot, command == b"--skip") {
+        return match session.resume(ctx, &objects, &*refs, snapshot, journal, command == b"--skip") {
             Err(e)
                 if command == b"--continue"
                     && matches!(e.reason(), fori_core::Reason::Corrupt(_) | fori_core::Reason::Invalid(_)) =>
