@@ -21,7 +21,11 @@ use fori_core::{Error, HashKind, Id, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Page, Peel, peel};
 use fori_odb::ObjectStore;
 pub(crate) use reflog::{show as show_reflog, show_stash};
-use std::{collections::HashMap, ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    os::unix::ffi::OsStrExt,
+};
 
 // Rename modifiers are validated even without patch output. Bind -l before its
 // operand can be mistaken for a revision, path or another option.
@@ -1127,9 +1131,27 @@ impl DecorationRefs {
 }
 
 pub(crate) fn bisect_labels<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<HashMap<Id<H>, Vec<u8>>> {
+    plain_labels(ctx, store, None)
+}
+
+pub(crate) fn cover_labels<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    ids: &[Id<H>],
+) -> Result<HashMap<Id<H>, Vec<u8>>> {
+    plain_labels(ctx, store, Some(&ids.iter().copied().collect()))
+}
+
+fn plain_labels<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    selected: Option<&HashSet<Id<H>>>,
+) -> Result<HashMap<Id<H>, Vec<u8>>> {
     let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
     let head = revision::initial_head(ctx, &*refs)?;
-    decorations(ctx, store, &Format::default(), &DecorationRefs::default(), &*refs, &head, None)
+    // Cover placeholders load short names without the default log namespace filter.
+    let filter = DecorationRefs { all: selected.is_some(), ..Default::default() };
+    decorations(ctx, store, &Format::default(), &filter, (&*refs, &head), None, selected)
 }
 
 fn decorations<H: HashKind>(
@@ -1137,18 +1159,29 @@ fn decorations<H: HashKind>(
     store: &ObjectStore<H>,
     fmt: &Format,
     filter: &DecorationRefs,
-    refs: &dyn fori_refs::RefStore<H>,
-    head: &fori_refs::Resolved<H>,
+    (refs, head): (&dyn fori_refs::RefStore<H>, &fori_refs::Resolved<H>),
     history: Option<&fori_history::History<'_, H>>,
+    selected: Option<&HashSet<Id<H>>>,
 ) -> Result<HashMap<Id<H>, Vec<u8>>> {
     let mut map = HashMap::<Id<H>, Vec<u8>>::new();
+    let wanted = |id: &Id<H>| selected.is_none_or(|ids| ids.contains(id));
     let show_head = filter.accepts(b"HEAD");
     let paint = fmt.colour.enabled() && fmt.custom().is_none_or(|s| s.windows(8).any(|w| w == b"%C(auto)"));
     let colours = ctx.colour("decorate")?.force(paint);
     let punctuation = if paint { fmt.colour.slot("commit", b"\x1b[33m") } else { b"" };
     let reset = colours.reset();
     let separator = [punctuation, b", ", reset].concat();
+    // Git prepends each decoration. Append reversed bytes and reverse each list
+    // once instead of copying the growing list for every ref on the same tip.
+    let mut prepend = |id, label: &[u8]| {
+        let names = map.entry(id).or_default();
+        if !names.is_empty() {
+            names.extend(separator.iter().rev());
+        }
+        names.extend(label.iter().rev());
+    };
     let mut current = Vec::new();
+    let mut label = Vec::new();
     let mut buf = Vec::new();
     let replace_base = ctx.repo.local_env("GIT_REPLACE_REF_BASE");
     let replace_prefix = replace_base.as_deref().map(OsStrExt::as_bytes).unwrap_or(b"refs/replace/");
@@ -1156,7 +1189,9 @@ fn decorations<H: HashKind>(
         ctx.repo.config.boolean("core.usereplacerefs", true)? && ctx.repo.local_env("GIT_NO_REPLACE_OBJECTS").is_none();
     ranges::ref_pages(refs, b"refs/", |page| {
         for row in page.rows() {
-            let tag = row.name.starts_with(b"refs/tags/");
+            let local = row.name.starts_with(b"refs/heads/");
+            let remote = row.name.starts_with(b"refs/remotes/");
+            let mut tag = row.name.starts_with(b"refs/tags/");
             if !filter.accepts(row.name) {
                 continue;
             }
@@ -1174,12 +1209,33 @@ fn decorations<H: HashKind>(
                 && filter.config.is_empty()
                 && !tag
                 && row.name != b"refs/stash"
-                && !row.name.starts_with(b"refs/heads/")
-                && !row.name.starts_with(b"refs/remotes/")
+                && !local
+                && !remote
                 && replaced.is_none()
             {
                 continue;
             }
+            // A remote or custom ref can point to an annotated tag too. Git
+            // log-tree.c:add_ref_decoration labels its target as a tag.
+            let id = if let Some(id) = replaced {
+                id
+            } else if local && row.symbolic.is_none()
+                || !tag && matches!(row.peel, fori_refs::Peel::NotTag)
+                || selected.is_some_and(|ids| ids.contains(&row.id))
+            {
+                row.id
+            } else {
+                // A cached peel is not evidence that the tag is still readable.
+                match peel(store, row.id, Peel::Tags, &mut buf) {
+                    Ok((id, _)) => id,
+                    Err(err) if !tag && matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
+                    Err(err) => return Err(err),
+                }
+            };
+            if !wanted(&id) {
+                continue;
+            }
+            tag |= replaced.is_none() && id != row.id;
             let short = if replaced.is_some() {
                 b"replaced".as_slice()
             } else if fmt.full {
@@ -1191,19 +1247,20 @@ fn decorations<H: HashKind>(
                     .or_else(|| row.name.strip_prefix(b"refs/tags/"))
                     .unwrap_or(row.name)
             };
-            let id = if tag { peel(store, row.id, Peel::Tags, &mut buf)?.0 } else { replaced.unwrap_or(row.id) };
             let colour = if replaced.is_some() {
                 colours.slot("grafted", b"\x1b[1;34m")
-            } else if row.name == b"refs/stash" {
-                colours.slot("stash", b"\x1b[1;35m")
             } else if tag {
                 colours.slot("tag", b"\x1b[1;33m")
-            } else if row.name.starts_with(b"refs/remotes/") {
+            } else if row.name == b"refs/stash" {
+                colours.slot("stash", b"\x1b[1;35m")
+            } else if remote {
                 colours.slot("remotebranch", b"\x1b[1;31m")
-            } else {
+            } else if local {
                 colours.slot("branch", b"\x1b[1;32m")
+            } else {
+                reset
             };
-            let mut label = Vec::new();
+            label.clear();
             if tag {
                 label.extend_from_slice(colour);
                 label.extend_from_slice(b"tag: ");
@@ -1212,21 +1269,15 @@ fn decorations<H: HashKind>(
             label.extend_from_slice(colour);
             label.extend_from_slice(short);
             label.extend_from_slice(reset);
-            if show_head && head.name == row.name {
-                current = label;
-                continue;
+            if show_head && local && !tag && head.name == row.name && head.id == Some(id) {
+                current.clone_from(&label);
+            } else {
+                prepend(id, &label);
             }
-            let names = map.entry(id).or_default();
-            if !names.is_empty() {
-                label.extend_from_slice(&separator);
-                label.extend_from_slice(names);
-            }
-            *names = label;
         }
         Ok(())
     })?;
-    if show_head && let Some(id) = head.id {
-        let names = map.entry(id).or_default();
+    if show_head && let Some(id) = head.id.filter(wanted) {
         let mut new = [colours.slot("head", b"\x1b[1;36m"), b"HEAD", reset].concat();
         if !current.is_empty() {
             new.extend_from_slice(punctuation);
@@ -1234,22 +1285,17 @@ fn decorations<H: HashKind>(
             new.extend_from_slice(reset);
             new.extend_from_slice(&current);
         }
-        if !names.is_empty() {
-            new.extend_from_slice(&separator);
-            new.extend_from_slice(names);
-        }
-        *names = new;
+        prepend(id, &new);
     }
     if let Some(history) = history {
-        for id in history.graft_ids() {
-            let names = map.entry(id).or_default();
-            let mut label = [colours.slot("grafted", b"\x1b[1;34m"), b"grafted", reset].concat();
-            if !names.is_empty() {
-                label.extend_from_slice(&separator);
-                label.extend_from_slice(names);
-            }
-            *names = label;
+        let graft = [colours.slot("grafted", b"\x1b[1;34m"), b"grafted", reset].concat();
+        for id in history.graft_ids().filter(wanted) {
+            prepend(id, &graft);
         }
+    }
+    #[expect(clippy::iter_over_hash_type)] // Each value has its own ref order; commits are emitted by the walk.
+    for names in map.values_mut() {
+        names.reverse();
     }
     Ok(map)
 }
@@ -1327,7 +1373,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             )));
         }
         if decorate {
-            names = decorations(ctx, &store, &opts.fmt, &opts.refs, &*refs, &resolved, history.as_ref())?;
+            names = decorations(ctx, &store, &opts.fmt, &opts.refs, (&*refs, &resolved), history.as_ref(), None)?;
         }
         if only_head {
             head = resolved.id;

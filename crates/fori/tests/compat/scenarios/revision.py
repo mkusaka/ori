@@ -1099,6 +1099,83 @@ def bisect_mailmap(r):
     yield step('bisect', 'run', 'sh', '-c', 'test ! -f marker')
 
 
+def decoration_history(r):
+    seed(r)
+    for i in range(3):
+        r.write('a', f'step {i}\n'.encode())
+        r.setup('commit', '-qam', f'step {i}')
+    r.setup('branch', 'topic', 'HEAD^')
+    r.setup('tag', '-am', 'release', 'release')
+    r.setup('tag', 'light', 'HEAD^')
+    r.setup('update-ref', 'refs/extra/other', 'HEAD')
+    r.setup('update-ref', 'refs/extra/previous', 'HEAD^')
+    r.setup('update-ref', 'refs/extra/outside', 'HEAD~2')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+
+
+def decoration_covers(r):
+    decoration_history(r)
+    for fmt in ('%D %s', 'log:%d', '%(decorate:prefix=[,suffix=],separator=|,pointer=->,tag=T:)'):
+        yield step('format-patch', '--stdout', '--commit-list-format=' + fmt, '-2')
+    yield step('-c', 'log.excludeDecoration=refs/extra/*', '-c', 'log.decorate=full',
+               'format-patch', '--stdout', '--commit-list-format=%D', '-2')
+    yield step('format-patch', '--stdout', '--commit-list-format=%D', '--skip=1', '-1')
+    yield step('log', '-3', '--format=%D')
+
+
+def decoration_tags(r, packed):
+    decoration_history(r)
+    r.setup('tag', '-am', 'previous', 'previous', 'HEAD^')
+    r.setup('update-ref', 'refs/extra/alias', 'previous')
+    r.setup('update-ref', 'refs/remotes/upstream/latest', 'release')
+    r.setup('symbolic-ref', 'refs/extra/symbolic', 'refs/tags/release')
+    if packed:
+        r.setup('pack-refs', '--all')
+    yield step('log', '-3', '--format=%D')
+    yield step('show', '-s', '--decorate=full', '--format=%d')
+    yield step('log', '-3', '--clear-decorations', '--format=%D')
+    yield step('log', '-3', '--decorate-refs=extra', '--format=%(decorate:tag=T:,separator=|)')
+    yield step('log', '-3', '--decorate-refs-exclude=HEAD', '--format=%D')
+    yield step('format-patch', '--stdout', '--commit-list-format=%D', '-2')
+    yield step('switch', '--detach', '-q')
+    yield step('log', '-2', '--format=%D')
+    yield step('format-patch', '--stdout', '--commit-list-format=%d', '-2')
+
+
+def decoration_nested(r):
+    decoration_history(r)
+    r.setup('-c', 'advice.nestedTag=false', 'tag', '-am', 'nested', 'nested', 'release')
+    r.setup('update-ref', 'refs/extra/deep', 'nested')
+    r.setup('update-ref', 'refs/remotes/team/deep', 'nested')
+    r.setup('update-ref', 'refs/extra/blob', 'HEAD:a')
+    r.setup('update-ref', 'refs/extra/tree', 'HEAD^{tree}')
+    for flags in (('--decorate-refs=extra',), ('--decorate-refs-exclude=tags',), ('--simplify-by-decoration',)):
+        yield step('log', '-3', '--format=%D %s', *flags)
+    yield step('format-patch', '--stdout', '--commit-list-format=%D', '-1')
+    yield step('format-patch', '--stdout', '--commit-list-format=%D', '-2', '--reverse')
+
+
+def decoration_colours(r):
+    decoration_history(r)
+    for pattern in ('extra', 'extra/*', 'remotes/*', 'heads/*'):
+        yield step('log', '-3', '--color=always', '--format=%C(auto)%D', '--decorate-refs=' + pattern)
+    yield step('-c', 'color.decorate.branch=blue', 'log', '--color=always', '--clear-decorations',
+               '--format=%C(auto)%D', '-3')
+    yield step('-c', 'log.initialDecorationSet=all', 'log', '--color=always', '--format=%C(auto)%d', '-3')
+
+
+def decoration_aliases(r):
+    decoration_history(r)
+    for i in range(12):
+        r.setup('update-ref', f'refs/extra/é-{i:02}', 'HEAD')
+        r.setup('branch', f'topic-{i:02}', 'HEAD')
+    yield step('format-patch', '--stdout', '--commit-list-format=%D', '-1')
+    yield step('log', '-1', '--format=%D', '--clear-decorations')
+    yield step('log', '-1', '--format=%D', '--decorate-refs-exclude=heads/main')
+    yield step('log', '-1', '--format=%(decorate:pointer=+,separator=|,tag=*)', '--clear-decorations')
+
+
 def reflog_patches(r):
     seed(r)
     r.write('a', b'second\n')
@@ -2418,6 +2495,12 @@ cases = {
     'revision.bitmap-layers': bitmap_layers,
     'revision.layered-frontier': layered_frontier,
     'revision.kept': kept,
+    'revision.decoration-covers': decoration_covers,
+    'revision.decoration-tags': lambda r: decoration_tags(r, False),
+    'revision.decoration-packed': lambda r: decoration_tags(r, True),
+    'revision.decoration-nested': decoration_nested,
+    'revision.decoration-colours': decoration_colours,
+    'revision.decoration-aliases': decoration_aliases,
     'revision.reflog-patches': reflog_patches,
     'revision.reflog-limits': reflog_limits,
     'revision.empty-head-log': empty_head_log,

@@ -268,7 +268,7 @@ pub(super) fn prepare<H: HashKind>(
         };
         let mut fmt = super::cover::list_format(ctx, format)?;
         // Cover placeholders use plain short labels, independently of log decoration settings.
-        let labels = if fmt.decorations() { crate::log::bisect_labels(ctx, &store)? } else { Default::default() };
+        let labels = if fmt.decorations() { crate::log::cover_labels(ctx, &store, ids)? } else { Default::default() };
         let total = ids.len().to_string();
         let digits = total.len();
         let mut raw = Vec::new();

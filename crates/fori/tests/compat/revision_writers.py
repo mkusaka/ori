@@ -119,6 +119,33 @@ def promisor_preflight(git, fori, kind):
         print(kind, 'incompatible promisor modes refused before stdin; repository unchanged')
 
 
+def decoration_preflight(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    with tempfile.TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        seed(r)
+        r.write('a', b'change\n')
+        r.setup('commit', '-qam', 'change')
+        r.setup('tag', '-am', 'release', 'release')
+        r.setup('pack-refs', '--all')
+        oid = r.setup('rev-parse', 'refs/tags/release').strip().decode()
+        obj = r.root / '.git/objects' / oid[:2] / oid[2:]
+        cmd = ['format-patch', '--output=series', '-1', '--commit-list-format=%D']
+        status, out, err = r.call(fori, cmd)
+        assert status == 0 and b'tag: release' in (r.root / 'series').read_bytes(), (status, out, err)
+        # A cached peeled ID must not hide a broken tag and publish a replacement series.
+        obj.unlink()
+        obj.write_bytes(b'broken')
+        before = snapshot(r.root)
+        for args in (cmd, ['log', '-1', '--format=%D']):
+            status, out, err = r.call(fori, args)
+            assert status == 128 and not out and err, (args, status, out, err)
+            assert snapshot(r.root) == before, args
+        print(kind, 'unreadable tag refused before decoration output; existing series unchanged')
+
+
 def output_peers(git, fori, kind):
     from run import Repo
     from scenarios import seed
@@ -664,6 +691,7 @@ if __name__ == '__main__':
     for kind in selected:
         stale_bisect(args.upstream.resolve(), args.fori.resolve(), kind)
         output_peers(args.upstream.resolve(), args.fori.resolve(), kind)
+        decoration_preflight(args.upstream.resolve(), args.fori.resolve(), kind)
         promisor_preflight(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_peers(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_checkout(args.upstream.resolve(), args.fori.resolve(), kind)
