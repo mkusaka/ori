@@ -14,6 +14,7 @@ use std::{
 mod add;
 mod expiry;
 mod manage;
+mod selection;
 
 pub(crate) struct Registration {
     pub(crate) dir: PathBuf,
@@ -221,12 +222,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha1 => add::run::<Sha1>(ctx, args),
             Format::Sha256 => add::run::<Sha256>(ctx, args),
         },
-        cmd @ (b"remove" | b"move" | b"repair") => match ctx.repo.layout.format {
+        cmd @ (b"lock" | b"unlock" | b"remove" | b"move" | b"repair") => match ctx.repo.layout.format {
             Format::Sha1 => manage::run::<Sha1>(ctx, cmd, args),
             Format::Sha256 => manage::run::<Sha256>(ctx, cmd, args),
         },
         b"list" | b"prune" => expiry::run(ctx, args, cmd == "prune"),
-        b"lock" | b"unlock" => lock(ctx, args, cmd == "lock"),
         b"--force" | b"-f" => Ok(ExitStatus::Usage),
         _ => Err(Error::unsupported("worktree subcommand")),
     }
@@ -361,25 +361,5 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, zero: bool, cutoff: u64) -> Result<E
         out.push(end);
     }
     ctx.out.write_all(&out).map_err(output_error)?;
-    Ok(ExitStatus::Success)
-}
-
-fn lock(ctx: &Context<'_>, args: &[OsString], acquire: bool) -> Result<ExitStatus> {
-    let (name, reason) = match args {
-        [name] if !name.as_bytes().starts_with(b"-") => (name, b"".as_slice()),
-        [flag, reason, name] if acquire && flag == "--reason" => (name, reason.as_bytes()),
-        [name, flag, reason] if acquire && flag == "--reason" => (name, reason.as_bytes()),
-        [name, arg] if acquire && arg.as_bytes().starts_with(b"--reason=") => {
-            (name, arg.as_bytes().strip_prefix(b"--reason=").unwrap_or_default())
-        }
-        [arg, name] if acquire && arg.as_bytes().starts_with(b"--reason=") => {
-            (name, arg.as_bytes().strip_prefix(b"--reason=").unwrap_or_default())
-        }
-        _ => return Ok(ExitStatus::Usage),
-    };
-    let trees = registrations(ctx)?;
-    let wt = manage::lookup(ctx, &trees, name)?;
-    let label = name.to_string_lossy();
-    wt.marker(acquire, reason, &label)?;
     Ok(ExitStatus::Success)
 }

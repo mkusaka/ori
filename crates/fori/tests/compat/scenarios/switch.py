@@ -2061,6 +2061,68 @@ echo "$*:${PWD##*/}:$lock" >> ../repo/.git/trace-refresh
     assert trace.read_bytes() == b'0 0:linked:-\n'
 
 
+def worktree_literal_suffix(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../path/item')
+    (r.root / 'item').mkdir()
+    kept = r.base / 'path/item/local'
+    kept.write_bytes(b'untracked')
+    for name in ('item/', 'item/.', 'path/./item', 'path//item'):
+        yield step('worktree', 'lock', name)
+        yield step('worktree', 'move', '-ff', name, '../wrong')
+        yield step('worktree', 'remove', '-ff', name)
+        assert kept.read_bytes() == b'untracked'
+    yield step('worktree', 'lock', '--reason', 'keep', 'path/item')
+    yield step('worktree', 'unlock', 'item/')
+    yield step('worktree', 'list', '--porcelain')
+    yield step('worktree', 'unlock', '../path/./item/')
+
+
+def worktree_folded_suffix(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../first/item')
+    r.setup('worktree', 'add', '-q', '--detach', '../second/ITEM')
+    folded = ('-c', 'core.ignoreCase=true', 'worktree')
+    yield step(*folded, 'remove', '-f', 'item')
+    yield step(*folded, 'lock', 'FIRST/ITEM')
+    yield step(*folded, 'list', '--porcelain')
+    yield step('-c', 'core.ignoreCase=false', 'worktree', 'unlock', 'item')
+    yield step(*folded, 'move', 'Second/item', '../moved')
+    yield step(*folded, 'lock', 'ITEM')
+
+
+def worktree_selection_options(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../-linked')
+    yield step('worktree', 'lock', '--reason=old', '--reason', 'trip', '--', '-linked')
+    yield step('worktree', 'list', '--porcelain')
+    yield step('worktree', 'remove', '-ff', '--no-force', '-f', '--', '-linked')
+    yield step('worktree', 'move', '--force', '--no-force', '--', '-linked', '../moved')
+    yield step('worktree', 'unlock', '--', '-linked')
+    yield step('worktree', 'lock', '--reason=old', '--no-reason', '--', '-linked')
+    yield step('worktree', 'remove', '--', '-linked')
+    yield step('worktree', 'unlock', '--', '-linked')
+    yield step('worktree', 'move', '--', '-linked', '../-moved')
+    yield step('worktree', 'remove', '--', '-moved')
+
+
+def worktree_selection_errors(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    for cmd in ('lock', 'unlock', 'move', 'remove'):
+        yield step('worktree', cmd, '-h')
+        yield step('worktree', cmd)
+        yield step('worktree', cmd, '--invalid', 'linked')
+    yield step('worktree', 'lock', 'linked', '--reason')
+    yield step('worktree', 'lock', 'linked', '--no-reason=x')
+    yield step('worktree', 'remove', '-ffx', 'linked')
+    yield step('worktree', 'remove', '--force=yes', 'linked')
+    yield step('worktree', 'move', '--relative-paths=no', 'linked', '../other')
+    yield step('worktree', 'move', '.', '../other')
+    yield step('worktree', 'remove', '.')
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_manage(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
@@ -3657,6 +3719,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'reset.hooks': reset_hooks, 'reset.option-order': reset_option_order,
          'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
+         'worktree.literal-suffix': worktree_literal_suffix,
+         'worktree.folded-suffix': worktree_folded_suffix,
+         'worktree.selection-options': worktree_selection_options,
+         'worktree.selection-errors': worktree_selection_errors,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.prune-locked': worktree_prune_locked, 'checkout.symlink-submodule': checkout_symlink_submodule,
          'worktree.list-expiry': worktree_list_expiry,
