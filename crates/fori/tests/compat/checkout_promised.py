@@ -35,6 +35,8 @@ def exercise(base, algorithm, table):
         ('merge', 'merge --ff-only origin/topic', {'one': 'topicone', 'two': 'topictwo'}),
         ('stash', 'stash apply', {'one': 'savedone', 'two': 'savedtwo', 'extra': 'extra'}),
         ('pick', 'cherry-pick origin/topic', {'one': 'topicone', 'two': 'topictwo'}),
+        ('tree-prefix', 'read-tree --prefix=vendor/ -u origin/topic',
+         {'one': 'mainone', 'two': 'maintwo', 'vendor/one': 'expandedone', 'vendor/two': 'expandedtwo'}),
         ('tree-path', 'checkout HEAD^ -- one two', {'one': 'one\n', 'two': 'two\n'}),
         ('tree-switch', 'switch topic', {'one': 'topicone', 'two': 'topictwo'}),
         ('tree-merge', 'merge --ff-only origin/topic', {'one': 'topicone', 'two': 'topictwo'}),
@@ -51,6 +53,12 @@ def exercise(base, algorithm, table):
         if label == 'expand':
             r.git('sparse-checkout set --sparse-index in', cwd=dest)
             r.git('switch -q --detach origin/outside', cwd=dest)
+        receipt = dest/'.git/receipt'
+        if label == 'tree-prefix':
+            (dest/'.git/info/attributes').write_text('vendor/* filter=expand\n')
+            r.git('config filter.expand.required true', cwd=dest)
+            r.git('config filter.expand.clean cat', cwd=dest)
+            r.git(['config', 'filter.expand.smudge', 'echo %f >>.git/receipt; sed "s/^topic/expanded/"'], cwd=dest)
         index = dest/'.git/index'
 
         def files():
@@ -61,6 +69,7 @@ def exercise(base, algorithm, table):
         before = index.read_bytes(), files()
         p = r.run(cmd, exe=FORI, cwd=dest)
         check(p.returncode and before == (index.read_bytes(), files()), (cmd, 'offline mutation', p.stderr))
+        check(not receipt.exists(), (cmd, 'filter ran when offline'))
         r.git('remote set-url origin ../repo', cwd=dest)
         trace = base/(label + '.packets')
         r.env['GIT_TRACE_PACKET'] = str(trace)
@@ -70,7 +79,9 @@ def exercise(base, algorithm, table):
         packets = [line for line in trace.read_text().splitlines() if 'upload-pack<' in line]
         # A missing root takes a separate request before we can name the blobs.
         check(sum('command=fetch' in line for line in packets) == 1 + treeless, (cmd, 'unexpected batches'))
-        wanted = 2 if label == 'expand' else len(expected) + treeless
+        if label == 'tree-prefix':
+            check(receipt.read_text().splitlines() == ['vendor/one', 'vendor/two'], 'prefix smudge calls')
+        wanted = (2 if label in ('expand', 'tree-prefix') else len(expected)) + treeless
         check(sum('want ' in line for line in packets) == wanted, (cmd, 'wrong blob set'))
         r.git('--no-lazy-fetch fsck --strict', cwd=dest)
 

@@ -192,14 +192,37 @@ pub(super) fn recreate<H: HashKind>(
     };
     plan.expect_removals(observed)?;
     crate::effects::index::check_checkout(ctx, &plan)?;
-    let prepared = checkout_index::prepare_resolved(ctx, objects, &base, None, &plan, true)?;
+    let mut prepared = checkout_index::prepare_resolved(ctx, objects, &base, None, &plan, true)?;
     if prepared.has_filters() {
-        return Err(Error::unsupported("filtered conflict checkout"));
+        if !drivers.is_empty() {
+            return Err(Error::unsupported("combined merge and checkout drivers"));
+        }
+        // An absent conflicted rules file can supply stage two to Git's attribute lookup.
+        let rules = |name: &[u8]| name == b".gitattributes" || name.ends_with(b"/.gitattributes");
+        for slot in image.conflicts() {
+            if rules(image.path(slot)?) {
+                return Err(Error::unsupported("filtered checkout with conflicted attributes"));
+            }
+        }
+        if plan.files.iter().any(|(path, _)| rules(path.as_bytes())) {
+            return Err(Error::unsupported("filtered checkout replacing attributes"));
+        }
     }
+    let lock = LockedIndex::reserve(ctx, &base)?;
+    let mut outputs = merged.iter();
+    let mut kinds = regular.iter();
+    prepared.prefilter(ctx, &base, &plan, |id, data| {
+        if kinds.next() == Some(&true) {
+            return crate::merge::read_blob(objects, id, data);
+        }
+        let body = outputs.next().ok_or_else(|| Error::invalid("missing merge output"))?;
+        data.extend_from_slice(body);
+        Ok(())
+    })?;
     let cleanup = prepared.cleanup(&base, &plan);
     let mut written = Vec::new();
     let conflicts = regular.iter().filter(|&&file| !file).count();
-    let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+    let checked = lock.bind(base)?.check(ctx, updates)?;
     checked
         .publish_paths(ctx, || {
             // Run configured drivers only after every path and the index have passed preflight.

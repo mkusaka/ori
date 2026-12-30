@@ -9,6 +9,74 @@ import writers
 from overlap import FORI, Repo, argv, build_trace, check, require_dynamic
 
 
+def checkout_filters(base, trace):
+    for prefix in (False, True):
+        seed = Repo(base/str(prefix), FORI, trace, False)
+        if prefix:
+            cmd = 'read-tree --prefix=vendor/ -u HEAD'
+            first, last = 'vendor/one', 'vendor/two'
+        else:
+            cmd = 'restore --merge one two'
+            first, last = 'one', 'two'
+            ids = [seed.git('hash-object -w --stdin', body) for body in (b'base\n', b'ours\n', b'theirs\n')]
+            for name in (first, last):
+                seed.git('update-index --force-remove ' + name)
+                seed.git('update-index --index-info', b''.join(
+                    b'100644 ' + oid + b' %d\t' % stage + name.encode() + b'\n'
+                    for stage, oid in enumerate(ids, 1)))
+                (seed.root/name).write_bytes(b'local resolution\n')
+        (seed.dot/'info/attributes').write_text('* filter=expand\n')
+        seed.git('config filter.expand.required true')
+        seed.git('config filter.expand.clean cat')
+        for label, action in [('failure', 'exit 1'), ('peer', f'echo peer >{first}'),
+                              ('index', 'cp .git/index .git/new && mv .git/new .git/index'),
+                              ('process', 'exit 1')]:
+            r = Repo(seed.base/label, FORI, trace, False, seed=seed)
+            if prefix:
+                (r.root/'vendor').mkdir()
+            script = f'echo %f >>.git/receipt; if test %f = {last}; then {action}; fi; cat'
+            r.git(['config', 'filter.expand.smudge', script])
+            if label == 'process':
+                r.git(['config', 'filter.expand.process', 'echo started >>.git/receipt; exit 1'])
+            before = (r.dot/'index').read_bytes()
+            p = r.run(cmd, exe=FORI)
+            check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (cmd, label, p.stderr))
+            if label == 'process':
+                check(not (r.dot/'receipt').exists() and b'process-filtered' in p.stderr, (cmd, label, p.stderr))
+            else:
+                check((r.dot/'receipt').read_text().splitlines() == [first, last], (cmd, label))
+            for name in (first, last):
+                file = r.root/name
+                if label == 'peer' and name == first:
+                    check(file.read_bytes() == b'peer\n', (cmd, label))
+                elif prefix:
+                    check(not file.exists(), (cmd, label, name))
+                else:
+                    check(file.read_bytes() == b'local resolution\n', (cmd, label, name))
+            check(not (r.dot/'index.lock').exists(), (cmd, label))
+            r.git('fsck --strict')
+
+        if prefix:
+            filtered_prefix_retry(seed, trace, cmd, first, last)
+
+
+def filtered_prefix_retry(seed, trace, cmd, first, last):
+    seed.git(['config', 'filter.expand.smudge', 'echo %f >>.git/receipt; sed "s/^/expanded:/"'])
+    args = argv(FORI, cmd)
+    control = Repo(seed.base/'control', FORI, trace, False, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'read-tree')
+    check(not p.returncode, p.stderr)
+    site = next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index')
+    before = (seed.dot/'index').read_bytes()
+    p, _ = io_errors.run(trace, seed.base, seed.root, args, seed.env, b'', (*site, errno.EIO), 'read-tree')
+    check(p.returncode and (seed.dot/'index').read_bytes() == before, (cmd, p.stderr))
+    check(not any((seed.root/name).exists() for name in (first, last)), 'left filtered prefix')
+    check((seed.dot/'receipt').read_text().splitlines() == [first, last], 'replayed filter during cleanup')
+    seed.run(cmd, exe=FORI).check_returncode()
+    check((seed.root/first).read_bytes() == b'expanded:one\n', 'filtered retry')
+    seed.git('fsck --strict')
+
+
 def directory_blocker(base):
     r = Repo(base, FORI, {}, False)
     link = r.root/'zlink'
@@ -628,6 +696,8 @@ if __name__ == '__main__':
         trace = build_trace(root, io_errors=True)
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
+        checkout_filters(root/'filters', trace)
+        print('Conflict and prefix filters preserved edits and cleaned proven outputs without replay')
         read_tree_conversion(root/'read-tree')
         print('three-tree conversion failed before replacing any files')
         for linked in (False, True):
