@@ -663,6 +663,11 @@ def patch_outputs(repo, client):
         code, out, err = repo.call(client, ['format-patch', '--output=saved-series', *args])
         assert code == 128 and not out and err.startswith(b'fatal: ') and b'not supported' not in err, (args, err)
         assert repo.state(raw=True) == before, args
+    for field in ('author', 'committer', 'grep'):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '--output=saved-series', '-1', f'--{field}=['])
+        assert code == 128 and not out and err.startswith(b'fatal: ') and b'not supported' not in err, (field, err)
+        assert repo.state(raw=True) == before, field
     # Zero is a valid patch serial but cannot share a file with the cover.
     repo.write('numbered/0', b'keep cover')
     for args in (['--numbered-files', '-o', 'numbered'], ['--filename-max-length=10', '-o', 'new']):

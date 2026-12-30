@@ -21,11 +21,12 @@ mod headers;
 mod mime;
 mod options;
 mod progress;
+mod search;
 mod text;
 use mime::{Disposition, Multipart};
 struct Mail<'a> {
     comparison: comparison::Comparison<'a>,
-    grep: Vec<&'a [u8]>,
+    filter: Option<crate::log::MessageFilter>,
     headers: headers::Headers,
     encode: bool,
     ignore_upstream: bool,
@@ -134,7 +135,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     let mut paths = &[][..];
     let mut opts = Mail {
         comparison: Default::default(),
-        grep: Vec::new(),
+        filter: None,
         headers: Default::default(),
         encode: ctx.repo.config.boolean("format.encodeemailheaders", true)?,
         ignore_upstream: false,
@@ -414,6 +415,9 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     if let Some(mode) = description {
         opts.comparison.description = cover::Mode::parse(mode)?;
     }
+    let mut search = Vec::new();
+    let mut standard_notes = opts.comparison.notes.defaults.then_some(true);
+    let mut notes_by_default = false;
     let mut iter = remaining.iter().map(Cow::as_ref);
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
@@ -468,7 +472,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
             }
             b"--do-walk" => opts.no_walk = None,
-            b"--encoding" | b"--grep" => {
+            b"--encoding" | b"--grep" | b"--author" | b"--committer" | b"--grep-reflog" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| Error::invalid(format!("Option '{}' requires a value", arg.to_string_lossy())))?
@@ -476,11 +480,31 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 if arg == "--encoding" {
                     opts.encoding = value;
                 } else {
-                    opts.grep.push(value);
+                    search.push(Cow::Owned([arg.as_bytes(), b"=", value].concat()));
                 }
             }
             v if let Some(label) = v.strip_prefix(b"--encoding=") => opts.encoding = label,
-            v if let Some(pattern) = v.strip_prefix(b"--grep=") => opts.grep.push(pattern),
+            v if v.starts_with(b"--grep=")
+                || v.starts_with(b"--grep-reflog=")
+                || v.starts_with(b"--author=")
+                || v.starts_with(b"--committer=") =>
+            {
+                search.push(Cow::Borrowed(v));
+            }
+            b"-i"
+            | b"--regexp-ignore-case"
+            | b"--invert-grep"
+            | b"--all-match"
+            | b"--basic-regexp"
+            | b"-E"
+            | b"--extended-regexp"
+            | b"-F"
+            | b"--fixed-strings"
+            | b"-P"
+            | b"--perl-regexp" => {
+                search.push(Cow::Borrowed(arg.as_bytes()));
+            }
+            b"--no-all-match" => return Err(Error::invalid("unrecognized argument: --no-all-match")),
             b"--unified" => opts.diff.push("-U".into()),
             [b'-', b'U', ..] | [b'-', b'I' | b'O', _, ..] => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--unified=") => opts.diff.push(arg.clone()),
@@ -504,11 +528,25 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--always" => (),
             b"--encode-email-headers" | b"--no-encode-email-headers" => opts.encode = arg == "--encode-email-headers",
             b"--root" => opts.root = true,
-            b"--notes" => {
+            b"--notes" | b"--show-notes" => {
                 opts.comparison.notes.enabled = Some(true);
-                opts.comparison.notes.defaults = true;
+                standard_notes = Some(true);
             }
-            b"--no-notes" => opts.comparison.notes = Default::default(),
+            b"--show-notes-by-default" => notes_by_default = true,
+            b"--standard-notes" => {
+                opts.comparison.notes.enabled.get_or_insert(false);
+                standard_notes = Some(true);
+            }
+            b"--no-standard-notes" => standard_notes = Some(false),
+            b"--no-notes" => {
+                opts.comparison.notes = Default::default();
+                opts.comparison.notes.enabled = Some(false);
+                standard_notes = None;
+            }
+            v if let Some(name) = v.strip_prefix(b"--show-notes=") => {
+                standard_notes.get_or_insert(true);
+                opts.comparison.notes.add(name);
+            }
             v if let Some(name) = v.strip_prefix(b"--notes=") => opts.comparison.notes.add(name),
             b"-m" => opts.per_parent = true,
             b"--no-always" => return Err(Error::invalid("unrecognized argument: --no-always")),
@@ -545,6 +583,16 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             [b'-', ..] => return Err(Error::unsupported("format-patch option")),
             v => opts.revs.push(v),
         }
+    }
+    opts.filter = search::compile(ctx, &search)?;
+    let notes = &mut opts.comparison.notes;
+    if notes_by_default && notes.enabled.is_none() {
+        notes.enabled = Some(true);
+        standard_notes = Some(true);
+    }
+    notes.defaults = standard_notes.unwrap_or(false);
+    if standard_notes == Some(false) && notes.extra.is_empty() {
+        notes.enabled = Some(false);
     }
     // Only a surviving command-line list implies a cover, not a configured list.
     if opts.comparison.list.is_some() {
@@ -653,12 +701,13 @@ fn decoded<'a, H: HashKind>(
 }
 
 const MAX_PATCHES: usize = 65_536;
+const SERIES_BYTES: usize = 128 << 20;
 
 // Keep just the tail of the matching walk. Discarded commits need no diff or mail buffers.
 fn oldest<H: HashKind>(
     mut walk: fori_history::Walk<'_, '_, H>,
     count: usize,
-    filter: Option<&crate::log::MessageFilter>,
+    search: &mut search::Search<'_, H>,
     encoding: &crate::log::Encoding,
     charset: &[u8],
 ) -> Result<Vec<fori_core::Id<H>>> {
@@ -676,13 +725,13 @@ fn oldest<H: HashKind>(
         tail.push_back(id);
         Ok(())
     };
-    if let Some(filter) = filter {
+    if search.filter.is_some() {
         let mut page = Page::default();
         let mut converted = Vec::new();
         while walk.read_page(Need::Bodies, 128, &mut page)? {
             for (id, raw) in page.bodies() {
                 let bytes = decoded::<H>(raw, encoding, charset, &mut converted)?;
-                if filter.matches_message(Commit::<H>::parse(bytes)?.message())? {
+                if search.matches(id, bytes, Commit::<H>::parse(bytes)?.message())? {
                     keep(id)?;
                 }
             }
@@ -756,7 +805,7 @@ fn series<H: HashKind>(
     } else {
         None
     };
-    let mut filter = crate::log::MessageFilter::messages(ctx, &opts.grep)?;
+    let mut search = search::Search::new(ctx, opts, &store)?;
     let mut walk_opts = opts.walk.clone();
     if no_walk {
         walk_opts.order = fori_history::Order::Default;
@@ -764,7 +813,7 @@ fn series<H: HashKind>(
     let tail_count = if opts.oldest { walk_opts.max_count.take() } else { None };
     // Select matches before reversing. The mail buffers already hold the selected series.
     let reverse = std::mem::take(&mut walk_opts.reverse);
-    let (mut skip, mut remaining) = if filter.is_some() {
+    let (mut skip, mut remaining) = if search.filter.is_some() {
         (std::mem::take(&mut walk_opts.skip), walk_opts.max_count.take().unwrap_or(usize::MAX))
     } else {
         (0, usize::MAX)
@@ -801,13 +850,13 @@ fn series<H: HashKind>(
         walk.tips_only(!opts.unsorted)?;
     }
     if let Some(count) = tail_count {
-        let ids = oldest(walk, count, filter.take().as_ref(), &encoding, charset)?;
+        let ids = oldest(walk, count, &mut search, &encoding, charset)?;
+        search.filter = None;
         walk = history.tip_walk(&ids, Options::default(), false)?;
     }
     let mut page = Page::default();
     let mut scratch = Vec::new();
     // No numbered file can be published until the entire series is supported.
-    const SERIES_BYTES: usize = 128 << 20;
     let mut budget = crate::bounded::Budget::new(SERIES_BYTES);
     let from = opts.comparison.sender.resolve(ctx)?;
     let mut series = Vec::new();
@@ -824,7 +873,6 @@ fn series<H: HashKind>(
     } else {
         None
     };
-    let mut notes = opts.comparison.notes.resolve(ctx, &store)?;
     // Resolve every diff and encoding before exposing a numbered series.
     'pages: while remaining != 0 && walk.read_page(Need::Bodies, 128, &mut page)? {
         for (id, raw) in page.bodies() {
@@ -833,14 +881,12 @@ fn series<H: HashKind>(
             }
             let raw = decoded::<H>(raw, &encoding, charset, &mut converted)?;
             let commit = Commit::<H>::parse(raw)?;
-            if let Some(filter) = &filter {
-                if !filter.matches_message(commit.message())? {
-                    continue;
-                }
-                if skip != 0 {
-                    skip -= 1;
-                    continue;
-                }
+            if !search.matches(id, raw, commit.message())? {
+                continue;
+            }
+            if skip != 0 {
+                skip -= 1;
+                continue;
             }
             if commit.parents().nth(1).is_some() {
                 return Err(Error::unsupported("per-parent merge mail"));
@@ -943,7 +989,7 @@ fn series<H: HashKind>(
                 content.push(b'\n');
             }
             let before_notes = content.len();
-            for source in &mut notes {
+            for source in &mut search.notes {
                 source.append(&store, id, false, &mut scratch, &mut content)?;
             }
             if content.len() != before_notes {

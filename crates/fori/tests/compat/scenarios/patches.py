@@ -2098,6 +2098,84 @@ def mail_tip_switches(r):
     yield step('format-patch', '--stdout', '--max-count-oldest=2', '--no-walk=unsorted', 'HEAD~3', 'HEAD', 'HEAD~1')
 
 
+def search_series(r):
+    for i in range(6):
+        author = 'Rose' if i % 2 else 'Lily'
+        committer = 'Elm' if i % 3 else 'Ash'
+        r.env.update(GIT_COMMITTER_NAME=committer, GIT_COMMITTER_EMAIL=committer.lower() + '@example.org')
+        r.write('f', f'{i}\n'.encode())
+        r.setup('add', 'f')
+        r.setup('commit', '-qm', f'fix.{i}\n\n' + ('Red' if i % 2 else 'Blue'),
+                f'--author={author} <{author.lower()}@example.org>')
+    r.setup('notes', 'add', '-m', 'Silver', 'HEAD~1')
+    r.setup('notes', '--ref=alt', 'add', '-m', 'Gold', 'HEAD~2')
+
+
+def mail_identities(r):
+    search_series(r)
+    for args in (('--author=Rose',), ('--author', 'Lily'), ('--committer', 'Elm'), ('--committer=Ash',),
+                 ('--author=^Rose',), ('--author=org>$',), ('--author=0000',), ('--author=Rose', '--committer=Elm'),
+                 ('--author=Rose', '--author=Lily'), ('--author=Rose', '--author=missing', '--all-match'),
+                 ('--author=Rose', '--grep=Red', '--committer=Ash')):
+        yield step('format-patch', '--stdout', '--root', *args)
+
+
+def mail_search_modes(r):
+    search_series(r)
+    for args in (('-i', '--grep=red'), ('--author', 'ROSE', '--regexp-ignore-case'), ('--author=ROSE',),
+                 ('-E', '--grep=fix.[23]'), ('--extended-regexp', '--grep=Red|Blue'),
+                 ('--grep=Red|Blue', '-E', '--basic-regexp'), ('--grep=fix.[23]', '-F'),
+                 ('--fixed-strings', '--grep=fix.2'), ('-P', '--grep=fix.2'), ('--grep=^fix', '-F', '-E')):
+        yield step('format-patch', '--stdout', '--root', *args)
+
+
+def mail_search_logic(r):
+    search_series(r)
+    for args in (('--grep=Red', '--grep=fix.3', '--all-match'), ('--grep=Red', '--invert-grep'),
+                 ('--grep=Red', '--grep=fix.3', '--all-match', '--invert-grep'),
+                 ('--author=Rose', '--grep=Blue', '--invert-grep'), ('--author=Lily', '--invert-grep'),
+                 ('--committer', 'Ash', '--grep=Red', '--grep=Blue', '--all-match'), ('--invert-grep',)):
+        yield step('format-patch', '--stdout', '--root', *args)
+
+
+def mail_search_limits(r):
+    search_series(r)
+    for args in (('--grep=red', '-i', '--reverse', '-2'), ('--author=Rose', '--skip=1', '-1'),
+                 ('--author=Rose', '--max-count-oldest=2'), ('--committer=Elm', '--reverse', '--max-count-oldest=2'),
+                 ('--author=Rose', '--cover-letter'), ('--author=Rose', '--no-walk', 'HEAD', 'HEAD~1')):
+        yield step('format-patch', '--stdout', '--root', *args)
+    yield step('format-patch', '-o', 'selected', '--root', '--author=Rose', '--committer=Elm')
+
+
+def mail_search_operands(r):
+    output_series(r)
+    r.write('peer', b'keep\n')
+    for args in (('--author',), ('--committer',), ('--grep-reflog',), ('--grep-reflog=value',),
+                 ('--author', '--output=peer'), ('--committer', '--output=peer'), ('--author', '--no-signature', 'Test'),
+                 ('--grep=change', '--no-all-match')):
+        yield step('format-patch', '--stdout', '--root', *args)
+
+
+def mail_search_notes(r):
+    search_series(r)
+    for args in (('--grep=Silver', '--notes'), ('--grep=Silver', '--notes', '--no-notes'),
+                 ('--notes', '--grep=^Silver'), ('--notes', '--grep=Notes:'), ('--notes', '--grep=^....Silver'),
+                 ('--notes', '--grep=Silver', '--invert-grep'), ('--notes', '--grep=Silver', '--author=Lily'),
+                 ('--notes', '--grep=Silver', '--grep=Blue', '--all-match'),
+                 ('--notes', '--grep=Silver', '--max-count-oldest=1'), ('--grep=Gold', '--notes=alt')):
+        yield step('format-patch', '--stdout', '--root', *args)
+
+
+def mail_note_sources(r):
+    search_series(r)
+    for args in (('--show-notes',), ('--standard-notes',), ('--show-notes-by-default',),
+                 ('--notes', '--no-standard-notes'), ('--notes', '--notes=alt', '--no-standard-notes'),
+                 ('--notes=alt', '--standard-notes'), ('--notes=alt', '--show-notes'),
+                 ('--show-notes=alt', '--no-notes'), ('--no-notes', '--show-notes=alt'),
+                 ('--grep=Silver', '--show-notes=alt'), ('--grep=Gold', '--show-notes=alt')):
+        yield step('format-patch', '--stdout', '--root', *args)
+
+
 def mail_limit_errors(r):
     output_series(r)
     for flag in ('--skip', '--skip=bad', '--skip=2147483648', '--max-count=2147483648', '-2147483648',
@@ -4173,6 +4251,13 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-tip-order': mail_tip_order,
          'patches.mail-tip-ranges': mail_tip_ranges,
          'patches.mail-tip-switches': mail_tip_switches,
+         'patches.mail-identities': mail_identities,
+         'patches.mail-search-modes': mail_search_modes,
+         'patches.mail-search-logic': mail_search_logic,
+         'patches.mail-search-limits': mail_search_limits,
+         'patches.mail-search-operands': mail_search_operands,
+         'patches.mail-search-notes': mail_search_notes,
+         'patches.mail-note-sources': mail_note_sources,
          'patches.mail-limit-errors': mail_limit_errors,
          'patches.mail-skip-matches': mail_skip_matches,
          'patches.mail-cover-boundaries': mail_cover_boundaries,
