@@ -9,7 +9,11 @@ use crate::{
 use fori_core::{Error, Format, HashKind, Id, RepoPath, Result, Sha1, Sha256};
 use fori_diff::{DIRECTORY, Item, ReadTrees, TreeIter};
 use fori_index::{Cursor, Entry, StatData};
-use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
+use std::{
+    ffi::{OsStr, OsString},
+    io::Write,
+    os::unix::ffi::OsStrExt,
+};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -107,12 +111,57 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         eprintln!("warning: read-tree: emptying the index with no arguments is deprecated; use --empty");
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => apply::<Sha1>(ctx, opts),
-        Format::Sha256 => apply::<Sha256>(ctx, opts),
+        Format::Sha1 => command::<Sha1>(ctx, opts),
+        Format::Sha256 => command::<Sha256>(ctx, opts),
     }
 }
 
-fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+fn command<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+    if !opts.update || opts.prefix.is_some() || !opts.earlier.is_empty() {
+        return apply::<H>(ctx, opts, None);
+    }
+    // A peer can stage files while the target tree is being read. Do not
+    // adopt that newer index as the clean input of a one-tree merge.
+    let layout = &ctx.repo.layout;
+    let target = opts.tree.ok_or_else(|| Error::invalid("missing checkout tree"))?;
+    let head = (target == b"HEAD").then(|| revision::head::<H>(layout)).transpose()?;
+    let index = crate::stage::Snapshot::<H>::read(&layout.index_file)?
+        .pin(&layout.index_file)
+        .ok_or_else(|| Error::invalid(crate::effects::index::STALE_PLAN))?;
+    let verify = || {
+        index.check(&layout.index_file)?;
+        if let Some(head) = &head {
+            let current = revision::head::<H>(layout)?;
+            if head.id != current.id || head.name != current.name {
+                return Err(Error::invalid("HEAD changed during read-tree"));
+            }
+        }
+        Ok(())
+    };
+    if opts.reset || opts.recurse != ctx.repo.config.boolean("submodule.recurse", false)? {
+        return apply::<H>(ctx, opts, Some(&verify));
+    }
+    guarded_update(ctx, OsStr::from_bytes(target), &verify)
+}
+
+/// One-tree `-u -m` for callers that observed the checkout before running callbacks.
+pub(crate) fn guarded_update(ctx: &Context<'_>, target: &OsStr, verify: &dyn Fn() -> Result<()>) -> Result<ExitStatus> {
+    let recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
+    if recurse && ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::unsupported("read-tree worktree options"));
+    }
+    let opts = Options { tree: Some(target.as_bytes()), update: true, merge: true, recurse, ..Options::default() };
+    match ctx.repo.layout.format {
+        Format::Sha1 => apply::<Sha1>(ctx, opts, Some(verify)),
+        Format::Sha256 => apply::<Sha256>(ctx, opts, Some(verify)),
+    }
+}
+
+fn apply<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: Options<'_>,
+    verify: Option<&dyn Fn() -> Result<()>>,
+) -> Result<ExitStatus> {
     crate::effects::index::policy(ctx)?;
     let config = &ctx.repo.config;
     let hfs = config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
@@ -129,7 +178,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let mut earlier =
         opts.earlier.iter().map(|name| tree(name).map(|id| (id != empty).then_some(id))).collect::<Result<Vec<_>>>()?;
     if opts.update {
-        use crate::switch::{Operation, transition};
+        use crate::switch::{Operation, unpack_transition};
         let op = if opts.reset {
             Operation::UnpackReset
         } else if earlier.is_empty() && config.boolean("core.sparsecheckout", false)? {
@@ -141,7 +190,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         };
         let to = root.ok_or_else(|| Error::invalid("missing checkout tree"))?;
         if config.boolean("core.sparsecheckout", false)? && config.boolean("index.sparse", false)? {
-            return sparse_update(ctx, &objects, &earlier, to, opts.prefix);
+            return sparse_update(ctx, &objects, &earlier, to, opts.prefix, verify);
         }
         if let Some(prefix) = opts.prefix {
             return prefix_update(ctx, &objects, to, prefix, hfs);
@@ -151,11 +200,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             return multi(ctx, &objects, earlier.pop(), ours, root.filter(|id| *id != empty), &opts);
         }
         let from = earlier.pop().flatten();
-        let applied = if opts.recurse {
-            crate::switch::recursive_transition(ctx, &objects, from, to, op)?
-        } else {
-            transition(ctx, &objects, from, to, (op, crate::switch::Ignored::Overwrite), true)?
-        };
+        let applied = unpack_transition(ctx, &objects, from, to, op, opts.recurse, verify)?;
         return if applied { Ok(ExitStatus::Success) } else { Ok(ExitStatus::Fatal) };
     }
     let root = root.filter(|id| *id != empty);
@@ -359,6 +404,7 @@ fn sparse_update<H: HashKind>(
     earlier: &[Option<Id<H>>],
     theirs: Id<H>,
     prefix: Option<&[u8]>,
+    verify: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<ExitStatus> {
     use crate::merge::preflight;
     use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
@@ -367,17 +413,21 @@ fn sparse_update<H: HashKind>(
     let ours = revision::tree(objects, head, &mut Vec::new())?;
     if earlier.is_empty() && prefix.is_none() && ours == theirs {
         // A one-tree merge reapplies patterns to explicit paths without recollapsing them.
-        let applied = crate::switch::transition(
+        let applied = crate::switch::unpack_transition(
             ctx,
             objects,
             None,
             theirs,
-            (crate::switch::Operation::Reapply, crate::switch::Ignored::Overwrite),
-            true,
+            crate::switch::Operation::Reapply,
+            false,
+            verify,
         )?;
         return Ok(if applied { ExitStatus::Success } else { ExitStatus::Fatal });
     }
     let mut snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if let Some(verify) = verify {
+        verify()?;
+    }
     let (rules, patterns) =
         snapshot.sparse_rules_with_patterns(ctx)?.ok_or_else(|| Error::unsupported("read-tree without sparse rows"))?;
     preflight::sparse_merge(ctx, &snapshot.index)?;
@@ -539,8 +589,14 @@ fn sparse_update<H: HashKind>(
     checked
         .publish_sparse(ctx, None, || {
             verify_rules(ctx, Some(&patterns))?;
+            if let Some(verify) = verify {
+                verify()?;
+            }
             written = crate::checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
             verify_rules(ctx, Some(&patterns))?;
+            if let Some(verify) = verify {
+                verify()?;
+            }
             check_index(ctx)?;
             pending.commit()?;
             Ok(plan.files.iter().zip(&written).map(|((p, _), &s)| (p.as_bytes().to_vec(), s)).collect())

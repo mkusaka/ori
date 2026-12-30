@@ -1840,6 +1840,38 @@ def read_tree_unborn(r):
     assert not r.setup('ls-files', '-s')
 
 
+def read_pinned(r):
+    seed(r)
+    r.write('a', b'incoming\n')
+    r.write('new', b'added\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'target')
+    target = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('read-tree', '--reset', '-u', 'HEAD^')
+    r.write('.git/hooks/post-index-change', b'#!/bin/sh\necho "$@" >>.git/receipt\n').chmod(0o755)
+    yield step('read-tree', '-u', '-m', target)
+    assert (r.root / 'a').read_bytes() == b'incoming\n'
+    assert (r.root / 'new').read_bytes() == b'added\n'
+    assert (r.root / '.git/receipt').read_bytes() == b'1 0\n'
+    assert r.setup('rev-parse', 'HEAD').strip().decode() == target
+    yield step('ls-files', '-st')
+
+
+def read_recursive(r, disabled):
+    registered_child(r)
+    tip = r.setup('rev-parse', 'HEAD:sub')
+    r.setup('-C', 'sub', 'checkout', '-q', '--detach', 'HEAD^')
+    old = r.setup('-C', 'sub', 'rev-parse', 'HEAD')
+    r.setup('add', 'sub')
+    r.setup('config', 'submodule.recurse', 'true')
+    options = ('--no-recurse-submodules',) if disabled else ()
+    yield step('read-tree', '-mu', *options, 'HEAD')
+    assert r.setup('rev-parse', ':sub') == tip
+    assert r.setup('-C', 'sub', 'rev-parse', 'HEAD') == (old if disabled else tip)
+    assert (r.root / 'sub/a').read_bytes() == (b'one' if disabled else b'two')
+    yield step('ls-files', '-st')
+
+
 def read_linked(r, trees):
     seed(r)
     r.write('sub/b', b'original\n')
@@ -4847,6 +4879,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'read-tree.undo': read_undo, 'restore.sides': restore_sides,
          'read-tree.multi': read_multi, 'read-tree.three': read_three,
          'read-tree.unborn-untracked': read_tree_unborn,
+         'read-tree.pinned': read_pinned,
+         'read-tree.recurse-config': lambda r: read_recursive(r, False),
+         'read-tree.recurse-disable': lambda r: read_recursive(r, True),
          'read-tree.linked-one': lambda r: read_linked(r, ()),
          'read-tree.linked-two': lambda r: read_linked(r, ('HEAD',)),
          'read-tree.linked-three': lambda r: read_linked(r, ('--aggressive', 'HEAD', 'HEAD')),

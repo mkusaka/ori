@@ -837,8 +837,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
     if let Some(id) = checkout {
         // A committed hook can change HEAD or stage files after the ref update.
         check_checkout(Some(id))?;
-        let args = [OsString::from("-u"), OsString::from("-m"), OsString::from(id.to_string())];
-        let status = crate::read_tree::run(ctx, &args)?;
+        let status = crate::read_tree::guarded_update(ctx, OsStr::new(&id.to_string()), &|| check_checkout(Some(id)))?;
         if status != ExitStatus::Success {
             return Ok(status);
         }

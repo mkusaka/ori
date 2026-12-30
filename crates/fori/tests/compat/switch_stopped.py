@@ -81,6 +81,133 @@ def read_tree_editor(base, trace):
         check(not r.errors, r.errors)
 
 
+def guarded_read_tree(base, trace):
+    for form, cases in (
+            ('plain', ('stage', 'index', 'held', 'head', 'symbolic', 'late', 'same')),
+            ('pinned', ('stage', 'held', 'same')),
+            ('reset', ('stage', 'symbolic', 'late', 'same')),
+            ('full', ('index', 'head', 'same')),
+            ('collapsed', ('index', 'symbolic', 'same')),
+            ('projected', ('index', 'held', 'same')),
+            ('configured', ('stage', 'head', 'same')),
+            ('explicit', ('symbolic', 'same')),
+            ('disabled', ('head', 'same'))):
+        for case in cases:
+            table = form in ('pinned', 'collapsed', 'reset')
+            r = Repo(base/form/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            index = r.dot/'index'
+            lock = r.dot/'index.lock'
+            child = form in ('configured', 'explicit', 'disabled')
+            sparse = form in ('full', 'collapsed', 'projected')
+            if child:
+                r.git('clone -q --no-local . ../source')
+                r.git('-c protocol.file.allow=always submodule add -q ../source sub')
+                r.git('-C sub checkout -q HEAD^')
+                r.git('commit -qam older')
+                r.git('-C sub checkout -q main')
+            if sparse:
+                (r.root/'inside').mkdir()
+                (r.root/'outside').mkdir()
+                path = r.root/'inside/a'
+                path.write_bytes(b'inside\n')
+                (r.root/'outside/b').write_bytes(b'outside\n')
+                r.git('add .')
+                r.git('commit -qm sparse')
+                if form == 'projected':
+                    r.git('switch -qc target')
+                    (r.root/'z').write_bytes(b'added\n')
+                    (r.root/'outside/c').write_bytes(b'excluded\n')
+                    r.git('add .')
+                    r.git('commit -qm target')
+                    r.git('switch -q main')
+                flag = '--no-sparse-index' if form == 'full' else '--sparse-index'
+                r.git(f'sparse-checkout set --cone {flag} inside')
+                if form != 'projected':
+                    (r.dot/'info/sparse-checkout').write_bytes(b'/*\n!/*/\n')
+            else:
+                path = r.root/'one'
+                path.write_bytes(b'incoming\n')
+                r.git('commit -qam incoming')
+                r.git('read-tree --reset -u HEAD^')
+            cmd = 'read-tree --reset -u HEAD' if form == 'reset' else 'read-tree -mu HEAD'
+            target = r.oid('target') if form == 'projected' else r.oid()
+            if form in ('pinned', 'projected'):
+                cmd = f'read-tree -u -m {target}'
+            if child:
+                r.git('-C sub checkout -q HEAD^')
+                child_index = r.dot/'modules/sub/index'
+                prior_child = r.git('-C sub rev-parse HEAD'), child_index.read_bytes()
+                if form != 'explicit':
+                    r.git('config submodule.recurse true')
+                if form == 'explicit':
+                    cmd += ' --recurse-submodules'
+                if form == 'disabled':
+                    cmd += ' --no-recurse-submodules'
+            r.git('branch other')
+            before = index.read_bytes()
+            original = path.stat(), path.read_bytes()
+            early = case in ('stage', 'index', 'held')
+            # Stop on the target commit before the planner selects its snapshot.
+            gate = 'open ' + target[2:] if early else 'create one' if case == 'late' else 'after-create index.lock'
+            receipt = []
+
+            def edit():
+                check(index.read_bytes() == before and lock.exists() != early, (form, case))
+                if case == 'stage':
+                    path.write_bytes(b'peer staged\n')
+                    r.git('add one')
+                    check(r.git('show :one') == b'peer staged', case)
+                elif case in ('index', 'held'):
+                    peer = r.dot/'replacement'
+                    peer.write_bytes(before)
+                    peer.replace(index)
+                    if case == 'held':
+                        lock.write_bytes(b'foreign reservation')
+                elif case == 'head':
+                    r.git('update-ref refs/heads/main HEAD^')
+                elif case in ('symbolic', 'late'):
+                    r.git('symbolic-ref HEAD refs/heads/other')
+                if case == 'late':
+                    saved, = r.dot.glob('.fori-stage-*/*')
+                    check(not path.exists() and os.path.samestat(original[0], saved.stat()), case)
+                work = (path.stat(), path.read_bytes()) if early else original
+                receipt.append((index.stat(), index.read_bytes(), work, r.oid(), r.git('symbolic-ref HEAD')))
+
+            success = case == 'same'
+            rc = r.overlap(cmd, gate, 'rev-parse HEAD', pause_candidate=True, held=[] if early else ['index.lock'],
+                           receipt=edit, success=(success, True))
+            check(rc == (0 if success else 128, 0) and len(receipt) == 1 and not r.errors,
+                  (form, case, rc, r.errors, r.gated_stderr))
+            st, raw, (work, body), head, name = receipt[0]
+            check(r.oid() == head and r.git('symbolic-ref HEAD') == name, (form, case))
+            if case == 'held':
+                check(lock.read_bytes() == b'foreign reservation', case)
+                lock.unlink()
+            check(not lock.exists() and not list(r.dot.glob('.fori-stage-*')), (form, case))
+            if success:
+                check(index.read_bytes() != before, form)
+                if form == 'projected':
+                    check((r.root/'z').read_bytes() == b'added\n' and not (r.root/'outside').exists(), form)
+                else:
+                    check(not path.exists() if sparse else path.read_bytes() == b'incoming\n', form)
+            else:
+                reason = b'index changed' if early else b'HEAD changed during read-tree'
+                check(reason in r.gated_stderr, (form, case, r.gated_stderr))
+                check(os.path.samestat(st, index.stat()) and index.read_bytes() == raw, (form, case))
+                check(os.path.samestat(work, path.stat()) and path.read_bytes() == body, (form, case))
+                check(not (r.root/'z').exists(), case)
+            if child:
+                if success and form != 'disabled':
+                    check(r.git('-C sub rev-parse HEAD') == r.git('rev-parse HEAD:sub'), form)
+                    check((r.root/'sub/two').read_bytes() == b'two\n', form)
+                else:
+                    check((r.git('-C sub rev-parse HEAD'), child_index.read_bytes()) == prior_child, (form, case))
+                    check(not (r.root/'sub/two').exists(), (form, case))
+                check(not (r.dot/'modules/sub/index.lock').exists(), form)
+                r.git('-C sub fsck --strict')
+            r.git('fsck --strict')
+
+
 def read_tree_publication(base, trace):
     r = Repo(base/'search', FORI, trace, False)
     r.git('sparse-checkout set --no-sparse-index in')
@@ -664,6 +791,8 @@ def main():
         print('Sparse read-tree kept late rule changes, edits and additions')
         read_tree_editor(root/'read-tree', trace)
         print('Three-tree checkout kept late edits and additions')
+        guarded_read_tree(root/'guarded-read', trace)
+        print('One-tree updates kept peer index and HEAD changes before planning and under reservation')
         read_tree_publication(root/'read-publication', trace)
         print('Read-tree preserved peer index and sparse settings through materialization')
         for algorithm in ('sha1', 'sha256'):

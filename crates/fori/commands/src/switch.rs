@@ -1107,6 +1107,19 @@ pub(crate) fn probe_submodule_update<H: HashKind>(
     install(ctx, objects, Some(base), tree, operation, true, extras)
 }
 
+pub(super) fn unpack_transition<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Option<Id<H>>,
+    to: Id<H>,
+    operation: Operation,
+    recurse: bool,
+    verify: Option<&dyn Fn() -> Result<()>>,
+) -> Result<bool> {
+    let recursion = recurse.then_some(nested::Phase::Root);
+    install(ctx, objects, from, to, operation, true, Extras { recursion, verify, ..Extras::EMPTY })
+}
+
 pub(super) fn recursive_transition<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -1268,11 +1281,9 @@ fn install_checked<H: HashKind>(
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
     // Internal stash, replay and nested checkouts have separate recovery receipts.
-    let unpack = recursion.is_none()
-        && matches!(
-            operation,
-            Operation::UnpackOne | Operation::UnpackTwo | Operation::UnpackReset | Operation::Reapply
-        );
+    let read_tree =
+        matches!(operation, Operation::UnpackOne | Operation::UnpackTwo | Operation::UnpackReset | Operation::Reapply);
+    let unpack = recursion.is_none() && read_tree;
     let standalone = unpack
         || recursion.is_none()
             && matches!(
@@ -1387,6 +1398,11 @@ fn install_checked<H: HashKind>(
         None => (crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?, None, false),
     };
     let base = &snapshot;
+    // A caller may have planned against an older index before running a hook.
+    // Check before planning against this image and again under the reservation.
+    if read_tree && let Some(verify) = verify {
+        verify()?;
+    }
     if forward.as_ref().is_some_and(|f| collapsed || base.index.original_bytes() != f.index) {
         return Err(Error::invalid("index changed before sparse fast-forward"));
     }
@@ -2434,6 +2450,16 @@ fn install_checked<H: HashKind>(
     let local = standalone && !plan.removals.is_empty() && (unpack || discard || !exclusions.is_empty());
     let cleanup = prepared.cleanup_paths(base, &plan, retain_restored, preimages.as_deref(), local || unpack);
     let check_index = unpack.then(|| checkout_index::index_guard(base));
+    let after_unpack = || -> Result<()> {
+        if let Some(check) = &check_index {
+            crate::read_tree::verify_rules(ctx, patterns.as_deref())?;
+            if let Some(verify) = verify {
+                verify()?;
+            }
+            check(ctx)?;
+        }
+        Ok(())
+    };
     let save_inputs = |work: &mut Worktree| {
         crate::restore::save_displaced(
             ctx,
@@ -2486,10 +2512,7 @@ fn install_checked<H: HashKind>(
                         crate::sparse_checkout::expansion_advice(ctx);
                     }
                     written = checkout_index::materialize(ctx, objects, prepared, &work, &retained)?;
-                    if let Some(check) = check_index {
-                        crate::read_tree::verify_rules(ctx, patterns.as_deref())?;
-                        check(ctx)?;
-                    }
+                    after_unpack()?;
                     Ok(retained
                         .files
                         .iter()
@@ -2579,10 +2602,7 @@ fn install_checked<H: HashKind>(
             } else if prime {
                 checked.prime(ctx, &target.cache)?;
             }
-            if let Some(check) = check_index {
-                crate::read_tree::verify_rules(ctx, patterns.as_deref())?;
-                check(ctx)?;
-            }
+            after_unpack()?;
             checked.publish(ctx)
         })()
         .inspect_err(|_| cleanup(ctx, &work, &stats))
