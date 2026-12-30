@@ -111,25 +111,35 @@ fn has_refs<H: HashKind>(store: &dyn RefStore<H>, prefix: &[u8]) -> Result<bool>
     Ok(page.rows().next().is_some())
 }
 
-// A peer can move HEAD away and back, or append only a message. A failed add
-// owns at most its initial HEAD record and reset's same-tip entry.
-fn check_head_log<H: HashKind>(log: &fori_refs::Reflog<H>, id: fori_core::Id<H>) -> Result<()> {
-    let changed = || Error::invalid("new worktree HEAD log changed");
-    let mut rows = log.checked_entries();
-    let Some(first) = rows.next().transpose()? else { return Ok(()) };
-    if id.is_null() || !first.old.is_null() || first.new != id || !first.message.is_empty() {
+// A peer can append a log without creating a ref. Only accept records the
+// initial HEAD publication and reset could have written in this registration.
+fn check_log_entry<H: HashKind>(
+    name: &[u8],
+    position: usize,
+    entry: fori_refs::LogEntry<'_, H>,
+    reset: Option<fori_core::Id<H>>,
+    original_log: bool,
+) -> Result<()> {
+    let changed = || Error::invalid("new worktree reference log changed");
+    let Some(id) = reset else {
+        return if name == b"HEAD" { Ok(()) } else { Err(changed()) };
+    };
+    if id.is_null() || entry.new != id {
         return Err(changed());
     }
-    if let Some(reset) = rows.next().transpose()? {
-        let message = std::env::var_os("GIT_REFLOG_ACTION").map_or_else(
-            || b"reset: moving to HEAD".to_vec(),
-            |action| [action.as_bytes(), b": updating HEAD"].concat(),
-        );
-        let words = message.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
-        if reset.old != id || reset.new != id || !words.eq(reset.message.split(|&b| b == b' ')) || rows.next().is_some()
-        {
-            return Err(changed());
+    let (fallback, label): (&[u8], &[u8]) = match (name, position) {
+        (b"HEAD", 0) if entry.old.is_null() && entry.message.is_empty() => return Ok(()),
+        (b"HEAD", 1) if entry.old == id => (b"reset: moving to HEAD", b": updating HEAD"),
+        (b"ORIG_HEAD", 0) if original_log && entry.old.is_null() => {
+            (b"reset: updating ORIG_HEAD", b": updating ORIG_HEAD")
         }
+        _ => return Err(changed()),
+    };
+    let message = std::env::var_os("GIT_REFLOG_ACTION")
+        .map_or_else(|| fallback.to_vec(), |action| [action.as_bytes(), label].concat());
+    let words = message.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
+    if !words.eq(entry.message.split(|&b| b == b' ')) {
+        return Err(changed());
     }
     Ok(())
 }
@@ -141,6 +151,7 @@ fn check_metadata<H: HashKind>(
     refs_dir: &Path,
     storage: RefStorage,
     reset: Option<fori_core::Id<H>>,
+    original_log: bool,
     config: Option<&[u8]>,
     patterns: Option<&[u8]>,
 ) -> Result<()> {
@@ -174,16 +185,20 @@ fn check_metadata<H: HashKind>(
                 let bytes = match name.as_os_str().as_bytes() {
                     b"commondir" | b"gitdir" | b"locked" if base == dir => continue,
                     b"HEAD" | b"reftable/tables.list" => continue,
-                    b"logs/HEAD" => {
-                        if let Some(id) = reset {
-                            let (raw, _) = crate::bounded::Budget::new(1 << 20).regular_file(&entry.path())?;
-                            // checked_entries skips short fragments; cleanup must preserve those too.
-                            let lines = raw.split_inclusive(|&b| b == b'\n').count();
-                            let log = fori_refs::Reflog::from_bytes(raw);
-                            check_head_log(&log, id)?;
-                            if lines != log.checked_entries().count() {
-                                return Err(Error::invalid("incomplete worktree HEAD log"));
-                            }
+                    b"logs/HEAD" if reset.is_none() => continue,
+                    b"logs/HEAD" | b"logs/ORIG_HEAD" => {
+                        let log_name = entry.file_name();
+                        let (raw, _) = crate::bounded::Budget::new(1 << 20).regular_file(&entry.path())?;
+                        // checked_entries skips short fragments; cleanup must preserve those too.
+                        let lines = raw.split_inclusive(|&b| b == b'\n').count();
+                        let log = fori_refs::Reflog::from_bytes(raw);
+                        let mut seen = 0;
+                        for row in log.checked_entries() {
+                            check_log_entry(log_name.as_bytes(), seen, row?, reset, original_log)?;
+                            seen += 1;
+                        }
+                        if lines != seen || seen == 0 {
+                            return Err(Error::invalid("incomplete worktree reference log"));
                         }
                         continue;
                     }
@@ -218,17 +233,15 @@ fn check_metadata<H: HashKind>(
                 return Err(Error::invalid("new worktree has unlisted reference tables"));
             }
         }
-        if let Some(id) = reset {
-            check_head_log(&local.reflog(RefName::new(b"HEAD")?)?, id)?;
-        }
-        let mut page = fori_refs::RefPage::default();
-        let next = local.read_batch(fori_refs::Query::Prefix { prefix: b"", after: None }, &mut page)?;
-        if next == fori_refs::Next::More
-            || page.broken().next().is_some()
-            || page.rows().any(|row| row.name != b"HEAD" && !(row.name == b"ORIG_HEAD" && Some(row.id) == reset))
-        {
-            return Err(Error::invalid("new worktree has private references"));
-        }
+        // A resolved page omits symbolic refs whose targets do not exist yet.
+        local.visit_local(
+            |name, target| match (name, target) {
+                (b"HEAD", _) => Ok(()),
+                (b"ORIG_HEAD", fori_refs::Target::Direct(id, _)) if Some(*id) == reset => Ok(()),
+                _ => Err(Error::invalid("new worktree has private references")),
+            },
+            |name, position, entry| check_log_entry(name, position, entry, reset, original_log),
+        )?;
     }
     Ok(())
 }
@@ -252,15 +265,16 @@ fn check_cleanup<H: HashKind>(dir: &Path, store: &dyn RefStore<H>, before_orig: 
     Ok(())
 }
 
-// A failed reset may leave only private metadata as evidence of another writer.
+// Return whether reset installed the expected ORIG_HEAD and could have logged it.
 fn check_failed_checkout<H: HashKind>(
     store: &dyn RefStore<H>,
     objects: &fori_odb::ObjectStore<H>,
     id: fori_core::Id<H>,
     path: &Path,
-) -> Result<()> {
-    if let Some(orig) = store.read(RefName::new(b"ORIG_HEAD")?)?
-        && !matches!(orig, fori_refs::Target::Direct(actual, _) if actual == id)
+) -> Result<bool> {
+    let original = store.read(RefName::new(b"ORIG_HEAD")?)?;
+    if let Some(orig) = &original
+        && !matches!(orig, fori_refs::Target::Direct(actual, _) if *actual == id)
     {
         return Err(Error::invalid("new worktree ORIG_HEAD changed"));
     }
@@ -279,7 +293,7 @@ fn check_failed_checkout<H: HashKind>(
     if !snapshot.unchanged(path) {
         return Err(Error::invalid("new worktree index changed"));
     }
-    Ok(())
+    Ok(original.is_some())
 }
 
 fn orphan_hint(ctx: &Context<'_>, branch: Option<&OsStr>, path: &std::path::Path) -> Result<()> {
@@ -802,13 +816,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let private = ctx.repo.layout.ref_payload.as_deref().map(|path| pending.alternate(shared, path)).transpose()?;
     let refs_dir = private.as_deref().unwrap_or(&dir);
     let storage = ctx.repo.layout.ref_storage;
-    let initial = || check_metadata::<H>(&dir, refs_dir, storage, None, None, None);
+    let initial = || check_metadata::<H>(&dir, refs_dir, storage, None, false, None, None);
     let child_store: Box<dyn RefStore<H>> = match storage {
         RefStorage::Files => {
             Box::new(fori_refs::Files::new(refs_dir, shared).with_lock_timeouts(loose, packed).with_fsync_method(sync))
         }
         RefStorage::Reftable => {
-            Pending::reftable(refs_dir)?;
+            pending.reftable(refs_dir)?;
             Box::new(
                 fori_refs::Reftable::with_common_dir(refs_dir, shared)
                     .with_lock_timeout(table)
@@ -913,12 +927,20 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         let check_after = |pending: &mut Pending, child: &Context<'_>, failed: bool| {
             pending.check_checkout(false, || {
                 check_head()?;
-                if failed {
-                    check_failed_checkout(&*child_store, &objects, id, &child.repo.layout.index_file)?;
-                }
+                let original_log = failed
+                    && check_failed_checkout(&*child_store, &objects, id, &child.repo.layout.index_file)?
+                    && refs::log_policy(child)? == fori_refs::LogPolicy::Always;
                 // Orphan setup runs the index hook before clearing private merge state.
                 if failed || orphan {
-                    check_metadata(&dir, refs_dir, storage, Some(id), inherited.as_deref(), patterns.as_deref())?;
+                    check_metadata(
+                        &dir,
+                        refs_dir,
+                        storage,
+                        Some(id),
+                        original_log,
+                        inherited.as_deref(),
+                        patterns.as_deref(),
+                    )?;
                 }
                 Ok(())
             })

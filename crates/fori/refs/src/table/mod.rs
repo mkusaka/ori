@@ -262,6 +262,29 @@ impl<H: HashKind> Reftable<H> {
         Ok(())
     }
 
+    /// Visit one local stack without resolving symbolic targets or consulting the common stack.
+    /// Logs include names without live refs, in oldest-first order with zero-based positions per name.
+    pub fn visit_local(
+        &self,
+        mut reference: impl FnMut(&[u8], &Target<H>) -> Result<()>,
+        mut log: impl FnMut(&[u8], usize, crate::LogEntry<'_, H>) -> Result<()>,
+    ) -> Result<()> {
+        let snapshot = self.snapshot()?;
+        for (name, (_, target)) in &snapshot.refs {
+            reference(name, target)?;
+        }
+        for (name, entries) in &snapshot.logs {
+            for (position, line) in entries.values().enumerate() {
+                let entry = line
+                    .strip_suffix(b"\n")
+                    .and_then(crate::log::parse)
+                    .ok_or_else(|| Error::corrupt("invalid reftable log entry"))?;
+                log(name, position, entry)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
         let (scope, name) = name.split_scope();
         let snapshot = self.scoped(scope)?;

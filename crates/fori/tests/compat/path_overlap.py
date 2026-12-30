@@ -1591,6 +1591,153 @@ test "$PHASE" != prepared
         r.git('fsck --full --strict')
 
 
+def pending_private_history(base, trace, table, change, late):
+    r = Repo(base, FORI, trace, table)
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    receipt, veto = base/'receipt', base/'veto'
+    if change in ('always', 'action', 'original'):
+        r.git('config core.logAllRefUpdates always')
+    if change == 'action':
+        r.env['GIT_REFLOG_ACTION'] = 'custom   action'
+    r.env.update(DEST=str(root), PEER_GIT=str(GIT), OLD=r.a, TIP=r.b, CHANGE=change,
+                 RECEIPT=str(receipt), VETO=str(veto), LATE=str(int(late)))
+    hooks = r.dot/'hooks'
+    hooks.mkdir(exist_ok=True)
+    (hooks/'post-index-change').write_text('''#!/bin/sh
+set -e
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+cd "$DEST"
+peer () { "$PEER_GIT" -c core.hooksPath=/dev/null "$@"; }
+case "$CHANGE" in
+log|bisect|original|shared)
+    case "$CHANGE" in
+    log) name=refs/worktree/draft ;;
+    bisect) name=refs/bisect/draft ;;
+    original) name=ORIG_HEAD ;;
+    shared) name=refs/heads/draft ;;
+    esac
+    peer reflog write "$name" "$OLD" "$TIP" saved
+    peer reflog exists "$name"
+    echo "$name" >"$RECEIPT" ;;
+symbol|chain)
+    peer symbolic-ref refs/worktree/draft refs/heads/missing
+    if test "$CHANGE" = chain; then
+        peer symbolic-ref refs/rewritten/next refs/worktree/draft
+    fi
+    peer symbolic-ref refs/worktree/draft >"$RECEIPT" ;;
+*) echo clean >"$RECEIPT" ;;
+esac
+''')
+    (hooks/'reference-transaction').write_text('''#!/bin/sh
+input=$(cat)
+test "$1" = prepared && test -f "$RECEIPT" || exit 0
+if test "$LATE" = 1; then
+    case "$input" in *' AUTO_MERGE') ;; *) exit 0 ;; esac
+fi
+echo rejected >"$VETO"
+exit 1
+''')
+    for name in ('post-index-change', 'reference-transaction'):
+        (hooks/name).chmod(0o755)
+    result = r.run('worktree add -q --detach ../linked HEAD', exe=FORI)
+    record = receipt.read_bytes().strip()
+    check(veto.read_bytes() == b'rejected\n' and result.returncode == 128, ('missed veto', result.stderr))
+    if change in ('always', 'action', 'shared'):
+        check(not admin.exists() and not root.exists(), ('ordinary add retained', change, result.stderr))
+        if change == 'shared':
+            r.git('reflog exists refs/heads/draft')
+    else:
+        check(b'retained' in result.stderr and os.fsencode(admin) in result.stderr, ('lost history', result.stderr))
+        check((admin/'locked').read_bytes() == b'initializing\n' and list(root.iterdir()) == [root/'.git'],
+              'unlocked or published disputed checkout')
+        if change in ('symbol', 'chain'):
+            check(record == b'refs/heads/missing' == r.git('symbolic-ref refs/worktree/draft', cwd=root),
+                  'lost unresolved target')
+            if change == 'chain':
+                check(r.git('symbolic-ref --no-recurse refs/rewritten/next', cwd=root) == b'refs/worktree/draft',
+                      'lost symbolic chain')
+            # Complete the peer's missing branch only after verifying the unresolved names.
+            check(r.run('rev-parse --verify refs/worktree/draft', cwd=root).returncode != 0, 'resolved too early')
+            r.git('-c core.hooksPath=/dev/null branch missing HEAD^')
+            check(r.git('rev-parse refs/worktree/draft', cwd=root).decode() == r.a, 'wrong resolved draft')
+        else:
+            r.git('reflog exists ' + record.decode(), cwd=root)
+            if change != 'original' or not late:
+                check(r.run('rev-parse --verify ' + record.decode(), cwd=root).returncode != 0, 'log gained a ref')
+                # Git can show the saved row once its missing ref exists.
+                r.git('-c core.hooksPath=/dev/null update-ref ' + record.decode() + ' ' + r.b, cwd=root)
+            history = r.git('reflog show --format=%H:%gs ' + record.decode(), cwd=root).splitlines()
+            check(r.b.encode() + b':saved' in history, ('lost peer log entry', history))
+        check(r.git('show :two', cwd=root) == b'two', 'lost reset index')
+        r.git('fsck --full --strict', cwd=root)
+    r.git('fsck --full --strict')
+
+
+def pending_stub(base, trace, layout, path, change, phase):
+    r = Repo(base, FORI, trace, layout != 'alternate-table')
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    if layout != 'local':
+        backend = 'files' if layout == 'alternate-files' else 'reftable'
+        r.git('refs migrate --dry-run --ref-storage-format=' + backend)
+        next(r.dot.glob('ref_migration.*')).rename(r.dot/'alternate')
+        r.git('config core.repositoryformatversion 1')
+        r.git('config extensions.refStorage ' + backend + '://alternate')
+    target = (r.dot/'alternate/worktrees/linked' if path.startswith('payload/') else admin)/path.removeprefix('payload/')
+    saved, receipt = base/'saved', base/'receipt'
+    r.env.update(TARGET=str(target), SAVED=str(saved), RECEIPT=str(receipt), PHASE=phase, CHANGE=change)
+    hook = r.dot/'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('''#!/bin/sh
+set -e
+cat >/dev/null
+test "$1" = "$PHASE" && test ! -e "$RECEIPT" || exit 0
+cp "$TARGET" "$SAVED"
+case "$CHANGE" in
+edit) echo draft >"$TARGET" ;;
+replace) cp -p "$TARGET" "$SAVED.new"; mv "$SAVED.new" "$TARGET" ;;
+esac
+ls -di "$TARGET" >"$RECEIPT"
+test "$PHASE" != prepared
+''')
+    hook.chmod(0o755)
+    result = r.run('worktree add -q --detach ../linked HEAD', exe=FORI)
+    inode = int(receipt.read_bytes().split()[0])
+    if change == 'clean':
+        if phase == 'prepared':
+            check(result.returncode == 128 and not root.exists() and not admin.exists(), 'leaked vetoed checkout')
+            return
+        check(not result.returncode and not (admin/'locked').exists(), ('normal add blocked', result.stderr))
+        check(r.git('status --porcelain', cwd=root) == b'', 'dirty ordinary checkout')
+    else:
+        check(result.returncode == 128 and b'retained' in result.stderr and os.fsencode(admin) in result.stderr,
+              (layout, path, change, phase, result.returncode, result.stderr))
+        check((admin/'locked').read_bytes() == b'initializing\n' and list(root.iterdir()) == [root/'.git'],
+              'unlocked or published disputed registration')
+        check(not (admin/'index').exists(), 'started checkout after stub replacement')
+    expected = b'draft\n' if change == 'edit' else saved.read_bytes()
+    check(target.stat().st_ino == inode and target.read_bytes() == expected, 'lost peer stub')
+    if phase == 'committed':
+        if change == 'edit':
+            target.write_bytes(saved.read_bytes())
+        check(r.git('rev-parse HEAD', cwd=root).decode() == r.b, 'wrong retained HEAD')
+        r.git('fsck --full --strict', cwd=root)
+        r.git('fsck --full --strict')
+
+
+def private_history_peers(base, trace, table):
+    for late in (False, True):
+        for change in ('log', 'bisect', 'original', 'symbol', 'chain', 'shared', 'always', 'action'):
+            pending_private_history(base/'history'/str(late)/change, trace, table, change, late)
+    for layout in (('local', 'alternate-files') if table else ('alternate-table',)):
+        paths = ['HEAD', 'refs/heads']
+        if layout == 'alternate-table':
+            paths += ['payload/HEAD', 'payload/refs/heads']
+        for phase in ('prepared', 'committed'):
+            for path in paths:
+                for change in ('edit', 'replace', 'clean'):
+                    pending_stub(base/layout/phase/path/change, trace, layout, path, change, phase)
+
+
 def pending_cleanup_peer(base, trace, table, phase, change, mode):
     r = Repo(base, FORI, trace, table)
     root, admin = base/'linked', r.dot/'worktrees/linked'
@@ -2429,6 +2576,7 @@ def retire_refs(base, trace, table):
         pending_metadata(base/'table-draft', trace, table, 'reftable/peer.ref', 'prepared')
     for change in ('config.worktree.lock', 'sequencer/todo'):
         pending_metadata(base/'veto'/change, trace, table, change, 'prepared')
+    private_history_peers(base/'history', trace, table)
     cleanup_peers(base/'cleanup', trace, table)
     if not table:
         pending_metadata(base/'log-veto', trace, table, 'logs/HEAD', 'prepared')

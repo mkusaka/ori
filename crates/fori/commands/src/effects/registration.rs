@@ -233,25 +233,25 @@ impl Pending {
         self.link = Some((link, handle));
         Ok(())
     }
-    pub(crate) fn alternate(&self, common: &Path, payload: &Path) -> Result<PathBuf> {
+    pub(crate) fn alternate(&mut self, common: &Path, payload: &Path) -> Result<PathBuf> {
         let id = self.dir.file_name().ok_or_else(|| Error::invalid("missing worktree id"))?;
         let dir = registrations(common)?.join(id);
         // Never adopt or remove an existing private stack, even after a failed checkout.
         mkdir(&dir)?;
         mkdir(&dir.join("refs"))?;
         let location = payload.join("worktrees").join(id);
-        put(
-            &self.dir.join("refs/heads"),
-            &[b"this worktree stores references in ", location.as_os_str().as_bytes(), b"\n"].concat(),
+        self.put_fixed(
+            self.dir.join("refs/heads"),
+            [b"this worktree stores references in ", location.as_os_str().as_bytes(), b"\n"].concat(),
         )?;
-        put(&self.dir.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
+        self.put_fixed(self.dir.join("HEAD"), b"ref: refs/heads/.invalid\n".to_vec())?;
         Ok(dir)
     }
-    pub(crate) fn reftable(dir: &Path) -> Result<()> {
+    pub(crate) fn reftable(&mut self, dir: &Path) -> Result<()> {
         mkdir(&dir.join("reftable"))?;
         put(&dir.join("reftable/tables.list"), b"")?;
-        put(&dir.join("refs/heads"), b"this repository uses the reftable format\n")?;
-        put(&dir.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
+        self.put_fixed(dir.join("refs/heads"), b"this repository uses the reftable format\n".to_vec())?;
+        self.put_fixed(dir.join("HEAD"), b"ref: refs/heads/.invalid\n".to_vec())?;
         Ok(())
     }
     pub(crate) fn sparse_patterns(&self, bytes: &[u8]) -> Result<()> {

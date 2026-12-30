@@ -4446,6 +4446,22 @@ def worktree_add_invalid_names(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_add_original_log(r):
+    seed(r)
+    r.setup('config', 'core.logAllRefUpdates', 'always')
+    r.setup('branch', 'topic')
+    for name, target, message in [('detached', '--detach', b'reset: updating ORIG_HEAD'),
+                                  ('attached', 'topic', b'custom action: updating ORIG_HEAD')]:
+        if name == 'attached':
+            r.env['GIT_REFLOG_ACTION'] = 'custom   action'
+        path = '../' + name
+        yield step('worktree', 'add', '-q', path, target)
+        assert r.setup('-C', path, 'reflog', 'show', '--format=%gs', 'ORIG_HEAD') == message + b'\n'
+        yield step('-C', path, 'reflog', 'list')
+        yield step('-C', path, 'reflog', 'show', '--format=%H %gs', 'ORIG_HEAD')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_add_private_peer(r):
     seed(r)
     r.setup('branch', 'topic')
@@ -6555,6 +6571,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.add-inherit': worktree_add_inherit,
          'worktree.add-unrelated-peer': worktree_add_unrelated_peer,
          'worktree.add-private-peer': worktree_add_private_peer,
+         'worktree.add-original-log': worktree_add_original_log,
          **{'worktree.add-peer-' + action: (lambda r, a=action: worktree_add_branch_peer(r, a))
             for action in ('take', 'current', 'delete', 'move', 'reset', 'force')},
          'worktree.add-destination-errors': worktree_add_destination_errors,
