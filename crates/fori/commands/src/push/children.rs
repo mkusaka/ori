@@ -153,6 +153,7 @@ pub(super) struct Preview<H: HashKind> {
     required: Vec<Id<H>>,
     pub(super) sole_child: bool,
     pub(super) capability_error: Option<&'static str>,
+    pub(super) defer_atomic: bool,
     pub(super) atomic_error: Option<Error>,
     // Different URLs of one remote need not advertise the same destinations.
     selections: VecDeque<HashMap<Vec<u8>, Command<H>>>,
@@ -271,11 +272,15 @@ impl<H: HashKind> Task<H> {
         Ok(child)
     }
 
-    fn check(&self, parent: &Context<'_>) -> Result<()> {
+    fn is_tracked(&self, parent: &Context<'_>) -> Result<bool> {
         let child = self.reopen(parent)?;
         let cwd = child.repo.layout.worktree.clone().ok_or_else(|| Error::invalid("no submodule worktree"))?;
         let mut sink = std::io::sink();
-        if !tracked(&child.context(cwd, &mut sink), &self.preview.required)? {
+        tracked(&child.context(cwd, &mut sink), &self.preview.required)
+    }
+
+    fn check(&self, parent: &Context<'_>) -> Result<()> {
+        if !self.is_tracked(parent)? {
             return Err(Error::invalid(format!(
                 "The following submodule paths contain changes that can not be found on any remote:\n  {}",
                 String::from_utf8_lossy(&self.path)
@@ -479,6 +484,33 @@ impl Request {
 }
 
 impl<H: HashKind> Prepared<H> {
+    // Check mode reports every uncovered path, in gitlink order, before send-pack.
+    pub(super) fn unpushed(&self, ctx: &Context<'_>) -> Result<bool> {
+        use std::io::Write;
+
+        let mut missing = Vec::new();
+        for task in &self.checks {
+            if !task.is_tracked(ctx)? {
+                missing.push(&task.path);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "The following submodule paths contain changes that can\nnot be found on any remote:");
+        for path in missing {
+            let _ = err.write_all(b"  ");
+            let _ = err.write_all(path);
+            let _ = err.write_all(b"\n");
+        }
+        let _ = writeln!(
+            err,
+            "\nPlease try\n\n\tgit push --recurse-submodules=on-demand\n\nor cd to the path and use\n\n\tgit push\n\nto push them to a remote.\n"
+        );
+        Ok(true)
+    }
+
     pub(super) fn publish(&mut self, ctx: &Context<'_>, dry: bool) -> Result<ExitStatus> {
         // Git checks tracking history after pre-push, even for --dry-run --check.
         for task in &self.checks {

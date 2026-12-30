@@ -462,6 +462,9 @@ fn push_many<'a, 'b, H: HashKind>(
                 targets: Vec::new(),
                 url: (!group && opts.depth == 0 && (opts.recursion != Recursion::No || terminal)).then(Box::default),
             };
+            if let Some(saved) = &mut nested.url {
+                saved.defer_atomic = terminal && matches!(opts.recursion, Recursion::No | Recursion::Check);
+            }
             let status = send(name, Options { preview: true, multiple: true, ..opts.clone() }, out, &mut nested);
             if let Err(e) = &status
                 && matches!(e.reason(), fori_core::Reason::Unsupported(_))
@@ -1326,7 +1329,7 @@ fn push_url<H: HashKind>(
     // will be sent. An empty list and a child-only parent never reach that check.
     let empty = rows.is_empty() && destinations().next().is_none();
     let child_only = opts.recursion == Recursion::Only && matches!(&session, Download::Wire(_)) && direct()?;
-    let terminal = opts.depth == 0 && opts.recursion == Recursion::No && preview.is_some();
+    let terminal = preview.as_deref().is_some_and(|saved| saved.defer_atomic);
     let mut atomic_error = None;
     if let Download::Wire(wire) = &session {
         let atomic = opts.atomic && !child_only;
@@ -1348,10 +1351,10 @@ fn push_url<H: HashKind>(
             saved.atomic_error = atomic_error.take();
         }
         // Successful nonrecursive previews do not pin unrelated ref selections.
-        if saved.atomic_error.is_none() {
+        if saved.atomic_error.is_none() && opts.recursion == Recursion::No {
             preview = None;
         } else if !opts.preview {
-            atomic_error = saved.atomic_error.take();
+            atomic_error = saved.atomic_error.take().or(atomic_error);
         }
     }
     let required =
@@ -1463,6 +1466,18 @@ fn push_url<H: HashKind>(
         Some(children::Plan::Ready(plan)) => Some(plan),
         None => None,
     };
+    // Git checks after the veto, before capability diagnostics or any lazy fetch.
+    // Keep the final coverage check too: negotiation and signing can run callbacks.
+    if opts.recursion == Recursion::Check
+        && let Some(plan) = &child_plan
+        && direct()?
+    {
+        match plan.unpushed(ctx) {
+            Ok(true) => return fatal(session, Error::invalid("Aborting.")),
+            Ok(false) => (),
+            Err(error) => session = checked(session, Err(error))?,
+        }
+    }
     // send-pack diagnoses signing before atomicity, then push options.
     if !empty && nonce.is_none() && opts.signed == Signing::IfAsked {
         eprintln!("warning: not sending a push certificate since the receiving end does not support --signed push");

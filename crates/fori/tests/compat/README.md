@@ -277,6 +277,8 @@ Run `python3 -B tests/compat/hook_jobs.py --upstream "$FORI_GIT" --fori "$FORI" 
 
 ## Check direct push refusals
 
+Use `--filter '^push\.check-(wire|last)-'` to exercise recursive check failures. The receiver records EOF without a flush on an uncovered child, even on a dry run. A parent veto instead sends `0000`. Check the path list, including both missing siblings, before any unsupported capability message. The last atomic URL must run its hook without losing the earlier URL’s receipt or reviving a failed preview.
+
 Use `run.py --filter '^(push|send-pack)\.refused-'` with both Git and the candidate. The receiver records its input before running the normal protocol. Missing required capabilities must leave the input empty, not `0000`, even during a dry run or when a wrapper masks the receiver exit. A local hook veto still sends `0000`. A failed child closes the parent connection, while a parent veto skips the child. A fatal URL stops its remaining URLs, not independent members of a remote group.
 
 Use `--filter '^(push|send-pack)\.atomic-'` with `receive.advertiseAtomic=false` fixtures to distinguish empty selections from current or rejected refs. Check that an incapable URL stops later publications without undoing earlier receipts. The `push.atomic-last-*` scenarios also check the last URL’s pre-push feed, veto and earlier tracking updates. In child-only mode, the parent must receive no commands and the child must receive the requested push option, not an atomic request inherited from the parent.

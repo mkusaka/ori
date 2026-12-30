@@ -13417,6 +13417,107 @@ def atomic_only(r, case):
         r.setup('-C', peer, 'fsck', '--strict')
 
 
+def check_parent_exchange(r, case):
+    from .nested import recursive_push
+    if case in ('siblings', 'both'):
+        next(push_child_sibling(r))
+        if case == 'both':
+            r.setup('-C', 'sub', 'update-ref', 'refs/remotes/origin/main', 'main^')
+    else:
+        next(recursive_push(r))
+    peer = '../parent.git'
+    args = ['push', '--recurse-submodules=check', '--receive-pack=./receiver']
+    if case == 'configured':
+        args.remove('--recurse-submodules=check')
+        r.setup('config', 'push.recurseSubmodules', 'check')
+    if case in ('dry-run', 'quiet', 'verbose', 'no-verify', 'porcelain', 'signed'):
+        args.append('--'+case)
+    if case == 'optional':
+        args.append('--signed=if-asked')
+    if case == 'option':
+        args.extend(['-o', 'review'])
+    if case in ('atomic', 'dry-atomic', 'veto', 'covered', 'lost', 'repair', 'combined'):
+        args.append('--atomic')
+        r.setup('-C', peer, 'config', 'receive.advertiseAtomic', 'false')
+    if case == 'combined':
+        args.extend(['--signed', '-o', 'review'])
+    if case == 'dry-atomic':
+        args.append('--dry-run')
+    if case in ('covered', 'lost', 'success'):
+        r.setup('-C', 'sub', 'push', '-q', 'origin', 'main')
+    if case == 'same':
+        r.setup('send-pack', peer, 'main')
+    if case == 'success':
+        # Compare the decoded update, not the clients' different capability lists and pack encodings.
+        r.write('receiver', b'#!/bin/sh\necho call >>calls\nexec git receive-pack "$@"\n').chmod(0o755)
+        r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\n').chmod(0o755)
+    else:
+        record_push_input(r, 42 if case == 'exit' else None)
+    hook = b'#!/bin/sh\ncat >feed\n'
+    if case == 'veto':
+        hook += b'exit 1\n'
+    if case in ('lost', 'repair'):
+        hook += b'unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE\ngit -C sub update-ref refs/remotes/origin/main '
+        hook += b'HEAD^\n' if case == 'lost' else b'HEAD\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ntouch ran\nexit 1\n').chmod(0o755)
+    old = r.setup('-C', peer, 'rev-parse', 'main')
+    tracking = r.setup('rev-parse', 'origin/main')
+    child = r.setup('-C', '../child.git', 'rev-parse', 'main')
+    yield step(*args, 'origin', 'HEAD:main')
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/'feed').exists() == (case != 'no-verify')
+    assert not (r.root/'sub/ran').exists()
+    assert r.setup('-C', '../child.git', 'rev-parse', 'main') == child
+    if case == 'success':
+        tip = r.setup('rev-parse', 'main')
+        assert (r.root/peer/'input').read_bytes() == old.strip()+b' '+tip.strip()+b' refs/heads/main\n'
+        old = tracking = tip
+    else:
+        assert (r.root/'received').read_bytes() == (b'0000' if case == 'veto' else b'')
+    assert r.setup('-C', peer, 'rev-parse', 'main') == old
+    assert r.setup('rev-parse', 'origin/main') == tracking
+    if case in ('lost', 'repair'):
+        expected = 'HEAD^' if case == 'lost' else 'HEAD'
+        assert r.setup('-C', 'sub', 'rev-parse', 'origin/main') == r.setup('-C', 'sub', 'rev-parse', expected)
+    for repo in (peer, 'sub', '../child.git'):
+        r.setup('-C', repo, 'fsck', '--strict')
+    if case in ('siblings', 'both'):
+        assert not (r.root/'two/seen').exists()
+        r.setup('-C', 'two', 'fsck', '--strict')
+        r.setup('-C', '../two.git', 'fsck', '--strict')
+
+
+def check_atomic_last(r, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    first, last = '../parent.git', '../last.git'
+    r.setup('init', '--bare', '-qb', 'main', last)
+    r.setup('send-pack', last, 'main^:refs/heads/main')
+    for peer in (first, last):
+        r.setup('config', '--add', 'remote.origin.pushurl', peer)
+    r.setup('-C', last, 'config', 'receive.advertiseAtomic', 'false')
+    if case != 'missing':
+        r.setup('-C', 'sub', 'push', '-q', 'origin', 'main')
+    hook = b'#!/bin/sh\necho "$2" >>seen\ncat >"$2/feed"\n'
+    if case in ('first-veto', 'missing'):
+        hook += b'test "$2" != ../parent.git\n'
+    if case == 'last-veto':
+        hook += b'test "$2" != ../last.git\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    flags = ['--dry-run'] if case == 'dry' else []
+    yield step('push', '--atomic', '--recurse-submodules=check', '--porcelain', *flags, 'origin', 'main')
+    assert (r.root/'seen').read_text().splitlines() == [first, last]
+    old, tip = r.setup('rev-parse', 'main^'), r.setup('rev-parse', 'main')
+    sent = case not in ('first-veto', 'missing', 'dry')
+    assert r.setup('-C', first, 'rev-parse', 'main') == (tip if sent else old)
+    assert r.setup('rev-parse', 'origin/main') == (tip if sent else old)
+    assert r.setup('-C', last, 'rev-parse', 'main') == old
+    assert (r.root/last/'feed').read_bytes().split() == [b'refs/heads/main', tip.strip(), b'refs/heads/main', old.strip()]
+    for repo in (first, last, 'sub', '../child.git'):
+        r.setup('-C', repo, 'fsck', '--strict')
+
+
 def refused_parent_exchange(r, feature, case):
     for command in push_child_capability(r, feature, case):
         r.setup('config', 'remote.origin.receivepack', './receiver')
@@ -14763,6 +14864,33 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.refused-veto': lambda r: refused_push_exchange(r, 'push', 'option', 'veto'),
          'push.refused-no-verify': lambda r: refused_push_exchange(r, 'push', 'signed', 'no-verify'),
          'push.refused-parent-sign': lambda r: refused_parent_exchange(r, 'signed', 'normal'),
+         'push.check-wire-missing': lambda r: check_parent_exchange(r, 'missing'),
+         'push.check-wire-configured': lambda r: check_parent_exchange(r, 'configured'),
+         'push.check-wire-dry': lambda r: check_parent_exchange(r, 'dry-run'),
+         'push.check-wire-quiet': lambda r: check_parent_exchange(r, 'quiet'),
+         'push.check-wire-verbose': lambda r: check_parent_exchange(r, 'verbose'),
+         'push.check-wire-no-verify': lambda r: check_parent_exchange(r, 'no-verify'),
+         'push.check-wire-porcelain': lambda r: check_parent_exchange(r, 'porcelain'),
+         'push.check-wire-signed': lambda r: check_parent_exchange(r, 'signed'),
+         'push.check-wire-optional': lambda r: check_parent_exchange(r, 'optional'),
+         'push.check-wire-option': lambda r: check_parent_exchange(r, 'option'),
+         'push.check-wire-atomic': lambda r: check_parent_exchange(r, 'atomic'),
+         'push.check-wire-dry-atomic': lambda r: check_parent_exchange(r, 'dry-atomic'),
+         'push.check-wire-combined': lambda r: check_parent_exchange(r, 'combined'),
+         'push.check-wire-veto': lambda r: check_parent_exchange(r, 'veto'),
+         'push.check-wire-covered': lambda r: check_parent_exchange(r, 'covered'),
+         'push.check-wire-lost': lambda r: check_parent_exchange(r, 'lost'),
+         'push.check-wire-repair': lambda r: check_parent_exchange(r, 'repair'),
+         'push.check-wire-same': lambda r: check_parent_exchange(r, 'same'),
+         'push.check-wire-exit': lambda r: check_parent_exchange(r, 'exit'),
+         'push.check-wire-siblings': lambda r: check_parent_exchange(r, 'siblings'),
+         'push.check-wire-both': lambda r: check_parent_exchange(r, 'both'),
+         'push.check-wire-success': lambda r: check_parent_exchange(r, 'success'),
+         'push.check-last-covered': lambda r: check_atomic_last(r, 'covered'),
+         'push.check-last-dry': lambda r: check_atomic_last(r, 'dry'),
+         'push.check-last-missing': lambda r: check_atomic_last(r, 'missing'),
+         'push.check-last-veto': lambda r: check_atomic_last(r, 'last-veto'),
+         'push.check-last-first-veto': lambda r: check_atomic_last(r, 'first-veto'),
          'push.refused-parent-option': lambda r: refused_parent_exchange(r, 'option', 'config'),
          'push.refused-parent-only': lambda r: refused_parent_exchange(r, 'both', 'only'),
          'push.refused-parent-dry': lambda r: refused_parent_exchange(r, 'option', 'dry-run'),
