@@ -166,7 +166,9 @@ impl<H: HashKind> Ages<H> {
         ids.sort_unstable();
         let mut data = header::<H>().to_vec();
         for id in &ids {
-            data.extend_from_slice(&self.times.get(id).ok_or_else(invalid)?.to_be_bytes());
+            // A hook or a recent ancestor can rescue a row older than the cutoff.
+            let age = u64::from(*self.times.get(id).ok_or_else(invalid)?).max(expiry);
+            data.extend_from_slice(&u32::try_from(age).map_err(|_| invalid())?.to_be_bytes());
         }
         Ok(Cruft { ids, data })
     }

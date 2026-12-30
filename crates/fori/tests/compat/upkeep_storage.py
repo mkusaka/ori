@@ -6634,6 +6634,129 @@ def check_cruft_options(repo, tool):
     assert not code and int.from_bytes(body[8:12], 'big') == 1, err
 
 
+def check_cruft_rescue(repo, tool):
+    git = repo.setup
+    seed(repo)
+    root = repo.root / '.git/objects'
+    child, direct = [git('hash-object', '-w', '--stdin', data=b).strip().decode() for b in (b'child', b'direct')]
+    tree = git('mktree', data=f'100644 blob {child}\tchild\n'.encode()).strip().decode()
+    for oid, age in ((child, 1400000000), (direct, 1400000001), (tree, 1400100000)):
+        os.utime(root / oid[:2] / oid[2:], (age, age))
+    git('repack', '--cruft', '-dn')
+    git('config', 'gc.recentObjectsHook', 'echo ' + direct)
+    for cutoff in (1400005000, 1400005000, 1400006000):
+        candidate(repo, tool, 'repack', '--cruft', '-dn', f'--cruft-expiration=@{cutoff}')
+        assert cruft_members(repo) == [sorted([(child, cutoff), (direct, cutoff), (tree, 1400100000)])]
+    # Neither rescue should outlive its root at the next expiration.
+    git('config', '--unset', 'gc.recentObjectsHook')
+    candidate(repo, tool, 'repack', '--cruft', '-dn', '--cruft-expiration=@1400100001')
+    assert not cruft_members(repo)
+    assert objects(repo).isdisjoint({oid.encode() for oid in (child, direct, tree)})
+
+
+def check_cruft_limit(repo, tool, case):
+    git = repo.setup
+    mode = case.removeprefix('cruft-limit-')
+    root = repo.root / '.git/objects'
+    packs = root / 'pack'
+    unit = 1 << 20
+    for name in ('left', 'right'):
+        size = 64 if mode == 'only' else unit // 2
+        repo.write(name, hashlib.shake_256(name.encode()).digest(size))
+    git('add', '.')
+    git('commit', '-qm', 'reachable')
+    live = objects(repo)
+    ages = {}
+    for i in range(0 if mode == 'live' else 4):
+        size = unit + 1 if mode == 'singleton' and i == 0 else 360000
+        data = hashlib.shake_256(bytes([i])).digest(size)
+        oid = git('hash-object', '-w', '--stdin', data=data).strip().decode()
+        ages[oid] = age = 1400000000 + i * 10000
+        os.utime(root / oid[:2] / oid[2:], (age, age))
+    if mode in ('packed', 'expiry', 'combine', 'retained', 'midx', 'rewrite', 'closure'):
+        git('repack', '--cruft', '-dn')
+        assert cruft_members(repo) == [sorted(ages.items())]
+    if mode == 'retained':
+        table, = packs.glob('*.mtimes')
+        retained = {p: (p.stat().st_ino, p.read_bytes()) for p in packs.glob(table.stem + '.*')}
+    if mode in ('closure', 'tiny'):
+        if mode == 'closure':
+            old = min(ages, key=ages.get)
+            oid = git('mktree', data=f'100644 blob {old}\told\n'.encode()).strip().decode()
+        else:
+            oid = git('hash-object', '-w', '--stdin', data=b'recent').strip().decode()
+        ages[oid] = 1400100000
+        os.utime(root / oid[:2] / oid[2:], (ages[oid], ages[oid]))
+    args = ['repack', '--cruft', '-dn']
+    primary = secondary = unit
+    if mode in ('config', 'config-override', 'config-zero'):
+        git('config', 'pack.packSizeLimit', '1m')
+        if mode == 'config-override':
+            args.append('--max-pack-size=2m')
+            primary = secondary = 2 * unit
+        elif mode == 'config-zero':
+            args.append('--max-pack-size=0')
+    elif mode == 'smaller':
+        args += ['--max-cruft-size=1m', '--max-pack-size=2m']
+        primary = 2 * unit
+    else:
+        args.append('--max-pack-size=1m')
+    if mode == 'larger':
+        args.append('--max-cruft-size=2m')
+        secondary = 2 * unit
+    elif mode == 'zero':
+        args.append('--max-cruft-size=0')
+    elif mode == 'expiry':
+        args.append('--cruft-expiration=@1400005000')
+        ages = {oid: age for oid, age in ages.items() if age >= 1400005000}
+    elif mode in ('closure', 'hook'):
+        args.append('--cruft-expiration=@1400005000')
+        oldest = min(ages, key=ages.get)
+        if mode == 'hook':
+            git('config', 'gc.recentObjectsHook', 'echo ' + oldest)
+        ages[oldest] = 1400005000
+    elif mode == 'tiny':
+        args.append('--cruft-expiration=@1399999999')
+    elif mode == 'retained':
+        args.append('--combine-cruft-below-size=1m')
+    elif mode == 'combine':
+        args.append('--combine-cruft-below-size=2m')
+    elif mode == 'midx':
+        args.append('--write-midx')
+    elif mode == 'rewrite':
+        args += ['-F', '--window=0']
+    for _ in range(2 if mode in ('packed', 'expiry', 'both') else 1):
+        code, out, err = repo.call(tool, args)
+        assert (code, out) == (0, b''), (case, code, out, err)
+        groups = cruft_members(repo)
+        assert sorted(row for group in groups for row in group) == sorted(ages.items()), (case, groups)
+        if mode == 'retained':
+            assert all((p.stat().st_ino, p.read_bytes()) == stamp for p, stamp in retained.items())
+            assert len(groups) == 1
+        elif secondary > unit or not ages:
+            assert len(groups) == int(bool(ages))
+        else:
+            assert len(groups) > 1
+        ordinary = []
+        indexes = sorted(packs.glob('*.idx'))
+        assert set(packs.glob('*.pack')) == {p.with_suffix('.pack') for p in indexes}
+        for idx in indexes:
+            cruft = idx.with_suffix('.mtimes').exists()
+            size = idx.with_suffix('.pack').stat().st_size
+            ids = [line.split()[1] for line in git('show-index', data=idx.read_bytes()).splitlines()]
+            if mode != 'retained' or idx not in retained:
+                assert size <= (secondary if cruft else primary) or (mode == 'singleton' and cruft and len(ids) == 1)
+            if not cruft:
+                git('verify-pack', str(idx))
+                ordinary.append(ids)
+        assert sorted(oid for group in ordinary for oid in group) == sorted(live)
+        assert (len(ordinary) > 1) == (primary == unit and mode != 'only')
+        assert objects(repo) == live | {oid.encode() for oid in ages}
+        assert not any(p.name.startswith(('.', 'tmp')) or p.suffix in ('.keep', '.lock') for p in packs.iterdir())
+        if mode == 'midx':
+            git('multi-pack-index', 'verify')
+
+
 def check_cruft_split(repo, tool):
     ages = {}
     for i in range(3):
@@ -7859,6 +7982,26 @@ def main():
                   'layer-group-errors',
                   'group-bitmap',
                   'cruft-options',
+                  'cruft-rescue',
+                  'cruft-limit-both',
+                  'cruft-limit-only',
+                  'cruft-limit-live',
+                  'cruft-limit-packed',
+                  'cruft-limit-config',
+                  'cruft-limit-config-override',
+                  'cruft-limit-config-zero',
+                  'cruft-limit-smaller',
+                  'cruft-limit-larger',
+                  'cruft-limit-zero',
+                  'cruft-limit-singleton',
+                  'cruft-limit-rewrite',
+                  'cruft-limit-expiry',
+                  'cruft-limit-combine',
+                  'cruft-limit-retained',
+                  'cruft-limit-closure',
+                  'cruft-limit-hook',
+                  'cruft-limit-tiny',
+                  'cruft-limit-midx',
                   'cruft-split',
                   'cruft-refresh',
                   'repack-hook',
@@ -8059,6 +8202,10 @@ def main():
                 check_layer_groups(repo, args.fori.resolve(), case)
             elif case == 'group-bitmap':
                 check_group_bitmap(repo, args.fori.resolve())
+            elif case == 'cruft-rescue':
+                check_cruft_rescue(repo, args.fori.resolve())
+            elif case.startswith('cruft-limit-'):
+                check_cruft_limit(repo, args.fori.resolve(), case)
             elif case == 'cruft-split':
                 check_cruft_split(repo, args.fori.resolve())
             elif case == 'cruft-options':

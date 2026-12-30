@@ -287,10 +287,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             opts.pack_limit = Some(pack_limit(configured));
         }
     }
+    if cruft && opts.cruft_limit == 0 {
+        opts.cruft_limit = opts.pack_limit.unwrap_or_default();
+    }
     if opts.pack_limit.unwrap_or_default() != 0
         && !dropping
         && external.is_none()
-        && (incremental || geometry.is_some() || cruft || crate::fsck::has_promisor(ctx)?)
+        && (incremental || geometry.is_some() || crate::fsck::has_promisor(ctx)?)
     {
         return Err(Error::unsupported("pack size limit with special repack layout"));
     }
@@ -1536,6 +1539,25 @@ fn apply<H: HashKind>(
     let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
     let options = receive_options(ctx)?;
     let limit = opts.pack_limit.unwrap_or_default();
+    let tuning = opts.cruft_pack.as_ref().unwrap_or(&opts.pack);
+    let mut pending = Vec::new();
+    if let Some(cruft) = plan.cruft.filter(|c| !c.ids.is_empty()) {
+        // Bound both groups before linking the primary. Keep the existing
+        // streaming splitter for standalone --max-cruft-size and GC.
+        if limit == 0 {
+            pending.push(cruft);
+        } else {
+            let parts = store.cruft_parts(&cruft.ids, tuning, (&sources, plan.blobs.as_ref()), opts.cruft_limit)?;
+            let mut start = 0;
+            for ids in parts {
+                let mut part = cruft.part(start, ids.len())?;
+                part.ids.extend_from_slice(ids);
+                pending.push(part);
+                start += ids.len();
+            }
+            pending.reverse();
+        }
+    }
     // The complement is computed against the entire primary selection, not
     // against each split part. Check its pin budget before the first link.
     let mut filtered_parts = match (&plan.filtered, &opts.filter_to) {
@@ -1613,7 +1635,6 @@ fn apply<H: HashKind>(
         }
     }
     let mut cruft_packs = Vec::new();
-    let mut pending = plan.cruft.into_iter().filter(|c| !c.ids.is_empty()).collect::<Vec<_>>();
     let mut age_sources = HashMap::new();
     if !pending.is_empty() {
         for old in &plan.old {
@@ -1643,8 +1664,10 @@ fn apply<H: HashKind>(
                 },
             )
         };
-        let tuning = opts.cruft_pack.as_ref().unwrap_or(&opts.pack);
         let Some(mut result) = install(tuning)? else {
+            if limit != 0 {
+                return Err(Error::invalid("cruft pack exceeded planned size"));
+            }
             cruft.ids.sort_unstable();
             pending.push(cruft.split()?);
             pending.push(cruft);

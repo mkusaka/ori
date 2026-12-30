@@ -62,7 +62,7 @@ impl<H: HashKind> ObjectStore<H> {
             return Err(invalid());
         }
         let (left, right) = ids.split_at(ids.len() / 2);
-        self.bounded_parts(vec![right, left], pack, Some(prior), limit)
+        self.bounded_parts(vec![right, left], pack, Some(super::Input::Indexed(prior, None)), limit)
     }
 
     /// Plan the filtered complement before installing a split primary. A
@@ -75,14 +75,27 @@ impl<H: HashKind> ObjectStore<H> {
         prior: Option<&[&PackIndex<H>]>,
         limit: u64,
     ) -> Result<Vec<&'a [Id<H>]>> {
-        self.bounded_parts(vec![ids], pack, prior, limit)
+        let input = prior.map(|indexes| super::Input::Indexed(indexes, None));
+        self.bounded_parts(vec![ids], pack, input, limit)
+    }
+
+    /// Measure with the same verified recent leaves as the cruft installer.
+    pub fn cruft_parts<'a>(
+        &self,
+        ids: &'a [Id<H>],
+        pack: &PackOptions,
+        sources: (&[&PackIndex<H>], Option<&super::RepackBlobs<H>>),
+        limit: u64,
+    ) -> Result<Vec<&'a [Id<H>]>> {
+        let input = super::Input::Indexed(sources.0, sources.1);
+        self.bounded_parts(vec![ids], pack, Some(input), limit)
     }
 
     fn bounded_parts<'a>(
         &self,
         mut pending: Vec<&'a [Id<H>]>,
         pack: &PackOptions,
-        prior: Option<&[&PackIndex<H>]>,
+        input: Option<super::Input<'_, H>>,
         limit: u64,
     ) -> Result<Vec<&'a [Id<H>]>> {
         const MAX_PARTS: usize = 16;
@@ -90,7 +103,6 @@ impl<H: HashKind> ObjectStore<H> {
         while let Some(batch) = pending.pop() {
             // Re-encode independently: a delta may lose its base at a cut.
             if limit != 0 && batch.len() > 1 {
-                let input = prior.map(|indexes| super::Input::Indexed(indexes, None));
                 let result = self.pack_ids(batch, &[], &Default::default(), pack, std::io::sink(), input)?;
                 if result.bytes > limit {
                     if parts.len() + pending.len() + 2 > MAX_PARTS {

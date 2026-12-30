@@ -1777,6 +1777,70 @@ def cruft_index_last(r):
     check(r.git('cat-file blob ' + oid) == b'cruft', 'lost cruft object')
 
 
+@case('cruft-limit-source')
+@case('cruft-limit-output')
+def cruft_limit_peer(r):
+    ages = {}
+    for i in range(2):
+        data = hashlib.shake_256(bytes([i])).digest(1 << 19)
+        oid = r.git('hash-object -w --stdin', data).decode()
+        ages[oid] = 1500000000 + i
+        os.utime(r.dot / 'objects' / oid[:2] / oid[2:], (ages[oid],) * 2)
+        (r.root / f'live{i}').write_bytes(hashlib.shake_256(b'live' + bytes([i])).digest(1 << 19))
+    r.git('add live0 live1')
+    r.git('commit -qm live')
+    r.git('repack --cruft -dn')
+    donor, = r.packs.glob('*.mtimes')
+    sources = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir() if p != donor}
+    live = r.git('rev-list --objects --no-object-names HEAD').splitlines()
+    source_edit = r.name == 'cruft-limit-source'
+    cmd = 'repack --cruft -dn --max-pack-size=1m'
+    if r.exe == GIT:
+        r.overlap(cmd, 'after-rename .mtimes', 'branch peer', pause_candidate=True)
+    else:
+        first = []
+        replacement = r.base / 'peer.mtimes'
+
+        def inspect():
+            table, = set(r.packs.glob('*.mtimes')) - {donor}
+            check(not table.with_suffix('.idx').exists(), 'early split index')
+            first.append(table)
+
+        def replace():
+            check(first[0].with_suffix('.idx').exists(), 'first split not installed')
+            check(first[0].with_suffix('.keep').exists(), 'first split not protected')
+            target = donor if source_edit else first[0]
+            replacement.write_bytes(target.read_bytes())
+            os.link(replacement, r.base / 'witness')
+            replacement.replace(target)
+            r.refusal = r.snapshot()
+
+        r.overlap(cmd, 'after-link .mtimes', 'branch peer', pause_candidate=True, receipt=inspect,
+                  next_gate=('.mtimes', replace), success=(source_edit, True), expected_status=0 if source_edit else 128)
+        target = donor if source_edit else first[0]
+        check(target.samefile(r.base / 'witness'), 'lost peer table')
+        # A changed source skips just that retirement. A changed replacement
+        # breaks the proof for every donor, including the ordinary one.
+        for p, old in sources.items():
+            if source_edit and p.stem != donor.stem:
+                check(not p.exists(), 'ordinary source not retired')
+            else:
+                check((p.stat().st_ino, p.read_bytes()) == old, 'retired disputed source')
+        if source_edit:
+            plain = [p for p in r.packs.glob('*.idx') if not p.with_suffix('.mtimes').exists()]
+            rows = [row.split()[1] for p in plain for row in r.git('show-index', p.read_bytes()).splitlines()]
+            check(len(plain) > 1 and sorted(rows) == sorted(live), 'wrong ordinary replacement')
+        check(not list(r.packs.glob('*.keep')), 'leaked split pin')
+        r.git('fsck --strict --full')
+        r.run(cmd, exe=r.exe).check_returncode()
+    tables = list(r.packs.glob('*.mtimes'))
+    check(len(tables) == 2, 'missing split tables')
+    for table in tables:
+        oid = r.git(['verify-pack', '-v', table.with_suffix('.idx')]).split()[0].decode()
+        check(ages.pop(oid) == int.from_bytes(table.read_bytes()[12:16], 'big'), 'wrong split age')
+    check(not ages, 'lost cruft object')
+
+
 @case('gc-cruft-size')
 @case('gc-cruft-config')
 @case('cruft-size')
