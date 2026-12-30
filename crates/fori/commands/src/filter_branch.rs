@@ -415,20 +415,26 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         }
     }
     let mut obsolete = Vec::new();
-    ranges::ref_pages(&*refs, b"refs/original/", |page| {
-        for row in page.rows() {
-            if !filter.force {
-                return Err(Error::invalid(
-                    "Cannot create a new backup.\nA previous backup already exists in refs/original/\nForce overwriting the backup with -f",
-                ));
+    if filter.force {
+        ranges::ref_pages(&*refs, b"refs/original/", |page| {
+            for row in page.rows() {
+                if row.symbolic.is_some() {
+                    return Err(Error::refused("filter-branch: symbolic backup"));
+                }
+                obsolete.push((row.name.to_vec(), row.id));
             }
-            if row.symbolic.is_some() {
-                return Err(Error::refused("filter-branch: symbolic backup"));
-            }
-            obsolete.push((row.name.to_vec(), row.id));
+            Ok(())
+        })?;
+    } else {
+        let mut page = fori_refs::RefPage::default();
+        refs.read_batch(fori_refs::Query::Prefix { prefix: b"refs/original/", after: None }, &mut page)?;
+        if page.rows().next().is_some() || page.broken().next().is_some() {
+            eprintln!(
+                "Cannot create a new backup.\nA previous backup already exists in refs/original/\nForce overwriting the backup with -f"
+            );
+            return Ok(ExitStatus::Failure);
         }
-        Ok(())
-    })?;
+    }
     ranges::ref_pages(&*refs, b"refs/replace/", |page| {
         if !filter.all && page.rows().next().is_some() {
             Err(Error::refused("filter-branch with refs/replace"))
@@ -730,13 +736,21 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         for edit in removals {
             publish(std::slice::from_ref(edit))?;
         }
+        let (dir, common) = ctx.repo.layout.ref_dirs();
         for (branch, backup, old) in rewrites {
-            if !hooked && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
-                // Files publish in edit order after preparing both CAS checks.
-                publish(&[backup, branch])?;
-                continue;
+            if !hooked {
+                if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+                    // Files publish in edit order after preparing both CAS checks.
+                    publish(&[backup, branch])?;
+                    continue;
+                }
+                if dir == common {
+                    // Keep Git's two update indices, but expose them in one manifest.
+                    refs::rewrite_with_backup(ctx, branch, backup, &actor)?;
+                    continue;
+                }
             }
-            // Hooks and reftable update indices observe two separate transactions.
+            // Hooks and linked stacks still require separate transactions.
             // Save the original before either can become visible, even on a kill.
             if refs.read(backup.name)?.is_some() {
                 return Err(Error::invalid("filter-branch backup already exists"));

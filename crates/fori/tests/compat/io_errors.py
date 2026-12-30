@@ -370,20 +370,36 @@ def check_retry_tables():
             continue
         raise RuntimeError(('accepted incomplete compaction trace', missing))
 
-    trace = []
-    for n, (low, high) in enumerate(((6, 6), (1, 6), (7, 7)), 1):
-        trace.extend([('write', n, root+'tmp'), ('link', n, f'{root}0x{low:012x}-0x{high:012x}-#.ref'),
-                      ('rename', n, root+'tables.list')])
-    trace.append(('close', 1, root+'tables.list.lock'))
+    tmp, lock = root+'tmp', root+'tables.list.lock'
+    def table(a, b):
+        return f'{root}0x{a:012x}-0x{b:012x}-#.ref'
+    trace = [('write', n, tmp if n <= 2 else lock) for n in range(1, 8)]
+    trace += [('close', 1, lock), ('close', 1, tmp), ('link', 1, table(6, 6)),
+              ('close', 2, tmp), ('link', 2, table(7, 7)), ('rename', 1, root+'tables.list'),
+              ('close', 1, table(6, 6)+'.lock'), ('close', 1, table(5, 5)+'.lock'),
+              ('close', 1, table(1, 4)+'.lock'), ('close', 7, lock), ('write', 8, tmp)]
+    trace += [('write', n, lock) for n in range(9, 13)]
+    trace += [('close', 8, lock), ('close', 3, tmp), ('link', 3, table(1, 6)),
+              ('rename', 2, root+'tables.list'), ('close', 10, lock)]
     phases = rt.filter_phases(trace)
-    if [phases[event] for event in trace[::3]] != ['rewrite', 'compact', 'backup', 'guard']:
-        raise RuntimeError('confused filter rewrite with backup')
-    for missing in trace:
+    if list(phases.values()) != ['rewrite']*13 + ['compact']*13 + ['guard']:
+        raise RuntimeError('confused paired filter publication with compaction')
+    for changed in ([], [rt.LIST]):
+        for git in (None, (128, None), (128, ('retry', 1)), (0, None)):
+            try:
+                compare(128, ('filter refusal', 1, changed), None, git, Counter())
+            except RuntimeError:
+                continue
+            raise RuntimeError('accepted a refused paired filter retry')
+    invalid = [trace[:i]+trace[i+1:] for i in range(len(trace))]
+    invalid += [trace[:11]+[trace[12], trace[11]]+trace[13:], trace+[trace[-1]],
+                trace[:7]+[('rename', 3, root+'tables.list')]+trace[7:]]
+    for bad in invalid:
         try:
-            rt.filter_phases([e for e in trace if e != missing])
+            rt.filter_phases(bad)
         except RuntimeError:
             continue
-        raise RuntimeError(('accepted incomplete filter trace', missing))
+        raise RuntimeError(('accepted incomplete or split filter trace', bad))
 
     header = {'version': 1, 'width': 20}
     zero, tip, start, midpoint = (c * 40 for c in '0123')
@@ -771,6 +787,10 @@ def purposes(events, writer=None):
 
 
 def compare(code, retry_error, peer, git, counts):
+    if retry_error and retry_error[0] == 'filter refusal':
+        _, status, changed = retry_error
+        reason = 'retry differs from uninterrupted run' if changed else 'filter retry refused after publication'
+        raise RuntimeError((reason, changed, 'backup refusal', status, 'Git site', peer, git))
     if git is None:
         if not code:
             raise RuntimeError('success without matching Git site')

@@ -642,16 +642,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 from full_volume import run_full
                 p = run_full(base, r.root, args, env, data)
             else:
-                again = None
-                if full and filter_phase in ('compact', 'backup'):
-                    again = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()/'backup-failed'
-                    env['OV_IO_AGAIN'] = str(again)
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
                 if staged_mail:
                     import mail_faults
                     mail_faults.before_retry(r.root, writer, io_site, p)
-                if again and not again.is_dir():
-                    raise RuntimeError(('missed persistent filter backup failure', io_site))
             if absorb:
                 if (not p.returncode or not os.path.samestat(embedded[0], admin.lstat())
                         or not os.path.samestat(embedded[1], config.lstat()) or config.read_bytes() != embedded[2]
@@ -810,8 +804,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if branch and phase == 'before':
                     writers.unpublished(r, writer, p, branch, raw, tip, baseline)
                 if filter_phase and phase == 'before':
-                    retry_tables.check_filter(r, initial_stack, baseline, opts.kind.split('-')[0], p, io_site,
-                                              filter_phase, full, events)
+                    filter_image = retry_tables.check_filter(r, initial_stack, baseline, opts.kind.split('-')[0],
+                                                             p, io_site, filter_phase, events)
                 if compacting and phase == 'before':
                     retry_tables.check_final(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
                                              p, io_site, tip, original_index)
@@ -956,6 +950,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError('retry did not publish download')
                 if io and publication:
                     writers.check_listed_tables(r)
+                if filter_phase and retry_error:
+                    retry_error = retry_tables.check_filter_refusal(r, filter_image, baseline, opts.kind.split('-')[0], retry)
                 if baseline is not None and not retry_error:
                     if writer in writers.STASH_PUSH + ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
                         writers.check_listed_tables(r)
