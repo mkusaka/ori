@@ -1,4 +1,4 @@
-//! F38: split index extension forwarding.
+//! F38/F95: split index extension forwarding and reparse.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/dispatch.rs"]
 mod dispatch;
@@ -6,6 +6,9 @@ mod dispatch;
 mod extension;
 #[path = "../../crates/fori/index/src/split/forward.rs"]
 mod forward;
+#[path = "../../crates/fori/index/src/metadata.rs"]
+mod metadata;
+mod reparsed;
 #[path = "../../crates/fori/index/src/sections.rs"]
 mod sections;
 use dispatch::{Extension, same};

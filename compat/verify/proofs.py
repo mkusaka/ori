@@ -136,6 +136,7 @@ SPLIT_WALK = "crates/fori/index/src/split/walk.rs"
 SPLIT_DELTA = "crates/fori/index/src/split/delta.rs"
 INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
+REPARSED = "compat/verify/reparsed.rs"
 INDEX_ADDITIONS = "crates/fori/index/src/split/additions.rs"
 SURVIVORS = "compat/verify/survivors.rs"
 SPLIT_ORIGINS = "compat/verify/origins.rs"
@@ -1018,6 +1019,18 @@ PROOFS = [
         ("copy", INDEX_FORWARD, "out.extend_from_slice", "out.clear(); out.extend_from_slice", "invariant not satisfied at end of loop body"),
         ("copy", INDEX_FORWARD, "i += 1;", "return Some(());", "postcondition not satisfied"),
         ("copy", INDEX_FORWARD, "    Some(())\n}", "    None\n}", "postcondition not satisfied"),
+        ("copy", INDEX_FORWARD, "checked_sub(8)", "checked_sub(4)", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, "if EXPAND => ()", "if true => ()", "invariant not satisfied at end of loop body"),
+        ("read", INDEX_SECTIONS, "header[3]];", "header[2]];", "assertion failed"),
+        ("read", INDEX_SECTIONS, "+ header[7] as u32;", "+ header[6] as u32;", "assertion failed"),
+        ("record", INDEX_DISPATCH, "| [b'R', b'E', b'U', b'C']", "", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "rows.push(Extension { tag, payload })", "rows.push(Extension { tag, payload: payload.end..payload.end })", "postcondition not satisfied"),
+        ("first", INDEX_DISPATCH, " & (row.tag[1] == tag[1])", "", "postcondition not satisfied"),
+        ("get", INDEX_METADATA, "ext.payload.start..ext.payload.end", "ext.payload.start..ext.payload.start", "postcondition not satisfied"),
+        ("check", REPARSED, "copy::<EXPAND>", "copy::<false>", "assertion failed"),
+        ("check", REPARSED, "sections::read(&out[start..], body)", "sections::read(&out, body)", "assertion failed"),
+        ("compare", REPARSED, "metadata::get(out, decoded, tag)", "metadata::get(source, decoded, tag)", "assertion failed"),
+        ("compare", REPARSED, "metadata::get(out, decoded, tag)", "metadata::get(out, rows, tag)", "assertion failed"),
     ]),
     ("F39", "verus", "compat/verify/fori_policy.rs", set(), [
         ("plain", INDEX_POLICY, "!linked && !sparse()", "!sparse() && !linked", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),

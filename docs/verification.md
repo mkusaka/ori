@@ -2381,6 +2381,29 @@ hash algorithm, row or extension reparse, or how the caller selects the
 source interval, replacement counts and merged input stream. As in F93,
 allocation is assumed to succeed.
 
+### F95 — reparse forwarded split-index extensions (F38 root)
+
+`compat/verify/reparsed.rs` checks the extension reparse left open in F94.
+It calls production `sections::read`, `split/forward.rs::copy` and
+`sections::read` again, starting at the end of an arbitrary destination
+prefix. A successfully parsed source interval suffices. Bounds alone would
+not: each recorded range must actually follow a header carrying its tag
+and the exact payload length. `headers` derives that from F36's parser.
+
+For either forwarding mode, `replay` proves that parsing the copied suffix
+succeeds and returns exactly the ordered tag and payload pairs retained by
+F38. This includes zero-length payloads and repeated tags. The destination
+ranges refer to the new buffer, not the old absolute offsets. F35 already
+skips unknown optional extensions. Both modes discard `IEOT` and `EOIE`;
+only expansion also drops `link`. The proof covers the copied suffix, not
+any fresh `link` the split writer puts in the destination prefix.
+
+For every queried tag, production `metadata::get` on the reparsed records
+returns the original first payload by value, or absence for a dropped tag.
+This assumes successful allocation and the supplied extension boundaries.
+It does not locate those boundaries by decoding rows, validate extension
+contents, or check the checksum or enclosing split-index callbacks.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

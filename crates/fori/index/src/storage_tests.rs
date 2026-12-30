@@ -890,7 +890,7 @@ fn split_round_trip_preserves_extension_bytes_but_not_old_offsets() -> Result<()
         let last = b"REUC\0\0\0\0TREE\0\0\0\x04EOIE";
         let mut wire = b"IEOT\0\0\0\x01!".to_vec();
         wire.extend_from_slice(first);
-        wire.extend_from_slice(b"EOIE\0\0\0\x01?");
+        wire.extend_from_slice(b"EOIE\0\0\0\x01?TEST\0\0\0\x04TREE");
         wire.extend_from_slice(last);
         let index = parse::<H>(&wire)?;
         let split = index.split_write(None, 100)?;
@@ -906,6 +906,19 @@ fn split_round_trip_preserves_extension_bytes_but_not_old_offsets() -> Result<()
         let expanded = delta.expand_split(&base)?;
         expanded.verify_checksum()?;
         assert_eq!(expanded.as_bytes(), parse::<H>(&expected)?.as_bytes());
+        // The same three payloads move twice. The first TREE must still win.
+        for (image, offset) in [(&delta, delta.extensions[0].payload.end), (&expanded, 12)] {
+            let rows = &image.extensions[image.extensions.len() - 3..];
+            assert_eq!(rows[0].payload, offset + 8..offset + 12);
+            assert_eq!(rows[1].payload, offset + 20..offset + 20);
+            assert_eq!(rows[2].payload, offset + 28..offset + 32);
+            assert_eq!(image.extension(b"TREE"), Some(b"link".as_slice()));
+            assert_eq!(image.extension(b"REUC"), Some(b"".as_slice()));
+            assert_eq!(image.extension(b"TEST"), None);
+            assert_eq!(image.extension(b"IEOT"), None);
+            assert_eq!(image.extension(b"EOIE"), None);
+        }
+        assert_eq!(expanded.shared_id()?, None);
         Ok(())
     }
     check::<Sha1>()?;
