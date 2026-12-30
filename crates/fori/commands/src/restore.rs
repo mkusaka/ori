@@ -231,6 +231,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     };
     let mut selection = Selection::default();
     let mut input = crate::reset::PathInput::default();
+    let mut list_option = false;
     let mut args_has_separator = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -242,6 +243,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 break;
             }
             raw if let Some(flag) = crate::reset::path_input(raw) => {
+                list_option = true;
                 if let Some(status) = input.option(ctx, flag, || args.next().map(|a| a.as_bytes()))? {
                     return Ok(status);
                 }
@@ -323,13 +325,10 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     if opts.merge {
         opts.stage = 2;
     }
-    // Resolve the previous checkout before waiting for a list on stdin. A later
-    // HEAD log entry must not redirect a path update to another tree.
-    if checkout
-        && opts.paths.is_empty()
-        && let Some(name) = opts.source.filter(|s| s.starts_with(b"@{-"))
-    {
-        let kind = if args_has_separator { Source::Checkout } else { Source::BeforeList };
+    // A list reader can block while a peer moves the source or stages files.
+    // Pin only the tree now; open the index and a fresh object store afterwards.
+    if list_option && let Some(name) = opts.tree_source() {
+        let kind = if checkout && !args_has_separator { Source::BeforeList } else { opts.source_kind };
         opts.pinned_tree = Some(match ctx.repo.layout.format {
             Format::Sha1 => crate::switch::source_tree(ctx, &ctx.objects::<Sha1>()?, name, kind)?.hex(),
             Format::Sha256 => crate::switch::source_tree(ctx, &ctx.objects::<Sha256>()?, name, kind)?.hex(),
@@ -348,6 +347,12 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         return Err(Error::unsupported("branch checkout without a pathspec source"));
     }
     dispatch(ctx, opts)
+}
+
+impl Options<'_> {
+    fn tree_source(&self) -> Option<&[u8]> {
+        self.source.or_else(|| self.staged.then_some(b"HEAD".as_slice()))
+    }
 }
 
 fn dispatch(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
@@ -646,7 +651,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let policy = crate::effects::index::policy(ctx)?;
     let head = revision::head::<H>(&ctx.repo.layout)?.id;
     let objects = ctx.objects::<H>()?;
-    let from = opts.source.or_else(|| opts.staged.then_some(b"HEAD".as_slice()));
+    let from = opts.tree_source();
     let root = match opts.pinned_tree {
         Some(hex) => Some(Id::from_hex(hex.as_bytes()).ok_or_else(|| Error::invalid("invalid checkout tree"))?),
         None => from.map(|name| crate::switch::source_tree(ctx, &objects, name, opts.source_kind)).transpose()?,

@@ -9,15 +9,10 @@ from tempfile import TemporaryDirectory
 from overlap import FORI, GIT, TIMEOUT, Repo, argv, build_trace, check, require_dynamic
 
 
-def previous_list(base, trace, algorithm, table):
-    r = Repo(base, FORI, trace, table, algorithm=algorithm)
-    r.git('switch -qc prior')
-    (r.root/'one').write_bytes(b'previous version\n')
-    r.git('commit -qam previous')
-    r.git('switch -q main')
+def paused_list(r, command, peer):
     listing = r.root/'paths'
     os.mkfifo(listing)
-    cmd = argv(FORI, 'checkout - --pathspec-from-file=paths')
+    cmd = argv(FORI, command + ' --pathspec-from-file=paths')
     with subprocess.Popen(cmd, cwd=r.root, env=r.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
         try:
             deadline = time.monotonic() + TIMEOUT
@@ -30,8 +25,7 @@ def previous_list(base, trace, algorithm, table):
                         raise
                     time.sleep(.003)
             with os.fdopen(writer, 'wb') as stream:
-                r.git(['reflog', 'write', 'HEAD', r.b, r.b, 'checkout: moving from main to main'])
-                check(r.oid('@{-1}') == r.b, 'peer did not change previous checkout')
+                peer()
                 stream.write(b'one\n')
             out, err = p.communicate(timeout=TIMEOUT)
             check(p.returncode == 0, (out, err))
@@ -39,12 +33,69 @@ def previous_list(base, trace, algorithm, table):
             if p.poll() is None:
                 p.kill()
             listing.unlink()
+
+
+def previous_list(base, trace, algorithm, table):
+    r = Repo(base, FORI, trace, table, algorithm=algorithm)
+    r.git('switch -qc prior')
+    (r.root/'one').write_bytes(b'previous version\n')
+    r.git('commit -qam previous')
+    r.git('switch -q main')
+
+    def move():
+        r.git(['reflog', 'write', 'HEAD', r.b, r.b, 'checkout: moving from main to main'])
+        check(r.oid('@{-1}') == r.b, 'peer did not change previous checkout')
+
+    paused_list(r, 'checkout -', move)
     check(r.oid() == r.b and r.oid('@{-1}') == r.b, 'lost peer reflog')
     check(r.oid(':one') == r.oid('prior:one') and (r.root/'one').read_bytes() == b'previous version\n',
           'reflog redirected checkout while reading paths')
     r.verify()
     check(not r.errors, r.errors)
     print('previous checkout list', algorithm, 'PASS pinned source')
+
+
+def source_lists(base, trace, algorithm, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm=algorithm)
+    seed.git('switch -qc prior')
+    (seed.root/'one').write_bytes(b'previous version\n')
+    seed.git('commit -qam previous')
+    seed.git('switch -q main')
+    seed.git('tag -m marked marked prior')
+    seed.git('tag tree prior^{tree}')
+    cases = [('checkout prior', 'refs/heads/prior', 'both'),
+             ('checkout marked', 'refs/tags/marked', 'both'),
+             ('checkout HEAD', 'HEAD', 'both'),
+             ('restore -s tree', 'refs/tags/tree', 'work'),
+             ('restore -SWs prior...prior', 'refs/heads/prior', 'both'),
+             ('restore -Ss prior', 'refs/heads/prior', 'index'),
+             ('restore -S', 'HEAD', 'index'), ('restore -SW', 'HEAD', 'both')]
+    for i, (cmd, ref, target) in enumerate(cases):
+        r = Repo(base/str(i), FORI, trace, table, seed=seed)
+        one, two = r.root/'one', r.root/'two'
+        one.write_bytes(b'unsaved\n')
+        original = one.stat()
+        old = r.oid(ref)
+        new = r.oid('prior') if ref == 'HEAD' else r.b
+        expected = r.oid(ref + ':one')
+        contents = one.read_bytes() if target == 'index' else r.git('show ' + ref + ':one') + b'\n'
+        if target == 'work':
+            expected = r.oid(':one')
+
+        def move():
+            r.git(['update-ref', ref, new, old])
+            two.write_bytes(b'peer stage\n')
+            r.git('add two')
+            check(old != new and r.oid(ref) == new and r.git('show :two') == b'peer stage', cmd)
+
+        paused_list(r, cmd, move)
+        check(r.oid(ref) == new and r.oid(':one') == expected and one.read_bytes() == contents, cmd)
+        if target == 'index':
+            check(os.path.samestat(one.stat(), original), cmd)
+        check(two.read_bytes() == b'peer stage\n' and r.git('show :two') == b'peer stage', cmd)
+        r.verify()
+        check(not r.errors, r.errors)
+    print('source list', algorithm, len(cases), 'PASS pinned trees and fresh index')
 
 
 def destination(base, trace, algorithm, table, checkout_first, peer):
@@ -1269,6 +1320,7 @@ def main():
         print('Checkout preserved ignored inputs when peers withdrew exclusion rules or edited files')
         for algorithm, table in [('sha1', False), ('sha256', True)]:
             previous_list(root/f'previous-list-{algorithm}', trace, algorithm, table)
+            source_lists(root/f'source-lists-{algorithm}', trace, algorithm, table)
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
         intent_patch_peers(root/'intent-patch', trace)

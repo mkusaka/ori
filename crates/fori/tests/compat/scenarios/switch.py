@@ -1633,6 +1633,40 @@ def optional_paths(r, command, case):
         assert r.setup('show', ':' + name) == expected
 
 
+LIST_SOURCES = {
+    'branch': 'prior', 'annotated': 'marked', 'tree': 'tree', 'merge-base': 'prior...main',
+    'unknown': 'absent', 'unknown-base': 'main...absent', 'missing-parent': 'absent^0',
+    'blob': 'blob', 'separator': 'absent', 'malformed': 'absent', 'bad-list': 'prior',
+}
+
+
+def list_source(r, command, case):
+    patch_seed(r)
+    r.setup('branch', 'prior')
+    r.setup('tag', '-m', 'marked', 'marked')
+    r.setup('tag', 'tree', 'HEAD^{tree}')
+    r.setup('tag', 'blob', 'HEAD:a')
+    os.utime(r.write('a', b'current version\n'), (1577880010,) * 2)
+    r.setup('commit', '-qam', 'current')
+    path = r.write('a', b'unsaved version\n')
+    decoy = r.write('absent', b'untracked\n')
+    original, untouched = path.stat(), decoy.stat()
+    before = branch_state(r)
+    source = LIST_SOURCES[case]
+    args = [source] if command == 'checkout' else ['-SWs', source]
+    if case == 'separator':
+        args.append('--')
+    data = b'a\n"bad\\q"\n' if case in ('malformed', 'bad-list') else b'a\n'
+    yield step(command, '--pathspec-from-file=-', *args, data=data)
+    assert os.path.samestat(untouched, decoy.stat()) and decoy.read_bytes() == b'untracked\n'
+    if case in ('branch', 'annotated', 'tree', 'merge-base'):
+        assert path.read_bytes() == r.setup('show', ':a') == b'first\n'
+        assert branch_state(r)[1:] == before[1:]
+    else:
+        assert branch_state(r) == before
+        assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved version\n'
+
+
 def path_file(r, command, case):
     seed(r)
     names = ('a', 'd/b', 'd/c', 'line\nbreak', '"quoted"', '--patch', 'topic')
@@ -7993,6 +8027,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.list-{case}': lambda r, cmd=cmd, run=run: run(r, cmd)
             for cmd in ('restore', 'checkout')
             for case, run in [('conflict', list_conflict), ('sparse', list_sparse), ('literal', list_literal_option)]},
+         **{f'{cmd}.list-source-{case}': pin_replaced(lambda r, cmd=cmd, case=case: list_source(r, cmd, case))
+            for cmd in ('checkout', 'restore') for case in LIST_SOURCES},
          **{f'{cmd}.list-{case}': lambda r, cmd=cmd, case=case: path_file(r, cmd, case)
             for cmd in ('restore', 'checkout')
             for case in ('quoted', 'nul', 'subdir', 'magic', 'file', 'source', 'separator', 'repeat', 'unmatched')},

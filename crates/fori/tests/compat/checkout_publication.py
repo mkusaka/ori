@@ -12,7 +12,8 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 
 def path_inputs(base, trace, kind):
-    table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both', 'force-tree')
+    table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both',
+                     'force-tree', 'checkout-source-list')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     names = ('one', 'two')
     if kind == 'patch-names':
@@ -27,6 +28,8 @@ def path_inputs(base, trace, kind):
            'checkout-optional': 'checkout --pathspec-fi --pathspec-fr=:(optional)list --no-pathspec-fr',
            'overlay-work': 'restore --overlay --source=HEAD .', 'overlay-both': 'restore --overlay -SW .',
            'checkout-list': 'checkout --pathspec-file-nul --pathspec-from-file=-',
+           'checkout-source-list': 'checkout marked --pathspec-from-file=-',
+           'restore-source-list': 'restore -SWs marked --pathspec-from-file=-',
            'patch': 'checkout -p -- one two', 'patch-unlock': 'restore -p --source=HEAD -- one two',
            'patch-options': 'checkout -p one -U1 two',
            'patch-list': 'checkout --pathspec-fr -- -p --pathspec-from-file= -- one two',
@@ -50,6 +53,9 @@ def path_inputs(base, trace, kind):
                'patch-side': b'y\ny\n', 'patch-style': b'y\ny\n',
                'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
+    if kind.endswith('-source-list'):
+        seed.git('tag -m marked marked')
+        answers = b'two\none\n'
     if kind == 'delete':
         names = ('dir/a', 'dir/b')
         (seed.root/'dir').mkdir()
@@ -74,7 +80,7 @@ def path_inputs(base, trace, kind):
         (seed.root/extra).write_bytes(b'staged addition\n')
         seed.git(f'add -- {extra}')
         (seed.root/extra).write_bytes(b'unsaved addition\n')
-    if kind in ('patch-unlock', 'selection-both', 'force-tree'):
+    if kind in ('patch-unlock', 'selection-both', 'force-tree') or kind.endswith('-source-list'):
         for name in names:
             (seed.root/name).write_bytes(b'other staged content\n')
         seed.git('add one two')
@@ -105,7 +111,7 @@ def path_inputs(base, trace, kind):
     if kind != 'delete':
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', names[0]), ('close', names[1])])
-    if kind in ('selection-both', 'force-tree'):
+    if kind in ('selection-both', 'force-tree') or kind.endswith('-source-list'):
         check([control.git('show :' + name) for name in names] == [b'one', b'two'], cmd)
     if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names', 'patch-list', 'patch-selection',
                 'patch-side', 'patch-style'):
@@ -812,6 +818,30 @@ def optional_list_preflight(base, trace, table):
         check(snapshot() == before and one.read_bytes() == b'local edits\n' and one.samefile(two), cmd)
         writers.check_locks(r)
     r.git('fsck --strict')
+
+
+def source_list_preflight(base, trace, table):
+    r = Repo(base, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    r.git('tag blob HEAD:one')
+    one = r.root/'one'
+    one.write_bytes(b'unsaved\n')
+    original = one.stat()
+    before = (r.dot/'index').read_bytes(), r.git('show-ref'), r.oid()
+    source = base/'input'
+    source.write_bytes(b'"bad\\q"\n')
+    commands = ('checkout absent', 'checkout absent --', 'checkout HEAD...absent', 'checkout blob',
+                'restore -s absent', 'restore -SWs absent', 'restore -s HEAD...absent', 'restore -s blob')
+    for cmd in commands:
+        args = cmd.split()
+        args.insert(1, '--pathspec-from-file=-')
+        with source.open('rb', buffering=0) as stream:
+            p = subprocess.run(argv(FORI, args), cwd=r.root, env=r.env, stdin=stream, capture_output=True)
+            check(p.returncode == 128 and not p.stdout and p.stderr and stream.tell() == 0, (cmd, p, stream.tell()))
+        check(before == ((r.dot/'index').read_bytes(), r.git('show-ref'), r.oid()), cmd)
+        check(os.path.samestat(original, one.stat()) and one.read_bytes() == b'unsaved\n', cmd)
+        writers.check_locks(r)
+    r.git('fsck --strict')
+    print('source list preflight', table, len(commands), 'PASS unread input')
 
 
 def path_list_preflight(base, trace):
@@ -2936,6 +2966,8 @@ if __name__ == '__main__':
             optional_list_preflight(root/f'optional-list-{table}', trace, table)
         path_list_preflight(root/'path-list-preflight', trace)
         for table in (False, True):
+            source_list_preflight(root/f'source-list-{table}', trace, table)
+        for table in (False, True):
             restore_selection_preflight(root/f'restore-selection-{table}', trace, table)
             patch_list_preflight(root/f'patch-list-{table}', trace, table)
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
@@ -2960,7 +2992,8 @@ if __name__ == '__main__':
         overlay_preflight(root/'overlay-preflight', trace)
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
                      'restore-optional', 'checkout-optional',
-                     'selection-both', 'force-path', 'force-tree', 'patch-selection', 'patch-side', 'patch-style',
+                     'selection-both', 'force-path', 'force-tree', 'checkout-source-list', 'restore-source-list',
+                     'patch-selection', 'patch-side', 'patch-style',
                      'overlay-work', 'overlay-both', 'patch-unlock',
                      'patch-options', 'patch-list', 'patch-manual', 'patch-binary',
                      'patch-names'):

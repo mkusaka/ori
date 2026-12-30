@@ -695,22 +695,24 @@ pub(super) fn source_tree<H: HashKind>(
     name: &[u8],
     source: Source,
 ) -> Result<Id<H>> {
+    let missing = || {
+        let label = String::from_utf8_lossy(name);
+        match source {
+            Source::Checkout => Error::invalid(format!("invalid reference: {label}")),
+            Source::Restore => Error::invalid(format!("could not resolve '{label}'")),
+            Source::BeforeList => {
+                Error::invalid("'--pathspec-from-file' and pathspec arguments cannot be used together")
+            }
+        }
+    };
+    let explain = |e| if revision::is_missing(&e) { missing() } else { e };
     if matches!(name, b"HEAD" | b"@") {
-        return revision::tree(objects, revision::strict_in(ctx, b"HEAD", objects)?.id, &mut Vec::new());
+        let head = revision::strict_in(ctx, b"HEAD", objects).map_err(explain)?;
+        return revision::tree(objects, head.id, &mut Vec::new());
     }
     let id = if !name.contains(&b':') && name.windows(3).any(|w| w == b"...") {
-        checkout_base(ctx, objects, name)?
+        checkout_base(ctx, objects, name)
     } else {
-        let missing = || {
-            let label = String::from_utf8_lossy(name);
-            match source {
-                Source::Checkout => Error::invalid(format!("invalid reference: {label}")),
-                Source::Restore => Error::invalid(format!("could not resolve '{label}'")),
-                Source::BeforeList => {
-                    Error::invalid("'--pathspec-from-file' and pathspec arguments cannot be used together")
-                }
-            }
-        };
         let prior;
         let start = if let Some(index) = crate::branch::previous_index(name) {
             prior = previous_at(&*refs::store::<H>(ctx)?, index)?.ok_or_else(missing)?;
@@ -718,11 +720,9 @@ pub(super) fn source_tree<H: HashKind>(
         } else {
             name
         };
-        match named_source(ctx, objects, start, name, false) {
-            Err(e) if name.starts_with(b"@{-") && revision::is_missing(&e) => return Err(missing()),
-            result => result?.id,
-        }
-    };
+        named_source(ctx, objects, start, name, false).map(|rev| rev.id)
+    }
+    .map_err(explain)?;
     let mut scratch = Vec::new();
     let (peeled, kind) = fori_history::peel(objects, id, fori_history::Peel::Tags, &mut scratch)?;
     match kind {
