@@ -45,13 +45,14 @@ enum Access {
     #[default]
     Strict,
     Replay,
+    Quiet,
     Display,
 }
 
 impl Access {
     fn refs<H: HashKind>(self, ctx: &Context<'_>) -> Result<Box<dyn RefStore<H>>> {
         match self {
-            Self::Strict | Self::Replay => revision::refs(&ctx.repo.layout),
+            Self::Strict | Self::Replay | Self::Quiet => revision::refs(&ctx.repo.layout),
             Self::Display => revision::display_refs(&ctx.repo.layout),
         }
     }
@@ -294,37 +295,57 @@ pub(super) fn parent_range(arg: &[u8]) -> Result<Option<(&[u8], usize)>> {
 }
 
 pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
-    if let Some(pattern) = arg.strip_prefix(b":/") {
-        return revision::search(ctx, store, None, pattern);
+    pending(ctx, store, arg, Access::Strict)?.require_commit()
+}
+
+// A pending tree or blob is valid in a listing but has no commit to walk.
+// Keep the named ID for diagnostics, even if the kind came from peeling a tag.
+pub(super) struct Tip<H: HashKind> {
+    pub named: Id<H>,
+    pub target: Id<H>,
+    kind: ObjectKind,
+}
+
+type Endpoints<'a, H> = [(&'a [u8], Tip<H>, bool); 2];
+
+impl<H: HashKind> Tip<H> {
+    fn commit(id: Id<H>) -> Self {
+        Self { named: id, target: id, kind: ObjectKind::Commit }
     }
-    let mut buf = Vec::new();
-    let rev = revision::resolve_as(
-        ctx,
-        if arg.is_empty() { b"HEAD" } else { arg },
-        revision::ambiguity::Hint::Committish,
-        false,
-    )?;
-    peel(store, rev.id, &mut buf)?.ok_or_else(|| Error::invalid("expected commit"))
+
+    fn peel(store: &ObjectStore<H>, named: Id<H>) -> Result<Self> {
+        let (target, kind) = fori_history::peel(store, named, Peel::Tags, &mut Vec::new())?;
+        Ok(Self { named, target, kind })
+    }
+
+    fn commit_id(&self) -> Option<Id<H>> {
+        (self.kind == ObjectKind::Commit).then_some(self.target)
+    }
+
+    fn require_commit(&self) -> Result<Id<H>> {
+        self.commit_id().ok_or_else(|| Error::invalid("expected commit"))
+    }
+}
+
+fn pending<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8], access: Access) -> Result<Tip<H>> {
+    if let Some(pattern) = arg.strip_prefix(b":/") {
+        return revision::search(ctx, store, None, pattern).map(Tip::commit);
+    }
+    let name = if arg.is_empty() { b"HEAD" } else { arg };
+    let rev = if matches!(access, Access::Display) {
+        revision::display_commit(ctx, name, store)?
+    } else {
+        revision::resolve_as(ctx, name, revision::ambiguity::Hint::Committish, false)?
+    };
+    let tip = Tip::peel(store, rev.id)?;
+    if matches!(access, Access::Strict | Access::Replay) {
+        tip.require_commit()?;
+    }
+    Ok(tip)
 }
 
 pub(crate) fn display_commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
-    if arg.starts_with(b":/") {
-        return commit(ctx, store, arg);
-    }
-    let rev = revision::display_commit(ctx, if arg.is_empty() { b"HEAD" } else { arg }, store)?;
-    peel(store, rev.id, &mut Vec::new())?.ok_or_else(|| Error::invalid("expected commit"))
-}
-
-/// Reuse the walk's pinned reader and interned parents for first-parent
-/// offsets. Resolving the suffix in a separate session would read the
-/// pack indexes twice, then expand the same commits again in merge-base.
-pub(crate) fn walk_tip<H: HashKind>(
-    ctx: &Context<'_>,
-    store: &ObjectStore<H>,
-    history: &mut History<'_, H>,
-    arg: &[u8],
-) -> Result<Id<H>> {
-    walk_with(ctx, store, history, arg, Access::Strict)
+    pending(ctx, store, arg, Access::Display)?.require_commit()
 }
 
 pub(crate) fn display_tip<H: HashKind>(
@@ -333,30 +354,27 @@ pub(crate) fn display_tip<H: HashKind>(
     history: &mut History<'_, H>,
     arg: &[u8],
 ) -> Result<Id<H>> {
-    walk_with(ctx, store, history, arg, Access::Display)
+    walk_with(ctx, store, history, arg, Access::Display)?.require_commit()
 }
 
+// Reuse the walk's pinned reader and interned parents for first-parent offsets.
 fn walk_with<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     history: &mut History<'_, H>,
     arg: &[u8],
     access: Access,
-) -> Result<Id<H>> {
+) -> Result<Tip<H>> {
     // Like log, keep the ordinary HEAD header and first body on one pack window.
     if matches!(access, Access::Display)
         && arg == b"HEAD"
         && let Some(id) = revision::initial_head(ctx, &*revision::display_refs::<H>(&ctx.repo.layout)?)?.id
     {
         if history.tip_kind(id)? == ObjectKind::Commit {
-            return Ok(id);
+            return Ok(Tip::commit(id));
         }
-        return peel(store, id, &mut Vec::new())?.ok_or_else(|| Error::invalid("expected commit"));
+        return Tip::peel(store, id);
     }
-    let resolve = |name: &[u8]| match access {
-        Access::Strict | Access::Replay => commit(ctx, store, name),
-        Access::Display => display_commit(ctx, store, name),
-    };
     if let Some(at) = arg.iter().position(|&c| c == b'~') {
         let (base, rest) = arg.split_at(at);
         if !base.contains(&b':')
@@ -364,15 +382,15 @@ fn walk_with<H: HashKind>(
             && digits.iter().all(u8::is_ascii_digit)
         {
             let n = if digits.is_empty() { 1 } else { revision::number(digits)? };
-            let id = resolve(base)?;
+            let id = pending(ctx, store, base, access)?.require_commit()?;
             let mut pos = history.position(id)?;
             for _ in 0..n {
                 pos = *history.get(pos)?.parents.first().ok_or_else(|| Error::invalid("missing revision parent"))?;
             }
-            return history.id(pos);
+            return history.id(pos).map(Tip::commit);
         }
     }
-    resolve(arg)
+    pending(ctx, store, arg, access)
 }
 
 #[derive(Default)]
@@ -394,6 +412,11 @@ impl<H: HashKind> Range<H> {
 
     pub(crate) fn display() -> Self {
         Self { access: Access::Display, ..Default::default() }
+    }
+
+    // Quiet listings still need strict object and ref readers.
+    pub(super) fn quiet() -> Self {
+        Self { access: Access::Quiet, ..Default::default() }
     }
 
     pub(crate) fn references(&self, ctx: &Context<'_>) -> Result<Box<dyn RefStore<H>>> {
@@ -448,13 +471,25 @@ impl<H: HashKind> Range<H> {
         history: &mut History<'_, H>,
         arg: &[u8],
     ) -> Result<()> {
+        self.add_with_endpoints(ctx, store, history, arg).map(|_| ())
+    }
+
+    // Object walks need the actual endpoints, not another guess at whether
+    // the dots inside a message or path were a range.
+    pub(super) fn add_with_endpoints<'a>(
+        &mut self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        history: &mut History<'_, H>,
+        arg: &'a [u8],
+    ) -> Result<Option<Endpoints<'a, H>>> {
         let mut parts = arg.splitn(2, |&b| b == b'=');
         let key = parts.next().unwrap_or_default();
         let glob = parts.next();
         let prefix: &[u8] = match key {
             b"--not" if glob.is_none() => {
                 self.inverted = !self.inverted;
-                return Ok(());
+                return Ok(None);
             }
             b"--alternate-refs" if glob.is_none() => {
                 let mut ids = Vec::new();
@@ -465,7 +500,7 @@ impl<H: HashKind> Range<H> {
                         self.side(false).push(commit);
                     }
                 }
-                return Ok(());
+                return Ok(None);
             }
             b"--reflog" if glob.is_none() => {
                 if ctx.repo.layout.common_dir.join("worktrees").is_dir() {
@@ -488,9 +523,12 @@ impl<H: HashKind> Range<H> {
                         }
                     }
                 }
-                return Ok(());
+                return Ok(None);
             }
-            b"--exclude" | b"--exclude-hidden" if glob.is_some() => return self.exclusions.push(ctx, arg),
+            b"--exclude" | b"--exclude-hidden" if glob.is_some() => {
+                self.exclusions.push(ctx, arg)?;
+                return Ok(None);
+            }
             b"--glob" if glob.is_some() => b"refs/",
             b"--all" if glob.is_none() => b"refs/",
             b"--branches" => b"refs/heads/",
@@ -504,30 +542,50 @@ impl<H: HashKind> Range<H> {
             self.exclusions = groups::Exclusions::default();
             self.side(false).extend(tips);
         } else if let Some((first, last, symmetric)) = dots(arg) {
-            let pair = walk_tip(ctx, store, history, first).and_then(|left| {
-                let right = if symmetric { walk_tip(ctx, store, history, last)? } else { commit(ctx, store, last)? };
+            let pair = walk_with(ctx, store, history, first, self.access).and_then(|left| {
+                let right = if symmetric {
+                    walk_with(ctx, store, history, last, self.access)?
+                } else {
+                    pending(ctx, store, last, self.access)?
+                };
                 Ok((left, right))
             });
             let (left, right) = match pair {
                 Ok(pair) => pair,
-                Err(error) if revision::message_search(arg) && revision::is_missing(&error) => {
-                    // Two dots can also be consecutive wildcards in the search.
-                    let tip = walk_with(ctx, store, history, arg, self.access)?;
-                    self.side(false).push(tip);
-                    return Ok(());
+                Err(error)
+                    if revision::is_missing(&error)
+                        && (revision::message_search(arg)
+                            || matches!(self.access, Access::Display | Access::Quiet) && object_path(first)) =>
+                {
+                    // Two dots can also be wildcards or part of a tree path.
+                    self.add_one(ctx, store, history, arg)?;
+                    return Ok(None);
                 }
                 Err(error) => return Err(error),
             };
             if symmetric {
-                self.side(true).extend(history.merge_bases(left, &[right])?);
-                self.side(false).extend([left, right]);
-                self.left.push(left);
-            } else {
-                self.side(true).push(left);
-                self.side(false).push(right);
+                let (Some(a), Some(b)) = (left.commit_id(), right.commit_id()) else {
+                    for end in [left, right] {
+                        if end.kind != ObjectKind::Commit {
+                            eprintln!("error: object {} is a {}, not a commit", end.named, end.kind.name());
+                        }
+                    }
+                    return Err(Error::invalid(format!(
+                        "Invalid symmetric difference expression {}",
+                        String::from_utf8_lossy(arg)
+                    )));
+                };
+                self.side(true).extend(history.merge_bases(a, &[b])?);
+                self.left.push(a);
             }
+            self.side(!symmetric).extend(left.commit_id());
+            self.side(false).extend(right.commit_id());
+            return Ok(Some([(first, left, self.inverted == symmetric), (last, right, self.inverted)]));
         } else if let Some(name) = arg.strip_prefix(b"^") {
-            self.side(true).push(commit(ctx, store, name)?);
+            let tip = pending(ctx, store, name, self.access)?;
+            self.side(true).extend(tip.commit_id());
+        } else if matches!(self.access, Access::Display | Access::Quiet) && object_path(arg) {
+            self.add_one(ctx, store, history, arg)?;
         } else if let Some((name, index)) = parent_range(arg)? {
             let tip = commit(ctx, store, name)?;
             let pos = history.position(tip)?;
@@ -548,9 +606,24 @@ impl<H: HashKind> Range<H> {
                 }
             }
         } else {
-            let id = walk_with(ctx, store, history, arg, self.access)?;
-            self.side(false).push(id);
+            self.add_one(ctx, store, history, arg)?;
         }
+        Ok(None)
+    }
+
+    fn add_one(
+        &mut self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        history: &mut History<'_, H>,
+        name: &[u8],
+    ) -> Result<()> {
+        let tip = walk_with(ctx, store, history, name, self.access)?;
+        self.side(false).extend(tip.commit_id());
         Ok(())
     }
+}
+
+pub(super) fn object_path(arg: &[u8]) -> bool {
+    !arg.starts_with(b":/") && revision::split_path(arg).1.is_some()
 }

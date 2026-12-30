@@ -1590,6 +1590,92 @@ def clone_connectivity(r):
         r.write('.git/HEAD', head)
 
 
+def object_endpoints(r):
+    seed(r)
+    r.write('d/f', b'new\n')
+    r.setup('add', 'd/f')
+    r.setup('commit', '-qm', 'second: note')
+    r.setup('commit', '--allow-empty', '-qm', 'latest')
+    for name, target in (('tree', 'HEAD^{tree}'), ('blob', 'HEAD:a'), ('sub', 'HEAD:d'), ('tip', 'HEAD~1')):
+        r.setup('tag', '-a', '-m', name, name, target)
+        r.setup('tag', 'light-' + name, target)
+    r.setup('tag', '-a', '-m', 'wrapped', 'wrapped', 'blob')
+    r.setup('pack-refs', '--all')
+
+
+def non_commit_tips(r):
+    object_endpoints(r)
+    yield step('log', '--format=%s', 'blob')
+    yield step('log', '--format=%s', 'tree', 'HEAD', '^wrapped')
+    yield step('rev-list', '--quiet', 'light-tree')
+    yield step('rev-list', '--count', 'wrapped', '--', 'a')
+    yield step('rev-list', '--count', 'HEAD', '--not', 'light-blob')
+    yield step('rev-list', '--count', '--stdin', data=b'HEAD\n^blob\n')
+    yield step('log', '--format=%s', 'tip', '--not', 'sub')
+    yield step('show', '-s', '--format=%s', 'light-blob')
+    yield step('rev-list', '--count', 'wrapped^!', '--')
+    yield step('rev-list', '--count', 'tree^-', '--')
+    yield step('log', '--format=%s', 'blob^@', '--')
+
+
+def non_commit_ranges(r):
+    object_endpoints(r)
+    for spec in ('tree..HEAD', 'HEAD..wrapped', 'blob..tip', 'tree..sub', 'HEAD:a..HEAD', 'HEAD~2..HEAD:d'):
+        yield step('rev-list', '--count', spec, '--')
+        yield step('log', '--format=%s', spec, '--')
+    yield step('rev-list', '--count', '...blob')
+    yield step('log', '--format=%s', 'wrapped...tree')
+    yield step('rev-list', '--objects', 'HEAD:d...tip')
+    yield step('rev-list', '--count', 'tip...HEAD')
+
+
+def pending_ranges(r):
+    object_endpoints(r)
+    for spec in ('HEAD:a..HEAD:d', 'HEAD:d..HEAD:a', 'HEAD:d..HEAD', 'HEAD..tree', 'tree..sub',
+                 'blob..tip', 'tree..HEAD', 'HEAD^{tree}..', '..HEAD:a', 'HEAD~2..tip'):
+        yield step('rev-list', '--objects', spec, '--')
+    yield step('rev-list', '--objects', '--count', 'blob..tree')
+    yield step('rev-list', '--objects', '--quiet', 'tree..HEAD')
+    yield step('rev-list', '--objects', 'HEAD', '--not', 'tip..blob')
+    yield step('rev-list', '--objects', '--no-object-names', 'HEAD:a..HEAD:d')
+
+
+def pending_order(r):
+    object_endpoints(r)
+    for left, right in (('tree', 'blob'), ('blob', 'tree'), ('wrapped', 'tree'), ('HEAD:d', 'blob'),
+                        ('light-blob', 'tree'), ('tree', 'tip'), ('sub', 'tree')):
+        yield step('rev-list', '--objects', left, right)
+    yield step('rev-list', '--objects', '--no-object-names', 'tree', 'HEAD:a', 'wrapped')
+    yield step('rev-list', '--verify-objects', 'tree', 'blob', 'HEAD')
+    yield step('rev-list', '--objects', '--count', 'blob', 'tree')
+
+
+def pending_filters(r):
+    object_endpoints(r)
+    for spec in ('tree:0', 'blob:none'):
+        for left, right in (('tree', 'blob'), ('blob', 'tree'), ('tree', 'HEAD:a'), ('HEAD:a', 'tree')):
+            yield step('rev-list', '--objects', '--filter=' + spec, left, right)
+        yield step('rev-list', '--objects', '--filter=' + spec, 'wrapped')
+        yield step('rev-list', '--objects', '--filter=' + spec, '--filter-provided-objects', 'wrapped')
+    yield step('rev-list', '--objects', '--filter=tree:0', 'tree', 'tip')
+    yield step('rev-list', '--objects', '--filter=tree:0', 'blob..tree')
+
+
+def pending_paths(r):
+    object_endpoints(r)
+    yield step('rev-list', '--objects', 'HEAD^{/second:}:a')
+    yield step('rev-list', '--objects', ':0:a')
+    yield step('rev-list', '--objects', 'HEAD:./a')
+    yield step('-C', 'd', 'rev-list', '--objects', 'HEAD:./f', 'HEAD:../a')
+    for path in ('a^!', 'a^@', 'a^-', 'a..b'):
+        r.write(path, b'extra\n')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'paths')
+    for spec in ('HEAD:a^!', 'HEAD:a^@', 'HEAD:a^-', 'HEAD:a..b'):
+        yield step('rev-list', '--objects', spec, '--')
+        yield step('log', '--format=%s', spec, '--')
+
+
 def no_object_tips(r):
     seed(r)
     oid = r.setup('rev-parse', 'HEAD:a').strip().decode()
@@ -1994,6 +2080,12 @@ cases = {
     'revision.promisor-graph': promisor_graph,
     'revision.clone-connectivity': clone_connectivity,
     'revision.no-object-tips': no_object_tips,
+    'revision.non-commit-tips': non_commit_tips,
+    'revision.non-commit-ranges': non_commit_ranges,
+    'revision.pending-ranges': pending_ranges,
+    'revision.pending-paths': pending_paths,
+    'revision.pending-order': pending_order,
+    'revision.pending-filters': pending_filters,
     'revision.batch-links': batch_links,
     'revision.batch-filters': batch_filters,
     'revision.graph-tips': graph_tips,

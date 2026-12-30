@@ -17,6 +17,16 @@ pub(super) enum Missing {
     Info,
 }
 
+fn object_path(ctx: &Context<'_>, name: &[u8]) -> Result<Vec<u8>> {
+    let (base, path) = revision::split_path(name);
+    let path = match (base, path) {
+        (b"", Some([b'0'..=b'3', b':', path @ ..])) => path,
+        (_, Some(path)) => path,
+        _ => return Ok(Vec::new()),
+    };
+    Ok(revision::revision_path(ctx, path)?.into_owned())
+}
+
 fn bitmap_boundary(ctx: &Context<'_>) -> Result<bool> {
     if let Some(value) = std::env::var_os("GIT_TEST_PACK_USE_BITMAP_BOUNDARY_TRAVERSAL") {
         return fori_repo::config_boolean(Some(value.as_encoded_bytes()));
@@ -81,9 +91,9 @@ pub(super) struct Objects<'p, H: HashKind> {
     seen: HashMap<Id<H>, ObjectKind>,
     pub(super) packs: Vec<fori_odb::PackIndex<H>>,
     pub(super) roots: Vec<Id<H>>,
-    tags: Vec<Id<H>>,
     pub(super) edges: Vec<Id<H>>,
-    direct: Vec<(Id<H>, ObjectKind, Vec<u8>)>,
+    // Tags and paths share command-line order. A named ref may still need peeling.
+    direct: Vec<(Id<H>, Option<ObjectKind>, Vec<u8>)>,
     missing: Missing,
     fetch_missing: bool,
     missing_only: bool,
@@ -123,7 +133,6 @@ impl<'p, H: HashKind> Objects<'p, H> {
             names_buf: Vec::new(),
             seen: HashMap::new(),
             roots: Vec::new(),
-            tags: Vec::new(),
             edges: Vec::new(),
             direct: Vec::new(),
             missing: list.missing,
@@ -182,7 +191,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                         }
                     }
                 } else {
-                    result.direct.extend(indexed);
+                    result.direct.extend(indexed.into_iter().map(|(id, kind, path)| (id, Some(kind), path)));
                 }
                 continue;
             }
@@ -192,10 +201,9 @@ impl<'p, H: HashKind> Objects<'p, H> {
             let name = arg.strip_prefix(b"^").unwrap_or(arg);
             if !name.starts_with(b"-")
                 && !name.starts_with(b":/")
-                && !name.ends_with(b"^!")
-                && !name.ends_with(b"^@")
-                && !name.windows(2).any(|p| p == b"..")
-                && (name.contains(&b':') || ranges::parent_range(name)?.is_none())
+                && ranges::dots(name).is_none()
+                && (ranges::object_path(name)
+                    || (!name.ends_with(b"^!") && !name.ends_with(b"^@") && ranges::parent_range(name)?.is_none()))
             {
                 if list.missing != Missing::Error
                     && let Ok(id) = Id::<H>::parse(name)
@@ -205,12 +213,16 @@ impl<'p, H: HashKind> Objects<'p, H> {
                     result.absent.entry(id).or_insert((serial, Vec::new()));
                     continue;
                 }
-                let rev = revision::resolve::<H>(ctx, name)?;
+                let rev = revision::resolve::<H>(ctx, name).map_err(|err| list.range_error(index, arg, err))?;
                 let kind = history.tip_kind(rev.id)?;
                 if kind == ObjectKind::Tag {
                     let excluded = inverted ^ arg.starts_with(b"^");
                     let (target, target_kind) =
-                        match fori_history::peel(store, rev.id, fori_history::Peel::Tags, &mut buf) {
+                        match fori_history::peel_with(store, rev.id, fori_history::Peel::Tags, &mut buf, |id| {
+                            if !excluded && list.selection.is_some() && !list.filter_provided {
+                                result.provided.insert(id);
+                            }
+                        }) {
                             Ok(target) => target,
                             Err(e)
                                 if !excluded
@@ -219,15 +231,15 @@ impl<'p, H: HashKind> Objects<'p, H> {
                             {
                                 // The tag itself still has to be emitted. Its
                                 // missing target will be reported in finish.
-                                result.tags.push(rev.id);
+                                result.named(rev.id);
                                 continue;
                             }
                             Err(e) => return Err(e),
                         };
                     if excluded {
-                        result.tag_end(ctx, store, name, true, &mut buf)?;
+                        result.exclude(store, rev.id, &mut buf)?;
                     } else {
-                        result.tags.push(rev.id);
+                        result.named(rev.id);
                     }
                     if target_kind == ObjectKind::Commit {
                         if list.aggressive {
@@ -260,21 +272,18 @@ impl<'p, H: HashKind> Objects<'p, H> {
                             result.visit(rev.id, kind)?;
                         }
                     } else {
-                        let path = if rev.mode.is_some() {
-                            name.splitn(2, |&b| b == b':').nth(1).unwrap_or_default()
-                        } else {
-                            b""
-                        };
+                        let path = if rev.mode.is_some() { object_path(ctx, name)? } else { Vec::new() };
                         if list.verify && kind == ObjectKind::Blob && result.provided.insert(rev.id) {
                             Self::verify_one(store, rev.id, kind, true)?;
                         }
-                        result.direct.push((rev.id, kind, path.to_vec()));
+                        result.direct.push((rev.id, Some(kind), path));
                     }
                     continue;
                 }
             }
             let (before, excluded) = (range.tips.len(), range.negative.len());
-            range.add(ctx, store, history, arg).map_err(|err| list.range_error(index, arg, err))?;
+            let endpoints =
+                range.add_with_endpoints(ctx, store, history, arg).map_err(|err| list.range_error(index, arg, err))?;
             if list.aggressive {
                 explicit.extend(range.negative.iter().skip(excluded));
                 explicit.extend(range.tips.iter().skip(before));
@@ -285,18 +294,21 @@ impl<'p, H: HashKind> Objects<'p, H> {
             }
             // The commit walk peels range ends, but --objects must also
             // retain the tag objects named by the positive side(s).
-            if !arg.starts_with(b":/")
-                && !arg.starts_with(b"-")
-                && let Some(at) = arg.windows(2).position(|p| p == b"..")
-            {
-                let (left, rest) = arg.split_at(at);
-                let symmetric = rest.starts_with(b"...");
-                let right = rest.get(if symmetric { 3 } else { 2 }..).unwrap_or_default();
-                for (name, excluded) in [(left, inverted == symmetric), (right, inverted)] {
-                    if !name.is_empty() {
-                        result.tag_end(ctx, store, name, excluded, &mut buf)?;
+            if let Some(ends) = endpoints {
+                for (name, tip, excluded) in ends {
+                    if excluded {
+                        result.exclude(store, tip.named, &mut buf)?;
+                    } else {
+                        if list.selection.is_some() && !list.filter_provided {
+                            result.provided.insert(tip.target);
+                        }
+                        result.include(ctx, store, name, tip.named)?;
                     }
                 }
+                continue;
+            }
+            if !arg.starts_with(b"-") && ranges::object_path(arg) && ranges::dots(arg).is_some() {
+                result.tag_end(ctx, store, arg, inverted, &mut buf)?;
                 continue;
             }
             if let Some((name, _)) = ranges::parent_range(arg)? {
@@ -315,13 +327,13 @@ impl<'p, H: HashKind> Objects<'p, H> {
                     let refs = range.references(ctx)?;
                     ranges::ref_pages(&*refs, b"refs/tags/", |page| {
                         for row in page.rows() {
-                            result.tags.push(row.id);
+                            result.named(row.id);
                         }
                         Ok(())
                     })?;
                 }
                 _ if !arg.starts_with(b"-") && !arg.windows(2).any(|p| p == b"..") && !arg.starts_with(b":/") => {
-                    result.tags.push(revision::resolve(ctx, arg)?.id)
+                    result.named(revision::resolve(ctx, arg)?.id)
                 }
                 _ => {}
             }
@@ -399,7 +411,6 @@ impl<'p, H: HashKind> Objects<'p, H> {
         result.selection = list.selection.take();
         if result.selection.is_some() && !list.filter_provided {
             result.provided.extend(range.tips.iter().copied());
-            result.provided.extend(result.tags.iter().copied());
             result.provided.extend(result.direct.iter().map(|&(id, _, _)| id));
         }
         result.omitted = list.print_omitted.then(BTreeSet::new);
@@ -407,6 +418,10 @@ impl<'p, H: HashKind> Objects<'p, H> {
         result.count = list.count || list.quiet;
         Ok(result)
     }
+    fn named(&mut self, id: Id<H>) {
+        self.direct.push((id, None, Vec::new()));
+    }
+
     fn tag_end(
         &mut self,
         ctx: &Context<'_>,
@@ -415,11 +430,22 @@ impl<'p, H: HashKind> Objects<'p, H> {
         excluded: bool,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
-        let mut id = revision::resolve::<H>(ctx, name)?.id;
-        if !excluded {
-            self.tags.push(id);
-            return Ok(());
+        let id = revision::resolve::<H>(ctx, name)?.id;
+        if excluded { self.exclude(store, id, buf) } else { self.include(ctx, store, name, id) }
+    }
+
+    fn include(&mut self, ctx: &Context<'_>, store: &ObjectStore<H>, name: &[u8], id: Id<H>) -> Result<()> {
+        if ranges::object_path(name)
+            && let kind @ (ObjectKind::Tree | ObjectKind::Blob) = store.header(&id)?.0
+        {
+            self.direct.push((id, Some(kind), object_path(ctx, name)?));
+        } else {
+            self.named(id);
         }
+        Ok(())
+    }
+
+    fn exclude(&mut self, store: &ObjectStore<H>, mut id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
         while !self.seen.contains_key(&id) {
             match store.header(&id)?.0 {
                 ObjectKind::Commit => break,
@@ -501,7 +527,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
     }
 
     pub(super) fn commits_only(&self) -> bool {
-        self.direct.is_empty() && self.tags.is_empty()
+        self.direct.is_empty()
     }
 
     pub(super) fn print_omitted(&self, ctx: &mut Context<'_>) -> Result<()> {
@@ -702,6 +728,11 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 self.path.truncate(base);
                 continue;
             }
+            // list-objects.c marks a child NOT_USER_GIVEN before filtering,
+            // even if it also occurs later as a command-line root.
+            if self.selection.is_some() {
+                self.provided.remove(&e.item.id);
+            }
             self.fetch(lazy, store, e.item.id, &mut refreshed)?;
             let store = refreshed.as_ref().unwrap_or(store);
             if e.item.mode == 0o040000 {
@@ -796,12 +827,32 @@ impl<'p, H: HashKind> Objects<'p, H> {
 
     pub(super) fn finish(&mut self, store: &ObjectStore<H>, ctx: &mut Context<'_>) -> Result<usize> {
         let mut buf = Vec::new();
-        for mut id in std::mem::take(&mut self.tags) {
-            while !self.seen.contains_key(&id) && !self.boundary.is_some_and(|b| b.contains(&id)) {
-                match store.header(&id)?.0 {
+        if self.selection.is_some() {
+            // Commit trees lose their explicit-root exemption before the
+            // pending list is drained, even if also named by a tag.
+            for tree in &self.roots {
+                self.provided.remove(tree);
+            }
+        }
+        for (mut id, mut known, path) in std::mem::take(&mut self.direct) {
+            self.path = path;
+            loop {
+                let kind = if let Some(kind) = known.take() {
+                    kind
+                } else {
+                    if self.seen.contains_key(&id) || self.boundary.is_some_and(|b| b.contains(&id)) {
+                        break;
+                    }
+                    store.header(&id)?.0
+                };
+                match kind {
                     ObjectKind::Commit => break,
-                    kind @ (ObjectKind::Tree | ObjectKind::Blob) => {
-                        self.direct.push((id, kind, Vec::new()));
+                    ObjectKind::Tree => {
+                        self.tree_at_path(store, id, &mut buf, self.fetch_missing.then_some(ctx))?;
+                        break;
+                    }
+                    ObjectKind::Blob => {
+                        self.blob(store, id, 0)?;
                         break;
                     }
                     ObjectKind::Tag => {}
@@ -817,14 +868,6 @@ impl<'p, H: HashKind> Objects<'p, H> {
                     self.absent(id, tag.kind);
                     break;
                 }
-            }
-        }
-        for (id, kind, path) in std::mem::take(&mut self.direct) {
-            self.path = path;
-            if kind == ObjectKind::Tree {
-                self.tree_at_path(store, id, &mut buf, self.fetch_missing.then_some(ctx))?;
-            } else {
-                self.blob(store, id, 0)?;
             }
         }
         for root in std::mem::take(&mut self.roots) {

@@ -408,7 +408,16 @@ impl<'a> Listing<'a> {
     }
 
     pub(super) fn range_error(&self, index: usize, arg: &[u8], err: Error) -> Error {
-        if (revision::upstream_selector(arg) || revision::message_search(arg)) && revision::is_missing(&err) {
+        if (arg.ends_with(b"^!") || arg.ends_with(b"^@") || ranges::parent_range(arg).is_ok_and(|p| p.is_some()))
+            && matches!(err.reason(), fori_core::Reason::Invalid(msg) if msg == "expected commit")
+        {
+            return self.invalid_revision(index, arg);
+        }
+        if (revision::upstream_selector(arg)
+            || revision::message_search(arg)
+            || self.explicit_paths && ranges::object_path(arg))
+            && revision::is_missing(&err)
+        {
             return self.invalid_revision(index, arg);
         }
         if self.exclude_promisor
@@ -628,7 +637,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if incremental && flags.clone().any(|arg| arg == "--connectivity-check=full") {
         return Err(Error::unsupported("mixed connectivity modes"));
     }
-    let checking = incremental || flags.clone().any(|arg| arg == "--connectivity-check=full" || arg == "--quiet");
+    let physical = incremental || flags.clone().any(|arg| arg == "--connectivity-check=full");
+    let checking = physical || flags.clone().any(|arg| arg == "--quiet");
     let connectivity = flags.clone().any(|arg| arg.as_bytes().starts_with(b"--connectivity-check="))
         && ["--objects", "--quiet"].iter().all(|key| flags.clone().any(|s| s == key));
     let exclude_promisor = flags.clone().any(|arg| arg == "--exclude-promisor-objects");
@@ -1036,8 +1046,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return usage_error();
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => show::<Sha1>(ctx, list, checking, incremental, single),
-        Format::Sha256 => show::<Sha256>(ctx, list, checking, incremental, single),
+        Format::Sha1 => show::<Sha1>(ctx, list, checking, physical, incremental, single),
+        Format::Sha256 => show::<Sha256>(ctx, list, checking, physical, incremental, single),
     }
 }
 
@@ -1045,6 +1055,7 @@ fn show<H: HashKind>(
     ctx: &mut Context<'_>,
     mut list: Listing<'_>,
     checking: bool,
+    physical: bool,
     incremental: bool,
     single: Option<&[u8]>,
 ) -> Result<ExitStatus> {
@@ -1102,7 +1113,13 @@ fn show<H: HashKind>(
             Error::invalid(format!("Failed to traverse parents of commit {commit}"))
         });
     }
-    let mut range = if checking { ranges::Range::default() } else { ranges::Range::display() };
+    let mut range = if !checking {
+        ranges::Range::display()
+    } else if !physical {
+        ranges::Range::quiet()
+    } else {
+        ranges::Range::default()
+    };
     let filtered = list.selection.is_some();
     let mut objects = if list.objects {
         list.filter(&mut history, &store);
@@ -1131,20 +1148,11 @@ fn show<H: HashKind>(
                 return usage_error();
             }
             if list.patterns.is_some() || list.quiet {
-                range.add(ctx, &store, &mut history, arg).map_err(|err| list.range_error(index, arg, err))?;
+                range.add(ctx, &store, &mut history, arg)
             } else {
-                if let Err(err) = range.add_display_tip(ctx, &store, &mut history, arg) {
-                    // Explicit trees and blobs, including tree:path, are not commit roots.
-                    let name = arg.strip_prefix(b"^").unwrap_or(arg);
-                    if !name.starts_with(b"-")
-                        && let Ok(rev) = revision::resolve_in(ctx, name, &store)
-                        && ranges::peel(&store, rev.id, &mut Vec::new())?.is_none()
-                    {
-                        continue;
-                    }
-                    return Err(list.range_error(index, arg, err));
-                }
+                range.add_display_tip(ctx, &store, &mut history, arg)
             }
+            .map_err(|err| list.range_error(index, arg, err))?;
         }
         None
     };

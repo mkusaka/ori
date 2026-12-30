@@ -1365,19 +1365,6 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 {
                     continue;
                 }
-                // A tree or blob selected by a revision path is not a walk tip.
-                if !arg.starts_with(b":/")
-                    && !arg.starts_with(b"^")
-                    && !arg.starts_with(b"-")
-                    && (revision::split_path(arg).1.is_some() || arg.ends_with(b"^{tree}") || arg.ends_with(b"^{blob}"))
-                    && ranges::dots(arg).is_none()
-                {
-                    let id =
-                        revision::resolve_in(ctx, arg, &store).map_err(|err| list.range_error(index, arg, err))?.id;
-                    if matches!(history.tip_kind(id)?, fori_core::ObjectKind::Tree | fori_core::ObjectKind::Blob) {
-                        continue;
-                    }
-                }
                 if let Err(err) = range.add(ctx, &store, history, arg) {
                     if opts.ignore_missing && matches!(err.reason(), fori_core::Reason::Missing(_)) {
                         continue;
