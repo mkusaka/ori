@@ -139,6 +139,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bitmap_acceptance_tracks_the_final_word_and_marker() -> Result<()> {
+        // Construct the wire fields directly, independently of the EWAH writer.
+        let parse = |bits: u32, first: u64, second: u64, last: u32| {
+            let mut bytes = bits.to_be_bytes().to_vec();
+            bytes.extend_from_slice(&2u32.to_be_bytes());
+            bytes.extend_from_slice(&first.to_be_bytes());
+            bytes.extend_from_slice(&second.to_be_bytes());
+            bytes.extend_from_slice(&last.to_be_bytes());
+            bitmap(&mut bytes.as_slice(), 128)
+        };
+        for bits in 1..=64 {
+            let literal = u64::MAX >> (64 - bits);
+            assert_eq!(parse(bits, 1 << 33, 0, 0)?, [0]);
+            assert_eq!(parse(bits, 1 << 33, literal, 0)?, [literal]);
+            if bits < 64 {
+                assert!(parse(bits, 1 << 33, 1 << bits, 0).is_err());
+            }
+            assert_eq!(parse(bits + 64, 3, 2, 1)?, [u64::MAX, 0]);
+        }
+        assert!(parse(64, 3, 2, 1).is_err());
+        assert!(parse(65, 3, 2, 0).is_err());
+        assert!(parse(65, 2, 3, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn empty_markers_and_literal_words_keep_their_distinct_positions() -> Result<()> {
         // A literal can itself look like a marker. The empty final marker still counts.
         let literal = marker::pack(3, 2, true);

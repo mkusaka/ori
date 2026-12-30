@@ -808,6 +808,14 @@ PROOFS = [
         ("expand", INDEX_EXPAND, "marker::complete(position, last,", "marker::complete(0, last,", "postcondition not satisfied"),
         ("expand", INDEX_EXPAND, "if !marker::complete", "if marker::complete", "postcondition not satisfied"),
         ("expand", INDEX_EXPAND, "    Some(out)\n}", "    None\n}", "postcondition not satisfied"),
+        # F34: reject false negatives even when all zero-control streams still work.
+        ("append", INDEX_EXPAND, "out.resize(end, fill);", "if !bytes.is_empty() { return None; } out.resize(end, fill);", "postcondition not satisfied"),
+        ("append", INDEX_EXPAND, "out.push(value);", "if value == 0 { return None; } out.push(value);", "postcondition not satisfied"),
+        ("append", INDEX_EXPAND, "out.push(value);", "if value == u64::MAX { return None; } out.push(value);", "postcondition not satisfied"),
+        ("expand", INDEX_EXPAND, "let capacity = marker::capacity(bits);", "if bits % 64 != 0 { return None; } let capacity = marker::capacity(bits);", "postcondition not satisfied"),
+        ("expand", INDEX_EXPAND, "let control = read(head)?;", "let control = read(head)?; if control != 0 { return None; }", "postcondition not satisfied"),
+        ("expand", INDEX_EXPAND, "if !marker::complete", "if position > 0 && bits > 0 || !marker::complete", "postcondition not satisfied"),
+        ("expand", INDEX_EXPAND, "    Some(out)\n}", "    if !out.is_empty() { return None; } Some(out)\n}", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
