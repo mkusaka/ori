@@ -117,11 +117,13 @@ impl<H: HashKind> Index<H> {
         Ok((order.get(rank).ok_or_else(invalid)?.1, order.get(rank + 1).map(|r| r.0)))
     }
     pub(crate) fn physical(&self, pos: u64) -> Result<(usize, Option<u64>)> {
-        if self.reverse.get().is_some() || self.reverse_table()?.is_none_or(|t| t.resident() && self.bytes.resident()) {
-            return Self::position(self.reverse()?, pos);
+        if let Some(order) = self.reverse.get() {
+            return Self::position(order, pos);
         }
-        let table = self.reverse_table()?.ok_or_else(invalid)?;
-        let at = |rank: usize| -> Result<(u64, usize)> {
+        let Some(table) = self.reverse_table()?.filter(|t| !t.resident() || !self.bytes.resident()) else {
+            return Self::position(self.reverse()?, pos);
+        };
+        locate(self.count, pos, |rank| {
             if rank >= self.count {
                 return Err(invalid());
             }
@@ -131,26 +133,38 @@ impl<H: HashKind> Index<H> {
                 Ok(u32::from_be_bytes(*word) as usize)
             })?;
             Ok((self.offset(row)?, row))
-        };
-        let (mut lo, mut hi) = (0, self.count);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let (off, row) = at(mid)?;
-            match off.cmp(&pos) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => {
-                    if mid > 0 && at(mid - 1)?.0 >= pos {
-                        return Err(invalid());
-                    }
-                    let next = if mid + 1 < self.count { Some(at(mid + 1)?.0) } else { None };
-                    if next.is_some_and(|end| end <= pos) {
-                        return Err(invalid());
-                    }
-                    return Ok((row, next));
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+fn locate(count: usize, pos: u64, mut at: impl FnMut(usize) -> Result<(u64, usize)>) -> Result<(usize, Option<u64>)> {
+    let (mut lo, mut hi) = (0, count);
+    let mut upper = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (off, row) = at(mid)?;
+        match off.cmp(&pos) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => {
+                hi = mid;
+                upper = Some(off);
+            }
+            std::cmp::Ordering::Equal => {
+                // The search already checked lo-1 < pos and hi > pos where
+                // those ranks exist. Only reuse an immediately adjacent bound.
+                if mid > lo && at(mid - 1)?.0 >= pos {
+                    return Err(invalid());
                 }
+                let next = if mid + 1 == hi { upper } else { Some(at(mid + 1)?.0) };
+                if next.is_some_and(|end| end <= pos) {
+                    return Err(invalid());
+                }
+                return Ok((row, next));
             }
         }
-        Err(invalid())
     }
+    Err(invalid())
 }

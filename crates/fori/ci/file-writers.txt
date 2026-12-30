@@ -96,6 +96,7 @@ net/src/http/stale.rs TempFile::new file.write_all
 odb/src/bitmap/mod.rs TempFile::new file.write_all*3
 odb/src/index/tests.rs TempFile::new*5 file.write_all*3 fs::create_dir*2 fs::remove_dir_all*2 fs::remove_file fs::write*10
 odb/src/index/tests/inline.rs TempFile::new*3 fs::write*3
+odb/src/index/tests/physical.rs TempFile::new fs::write
 odb/src/loose.rs .append .create writeln!
 odb/src/pack/boundary_tests.rs .set_modified*3 .write_all_at*8 TempFile::new*6 fs::create_dir*3 fs::remove_dir_all*4 fs::remove_file*2
 odb/src/pack/catalog_tests.rs .set_modified File::create TempFile::new fs::create_dir*5 fs::remove_dir_all fs::write*4

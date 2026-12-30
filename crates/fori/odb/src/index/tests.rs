@@ -4,6 +4,7 @@ use fori_core::{Sha1, Sha256};
 use std::fs;
 
 mod inline;
+mod physical;
 
 type Test = std::result::Result<(), Box<dyn std::error::Error>>;
 const COUNT: u32 = 32768;
