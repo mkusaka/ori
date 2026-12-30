@@ -315,6 +315,23 @@ remainder includes visited-set work, other checks and instrumentation.
 The probes must agree on visits, reused lookups and boundary work. Never
 subtract these timers from the ordinary phase sample or timed pairs. CPU
 mismatches show counts only; older profiles may omit either diagnostic.
+For matched jobs `hour_compare.py` ranks the three walk counters and the
+unattributed remainder of that same clocked walk. The remainder is clipped
+at zero for microsecond rounding. A large remainder is not body time.
+
+New `pack_overlap.sources` counters describe successful first-time parses
+in the boundary scan, not visits to already marked offsets. `targets` counts
+distinct requested offsets; `ofs` and `ref` include incidental delta bases,
+while `prefixes` counts only requested deltas whose size prefix was checked.
+`bases` counts headers first parsed while following a chain, including later
+targets reached early. The report partitions these parses:
+
+- `backward` and `forward` used only the current ordered span, before or
+  after the chain's starting offset. A backward hit can reuse bytes that the
+  ordered cursor has already passed.
+- `split` started in the span and continued through the base window.
+- `window` had no ordered prefix. The base window can itself hit a previous
+  read, so none of these counts is a syscall savings estimate.
 
 - `walk` covers pack windows during the ordinary object walk, including its
   delta bases. `ordered` covers the sorted boundary stream, and `base` covers

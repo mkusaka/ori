@@ -122,8 +122,8 @@ def boundary(root, cli):
         print(case, 'both refused without publication' if missing else 'both connected')
 
 
-def wrong_kind(root, cli):
-    """A tree in a blob slot must still prevent native publication."""
+def packed_boundary(root, cli):
+    """Check wrong-kind refusals and valid deltas in controlled physical order."""
     reference = os.environ['FORI_GIT']
     source = root / 'damaged'
 
@@ -159,6 +159,9 @@ def wrong_kind(root, cli):
     hook = source / '.git/send'
     hook.write_text('#!/bin/sh\ncat >/dev/null\ncat next.pack\n')
     hook.chmod(0o755)
+    algo = git(source, 'rev-parse', '--show-object-format').strip().decode()
+    width = len(leaf) // 2
+    dest = 'refs/remotes/test/main'
     for layout in ('whole', 'ref', 'ofs'):
         if layout == 'whole':
             local = pack(old, old_root, sub, wrong, leaf)
@@ -166,8 +169,6 @@ def wrong_kind(root, cli):
             # Append a literal delta to a one-entry pack, so the base is
             # always at offset 12 and no pack heuristic selects the type.
             base = obj('tree', entry(b'100644', b'base', leaf))
-            algo = git(source, 'rev-parse', '--show-object-format').strip().decode()
-            width = len(base) // 2
             prefix = pack(base)[:-width]
             delta = bytes([len(body)] * 3) + body
             link = bytes.fromhex(base.decode()) if layout == 'ref' else bytes([len(prefix) - 12])
@@ -186,7 +187,6 @@ def wrong_kind(root, cli):
                 # Force the verified frontier and its retry from the requested tip.
                 git(client, 'config', 'fetch.unpackLimit', '1')
                 git(client, 'config', 'maintenance.auto', 'false')
-            dest = 'refs/remotes/test/main'
             result = subprocess.run([tool, 'fetch', '--no-tags',
                                      '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack',
                                      '../damaged', 'main:' + dest], cwd=client, capture_output=True)
@@ -202,6 +202,45 @@ def wrong_kind(root, cli):
                 assert not actual and (not receipt.exists() or not receipt.read_bytes())
                 print(layout, name, 'wrong blob kind: exit 128, no publication')
 
+    # A requested whole blob starts the scan. Two unrequested bases lie
+    # between it and their respective OFS and REF targets, all in one read.
+    left, right = obj('blob', b'left'), obj('blob', b'right')
+    first, second = obj('blob', b'first'), obj('blob', b'second')
+    sub = obj('tree', entry(b'100644', b'a', leaf) + entry(b'100644', b'b', first) + entry(b'100644', b'c', second))
+    directory = entry(b'40000', b'd', sub)
+    old_root = obj('tree', directory)
+    old = commit(old_root)
+    new_root = obj('tree', entry(b'100644', b'a', change) + directory)
+    tip = commit(new_root, b'parent ' + old + b'\n')
+    git(source, 'update-ref', 'refs/heads/main', tip)
+    (source / '.git/next.pack').write_bytes(pack(tip, new_root, change))
+    anchor = pack(leaf)
+    data = anchor[:8] + (8).to_bytes(4, 'big') + anchor[12:-width]
+    base = pack(left)[12:-width]
+    data += base + bytes([0x68, len(base)]) + zlib.compress(b'\x04\x05\x05first')
+    data += pack(right)[12:-width] + b'\x79' + bytes.fromhex(right.decode()) + zlib.compress(b'\x05\x06\x06second')
+    data += pack(old, old_root, sub)[12:-width]
+    client = root / 'backward'
+    git(root, 'init', '-q', '-b', 'unborn', client)
+    git(client, 'index-pack', '--strict', '--stdin', data=data + hashlib.new(algo, data).digest())
+    git(client, 'update-ref', 'refs/remotes/prior/main', old)
+    trace = root / 'backward.trace'
+    subprocess.run([cli, 'fetch', '--no-tags', '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack',
+                    '../damaged', 'main:' + dest], cwd=client, check=True, capture_output=True,
+                   env=dict(os.environ, GIT_TRACE2_EVENT=str(trace), FORI_TRACE_PACK_RANGES='1'))
+    assert git(client, 'rev-parse', dest).strip() == tip
+    git(client, 'fsck', '--strict', '--no-dangling')
+    if not os.path.samefile(cli, reference):
+        events = [e for e in map(json.loads, trace.read_bytes().splitlines()) if '/' not in e['sid']]
+        counters = {e['key']: int(e['value']) for e in events if e.get('key', '').startswith('scan_')}
+        assert counters == dict(scan_targets=3, scan_bases=2, scan_backward=2, scan_forward=0, scan_split=0,
+                                scan_ofs=1, scan_ref=1, scan_prefixes=2), counters
+        begin = next(i for i, e in enumerate(events) if e.get('key') == 'boundary_pack')
+        end = next(i for i, e in enumerate(events) if e.get('key') == 'scan_targets')
+        reads = [e['key'] for e in events[begin:end] if e.get('key') in ('pack_window', 'pack_ordered')]
+        assert reads == ['pack_ordered'], reads
+        print('backward OFS and REF: one ordered read, no base reads')
+
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
@@ -211,4 +250,4 @@ if __name__ == '__main__':
         else:
             assert noop == 1 and 1 <= advance <= 4, (noop, advance)
         boundary(Path(tmp).resolve(), Path(sys.argv[1]).resolve())
-        wrong_kind(Path(tmp).resolve(), Path(sys.argv[1]).resolve())
+        packed_boundary(Path(tmp).resolve(), Path(sys.argv[1]).resolve())

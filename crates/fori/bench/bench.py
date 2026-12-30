@@ -429,6 +429,7 @@ FETCH_PHASES = {
 
 
 WALK_FIELDS = ('walk_header_ns', 'walk_body_ns', 'walk_links_ns', 'walk_trees', 'walk_tree_bytes')
+SCAN_FIELDS = ('targets', 'bases', 'backward', 'forward', 'split', 'ofs', 'ref', 'prefixes')
 
 
 def fetch_visits(events, boundary=None, ranges=None):
@@ -466,6 +467,13 @@ def fetch_visits(events, boundary=None, ranges=None):
                 and event.get('thread') == 'main' and active in ('walk_objects', 'boundary_parse')
                 and event.get('key') in ('boundary_pack', 'pack_window', 'pack_ordered')):
             ranges.append((active, event['key'], event['value']))
+        if (ranges is not None and boundary is not None and event['event'] == 'data' and category == 'odb'
+                and event.get('thread') == 'main' and active == 'boundary_parse' and event.get('key', '').startswith('scan_')):
+            key = event['key'][5:]
+            sources = boundary.setdefault('scan_sources', {})
+            if key not in SCAN_FIELDS or key in sources or not str(event['value']).isdecimal():
+                raise ValueError('invalid boundary scan counter')
+            sources[key] = int(event['value'])
         if (ranges is not None and boundary is not None and event['event'] == 'data' and category == 'odb'
                 and event.get('thread') == 'main' and active == 'walk_objects' and event.get('key') == 'buffered_tree_bytes'):
             size = event['value']

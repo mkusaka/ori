@@ -347,6 +347,7 @@ class Measurement(unittest.TestCase):
                     hour_compare.compare_transfer(old, measured, counts_only=counts_only)
                 self.assertIn('verified trees/B 1/17', out.getvalue())
                 self.assertEqual('1001/12345/710' in out.getvalue(), not counts_only)
+                self.assertEqual('unattributed 35.9, body 12.3, header 1.0, links 0.7' in out.getvalue(), not counts_only)
             new = copy.deepcopy(old)
             name = 'go/fetch-ssh-little'
             new[name]['fori'] = (2, dict(calls={'pread64': 6}, closure_objects=[0, 5], receiver_pread={
@@ -1033,6 +1034,43 @@ class Measurement(unittest.TestCase):
         for value in ('-1 1', '0 0', '2 65537', '3 2 1', f'{1 << 64} 4'):
             with self.assertRaisesRegex(ValueError, 'pack range'):
                 tp.pack_overlap(ranges + [('boundary_parse', 'pack_ordered', value)], probe)
+
+    def test_boundary_scan_sources(self):
+        import transfer_profile as tp
+        import hour_compare as hc
+
+        root = dict(sid='root', thread='main')
+        parse = dict(root, event='region_enter', category='fetch', label='boundary_parse')
+        data = dict(root, event='data', category='odb')
+        counters = dict(targets=6, bases=4, backward=1, forward=1, split=1, ofs=3, ref=2, prefixes=4)
+        records = [dict(data, key='scan_' + k, value=str(v)) for k, v in counters.items()]
+        events = [dict(root, event='cmd_name', name='fetch'), *records, parse,
+                  dict(records[0], thread='worker'), dict(records[1], sid='root/server'), *records,
+                  dict(parse, event='region_leave', t_rel=.005), dict(root, event='exit', code=0)]
+        probe = dict(boundary_headers=[9], boundary_blob_edges=[7], boundary_scan_reads=[1], boundary_scan_bytes=[70])
+        bench.fetch_visits(map(json.dumps, events), probe, [])
+        self.assertEqual(probe['scan_sources'], counters)
+        probe['fetch_phases_us'].insert(0, ['walk_objects', 100])
+        pack = 'b' * 40
+        ranges = [('boundary_parse', 'boundary_pack', pack), ('boundary_parse', 'pack_ordered', '12 70'),
+                  ('boundary_parse', 'pack_window', pack + ' 82 5')]
+        result = tp.pack_overlap(ranges, probe)
+        row = dict(probe, pack_overlap=result)
+        self.assertIn('base parses backward/forward/split/window 1/1/1/1', hc.overlap_report(row))
+        for key, value in [('targets', 8), ('targets', 4), ('bases', 6), ('ofs', 0), ('ref', 6),
+                           ('split', 3), ('prefixes', 1), ('prefixes', 6), ('backward', True), ('forward', -1)]:
+            with self.assertRaises(ValueError, msg=key):
+                hc.overlap_report(dict(row, pack_overlap=dict(result, sources=dict(counters, **{key: value}))))
+        with self.assertRaises(ValueError):
+            tp.pack_overlap(ranges[:-1], probe)
+        with self.assertRaises(ValueError):
+            tp.pack_overlap(ranges, dict(probe, scan_sources={}))
+        with self.assertRaises(ValueError):
+            bench.fetch_visits(map(json.dumps, events[:-2] + records + events[-2:]), {}, [])
+        complete = dict(counters, backward=3, split=0)
+        tp.check_sources(complete, probe, 0)
+        with self.assertRaises(ValueError):
+            tp.check_sources(complete, probe, 1)
 
     def test_pack_overlap_matches_byte_sets(self):
         import collections

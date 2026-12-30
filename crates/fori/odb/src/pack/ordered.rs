@@ -2,48 +2,52 @@
 //! direction from the last two misses. Random delta bases use their own window.
 use super::Region;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, Read};
 
 const SPAN: usize = 65536;
 const PREFIX: usize = 128;
 
 pub(super) struct Scan<'a> {
     region: Region<'a>,
+    // Keep the consumed prefix too: an OFS base may precede this target.
+    buffer: Vec<u8>,
+    filled: usize,
+    used: usize,
     last: u64,
     pub(super) calls: u64,
     pub(super) bytes: u64,
 }
 
 impl<'a> Scan<'a> {
-    pub(super) fn buffered(file: &'a File, end: u64) -> BufReader<Self> {
+    pub(super) fn buffered(file: &'a File, end: u64) -> Self {
         let region = Region { file, pos: 0, end };
-        BufReader::with_capacity(SPAN, Self { region, last: 0, calls: 0, bytes: 0 })
+        Self { region, buffer: vec![0; SPAN], filled: 0, used: 0, last: 0, calls: 0, bytes: 0 }
     }
 
-    pub(super) fn buffered_at(input: &BufReader<Self>, pos: u64) -> &[u8] {
-        let bytes = input.buffer();
-        let start = input.get_ref().region.pos - bytes.len() as u64;
+    pub(super) fn buffered_at(&self, pos: u64) -> &[u8] {
+        let start = self.region.pos - self.filled as u64;
         let skip = pos.wrapping_sub(start);
-        if skip < bytes.len() as u64 { &bytes[skip as usize..] } else { &[] }
+        if skip < self.filled as u64 { &self.buffer[skip as usize..self.filled] } else { &[] }
     }
 
-    pub(super) fn position(input: &mut BufReader<Self>, pos: u64, following: &[u64]) {
-        let available = Self::buffered_at(input, pos).len();
-        input.consume(input.buffer().len() - available);
+    pub(super) fn position(&mut self, pos: u64, following: &[u64]) {
+        let available = self.buffered_at(pos).len();
         if available != 0 {
+            self.used = self.filled - available;
             return;
         }
-        let scan = input.get_mut();
-        scan.region.pos = pos;
+        self.used = 0;
+        self.filled = 0;
+        self.region.pos = pos;
         // Keep the plan across short reads so each offset is considered once.
-        if pos > scan.last {
-            scan.last = pos;
+        if pos > self.last {
+            self.last = pos;
             for &next in following {
                 // Skip large intervening objects rather than copying them.
-                if next - pos > (SPAN - PREFIX) as u64 || next - scan.last > 16384 {
+                if next - pos > (SPAN - PREFIX) as u64 || next - self.last > 16384 {
                     break;
                 }
-                scan.last = next;
+                self.last = next;
             }
         }
     }
@@ -51,17 +55,86 @@ impl<'a> Scan<'a> {
 
 impl Read for Scan<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // PREFIX is a read-ahead allowance, not a limit on compressed input.
-        let limit = if self.region.pos <= self.last { (self.last - self.region.pos) as usize + PREFIX } else { 4096 };
-        let len = buf.len().min(limit);
-        let n = self.region.read(&mut buf[..len])?;
-        if super::trace_ranges() {
-            let start = self.region.pos - n as u64;
-            fori_core::trace::number("odb", "pack_ordered", format_args!("{start} {n}"));
+        if buf.is_empty() {
+            return Ok(0);
         }
-        self.calls += 1;
-        self.bytes += n as u64;
+        let n = self.fill_buf()?.read(buf)?;
+        self.consume(n);
         Ok(n)
+    }
+}
+
+impl BufRead for Scan<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.used == self.filled && self.region.pos < self.region.end {
+            // PREFIX is a read-ahead allowance, not a limit on compressed input.
+            let start = self.region.pos;
+            let limit = if start <= self.last { (self.last - start) as usize + PREFIX } else { 4096 };
+            let n = self.region.read(&mut self.buffer[..limit.min(SPAN)])?;
+            self.used = 0;
+            self.filled = n;
+            if super::trace_ranges() {
+                fori_core::trace::number("odb", "pack_ordered", format_args!("{start} {n}"));
+            }
+            self.calls += 1;
+            self.bytes += n as u64;
+        }
+        Ok(&self.buffer[self.used..self.filled])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.used += n.min(self.filled - self.used);
+    }
+}
+
+// Only the separate range probe records where first-time parses came from.
+#[derive(Default)]
+pub(super) struct Sources {
+    bases: usize,
+    backward: usize,
+    forward: usize,
+    split: usize,
+    ofs: usize,
+    refs: usize,
+    prefixes: usize,
+}
+
+impl Sources {
+    pub(super) fn base(&mut self, pos: u64, start: u64, next: u64, consumed: u64) {
+        self.bases += 1;
+        if next > pos {
+            if consumed > next {
+                self.split += 1;
+            } else if pos < start {
+                self.backward += 1;
+            } else {
+                self.forward += 1;
+            }
+        }
+    }
+
+    pub(super) fn record<H: fori_core::HashKind>(&mut self, entry: &super::Entry<H>, requested: bool) {
+        match entry {
+            super::Entry::Ofs(_) => self.ofs += 1,
+            super::Entry::Ref(_) => self.refs += 1,
+            super::Entry::Whole(_) => return,
+        }
+        self.prefixes += usize::from(requested);
+    }
+
+    pub(super) fn emit(&self, targets: usize) {
+        for (key, n) in [
+            ("scan_targets", targets),
+            ("scan_bases", self.bases),
+            ("scan_backward", self.backward),
+            ("scan_forward", self.forward),
+            ("scan_split", self.split),
+            ("scan_ofs", self.ofs),
+            ("scan_ref", self.refs),
+            ("scan_prefixes", self.prefixes),
+        ] {
+            fori_core::trace::number("odb", key, n);
+        }
     }
 }
 
@@ -83,9 +156,8 @@ mod tests {
             scan.read_exact(&mut actual)?;
             assert_eq!(actual, expected);
         }
-        let result = scan.into_inner();
-        assert_eq!(result.calls, 4);
-        assert_eq!(result.bytes, 4250 - 12 + 64 + 4 * PREFIX as u64);
+        assert_eq!(scan.calls, 4);
+        assert_eq!(scan.bytes, 4250 - 12 + 64 + 4 * PREFIX as u64);
         Ok(())
     }
 
@@ -103,14 +175,14 @@ mod tests {
             scan.read_exact(&mut actual)?;
             assert_eq!(actual, expected);
         }
-        assert_eq!(scan.get_ref().calls, 3);
-        assert!(scan.get_ref().bytes <= end - 12);
+        assert_eq!(scan.calls, 3);
+        assert!(scan.bytes <= end - 12);
         assert!(scan.fill_buf()?.is_empty());
         Ok(())
     }
 
     #[test]
-    fn forward_base_borrows_only_unconsumed_bytes_and_continues_at_their_end() -> io::Result<()> {
+    fn bases_borrow_only_returned_bytes_and_continue_at_their_end() -> io::Result<()> {
         use super::super::window::Window;
         use fori_core::{Id, Sha1};
 
@@ -120,7 +192,7 @@ mod tests {
         Scan::position(&mut scan, 500, &[]);
         scan.read_exact(&mut [0; 20])?;
         let mut bases = Window::<Sha1>::default();
-        for (pos, available) in [(520, 108), (627, 1), (628, 0), (519, 0), (0, 0), (9000, 0)] {
+        for (pos, available) in [(520, 108), (627, 1), (628, 0), (519, 109), (500, 128), (499, 0), (0, 0), (9000, 0)] {
             let prefix = Scan::buffered_at(&scan, pos);
             assert_eq!(prefix.len(), available);
             let mut expected = [0; 40];
@@ -130,8 +202,33 @@ mod tests {
             prefix.chain(tail).read_exact(&mut actual)?;
             assert_eq!(actual, expected);
         }
-        assert_eq!(scan.buffer().len(), 108);
-        assert_eq!(scan.get_ref().calls, 1);
+        assert_eq!(scan.fill_buf()?.len(), 108);
+        assert_eq!(scan.calls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn backward_bases_survive_consumption_but_not_replacement() -> io::Result<()> {
+        let file = File::open(std::env::current_exe()?)?;
+        let mut scan = Scan::buffered(&file, 75_010);
+        scan.position(12, &[700, 1000, 75_000]);
+        scan.read_exact(&mut [0; 2])?;
+        scan.position(1000, &[75_000]);
+        scan.read_exact(&mut [0; PREFIX])?;
+        assert_eq!(scan.used, scan.filled);
+        let mut expected = [0; 42];
+        file.read_exact_at(&mut expected, 700)?;
+        assert_eq!(scan.buffered_at(700).get(..42), Some(expected.as_slice()));
+        assert_eq!(scan.calls, 1);
+        scan.position(75_000, &[]);
+        assert!(scan.buffered_at(700).is_empty());
+        assert!(scan.buffered_at(75_000).is_empty());
+        scan.read_exact(&mut [0; 10])?;
+        assert_eq!(scan.buffered_at(75_000).len(), 10);
+        assert!(scan.buffered_at(75_010).is_empty());
+        assert!(scan.buffered_at(700).is_empty());
+        assert!(scan.fill_buf()?.is_empty());
+        assert_eq!(scan.calls, 2);
         Ok(())
     }
 
