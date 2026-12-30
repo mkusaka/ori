@@ -1962,6 +1962,7 @@ impl<H: HashKind> Chain<H> {
         let mut folding = Vec::new();
         let mut retry = None;
         let resume_resolution = resume.as_ref().is_some_and(|saved| !saved.skip);
+        let rescheduled = resume.as_ref().and_then(|saved| saved.rescheduled);
         let (onto, completed) = if let Some(saved) = resume {
             retry = saved.retry;
             rewritten = saved.rewritten;
@@ -1972,10 +1973,17 @@ impl<H: HashKind> Chain<H> {
                     rewrite(&mut rewritten, source, self.start.tip);
                 }
             }
-            for name in ["message", "patch", "stopped-sha", "amend", "current-fixups", "rewritten-pending"] {
-                state::discard(ctx, &format!("rebase-merge/{name}"))?;
+            if let Some(control::Attempt { active, auto }) = rescheduled {
+                if let Some(tree) = auto {
+                    update(ctx, refs, b"AUTO_MERGE", Expected::Direct(tree), Change::Delete, b"")?;
+                }
+                update(ctx, refs, b"REBASE_HEAD", Expected::Direct(active), Change::Delete, b"")?;
+            } else {
+                for name in ["message", "patch", "stopped-sha", "amend", "current-fixups", "rewritten-pending"] {
+                    state::discard(ctx, &format!("rebase-merge/{name}"))?;
+                }
+                control::clear_pick(ctx, refs)?;
             }
-            control::clear_pick(ctx, refs)?;
             // A rescheduled command occupies both a done row and a todo row.
             // Recount when reopening rather than trusting the old progress total.
             journal.begin(ctx)?;
@@ -2015,11 +2023,13 @@ impl<H: HashKind> Chain<H> {
             refresh()?;
             (self.start.tip, skipped)
         };
-        state::finish_merge(ctx, refs)?;
-        if machine.rerere && resume_resolution {
-            crate::rerere::record::<H>(ctx)?;
+        if rescheduled.is_none() {
+            state::finish_merge(ctx, refs)?;
+            if machine.rerere && resume_resolution {
+                crate::rerere::record::<H>(ctx)?;
+            }
+            state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         }
-        state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         let mut head = initial;
         let mut picks = self.picks.into_iter();
         for _ in 0..skipped {

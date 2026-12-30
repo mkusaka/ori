@@ -17,6 +17,15 @@ use std::path::Path;
 // Only the plain, completed pick journal. Never retire an extra instruction,
 // reservation, stash, label, lock or draft along with this recovery.
 fn receipt(dir: &Path, mails: usize) -> Result<Option<Vec<Stamp>>> {
+    inventory(dir, mails, false)
+}
+
+// A rescheduled pick may have failed while writing its author script.
+pub(super) fn retry_receipt(dir: &Path) -> Result<Option<Vec<Stamp>>> {
+    inventory(dir, 0, true)
+}
+
+fn inventory(dir: &Path, mails: usize, retry: bool) -> Result<Option<Vec<Stamp>>> {
     let files: &[&str] = if mails != 0 {
         &[
             "head-name",
@@ -61,7 +70,12 @@ fn receipt(dir: &Path, mails: usize) -> Result<Option<Vec<Stamp>>> {
     }
     let mut stamps = Vec::new();
     for name in files {
-        let Some(stamp) = Stamp::get(&dir.join(name))? else { return Ok(None) };
+        let Some(stamp) = Stamp::get(&dir.join(name))? else {
+            if retry && matches!(*name, "author-script" | "rewritten-list") {
+                continue;
+            }
+            return Ok(None);
+        };
         stamps.push(stamp);
     }
     for n in 1..=mails {

@@ -25,7 +25,119 @@ pub(super) struct Resume<H: HashKind> {
     pub rewritten: Vec<u8>,
     pub folding: Vec<Id<H>>,
     pub resolved: Option<Id<H>>,
+    pub rescheduled: Option<Attempt<H>>,
     pub retry: Option<super::fold::Messages>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Attempt<H: HashKind> {
+    pub active: Id<H>,
+    pub auto: Option<Id<H>>,
+}
+
+// save_todo appends the attempted command to done before running it. A failed
+// pick goes back on todo without removing that row, even on repeated failures.
+fn rescheduled<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    journal: &Journal,
+    rewritten: &[u8],
+    (original, onto, tip): (Id<H>, Id<H>, Id<H>),
+    branch: &[u8],
+) -> Result<Option<Attempt<H>>> {
+    let completed = journal.completed;
+    let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+    let source = |line: &[u8]| line.strip_prefix(b"pick ")?.split(|&b| b == b' ').next().and_then(Id::<H>::from_hex);
+    let Some(active) = source(journal.line(completed)?) else { return Ok(None) };
+    let git = &ctx.repo.layout.git_dir;
+    // A successful pick immediately before the obstruction can leave its tree.
+    let auto = match machine.refs.read(RefName::new(b"AUTO_MERGE")?)? {
+        None => None,
+        Some(fori_refs::Target::Direct(id, _))
+            if tip != onto && id == revision::tree(machine.objects, tip, &mut Vec::new())? =>
+        {
+            Some(id)
+        }
+        _ => return Ok(None),
+    };
+    for key in [b"CHERRY_PICK_HEAD".as_slice(), b"REVERT_HEAD", b"MERGE_HEAD"] {
+        if machine.refs.read(RefName::new(key)?)?.is_some() {
+            return Ok(None);
+        }
+    }
+    for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_LABELS", "MERGE_RR", "SQUASH_MSG"] {
+        if read(git, name)?.is_some() {
+            return Ok(None);
+        }
+    }
+    if let Some(author) = read(&dir, "author-script")? {
+        let mut body = Vec::new();
+        machine.objects.read(&active, &mut body)?;
+        if author != super::Pause::author(&body) {
+            return Ok(None);
+        }
+    }
+    let direct = |key, id| -> Result<bool> {
+        Ok(matches!(machine.refs.read(RefName::new(key)?)?, Some(fori_refs::Target::Direct(value, _)) if value == id))
+    };
+    if !direct(b"REBASE_HEAD", active)?
+        || !direct(b"HEAD", tip)?
+        || !direct(b"ORIG_HEAD", original)?
+        || !branch.starts_with(b"refs/heads/")
+        || !direct(branch, original)?
+        || read(&dir, "orig-head")?.as_deref() != Some(format!("{original}\n").as_bytes())
+        || read(&dir, "onto")?.as_deref() != Some(format!("{onto}\n").as_bytes())
+        || read(&dir, "head-name")?.as_deref() != Some([branch, b"\n"].concat().as_slice())
+        || read(&dir, "msgnum")?.as_deref() != Some(format!("{completed}\n").as_bytes())
+        || read(&dir, "end")?.as_deref() != Some(format!("{}\n", journal.count() - 1).as_bytes())
+    {
+        return Ok(None);
+    }
+    let (done, todo) = journal.split(completed)?;
+    if read(&dir, "done")?.as_deref() != Some(done)
+        || read(&dir, "git-rebase-todo")?.as_deref() != Some(todo)
+        || read(&dir, "rewritten-list")?.as_deref().unwrap_or_default() != rewritten
+    {
+        return Ok(None);
+    }
+    let Some(backup) = read(&dir, "git-rebase-todo.backup")? else { return Ok(None) };
+    let mut planned = backup.split(|&b| b == b'\n').filter(|line| !line.is_empty() && !line.starts_with(b"#"));
+    // Count only distinct attempts before the todo boundary. Never collapse
+    // adjacent commands in the remaining program or edit the journal itself.
+    for i in 0..journal.count() {
+        let line = journal.line(i)?;
+        if i < completed && line == journal.line(i + 1)? {
+            continue;
+        }
+        if source(line).is_none() || planned.next() != Some(line) {
+            return Ok(None);
+        }
+    }
+    if planned.next().is_some() {
+        return Ok(None);
+    }
+    let mut cursor = tip;
+    let mut raw = Vec::new();
+    let mut mappings = rewritten.split_inclusive(|&b| b == b'\n').rev();
+    for i in (0..completed).rev() {
+        let line = journal.line(i)?;
+        if line == journal.line(i + 1)? {
+            continue;
+        }
+        let Some(id) = source(line) else { return Ok(None) };
+        if cursor == onto || id == active || mappings.next() != Some(format!("{id} {cursor}\n").as_bytes()) {
+            return Ok(None);
+        }
+        machine.objects.read(&cursor, &mut raw)?;
+        let commit = fori_history::Commit::<H>::parse(&raw)?;
+        let Some(parent) = crate::sequence::plan::parent(None, &commit)? else { return Ok(None) };
+        cursor = parent;
+    }
+    if cursor != onto || mappings.next().is_some() {
+        return Ok(None);
+    }
+    super::check_observers(ctx)?;
+    Ok(Some(Attempt { active, auto }))
 }
 
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<ExitStatus> {
@@ -403,6 +515,25 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if !skip && tree != base && !ids.is_empty() && base == revision::tree(&objects, original, &mut Vec::new())? {
         return Err(Error::invalid("index matches the original branch; check for an interrupted 'git rebase --abort'"));
     }
+    let starting = !skip
+        && completed == 0
+        && tip == onto
+        && resolved.is_none()
+        && !dropped
+        && request.redundant == super::Redundant::Drop
+        && read(&dir, "msgnum")?.is_none();
+    // A failed first done write leaves the first pick in neither list. Even if
+    // the user restores the staged tree, do not silently start at pick two.
+    if starting
+        && tree == base
+        && let Some(end) = read(&dir, "end")?
+        && end.trim_ascii() != journal.count().to_string().as_bytes()
+    {
+        eprintln!("error: incomplete rebase todo; check 'git rebase --edit-todo' or run 'git rebase --abort'");
+        return Ok(ExitStatus::Failure);
+    }
+    let mut attempted = None;
+    let mut receipt = None;
     // A linear replay advances todo, then done, then HEAD. Do not finish
     // across a gap if a writer stopped between those publications.
     if !skip
@@ -411,31 +542,96 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         && request.redundant == super::Redundant::Drop
         && (0..completed).all(|i| journal.line(i).is_ok_and(|line| line.starts_with(b"pick ")))
     {
-        let mut cursor = tip;
-        let mut raw = Vec::new();
-        // A skip can publish its mapping before the next todo lock fails.
-        let last = journal.line(completed - 1)?.split(|b| *b == b' ').nth(1).and_then(Id::<H>::from_hex);
-        let skipped = tree == base && last.is_some_and(|id| rewritten.ends_with(format!("{id} {tip}\n").as_bytes()));
-        for _ in usize::from(skipped)..completed {
-            if cursor == onto {
-                eprintln!(
-                    "error: unfinished pick in rebase journal; save edits and run 'git rebase --abort' to restart"
-                );
+        if completed < journal.count() && journal.line(completed - 1)? == journal.line(completed)? {
+            receipt = super::rollback::retry_receipt(&dir)?;
+            if tree == base && receipt.is_some() {
+                attempted = rescheduled(ctx, &machine, &journal, &rewritten, (original, onto, tip), branch)?;
+            }
+            if attempted.is_none() {
+                eprintln!("error: unfinished pick in rebase journal; verify the rescheduled command");
                 return Ok(ExitStatus::Failure);
             }
-            objects.read(&cursor, &mut raw)?;
-            let Some(parent) = fori_history::Commit::<H>::parse(&raw)?.parents().next() else { break };
-            cursor = parent;
-        }
-        if let Some(end) = read(&dir, "end")?
-            && end.trim_ascii() != journal.count().to_string().as_bytes()
-        {
-            eprintln!("error: incomplete rebase todo; check 'git rebase --edit-todo' or run 'git rebase --abort'");
-            return Ok(ExitStatus::Failure);
+        } else {
+            let mut cursor = tip;
+            let mut raw = Vec::new();
+            // A skip can publish its mapping before the next todo lock fails.
+            let last = journal.line(completed - 1)?.split(|b| *b == b' ').nth(1).and_then(Id::<H>::from_hex);
+            let skipped =
+                tree == base && last.is_some_and(|id| rewritten.ends_with(format!("{id} {tip}\n").as_bytes()));
+            for _ in usize::from(skipped)..completed {
+                if cursor == onto {
+                    eprintln!(
+                        "error: unfinished pick in rebase journal; save edits and run 'git rebase --abort' to restart"
+                    );
+                    return Ok(ExitStatus::Failure);
+                }
+                objects.read(&cursor, &mut raw)?;
+                let Some(parent) = fori_history::Commit::<H>::parse(&raw)?.parents().next() else { break };
+                cursor = parent;
+            }
+            if let Some(end) = read(&dir, "end")?
+                && end.trim_ascii() != journal.count().to_string().as_bytes()
+            {
+                eprintln!("error: incomplete rebase todo; check 'git rebase --edit-todo' or run 'git rebase --abort'");
+                return Ok(ExitStatus::Failure);
+            }
         }
     }
     if tree != base && read(&dir, "message")?.is_none() {
-        // Git sequencer.c: staged_changes_advice after a stopped exec.
+        // Git refreshes clean entries before staged_changes_advice, even on refusal.
+        if starting {
+            super::check_observers(ctx)?;
+            let refresh = state::refresh_snapshot(ctx, &objects, snapshot)?;
+            if let Some(path) = refresh.blocked {
+                return Err(fori_core::Reason::Locked(path).into());
+            }
+            // Do not shorten an existing total: it can be the only evidence of a lost todo row.
+            if refresh.clean
+                && let Some(backup) = read(&dir, "git-rebase-todo.backup")?
+                && let Some(tail) = backup.strip_prefix(todo.as_slice())
+                && tail.split(|&b| b == b'\n').all(|line| line.is_empty() || line.starts_with(b"#"))
+                && read(&dir, "end")?.is_none()
+                && read(&dir, "done")?.is_none()
+                && branch.starts_with(b"refs/heads/")
+                && ids.len() == journal.count()
+                && (0..journal.count()).all(|i| journal.line(i).is_ok_and(|line| line.starts_with(b"pick ")))
+            {
+                // Only recreate a missing initial total. Recheck the plain journal
+                // under end.lock; a peer can still create end, so never replace it.
+                state::fresh_rebase_total(ctx, format!("{}\n", journal.count()).as_bytes(), || {
+                    machine.check_head(b"HEAD", tip)?;
+                    let orig_line = format!("{original}\n");
+                    let onto_line = format!("{onto}\n");
+                    let expected: &[(&str, &[u8])] = &[
+                        ("git-rebase-todo", &todo),
+                        ("git-rebase-todo.backup", &backup),
+                        ("head-name", &name),
+                        ("orig-head", orig_line.as_bytes()),
+                        ("onto", onto_line.as_bytes()),
+                        ("interactive", b""),
+                        ("drop_redundant_commits", b""),
+                        ("no-reschedule-failed-exec", b""),
+                    ];
+                    for &(key, value) in expected {
+                        if read(&dir, key)?.as_deref() != Some(value) {
+                            return Err(Error::invalid("initial rebase state changed"));
+                        }
+                    }
+                    for entry in std::fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))? {
+                        let file = entry.map_err(|e| Error::io("read", &dir, e))?.file_name();
+                        if file != "end.lock" && !expected.iter().any(|&(key, _)| file == key) {
+                            return Err(Error::invalid("unexpected initial rebase state"));
+                        }
+                    }
+                    if crate::sequence::plan::preview(ctx, &objects)?.0 != base
+                        || !matches!(refs.read(RefName::new(branch)?)?, Some(fori_refs::Target::Direct(id, _)) if id == original)
+                    {
+                        return Err(Error::invalid("initial rebase state changed"));
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         eprintln!(
             "error: you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend \n\nIf they are meant to go into a new commit, run:\n\n  git commit \n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n"
         );
@@ -564,6 +760,18 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             chain.reparent(new_tip)?;
         }
     }
+    if attempted.is_some() {
+        let refresh = state::refresh_snapshot(ctx, &objects, snapshot)?;
+        if let Some(path) = refresh.blocked {
+            return Err(fori_core::Reason::Locked(path).into());
+        }
+        if !refresh.clean
+            || rescheduled(ctx, &machine, &journal, &rewritten, (original, onto, tip), branch)? != attempted
+            || super::rollback::retry_receipt(&dir)? != receipt
+        {
+            return Err(Error::invalid("rescheduled rebase pick changed"));
+        }
+    }
     chain.publish(
         ctx,
         &machine,
@@ -580,6 +788,15 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             notes,
         },
         journal,
-        Some(Resume { onto, completed, skip: skip && !finish_fold, rewritten, folding, resolved, retry }),
+        Some(Resume {
+            onto,
+            completed,
+            skip: skip && !finish_fold,
+            rewritten,
+            folding,
+            resolved,
+            retry,
+            rescheduled: attempted,
+        }),
     )
 }
