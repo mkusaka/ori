@@ -41,6 +41,8 @@ impl Input<'_> {
     fn section(&mut self, key: &mut Vec<u8>, line: &mut usize) -> Result<()> {
         self.pop();
         key.clear();
+        // One reusable buffer for the section and its variable names.
+        key.reserve(32);
         while self.peek().is_some_and(|c| name(c) || c == b'.') {
             key.push(self.pop().ok_or_else(syntax)?.to_ascii_lowercase())
         }

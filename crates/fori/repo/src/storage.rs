@@ -95,17 +95,18 @@ fn shared(config: &Config) -> Result<i32> {
         },
     }
 }
-fn compression(config: &Config, key: &str, default: i64) -> Result<i32> {
-    match config.integer(key, default)? {
-        level @ -1..=9 => Ok(level as i32),
+fn compression(config: &Config, key: &str) -> Result<Option<i32>> {
+    match config.optional_integer(key)? {
+        None => Ok(None),
+        Some(level @ -1..=9) => Ok(Some(level as i32)),
         _ => Err(Error::invalid("bad compression level")),
     }
 }
 fn size(config: &Config, key: &str) -> Result<Option<usize>> {
-    if config.raw(key).is_none() {
-        return Ok(None);
-    }
-    usize::try_from(config.integer(key, 0)?).map(Some).map_err(|_| Error::invalid("invalid storage size"))
+    config
+        .optional_integer(key)?
+        .map(|n| usize::try_from(n).map_err(|_| Error::invalid("invalid storage size")))
+        .transpose()
 }
 fn fsync_method(config: &Config) -> Result<FsyncMethod> {
     match config.raw("core.fsyncmethod") {
@@ -120,11 +121,7 @@ impl Storage {
     pub fn new(config: &Config) -> Result<Self> {
         let fsync_method = fsync_method(config)?;
         let mask = durability(config)?;
-        let base = if config.raw("core.compression").is_some() {
-            Some(i64::from(compression(config, "core.compression", -1)?))
-        } else {
-            None
-        };
+        let base = compression(config, "core.compression")?;
         Ok(Self {
             fsync_method,
             fsync_loose: mask & LOOSE != 0,
@@ -134,8 +131,8 @@ impl Storage {
             fsync_index: mask & INDEX != 0,
             fsync_reference: mask & REF != 0,
             write_reverse_index: config.boolean("pack.writereverseindex", true)?,
-            loose_compression: compression(config, "core.loosecompression", base.unwrap_or(1))?,
-            pack_compression: compression(config, "pack.compression", base.unwrap_or(-1))?,
+            loose_compression: compression(config, "core.loosecompression")?.or(base).unwrap_or(1),
+            pack_compression: compression(config, "pack.compression")?.or(base).unwrap_or(-1),
             shared_repository: shared(config)?,
             delta_cache_bytes: size(config, "core.deltabasecachelimit")?,
             pack_threads: size(config, "pack.threads")?.filter(|n| *n != 0),
@@ -162,6 +159,45 @@ mod tests {
         for invalid in [b"fsyncMethod=other".as_slice(), b"fsyncMethod"] {
             c.parse(source(), &[b"[core]\n", invalid].concat())?;
             assert!(Storage::new(&c).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn optional_numbers_keep_validation_and_independent_defaults() -> Result<()> {
+        let source = || Source { scope: Scope::Local, file: None };
+        for (input, levels, threads, cache) in [
+            ("[core]\ncompression=-1", (-1, -1), None, None),
+            ("[core]\ncompression=0\n[pack]\nthreads=0", (0, 0), None, None),
+            ("[pack]\ncompression=4\nthreads=2", (1, 4), Some(2), None),
+            ("[core]\nlooseCompression=9\ndeltaBaseCacheLimit=0", (9, -1), None, Some(0)),
+            (
+                "[core]\ncompression=4\ncompression=8\nlooseCompression=0\ndeltaBaseCacheLimit=2k",
+                (0, 8),
+                None,
+                Some(2048),
+            ),
+        ] {
+            let mut c = Config::default();
+            c.parse(source(), input.as_bytes())?;
+            let s = Storage::new(&c)?;
+            assert_eq!((s.loose_compression, s.pack_compression), levels);
+            assert_eq!(s.pack_threads, threads);
+            assert_eq!(s.delta_cache_bytes, cache);
+        }
+        for input in [
+            "[core]\ncompression=10\nlooseCompression=1\n[pack]\ncompression=1",
+            "[core]\ncompression",
+            "[core]\nlooseCompression=-2",
+            "[pack]\ncompression=10",
+            "[pack]\nthreads=1\nthreads",
+            "[pack]\nthreads=-1",
+            "[core]\ndeltaBaseCacheLimit",
+            "[core]\ndeltaBaseCacheLimit=-1",
+            "[core]\ndeltaBaseCacheLimit=9999999999999999999999g",
+        ] {
+            let mut c = Config::default();
+            c.parse(source(), input.as_bytes())?;
+            assert!(Storage::new(&c).is_err(), "{input}");
         }
         Ok(())
     }

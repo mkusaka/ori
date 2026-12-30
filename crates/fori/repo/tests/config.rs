@@ -18,6 +18,28 @@ fn plain_values_borrow_the_input() {
 }
 
 #[test]
+fn reused_key_buffer_preserves_long_and_escaped_subsections() {
+    let mut config = fori_repo::Config::default();
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    for len in [1, 31, 32, 33, 255, 256, 257, 4096, 2] {
+        let subsection = "S".repeat(len);
+        let variable = "K".repeat(len);
+        input.extend_from_slice(format!("[Demo \"{subsection}\\\".Case\"]\r\n{variable} = {len}\r\n").as_bytes());
+        expected.push((format!("DEMO.{subsection}\".Case.{variable}"), len.to_string()));
+    }
+    input.extend_from_slice(b"[x]\nA\n");
+    config.parse(fori_repo::Source { scope: Scope::Local, file: None }, &input).unwrap();
+    assert_eq!(config.entries().count(), expected.len() + 1);
+    for (i, (key, value)) in expected.iter().enumerate() {
+        assert_eq!(config.get(key), Some(value.as_bytes()));
+        assert_eq!(config.raw(&key.to_ascii_lowercase()), None);
+        assert_eq!(config.entry_line(i), Some(2 * (i + 1)));
+    }
+    assert_eq!(config.raw("X.a"), Some(None));
+}
+
+#[test]
 fn indexed_all_preserves_unset_empty_and_interleaved_values() {
     let mut config = fori_repo::Config::default();
     for scope in [Scope::System, Scope::Command] {

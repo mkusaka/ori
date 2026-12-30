@@ -48,6 +48,16 @@ impl Selection<'_> {
     }
 }
 
+// A miss can skip both normalization and the full lookup. Fold only the
+// outer bytes: subsection case still matters in the exact comparison.
+fn key_bit(key: &[u8]) -> u64 {
+    let first = key.first().copied().unwrap_or_default().to_ascii_lowercase();
+    let last = key.last().copied().unwrap_or_default().to_ascii_lowercase();
+    1u64.rotate_left(key.len() as u32 ^ (u32::from(first) << 2) ^ u32::from(last))
+}
+
+const SMALL: usize = 8;
+
 #[derive(Default, Debug)]
 pub struct Config {
     /// Invocation overrides, separate from repository configuration keys.
@@ -55,6 +65,7 @@ pub struct Config {
     sources: Vec<Source>,
     data: Vec<u8>,
     entries: Vec<Entry>,
+    key_bits: u64,
     last: HashMap<u64, usize>,
     pub(crate) includes: bool,
     pub(crate) extensions: bool,
@@ -93,6 +104,13 @@ impl Config {
         let id = self.source(source);
         super::parse::located(bytes, |line, k, v| {
             if select.wants(k) {
+                // Bound the initial reservation and skip it for filtered files.
+                if self.entries.is_empty() {
+                    self.data.reserve(bytes.len().min(256));
+                    if bytes.len() >= 128 {
+                        self.entries.reserve(SMALL);
+                    }
+                }
                 self.push_at(id, line, k, v);
             }
             Ok(())
@@ -125,7 +143,6 @@ impl Config {
         self.extensions |= key.starts_with(b"extensions.");
         // The usual single core section fits in a few cache lines. Avoid
         // building a hash table for it; promote once, keeping value rings.
-        const SMALL: usize = 8;
         if i == SMALL {
             self.last.reserve(SMALL * 2);
             for (pos, entry) in self.entries.iter_mut().enumerate() {
@@ -133,13 +150,15 @@ impl Config {
                 entry.collision = self.last.insert(hash, pos).unwrap_or(usize::MAX);
             }
         }
+        let bit = key_bit(key);
         let (head, previous) = if i < SMALL {
-            (usize::MAX, self.last_index(key))
+            (usize::MAX, if self.key_bits & bit == 0 { None } else { self.last_index(key) })
         } else {
             let hash = self.last.hasher().hash_one(key);
             let head = self.last.insert(hash, i).unwrap_or(usize::MAX);
             (head, self.find(head, key))
         };
+        self.key_bits |= bit;
         let (key, collision, next) = if let Some(j) = previous {
             let old = &mut self.entries[j];
             let next = std::mem::replace(&mut old.next, i);
@@ -189,6 +208,9 @@ impl Config {
         self.find(*self.last.get(&hash)?, key)
     }
     fn lookup(&self, key: &str) -> Option<usize> {
+        if self.key_bits & key_bit(key.as_bytes()) == 0 {
+            return None;
+        }
         self.last_index(&canonical(key.as_bytes()))
     }
     pub fn all<'a>(&'a self, key: &str) -> impl Iterator<Item = Option<&'a [u8]>> + use<'a> {
@@ -214,11 +236,10 @@ impl Config {
         }
     }
     pub fn integer(&self, key: &str, default: i64) -> Result<i64> {
-        match self.raw(key) {
-            None => Ok(default),
-            Some(Some(v)) => integer(v),
-            _ => Err(number_error()),
-        }
+        Ok(self.optional_integer(key)?.unwrap_or(default))
+    }
+    pub(crate) fn optional_integer(&self, key: &str) -> Result<Option<i64>> {
+        self.raw(key).map(|v| integer(v.ok_or_else(number_error)?)).transpose()
     }
 }
 #[test]
@@ -248,6 +269,72 @@ fn selective_parse_validates_skipped_values_and_retains_dependencies() -> Result
     assert_eq!(c.line(b"x.keep"), Some(4));
     assert_eq!(c.get("x.drop"), None);
     assert!(c.parse_selected(source(), b"[x]\ndrop=\\q\n", selection).is_err());
+    Ok(())
+}
+
+#[test]
+fn negative_filter_matches_linear_lookup_across_appends() -> Result<()> {
+    let mut config = Config::default();
+    let mut queries = vec![String::new(), "X".into(), "DEMO.Sub.Field".into(), "demo.sub.field".into()];
+    // Same length and same outer bytes; these deliberately share a bit.
+    for n in 0..32 {
+        queries.push(format!("Demo.Sub.Key{n:02}z"));
+        queries.push(format!("DEMO.sub.KEY{n:02}Z"));
+    }
+    for count in [0, 1, 7, 8, 9, 16, 32] {
+        let mut next = Config::default();
+        let source = next.source(Source { scope: Scope::Command, file: None });
+        for n in config.entries.len()..count {
+            let key = format!("demo.Sub.key{n:02}z");
+            next.push(source, key.as_bytes(), Some(&[n as u8]));
+        }
+        config.append(next);
+        for query in &queries {
+            let normalized = canonical(query.as_bytes());
+            let expected = config.entries().rev().find(|(_, k, _)| *k == normalized.as_ref()).map(|(_, _, v)| v);
+            assert_eq!(config.raw(query), expected, "{query} at {count}");
+        }
+    }
+    assert_eq!(config.key_bits.count_ones(), 1);
+    let mut more = Config::default();
+    more.parse(Source { scope: Scope::Worktree, file: None }, b"[Demo \"Sub\"]\nkey00Z\nfield=\nkey00z=last\n")?;
+    config.append(more);
+    assert_eq!(config.raw("Demo.Sub.FIELD"), Some(Some(b"".as_slice())));
+    assert_eq!(config.raw("Demo.sub.FIELD"), None);
+    assert_eq!(config.line(b"demo.Sub.key00z"), Some(4));
+    assert!(config.all("DEMO.Sub.KEY00Z").eq([Some([0].as_slice()), None, Some(b"last")]));
+    Ok(())
+}
+
+#[test]
+fn filter_saturation_never_replaces_an_exact_match() {
+    let mut config = Config::default();
+    let source = config.source(Source { scope: Scope::Local, file: None });
+    for len in 1..=64 {
+        let key = "a".repeat(len);
+        config.push(source, key.as_bytes(), Some(key.as_bytes()));
+    }
+    assert_eq!(config.key_bits, u64::MAX);
+    for len in 1..=130 {
+        let key = "a".repeat(len);
+        assert_eq!(config.get(&key.to_ascii_uppercase()), (len <= 64).then_some(key.as_bytes()));
+        assert_eq!(config.get(&"b".repeat(len)), None);
+    }
+}
+
+#[test]
+fn selected_parse_reserves_only_for_retained_entries() -> Result<()> {
+    let source = || Source { scope: Scope::Local, file: None };
+    let mut c = Config::default();
+    let input = b"[demo]\nignored=value\n".repeat(128);
+    c.parse_selected(source(), &input, Selection(Some(&|_| false)))?;
+    assert_eq!((c.entries.capacity(), c.data.capacity(), c.key_bits), (0, 0, 0));
+    let mut mixed = input;
+    mixed.extend_from_slice(b"[Core]\nBare=false\n");
+    c.parse_selected(source(), &mixed, Selection(Some(&|_| false)))?;
+    assert_eq!(c.entries.len(), 1);
+    assert!(c.data.capacity() < mixed.len());
+    assert!(!c.boolean("CORE.BARE", true)?);
     Ok(())
 }
 
