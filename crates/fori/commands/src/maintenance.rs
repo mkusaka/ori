@@ -285,8 +285,8 @@ pub(super) fn automatic<H: fori_core::HashKind>(
 
 fn check_combination(tasks: &[Task]) -> Result<()> {
     if tasks.contains(&Task::Gc)
-        && tasks.len() > 1
-        && !(tasks.len() == 2 && tasks.iter().any(|t| matches!(t, Task::Graph | Task::PackRefs | Task::Expire)))
+        && !(tasks.len() == 2 && tasks.contains(&Task::Graph))
+        && !tasks.iter().all(|t| matches!(t, Task::Gc | Task::PackRefs | Task::Expire))
     {
         return Err(Error::unsupported("combined maintenance tasks"));
     }
@@ -299,15 +299,6 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
         [] => Ok(ExitStatus::Success),
         [Task::Graph] => graph(ctx, run),
         [Task::Gc] => gc::maintenance(ctx, run),
-        [task, Task::Gc] | [Task::Gc, task] if matches!(task, Task::PackRefs | Task::Expire) => {
-            let after = tasks[0] == Task::Gc;
-            let enabled = !run.auto
-                || *task != Task::Expire
-                || ctx.repo.config.integer("maintenance.reflog-expire.auto", 100)? != 0;
-            let companion = (enabled && (after || !run.auto || needed::<H>(ctx, &[*task])?))
-                .then_some(GcTask::Foreground { task: *task, after });
-            gc::maintenance(ctx, Invocation { companion, ..run })
-        }
         [Task::Graph, Task::Gc] | [Task::Gc, Task::Graph] => {
             let after = tasks[0] == Task::Gc;
             let companion = match graph_limit(ctx, run.auto)? {
@@ -316,6 +307,39 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
                 }
                 _ => None,
             };
+            gc::maintenance(ctx, Invocation { companion, ..run })
+        }
+        _ if tasks.contains(&Task::Gc) => {
+            // Task selection is unique. Only pack-refs and expiry can join this pass.
+            let mut foreground = [None; 2];
+            let mut after = false;
+            let mut sampled = false;
+            for &task in tasks {
+                if task == Task::Gc {
+                    after = true;
+                    continue;
+                }
+                if run.auto {
+                    let opens_store = match task {
+                        Task::Expire => match ctx.repo.config.integer("maintenance.reflog-expire.auto", 100)? {
+                            0 => continue,
+                            limit => limit > 0,
+                        },
+                        _ => true,
+                    };
+                    // Both automatic conditions use the same opened reftable stack.
+                    // Only scheduling is shared; writers always reopen the current store.
+                    if !after && opens_store && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+                        sampled = true;
+                    }
+                    if (sampled || !after) && !needed::<H>(ctx, &[task])? {
+                        continue;
+                    }
+                }
+                let index = usize::from(foreground[0].is_some());
+                foreground[index] = Some((task, after));
+            }
+            let companion = foreground[0].map(|_| GcTask::Foreground { tasks: foreground, sampled });
             gc::maintenance(ctx, Invocation { companion, ..run })
         }
         [Task::Loose] => crate::repack::loose_objects::<H>(ctx, run),
@@ -735,7 +759,7 @@ pub(super) struct Permit {
 #[derive(Clone, Copy)]
 pub(super) enum GcTask {
     Graph { threshold: usize, after: bool },
-    Foreground { task: Task, after: bool },
+    Foreground { tasks: [Option<(Task, bool)>; 2], sampled: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -752,28 +776,44 @@ impl Invocation {
         ctx: &mut Context<'_>,
         after: bool,
     ) -> Result<ExitStatus> {
-        let Some(GcTask::Foreground { task, after: phase }) = self.companion else { return Ok(ExitStatus::Success) };
-        if phase != after {
-            return Ok(ExitStatus::Success);
-        }
-        // GC may itself have packed refs or expired logs. Resample against the new store.
+        let Some(GcTask::Foreground { mut tasks, sampled }) = self.companion else { return Ok(ExitStatus::Success) };
+        // An earlier writer may have packed refs or expired logs. Resample against the new store.
         let changed = |err: Error| match err.reason() {
             Reason::Unsupported(_) => Error::invalid("ref storage changed during maintenance"),
             _ => err,
         };
-        if after && self.auto && !needed::<H>(ctx, &[task]).map_err(changed)? {
-            return Ok(ExitStatus::Success);
+        if self.auto && after && !sampled {
+            for slot in &mut tasks {
+                if let Some((task, true)) = *slot
+                    && !needed::<H>(ctx, &[task]).map_err(changed)?
+                {
+                    *slot = None;
+                }
+            }
         }
-        match task {
-            Task::PackRefs => pack_refs_task(ctx, self.auto),
-            Task::Expire => expire_task(ctx, self),
-            _ => Err(Error::invalid("invalid foreground gc task")),
+        for (task, phase) in tasks.into_iter().flatten() {
+            if phase != after {
+                continue;
+            }
+            let status = match task {
+                Task::PackRefs => pack_refs_task(ctx, self.auto),
+                Task::Expire => expire_task(ctx, self),
+                _ => Err(Error::invalid("invalid foreground gc task")),
+            }
+            .map_err(changed)?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
         }
-        .map_err(changed)
+        Ok(ExitStatus::Success)
+    }
+
+    fn expires_with_gc(self) -> bool {
+        matches!(self.companion, Some(GcTask::Foreground { tasks, .. }) if tasks.iter().flatten().any(|(t, _)| *t == Task::Expire))
     }
 
     pub(super) fn check_log_roots(self, ctx: &Context<'_>) -> Result<()> {
-        if matches!(self.companion, Some(GcTask::Foreground { task: Task::Expire, .. })) && protected_logs(ctx)? {
+        if self.expires_with_gc() && protected_logs(ctx)? {
             return Err(Error::invalid("gc roots changed before reflog expiry"));
         }
         Ok(())
@@ -781,7 +821,7 @@ impl Invocation {
 
     // Validate companion writers before foreground GC publishes refs or logs.
     pub(super) fn check_companion(self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
-        if matches!(self.companion, Some(GcTask::Foreground { task: Task::Expire, .. })) {
+        if self.expires_with_gc() {
             return check_expiry(ctx, self);
         }
         let Some(GcTask::Graph { threshold, .. }) = self.companion else { return Ok(ExitStatus::Success) };

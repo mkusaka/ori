@@ -222,6 +222,9 @@ jobs:
       - name: Compare GC and independent reflog expiry in both orders
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_expire.py" --kind '${{ matrix.kind }}' --native
+      - name: Check GC alongside both foreground maintenance tasks
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_gc_group.py" --kind '${{ matrix.kind }}' --native
       - name: Compare GC and independent ref packing in both orders
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_refs.py" --kind '${{ matrix.kind }}' --native

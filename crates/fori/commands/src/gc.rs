@@ -209,7 +209,10 @@ fn collect<H: HashKind>(
             let Some(run) = invocation else { return Ok(ExitStatus::Success) };
             return match run.companion {
                 Some(GcTask::Graph { threshold, .. }) => write_graph(ctx, threshold, invocation),
-                Some(GcTask::Foreground { task, .. }) => maintenance::group::<H>(ctx, run, &[task]),
+                Some(GcTask::Foreground { tasks, .. }) => {
+                    let tasks: Vec<_> = tasks.into_iter().flatten().map(|(task, _)| task).collect();
+                    maintenance::group::<H>(ctx, run, &tasks)
+                }
                 None => Ok(ExitStatus::Success),
             };
         };
