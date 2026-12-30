@@ -18,6 +18,7 @@ mod merge;
 pub use merge::{Edit, WriteOptions};
 mod offsets;
 mod rewrite;
+mod sections;
 mod sparse;
 pub use sparse::SparseWriter;
 mod splice;
@@ -111,15 +112,10 @@ impl<H: HashKind> Index<H> {
         let count = word(&mut data)? as usize;
         let layout = layout::Layout::read::<H, RANGES, RACY>(&mut data, body, count, version, time, nanos)?;
         let end = body.len() - data.len();
-        let mut extensions = Vec::new();
-        while !data.is_empty() {
-            let tag: [u8; 4] = take(&mut data, 4)?.try_into().map_err(|_| bad())?;
-            let len = word(&mut data)? as usize;
-            let payload = extension::payload(&mut data, body.len(), len).ok_or_else(bad)?;
-            if !dispatch::record(&mut extensions, tag, payload) {
-                return Err(Error::unsupported("mandatory index extension"));
-            }
-        }
+        let extensions = sections::read(data, body.len()).map_err(|failure| match failure {
+            sections::Failure::Truncated => bad(),
+            sections::Failure::Mandatory => Error::unsupported("mandatory index extension"),
+        })?;
         let mut index = Self { bytes, version, end, checksum, layout, extensions, monitor: None };
         let plain = extension::admit(
             index.layout.unnamed,

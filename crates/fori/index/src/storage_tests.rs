@@ -68,6 +68,33 @@ fn split_links_require_a_matching_plain_base_and_complete_bitmap_pair() -> Resul
 }
 
 #[test]
+fn extension_scan_never_reads_a_header_from_the_trailer() -> Result<()> {
+    use fori_core::{Reason, Sha256};
+
+    fn check<H: HashKind>() -> Result<()> {
+        let mut bytes = b"TREE\0\0\0\0TEST\0\0\x01\0".to_vec();
+        // An ignored 256-byte payload starts with a mandatory-looking header.
+        bytes.extend_from_slice(b"abcd\0\0\0\0");
+        bytes.resize(16 + 256, 0);
+        bytes.extend_from_slice(b"REUC\0\0\0\x03end");
+        let index = parse::<H>(&bytes)?;
+        assert_eq!(index.extensions.len(), 2);
+        assert_eq!(index.extension(b"REUC"), Some(b"end".as_slice()));
+        assert_eq!(index.extensions[1].payload.end, index.as_bytes().len() - H::LEN);
+
+        let end = bytes.len();
+        bytes.extend_from_slice(b"abcd\0\0\0\x01!");
+        for n in 1..=8 {
+            assert!(matches!(parse::<H>(&bytes[..end + n]), Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+        }
+        assert!(matches!(parse::<H>(&bytes), Err(e) if matches!(e.reason(), Reason::Unsupported(_))));
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn extension_dispatch_keeps_the_first_payload_and_skips_only_optional_tags() -> Result<()> {
     use fori_core::Reason;
 

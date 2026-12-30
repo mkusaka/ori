@@ -872,7 +872,7 @@ not verify the entire scan, `sdir` extension validation or sparse expansion.
 ### F29 — index extension ranges and monitor deferral
 
 `compat/verify/fori_extension.rs` imports `crates/fori/index/src/extension.rs`.
-`Index::decode` calls `payload` after reading the tag and length. Given a suffix
+`Index::decode` uses F36's `sections::read` to call `payload` after each header. Given a suffix
 of the body without its checksum, success consumes exactly the declared bytes
 and gives their absolute half-open range. Truncation leaves the suffix unchanged.
 The harness checks the returned slice against the body and composes two payloads
@@ -886,8 +886,8 @@ index can parse its monitor immediately. A split index must wait for merged row
 ordinals. Controls change the offset, consumed slice, required markers, error
 class, hash width and monitor permission.
 
-This assumes correct header decoding, body boundary and layout flags. F35
-checks tag dispatch and first-match lookup separately. F29 does not verify
+F36 checks header decoding, assuming the correct body boundary. Layout flags
+remain caller inputs. F35 checks tag dispatch and first-match lookup. F29 does not verify
 checksum computation, base identity, bitmap contents or the expansion loop.
 
 ### F30 — split index base and bitmap handoff
@@ -1002,7 +1002,7 @@ that only accepts the empty-output examples cannot pass.
 ### F35 — index extension dispatch and first-match lookup
 
 `compat/verify/fori_dispatch.rs` imports `crates/fori/index/src/dispatch.rs`
-and F29's `extension.rs`. After validating a payload, `Index::decode` calls
+and F29's `extension.rs`. After validating a payload, `sections::read` calls
 `record`. It appends exactly one unchanged tag and range for `TREE`, `REUC`,
 `UNTR`, `FSMN`, `EOIE`, `IEOT`, `link` or `sdir`, preserving all earlier
 entries. Other tags leave the list unchanged and are accepted exactly when
@@ -1016,8 +1016,29 @@ even an empty first payload wins. This describes the existing lookup policy,
 not a claim about how other readers interpret duplicates. Controls change tag
 bytes, optional boundaries, retained ranges and search order.
 
-The proof starts with a decoded tag and range. It does not verify the outer
-header loop, the final slice lookup, allocation or individual payload parsers.
+F35 starts with a decoded tag and range. F36 verifies the enclosing loop.
+
+### F36 — entire index extension suffix
+
+`compat/verify/fori_sections.rs` imports `crates/fori/index/src/sections.rs`
+with the production F29 payload and F35 dispatch modules. `Index::decode`
+passes `read` the suffix after the index rows and the length of the body
+excluding the checksum. Given this boundary, the loop terminates and its
+result agrees with a recursive interpretation of the bytes. Each header is
+four tag bytes and a big-endian 32-bit payload length. A partial header or
+short payload is malformed, even for an unknown mandatory tag. A complete
+unknown mandatory extension stops the scan as unsupported.
+
+Success requires consuming the whole suffix. Known tags retain their exact
+absolute ranges in order; skipped optional payloads cannot supply headers.
+At most one range is retained per eight bytes. Each range lies inside the
+suffix with at least eight bytes between consecutive payloads. The harness
+checks optional skipping, refusal precedence, two complete records followed
+by a partial header, and the bounds of every successful F35 lookup.
+
+The proof does not locate the start of the suffix, verify the checksum,
+model allocation failure, or check the caller's final slice operation or
+individual payload parsers.
 
 ## Properties
 
