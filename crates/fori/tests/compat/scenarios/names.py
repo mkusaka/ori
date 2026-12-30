@@ -1996,6 +1996,73 @@ def head_target(r):
     yield step('fsck')
 
 
+def symbolic_options(r):
+    seed(r)
+    alias = 'refs/heads/alias'
+    r.setup('symbolic-ref', 'refs/heads/mid', 'refs/heads/main')
+    yield step('symbolic-ref', '-qmcreate', alias, 'refs/heads/mid')
+    for args in [('--sh',), ('--no-rec',), ('--short', '--no-short'), ('--no-recurse', '--rec'),
+                 ('--delete', '--no-delete'), ('-q', '--no-quiet'), ('-m', '', '-mvalid'),
+                 ('-m', '--delete'), ('--end-of-options',), ('--',)]:
+        yield step('symbolic-ref', *args, alias)
+    yield step('symbolic-ref', '--q', 'refs/heads/main')
+    yield step('symbolic-ref', '-q', '--no-q', 'refs/heads/main')
+    yield step('symbolic-ref', alias, 'refs/heads/bad..name')
+    yield step('symbolic-ref', '-qd', alias)
+    yield step('symbolic-ref', '-q', alias)
+    yield step('symbolic-ref', '-qd', 'HEAD')
+    yield step('symbolic-ref', '-q', '--no-d', 'HEAD')
+    yield step('show-ref', '--branches')
+
+
+def update_options(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    name, alias = 'refs/heads/side', 'refs/heads/alias'
+    yield step('update-ref', '-mfirst', '--cre', name, 'HEAD~')
+    yield step('symbolic-ref', alias, name)
+    yield step('update-ref', '--no-deref', '--deref', '-msecond', alias, 'HEAD', 'HEAD~')
+    yield step('symbolic-ref', '--no-recurse', alias)
+    yield step('update-ref', '--no-d', '--no-no-deref', alias, 'HEAD~')
+    yield step('update-ref', '--no-d', '--no-no-de', alias, 'HEAD')
+    yield step('symbolic-ref', '--no-recurse', alias)
+    yield step('update-ref', '--no-d', '-m', '-d', alias, 'HEAD~')
+    yield step('symbolic-ref', '-q', alias)
+    yield step('reflog', 'show', '--format=%gs', name)
+    yield step('update-ref', '-dmremove', alias)
+    yield step('update-ref', '--st', '--no-stdin', '-m', '', '-mnext', name, 'HEAD')
+    yield step('update-ref', '--end-of-options', name, 'HEAD~')
+    yield step('update-ref', '--batch-updates', '--no-batch-updates', name, 'HEAD')
+    yield step('update-ref', '--std', '-0z', data=b'create refs/heads/batch\0HEAD\0')
+    yield step('update-ref', '-0', '--stdin', data=b'delete refs/heads/batch\n')
+    yield step('update-ref', '--stdin', '--no-create-reflog', data=b'verify refs/heads/side HEAD\n')
+    yield step('show-ref', '--branches')
+
+
+def ref_option_errors(r):
+    seed(r)
+    name = 'refs/heads/side'
+    r.setup('branch', 'side')
+    for command in ('update-ref', 'symbolic-ref'):
+        for args in [(), ('-m',), ('-m', '', name), ('--unknown',), ('-x',), ('--no',), ('--no-',),
+                     ('-dh',), ('-d', '--help-all'), ('-d', name, 'HEAD', 'HEAD')]:
+            yield step(command, *args)
+    for arg in ('--quiet=1', '--no-rec=1', '--del=x', '--no-short=x', '-qx'):
+        yield step('symbolic-ref', arg, name)
+    for arg in ('--deref=x', '--no-deref=x', '--no-no-deref=x', '--st=x', '--no-cre=x', '--delete', '-0', '-z'):
+        yield step('update-ref', arg, name, 'HEAD')
+    for args in [('-d',), (name,), (name, ''), (name, 'bad'), (name, 'HEAD', 'bad'), ('-d', name, 'bad')]:
+        yield step('update-ref', *args)
+    for args in [('-d',), (name,), ('-z0d',)]:
+        yield step('update-ref', '--stdin', *args, data=b'delete refs/heads/side\n')
+    yield step('show-ref', '--verify', name)
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    yield step('symbolic-ref', '--sh', 'HEAD')
+    yield step('update-ref', '--std', data=b'delete refs/heads/side\n')
+    yield step('update-ref', '--no-no-d', '-d', name)
+    yield step('show-ref', '--verify', name)
+
+
 def symref_conflicts(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'next')
@@ -2441,6 +2508,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.broken-tag-links': broken_tag_links,
          'names.broken-main-head': broken_main_head,
          'names.symref-conflicts': symref_conflicts,
+         'names.symbolic-options': symbolic_options,
+         'names.update-options': update_options,
+         'names.ref-option-errors': ref_option_errors,
          'names.show-widths': show_widths,
          'names.show-options': show_options,
          'names.show-exclude': show_exclude,

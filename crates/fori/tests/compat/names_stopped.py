@@ -1567,6 +1567,46 @@ def compaction_input(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def symbolic_delete_peer(base, table, algorithm):
+    for case, command in [('clean', 'rev-parse --verify HEAD >/dev/null'),
+                          ('direct', 'update-ref --no-deref refs/heads/alias HEAD'),
+                          ('redirect', 'symbolic-ref refs/heads/alias refs/heads/other')]:
+        r = Repo(base / case, FORI, {}, table, algorithm=algorithm)
+        if FORI == r.upstream and case != 'clean':
+            continue  # The under-lock comparison is a native safety guarantee.
+        r.git('branch other')
+        r.git('symbolic-ref refs/heads/alias refs/heads/main')
+        r.env['PEER'] = str(r.upstream)
+        hook = r.dot / 'hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('''#!/bin/sh
+set -e
+cat >"$1.input"
+if test "$1" = preparing; then
+    "$PEER" -c core.hooksPath=/dev/null ''' + command + '''
+    "$PEER" reflog show --format=%H:%gs refs/heads/alias >peer.log
+fi
+''')
+        hook.chmod(0o755)
+        result = r.run('symbolic-ref -d refs/heads/alias', exe=FORI)
+        zero = '0' * len(r.b)
+        check((r.root / 'preparing.input').read_text() == f'{zero} {zero} refs/heads/alias\n', result)
+        if case == 'clean':
+            check(result.returncode == 0 and (r.root / 'committed.input').is_file(), result)
+            check(r.run('show-ref --exists refs/heads/alias').returncode == 2, result)
+            r.git('fsck --full --strict')
+            continue
+        check(result.returncode != 0 and b'reference changed during operation' in result.stderr, result)
+        check(not (r.root / 'committed.input').exists(), result)
+        check(r.oid('refs/heads/alias') == r.b, result)
+        raw = r.run('symbolic-ref -q --no-recurse refs/heads/alias')
+        expected = (1, b'') if case == 'direct' else (0, b'refs/heads/other\n')
+        check((raw.returncode, raw.stdout) == expected, raw)
+        check(r.git('reflog show --format=%H:%gs refs/heads/alias') == (r.root / 'peer.log').read_bytes().rstrip(b'\n'), result)
+        check(not list(r.dot.rglob('*.lock')), result)
+        r.git('fsck --full --strict')
+
+
 def exclude_during_input(base, table, algorithm):
     import select
     import subprocess as sp
@@ -2764,6 +2804,7 @@ if __name__ == '__main__':
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):
             for tables in (False, True):
+                symbolic_delete_peer(root / f'symbolic-delete-{tables}' / algo, tables, algo)
                 exclude_during_input(root / f'exclude-{tables}' / algo, tables, algo)
                 filter_during_input(root / f'filter-{tables}' / algo, tables, algo)
                 occupied_aliases(root / f'occupied-{tables}' / algo, trace, tables, algo)

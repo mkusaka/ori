@@ -28,46 +28,137 @@ pub(crate) fn symbolic(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
     parse(ctx, args, true)
 }
 
+// Git's builtin/{symbolic-ref,update-ref}.c list options in diagnostic order.
+const SYMBOLIC: &[&[u8]] = &[b"quiet", b"delete", b"short", b"recurse"];
+const DIRECT: &[&[u8]] = &[b"deref", b"stdin", b"create-reflog", b"batch-updates"];
+
+pub(super) fn usage(out: &mut dyn std::io::Write, sym: bool) -> Result<ExitStatus> {
+    let (name, options) = if sym {
+        (
+            b"symbolic-ref".as_slice(),
+            "    -q, --[no-]quiet      suppress error message for non-symbolic (detached) refs
+    -d, --[no-]delete     delete symbolic ref
+    --[no-]short          shorten ref output
+    --[no-]recurse        recursively dereference (default)
+    -m <reason>           reason of the update",
+        )
+    } else {
+        (
+            b"update-ref".as_slice(),
+            "    -m <reason>           reason of the update
+    -d                    delete the reference
+    --no-deref            update <refname> not the one it points to
+    --deref               opposite of --no-deref
+    -z                    stdin has NUL-terminated arguments
+    --[no-]stdin          read updates from stdin
+    --[no-]create-reflog  create a reflog
+    -0, --[no-]batch-updates
+                          batch reference updates",
+        )
+    };
+    let synopsis = crate::help::reserved_usage(name).ok_or_else(|| Error::invalid("missing reference usage"))?;
+    writeln!(out, "{synopsis}\n\n{options}\n").map_err(crate::output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+fn usage_error(sym: bool) -> Result<ExitStatus> {
+    usage(&mut std::io::stderr().lock(), sym)?;
+    Ok(ExitStatus::Usage)
+}
+
 fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStatus> {
     let mut opts = Options::default();
+    let mut message = None;
     let mut args = args.iter().map(|arg| arg.as_bytes());
     while let Some(arg) = args.next() {
-        match arg {
-            b"--" => {
-                opts.args.extend(args);
-                break;
-            }
-            b"-d" => opts.delete = true,
-            b"--delete" if sym => opts.delete = true,
-            b"--short" if sym => opts.short = true,
-            b"--no-recurse" if sym => opts.immediate = true,
-            b"--recurse" if sym => opts.immediate = false,
-            b"-q" | b"--quiet" if sym => opts.quiet = true,
-            b"--no-deref" if !sym => opts.immediate = true,
-            b"--create-reflog" if !sym => opts.create_log = true,
-            b"--no-create-reflog" if !sym => opts.create_log = false,
-            b"--no-no-deref" if !sym => opts.immediate = false,
-            b"--stdin" if !sym => opts.stdin = true,
-            b"-z" if !sym => opts.nul = true,
-            b"--batch-updates" if !sym => opts.batch = true,
-            b"--no-batch-updates" if !sym => opts.batch = false,
-            b"-m" => {
-                let Some(reason) = args.next() else { return Ok(ExitStatus::Usage) };
-                if reason.is_empty() {
-                    return Err(Error::invalid("Refusing to perform update with empty message"));
-                }
-                opts.message = reason;
-            }
-            _ if arg.starts_with(b"-") => return Err(Error::unsupported("reference option")),
-            _ => opts.args.push(arg),
+        if matches!(arg, b"--" | b"--end-of-options") {
+            opts.args.extend(args);
+            break;
         }
+        if matches!(arg, b"--help" | b"--help-all") {
+            return usage(ctx.out, sym);
+        }
+        if let Some(long) = arg.strip_prefix(b"--") {
+            // Git declares no-deref as the positive option, with two inverse spellings.
+            let names = if sym {
+                SYMBOLIC
+            } else if long.starts_with(b"no-no-") {
+                &[b"no-deref".as_slice()]
+            } else {
+                DIRECT
+            };
+            let Some((key, enabled)) = crate::options::long_option(long, names)? else {
+                return usage_error(sym);
+            };
+            if long.contains(&b'=') {
+                let label = match key {
+                    b"deref" if enabled => "no-no-deref".into(),
+                    b"deref" => "no-deref".into(),
+                    _ if enabled => String::from_utf8_lossy(key),
+                    _ => format!("no-{}", String::from_utf8_lossy(key)).into(),
+                };
+                eprintln!("error: option `{label}' takes no value");
+                return Ok(ExitStatus::Usage);
+            }
+            match key {
+                b"quiet" => opts.quiet = enabled,
+                b"delete" => opts.delete = enabled,
+                b"short" => opts.short = enabled,
+                b"recurse" | b"deref" => opts.immediate = !enabled,
+                b"no-deref" => opts.immediate = enabled,
+                b"stdin" => opts.stdin = enabled,
+                b"create-reflog" => opts.create_log = enabled,
+                b"batch-updates" => opts.batch = enabled,
+                _ => return Err(Error::unsupported("reference option")),
+            }
+        } else if let [b'-', flags @ ..] = arg
+            && !flags.is_empty()
+        {
+            let mut flags = flags.iter();
+            while let Some(&flag) = flags.next() {
+                match flag {
+                    b'h' => return usage(ctx.out, sym),
+                    b'd' => opts.delete = true,
+                    b'q' if sym => opts.quiet = true,
+                    b'z' if !sym => opts.nul = true,
+                    b'0' if !sym => opts.batch = true,
+                    b'm' => {
+                        message = if flags.as_slice().is_empty() { args.next() } else { Some(flags.as_slice()) };
+                        if message.is_none() {
+                            eprintln!("error: switch `m' requires a value");
+                            return Ok(ExitStatus::Usage);
+                        }
+                        break;
+                    }
+                    _ => {
+                        if flag.is_ascii() {
+                            eprintln!("error: unknown switch `{}'", char::from(flag));
+                        } else {
+                            eprintln!("error: unknown non-ascii option in string: `{}'", String::from_utf8_lossy(arg));
+                        }
+                        return usage_error(sym);
+                    }
+                }
+            }
+        } else {
+            opts.args.push(arg);
+        }
+    }
+    if let Some(reason) = message {
+        if reason.is_empty() {
+            return Err(Error::invalid(if sym {
+                "Refusing to perform update with empty message"
+            } else {
+                "Refusing to perform update with empty message."
+            }));
+        }
+        opts.message = reason;
     }
     if opts.batch && !opts.stdin {
         return Err(Error::invalid("--batch-updates can only be used with --stdin"));
     }
     if opts.nul && !opts.stdin {
-        eprintln!("usage: git update-ref [<options>] -d <refname> [<old-oid>]");
-        return Ok(ExitStatus::Usage);
+        return usage_error(false);
     }
     match (ctx.repo.layout.format, sym) {
         (Format::Sha1, true) => symref::<Sha1>(ctx, opts),
@@ -136,23 +227,31 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
     let (name, value, old) = match (opts.delete, opts.args.as_slice()) {
         (true, [name, rest @ ..]) if rest.len() <= 1 => (*name, None, rest.first()),
         (false, [name, value, rest @ ..]) if rest.len() <= 1 => (*name, Some(*value), rest.first()),
-        _ => return Ok(ExitStatus::Usage),
+        _ => return usage_error(false),
     };
     let name = if opts.delete { RefName::for_deletion(name)? } else { RefName::new(name)? };
     let refs = crate::effects::refs::store::<H>(ctx)?;
     let follow = if opts.immediate { Follow::NoDeref } else { Follow::Dereference };
+    let resolve = |value: &[u8], kind: &str| {
+        revision::resolve::<H>(ctx, value).map(|r| r.id).map_err(|e| {
+            if revision::is_missing(&e) {
+                Error::invalid(format!("{}: not a valid {kind}SHA1", String::from_utf8_lossy(value)))
+            } else {
+                e
+            }
+        })
+    };
     let change = match value {
         None => Change::Delete,
-        Some(b"") => return Err(Error::invalid("not a valid SHA1")),
         Some(value) => {
-            let id = revision::resolve::<H>(ctx, value)?.id;
+            let id = resolve(value, "")?;
             if id.is_null() { Change::Delete } else { Change::Set(id) }
         }
     };
     let expected = match old {
         None => Expected::Any,
         Some(value) => {
-            let id = if value.is_empty() { fori_core::Id::null() } else { revision::resolve::<H>(ctx, value)?.id };
+            let id = if value.is_empty() { fori_core::Id::null() } else { resolve(value, "old ")? };
             if !id.is_null() {
                 Expected::Id(id)
             } else if opts.delete {
@@ -196,18 +295,25 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     let (name, target) = match opts.args.as_slice() {
         [name] => (*name, None),
         [name, target] if !opts.delete => (*name, Some(*target)),
-        _ => return Ok(ExitStatus::Usage),
+        _ => return usage_error(true),
     };
     if target.is_some() || opts.delete {
         ctx.repo.layout.check_ref_writer()?;
     }
     let refs = crate::effects::refs::store::<H>(ctx)?;
     let reference = RefName::new(name)?;
-    let change = if let Some(target) = target {
+    let (change, observed) = if let Some(target) = target {
         if name == b"HEAD" && !target.starts_with(b"refs/") {
             return Err(Error::invalid("Refusing to point HEAD outside of refs/"));
         }
-        Change::Symbolic(RefName::new(target)?)
+        let target = RefName::new(target).map_err(|_| {
+            Error::invalid(format!(
+                "Refusing to set '{}' to invalid ref '{}'",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(target)
+            ))
+        })?;
+        (Change::Symbolic(target), None)
     } else {
         let dest = if opts.delete || opts.immediate {
             match refs.read(reference)? {
@@ -239,11 +345,18 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         if name == b"HEAD" {
             return Err(Error::invalid("deleting 'HEAD' is not allowed"));
         }
-        Change::Delete
+        (Change::Delete, Some(Target::Symbolic(dest)))
     };
     let edit =
         Edit { name: reference, expected: Expected::Any, change, follow: Follow::NoDeref, message: opts.message };
-    match publish(ctx, &*refs, &[edit], false) {
+    // Keep the hook's null old ID, but never delete a peer's replacement.
+    let result = match observed {
+        Some(before) => {
+            crate::effects::refs::publish_observed(ctx, &*refs, edit, &ctx.repo.config.reflog_ident()?, Some(&before))
+        }
+        None => publish(ctx, &*refs, &[edit], false),
+    };
+    match result {
         Ok(()) => Ok(ExitStatus::Success),
         Err(e) => {
             eprintln!("error: {e}");

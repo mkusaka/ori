@@ -57,7 +57,7 @@ fn abort<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>]) -> Result<()> {
 
 pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Result<ExitStatus> {
     if !options.args.is_empty() || options.delete {
-        return Ok(ExitStatus::Usage);
+        return super::super::usage_error(false);
     }
     if options.batch {
         let hooks = fori_repo::Hooks::new(&ctx.repo)?;
