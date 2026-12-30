@@ -29,6 +29,7 @@ fn main() -> Test {
         Fixture::new(hash)?.worktree_expiry()?;
         Fixture::new(hash)?.worktree_cutoff_range()?;
         Fixture::new(hash)?.worktree_add_preflight()?;
+        Fixture::new(hash)?.worktree_move_preflight()?;
         Fixture::new(hash)?.repair_conflicts()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
@@ -745,6 +746,29 @@ echo post >>.git/seen"#,
         }
         self.driver(&["worktree", "repair", "moved", "./moved"])?;
         assert_ne!(fs::read(pointer)?, original);
+        Ok(())
+    }
+
+    fn worktree_move_preflight(&self) -> Test {
+        self.setup(&["worktree", "add", "-q", "--detach", "source"])?;
+        self.setup(&["worktree", "add", "-q", "--detach", "parent/held"])?;
+        self.write("parent/held/staged", b"saved\n")?;
+        self.setup(&["-C", "parent/held", "add", "staged"])?;
+        fs::rename(self.dir.join("parent"), self.dir.join("offline"))?;
+        let index = self.dir.join(".git/worktrees/held/index");
+        let original = fs::read(&index)?;
+        let config = fs::read(self.dir.join(".git/config"))?;
+        for name in ["parent/held", "parent/held/", "parent/held/."] {
+            let out =
+                self.command(true)?.args(["worktree", "move", "-ff", "--relative-paths", "source", name]).output()?;
+            assert_eq!(out.status.code(), Some(128), "{name}: {out:?}");
+            assert_eq!(fs::read(&index)?, original);
+            assert_eq!(fs::read(self.dir.join(".git/config"))?, config);
+            assert!(self.dir.join("source/.git").is_file());
+            assert!(!self.dir.join("parent").exists());
+        }
+        self.driver(&["worktree", "repair", "offline/held"])?;
+        assert_eq!(self.setup(&["-C", "offline/held", "show", ":staged"])?.stdout, b"saved\n");
         Ok(())
     }
 

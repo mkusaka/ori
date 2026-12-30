@@ -7,7 +7,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::Write,
     os::unix::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 fn exists(path: &Path) -> Result<bool> {
@@ -133,7 +133,7 @@ impl<'a> Candidate<'a> {
             if wt.main || matches.next().is_some() {
                 return Err(Error::invalid("worktree path is already registered"));
             }
-            let label = path.strip_prefix(&ctx.cwd).unwrap_or(path).display();
+            let label = display.display();
             if ownership::blocked(force, || Ok::<_, Error>(read(&wt.dir.join("locked"))?.is_some()))? {
                 return Err(Error::invalid(format!(
                     "'{label}' is a missing but locked worktree;\nuse '{command} -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear"
@@ -233,13 +233,47 @@ pub(super) fn prune(ctx: &Context<'_>, dry: bool, verbose: bool, expiry: u64) ->
     Ok(ExitStatus::Success)
 }
 
+// A rename cannot create parents. Reject impossible targets before changing
+// the link format or retiring a missing checkout at the destination.
+fn move_target(ctx: &Context<'_>, source: &Path, dest: &OsStr) -> Result<(PathBuf, PathBuf)> {
+    let mut label = Path::new(OsStr::from_bytes(&ctx.repo.layout.prefix)).join(dest);
+    let mut target = ctx.cwd.join(dest);
+    if !label.as_os_str().is_empty() && target.is_dir() {
+        let leaf = source.file_name().ok_or_else(|| Error::invalid("worktree name"))?;
+        target.push(leaf);
+        label.push(leaf);
+    }
+    let failed = |reason: &str| {
+        Error::invalid(format!("failed to move '{}' to '{}': {reason}", source.display(), label.display()))
+    };
+    // A missing final `.` must not be dropped by Path::parent or resolve_root.
+    let last = label.as_os_str().as_bytes().rsplit(|&b| b == b'/').find(|s| !s.is_empty());
+    if matches!(last, None | Some(b"." | b"..")) {
+        return Err(failed("No such file or directory"));
+    }
+    let parent = target.parent().ok_or_else(|| failed("No such file or directory"))?;
+    match parent.metadata() {
+        Ok(meta) if meta.is_dir() => (),
+        Ok(_) => return Err(failed("Not a directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(failed("No such file or directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Err(failed("Not a directory")),
+        Err(e) => return Err(Error::io("inspect worktree parent", parent, e)),
+    }
+    if canonical(parent)?.starts_with(source) {
+        return Err(failed("Invalid argument"));
+    }
+    Ok((target, label))
+}
+
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
+    let super::selection::Selection { paths, force, relative, reason } = match super::selection::parse(ctx, cmd, args)?
+    {
+        Ok(options) => options,
+        Err(status) => return Ok(status),
+    };
+    let trees = registrations(ctx)?;
     if cmd == b"repair" {
-        let super::selection::RepairArgs { paths, relative } = match super::selection::repair(ctx, args)? {
-            Ok(options) => options,
-            Err(status) => return Ok(status),
-        };
-        let trees = registrations(ctx)?;
+        let relative = relative.unwrap_or(ctx.repo.config.boolean("worktree.userelativepaths", false)?);
         let mut explicit = std::collections::BTreeMap::new();
         let mut inspected = std::collections::BTreeMap::new();
         let mut invalid = false;
@@ -385,12 +419,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         }
         return Ok(ExitStatus::Success);
     }
-    let super::selection::Selection { src, dest, force, relative, reason } =
-        match super::selection::parse(ctx, cmd, args)? {
-            Ok(selection) => selection,
-            Err(status) => return Ok(status),
-        };
-    let trees = registrations(ctx)?;
+    let src = paths[0];
+    let dest = paths.get(1).copied();
     let wt = super::selection::lookup(ctx, &trees, src)?;
     if matches!(cmd, b"lock" | b"unlock") {
         wt.marker(cmd == b"lock", reason, &src.to_string_lossy())?;
@@ -444,17 +474,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         }
     }
     if let Some(dest) = dest {
-        let mut target = ctx.cwd.join(dest);
-        if target.is_dir() {
-            target.push(wt.root.file_name().ok_or_else(|| Error::invalid("worktree name"))?);
-        }
+        let (target, label) = move_target(ctx, &wt.root, dest)?;
         // The outgoing link can be relative even when the current config
         // requests absolute links. Both ends must follow the new location.
         let format = super::add::link_format(
             ctx,
             relative.unwrap_or(ctx.repo.config.boolean("worktree.userelativepaths", false)?),
         )?;
-        let candidate = Candidate::check(ctx, &trees, &target, force, "move", &target)?;
+        let candidate = Candidate::check(ctx, &trees, &target, force, "move", &label)?;
         let target = super::resolve_root(&target)?;
         let source = OwnedRegistration::take(wt, registration, force)?;
         pins.check(wt)?;
