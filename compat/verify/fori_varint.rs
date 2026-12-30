@@ -1,5 +1,9 @@
-//! F18: index v4 and untracked-cache varints.
+//! F18: biased varints. F42: compressed index v4 names.
 #![feature(proc_macro_hygiene)]
+#[path = "../../crates/fori/index/src/compress.rs"]
+mod compress;
+#[path = "../../crates/fori/index/src/layout/name.rs"]
+mod name;
 #[path = "../../crates/fori/index/src/varint.rs"]
 mod varint;
 use varint::{encoded, parse};
@@ -106,6 +110,65 @@ fn multiplication_overflow(n: usize, byte: u8, tail: &[u8])
         reveal_with_fuel(parse, 2);
     }
     assert(read is None && data@ == tail@);
+}
+
+// No longer common prefix can encode the path with fewer suffix bytes.
+proof fn maximal(previous: Seq<u8>, path: Seq<u8>, n: int)
+    requires compress::shared(previous, path, false, n),
+    ensures forall|k: int| 0 <= k <= previous.len() && k <= path.len() &&
+        #[trigger] previous.take(k) == path.take(k) ==> k <= n,
+{
+    assert forall|k: int| 0 <= k <= previous.len() && k <= path.len() &&
+        #[trigger] previous.take(k) == path.take(k) implies k <= n by {
+        if k > n {
+            assert(previous.take(k)[n] == previous[n]);
+            assert(path.take(k)[n] == path[n]);
+        }
+    }
+}
+
+fn compressed(arena: &[u8], previous: &[u8], path: &[u8], restart: bool, rest: &[u8], limit: usize)
+    requires previous@.len() <= arena@.len() <= limit,
+        arena@.skip(arena@.len() - previous@.len()) == previous@,
+        forall|i: int| 0 <= i < path@.len() ==> path@[i] != 0,
+{
+    let mut bytes = Vec::new();
+    let written = compress::write(&mut bytes, previous, path, restart);
+    assert(written is Some);
+    let ghost n = choose|n: int| #[trigger] compress::shared(previous@, path@, restart, n) &&
+        bytes@ == (Seq::empty() + encoded(previous@.len() - n, 0) + path@.skip(n)).push(0);
+    proof { if !restart { maximal(previous@, path@, n); } }
+    let ghost suffix = path@.skip(n);
+    bytes.extend_from_slice(rest);
+    let mut data = bytes.as_slice();
+    let strip = varint::decode(&mut data);
+    proof {
+        let tail = suffix.push(0) + rest@;
+        assert(bytes@ =~= encoded(previous@.len() - n, 0) + tail);
+        inverse(previous@.len() - n, 0, tail);
+    }
+    assert(strip is Some);
+    let keep = previous.len() - strip.unwrap();
+    assert(keep == n);
+    assert(!restart || keep == 0);
+    assert(data@[suffix.len() as int] == 0);
+    assert forall|i: int| 0 <= i < suffix.len() implies data@[i] != 0 by {
+        assert(data@[i] == path@[n + i]);
+    }
+    assert(data@.skip(suffix.len() as int + 1) =~= rest@);
+    let len = path.len() - keep;
+    let used = arena.len();
+    let plan = name::expanded(used, previous.len(), keep, len, limit);
+    assert(plan is Ok <==> used + path@.len() <= limit);
+    if let Ok((range, total)) = plan {
+        assert(range.start == used - previous@.len());
+        assert(range.end - range.start == n);
+        assert(total == path@.len());
+        let prefix = name::path(arena, range.start, keep);
+        assert(prefix is Some);
+        assert(prefix->Some_0@ =~= previous@.take(n));
+        assert(prefix->Some_0@ + data@.take(len as int) =~= path@);
+    }
 }
 
 fn round_trip(n: usize, tail: &[u8]) {

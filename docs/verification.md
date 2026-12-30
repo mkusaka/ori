@@ -1143,6 +1143,28 @@ The caller supplies the stage, path length, byte order and monitor evidence.
 The proof covers the words, not the surrounding byte writes, version choice,
 path encoding, or whether the entry is semantically valid for a given mode.
 
+### F42 — compressed index names (same F18 proof root)
+
+`encode::entry_at` uses `crates/fori/index/src/compress.rs` for version 4.
+`common` terminates at the first differing byte or the end of either name.
+At a block restart it returns zero instead, even for equal names. `write`
+preserves the existing output and appends F18's encoding of the **previous**
+length minus the retained length, the current suffix and one zero byte.
+A restart therefore carries the full previous length as its strip count,
+not necessarily zero.
+
+`compat/verify/fori_varint.rs` checks maximal prefix reuse outside restarts.
+For a NUL-free current path and arbitrary following bytes, it calls the
+production varint decoder and proves the location of the first suffix NUL
+and preservation of the following bytes. Given an arena within its limit
+ending in the previous name, F17's `expanded` accepts exactly when the new
+name fits. Its retained range, read with `name::path`, followed by the
+suffix reconstructs the original path.
+
+This does not verify block scheduling, delimiter search, arena mutation,
+allocation or the surrounding entry layout. The F18 runner row includes
+both sets of controls; the compression controls mutate production code.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

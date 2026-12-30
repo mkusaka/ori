@@ -5,6 +5,7 @@ mod bitmap;
 mod cache;
 pub use cache::CacheTree;
 pub mod changes;
+mod compress;
 mod cursor;
 mod decode;
 mod dispatch;

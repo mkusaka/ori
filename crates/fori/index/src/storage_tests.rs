@@ -254,6 +254,39 @@ fn two_word_image() -> Result<Image<Sha1>> {
 }
 
 #[test]
+fn compressed_restart_strips_the_full_previous_name_even_for_equal_paths() -> Result<()> {
+    let image = entries(4, &[(b"file", 0)])?;
+    let mut row = image.cursor().advance()?.ok_or_else(bad)?;
+    let path = [b'a'; 128];
+    let later = [b'a'; 129];
+    let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x04".to_vec();
+    let mut previous = &[][..];
+    for (name, stage, restart, strip, suffix) in [
+        (&path[..], 1, false, &[0][..], &path[..]),
+        (&path[..], 2, false, &[0][..], &[][..]),
+        (&path[..], 3, true, &[0x80, 0][..], &path[..]),
+        (&later[..], 0, false, &[0][..], b"a".as_slice()),
+    ] {
+        row.path = name;
+        row.stage = stage;
+        let at = bytes.len() + 40 + Sha1::LEN + 2;
+        encode::entry_at(&mut bytes, row, true, previous, restart)?;
+        assert_eq!(&bytes[at..], [strip, suffix, &[0]].concat());
+        previous = name;
+    }
+    encode::finish::<Sha1>(&mut bytes, 0, true)?;
+    let index = Index::<Sha1>::parse(bytes)?;
+    let mut cursor = index.cursor();
+    for stage in [1, 2, 3, 0] {
+        let entry = cursor.advance()?.ok_or_else(bad)?;
+        assert_eq!(entry.stage, stage);
+        assert_eq!(entry.path, if stage == 0 { &later[..] } else { &path[..] });
+    }
+    assert!(cursor.advance()?.is_none());
+    Ok(())
+}
+
+#[test]
 fn long_names_keep_stage_and_persistent_flags_but_not_monitor_state() -> Result<()> {
     use fori_core::Reason;
 
