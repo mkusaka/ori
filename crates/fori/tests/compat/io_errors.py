@@ -1714,8 +1714,10 @@ def effects(opts, trial):
                     git_events, reference = trial(opts, writer, oracle=True, counterpart=True)
                     late = late_retry.plan(writer, candidate, git_events, final)
                 push = {}
-                if writer == 'push' and opts.fori != opts.upstream:
-                    push = push_faults.phases(candidate, refs == 'reftable', final)
+                if writer == 'push':
+                    push_faults.receiver_close(candidate)
+                    if opts.fori != opts.upstream:
+                        push = push_faults.phases(candidate, refs == 'reftable', final)
                 if writer in writers.CHECKOUT_HEAD and refs == 'reftable' and opts.fori != opts.upstream:
                     guard = checkout_guard(candidate)
                     if writer != 'smudge':

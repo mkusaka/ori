@@ -552,7 +552,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             loose_filter = filter_files.Rewrite(r, opts.kind.split('-')[0], stack)
         if reset_phase:
             initial_reset = writers.retry_state(r, opts.kind.split('-')[0])
-        if filter_phase or push_phase:
+        receiver_close = writer == 'push' and io_site and io_site[::2] == ('close', '../'+push_faults.REMOTE_LOG)
+        if receiver_close or filter_phase or push_phase:
             # Compare complete images outside the lifetime of the fixture's foreign lock.
             if filter_phase or opts.kind.endswith('-reftable'):
                 writers.check_listed_tables(r)
@@ -845,6 +846,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if reset_phase and phase == 'before':
                     committed_reset = reset_faults.check(r, initial_reset, baseline, opts.kind.split('-')[0],
                                                          p, io_site, reset_phase, tip)
+                if receiver_close and phase == 'before':
+                    rejected, log_pin = push_faults.rejected(r, stack, initial_stack, baseline, opts.kind.split('-')[0],
+                                                            io_site, p, tip)
                 if push_phase and phase == 'before':
                     receiver_pins = push_faults.acknowledged(r, stack, initial_stack, baseline, opts.kind.split('-')[0],
                                                             push_phase, io_site, p, tip)
@@ -1023,7 +1027,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     writers.check_listed_tables(r)
                 if filter_phase and retry_error:
                     retry_error = retry_tables.check_filter_refusal(r, filter_image, baseline, opts.kind.split('-')[0], retry)
-                if late and retry_error:
+                if (late or receiver_close) and retry_error:
                     raise RuntimeError(('failed late retry', writer, io_site, retry_error))
                 if baseline is not None and not retry_error:
                     if writer in writers.STASH_PUSH + ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
@@ -1036,6 +1040,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         diagnostic_zip.check(r, image, (retry or p).stdout, archive_start, end)
                     if not interrupted_io:
                         baseline.update(image)
+                    elif receiver_close:
+                        push_faults.received_retry(r, baseline, rejected, log_pin, retry, image)
+                        if not oracle:
+                            expected = push_faults.paired_retry(effect_trial, opts, io_site, initial_stack, baseline, rejected)
+                            writers.compare_retry(expected, image, r, writer, io_site)
+                            print('verified push receiver retry', io_site, flush=True)
                     elif reset_phase and committed_reset:
                         reset_faults.check_image(baseline, image, reset_phase, io_site)
                         print('verified hard reset final image without replay', reset_phase, io_site, flush=True)
@@ -1077,6 +1087,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 # Verify explicit recovery separately; keep the identical retry's result.
                 writers.check_rebase_restart(r, tip, receipts)
             writers.check_locks(r)
+            if receiver_close and oracle:
+                return initial_stack, rejected, image
             return (p.returncode, retry_error) if interrupted_io else events
         if kind and (foreign / 'HEAD').read_bytes() != b'untouched':
             raise RuntimeError('foreign stage changed')

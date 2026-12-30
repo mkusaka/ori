@@ -27,6 +27,96 @@ class Push(unittest.TestCase):
                                         self.log: (0, b'0'*40+b' '+self.tip.encode()+b' a <b> 1 +0000\tpush\n')}
         self.clean = self.received | {'references': {writers.TRACKING.encode(): (b'', self.tip.encode(), b'')}}
 
+    def receiver_trace(self):
+        lock = '../'+self.ref+'.lock'
+        return [('write', 4, lock), ('write', 5, lock), ('close', 4, lock), ('write', 6, '../'+self.log),
+                ('close', 5, '../'+self.log), ('rename', 1, '../'+self.ref)]
+
+    def test_receiver_close_is_bound_to_the_creation(self):
+        trace = self.receiver_trace()
+        self.assertEqual(push.receiver_close(trace+[self.site[:3]]), trace[4])
+        for i, e in enumerate(trace):
+            for replacement in ([], [e, e], [(e[0], e[1], push.LOG)]):
+                with self.assertRaisesRegex(RuntimeError, 'receiver publication'):
+                    push.receiver_close(trace[:i]+replacement+trace[i+1:])
+        with self.assertRaisesRegex(RuntimeError, 'receiver publication'):
+            push.receiver_close(trace[:-2]+trace[-2:][::-1])
+
+    def test_rejected_creation_cannot_publish_or_damage_either_repository(self):
+        self.clean['source/.git/objects/ab/cd'] = (0, b'object')
+        first = self.received.copy()
+        del first[self.ref]
+        with self.assertRaisesRegex(RuntimeError, 'unexpected rejected push'):
+            push.rejected_image(self.initial, self.clean, first, self.tip)
+        first['source/.git/objects/ab/cd'] = (0, b'object')
+        push.rejected_image(self.initial, self.clean, first, self.tip)
+        entry = first[self.log][1]
+        for damage in ({self.ref: self.clean[self.ref]}, {'references': self.clean['references']},
+                       {'repo/one': (0, b'other')}, {self.log: (0, entry[:-1])}, {self.log: (0, entry*2)}):
+            with self.assertRaises(RuntimeError):
+                push.rejected_image(self.initial, self.clean, first | damage, self.tip)
+
+    def test_rejection_needs_a_failed_push_and_no_visible_branch(self):
+        site = (*self.receiver_trace()[4], errno.EIO)
+        stderr = os.strerror(errno.EIO).encode()+b'\n ! [remote rejected] main -> published (failed to update refs)\n'
+        result = SimpleNamespace(returncode=1, stdout=b'', stderr=stderr)
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            r = SimpleNamespace(base=Path(td), git=lambda *args, **kwargs: b'')
+            stack.enter_context(patch.object(writers, 'retry_state', return_value=self.initial))
+
+            def reject(p):
+                return push.rejected(r, stack, self.initial, self.clean, 'sha1', site, p, self.tip)
+
+            self.assertEqual(reject(result), (self.initial, None))
+            for change in ({'returncode': 0}, {'stdout': b'ok'}, {'stderr': stderr.splitlines()[1]},
+                           {'stderr': stderr.splitlines()[0]}, {'stderr': stderr+b'[new branch]'}):
+                with self.assertRaisesRegex(RuntimeError, 'wrong push rejection'):
+                    reject(SimpleNamespace(**(vars(result) | change)))
+            r.git = lambda *args, **kwargs: self.tip.encode()
+            with self.assertRaisesRegex(RuntimeError, 'branch is visible'):
+                reject(result)
+
+    def test_retry_needs_the_original_prefix_and_one_new_entry(self):
+        retry = SimpleNamespace(returncode=0, stdout=b'', stderr=b'To ../source\n * [new branch]      main -> published\n')
+        entry = self.clean[self.log][1]
+        with TemporaryDirectory() as td:
+            r = SimpleNamespace(base=Path(td))
+            path = r.base/self.log
+            path.parent.mkdir(parents=True)
+            path.write_bytes(entry)
+            first = self.initial | {self.log: (0, entry)}
+            image = self.clean | {self.log: (0, entry*2)}
+            with path.open('rb') as held:
+                held.read()
+                with path.open('ab') as out:
+                    out.write(entry)
+                push.received_retry(r, self.clean, first, held, retry, image)
+                for data in (b'', entry, entry*3):
+                    held.seek(len(entry))
+                    with self.assertRaisesRegex(RuntimeError, 'exactly one creation'):
+                        push.received_retry(r, self.clean, first, held, retry, image | {self.log: (0, data)})
+                copy = r.base/'copy'
+                copy.write_bytes(entry*2)
+                copy.replace(path)
+                held.seek(len(entry))
+                with self.assertRaisesRegex(RuntimeError, 'original log'):
+                    push.received_retry(r, self.clean, first, held, retry, image)
+
+    def test_matching_final_image_does_not_excuse_a_different_git_rejection(self):
+        site = (*self.receiver_trace()[4], errno.EIO)
+        first = self.initial | {self.log: self.clean[self.log]}
+
+        def trial(opts, writer, *, oracle, baseline, io_site=None):
+            self.assertTrue(oracle)
+            if not io_site:
+                baseline.update(self.clean)
+                return self.receiver_trace()
+            self.assertEqual(io_site, site)
+            return self.initial, self.initial, self.clean
+
+        with self.assertRaisesRegex(RuntimeError, 'different Git receiver input or rejection'):
+            push.paired_retry(trial, None, site, self.initial, self.clean, first)
+
     def test_sender_stack_alone_cannot_prove_receiver_success(self):
         # A retry can repair a missing ref and mask the failure of the first push.
         push.check_image(self.initial, self.clean, self.received, 'append')

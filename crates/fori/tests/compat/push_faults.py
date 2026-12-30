@@ -104,3 +104,81 @@ def unchanged(pins, phase, site):
                 or current.st_mtime_ns != before.st_mtime_ns or held.read() != data):
             raise RuntimeError(('retry rewrote acknowledged receiver state', phase, site, path.name))
     print('verified push receiver unchanged through tracking retry', phase, site, flush=True)
+
+
+REMOTE_REF = 'source/.git/'+REMOTE
+REMOTE_LOG = 'source/.git/logs/'+REMOTE
+
+
+def receiver_close(events):
+    # Both senders use an external receive-pack. Locate its log close, not
+    # a sender close with the same ordinal or a background maintenance lock.
+    ref, log = '../'+REMOTE_REF, '../'+REMOTE_LOG
+    lock = ref+'.lock'
+    expected = [('write', lock)]*2 + [('close', lock), ('write', log), ('close', log), ('rename', ref)]
+    remote = [e for e in events if e[2] in (lock, log, ref)]
+    if [e[::2] for e in remote] != expected:
+        raise RuntimeError(('unexpected receiver publication sequence', remote))
+    return remote[-2]
+
+
+def rejected_image(initial, clean, first, tip):
+    # A rejected branch creation must not install either ref. The object
+    # transfer has finished, and the log can contain at most one whole entry.
+    if REMOTE_REF in initial or REMOTE_LOG in initial or clean[REMOTE_REF][1] != tip.encode()+b'\n':
+        raise RuntimeError('expected a new receiver branch')
+    mode, entry = clean[REMOTE_LOG]
+    if (not entry.startswith(b'0'*len(tip)+b' '+tip.encode()+b' ') or entry.count(b'\n') != 1
+            or not entry.endswith(b'\tpush\n')):
+        raise RuntimeError('invalid receiver creation entry')
+    expected = initial | {k: v for k, v in clean.items() if k.startswith('source/.git/objects/')}
+    if REMOTE_LOG in first:
+        if first[REMOTE_LOG] not in ((mode, b''), (mode, entry)):
+            raise RuntimeError('invalid rejected receiver log')
+        expected[REMOTE_LOG] = first[REMOTE_LOG]
+    if first != expected:
+        changed = sorted(k for k in expected.keys() | first.keys() if expected.get(k) != first.get(k))
+        raise RuntimeError(('unexpected rejected push image', changed))
+
+
+def rejected(r, stack, initial, clean, algorithm, site, result, tip):
+    if (result.returncode != 1 or result.stdout or os.strerror(site[3]).encode() not in result.stderr
+            or b'! [remote rejected] main -> published (failed to update refs)' not in result.stderr
+            or b'[new branch]' in result.stderr):
+        raise RuntimeError(('wrong push rejection', site, result.returncode, result.stderr[:300]))
+    first = writers.retry_state(r, algorithm)
+    rejected_image(initial, clean, first, tip)
+    if r.git('for-each-ref --format=%(objectname) '+REMOTE, cwd=r.base/'source'):
+        raise RuntimeError('rejected receiver branch is visible')
+    held = None
+    if REMOTE_LOG in first:
+        held = stack.enter_context((r.base/REMOTE_LOG).open('rb'))
+        if held.read() != first[REMOTE_LOG][1]:
+            raise RuntimeError('receiver log changed before retry')
+    return first, held
+
+
+def received_retry(r, clean, first, held, retry, image):
+    if (retry.returncode or retry.stdout or retry.stderr.splitlines() !=
+            [b'To ../source', b' * [new branch]      main -> published']):
+        raise RuntimeError(('unexpected receiver retry', retry.returncode, retry.stderr[:240]))
+    mode, entry = clean[REMOTE_LOG]
+    prefix = first.get(REMOTE_LOG, (mode, b''))[1]
+    if held is not None and (not os.path.samestat(os.fstat(held.fileno()), (r.base/REMOTE_LOG).lstat())
+                             or held.read() != entry):
+        raise RuntimeError('receiver retry did not append to the original log')
+    if image != clean | {REMOTE_LOG: (mode, prefix+entry)}:
+        raise RuntimeError('receiver retry did not add exactly one creation to the checked prefix')
+
+
+def paired_retry(trial, opts, site, initial, clean, first):
+    git_clean = {}
+    events = trial(opts, 'push', oracle=True, baseline=git_clean)
+    if git_clean != clean:
+        raise RuntimeError('different uninterrupted push images')
+    peer = (*receiver_close(events), site[3])
+    git_initial, git_first, git_retry = trial(opts, 'push', oracle=True, io_site=peer, baseline=git_clean)
+    if git_initial != initial or git_first != first:
+        raise RuntimeError(('different Git receiver input or rejection', site, peer))
+    print('push receiver counterpart', site, 'Git', peer, flush=True)
+    return git_retry

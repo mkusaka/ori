@@ -93,6 +93,12 @@ For each files format, `faults.py --io-errors --effects filter-branch` needs 25 
 
 With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here for independent checks against Git's two reference updates. Per hash expect 8 normal, 14 always-log, 12 existing-log and 8 packed recoveries. These checks include persistent log writes and rollback closes; they do not contribute to ordinary totals. Setting both executables to Git checks the clean update oracle and damage controls only. Reftable publication has a different schedule and recovery contract.
 
+## Check push rejection at the receiver
+
+Run `faults.py --io-errors --effects push` with the client and format arguments above. For each format require ENOSPC and EIO at the external receiver's `../source/.git/logs/refs/heads/published` close. Check `push receiver counterpart`, `PASS retry state push`, `verified push receiver retry` and `verified site push` together for each fault. Neither a sender close nor a successful retry by itself covers this boundary.
+
+The test locates the log close separately in both uninterrupted traces and injects it in fresh pushes. Both must report rejection without publishing a branch or tracking ref. Compare the transferred objects, both repositories and the exact log prefix before the next invocation. A disposable retry must preserve any existing log file, append just one creation, and match the independent Git retry. Keep the uninterrupted expectation for all unrelated state. This does not authorize a client to repeat a push.
+
 ## Check push tracking after receiver publication
 
 Run `python3 -B faults.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files --io-errors --effects push` here. Separate local tracking faults from faults in `../source`. The native schedule must publish the receiving branch first. Its maintenance lock may close on either side of local tracking. For each local injection require a new-branch acknowledgement followed by the tracking error, an exact receiver image and the expected local state. A failed list rename is not a published tracking update; a failed idle guard after it is.
