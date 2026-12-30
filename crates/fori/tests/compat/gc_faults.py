@@ -131,11 +131,9 @@ def physical(root):
 def check_copy(original, root):
     # Across copies only device and inode may differ. Object membership
     # alone hides changes to compressed bytes and even entire repacks.
+    from io_errors import check_recovery_copy
     copied = physical(root)
-    if copied.keys() != original.keys() or any(
-            entry[2:] != original[path][2:] or entry[:2] == original[path][:2]
-            for path, entry in copied.items()):
-        raise RuntimeError('changed or reused GC recovery input')
+    check_recovery_copy(original, copied, 'GC')
     return copied
 
 

@@ -803,6 +803,35 @@ def volume_transition(r, index, tip):
             'local_edit': (r.root/'two').read_bytes() == b'local edit\n'}
 
 
+def volume_refused(writer, initial, retry, first, last, original, interrupted, final):
+    """Verify the separate Git retry refused class, never a successful retry."""
+    from pathlib import Path
+    import stat
+    target = Path('three')
+    if writer in ('reset-keep', 'reset-merge'):
+        status = 128
+        message = (b"error: Untracked working tree file 'three' would be overwritten by merge.\n"
+                   b"fatal: Could not reset index file to revision 'topic'.\n")
+    elif writer == 'smudge':
+        status = 1
+        message = (b'error: The following untracked working tree files would be overwritten by checkout:\n\tthree\n'
+                   b'Please move or remove them before you switch branches.\nAborting\n')
+    else:
+        raise RuntimeError(('unexpected volume refusal', writer))
+    if (initial.returncode != 128 or initial.stdout or b'error: unable to write file three' not in initial.stderr.splitlines()
+            or retry.returncode != status or retry.stdout or retry.stderr != message):
+        raise RuntimeError(('wrong Git volume refusal', writer, initial.returncode, retry.returncode, retry.stderr[:240]))
+    # Require at least a MiB free for this six-byte checkout after filler release.
+    for image in (first, last):
+        if (image['available'] < 1024**2 or image['three_bytes'] != 0 or image['tracked']
+                or not image['original_head'] or not image['original_index'] or not image['local_edit']):
+            raise RuntimeError(('wrong volume refusal state', writer, image))
+    entry = interrupted.get(target)
+    if (not entry or not stat.S_ISREG(entry[2]) or entry[3:] != (1, b'') or target in original
+            or interrupted != original | {target: entry} or final != interrupted):
+        raise RuntimeError(('changed volume refusal files', writer))
+
+
 def disk_state(r, writer):
     if writer == 'fetch':
         remote = r.git('for-each-ref --format=%(objectname) refs/remotes/origin/main').decode()

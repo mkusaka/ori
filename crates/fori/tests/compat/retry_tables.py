@@ -514,7 +514,7 @@ def compact_copy(r, root, exe):
         raise RuntimeError('maintenance changed the raw index')
 
 
-def maintenance_copy(r, algorithm, before, expected, compacted, exe):
+def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=None):
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
         copy = shutil.copytree(r.root, base/'repo', symlinks=True)
@@ -523,6 +523,11 @@ def maintenance_copy(r, algorithm, before, expected, compacted, exe):
         initial = writers.retry_state(r, algorithm, base)
         if members(initial) != expected or initial['references'] != before['references']:
             raise RuntimeError('changed publication stack in maintenance copy')
+        if source is not None:
+            import io_errors
+            io_errors.check_recovery_copy(source, io_errors.physical_tree(copy), 'driver')
+            if io_errors.physical_tree(r.root) != source:
+                raise RuntimeError('changed driver source before maintenance')
         compact_copy(r, copy, exe)
         writers.check_locks(peer)
         writers.check_listed_tables(peer)
@@ -530,6 +535,8 @@ def maintenance_copy(r, algorithm, before, expected, compacted, exe):
         after = writers.retry_state(r, algorithm, base)
         if after != {k: v for k, v in initial.items() if k not in expected} | compacted:
             raise RuntimeError('maintenance did not restore just the compacted stack')
+        if source is not None and io_errors.physical_tree(r.root) != source:
+            raise RuntimeError('maintenance changed driver source')
 
 
 def paired(r, writer, cmd, clean, algorithm):

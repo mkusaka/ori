@@ -980,6 +980,14 @@ def checkout_guard(events):
     return events[next(i for i in closes if i > published)]
 
 
+def check_recovery_copy(original, copied, label):
+    # The disposable recovery fixtures must differ only in device and inode.
+    if copied.keys() != original.keys() or any(
+            entry[2:] != original[path][2:] or entry[:2] == original[path][:2] or entry[3] not in (None, 1)
+            for path, entry in copied.items()):
+        raise RuntimeError('changed or reused '+label+' recovery input')
+
+
 def physical_tree(root):
     # Compare within one fixture: neither a new inode nor a different table salt is equivalent.
     import stat

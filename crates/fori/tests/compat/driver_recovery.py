@@ -20,6 +20,8 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 WRITER = 'merge-driver'
 INDEX = 'repo/.git/index'
 OUTPUT = 'repo/two'
+REFUSAL = (b'error: Your local changes to the following files would be overwritten by merge:\n\ttwo\n'
+           b'Please commit your changes or stash them before you merge.\nAborting\nMerge with strategy ort failed.\n')
 
 
 def schedule(native, git):
@@ -41,7 +43,8 @@ def peer_lock(root):
         held.write(b'held')
         held.flush()
         yield
-        check(os.path.samestat(os.fstat(held.fileno()), lock.lstat()) and lock.read_bytes() == b'held',
+        current = lock.lstat()
+        check(os.path.samestat(os.fstat(held.fileno()), current) and current.st_nlink == 1 and lock.read_bytes() == b'held',
               'driver foreign lock changed')
     lock.unlink()
 
@@ -73,24 +76,67 @@ def interrupted(r, algo, initial, clean, tip, original, events):
     # The persistent injector denies every subsequent write, including any attempted rewrite.
     if events[-1][::2] == ('write', 'two'):
         required[OUTPUT] = initial[OUTPUT][0], b''
-    check(stat.S_ISREG((r.root/'two').lstat().st_mode), 'non-regular driver output')
+    check_output(r.root)
     before = writers.retry_state(r, algo)
     if r.exe == FORI:
         check(before[OUTPUT][1] == b'resolved\n', 'driver output not preserved')
     compacted = tables.members(required)
     exact(before, {k: v for k, v in required.items() if k not in compacted} | split, 'driver interruption')
     first = late_retry.state(r, algo)
+    source = io_errors.physical_tree(r.root)
     for exe in (GIT, FORI):
-        tables.maintenance_copy(r, algo, before, split, compacted, exe)
-    return first, before
+        tables.maintenance_copy(r, algo, before, split, compacted, exe, source=source)
+    return first, before, source
 
 
-def refused(p, start, after, first, end, compacted):
-    message = b'error: Your local changes to the following files would be overwritten by merge:\n\ttwo\nPlease '
-    check(p.returncode == 2 and p.stderr.startswith(message), ('driver refusal', p.returncode, p.stderr[:200]))
+def check_output(root):
+    info = (root/'two').lstat()
+    check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 'non-private driver output')
+
+
+def saved_objects(r, source, before):
+    # merge.c:save_state creates an unreferenced stash even if the strategy
+    # refuses. Derive the exact objects without touching either retry input.
+    with TemporaryDirectory() as td:
+        root = shutil.copytree(r.root, Path(td).resolve()/'repo', symlinks=True)
+        io_errors.check_recovery_copy(source, io_errors.physical_tree(root), 'driver')
+        exact(io_errors.physical_tree(r.root), source, 'changed save-state source')
+        stash = r.git('stash create', cwd=root)
+        objects = state.objects(GIT, root, r.env)
+        check(stash and stash in objects and objects[stash][0] == b'commit'
+              and before['objects'].items() <= objects.items(), 'invalid driver save-state control')
+        tree = r.git('rev-parse '+stash.decode()+'^{tree}', cwd=root)
+        output = r.run('cat-file blob '+tree.decode()+':two', cwd=root)
+        check(not output.returncode and output.stdout == before[OUTPUT][1]
+              and r.git('diff-tree --name-only -r HEAD '+tree.decode(), cwd=root) == b'two',
+              'wrong saved driver tree')
+        exact(io_errors.physical_tree(r.root), source, 'changed save-state source')
+        return objects, tree
+
+
+def refreshed_index(start, after):
+    # The clean entry is refreshed, the dirty one loses its stat data and
+    # the cache tree is invalidated. No stage, flags or extension may drift.
+    old = start[INDEX][1]
+    current = after[INDEX][1]
+    tree, = [key for key in old if isinstance(key, tuple) and key[2] == b'TREE']
+    check(old['checksum'] and old[0]['path'] == b'one' and old[1]['path'] == b'two', 'wrong driver index input')
+    expected = old.copy()
+    expected[0] = old[0] | {'stat': ('match',)*8}
+    # Zero owner and size can match the real values on disk.
+    expected[1] = old[1] | {'metadata': (0, 0, 0), 'stat': ('zero',)*4 + ('match',) + current[1]['stat'][5:]}
+    expected[tree] = (((b'', -1, 0, ''),), b'\0-1 0\n')
+    check(current == expected, 'wrong driver retry index')
+
+
+def refused(p, start, after, first, end, compacted, saved):
+    check(p.returncode == 2 and not p.stdout and p.stderr == REFUSAL, ('driver refusal', p.returncode, p.stderr[:240]))
     auto = b'AUTO_MERGE'
     check(first.logs == end.logs and end.refs == first.refs | {auto: end.refs[auto]}, 'driver retry moved other refs')
+    objects, tree = saved
     check(start['objects'].items() <= after['objects'].items(), 'driver retry lost objects')
+    check(end.refs[auto] == (b'', tree, b''), 'wrong driver retry tree')
+    refreshed_index(start, after)
     if start[OUTPUT][1] == b'resolved\n':
         check(first == end, 'driver retry changed published resolution')
     else:
@@ -99,13 +145,14 @@ def refused(p, start, after, first, end, compacted):
         check(end.layers == tables.assemble(compacted, [table | update]), 'unexpected driver retry publication')
     expected = {k: v for k, v in start.items() if k not in first.layers}
     expected.update(end.layers)
-    expected.update(objects=after['objects'], references=end.refs)
-    # The refusal refreshes stat fields. Compare stages below and the full resulting images across retries.
+    expected.update(objects=objects, references=end.refs)
     expected[INDEX] = start[INDEX][0], after[INDEX][1]
     exact(after, expected, 'unrelated retry change')
 
 
-def recover(r, algo, command, data, original, before, first, compacted):
+def recover(r, algo, command, data, original, before, first, compacted, source):
+    saved = saved_objects(r, source, before)
+
     def retry(root, exe):
         check(index(r, root) == original and (root/'two').read_bytes() == before[OUTPUT][1], 'changed retry input')
         check(late_retry.state(r, algo, root.parent) == first, 'changed retry stack')
@@ -113,11 +160,15 @@ def recover(r, algo, command, data, original, before, first, compacted):
         expected = before | {INDEX: (before[INDEX][0], state.index(original[0], root, algo))}
         exact(start, expected, 'copied retry input')
         stages = r.git('ls-files --stage', cwd=root)
+        if root != r.root:
+            io_errors.check_recovery_copy(source, io_errors.physical_tree(root), 'driver')
+        exact(io_errors.physical_tree(r.root), source, 'changed driver source')
         with peer_lock(root):
             p = r.run(command, data, exe=exe, cwd=root)
+        check_output(root)
         end = late_retry.state(r, algo, root.parent)
         after = writers.retry_state(r, algo, root.parent)
-        refused(p, start, after, first, end, compacted)
+        refused(p, start, after, first, end, compacted, saved)
         tree = r.run('cat-file blob AUTO_MERGE:two', cwd=root)
         check(not tree.returncode and tree.stdout == start[OUTPUT][1]
               and r.git('diff-tree --name-only -r HEAD AUTO_MERGE', cwd=root) == b'two'
@@ -129,6 +180,7 @@ def recover(r, algo, command, data, original, before, first, compacted):
         with TemporaryDirectory() as td:
             root = shutil.copytree(r.root, Path(td).resolve()/'repo', symlinks=True)
             outcomes.append(retry(root, exe))
+            exact(io_errors.physical_tree(r.root), source, 'changed driver source')
     exact(writers.retry_state(r, algo), before, 'original before retry')
     actual = retry(r.root, r.exe)
     check(outcomes[0] == outcomes[1] == actual, 'different same-input driver retries')
@@ -169,8 +221,8 @@ def run(base, algo):
             check(p.returncode == 128, ('driver interruption status', site, p.returncode))
             if exe != GIT:
                 tables.compaction_diagnostic(p, WRITER, site)
-            first, before = interrupted(r, algo, initial, clean, tip, original, events)
-            recover(r, algo, command, data, original, before, first, tables.members(clean))
+            first, before, source = interrupted(r, algo, initial, clean, tip, original, events)
+            recover(r, algo, command, data, original, before, first, tables.members(clean), source)
             return first
 
     git, clean = trial(GIT)

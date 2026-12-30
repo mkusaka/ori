@@ -486,7 +486,7 @@ def trace_failed_removal(opts, writer, env):
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
                  filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None, push_phase=None,
-                 late=None, counterpart=False, gc_pack=None, staged_close=None):
+                 late=None, counterpart=False, gc_pack=None, staged_close=None, volume_refusals=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -671,12 +671,25 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if volume is not None:
                 from full_volume import run_full
                 volume_args = args.copy()
+                verified_refusal = None
                 transition = writer in ('reset-keep', 'reset-merge', 'smudge')
                 if transition:
                     volume_index = (r.dot/'index').read_bytes()
+                    volume_input = io_errors.physical_tree(r.root)
+                    if Path('three') in volume_input:
+                        raise RuntimeError('preexisting volume target')
                 p = run_full(base, r.root, args, env, data)
                 if transition:
                     first_volume = writers.volume_transition(r, volume_index, tip)
+                    volume_files = io_errors.physical_tree(r.root)
+                    # The fixture releases only its own verified foreign lock before retry.
+                    for image in (volume_input, volume_files):
+                        image.pop(lock.relative_to(r.root))
+                    obstruction = None
+                    if oracle and volume_refusals is not None and first_volume['three_bytes'] == 0:
+                        obstruction = stack.enter_context((r.root/'three').open('rb'))
+                    if not oracle and (p.returncode != 128 or volume_files != volume_input):
+                        raise RuntimeError(('unexpected candidate volume interruption', writer, p.returncode, first_volume))
             else:
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
                 if writer == 'push' and (io_site or not p.returncode):
@@ -996,13 +1009,22 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         peer = r.run(cmd, data, cwd=copy)
                     if writer == 'diagnose':
                         archive_start = int(time.time())
+                    if volume is not None and transition and io_errors.physical_tree(r.root) != volume_files:
+                        raise RuntimeError(('changed volume input before retry', writer))
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
                     if volume is not None and transition and retry.returncode:
-                        print('volume refusal', writer, 'Git' if oracle else 'candidate',
-                              'initial', p.returncode, first_volume, 'retry', retry.returncode,
-                              writers.volume_transition(r, volume_index, tip),
-                              'names target', b'three' in retry.stderr, flush=True)
+                        last_volume = writers.volume_transition(r, volume_index, tip)
+                        if oracle and volume_refusals is not None:
+                            writers.volume_refused(writer, p, retry, first_volume, last_volume, volume_input,
+                                                   volume_files, io_errors.physical_tree(r.root))
+                            if not obstruction or not os.path.samestat(os.fstat(obstruction.fileno()), (r.root/'three').lstat()):
+                                raise RuntimeError('lost volume obstruction')
+                            verified_refusal = writer, p.returncode, retry.returncode
+                        else:
+                            print('volume refusal', writer, 'Git' if oracle else 'candidate',
+                                  'initial', p.returncode, first_volume, 'retry', retry.returncode,
+                                  last_volume, 'names target', b'three' in retry.stderr, flush=True)
                     if gc_inputs and not retry.returncode:
                         gc_faults.check_retried(r, expiry[0], gc_pack)
                     if push_phase:
@@ -1137,6 +1159,13 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 # Absence of a retry error is not evidence that the writer ran again.
                 if retry is None or retry.args != volume_args:
                     raise RuntimeError(('missing or different volume retry', writer))
+                if transition and not oracle:
+                    branch = b'refs/heads/topic' if writer == 'smudge' else b'refs/heads/main'
+                    if (retry.returncode or r.oid() != published or r.git('symbolic-ref HEAD') != branch
+                            or r.git('diff --cached --name-only HEAD') or (r.root/'two').read_bytes() != b'local edit\n'):
+                        raise RuntimeError(('wrong candidate volume recovery', writer, p.returncode, retry.returncode))
+                if verified_refusal:
+                    volume_refusals.append(verified_refusal)
                 return p.returncode, retry.returncode
             return (p.returncode, retry_error) if interrupted_io else events
         if kind and (foreign / 'HEAD').read_bytes() != b'untouched':
