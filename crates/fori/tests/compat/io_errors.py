@@ -160,8 +160,8 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
                 leaf = os.path.normpath(root / leaf)
             env['OV_IO_LEAF'] = leaf
         env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
-    if site and sys.platform == 'linux' and module_guard.selected(writer, op, path) and path.endswith(' (deleted)'):
-        p = module_guard.run(args, data, root, env, hit)
+    if site and sys.platform == 'linux' and module_guard.selected(writer, op, path):
+        p = module_guard.run(args, data, root, env, hit, live=path == module_guard.LOCK)
     else:
         p = subprocess.run(args, input=data, cwd=root, env=env, capture_output=True, timeout=60)
     events = list(sites(log, root))
@@ -345,6 +345,22 @@ def check_retry_tables():
     import retry_tables as rt
     from copy import deepcopy
     from types import SimpleNamespace
+
+    root = '.git/reftable/'
+    move = ('rename', 4, root+'tables.list')
+    update = ('link', 3, root+'0x00000000000b-0x00000000000b-#.ref')
+    draft = ('write', 12, root+'tmp')
+    compact = ('link', 4, root+'0x00000000000a-0x00000000000b-#.ref')
+    publish = ('rename', 5, root+'tables.list')
+    trace = [('write', 8, root+'tmp'), update, move, draft, compact, publish, ('write', 16, 'three')]
+    if rt.final_compaction('merge-pending', trace) != {draft, compact, publish}:
+        raise RuntimeError('confused merge publication with compaction')
+    for missing in (update, move, draft, compact, publish):
+        try:
+            rt.final_compaction('merge-pending', [e for e in trace if e != missing])
+        except RuntimeError:
+            continue
+        raise RuntimeError(('accepted incomplete compaction trace', missing))
 
     header = {'version': 1, 'width': 20}
     zero, tip, start, midpoint = (c * 40 for c in '0123')
@@ -1376,10 +1392,12 @@ def effects(opts, trial):
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
         import checkpoint_marks
         import commit_retirement
+        import pending_merge
         import resolution_retirement
         from retirement import LEGACY, gitfile_trials, legacy_trials, relink_trials
         for writer, cases, trials in (('commit-staged', commit_retirement.CASES, commit_retirement.trials),
                                       ('import-checkpoint', ('marks',), checkpoint_marks.trials),
+                                      ('merge-pending', ('markers',), pending_merge.trials),
                                       ('merge-pending', ('bare', 'merge'), resolution_retirement.trials),
                                       ('cherry-pick', ('pick', 'revert', 'range'), resolution_retirement.trials),
                                       ('module-rm-embedded', ('module-rm-embedded',), gitfile_trials),
@@ -1470,6 +1488,9 @@ def effects(opts, trial):
                 candidate = trial(opts, writer, baseline=baseline)
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
+                final = set()
+                if writer in ('merge-pending', 'pull') and refs == 'reftable' and opts.fori != opts.upstream:
+                    final = retry_tables.final_compaction(writer, candidate)
                 if writer in writers.CHECKOUT_HEAD and refs == 'reftable' and opts.fori != opts.upstream:
                     guard = checkout_guard(candidate)
                     if writer != 'smudge':
@@ -1531,6 +1552,7 @@ def effects(opts, trial):
             print(writer, opts.kind, 'baseline', dict(Counter(s[0] for s in candidate)), flush=True)
             print('site trials', writer, sum(1 if full else len(ERRORS) for _, _, full in trials))
             upstream = None
+            guard_image = {} if writer == 'module-fetch' else None
             retries = Counter()
             for (op, nth, path), purpose, full in trials:
                 for error in ((errno.ENOSPC,) if full else ERRORS):
@@ -1552,12 +1574,13 @@ def effects(opts, trial):
                             or retry_tables.publication_site(writer, op, path))
                         # Fault traces contain only the injected operation; derive the phase from the full trace.
                         am_index = writer == 'am-apply' and path in ('.git/index', '.git/index.lock')
+                        compacting = (op, nth, path) in final
                         compare_image = (op == 'write' or retirement or reset_table or checkout_table or publication
-                                         or tool_output or record or absorb or guard or writer == 'diagnose'
+                                         or compacting or tool_output or record or absorb or guard or writer == 'diagnose'
                                          or am_index or (writer == 'push' and op == 'close'))
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
                                                   baseline=baseline if compare_image else None,
-                                                  am_phase=purpose if am_index else None)
+                                                  am_phase=purpose if am_index else None, compacting=compacting)
                         if (writer == 'merge-driver' and opts.fori != opts.upstream and op == 'rename'
                                 and path == '0' and retry_error):
                             raise RuntimeError(('merge input retirement retry failed', retry_error))
@@ -1626,9 +1649,11 @@ def effects(opts, trial):
                         elif retry_error or code == 0:
                             # Never infer optionality from a different file or an unfired error.
                             if upstream is None:
-                                events = trial(opts, writer, oracle=True)
+                                events = trial(opts, writer, oracle=True, baseline=guard_image)
                                 upstream = list(zip(events, purposes(events, writer), strict=True))
                             match = next((s for s, key in upstream if key == purpose), None)
+                            if guard and sys.platform == 'linux' and opts.fori != opts.upstream:
+                                match = module_guard.counterpart(candidate, [s for s, _ in upstream])
                             if not match and code and op in ('write', 'close') and path.endswith('.lock'):
                                 # Git writes these journals directly. Compare the same revision, not just the name.
                                 if ((writer == 'merge-pending' and path in (
@@ -1652,7 +1677,10 @@ def effects(opts, trial):
                                 match, = [s for s, _ in upstream if s[0] == action and s[2] == target]
                                 peer = (*match, error)
                                 print('same purpose', writer, site, peer, reason, flush=True)
-                            git = trial(opts, writer, io_site=peer, oracle=True, full=full)
+                            git = trial(opts, writer, io_site=peer, oracle=True, full=full,
+                                        baseline=guard_image if guard else None)
+                            if guard and (retry_error or git[1]):
+                                raise RuntimeError(('discarded guard retry failed', retry_error, git[1]))
                             compare(code, retry_error, peer, git, retries)
                             if not code:
                                 print('optional in both', writer, site, peer, flush=True)

@@ -476,7 +476,7 @@ def trace_failed_removal(opts, writer, env):
 
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
-                 full=False, diagnostics=None, volume=None, baseline=None, am_phase=None):
+                 full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -607,7 +607,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             publication = native_site and retry_tables.publication_site(writer, io_site[0], io_site[2])
             if branch:
                 raw = writers.publication_files(r, branch)
-            if publication:
+            if compacting:
+                original_index = (r.dot/'index').read_bytes()
+            if publication or compacting:
                 writers.check_listed_tables(r)
                 initial_stack = writers.retry_state(r, opts.kind.split('-')[0])
             guard = io_site and module_guard.selected(writer, io_site[0], io_site[2])
@@ -697,7 +699,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     raise RuntimeError(('Git baseline', p.returncode, p.stderr[:160]))
                 if script and not events:
                     raise RuntimeError('no interposed Git helper sites')
-                return events
+                if baseline is None:
+                    return events
         elif mac and fault:
             p = mac_migration_error(r, args, fault[1])
         else:
@@ -792,6 +795,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     writers.check_driver_install(r, tip, p, io_site, diagnostics)
                 if branch and phase == 'before':
                     writers.unpublished(r, writer, p, branch, raw, tip, baseline)
+                if compacting and phase == 'before':
+                    retry_tables.check_final(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
+                                             p, io_site, tip, original_index)
                 if publication and phase == 'before':
                     retry_tables.check_publication(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
                                                    p, io_site, events, full, tip)
@@ -814,7 +820,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if not oracle and interrupted_io and p.returncode and phase == 'before':
                     writers.check_first_failure(r, writer, p, io_site)
                     reset_table = io_site and io_errors.reset_table_site(opts, writer, io_site[2])
-                    pull_table = (writer == 'pull' and opts.fori != opts.upstream and io_site
+                    pull_table = (writer == 'pull' and not compacting and opts.fori != opts.upstream and io_site
                                   and io_site[0] == 'write' and io_site[2].startswith('.git/reftable/'))
                     if (reset_table or pull_table) and writers.check_head_commit(r, writer, p, tip, published):
                         committed_reset = reset_table

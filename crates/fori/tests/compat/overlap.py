@@ -199,7 +199,7 @@ RECORD(renameat)
 #endif
 #define MOVE(f) WRAP(f)(int x,const char *a,int y,const char *b,unsigned int flags) { \
     if (event("rename",b)) return -1; \
-    boundary("rename","rename-before",b); int r = REAL(f)(x,a,y,b,flags); \
+    boundary("rename","rename-before",b); gate("before-exclusive",b); int r = REAL(f)(x,a,y,b,flags); \
     if (!r) { if (!strncmp(b,".migrated-",10)) gate("after-legacy",a); \
         gate("after-exclusive",b); boundary("rename","rename-after",b); } return r; } RECORD(f)
 MOVE(EXCLUSIVE)

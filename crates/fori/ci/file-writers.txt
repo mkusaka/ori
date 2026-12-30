@@ -40,7 +40,7 @@ commands/src/effects/notes.rs Lock::take OFlags::CREATE OFlags::WRONLY fs::creat
 commands/src/effects/registration.rs .persist_new*2 Lock::take*5 TempFile::new*2 file.write_all*2 fs::create_dir*4 fs::create_dir_all fs::remove_dir*5 fs::remove_dir_all*3 fs::remove_file*3 fs::rename*2 fs::unlinkat fs::write lock.commit*2 lock.write_all pointer.write_all tmp.write_all
 commands/src/effects/remove_link.rs .set_permissions*2 Lock::take*3 TempFile::new file.write_all fs::mkdirat fs::unlinkat*2 lock.commit temp.write_all
 commands/src/effects/rerere.rs .persist*2 .persist_new .set_modified TempFile::new*2 fs::create_dir*2 fs::remove_dir fs::remove_file lock.commit lock.file_mut().write_all tmp.file_mut().write_all
-commands/src/effects/sequence.rs .persist_new Lock::take*2 file.write_all fs::create_dir*2 fs::remove_dir_all fs::remove_file*2 fs::write lock.commit
+commands/src/effects/sequence.rs .commit_new .persist_new Lock::take*2 file.write_all fs::create_dir*2 fs::remove_dir_all fs::remove_file*2 fs::write lock.commit*2
 commands/src/effects/sequence/apply.rs Lock::take*3 file.write_all fs::create_dir*3 fs::remove_file*2 fs::rename fs::write*7
 commands/src/effects/sequence/cleanup.rs .unlock Lock::take*2 OFlags::CREATE OFlags::WRONLY fs::create_dir*9 fs::remove_dir*6 fs::remove_dir_all fs::remove_file*2 fs::rename fs::write*13 import:unlinkat unlinkat*2
 commands/src/effects/sequence/resolution.rs .set_permissions OFlags::CREATE OFlags::RDWR OFlags::WRONLY file.write_all fs::create_dir fs::hard_link fs::remove_dir fs::remove_file*3 fs::rename fs::set_permissions fs::symlink fs::write import:unlinkat renameat symlink unlinkat
@@ -86,7 +86,7 @@ commands/src/transfer/receive.rs .persist
 commands/src/unpack_file.rs .persist_new TempFile::new
 commands/src/update_server_info.rs fs::remove_file
 commands/src/work_path.rs fs::mkdirat fs::unlinkat*2
-core/src/files.rs .commit_or_restore .create_new .persist_new*2 .unlink*4 .write*3 OFlags::CREATE OFlags::RDWR TempFile::create file.write fs::hard_link fs::remove_file fs::rename fs::unlinkat import:renameat_with renameat_with temp.write
+core/src/files.rs .commit_or_restore .create_new .persist_new*2 .unlink*4 .write*3 OFlags::CREATE OFlags::RDWR TempFile::create file.write fs::hard_link fs::remove_file fs::rename fs::unlinkat import:renameat_with*2 renameat_with*2 temp.write
 core/src/sync.rs TempFile::new
 core/src/trace/target.rs .append*3 .create*2 .write File::create_new*2 file.write_all*2
 core/src/watch.rs DirBuilder::new

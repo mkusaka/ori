@@ -384,14 +384,57 @@ pub(crate) fn pending_merge<H: HashKind>(
         lines.extend_from_slice(head.hex().as_bytes());
         lines.push(b'\n');
     }
-    // Finish every write and close before exposing the first marker in Git's order.
+    use super::state::Marker;
+    use crate::{bounded::Budget, prune_packed::Stamp};
     let dir = &ctx.repo.layout.git_dir;
-    let head = draft(dir, "MERGE_HEAD", &lines)?;
-    let mode = draft(dir, "MERGE_MODE", if no_ff { b"no-ff" } else { b"" })?;
-    let msg = draft(dir, "MERGE_MSG", message)?;
-    head.commit()?;
-    mode.commit()?;
-    msg.commit()
+    let mode: &[u8] = if no_ff { b"no-ff" } else { b"" };
+    let fields = [("MERGE_HEAD", lines.as_slice()), ("MERGE_MODE", mode), ("MERGE_MSG", message)];
+    // An editor veto can legitimately replace an existing set. Capture it before taking any lock.
+    let mut budget = Budget::new(64 << 20);
+    let originals =
+        fields.iter().map(|(name, _)| Marker::capture(dir.join(name), &mut budget)).collect::<Result<Vec<_>>>()?;
+    let mut drafts = Vec::new();
+    for (name, data) in fields {
+        drafts.push(draft(dir, name, data)?);
+    }
+    let check = |i: usize, lock: &fori_core::ClosedLock| -> Result<std::fs::Metadata> {
+        let (name, data) = fields[i];
+        let (actual, meta) = Budget::new(data.len()).regular_file(lock.path())?;
+        if actual != data
+            || Stamp::get(lock.path())? != Some(Stamp::from_metadata(&meta))
+            || !originals[i].unchanged()?
+        {
+            return Err(Error::invalid(format!("{name} changed during merge publication")));
+        }
+        Ok(meta)
+    };
+    // Each rename releases one reservation. Do not complete a different merge after a peer intervenes.
+    let mut installed = Vec::new();
+    let mut pending = drafts.into_iter();
+    while let Some(lock) = pending.next() {
+        for (i, meta) in installed.iter().enumerate() {
+            let (name, data) = fields[i];
+            let path = dir.join(name);
+            let (actual, now) = Budget::new(data.len()).regular_file(&path)?;
+            if actual != data
+                || !Stamp::from_metadata(&now).published_from(meta)
+                || !Stamp::from_metadata(&now).matches(&path)
+            {
+                return Err(Error::invalid(format!("{name} changed during merge publication")));
+            }
+        }
+        let i = installed.len();
+        for (j, next) in pending.as_slice().iter().enumerate() {
+            check(i + j + 1, next)?;
+        }
+        installed.push(check(i, &lock)?);
+        if originals[i].absent() {
+            lock.commit_new()?;
+        } else {
+            lock.commit()?;
+        }
+    }
+    Ok(())
 }
 
 /// Even an absent AUTO_MERGE has a reference-transaction hook boundary.
