@@ -69,6 +69,53 @@ def cleanup_close(writer, events, git):
     return tail[-1]
 
 
+def staged_closes(events, git):
+    # The commit appends update 9 without compacting. Only the native client
+    # takes a list guard to discover that there is no compaction work.
+    member = ROOT+'0x000000000009-0x000000000009-#'
+    draft = member+'.temp' if git else ROOT+'tmp'
+    cleanup = ROOT+'0x00000000000a-0x00000000000a-#.temp'
+    close = ('close', LOCK)
+    install = ('rename' if git else 'link', member+'.ref')
+    if git:
+        append = [('write', draft)]*3 + [('close', draft), install, ('write', LOCK), close]
+        tail = [('write', cleanup)]*2 + [('close', cleanup), close]
+    else:
+        append = [('write', draft)] + [('write', LOCK)]*3 + [close, ('close', draft), install]
+        tail = [close, close]
+    stack = [e for e in events if e[2].startswith(ROOT)]
+    if [e[::2] for e in stack] != append + [('rename', LIST)] + tail:
+        raise RuntimeError(('unexpected staged commit publication', stack))
+    closes = [e for e in events if e[0] == 'close']
+    selected = stack[-1:] if git else stack[-2:]
+    if (len(set(selected)) != len(selected)
+            or any(not 1 <= e[1] <= len(closes) or closes[e[1]-1] != e for e in selected)):
+        raise RuntimeError(('ambiguous staged commit guards', closes))
+    return {e: closes[:e[1]] for e in selected}
+
+
+def staged_guard(events, prefix, site, result, *, git=False, idle=None):
+    if events[:len(prefix)] != prefix or prefix[-1] != site[:3]:
+        raise RuntimeError(('shifted staged commit close', site, events))
+    if idle:
+        tables.compaction_diagnostic(result, 'commit-staged', site)
+        old, new = idle
+        warnings = [line for line in result.stderr.splitlines() if line.startswith(b'warning: HEAD was updated')]
+        if warnings != [f'warning: HEAD was updated to {new} (previously {old}); do not retry'.encode()]:
+            raise RuntimeError(('missing staged HEAD publication warning', site))
+    lines = result.stderr.splitlines()
+    if (result.stdout or (git and (result.returncode or lines))
+            or (not git and not idle and (result.returncode or len(lines) != 1))
+            or (not git and not any(LOCK.encode() in line and os.strerror(site[3]).encode() in line for line in lines))):
+        raise RuntimeError(('unexpected staged commit diagnostic', site, result.stderr[:320]))
+
+
+def staged_refusal(retry):
+    if (retry.returncode != 1 or retry.stderr
+            or retry.stdout != b'On branch main\nnothing to commit, working tree clean\n'):
+        raise RuntimeError(('wrong staged commit refusal', retry.returncode, retry.stdout[:160], retry.stderr[:160]))
+
+
 def plan(writer, native, git, compacting):
     roles = transactions(native, False)
     peers = {}
@@ -156,14 +203,19 @@ class Outcome:
 
 
 def counterpart(r, algorithm, result, args, data, env, writer):
-    capture = writer in ('merge-pending', 'merge-driver', 'pull') or (writer == 'commit-amend' and not result.returncode)
+    capture = (writer in ('merge-pending', 'merge-driver', 'pull', 'commit-staged')
+               or (writer == 'commit-amend' and not result.returncode))
     first, before = snapshot(r, algorithm, gc=writer == 'gc-full')
+    if writer == 'commit-staged' and (result.returncode or r.oid() != r.published):
+        raise RuntimeError('Git did not publish the staged commit')
     recovered = maintenance(r, algorithm, first)
     path = r.root/'three'
     with path.open('rb') if writer == 'merge-pending' else nullcontext() as held:
         retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
         if retry.returncode < 0:
             raise RuntimeError(('Git retry signal', retry.returncode))
+        if writer == 'commit-staged':
+            staged_refusal(retry)
         if held:
             check_refusal(retry, path, held)
     end, after = snapshot(r, algorithm, gc=writer == 'gc-full')
@@ -225,6 +277,12 @@ def compare(writer, clean, reference, git, native, site, *, cleanup=False):
             raise RuntimeError(('GC retry changed uninterrupted outputs', site))
     if differences:
         raise RuntimeError(('late Git counterpart differs', writer, site, differences, statuses))
+    if writer == 'commit-staged':
+        if (not cleanup or site[::2] != ('close', LOCK) or git.status or git.retry_status != 1
+                or git.images != (clean, clean) or git.first != reference or git.retry != reference
+                or git.maintenance != reference):
+            raise RuntimeError(('unconfirmed staged commit cleanup', site, statuses))
+        return clean
     if cleanup:
         if (writer not in ('commit-amend', 'pull') or site[::2] != ('close', LOCK)
                 or git.first != reference or git.status or git.retry_status or not git.images or git.images[0] != clean):

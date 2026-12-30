@@ -486,7 +486,7 @@ def trace_failed_removal(opts, writer, env):
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
                  filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None, push_phase=None,
-                 late=None, counterpart=False, gc_pack=None):
+                 late=None, counterpart=False, gc_pack=None, staged_close=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -553,7 +553,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if reset_phase:
             initial_reset = writers.retry_state(r, opts.kind.split('-')[0])
         merge_pair = writer in ('merge-pending', 'merge-driver') and bool(late)
-        cleanup = bool(late and not compacting and writer in ('commit-amend', 'pull'))
+        cleanup = bool(late and not compacting and writer in ('commit-amend', 'pull', 'commit-staged'))
         receiver_close = writer == 'push' and io_site and io_site[::2] == ('close', '../'+push_faults.REMOTE_LOG)
         if receiver_close or filter_phase or push_phase:
             # Compare complete images outside the lifetime of the fixture's foreign lock.
@@ -751,6 +751,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if not os.path.samestat(inode, lock.stat()) or lock.read_bytes() != b'held':
             raise RuntimeError('foreign lock changed')
         lock.unlink()
+        if staged_close:
+            prefix, peer_prefix = staged_close
+            idle = (tip, r.published) if not oracle and not late else None
+            late_retry.staged_guard(events, prefix, io_site, p, git=oracle, idle=idle)
         if counterpart:
             algorithm = opts.kind.split('-')[0]
             if not io_site:
@@ -933,10 +937,14 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             r.git('fsck --full --strict')
             if phase == 'before':
                 paired_stack = None
-                if late:
+                if late or staged_close:
                     algorithm = opts.kind.split('-')[0]
                     first, first_image = late_retry.snapshot(r, algorithm, gc=writer == 'gc-full')
+                    if staged_close and (first_image != baseline or observed != published):
+                        raise RuntimeError('staged commit did not preserve the published image')
                     recovered = late_retry.maintenance(r, algorithm, first)
+                    if staged_close and recovered != first:
+                        raise RuntimeError('maintenance changed staged commit')
                 if interrupted_io:
                     writers.check_peer(r, writer, tip, interrupted)
                 if committed_checkout:
@@ -1053,12 +1061,16 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 refused_merge = merge_pair and writer == 'merge-pending'
                 if refused_merge:
                     late_retry.check_refusal(retry, r.root/'three', addition)
-                if (late or receiver_close) and retry_error and not refused_merge:
+                if staged_close:
+                    late_retry.staged_refusal(retry)
+                elif (late or receiver_close) and retry_error and not refused_merge:
                     raise RuntimeError(('failed late retry', writer, io_site, retry_error))
-                if baseline is not None and (not retry_error or refused_merge):
+                if baseline is not None and (not retry_error or refused_merge or staged_close):
                     if writer in writers.STASH_PUSH + ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
                         writers.check_listed_tables(r)
                     image = writers.retry_state(r, opts.kind.split('-')[0])
+                    if staged_close and image != first_image:
+                        raise RuntimeError('refused commit changed the published image')
                     if writer == 'diagnose':
                         end = int(time.time())
                         if not interrupted_io:
@@ -1085,7 +1097,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                             if peer is None:
                                 raise RuntimeError(('no equivalent Git fault', writer, io_site))
                             git_site = (*peer, io_site[3])
-                            git = effect_trial(opts, writer, io_site=git_site, full=full, oracle=True, counterpart=True)
+                            git = effect_trial(opts, writer, io_site=git_site, full=full, oracle=True, counterpart=True,
+                                               staged_close=(peer_prefix, None) if staged_close else None)
                             images = (first_image, image) if cleanup or writer == 'pull' else None
                             if merge_pair:
                                 images = late_retry.merge_images(writer, initial_stack, merge_before, image, full)

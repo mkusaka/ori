@@ -1869,7 +1869,16 @@ def effects(opts, trial):
                     elif writer in retry_tables.FINAL or writer in ('merge-pending', 'merge-driver', 'pull'):
                         final = retry_tables.final_compaction(writer, candidate)
                 late = {}
-                if final or expiry:
+                staged = {}
+                if writer == 'commit-staged' and refs == 'reftable' and opts.fori != opts.upstream:
+                    git_events, reference = trial(opts, writer, oracle=True, counterpart=True)
+                    native = late_retry.staged_closes(candidate, False)
+                    git = late_retry.staged_closes(git_events, True)
+                    idle, cleanup = native
+                    peer, = git
+                    staged = {idle: (native[idle], None), cleanup: (native[cleanup], git[peer])}
+                    late = {cleanup: peer}
+                elif final or expiry:
                     git_events, reference = trial(opts, writer, oracle=True, counterpart=True)
                     late = late_retry.plan(writer, candidate, git_events, final)
                 push = {}
@@ -1982,7 +1991,7 @@ def effects(opts, trial):
                         clone_tracking = tracking.get((op, nth, path))
                         push_phase = push.get((op, nth, path))
                         compare_image = (op == 'write' or paired or clone_tracking or push_phase or staged_mail or staged_archive
-                                         or retirement or reset_table
+                                         or site[:3] in staged or retirement or reset_table
                                          or checkout_table or publication or resets or filter_phase or compacting
                                          or writer == trailer_faults.WRITER
                                          or (writer == 'filter-branch' and refs == 'files' and opts.fori != opts.upstream)
@@ -1997,7 +2006,7 @@ def effects(opts, trial):
                                                   gc_pack=gc_pack,
                                                   expiry=(baseline, expiry[site[:3]], storage[site[:3]]) if expiry else None,
                                                   clone_tracking=clone_tracking, push_phase=push_phase,
-                                                  late=paired)
+                                                  staged_close=staged.get(site[:3]), late=paired)
                         if resets and (not code or retry_error):
                             raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))
                         if staged_archive and (not code or retry_error):
@@ -2071,6 +2080,12 @@ def effects(opts, trial):
                             if not code:
                                 raise RuntimeError('ignored saved-work I/O error')
                             retries['native refusal' if retry_error else 'native success'] += 1
+                        elif site[:3] in staged:
+                            # The idle compaction guard has no Git site. Never consume
+                            # Git's cleanup close twice or credit a failed publication.
+                            if code != (0 if paired else 128) or not retry_error or retry_error[:2] != ('retry', 1):
+                                raise RuntimeError(('unexpected staged guard outcome', site, code, retry_error))
+                            retries['paired cleanup refusal' if paired else 'unmatched idle guard'] += 1
                         elif writer == 'push' and paired:
                             # effect_trial already matched the exact Git compaction range and both images.
                             if push_phase != 'compact' or code != 0 or retry_error:
