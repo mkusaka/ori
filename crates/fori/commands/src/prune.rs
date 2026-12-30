@@ -474,6 +474,7 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
 enum Calendar {
     Months(u64),
     Date(jiff::civil::Date),
+    Clock { time: jiff::civil::Time, recent: bool },
     Weekday { day: i8, count: u64 },
 }
 
@@ -497,6 +498,52 @@ fn date_only(raw: &[u8]) -> Result<Option<Calendar>> {
     Ok(Some(Calendar::Date(date)))
 }
 
+fn wall_clock(raw: &[u8], bare: bool) -> Option<Calendar> {
+    use jiff::civil::Time;
+    if raw.eq_ignore_ascii_case(b"midnight") || (bare && raw.eq_ignore_ascii_case(b"today")) {
+        return Some(Calendar::Clock { time: Time::MIN, recent: false });
+    }
+    for (name, hour) in [(b"noon".as_slice(), 12), (b"tea", 17)] {
+        if raw.eq_ignore_ascii_case(name) {
+            return Some(Calendar::Clock { time: Time::new(hour, 0, 0, 0).ok()?, recent: bare });
+        }
+    }
+    let (digits, suffix) = raw.split_at(raw.len().saturating_sub(2));
+    let pm = suffix.eq_ignore_ascii_case(b"pm");
+    let meridiem = pm || suffix.eq_ignore_ascii_case(b"am");
+    let clock = if meridiem { digits.strip_suffix(b" ").unwrap_or(digits) } else { raw };
+    let mut fields = clock.split(|&c| c == b':');
+    let number = |part: &[u8]| {
+        if part.len() != 2 || !part.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(((part[0] - b'0') * 10 + (part[1] - b'0')) as i8)
+    };
+    let mut hour = match fields.next()? {
+        [h @ b'0'..=b'9'] => (h - b'0') as i8,
+        part => number(part)?,
+    };
+    if meridiem {
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour = hour % 12 + if pm { 12 } else { 0 };
+    }
+    let minute = match fields.next() {
+        Some(part) => number(part)?,
+        None if meridiem => 0,
+        None => return None,
+    };
+    let second = match fields.next() {
+        Some(part) => number(part)?,
+        None => 0,
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(Calendar::Clock { time: Time::new(hour, minute, second, 0).ok()?, recent: false })
+}
+
 fn weekday(unit: &[u8]) -> Option<i8> {
     const DAYS: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
     let name = unit.strip_suffix(b"s").or_else(|| unit.strip_suffix(b"S")).unwrap_or(unit);
@@ -510,7 +557,16 @@ fn calendar_cutoff(now: u64, calendar: Calendar) -> Result<u64> {
     let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
     let stamp = jiff::Timestamp::from_second(i64::try_from(now).map_err(|_| invalid())?).map_err(|_| invalid())?;
     let local = stamp.to_zoned_datetime(zone.clone()).datetime();
+    let mut back = 0;
     let then = match calendar {
+        Calendar::Clock { time, recent } => {
+            // A bare noon or tea before that hour means today's clock minus
+            // exactly 24 hours. A numeric clock can instead be in the future.
+            if recent && local.hour() < time.hour() {
+                back = 86400;
+            }
+            local.date().to_datetime(time)
+        }
         Calendar::Date(date) => {
             if date > local.date() {
                 return Err(invalid());
@@ -550,7 +606,7 @@ fn calendar_cutoff(now: u64, calendar: Calendar) -> Result<u64> {
         return Err(invalid());
     }
     let cutoff = source.offset().to_timestamp(then).map_err(|_| invalid())?;
-    u64::try_from(cutoff.as_second()).map_err(|_| invalid())
+    u64::try_from(cutoff.as_second() - back).map_err(|_| invalid())
 }
 
 pub(super) fn relative_cutoff(
@@ -561,12 +617,41 @@ pub(super) fn relative_cutoff(
     let mut words = age_words(raw);
     let amount = words.next().unwrap_or_default();
     let unit = words.next().unwrap_or_default();
-    if raw.eq_ignore_ascii_case(b"yesterday") || scale(unit).is_some() {
+    // A clock after a positive age replaces the time on the resulting
+    // local day. Keep the quantity short: eight digits can be a date.
+    let seconds = scale(unit);
+    if let Some(seconds) = seconds
+        && amount.len() <= 5
+        && let Some(tail) = raw.strip_prefix(amount).and_then(|s| s.strip_prefix(b" "))
+        && let Some(tail) = tail.strip_prefix(unit).and_then(|s| s.strip_prefix(b" "))
+        && let Some(clock) = wall_clock(tail.strip_prefix(b"ago ").unwrap_or(tail), false)
+    {
+        let age = age_quantity(amount)? * seconds;
+        let anchor =
+            now()?.checked_sub(age).filter(|_| age != 0).ok_or_else(|| Error::unsupported("relative expiry clock"))?;
+        return calendar_cutoff(anchor, clock).map(Some);
+    }
+    if raw.eq_ignore_ascii_case(b"yesterday") || seconds.is_some() {
         let age = fixed_age(raw, option)?;
         return now()?.checked_sub(age).map(Some).ok_or_else(|| Error::unsupported("relative expiry date"));
     }
     if let Some(date) = date_only(raw)? {
         return calendar_cutoff(now()?, date).map(Some);
+    }
+    if let Some(clock) = wall_clock(raw, true) {
+        return calendar_cutoff(now()?, clock).map(Some);
+    }
+    if (amount.eq_ignore_ascii_case(b"today") || amount.eq_ignore_ascii_case(b"yesterday"))
+        && let Some(rest) = raw.strip_prefix(amount).and_then(|tail| tail.strip_prefix(b" "))
+        && let Some(clock) = wall_clock(rest, false)
+    {
+        // Git resolves the day first, then applies the clock to that local instant.
+        let anchor = if amount.eq_ignore_ascii_case(b"today") {
+            calendar_cutoff(now()?, Calendar::Clock { time: jiff::civil::Time::MIN, recent: false })?
+        } else {
+            now()?.checked_sub(86400).ok_or_else(|| Error::unsupported("relative expiry date"))?
+        };
+        return calendar_cutoff(anchor, clock).map(Some);
     }
     let calendar = if unit.eq_ignore_ascii_case(b"month") || unit.eq_ignore_ascii_case(b"months") {
         Calendar::Months(age_quantity(amount)?)

@@ -48,7 +48,7 @@ def invalid(r, tool):
     for key in ('gc.pruneExpire', 'gc.worktreePruneExpire', 'gc.logExpiry'):
         # A configured immediate limit must be literal now, even if the operation overrides it.
         for value in ('0.days.ago', '0 months', str(CUT), str(CUT + 1), f'@{CUT} +0000',
-                      '2025-06-15', '2025-06-15T15:08:20Z'):
+                      '2025-06-15', '2025-06-15T15:08:20Z', '15:08:20', '3:08:21pm', 'today tea'):
             for cmd in (GC, [*GC, '--no-prune'], [*TASK, '--task=pack-refs'], QUERY):
                 p = r.run([*configure(key, value), *cmd], exe=tool)
                 check(p.returncode == 128 and p.stderr and not p.stdout, (key, value, cmd, tool.name, p.returncode))
@@ -163,10 +163,13 @@ def run(base, kind):
         ('compound', 'one week two days ago', 9 * DAY, [*TASK, '--task=gc']),
         ('absolute', str(CUT), DAY, [*PRUNE, '--auto']),
         ('zoned', '2025-06-15T15:08:20Z', DAY, PRUNE),
+        ('clock', '15:08:20', 1, [*PRUNE, '--auto']),
+        ('yesterday', 'yesterday 3:08:20pm', DAY, GC),
     ):
         pair(registrations, case, value, age, action)
     for case, value, age in (('default', None, DAY), ('word', 'yesterday', DAY), ('date', '2025-06-15', DAY),
                              ('month', '1.month.ago', 30 * DAY), ('weekday', 'last Sunday', 7 * DAY),
+                             ('clock', 'today 03:08:20 PM', 60), ('yesterday', 'yesterday 15:08:20', DAY),
                              ('header', f'@{CUT} +0000', DAY)):
         pair(diagnostic, case + '-equal', value, age, 0, True)
         pair(diagnostic, case + '-stale', value, age, -1, False)

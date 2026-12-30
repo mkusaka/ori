@@ -31,6 +31,8 @@ def objects(base, seed, table):
         ('gc-config', 9 * DAY, ['-c', 'gc.pruneExpire=Nine Days Ago', *GC]),
         ('task', 9 * DAY, ['-c', 'gc.pruneExpire=LAST WEEK TWO DAYS', *TASK, '--task=gc']),
         ('date-gc', 8 * DAY, [*GC, '--prune=06-15-2025']),
+        ('clock-gc', 3600, [*GC, '--prune=10:08:20']),
+        ('clock-task', DAY, ['-c', 'gc.pruneExpire=yesterday 10:08:20am', *TASK, '--task=gc']),
         ('date-task', 8 * DAY, ['-c', 'gc.pruneExpire=06-15-2025', *TASK, '--task=gc']),
         ('weekday-gc', 7 * DAY, [*GC, '--prune=last Sunday']),
         ('weekday-task', 8 * DAY, ['-c', 'gc.pruneExpire=2.sundays.ago', *TASK, '--task=gc']),
@@ -48,6 +50,29 @@ def timestamp(date):
 def calendar(base, seed, table):
     # Expected dates are independent of the host's current month and time zone.
     for case, zone, now, then, age in (
+        ('midnight', 'UTC', '2025-06-15T09:08:20+00:00', '2025-06-15T00:00:00+00:00', 'midnight'),
+        ('today', 'Asia/Tokyo', '2025-06-16T00:00:01+09:00', '2025-06-16T00:00:00+09:00', 'TODAY'),
+        ('before-noon', 'UTC', '2025-06-15T11:59:59+00:00', '2025-06-14T12:00:00+00:00', 'Noon'),
+        ('at-noon', 'UTC', '2025-06-15T12:00:00+00:00', '2025-06-15T12:00:00+00:00', 'noon'),
+        ('before-tea', 'UTC', '2025-01-01T16:59:59+00:00', '2024-12-31T17:00:00+00:00', 'TEA'),
+        ('after-tea', 'UTC', '2025-06-15T17:00:01+00:00', '2025-06-15T17:00:00+00:00', 'tea'),
+        ('future', 'UTC', '2025-06-15T11:59:59+00:00', '2025-06-15T12:00:00+00:00', '12:00'),
+        ('explicit-day', 'UTC', '2025-06-15T10:08:20+00:00', '2025-06-15T12:00:00+00:00', 'today noon'),
+        ('am', 'Asia/Kolkata', '2025-06-15T10:08:20+05:30', '2025-06-15T00:00:00+05:30', '12am'),
+        ('pm', 'UTC', '2025-06-15T11:59:59+00:00', '2025-06-15T12:00:00+00:00', '12 PM'),
+        ('hour', 'UTC', '2025-06-15T12:00:00+00:00', '2025-06-15T03:05:00+00:00', '3:05'),
+        ('seconds', 'UTC', '2025-06-15T01:00:00+00:00', '2025-06-15T23:59:59+00:00', '11:59:59pm'),
+        ('leap-clock', 'UTC', '2024-03-01T15:08:20+00:00', '2024-02-29T01:02:03+00:00', 'Yesterday 1:02:03 AM'),
+        ('spring-noon', 'America/New_York', '2025-03-09T10:00:00-04:00', '2025-03-08T11:00:00-05:00', 'noon'),
+        ('spring-day', 'America/New_York', '2025-03-09T10:00:00-04:00', '2025-03-08T12:00:00-05:00', 'yesterday noon'),
+        ('fall-tea', 'America/New_York', '2025-11-02T10:00:00-05:00', '2025-11-01T18:00:00-04:00', 'tea'),
+        ('fall-day', 'America/New_York', '2025-11-02T10:00:00-05:00', '2025-11-01T17:00:00-04:00', 'yesterday tea'),
+        ('age-midnight', 'UTC', '2025-06-15T10:01:00+00:00', '2025-05-25T00:00:00+00:00', '3 weeks ago 00:00'),
+        ('age-name', 'UTC', '2025-06-15T10:01:00+00:00', '2025-06-14T12:00:00+00:00', 'one day noon'),
+        ('age-hour', 'UTC', '2025-06-15T00:01:00+00:00', '2025-06-14T23:59:59+00:00', '2 hours 11:59:59 PM'),
+        ('age-week', 'UTC', '2025-06-15T10:01:00+00:00', '2025-06-08T15:00:00+00:00', 'last week 3pm'),
+        ('age-minute', 'UTC', '2025-06-15T00:00:59+00:00', '2025-06-14T17:00:00+00:00', 'one minute tea'),
+        ('age-dst', 'America/New_York', '2025-03-09T11:00:00-04:00', '2025-03-08T12:00:00-05:00', '24 hours noon'),
         ('date-midnight', 'UTC', '2025-06-23T00:00:00+00:00', '2025-06-15T00:00:00+00:00', '06-15-2025'),
         ('date-end', 'UTC', '2025-06-23T23:59:59+00:00', '2025-06-15T23:59:59+00:00', '06-15-2025'),
         ('date-local', 'Asia/Tokyo', '2025-06-16T00:01:02+09:00', '2025-06-16T00:01:02+09:00', '2025-06-16'),
@@ -91,6 +116,16 @@ def logs(base, seed, table, names, before):
     # Expiry retains equal timestamps. Date deletion removes the first older row.
     for case, age, cmd in (
         ('numeric', 9 * DAY, [*EXPIRE, '--expire=9 days ago']),
+        ('clock-today', 3600, [*EXPIRE, '--expire=today 15:08:20']),
+        ('clock-future', -1, [*EXPIRE, '--expire=03:08:20 PM']),
+        ('clock-yesterday', DAY, [*EXPIRE, '--expire=yesterday 3:08:20pm']),
+        ('clock-pattern', DAY, ['-c', 'gc.refs/heads/main.reflogExpire=yesterday 15:08:20', 'reflog', 'expire', '--all']),
+        ('clock-task', 1, ['-c', 'gc.reflogExpire=15:08:20', *TASK, '--task=reflog-expire']),
+        ('clock-gc', 60, ['-c', 'gc.reflogExpire=3:08:20 pm', *GC, '--no-prune']),
+        ('delete-hour', -60, ['reflog', 'delete', '--rewrite', 'main@{15:08:20}']),
+        ('delete-yesterday-hour', DAY, ['reflog', 'delete', '--rewrite', 'main@{yesterday 3:08:20PM}']),
+        ('clock-week', 7 * DAY, [*EXPIRE, '--expire=last week 3:08:20 pm']),
+        ('delete-clock-age', 2 * DAY, ['reflog', 'delete', '--rewrite', 'main@{2 days ago 15:08:20}']),
         ('clock-zero', 0, [*EXPIRE, '--expire=0']),
         ('clock-at-zero', 0, [*EXPIRE, '--expire=@00']),
         ('absolute', -DAY, [*EXPIRE, '--expire=' + str(CUT)]),
@@ -145,6 +180,53 @@ def logs(base, seed, table, names, before):
         print('PASS relative log', case, flush=True)
 
 
+def named_clocks(base, seed, table):
+    # At the same reference instant noon and 12:00 select different log rows.
+    source = Repo(base / 'source', GIT, {}, table, seed=seed)
+    now = timestamp('2025-06-17T11:59:59+00:00')
+    boundaries = [('previous', now + 1 - DAY), ('start', now + 1 - DAY // 2), ('next', now + 1)]
+    for label, cut in boundaries:
+        for offset in (-1, 0, 1):
+            source.env['GIT_COMMITTER_DATE'] = f'@{cut + offset} +0000'
+            source.commit(f'{label}-{offset}')
+    names = source.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
+    initial = receipts(source, GIT, names)
+    messages = source.git('reflog show --format=%gs main').splitlines()
+    check(len(messages) == 11, 'missing clock boundaries')
+    for case, label, limit in (
+        ('recent', 'previous', 'noon'),
+        ('day', 'start', 'today'),
+        ('zero', 'start', 'Midnight'),
+        ('numeric', 'next', '12:00'),
+        ('explicit', 'next', 'today noon'),
+        ('age', 'previous', '1 day ago 12pm'),
+    ):
+        index = messages.index(f'commit: {label}-0'.encode())
+        for action, cmd in (
+            ('expiry', [*EXPIRE, '--expire=' + limit]),
+            ('delete', ['reflog', 'delete', '--rewrite', 'main@{' + limit + '}']),
+            ('configured', ['-c', 'gc.reflogExpire=' + limit, '-c', 'gc.reflogExpireUnreachable=never',
+                            *TASK, '--task=reflog-expire']),
+        ):
+            expected = messages[:index + 1]
+            if action == 'delete':
+                expected += messages[index + 2:]
+            states = []
+            for i, tool in enumerate((GIT, FORI)):
+                r = Repo(base / f'{case}-{action}-{i}', tool, {}, table, seed=source)
+                r.env['GIT_TEST_DATE_NOW'] = str(now)
+                p = r.run(cmd, exe=tool)
+                check(not p.returncode and not p.stdout and not p.stderr, (case, action, tool.name, p.returncode))
+                check(r.git('reflog show --format=%gs main').splitlines() == expected, (case, action, 'wrong rows'))
+                state = receipts(r, GIT, names)
+                check(state[:2] == initial[:2] and state[3] == initial[3] and not locks(r), 'changed tips or objects')
+                verify(r, names, state)
+                r.git('fsck --strict --full')
+                states.append((state, physical(r, table)))
+            check(states[0] == states[1], (case, action, 'different clock images'))
+            print('PASS wall clock log', case, action, flush=True)
+
+
 def unreachable(base, seed, table):
     # Only the first abandoned commit predates the cutoff. Older reachable entries stay.
     source = Repo(base / 'source', GIT, {}, table, seed=seed)
@@ -157,6 +239,9 @@ def unreachable(base, seed, table):
     expected = source.git('reflog show --format=%gs main').splitlines()
     check(expected.pop(3) == b'commit: old' and len(expected) == 5, 'missing abandoned history')
     for case, age, cmd in (
+        ('hour', 0, ['reflog', 'expire', '--expire=never', '--expire-unreachable=15:08:20', 'main']),
+        ('age', 1, ['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=1 day 3:08:20pm',
+                    *TASK, '--task=reflog-expire']),
         ('date', 1, ['reflog', 'expire', '--expire=never', '--expire-unreachable=2025-06-15', 'main']),
         ('weekday', 7, ['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=last Sunday',
                         *TASK, '--task=reflog-expire']),
@@ -201,6 +286,8 @@ def log_roots(base, seed, table):
     for case, limit, cmd in (
         ('date', '06-15-2025', GC),
         ('weekday', 'last Sunday', [*TASK, '--task=reflog-expire', '--task=gc']),
+        ('hour', '7 days ago 15:08:20', GC),
+        ('hour-packed', 'last week 3:08:20 PM', [*TASK, '--task=gc', '--auto']),
         ('date-packed', '2025-06-15', [*TASK, '--task=gc', '--auto']),
         ('weekday-packed', 'last Sun', [*GC, '--auto']),
     ):
@@ -237,6 +324,11 @@ def refusals(base, seed, table, names, initial):
     before = image()
     count = 0
     for clock, age in [(str(CUT), value) for value in (
+        '24:00', '23:60', '23:59:60', '1:2', '1:02:', '1:02:03:04', '1:02:03.4', '0001:02',
+        '0pm', '13 am', 'pm', '12 pm am', 'noonish', 'tea time', 'midnight ago', 'today today',
+        'yesterday 24:00', 'yesterday today', 'today 10:00 UTC', 'today 1pm tomorrow', 'yesterday noon 1 day',
+        '0 days noon', '0 hours 12:00', '20250615 seconds 12:00', '0001 weeks midnight', '2 days ago 24:00',
+        '1 day ago noon ago', '2 days 1pm 2pm', '1 day 1 hour 12:00', '100000 seconds 12:00',
         'eleven days ago', 'one two days', 'one month two days', 'last day ago two seconds',
         'one week 500000000 seconds', 'last week 0002 days', 'Yesterday 2 days', 'one day 99999999 weeks',
         '0002 months', '99999999 years', '100000000 months', 'one year one month', 'last month ago now',
@@ -257,7 +349,7 @@ def refusals(base, seed, table, names, initial):
             check(p.returncode == 128 and p.stderr and not p.stdout, ('unsafe relative cutoff', cmd, p.returncode))
             check(image() == before, 'mutation before refusal')
             count += 1
-    # Collection and expiry, unlike delete, require an offset with a time of day.
+    # Unlike a bare clock, a full ISO timestamp still requires an offset outside delete.
     local = '2025-06-15 14:00:00'
     r.env['GIT_TEST_DATE_NOW'] = str(CUT)
     for cmd in (['prune', '--expire=' + local, '--expire=now'], [*EXPIRE, '--expire=' + local, '--expire=all'],
@@ -266,6 +358,13 @@ def refusals(base, seed, table, names, initial):
         check(p.returncode == 128 and p.stderr and not p.stdout and image() == before, 'unsafe local timestamp')
         count += 1
     for zone, now, age in (
+        ('America/New_York', '2025-03-09T11:00:00-04:00', '2:30'),
+        ('America/New_York', '2025-11-02T11:00:00-05:00', '01:30 AM'),
+        ('America/New_York', '2025-03-10T11:00:00-04:00', 'yesterday 02:30'),
+        ('America/New_York', '2025-11-03T11:00:00-05:00', 'yesterday 1:30am'),
+        ('Australia/Lord_Howe', '2025-04-06T11:00:00+10:30', 'midnight'),
+        ('UTC', '1970-01-01T11:59:59+00:00', 'noon'),
+        ('UTC', '1970-01-01T11:59:59+00:00', 'yesterday midnight'),
         ('America/New_York', '2025-04-09T02:30:00-04:00', '2025-03-09'),
         ('America/New_York', '2025-12-02T01:30:00-05:00', '11/02/2025'),
         ('Australia/Lord_Howe', '2025-06-15T12:00:00+10:30', '15.12.2024'),
@@ -302,6 +401,7 @@ def run(base, kind, native):
     seed = Repo(base / 'seed', GIT, {}, table, algorithm=kind.split('-')[0])
     objects(base / 'objects', seed, table)
     calendar(base / 'calendar', seed, table)
+    named_clocks(base / 'clocks', seed, table)
     unreachable(base / 'abandoned', seed, table)
     log_roots(base / 'roots', seed, table)
     for stamp, message in [(CUT, 'equal'), (CUT + 1, 'young')]:
