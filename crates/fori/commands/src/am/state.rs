@@ -1,8 +1,10 @@
+mod inventory;
 use super::{Letter, Options};
 use crate::Context;
 use crate::effects::sequence::Apply;
 use crate::mail::QuotedCr;
 use fori_core::{Error, HashKind, Id, Result};
+use inventory::Inventory;
 use std::{
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -89,7 +91,7 @@ fn load(dir: &Path, name: &str) -> Result<Vec<u8>> {
         _ if name.as_bytes().iter().all(u8::is_ascii_digit) => super::MAIL_BYTES,
         _ => 4096,
     };
-    crate::bounded::Budget::new(limit).file(&path)
+    crate::bounded::Budget::new(limit).regular_file(&path).map(|(data, _)| data)
 }
 // Git truncates each counter before writing it. Only a zero-byte file is
 // evidence of an interrupted write; a numeric zero is never a valid position.
@@ -167,6 +169,7 @@ fn directory(dir: &Path) -> Result<(u64, u64)> {
 
 pub(super) struct State {
     journal: Apply,
+    versions: Inventory,
     identity: (u64, u64),
     pub next: usize,
     pub last: usize,
@@ -204,6 +207,7 @@ impl State {
         if dir.join("author-script").symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
             return Err(bad());
         }
+        let versions = Inventory::metadata(dir)?;
         let (next, last, empty_dirty) = counters(dir)?;
         if empty_dirty {
             if !matches!(recovery, super::Action::Abort | super::Action::Quit) {
@@ -246,7 +250,7 @@ impl State {
         }
         opts.apply = decode(&load(dir, "apply-opt")?)?;
         crate::apply::validate_mail_options(ctx, &opts.apply)?;
-        Ok(Some(Self { journal, identity, next, last, empty_dirty, quiet: opts.quiet }))
+        Ok(Some(Self { journal, versions, identity, next, last, empty_dirty, quiet: opts.quiet }))
     }
     pub(super) fn begin<H: HashKind>(
         ctx: &Context<'_>,
@@ -259,16 +263,18 @@ impl State {
     ) -> Result<Self> {
         let journal = Apply::create(ctx)?;
         let identity = directory(journal.path())?;
+        let mut versions = Inventory::default();
+        let mut save = |name: &str, data: &[u8]| versions.save(ctx, name, data);
         for (i, letter) in letters.iter().enumerate() {
-            Apply::save(ctx, &format!("{:04}", i + 1), letter)?;
+            save(&format!("{:04}", i + 1), letter)?;
         }
-        Apply::save(ctx, "applying", b"")?;
-        Apply::save(ctx, "apply-opt", &encode(&opts.apply))?;
-        Apply::save(ctx, "sign", flag(opts.signoff))?;
-        Apply::save(ctx, "utf8", flag(!opts.mail.no_convert))?;
-        Apply::save(ctx, "messageid", flag(opts.mail.message_id))?;
-        Apply::save(ctx, "keep", if opts.mail.brackets { b"b\n" } else { flag(opts.mail.keep) })?;
-        Apply::save(ctx, "scissors", if opts.explicit_scissors { flag(opts.mail.scissors) } else { b"" })?;
+        save("applying", b"")?;
+        save("apply-opt", &encode(&opts.apply))?;
+        save("sign", flag(opts.signoff))?;
+        save("utf8", flag(!opts.mail.no_convert))?;
+        save("messageid", flag(opts.mail.message_id))?;
+        save("keep", if opts.mail.brackets { b"b\n" } else { flag(opts.mail.keep) })?;
+        save("scissors", if opts.explicit_scissors { flag(opts.mail.scissors) } else { b"" })?;
         let quoted: &[u8] = if opts.explicit_quoted {
             match opts.mail.quoted_cr {
                 QuotedCr::Keep => b"nowarn\n",
@@ -278,19 +284,26 @@ impl State {
         } else {
             b""
         };
-        Apply::save(ctx, "quoted-cr", quoted)?;
-        Apply::save(ctx, "quiet", flag(opts.quiet))?;
-        Apply::save(ctx, "threeway", flag(three))?;
-        Apply::save(ctx, "abort-safety", tip(head).as_bytes())?;
+        save("quoted-cr", quoted)?;
+        save("quiet", flag(opts.quiet))?;
+        save("threeway", flag(three))?;
+        save("abort-safety", tip(head).as_bytes())?;
         if head.is_none() {
-            Apply::save(ctx, "fori-unborn", b"t\n")?;
+            save("fori-unborn", b"t\n")?;
         }
-        // Either client treats the counters as a live series and can abort to ORIG_HEAD.
-        crate::effects::refs::publish(ctx, refs, &[original], false)?;
         let last = letters.len();
-        Apply::save(ctx, "next", b"1\n")?;
-        Apply::save(ctx, "last", format!("{last}\n").as_bytes())?;
-        Ok(Self { journal, identity, next: 1, last, empty_dirty: last == 0, quiet: opts.quiet })
+        // Either client treats the counters as a live series and can abort to ORIG_HEAD.
+        let check = || {
+            if directory(journal.path())? != identity {
+                return Err(bad());
+            }
+            versions.verify(journal.path(), last)
+        };
+        crate::effects::refs::publish_with(ctx, refs, &[original], false, check)?;
+        check()?;
+        versions.save(ctx, "next", b"1\n")?;
+        versions.save(ctx, "last", format!("{last}\n").as_bytes())?;
+        Ok(Self { journal, versions, identity, next: 1, last, empty_dirty: last == 0, quiet: opts.quiet })
     }
     pub(super) fn dirty_index(&self) -> Result<bool> {
         let dirty = self.journal.path().join("dirtyindex");
@@ -330,6 +343,25 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn bind(&mut self) -> Result<()> {
+        self.position()?;
+        self.versions.bind(self.journal.path(), self.last)
+    }
+
+    pub(super) fn active(&self) -> Result<()> {
+        self.position()?;
+        self.versions.active(self.journal.path(), self.next)
+    }
+
+    pub(super) fn edited(&mut self) -> Result<()> {
+        self.versions.remember(self.journal.path(), "final-commit")
+    }
+
+    pub(super) fn merge_index(&mut self, stamp: crate::prune_packed::Stamp) -> Result<()> {
+        self.versions.merged(stamp);
+        self.active()
+    }
+
     // Check just the active letter, not the whole numbered series on every prompt.
     pub(super) fn checkpoint(&self, editing: bool) -> Result<impl Eq + use<>> {
         self.position()?;
@@ -362,11 +394,11 @@ impl State {
         ))
     }
 
-    pub(super) fn prepare(&self, ctx: &Context<'_>, letter: &Letter) -> Result<()> {
-        self.position()?;
-        Apply::save(ctx, "info", if letter.empty_input { b"" } else { &letter.info.metadata })?;
-        Apply::save(ctx, "msg", &letter.info.message)?;
-        Apply::save(ctx, "patch", &letter.info.patch)?;
+    pub(super) fn prepare(&mut self, ctx: &Context<'_>, letter: &Letter) -> Result<()> {
+        self.active()?;
+        self.versions.save(ctx, "info", if letter.empty_input { b"" } else { &letter.info.metadata })?;
+        self.versions.save(ctx, "msg", &letter.info.message)?;
+        self.versions.save(ctx, "patch", &letter.info.patch)?;
         if letter.empty_input || letter.info.invalid_subject {
             if letter.empty_input {
                 let path = self.journal.path().join("patch");
@@ -376,15 +408,16 @@ impl State {
             }
             return Err(Error::invalid("could not parse patch"));
         }
-        Apply::save(ctx, "author-script", &letter.script)?;
-        Apply::save(ctx, "final-commit", &letter.message)
+        self.versions.save(ctx, "author-script", &letter.script)?;
+        self.versions.save(ctx, "final-commit", &letter.message)
     }
     pub(super) fn advance<H: HashKind>(&mut self, ctx: &Context<'_>, id: Option<Id<H>>) -> Result<()> {
-        self.position()?;
+        self.active()?;
         self.journal.advance()?;
-        Apply::save(ctx, "abort-safety", tip(id).as_bytes())?;
+        self.versions.advanced();
+        self.versions.save(ctx, "abort-safety", tip(id).as_bytes())?;
         self.next = self.next.checked_add(1).ok_or_else(bad)?;
-        Apply::save(ctx, "next", format!("{}\n", self.next).as_bytes())
+        self.versions.save(ctx, "next", format!("{}\n", self.next).as_bytes())
     }
     /// Serialize cooperating am invocations across hooks, index edits and
     /// HEAD publication. A resumed session may have advanced while its
@@ -394,6 +427,7 @@ impl State {
         if let Some(state) = prior {
             state.position()?;
             state.journal.check()?;
+            state.versions.verify(state.journal.path(), state.last)?;
             if state.interrupted() {
                 check_incomplete(state.journal.path(), state.next, state.last, false)?;
             }
@@ -402,6 +436,12 @@ impl State {
     }
     pub(super) fn finish(self) -> Result<()> {
         self.position()?;
-        self.journal.finish()
+        let dir = self.journal.path().to_owned();
+        self.journal.finish(|| {
+            if directory(&dir)? != self.identity {
+                return Err(bad());
+            }
+            self.versions.verify(&dir, self.last)
+        })
     }
 }

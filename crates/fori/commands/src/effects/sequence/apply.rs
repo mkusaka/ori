@@ -79,8 +79,10 @@ impl Apply {
     pub(crate) fn check(&self) -> Result<()> {
         cleanup::inspect(&self.0, None).map(drop)
     }
-    pub(crate) fn finish(self) -> Result<()> {
-        cleanup::retire_rebase(&self.0)
+    pub(crate) fn finish(self, verify: impl FnOnce() -> Result<()>) -> Result<()> {
+        let journal = cleanup::inspect(&self.0, None)?;
+        verify()?;
+        journal.retire()
     }
 }
 

@@ -780,6 +780,107 @@ def retarget(repo, client):
     assert not (repo.root / '.git/HEAD.lock').exists()
 
 
+def merge_index_peer(repo, client):
+    repo.write('p', b'a\nb\nc\nd\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'base')
+    repo.write('p', b'incoming\nb\nc\nd\n')
+    repo.setup('commit', '-qam', 'incoming')
+    mail = repo.setup('format-patch', '--stdout', '-1')
+    repo.setup('reset', '--hard', 'HEAD~')
+    repo.write('p', b'a\nb\nc\nlocal\n')
+    repo.setup('commit', '-qam', 'local')
+    head = repo.setup('rev-parse', 'HEAD')
+    journal = repo.root / '.git/rebase-apply'
+    hook = repo.write('.git/hooks/post-index-change', b'#!/bin/sh\nf=.git/rebase-apply/patch-merge-index\n'
+                      b'if test -f "$f"; then echo peer >"$f"; fi\n')
+    hook.chmod(0o755)
+    code, _, err = repo.call(client, ['am', '-3'], mail)
+    hook.unlink()
+    assert code == 128 and err and (journal / 'patch-merge-index').read_bytes() == b'peer\n', (code, err)
+    assert (journal / 'next').read_bytes() == b'1\n' and repo.setup('rev-parse', 'HEAD') == head
+    assert repo.setup('show', ':p') == (repo.root / 'p').read_bytes() == b'incoming\nb\nc\nlocal\n'
+    # Explicit recovery after preserving the peer's replacement.
+    (journal / 'patch-merge-index').rename(repo.root / 'saved')
+    assert repo.call(client, ['am', '--continue'])[0] == 0 and not journal.exists()
+    assert repo.setup('show', 'HEAD:p') == b'incoming\nb\nc\nlocal\n'
+    assert (repo.root / 'saved').read_bytes() == b'peer\n'
+
+
+def journal_versions(repo, client):
+    repo.write('p', b'base\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'base')
+    base = repo.setup('rev-parse', 'HEAD').strip().decode()
+    for name in ('first', 'second'):
+        repo.write('p', name.encode() + b'\n')
+        repo.setup('commit', '-qam', name)
+    mail = repo.setup('format-patch', '-2', '--stdout')
+    git = repo.root / '.git'
+    journal = git / 'rebase-apply'
+    for hook, number, name, expected in (
+        ('applypatch-msg', 1, '0002', 'base'),
+        ('post-applypatch', 2, '0001', 'second'),
+        ('applypatch-msg', 1, 'quiet', 'base'),
+        ('pre-applypatch', 1, 'apply-opt', 'base'),
+        ('applypatch-msg', 1, 'msg', 'base'),
+        ('pre-applypatch', 1, 'info', 'base'),
+        ('reference-transaction', 1, 'patch', 'base'),
+        ('applypatch-msg', 1, 'unknown', 'second'),
+        ('applypatch-msg', 1, '0003', 'first'),
+    ):
+        repo.setup('reset', '--hard', base)
+        # Only the branch transaction, not the initial ORIG_HEAD update.
+        phase = 'test "$1" = prepared && grep -q " refs/heads/main$" || exit 0\n' if hook == 'reference-transaction' else ''
+        script = ('#!/bin/sh\nset -e\n' + phase + 'cd .git/rebase-apply\n'
+                  f'test "$(cat next)" = {number} || exit 0\necho peer >{name}\n')
+        path = repo.write('.git/hooks/' + hook, script.encode())
+        path.chmod(0o755)
+        code, _, err = repo.call(client, ['am'], mail)
+        path.unlink()
+        assert code == 128 and err and (journal / name).read_bytes() == b'peer\n', (hook, name, code, err)
+        assert repo.setup('log', '-1', '--format=%s').strip() == expected.encode(), (hook, name)
+        assert not (git / 'rebase-apply.lock').exists() and not (git / 'index.lock').exists()
+        if expected == 'base':
+            assert (journal / 'next').read_bytes() == b'1\n'
+            assert (journal / 'author-script').is_file()
+        shutil.rmtree(journal)
+
+    # The ORIG_HEAD transaction itself can run hooks before the counters
+    # are published. Prepared and committed callbacks bound both sides.
+    for phase in ('prepared', 'committed'):
+        repo.setup('reset', '--hard', base)
+        repo.setup('update-ref', '-d', 'ORIG_HEAD')
+        script = (f'#!/bin/sh\ntest "$1" = {phase} && grep -q " ORIG_HEAD$" || exit 0\n'
+                  'echo peer >.git/rebase-apply/0002\n')
+        hook = repo.write('.git/hooks/reference-transaction', script.encode())
+        hook.chmod(0o755)
+        code, out, err = repo.call(client, ['am'], mail)
+        hook.unlink()
+        assert code == 128 and not out and err and (journal / '0002').read_bytes() == b'peer\n', (phase, code, err)
+        assert not (journal / 'next').exists() and not (journal / 'last').exists()
+        assert repo.setup('rev-parse', 'HEAD').strip().decode() == base
+        assert (repo.call(repo.git, ['rev-parse', '--verify', 'ORIG_HEAD'])[0] == 0) == (phase == 'committed')
+        shutil.rmtree(journal)
+
+    # A normal live session must not absorb unknown files into its cleanup
+    # inventory, even if they predate this invocation.
+    repo.setup('reset', '--hard', base)
+    assert repo.call(repo.git, ['am'], mail + mail)[0] == 128
+    for name in ('unknown', '0005', '00001', '0000', '0002.lock'):
+        path = journal / name
+        path.write_bytes(b'peer\n')
+        code, out, err = repo.call(client, ['am', '--show-current-patch=raw'])
+        assert code == 0 and not err and out == (journal / '0003').read_bytes()
+        for action in ('--abort', '--quit', '--skip'):
+            before = repo.state(raw=True)
+            code, out, err = repo.call(client, ['am', action])
+            assert code == 128 and not out and err and before == repo.state(raw=True), (name, action, err)
+        path.unlink()
+    assert repo.call(client, ['am', '--abort'])[0] == 0 and not journal.exists()
+    assert repo.setup('rev-parse', 'HEAD').strip().decode() == base
+
+
 def hooks(repo, client, hook, abort=False):
     mail, head = series(repo)
     if abort:
@@ -840,6 +941,8 @@ if __name__ == '__main__':
         for action in ('stage', 'stage-native', 'stage-patch', 'stage-patch-native', 'refresh', 'detach',
                        'replace', 'quit', 'next', 'patch', 'patch.lock'):
             interactive(Repo(Path(directory) / action, args.upstream, 'sha1-files'), client, action)
+        journal_versions(Repo(Path(directory) / 'versions', args.upstream, 'sha256-reftable'), client)
+        merge_index_peer(Repo(Path(directory) / 'merge-index', args.upstream, 'sha1-files'), client)
         for hook in ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'reference-transaction'):
             hooks(Repo(Path(directory) / hook, args.upstream, 'sha256-reftable'), client, hook)
         hooks(Repo(Path(directory) / 'abort', args.upstream, 'sha1-files'), client, 'reference-transaction', True)

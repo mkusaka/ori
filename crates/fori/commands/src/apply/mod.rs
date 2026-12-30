@@ -963,7 +963,7 @@ fn execute<H: HashKind>(
     ctx: &Context<'_>,
     mut options: Options,
     patches: &[parse::Patch<'_>],
-    progress: Option<&mut mail::Progress>,
+    mut progress: Option<&mut mail::Progress>,
 ) -> Result<ExitStatus> {
     let root = if options.target == Target::Cached && !options.reject { &ctx.cwd } else { ctx.root()? };
     let mut index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -1079,7 +1079,7 @@ fn execute<H: HashKind>(
     if plan.rejected_base {
         index::save_mail_ancestor(ctx, &store, patches)?;
     }
-    if let Some(progress) = progress
+    if let Some(progress) = progress.as_deref_mut()
         && !plan.failed
     {
         *progress = std::mem::take(&mut plan.progress);
@@ -1159,7 +1159,7 @@ fn execute<H: HashKind>(
         held.check(ctx, updates)?.publish(ctx)?;
     }
     let status = plan.finish(root, &options, |changes| {
-        index::publish(ctx, locked, &store, &options, changes, patches)?;
+        index::publish(ctx, locked, &store, &options, changes, patches, progress)?;
         if rerere {
             crate::rerere::record::<H>(ctx)?;
         }

@@ -423,7 +423,7 @@ fn sparse_advice<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<(
 fn execute<'a, H: HashKind>(
     ctx: &mut Context<'_>,
     opts: Options<'a>,
-    current: Option<State>,
+    mut current: Option<State>,
     mut saved: Options<'a>,
 ) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
@@ -451,7 +451,10 @@ fn execute<'a, H: HashKind>(
     };
     let mut dirty = Vec::new();
     let initial_index;
-    if let Some(state) = &current {
+    if let Some(state) = &mut current {
+        if !matches!(opts.action, Action::Start | Action::Show(_)) {
+            state.bind()?;
+        }
         if state.interrupted() {
             let safety = state.safe(head)?;
             if opts.action != Action::Quit {
@@ -911,7 +914,7 @@ fn publish_head<H: HashKind>(
     if refs.resolve(edit.name)?.name != branch {
         return Err(Error::invalid("HEAD changed during am"));
     }
-    state.position()?;
+    state.active()?;
     prepared.commit()
 }
 
@@ -953,12 +956,13 @@ impl<H: HashKind> Session<'_, H> {
 
     // Do not hold index.lock across human input or a child process.
     fn pause<T>(
-        &self,
+        &mut self,
         ctx: &mut Context<'_>,
         editing: bool,
         wait: impl FnOnce(&mut Context<'_>) -> Result<T>,
     ) -> Result<T> {
         self.check_head()?;
+        self.state.active()?;
         let before = self.state.checkpoint(editing)?;
         let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let result = wait(ctx);
@@ -996,11 +1000,15 @@ impl<H: HashKind> Session<'_, H> {
         if self.state.checkpoint(editing)? != before {
             return Err(Error::invalid("mail state changed during am"));
         }
+        if editing {
+            self.state.edited()?;
+        }
+        self.state.active()?;
         self.check_head()?;
         result
     }
 
-    fn hook(&self, ctx: &mut Context<'_>, event: Hook<'_>, name: &str) -> Result<Outcome> {
+    fn hook(&mut self, ctx: &mut Context<'_>, event: Hook<'_>, name: &str) -> Result<Outcome> {
         let hooks = fori_repo::Hooks::new(&ctx.repo)?;
         if hooks.configured(name)?.next().is_none() && hooks.find(name).is_none() {
             return Ok(Outcome::Absent);
@@ -1009,7 +1017,7 @@ impl<H: HashKind> Session<'_, H> {
     }
 
     fn prompt(
-        &self,
+        &mut self,
         ctx: &mut Context<'_>,
         message: &mut std::borrow::Cow<'_, [u8]>,
         interactive: &mut bool,
@@ -1122,6 +1130,9 @@ impl<H: HashKind> Session<'_, H> {
                 let status = match patch.apply_mail::<H>(ctx, subject)? {
                     MailResult::Direct(status) => status,
                     MailResult::ThreeWay(status, progress) => {
+                        if let Some(stamp) = progress.merge_index {
+                            self.state.merge_index(stamp)?;
+                        }
                         progress.report(ctx, subject, status, quiet)?;
                         // A successful three-way fallback can produce exactly
                         // HEAD. Skip only this case, before commit hooks; an

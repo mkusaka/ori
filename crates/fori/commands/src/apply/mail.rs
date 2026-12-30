@@ -158,6 +158,7 @@ pub(super) enum Review {
 
 #[derive(Default)]
 pub(crate) struct Progress {
+    pub(crate) merge_index: Option<crate::prune_packed::Stamp>,
     pub(super) paths: std::collections::BTreeMap<Vec<u8>, Review>,
 }
 impl Progress {

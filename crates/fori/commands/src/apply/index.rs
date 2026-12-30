@@ -762,6 +762,7 @@ pub(super) fn publish<H: HashKind>(
     opts: &Options,
     changes: &[Change],
     patches: &[Patch<'_>],
+    progress: Option<&mut super::mail::Progress>,
 ) -> Result<()> {
     let root = if opts.target == Target::Cached { &ctx.cwd } else { ctx.root()? };
     if opts.target == Target::Worktree && !opts.intent {
@@ -941,6 +942,13 @@ pub(super) fn publish<H: HashKind>(
         trees.commit()?;
         if let Some(bytes) = incoming {
             crate::effects::sequence::Apply::save(ctx, "patch-merge-index", &bytes)?;
+            // The index publication below can run a post-index-change hook.
+            if let Some(progress) = progress {
+                let path = crate::effects::sequence::Apply::at(ctx).path().join("patch-merge-index");
+                progress.merge_index = Some(
+                    crate::prune_packed::Stamp::get(&path)?.ok_or_else(|| Error::invalid("missing am merge index"))?,
+                );
+            }
         }
         if let Some(id) = merged_root {
             let labels = fallback.map(|subject| [b"constructed fake ancestor".as_slice(), b"HEAD", subject]);

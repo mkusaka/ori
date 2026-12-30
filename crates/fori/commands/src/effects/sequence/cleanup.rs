@@ -111,10 +111,12 @@ impl Drop for Locks<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn retire_rebase(dir: &Path) -> Result<()> {
     retire(dir, None)
 }
 
+#[cfg(test)]
 pub(super) fn retire(dir: &Path, allowed: Option<&[&str]>) -> Result<()> {
     inspect(dir, allowed)?.retire()
 }
