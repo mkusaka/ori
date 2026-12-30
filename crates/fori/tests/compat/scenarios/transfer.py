@@ -2190,6 +2190,45 @@ def fetch_upstream_sources(r, detached=False):
         assert config.read_bytes() == original
 
 
+def fetch_upstream_multiple(r, staged=False):
+    seed(r)
+    if staged:
+        (r.root/'.git/modules').mkdir()
+    for name in ('first', 'second'):
+        r.setup('remote', 'add', name, '.')
+    r.setup('config', 'remotes.team', 'first second')
+    r.setup('config', 'branch.main.remote', 'first')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.setup('config', 'branch.autoSetupRebase', 'always')
+    config = r.root/'.git/config'
+    saved = config.read_bytes()
+    for args in [('--multiple', 'first'), ('team',), ('--all',), ('--multiple', 'second', 'first')]:
+        r.setup('commit', '-qm', 'advance', '--allow-empty')
+        yield step('fetch', '--set-upstream', '--jobs=1', *args)
+        assert config.read_bytes() == saved
+        assert r.setup('rev-parse', 'first/main') == r.setup('rev-parse', 'HEAD')
+        if args != ('--multiple', 'first'):
+            assert r.setup('rev-parse', 'second/main') == r.setup('rev-parse', 'HEAD')
+
+
+def fetch_staged_upstream(r):
+    seed(r)
+    (r.root/'.git/modules').mkdir()
+    r.setup('branch', 'incoming')
+    r.setup('remote', 'add', 'up', '.')
+    receipt = r.write('.git/FETCH_HEAD', b'original\n')
+    for args in [('main', 'incoming'), ('main:refs/remotes/up/copy',), ('--no-set-upstream', 'main')]:
+        yield step('fetch', '-q', '--no-write-fetch-head', '--set-upstream', 'up', *args)
+        assert r.call(r.git, ['config', 'branch.main.remote'])[0] == 1
+        assert receipt.read_bytes() == b'original\n'
+    yield step('fetch', '--no-write-fetch-head', '--set-upstream', 'up', 'HEAD')
+    assert r.setup('config', 'branch.main.merge') == b'HEAD\n'
+    assert receipt.read_bytes() == b'original\n'
+    yield step('fetch', '--set-upstream', 'up', 'incoming')
+    assert r.setup('config', '--get-all', 'branch.main.merge') == b'refs/heads/incoming\n'
+    assert r.setup('rev-parse', 'FETCH_HEAD') == r.setup('rev-parse', '@{upstream}')
+
+
 def fetch_set_upstream(r):
     seed(r)
     r.setup('tag', '-am', 'old tag', 'annotated')
@@ -3029,7 +3068,7 @@ def fetch_server_values(packets):
             if b'fetch> server-option=' in line]
 
 
-def fetch_recursive_options(r):
+def recursive_options_repo(r):
     seed(r)
     r.env.update(GIT_DEFAULT_HASH=r.algo, GIT_DEFAULT_REF_FORMAT=r.setup('rev-parse', '--show-ref-format').decode().strip())
     r.setup('init', '-q', '-b', 'main', 'sub')
@@ -3039,6 +3078,11 @@ def fetch_recursive_options(r):
     r.setup('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', '.', '../client')
     parent, child = ('-C', '../client'), ('-C', '../client/sub')
     r.setup(*parent, 'remote', 'set-url', 'origin', '../repo')
+    return parent, child
+
+
+def fetch_recursive_options(r):
+    parent, child = recursive_options_repo(r)
     r.setup(*parent, 'config', 'remote.origin.serverOption', 'parent')
     r.setup(*child, 'config', 'remote.origin.serverOption', 'child')
     for flags, value in [(('--multiple', '-v', '-v', '-oone'), b'one'), (('--multiple', '-q'), b'parent'),
@@ -3053,6 +3097,47 @@ def fetch_recursive_options(r):
         assert b'server-option' not in subject
         for where, source in [(parent, ()), (child, ('-C', 'sub'))]:
             assert r.setup(*where, 'rev-parse', 'origin/main') == r.setup(*source, 'rev-parse', 'HEAD')
+
+
+def fetch_recursive_upstream(r):
+    parent, child = recursive_options_repo(r)
+    r.setup(*parent, 'config', 'branch.autoSetupRebase', 'remote')
+    r.setup(*parent, 'config', '--unset', 'branch.main.merge')
+    r.setup(*parent, 'config', '--unset', 'branch.main.remote')
+    child_config = r.root/'../client/.git/modules/sub/config'
+    original = child_config.read_bytes()
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child')
+    r.setup('checkout', '-qb', 'incoming')
+    r.setup('commit', '--allow-empty', '-qm', 'incoming')
+    yield step(*parent, 'fetch', '--atomic', '--recurse-submodules', '--set-upstream', 'origin', 'incoming')
+    assert r.setup(*parent, 'config', 'branch.main.remote') == b'origin\n'
+    assert r.setup(*parent, 'config', 'branch.main.merge') == b'refs/heads/incoming\n'
+    assert r.setup(*parent, 'config', 'branch.main.rebase') == b'true\n'
+    assert r.setup(*parent, 'rev-parse', '@{upstream}') == r.setup('rev-parse', 'HEAD')
+    assert r.setup(*child, 'rev-parse', 'origin/main') == r.setup('-C', 'sub', 'rev-parse', 'HEAD')
+    assert child_config.read_bytes() == original
+    r.setup(*parent, 'fsck', '--full', '--strict')
+    r.setup(*child, 'fsck', '--full', '--strict')
+
+
+def fetch_recursive_defaults(r):
+    parent, child = recursive_options_repo(r)
+    r.setup(*child, 'config', 'remote.origin.uploadpack', './gate')
+    r.write('../client/sub/gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    receipt = r.write('../client/.git/modules/sub/FETCH_HEAD', b'original\n')
+    config = r.root/'../client/.git/modules/sub/config'
+    saved = config.read_bytes()
+    r.setup('commit', '--allow-empty', '-qm', 'parent')
+    for key in ('branch.autoSetupRebase', 'branch.autoSetupMerge', 'push.default'):
+        r.setup(*child, 'config', key, 'invalid')
+        yield step(*parent, 'fetch', '--recurse-submodules', 'origin', 'main')
+        assert not (r.root/'../client/sub/called').exists() and receipt.read_bytes() == b'original\n'
+        assert r.setup(*parent, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+        config.write_bytes(saved)
+    r.setup(*child, 'config', '--unset', 'remote.origin.uploadpack')
+    yield step(*parent, 'fetch', '--recurse-submodules', 'origin', 'main')
+    assert receipt.read_bytes() != b'original\n'
+    r.setup(*child, 'fsck', '--strict')
 
 
 def fetch_parallel_actions(r):
@@ -5283,7 +5368,7 @@ def pull_pending_after_fetch(r):
     assert not (r.root/'.git/ORIG_HEAD').exists()
 
 
-def pull_apply_replay(r, autostash=False):
+def pull_apply_replay(r, autostash=False, upstream=False):
     seed(r)
     r.setup('clone', '-q', '--no-local', '.', '../source')
     r.setup('remote', 'add', 'peer', '../source')
@@ -5297,7 +5382,12 @@ def pull_apply_replay(r, autostash=False):
     if autostash:
         r.write('a', b'unsaved\n')
         r.setup('config', 'rebase.autoStash', 'true')
-    yield step('-c', 'rebase.backend=apply', 'pull', '--rebase', 'peer', 'main')
+    args = ('--set-upstream',) if upstream else ()
+    yield step('-c', 'rebase.backend=apply', 'pull', '--rebase', *args, 'peer', 'main')
+    if upstream:
+        assert r.setup('config', 'branch.main.remote') == b'peer\n'
+        assert r.setup('config', '--get-all', 'branch.main.merge') == b'refs/heads/main\n'
+        assert r.setup('rev-parse', '@{upstream}') == r.setup('rev-parse', 'peer/main')
     if autostash:
         assert (r.root/'a').read_bytes() == b'unsaved\n'
         assert not (r.root/'.git/rebase-apply').exists()
@@ -8972,6 +9062,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.option-resets': fetch_option_resets,
          'fetch.cluster-errors': fetch_cluster_errors,
          'fetch.recursive-options': fetch_recursive_options,
+         'fetch.recursive-upstream': fetch_recursive_upstream,
+         'fetch.recursive-defaults': fetch_recursive_defaults,
+         'fetch.staged-upstream': fetch_staged_upstream,
+         'fetch.upstream-multiple': fetch_upstream_multiple,
+         'fetch.upstream-staged-multiple': lambda r: fetch_upstream_multiple(r, True),
          'fetch.maintenance': fetch_maintenance,
          'fetch.recursive-missing': recursive_missing,
          'fetch.combined-filters': fetch_filters,
@@ -9447,6 +9542,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'transfer.usage': transfer_usage,
          'pull.apply-forward': pull_apply_forward,
          'pull.apply-replay': pull_apply_replay,
+         'pull.apply-upstream': lambda r: pull_apply_replay(r, upstream=True),
          'pull.apply-autostash': lambda r: pull_apply_replay(r, True),
          'push.snapshot': push_snapshot,
          'merge.hook-action': merge_hook_action,

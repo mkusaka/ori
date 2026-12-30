@@ -67,7 +67,7 @@ struct Options {
     prune_tags: Option<bool>,
     prefetch: bool,
     prefetch_explicit: bool,
-    set_upstream: bool,
+    upstream_head: Option<Vec<u8>>,
     refmap: bool,
     empty_refmap: bool,
     porcelain: bool,
@@ -172,6 +172,7 @@ fn execute_for<H: HashKind>(
 ) -> Result<ExitStatus> {
     let mut probe = false;
     let mut probe_compatible = true;
+    let mut set_upstream = false;
     let mut depth = None;
     let mut deepen = 0;
     let mut unshallow = false;
@@ -308,7 +309,7 @@ fn execute_for<H: HashKind>(
             b"--prefetch" => opts.prefetch = enabled,
             b"--update-shallow" => opts.update_shallow = enabled,
             b"--update-head-ok" | b"u" => opts.update_head = enabled,
-            b"--set-upstream" => opts.set_upstream = enabled,
+            b"--set-upstream" => set_upstream = enabled,
             b"--prune-tags" | b"P" => opts.prune_tags = Some(enabled),
             b"--atomic" => opts.atomic = enabled,
             b"--stdin" => stdin = enabled,
@@ -537,7 +538,10 @@ fn execute_for<H: HashKind>(
         // finds no default, e.g. detached HEAD with no origin or sole peer.
         return multiple(ctx, &opts, &[], inherited.then_some(action));
     };
-    if opts.set_upstream && !remote.configured(config) {
+    // Only a single-remote dispatch owns this request. Neither fetch_multiple
+    // nor submodule workers inherit the caller's branch.
+    opts.upstream_head = set_upstream.then_some(head);
+    if set_upstream && !remote.configured(config) {
         // The upstream stores the original argument, not its insteadOf replacement.
         use fori_net::endpoint::Endpoint;
         let sensitive = match Endpoint::parse_user(remote.name)? {
@@ -636,7 +640,7 @@ fn execute_for<H: HashKind>(
     automatic_filter(config, &mut opts, &mut peer)?;
     let request = Request { action, opts, remote: &remote, specs, configured, observed, follow };
     let mut output = Vec::new();
-    let status = fetch::<H>(ctx, request, peer, &head, &mut output, deferred)?;
+    let status = fetch::<H>(ctx, request, peer, &mut output, deferred)?;
     if deferred.is_some() {
         return Ok(status);
     }
@@ -826,7 +830,7 @@ fn fetch_many(
     if opts.integrate != Integration::None {
         return Err(Error::unsupported("recursive pull from multiple remotes"));
     }
-    if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.auto_filter || opts.set_upstream {
+    if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.auto_filter {
         return Err(Error::invalid("incompatible options for multiple fetch"));
     }
     let jobs = match opts.jobs {
@@ -1000,7 +1004,6 @@ fn fetch<H: HashKind>(
     ctx: &Context<'_>,
     request: Request<'_, H>,
     peer: transfer::source::Peer,
-    head: &[u8],
     out: &mut Vec<u8>,
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
@@ -1398,15 +1401,12 @@ fn fetch<H: HashKind>(
             fetch_head(ctx, &rows, &remote.url, true)?;
         }
     }
-    if !(opts.atomic && rejected) {
-        if opts.set_upstream && !set_upstream(ctx, head, remote.name, &rows, opts.dry_run)? {
-            follow = None;
-        }
-        if let Some(follow) = follow
-            && let Some(head) = list.unique_head()
-        {
-            follow.apply(ctx, &*refs, remote.name, head, opts.dry_run, out)?;
-        }
+    if !(opts.atomic && rejected)
+        && set_upstream(ctx, &opts, remote.name, &rows)?
+        && let Some(follow) = follow
+        && let Some(head) = list.unique_head()
+    {
+        follow.apply(ctx, &*refs, remote.name, head, opts.dry_run, out)?;
     }
     report(out, &opts, &rows, &remote.url, displayed, &widths, &conflicts);
     if opts.write_graph {
@@ -1418,12 +1418,12 @@ fn fetch<H: HashKind>(
 // builtin/fetch.c skips remote HEAD follow-up on ambiguous sources and detached HEAD.
 fn set_upstream<H: HashKind>(
     ctx: &Context<'_>,
-    head: &[u8],
+    opts: &Options,
     remote: &[u8],
     rows: &[Decided<'_, H>],
-    dry: bool,
 ) -> Result<bool> {
     use crate::config::LocalPair::{Append, Check, Single};
+    let Some(head) = opts.upstream_head.as_deref() else { return Ok(true) };
     // Only ref_map entries without a peer_ref compete, not opportunistic mappings.
     let mut sources = rows.iter().filter(|row| row.dest.is_none());
     let Some(row) = sources.next() else {
@@ -1455,16 +1455,24 @@ fn set_upstream<H: HashKind>(
         }
         return Ok(true);
     }
-    if dry {
+    if opts.dry_run {
         return Ok(true);
     }
     let key = |suffix: &[u8]| [b"branch.".as_slice(), branch, suffix].concat();
     let origin = key(b".remote");
     let merge = key(b".merge");
     let rebase = key(b".rebase");
+    // Don't bind this branch to a remote that was redirected during transfer.
+    let field = |suffix: &[u8]| [b"remote.".as_slice(), remote, suffix].concat();
+    let url = field(b".url");
+    let mapping = field(b".fetch");
+    let vcs = field(b".vcs");
     // branch.c unsets a single merge value, then appends even when duplicate keys warned.
     let mut changes = vec![
         Check(b"branch.autosetuprebase"),
+        Check(&url),
+        Check(&mapping),
+        Check(&vcs),
         Single(&origin, Some(remote)),
         Single(&merge, None),
         Append(&merge, source),
@@ -1589,7 +1597,8 @@ impl Options {
                         )));
                     }
                 }
-                _ => (),
+                // In-process submodule fetches do not pass through run().
+                _ => config::check_branch_default(source, key, value)?,
             }
         }
         self.default_mode = Some(mode);

@@ -128,7 +128,6 @@ pub(super) fn prepare<H: HashKind>(
             && (opts.filter.is_some() || opts.existing_promises || opts.prune == Some(true))
         || opts.auto_filter && opts.filter.is_none()
         || opts.update_shallow && (opts.integrate != crate::fetch::Integration::None || opts.dry_run)
-        || opts.set_upstream
         || opts.register
         || opts.refetch
     {
@@ -561,7 +560,9 @@ impl<H: HashKind> Pending<H> {
         updates::publish(ctx, &*refs, &self.action, &rows, &deletions, mode, prune_receipt)?;
         let displayed =
             super::super::report_prune(out, &self.opts, &self.url, &*refs, &self.stale, &self.prune_widths)?;
-        if let Some((policy, head)) = self.head {
+        if super::super::set_upstream(ctx, &self.opts, &self.name, &rows)?
+            && let Some((policy, head)) = self.head
+        {
             policy.apply(ctx, &*refs, &self.name, &head, self.opts.dry_run, out)?;
         }
         report(out, &self.opts, &rows, &self.url, displayed, &self.widths, &Default::default());
