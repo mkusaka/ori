@@ -356,7 +356,20 @@ def closure_visits(row):
     visits = row['closure_objects']
     if not isinstance(visits, list) or any(type(v) is not int or v < 0 for v in visits):
         raise ValueError('invalid closure counts')
-    return ' + '.join(map(str, visits)) or 'no event'
+    text = ' + '.join(map(str, visits)) or 'no event'
+    if 'boundary_blob_edges' in row:
+        edges = row['boundary_blob_edges']
+        if (not isinstance(edges, list) or not 0 < len(edges) <= len(visits)
+                or any(type(n) is not int or n <= 0 for n in edges)):
+            raise ValueError('invalid boundary edge counts')
+        text += ' (batched blob edges: ' + ' + '.join(map(str, edges)) + ')'
+    if 'boundary_headers' in row:
+        headers = row['boundary_headers']
+        if (not isinstance(headers, list) or not headers or len(headers) != len(row.get('boundary_blob_edges', []))
+                or any(type(n) is not int or n <= 0 for n in headers)):
+            raise ValueError('invalid boundary header counts')
+        text += ' (headers parsed: ' + ' + '.join(map(str, headers)) + ')'
+    return text
 
 
 def service_report(jobs):

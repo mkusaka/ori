@@ -22,6 +22,29 @@ import file_trace
 import push_wire
 
 
+def connectivity(root, old, tip):
+    # Retain the received objects but replay with the pre-fetch negative refs.
+    # This is the disposable client, not the source or a saved snapshot.
+    bench.git('update-ref', 'refs/remotes/origin/main', old.strip(), tip.strip())
+    argv = ['rev-list', '--objects', '--stdin', '--not', '--exclude-hidden=fetch', '--all', '--alternate-refs']
+    ids = sp.check_output([bench.A, *argv, '--no-object-names'], input=tip).splitlines()
+    if len(ids) != 3 or tip.strip() not in ids:
+        raise ValueError('expected one commit, root tree and blob')
+    trace = root / 'pack-access'
+    trace.unlink(missing_ok=True)
+    sp.run([bench.A, *argv, '--quiet', '--connectivity-check=full'], input=tip, check=True,
+           env=dict(os.environ, GIT_TRACE_PACK_ACCESS=str(trace), GIT_TRACE_BARE='1'))
+    accesses = []
+    for line in trace.read_bytes().splitlines():
+        path, offset = line.rsplit(None, 1)
+        if not path.endswith(b'.pack') or not offset.isdigit():
+            raise ValueError('invalid pack access trace')
+        accesses.append((path, int(offset)))
+    if not accesses:
+        raise ValueError('missing packed boundary control')
+    return dict(emitted=len(ids), pack_accesses=len(accesses), distinct_offsets=len(set(accesses)))
+
+
 def events(cmd, root, data):
     trace = root / "events"
     trace.unlink(missing_ok=True)
@@ -227,7 +250,13 @@ def profile(args, root):
                 print(label, 'queues', row['queues'])
             if client == bench.A:
                 restore()
+                if label == 'fetch-ssh-little':
+                    old = bench.git('rev-parse', 'refs/remotes/origin/main')
                 row["git_children"] = events(cmd, root, data)
+                if label == 'fetch-ssh-little':
+                    tip = cases.check_edit(bench.git, label, cmd)
+                    row['connectivity'] = connectivity(root, old, tip)
+                    print(label, 'Git connectivity', row['connectivity'])
             if not args.smoke:
                 restore()
                 row.update(syscalls(cmd, root))

@@ -797,6 +797,28 @@ class Measurement(unittest.TestCase):
         self.assertEqual(pack['repeated_bytes'], 8192)
         self.assertEqual(pack['over_4k'], dict(calls=3, bytes=20481, repeated_bytes=5120))
 
+    def test_git_fetch_boundary_replay(self):
+        import transfer_profile
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', Path(os.getenv('FORI_GIT', 'git')), create=True), \
+                patch.object(bench, 'TINY', True):
+            root = Path.cwd()
+            bench.environment(root)
+            repo = bench.fixture('small', root)
+            for _, _, _, _, cmd, save in bench.workloads(repo, root, ['fetch-ssh-little']):
+                restore = save('base')
+                old = bench.git('rev-parse', 'origin/main')
+                sp.run(cmd(bench.A), capture_output=True, check=True)
+                tip = bench.git('rev-parse', 'origin/main')
+                result = transfer_profile.connectivity(root, old, tip)
+                self.assertEqual(result['emitted'], 3)
+                self.assertGreater(result['distinct_offsets'], result['emitted'])
+                self.assertGreaterEqual(result['pack_accesses'], result['distinct_offsets'])
+                self.assertEqual(bench.git('rev-parse', 'origin/main'), old)
+                restore()
+                self.assertNotEqual(sp.run([bench.A, 'cat-file', '-e', tip.strip()]).returncode, 0)
+
     def test_fetch_closure_trace(self):
         client = dict(sid='client', event='cmd_name', name='fetch')
         count = dict(sid='client', event='data', category='fetch', key='closure_objects', value='21')
@@ -809,6 +831,20 @@ class Measurement(unittest.TestCase):
         self.assertEqual(visits(dict(client, sid='client/sub'), dict(count, sid='client/sub'), client,
                                 dict(count, category='other'), count, dict(count, value=0), exit_ok), [21, 0])
         self.assertEqual(visits(client, exit_ok), [])
+        import join
+        edge = dict(count, key='boundary_blob_edges', value='31')
+        boundary = {}
+        headers = dict(count, key='boundary_headers', value='34')
+        events = [client, dict(edge, sid='client/sub'), dict(headers, sid='client/sub'), headers, edge, count, exit_ok]
+        counts = bench.fetch_visits(map(json.dumps, events), boundary)
+        self.assertEqual(join.closure_visits(dict(closure_objects=counts, **boundary)),
+                         '21 (batched blob edges: 31) (headers parsed: 34)')
+        for invalid in ([], [0], [-1], [3, 4], ['34']):
+            with self.assertRaises(ValueError):
+                join.closure_visits(dict(closure_objects=counts, boundary_blob_edges=[31], boundary_headers=invalid))
+        for invalid in ([], [0], [-1], [3, 4], ['31']):
+            with self.assertRaises(ValueError):
+                join.closure_visits(dict(closure_objects=counts, boundary_blob_edges=invalid))
         for bad in ([client, count], [client, dict(exit_ok, sid='client/sub')],
                     [client, dict(exit_ok, code=1)], [client, client, exit_ok],
                     [client, dict(count, value='-1'), exit_ok]):
@@ -829,6 +865,8 @@ class Measurement(unittest.TestCase):
                 observed.append((cmd[0], bool(trace)))
                 if trace:
                     events = [dict(event='cmd_name', name='fetch'),
+                              dict(event='data', category='fetch', key='boundary_headers', value='29'),
+                              dict(event='data', category='fetch', key='boundary_blob_edges', value='34'),
                               dict(event='data', category='fetch', key='closure_objects', value='5'),
                               dict(event='exit', code=0)]
                     Path(trace).write_text(''.join(json.dumps(dict(e, sid='root')) + '\n' for e in events))
@@ -850,6 +888,8 @@ class Measurement(unittest.TestCase):
             self.assertEqual(check.call_count, 3)
             self.assertEqual(timed.call_count, 2)
             self.assertEqual(row['closure_objects'], [5])
+            self.assertEqual(row['boundary_blob_edges'], [34])
+            self.assertEqual(row['boundary_headers'], [29])
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_service_gaps(self):

@@ -516,6 +516,9 @@ fn receive<H: HashKind>(
         options.keep
     };
     let filtered = (options.receive.promisor.is_some() || options.filtered_plumbing) && session.supports_filter();
+    // Seeded tag backfills and plumbing calls have no mapped rows. Their
+    // unpublished tips are not local refs for marking negative trees.
+    let mark_boundary = ordinary && !rows.is_empty() && !hide && !filtered;
     let accept_boundary = options.source != Source::Fetch;
     if !session.shallow.is_empty() && options.source == Source::RejectShallow {
         return Err(Error::invalid("source repository is shallow, reject to clone."));
@@ -617,12 +620,9 @@ fn receive<H: HashKind>(
             result => result?,
         };
         // Only our own keep protects the verified pack from concurrent retirement.
-        let stops = if options.existing_promises { &[][..] } else { &haves[..] };
-        let result = if matches!(&installed, Installation::InstalledPack(pack) if pack.kept) {
-            boundary.verify_frontier(store, links, &wants, stops, promised)
-        } else {
-            boundary.verify_objects(store, &wants, stops, promised)
-        };
+        let stops = if options.existing_promises || depth.is_some() { &[][..] } else { &haves[..] };
+        let kept = matches!(&installed, Installation::InstalledPack(pack) if pack.kept);
+        let result = boundary.verify_frontier(store, kept.then_some(links), &wants, stops, mark_boundary, promised);
         if let Err(error) = result {
             if matches!(error.reason(), fori_core::Reason::Missing(_)) {
                 return Ok(Receipt::Incomplete(error));
