@@ -1,6 +1,6 @@
 //! Inspect all selected repositories before moving a checkout.
 use super::{
-    Selection, foreach,
+    Selection, display_path, foreach,
     fresh::{Fresh, Parent, Request},
     mapping,
     options::{integer, usage},
@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Context, ExitStatus,
     fetch::submodules::{PreparedUpdate, PublishedTarget, UpdateTarget, prepare_update},
-    output_error, rev_parse, revision, sparse_checkout, switch,
+    output_error, revision, sparse_checkout, switch,
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_repo::Repository;
@@ -33,6 +33,7 @@ enum Strategy {
 #[derive(Default)]
 struct Options {
     quiet: bool,
+    super_prefix: Vec<u8>,
     force: bool,
     strategy: Option<Strategy>,
     clone: crate::clone::modules::Policy,
@@ -45,7 +46,15 @@ struct Options {
     single: Option<bool>,
     jobs: Option<usize>,
 }
+
+impl Options {
+    fn listing(&self) -> super::status::Listing {
+        super::status::Listing { quiet: self.quiet, super_prefix: self.super_prefix.clone(), ..Default::default() }
+    }
+}
+
 enum Destination<H: HashKind> {
+    Blocked,
     Local(Id<H>),
     Fetch(UpdateTarget<H>),
 }
@@ -221,7 +230,7 @@ pub(super) fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let mut opts = Options::default();
     let mut paths = Vec::new();
     let (mut refs, mut storage, mut jobs, mut depth) = (None, b"files".as_slice(), None, 0);
-    let (mut progress, mut require_init, mut prefix) = (false, false, false);
+    let (mut progress, mut require_init) = (false, false);
     loop {
         if flags.path_typo(&typos) {
             return Ok(ExitStatus::Usage);
@@ -354,11 +363,14 @@ pub(super) fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             b"filter" => opts.clone.filter = Some(crate::transfer::receive::blob_filter(value)?),
             b"progress" => progress = on,
             b"require-init" => require_init = on,
-            b"super-prefix" => prefix = !value.is_empty(),
+            b"super-prefix" => opts.super_prefix = value.to_vec(),
             _ => return Err(Error::unsupported("submodule update option")),
         }
     }
-    if progress || require_init || prefix {
+    if !opts.super_prefix.is_empty() && !ctx.repo.layout.prefix.is_empty() {
+        return Err(Error::unsupported("submodule with both prefix and super-prefix"));
+    }
+    if progress || require_init {
         return Err(Error::unsupported("submodule update option"));
     }
     if let Some(n) = jobs {
@@ -386,6 +398,20 @@ fn finish(
         Format::Sha1 => execute::<Sha1>(ctx, opts, paths),
         Format::Sha256 => execute::<Sha256>(ctx, opts, paths),
     }
+}
+
+fn failure(message: &[u8], display: &[u8]) -> Result<()> {
+    io::stderr()
+        .write_all(&[b"fatal: ".as_slice(), message, b" submodule path '", display, b"'\n"].concat())
+        .map_err(output_error)
+}
+
+fn checkout_failure<H: HashKind>(id: Id<H>, display: &[u8]) -> Result<()> {
+    failure(format!("Unable to checkout '{id}' in").as_bytes(), display)
+}
+
+fn recurse_failure(display: &[u8]) -> Result<()> {
+    failure(b"Failed to recurse into", display)
 }
 
 fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]) -> Result<ExitStatus> {
@@ -456,7 +482,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         }
         let retained = initial.clones.pop().ok_or_else(|| Error::invalid("missing retained submodule"))?;
         let (repo, dir, target) = retained.reconnect_command(ctx)?;
-        let display = rev_parse::relative(&ctx.cwd, &dir);
+        let display = display_path(&plan.opts.super_prefix, &ctx.cwd, &dir);
         let resolved = revision::head::<H>(&repo.layout)?;
         let checkout = batch::Checkout::capture(&repo, resolved.name)?;
         plan.schedule(Move { repo, dir, head: resolved.id, checkout, target: Destination::Local(target), display })?;
@@ -477,7 +503,25 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         return Ok(ExitStatus::Success);
     }
     let mut parent = Parent::capture(ctx)?;
+    let leaves = populated.len();
     let changes = batch::prepare(ctx, plan.changes, populated, plan.opts.force)?;
+    // Only the first transition can have changing descendants. Report its failure once,
+    // after the last blocked leaf, without blaming later independent siblings.
+    let last_blocked = changes.iter().take(1 + leaves).rposition(|m| matches!(m.target, batch::Prepared::Blocked));
+    let parent_display = changes.first().filter(|_| leaves != 0).map(|m| m.display.clone());
+    let report_parents = |position: usize| -> Result<()> {
+        if position <= leaves {
+            if position != 0
+                && let Some(parent) = &parent_display
+            {
+                recurse_failure(parent)?;
+            }
+            for parent in &plan.parents {
+                recurse_failure(parent)?;
+            }
+        }
+        Ok(())
+    };
     for child in &mut fresh {
         child.stage_clone(ctx, plan.opts.clone, plan.opts.single, plan.opts.quiet, plan.opts.no_fetch)?;
     }
@@ -488,15 +532,18 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     let top = ctx.cwd.clone();
     let mut result = ExitStatus::Success;
-    for change in changes {
+    let mut listing = plan.opts.listing();
+    for (position, change) in changes.into_iter().enumerate() {
         let Move { repo, dir, head, checkout, target, display } = change;
         parent.check(&ctx.repo)?;
         let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
         child.optional_locks = ctx.optional_locks;
         checkout.check(&child, head)?;
         let target = match target {
-            batch::Prepared::Blocked(id) => {
-                eprintln!("fatal: Unable to checkout '{id}' in submodule path '{}'", String::from_utf8_lossy(&display));
+            batch::Prepared::Blocked => {
+                if last_blocked == Some(position) {
+                    report_parents(position)?;
+                }
                 if plan.strategy.is_some() {
                     return Ok(ExitStatus::Failure);
                 }
@@ -540,17 +587,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                         fori_core::child::status(&mut cmd, "submodule").map_err(|e| Error::io("run", &command, e))?;
                     let message = format!("'{} {id}'", command.to_string_lossy());
                     if !status.success() {
-                        let mut failure = format!(
-                            "Execution of {message} failed in submodule path '{}'",
-                            String::from_utf8_lossy(&display)
-                        );
-                        for parent in &plan.parents {
-                            failure.push_str(&format!(
-                                "\nfatal: Failed to recurse into submodule path '{}'",
-                                String::from_utf8_lossy(parent)
-                            ));
-                        }
-                        return Err(Error::invalid(failure));
+                        failure(format!("Execution of {message} failed in").as_bytes(), &display)?;
+                        report_parents(position)?;
+                        return Ok(ExitStatus::Fatal);
                     }
                     (ExitStatus::Success, message)
                 }
@@ -560,8 +599,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 return Ok(status);
             }
             if !plan.opts.quiet {
-                writeln!(child.out, "Submodule path '{}': {message}", String::from_utf8_lossy(&display))
-                    .map_err(output_error)?;
+                child.line(&[b"Submodule path '".as_slice(), &display, b"': ", message.as_bytes()].concat())?;
             }
             continue;
         }
@@ -572,11 +610,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         args.push(target.to_string().into());
         let status = switch::checkout(&mut child, &args)?;
         if status != ExitStatus::Success {
-            let _ = writeln!(
-                io::stderr(),
-                "fatal: Unable to checkout '{target}' in submodule path '{}'",
-                String::from_utf8_lossy(&display)
-            );
+            checkout_failure(target, &display)?;
+            report_parents(position)?;
             return Ok(status);
         }
         if !plan.opts.quiet {
@@ -591,12 +626,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             Fresh::<H>::check_checkout(&child, target)?;
         }
         if plan.opts.init && !fresh.is_empty() {
-            let mut listing = super::status::Listing { quiet: plan.opts.quiet, ..Default::default() };
             let cwd = std::mem::replace(&mut child.cwd, top.clone());
             super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
             child.cwd = cwd;
         }
-        Fresh::install_all(std::mem::take(&mut fresh), &mut child, plan.opts.quiet, &top, plan.opts.clone, references)?;
+        Fresh::install_all(std::mem::take(&mut fresh), &mut child, &mut listing, &top, plan.opts.clone, references)?;
     }
     io::stderr().write_all(&plan.warnings).map_err(output_error)?;
     Ok(result)
@@ -672,15 +706,15 @@ impl<H: HashKind> Initial<H> {
     }
 
     fn install(self, ctx: &mut Context<'_>, opts: &Options, paths: &[OsString], parent: &mut Parent) -> Result<bool> {
+        let mut listing = opts.listing();
         if self.register {
-            let mut listing = super::status::Listing { quiet: opts.quiet, ..Default::default() };
             if !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)? {
                 return Ok(false);
             }
             parent.registered(ctx)?;
         }
         let top = ctx.cwd.clone();
-        Fresh::install_all(self.clones, ctx, opts.quiet, &top, opts.clone, &opts.references)?;
+        Fresh::install_all(self.clones, ctx, &mut listing, &top, opts.clone, &opts.references)?;
         Ok(true)
     }
 }
@@ -721,14 +755,14 @@ impl<H: HashKind> Plan<H> {
                 if last_conflict != Some(entry.path) {
                     let path = root.join(std::ffi::OsStr::from_bytes(entry.path));
                     self.warnings.extend_from_slice(b"Skipping unmerged submodule ");
-                    self.warnings.extend_from_slice(&rev_parse::relative(&ctx.cwd, &path));
+                    self.warnings.extend_from_slice(&display_path(&self.opts.super_prefix, &ctx.cwd, &path));
                     self.warnings.push(b'\n');
                     last_conflict = Some(entry.path);
                 }
                 continue;
             }
             let dir = mapping::directory(root, entry.path)?;
-            let display = rev_parse::relative(&ctx.cwd, &dir);
+            let display = display_path(&self.opts.super_prefix, &ctx.cwd, &dir);
             let Some(module) = modules.get(entry.path) else {
                 if self.opts.init {
                     return Err(Error::invalid(format!(
@@ -931,7 +965,18 @@ impl<H: HashKind> Plan<H> {
                     let (Some(before), Destination::Local(to)) = (head, &target) else {
                         return Err(Error::unsupported("recursive submodule update requiring fetch"));
                     };
-                    let nested = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd)?;
+                    let Some(nested) = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd)? else {
+                        checkout_failure(*to, &display)?;
+                        self.schedule(Move {
+                            repo: child.repo,
+                            dir,
+                            head,
+                            checkout,
+                            target: Destination::Blocked,
+                            display,
+                        })?;
+                        continue;
+                    };
                     if self.changes.is_empty() {
                         self.descendants = Some(nested);
                     } else if !nested.fresh.is_empty() || !nested.populated.is_empty() {
@@ -942,10 +987,10 @@ impl<H: HashKind> Plan<H> {
             } else if self.opts.recursive {
                 let mut sink = io::sink();
                 let child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, &mut sink);
-                let before = self.strategy.is_some();
+                let first = self.changes.is_empty();
                 let mut pending = Initial::default();
                 if !self.visit(&child, &[], depth + 1, &mut pending)? {
-                    eprintln!("fatal: Failed to recurse into submodule path '{}'", String::from_utf8_lossy(&display));
+                    recurse_failure(&display)?;
                     return Ok(false);
                 }
                 if pending.needed() {
@@ -966,7 +1011,7 @@ impl<H: HashKind> Plan<H> {
                         initial: pending,
                     });
                 }
-                if !before && self.strategy.is_some() {
+                if first && !self.changes.is_empty() {
                     self.parents.push(display);
                 }
             }

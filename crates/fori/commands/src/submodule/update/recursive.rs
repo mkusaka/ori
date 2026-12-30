@@ -15,7 +15,7 @@ pub(super) fn plan<H: HashKind>(
     to: Id<H>,
     options: &super::Options,
     top: &std::path::Path,
-) -> Result<Descendants<H>> {
+) -> Result<Option<Descendants<H>>> {
     if ctx.repo.config.boolean("submodule.recurse", false)? || children::partial(&ctx.repo) {
         return Err(Error::unsupported("recursive child checkout policy"));
     }
@@ -24,7 +24,10 @@ pub(super) fn plan<H: HashKind>(
     let mut buf = Vec::new();
     let old = revision::tree(&objects, from, &mut buf)?;
     let new = revision::tree(&objects, to, &mut buf)?;
-    switch::check_submodule_update(ctx, &objects, from, to, false)?;
+    // A local obstruction skips this entire subtree, not independent siblings.
+    if !switch::probe_submodule_update(ctx, &objects, from, to, false)? {
+        return Ok(None);
+    }
     let store = stage::Store(&objects);
     let mut changed = false;
     fori_diff::tree_to_tree(&store, Some(old), Some(new), |change| {
@@ -115,7 +118,7 @@ pub(super) fn plan<H: HashKind>(
             populated.push(super::Move {
                 checkout: super::batch::Checkout::capture(&leaf.repo, resolved.name)?,
                 repo: leaf.repo,
-                display: crate::rev_parse::relative(top, &dir),
+                display: super::display_path(&options.super_prefix, top, &dir),
                 dir,
                 head: Some(head),
                 target: super::Destination::Local(*target),
@@ -133,5 +136,5 @@ pub(super) fn plan<H: HashKind>(
     if changed && fresh.iter().any(Fresh::retained) {
         return Err(Error::unsupported("changing retained nested layout"));
     }
-    Ok(Descendants { fresh, populated })
+    Ok(Some(Descendants { fresh, populated }))
 }

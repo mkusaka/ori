@@ -6584,6 +6584,34 @@ def module_recursive_hook(r):
     assert (r.base / 'outer/middle/note').read_bytes() == b'ok\n'
 
 
+def module_recursive_prefix_obstruction(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    outer = ('-C', '../outer')
+    middle = (*outer, '-C', 'middle')
+    leaf = (*middle, '-C', 'sub')
+    sibling = (*outer, '-C', 'sibling')
+    r.setup(*outer, *permit, 'submodule', 'add', '--name', 'parent', '../repo', 'middle')
+    r.setup(*outer, *permit, 'submodule', 'add', '../child', 'sibling')
+    r.setup(*outer, 'commit', '-qm', 'outer')
+    r.setup(*middle, *permit, 'submodule', 'update', '--init')
+    update = (*outer, 'submodule--helper', 'update', '--recursive', '--super-prefix=display//')
+    for blocked, ready, path in [(leaf, sibling, 'middle/sub'), (sibling, leaf, 'sibling')]:
+        for child in (blocked, ready):
+            r.setup(*child, 'checkout', '-q', 'HEAD^')
+        before = r.setup(*blocked, 'rev-parse', 'HEAD')
+        local = r.write('../outer/' + path + '/a', b'staged')
+        r.setup(*blocked, 'add', 'a')
+        local.write_bytes(b'local')
+        yield step(*update)
+        assert r.setup(*blocked, 'rev-parse', 'HEAD') == before
+        assert r.setup(*blocked, 'show', ':a') == b'staged'
+        assert local.read_bytes() == b'local'
+        assert r.setup(*ready, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+        r.setup(*blocked, 'checkout', '-qf', 'origin/HEAD')
+
+
 def module_recursive_obstruction(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -6759,6 +6787,50 @@ def module_helper_options(r):
     yield step(*helper, '--checkout', 'sub', '-m')
     assert r.setup(*child, 'symbolic-ref', 'HEAD') == b'refs/heads/topic\n'
     assert r.setup(*child, 'rev-parse', 'topic') == r.setup('rev-parse', ':sub')
+
+
+def module_update_prefix(r):
+    registered_child(r)
+    helper = ('submodule--helper', 'update')
+    child = ('-C', 'sub')
+    pin = r.setup('rev-parse', ':sub')
+    marker = r.write('../label/sub/a', b'not a checkout\n')
+    for flags in [('--super-prefix=old/', 'sub', '--super-prefix', '../label//'),
+                  ('--super-prefix=top:', 'sub'), ('--super-prefix=old/', '--no-super-prefix', 'sub')]:
+        r.setup(*child, 'checkout', '-q', 'HEAD^')
+        yield step(*helper, *flags)
+        assert r.setup(*child, 'rev-parse', 'HEAD') == pin
+        assert marker.read_bytes() == b'not a checkout\n'
+    r.setup('config', 'submodule.sub.update', 'none')
+    yield step(*helper, '--super-prefix=skip/', 'sub')
+    r.setup('config', '--unset', 'submodule.sub.update')
+    r.setup('submodule', 'deinit', 'sub')
+    yield step(*helper, '--super-prefix=missing/', 'sub')
+    assert not (r.root / 'sub/.git').exists()
+    yield step(*helper, '--super-prefix=retained/', '--init', 'sub')
+    assert r.setup(*child, 'rev-parse', 'HEAD') == pin
+    assert r.setup(*child, 'rev-parse', '--absolute-git-dir').strip() == os.fsencode(r.root / '.git/modules/sub')
+
+
+def module_recursive_prefix(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '--name', 'parent', '../repo', 'middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'outer')
+    r.setup('clone', '-q', '../outer', '../copy')
+    for name in ('outer', 'copy'):
+        root = r.base / name
+        helper = ('-C', '../' + name, *permit, 'submodule--helper', 'update', '--recursive', '--super-prefix=top:/')
+        yield step(*helper, '--init', 'middle')
+        child = ('-C', '../' + name + '/middle/sub')
+        assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+        admin = root / '.git/modules/parent/modules/sub'
+        assert r.setup(*child, 'rev-parse', '--absolute-git-dir').strip() == os.fsencode(admin.resolve())
+        assert not (root / 'top:').exists()
+        r.setup(*child, 'checkout', '-q', 'HEAD^')
+        yield step(*helper)
+        assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
 
 
 def module_helper_clone_options(r):
@@ -7433,6 +7505,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.sibling-shallow': module_sibling_shallow,
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
+         'submodule.recursive-prefix-obstruction': module_recursive_prefix_obstruction,
          'submodule.recursive-hook': module_recursive_hook,
          'submodule.missing-reference': module_missing_reference,
          'submodule.relocated-child': module_relocated,
@@ -7454,6 +7527,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.helper-rejections': module_helper_rejections,
          'submodule.helper-options': module_helper_options,
          'submodule.helper-clone-options': module_helper_clone_options,
+         'submodule.update-prefix': module_update_prefix,
+         'submodule.recursive-prefix': module_recursive_prefix,
          'submodule.update-modes': module_update_modes,
          'submodule.update-values': module_update_values,
          'submodule.update-verbosity': module_update_verbosity,

@@ -62,7 +62,7 @@ impl Checkout {
 
 pub(super) enum Prepared<H: HashKind> {
     Local(Id<H>),
-    Blocked(Id<H>),
+    Blocked,
     Fetch(Box<PreparedUpdate<H>>),
 }
 
@@ -73,6 +73,9 @@ impl<H: HashKind> Move<H> {
         let mut child = children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
         child.optional_locks = ctx.optional_locks;
         let (id, fetch) = match target {
+            Destination::Blocked => {
+                return Ok(Move { repo: child.repo, dir, head, checkout, target: Prepared::Blocked, display });
+            }
             Destination::Local(id) => (id, None),
             Destination::Fetch(request) => {
                 if child.repo.config.boolean("submodule.recurse", false)? || head.is_none() {
@@ -94,7 +97,8 @@ impl<H: HashKind> Move<H> {
                 switch::check_submodule_update(&child, &objects, before, id, force)?;
                 child.repo.layout.alternates.pop();
             } else if !switch::probe_submodule_update(&child, &objects, before, id, force)? {
-                target = Prepared::Blocked(id);
+                super::checkout_failure(id, &display)?;
+                target = Prepared::Blocked;
             }
         }
         if let Some(pending) = fetch {

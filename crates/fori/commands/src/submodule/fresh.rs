@@ -812,7 +812,7 @@ impl<H: HashKind> Fresh<H> {
     pub(super) fn install_all(
         plans: Vec<Self>,
         ctx: &mut Context<'_>,
-        quiet: bool,
+        listing: &mut super::status::Listing,
         top: &Path,
         policy: clone::modules::Policy,
         references: &clone::modules::References,
@@ -822,7 +822,7 @@ impl<H: HashKind> Fresh<H> {
             if let Some(parent) = &parent {
                 parent.check(&ctx.repo)?;
             }
-            plan.install(ctx, quiet, true, top, policy, references)?;
+            plan.install(ctx, listing, true, top, policy, references)?;
         }
         Ok(())
     }
@@ -830,12 +830,13 @@ impl<H: HashKind> Fresh<H> {
     fn install(
         self,
         ctx: &mut Context<'_>,
-        quiet: bool,
+        listing: &mut super::status::Listing,
         checkout: bool,
         top: &Path,
         policy: clone::modules::Policy,
         references: &clone::modules::References,
     ) -> Result<()> {
+        let quiet = listing.quiet;
         let mut child = match self.source {
             Source::Clone(source) => {
                 if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
@@ -893,7 +894,7 @@ impl<H: HashKind> Fresh<H> {
                     ctx.line(
                         &[
                             b"Submodule path '".as_slice(),
-                            &rev_parse::relative(top, &self.dir),
+                            &super::display_path(&listing.super_prefix, top, &self.dir),
                             b"': checked out '",
                             self.target.hex().as_bytes(),
                             b"'",
@@ -911,7 +912,7 @@ impl<H: HashKind> Fresh<H> {
             child.line(
                 &[
                     b"Submodule path '".as_slice(),
-                    &rev_parse::relative(top, &self.dir),
+                    &super::display_path(&listing.super_prefix, top, &self.dir),
                     b"': checked out '",
                     self.target.hex().as_bytes(),
                     b"'",
@@ -921,11 +922,10 @@ impl<H: HashKind> Fresh<H> {
         }
         if !self.nested.is_empty() {
             Self::check_checkout(&child, self.target)?;
-            let mut listing = super::status::Listing { quiet, ..Default::default() };
             child.cwd = top.to_owned();
-            super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
+            super::execute::<H>(&child, super::Operation::Init, listing, &[], 0)?;
             child.cwd = self.dir;
-            Self::install_all(self.nested, &mut child, quiet, top, policy, references)?;
+            Self::install_all(self.nested, &mut child, listing, top, policy, references)?;
         }
         Ok(())
     }
@@ -991,7 +991,7 @@ fn helper_clone<H: HashKind>(
     let plan = Fresh::prepare(ctx, Request { path, name, source: raw, target: entry.id }, false)?;
     plan.install(
         ctx,
-        quiet,
+        &mut super::status::Listing { quiet, ..Default::default() },
         false,
         &ctx.cwd.clone(),
         clone::modules::Policy { filter, ..Default::default() },

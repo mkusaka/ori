@@ -178,6 +178,12 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     Err(Error::unsupported("submodule helper"))
 }
 
+// A helper's super-prefix is literal output, never a filesystem or pathspec prefix.
+fn display_path(prefix: &[u8], top: &std::path::Path, dir: &std::path::Path) -> Vec<u8> {
+    let relative = crate::rev_parse::relative(top, dir);
+    if prefix.is_empty() { relative } else { [prefix, &relative].concat() }
+}
+
 fn execute<H: HashKind>(
     ctx: &Context<'_>,
     op: Operation,
@@ -201,7 +207,8 @@ fn execute<H: HashKind>(
         let missing_url = || {
             Error::invalid(format!(
                 "No url found for submodule path '{}' in .gitmodules",
-                String::from_utf8_lossy(&crate::rev_parse::relative(
+                String::from_utf8_lossy(&display_path(
+                    &listing.super_prefix,
                     &ctx.cwd,
                     &root.join(std::ffi::OsStr::from_bytes(entry.path))
                 ))
@@ -263,20 +270,26 @@ fn execute<H: HashKind>(
             if let Some(value) = resolved {
                 crate::config::set_local(ctx, format!("{key}.url").as_bytes(), Some(&value))?;
                 if !listing.quiet {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "Submodule '{}' ({}) registered for path '{}'",
-                        String::from_utf8_lossy(module.name),
-                        String::from_utf8_lossy(if value.contains(&b'@') && value.windows(3).any(|s| s == b"://") {
-                            b"<redacted>"
-                        } else {
-                            &value
-                        }),
-                        String::from_utf8_lossy(&crate::rev_parse::relative(
-                            &ctx.cwd,
-                            &root.join(std::ffi::OsStr::from_bytes(entry.path))
-                        ))
-                    );
+                    let url = if value.contains(&b'@') && value.windows(3).any(|s| s == b"://") {
+                        b"<redacted>".as_slice()
+                    } else {
+                        &value
+                    };
+                    let dir = root.join(std::ffi::OsStr::from_bytes(entry.path));
+                    io::stderr()
+                        .write_all(
+                            &[
+                                b"Submodule '".as_slice(),
+                                module.name,
+                                b"' (",
+                                url,
+                                b") registered for path '",
+                                &display_path(&listing.super_prefix, &ctx.cwd, &dir),
+                                b"'\n",
+                            ]
+                            .concat(),
+                        )
+                        .map_err(output_error)?;
                 }
             }
             let update = format!("{key}.update");
