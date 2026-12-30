@@ -28,6 +28,7 @@ mod undo;
 pub use undo::ResolveUndo;
 mod untracked;
 mod untracked_builder;
+mod varint;
 use decode::{bad, take, word};
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 pub use stat::{Comparison, StatData, StatOptions, Timestamp};
