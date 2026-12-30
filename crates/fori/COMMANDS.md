@@ -27,6 +27,18 @@ The command can still exit successfully. Check `diff --cached` before committing
 - Index writes can retain valid cache-tree entries that Git invalidates.
   The cached tree must still describe the same staged entries.
 
+### Choosing a branch destination
+
+`switch` keeps the last name for each of `--create`, `--force-create` and
+`--orphan`. Negating one cancels only that choice, including a name given
+with `-c` or `-C`. For example, `switch -c draft -C topic --no-force-create`
+creates `draft` without resetting `topic`. More than one remaining choice is
+an error. `checkout --no-orphan` also leaves `-b` and `-B` choices intact.
+
+On `switch`, `--cr` and `--force-c` select creation modes, while `--force`
+still controls local changes. Use `--de` for detach and `--di` for discard;
+`--d` and `--f` are ambiguous.
+
 ### Conflict option abbreviations
 
 `checkout`, `restore` and `switch` accept unambiguous `--merge` and

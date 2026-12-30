@@ -3023,6 +3023,90 @@ def branch_options(cmd):
     return cases
 
 
+def checkout_orphan_edits(flags, branch):
+    def scenario(r):
+        patch_seed(r)
+        path = r.write('a', b'unsaved changes\n')
+        original = path.stat()
+        refs = r.setup('show-ref')
+        yield step('checkout', *flags.split())
+        assert r.setup('symbolic-ref', 'HEAD') == f'refs/heads/{branch}\n'.encode()
+        assert r.setup('show-ref') == refs and r.setup('show', ':a') == b'first\n'
+        assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+        assert not (r.root/'.git/index.lock').exists()
+    return scenario
+
+
+def creation_options(cmd):
+    create = 'b' if cmd == 'checkout' else 'c'
+    replace = create.upper()
+    cases = {
+        'cancel-orphan': ('--orphan born --no-orphan topic', 'main', 'local'),
+        'cancel-short': ('--or born --no-or topic', 'main', 'local'),
+        'cancel-force': ('--or=born --no-or -f topic', 'topic', 'target'),
+        'cancel-detach': ('--or born --no-or -df topic', None, 'target'),
+        'cancel-both': ('--or born --no-or -f --no-force topic', 'main', 'local'),
+        'cancel-track': ('--or born --no-or --no-track -f topic', 'main', 'local'),
+        'mixed-create': (f'--or born -{create}new --no-orphan HEAD', 'new', 'local'),
+        'mixed-reverse': (f'-{create}new --orphan born --no-or HEAD', 'new', 'local'),
+        'mixed-replace': (f'-{replace}existing --or born --no-orphan HEAD', 'existing', 'local'),
+        'mixed-valid': (f'--or born --no-or -{create}new HEAD', 'new', 'local'),
+        'mixed-invalid': (f'--or born -{create}new', 'main', 'local'),
+        'mixed-again': (f'--or born --no-or -{create}new --or next', 'main', 'local'),
+        'repeated': (f'--or born --no-or --no-or -{create}new', 'new', 'local'),
+        'orphan-track': ('--or born --track', 'main', 'local'),
+        'orphan-detach': ('--or born --detach', 'main', 'local'),
+        'orphan-missing': ('--or', 'main', 'local'),
+        'orphan-neg-value': ('--no-or=bad -f topic', 'main', 'local'),
+    }
+    if cmd == 'switch':
+        cases.update({
+            'attached': ('--cr=new', 'new', 'local'),
+            'separate': ('--cre new HEAD', 'new', 'local'),
+            'implicit': ('--cr=new -f', 'new', 'local'),
+            'explicit': ('--cr=new -f HEAD', 'new', 'base'),
+            'blocked': ('--cr new topic', 'main', 'local'),
+            'forced': ('--cr new -f topic', 'new', 'target'),
+            'replace': ('--force-c=existing', 'existing', 'local'),
+            'replace-explicit': ('--force-c existing HEAD', 'existing', 'local'),
+            'replace-forced': ('--force-c existing -f topic', 'existing', 'target'),
+            'cancel-create': ('-cfirst --no-create -Cexisting HEAD', 'existing', 'local'),
+            'cancel-replace': ('-Cexisting --no-force-create -cnew HEAD', 'new', 'local'),
+            'keep-create': ('-cnew -Cexisting --no-force-c HEAD', 'new', 'local'),
+            'keep-replace': ('-cfirst -Cexisting --no-cr HEAD', 'existing', 'local'),
+            'clear-all': ('-cfirst -Cexisting --no-cr --no-force-c topic', 'main', 'local'),
+            'late-clear': ('--force-c existing --no-force-c -f topic', 'topic', 'target'),
+            'early-clear': ('-fcfirst --no-cr topic', 'topic', 'target'),
+            'create-repeat': ('--cr first --cre=new HEAD', 'new', 'local'),
+            'create-repeat-short': ('--cr first -cnew HEAD', 'new', 'local'),
+            'create-again': ('--cr=first --no-cr --cr=new HEAD', 'new', 'local'),
+            'mixed': ('--cr=new --force-c=existing HEAD', 'main', 'local'),
+            'mixed-clear': ('--cr=new --force-c=existing --no-cr HEAD', 'existing', 'local'),
+            'mixed-clear-force': ('--cr=new --force-c=existing --no-force-c HEAD', 'new', 'local'),
+            'no-name': ('--cr new --no-cr', 'main', 'local'),
+            'create-missing': ('--cre', 'main', 'local'),
+            'replace-missing': ('--force-cr', 'main', 'local'),
+            'create-neg-value': ('--no-cr=new -f topic', 'main', 'local'),
+            'replace-neg-value': ('--no-force-c=existing -f topic', 'main', 'local'),
+            'detach-value': ('--de=bad -f topic', 'main', 'local'),
+            'discard-value': ('--no-di=bad -f topic', 'main', 'local'),
+            'detach-create': ('--de --cr new', 'main', 'local'),
+            'detach-canceled': ('--de -cnew --no-de HEAD', 'new', 'local'),
+            'discard': ('--di topic', 'topic', 'target'),
+            'discard-detach': ('--dis --de topic', None, 'target'),
+            'discard-cancel': ('--dis --no-di topic', 'main', 'local'),
+            'discard-not-force': ('--dis --no-force topic', 'topic', 'target'),
+            'discard-not-replace': ('--di -Cexisting --no-force-create topic', 'topic', 'target'),
+            'discard-create': ('--di --cr=new topic', 'new', 'target'),
+            'discard-merge': ('--di -m topic', 'main', 'local'),
+            'discard-attach': ('--di --de --no-de topic', 'topic', 'target'),
+            'detach-blocked': ('--di --de --no-di topic', 'main', 'local'),
+            'orphan-start': ('--or born topic', 'main', 'local'),
+            'orphan-blocked': ('--or=born', 'main', 'local'),
+        })
+    return cases
+
+
 def branch_cluster(cmd, flags, branch, expected):
     @pin_replaced
     def scenario(r):
@@ -8732,6 +8816,13 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
             for case in ('only', 'mixed', 'outside', 'clean', 'decline') + (('manual',) if cmd == 'checkout' else ())},
          **{f'{cmd}.branch-tracking-{case}': branch_tracking(cmd, case, flags)
             for cmd in ('switch', 'checkout') for case, flags in BRANCH_TRACKING.items()},
+         **{f'checkout.creation-orphan-edits-{case}': checkout_orphan_edits(flags, branch)
+            for case, flags, branch in [('full', '--orphan=born', 'born'), ('short', '--or born', 'born'),
+                                        ('quiet', '-q --orp born', 'born'), ('explicit', '--or born HEAD', 'born'),
+                                        ('last', '--or born --orphan second', 'second'),
+                                        ('again', '--or born --no-or --or again', 'again')]},
+         **{f'{cmd}.creation-{case}': branch_cluster(cmd, *params)
+            for cmd in ('checkout', 'switch') for case, params in creation_options(cmd).items()},
          **{f'{cmd}.branch-cluster-{case}': branch_cluster(cmd, *params)
             for cmd in ('switch', 'checkout') for case, params in branch_options(cmd).items()},
          **{f'{cmd}.branch-toggle-{case}': lambda r, cmd=cmd, case=case: branch_toggle(r, cmd, case)

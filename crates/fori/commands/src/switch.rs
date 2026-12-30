@@ -299,20 +299,19 @@ pub(super) fn detach_path(path: &[u8]) -> Error {
     Error::invalid(format!("git checkout: --detach does not take a path argument '{}'", String::from_utf8_lossy(path)))
 }
 
-impl<'a> Options<'a> {
-    fn create_branch(&mut self, name: &'a [u8], replace: bool, orphan: bool) -> Result<()> {
-        if self.create.is_some() && (self.replace != replace || self.orphan != orphan) {
-            return Err(Error::invalid(if self.checkout {
-                "options '-b', '-B', and '--orphan' cannot be used together"
-            } else {
-                "options '-c', '-C', and '--orphan' cannot be used together"
-            }));
-        }
-        self.create = Some(name);
-        self.replace = replace;
-        self.orphan = orphan;
-        Ok(())
-    }
+const CREATE: &[u8] = b"create";
+const REPLACE: &[u8] = b"force-create";
+const ORPHAN: &[u8] = b"orphan";
+const DISCARD: &[u8] = b"discard-changes";
+const DETACH: &[u8] = b"detach";
+
+fn branch_option(arg: &[u8], checkout: bool) -> Option<&[u8]> {
+    let raw = arg.strip_prefix(b"--")?;
+    let name = raw.split(|&b| b == b'=').next()?;
+    let name = name.strip_prefix(b"no-").unwrap_or(name);
+    let matches =
+        ORPHAN.starts_with(name) || !checkout && [CREATE, REPLACE, DISCARD, DETACH].iter().any(|n| n.starts_with(name));
+    (!name.is_empty() && matches).then_some(raw)
 }
 
 fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<ExitStatus> {
@@ -320,6 +319,8 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     // implicit-HEAD shortcut; even an extra -q makes checkout write.
     let plain_create = !checkout || matches!(args, [flag, _] if flag == "-b");
     let mut opts = Options { checkout, plain_create, ..Options::default() };
+    // A negation clears only its own destination, even after a mixed cluster.
+    let (mut replace, mut orphan) = (None, None);
     let mut conflicts = conflict::Choice::default();
     let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
     let mut args = args.iter();
@@ -342,24 +343,50 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             b"--track=inherit" => opts.track = tracking::Mode::Inherit,
             value if value.starts_with(b"--track=") => return change::invalid_track(),
             flag if flag.starts_with(b"--") && checkout_option(flag, &mut opts.force, &mut opts.detach) => (),
-            value
-                if let Some(flag) = value.split(|&b| b == b'=').next()
-                    && (flag == b"--orphan" || !checkout && matches!(flag, b"--create" | b"--force-create")) =>
-            {
-                let Some(name) = value.get(flag.len() + 1..).or_else(|| args.next().map(|a| a.as_bytes())) else {
-                    eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(&flag[2..]));
-                    return Ok(ExitStatus::Usage);
-                };
-                opts.create_branch(name, flag == b"--force-create", flag == b"--orphan")?;
-            }
             flag if conflict::merge_option(flag) => {
                 let command = if checkout { conflict::Command::Checkout } else { conflict::Command::Switch };
                 if !conflicts.long(flag, command, || args.next().map(|a| a.as_bytes()))? {
                     return Ok(ExitStatus::Usage);
                 }
             }
-            b"--discard-changes" if !checkout => opts.discard = true,
-            b"--no-discard-changes" if !checkout => opts.discard = false,
+            flag if let Some(raw) = branch_option(flag, checkout) => {
+                // Keep competing names in table order. Exact --force is handled above.
+                let names: &[&[u8]] = if checkout {
+                    &[ORPHAN, b"overwrite-ignore", b"ours"]
+                } else {
+                    &[CREATE, REPLACE, DISCARD, DETACH, b"force", ORPHAN, b"overwrite-ignore"]
+                };
+                let Some((name, enabled)) = crate::options::long_option(raw, names)? else {
+                    return Ok(ExitStatus::Usage);
+                };
+                let attached = raw.splitn(2, |&b| b == b'=').nth(1);
+                if attached.is_some() && (!enabled || matches!(name, DISCARD | DETACH | b"force")) {
+                    return crate::options::no_value(name, enabled);
+                }
+                let slot = match name {
+                    CREATE => &mut opts.create,
+                    REPLACE => &mut replace,
+                    ORPHAN => &mut orphan,
+                    DISCARD => {
+                        opts.discard = enabled;
+                        continue;
+                    }
+                    DETACH => {
+                        opts.detach = enabled;
+                        continue;
+                    }
+                    _ => return Err(Error::unsupported("branch checkout option")),
+                };
+                *slot = if enabled {
+                    let Some(value) = attached.or_else(|| args.next().map(|a| a.as_bytes())) else {
+                        eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(name));
+                        return Ok(ExitStatus::Usage);
+                    };
+                    Some(value)
+                } else {
+                    None
+                };
+            }
             b"--no-overwrite-ignore" => opts.preserve_ignored = true,
             b"--overwrite-ignore" => opts.preserve_ignored = false,
             [b'-', c, ..] if *c != b'-' => {
@@ -387,7 +414,11 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                                 eprintln!("error: switch `{}' requires a value", char::from(flag[0]));
                                 return Ok(ExitStatus::Usage);
                             };
-                            opts.create_branch(name, matches!(flag, b"B" | b"C"), false)?;
+                            if matches!(flag, b"B" | b"C") {
+                                replace = Some(name);
+                            } else {
+                                opts.create = Some(name);
+                            }
                         }
                         _ => return Err(Error::unsupported("branch checkout option")),
                     }
@@ -402,6 +433,16 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             _ => return Err(Error::unsupported("checkout paths")),
         }
     }
+    if [opts.create, replace, orphan].into_iter().flatten().count() > 1 {
+        return Err(Error::invalid(if checkout {
+            "options '-b', '-B', and '--orphan' cannot be used together"
+        } else {
+            "options '-c', '-C', and '--orphan' cannot be used together"
+        }));
+    }
+    opts.create = opts.create.or(replace).or(orphan);
+    opts.replace = replace.is_some();
+    opts.orphan = orphan.is_some();
     // Even --no-track selects a new branch name. Validate it before force can discard edits.
     if opts.track != tracking::Mode::Auto && opts.create.is_none() {
         let name = opts.name.ok_or_else(|| Error::invalid("--track needs a branch name"))?;
@@ -432,7 +473,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         return Err(Error::invalid("'--orphan' cannot be used with '-t'"));
     }
     if opts.orphan && !checkout && opts.name.is_some() {
-        return Err(Error::invalid("a start-point is not allowed with --orphan"));
+        return Err(Error::invalid("'--orphan' cannot take <start-point>"));
     }
     if opts.detach && opts.create.is_some() {
         return Err(Error::invalid("'--detach' cannot be used with '-b/-B/--orphan'"));
@@ -1012,7 +1053,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         Operation::Checkout
     };
     let mut changes = Vec::new();
-    let report = !opts.quiet && !opts.discard && !opts.orphan;
+    let report = !opts.quiet && !opts.discard && (!opts.orphan || opts.checkout);
     // A branch created from implicit HEAD by switch (or plain checkout -b)
     // skips merge_working_tree altogether. Even -f must not discard edits,
     // lock the index, clear REUC, or recompute the cache tree in this case.

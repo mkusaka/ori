@@ -2815,6 +2815,29 @@ def discard_deleted(base, trace, table):
     print('discard staged deletion', table, 'PASS recovery and retry')
 
 
+def creation_guards(base, trace, table):
+    r = Repo(base, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    r.git('branch existing HEAD~')
+    path = r.root/'two'
+    path.write_bytes(b'unsaved changes\n')
+    original = path.stat()
+
+    def state():
+        return ((r.dot/'index').read_bytes(), (r.dot/'config').read_bytes(), r.git('symbolic-ref HEAD'),
+                r.git('show-ref'), r.git('reflog --format=%H:%gs HEAD'), r.git('reflog --format=%H:%gs existing'))
+
+    before = state()
+    for flag in ('--f', '--forc', '--no-f', '--d', '--no-d', '--c', '--no-c', '--o', '--no-o'):
+        cmd = f'switch -f -Cexisting {flag} HEAD'
+        p = r.run(cmd, exe=FORI)
+        check(p.returncode == 129 and b'ambiguous option' in p.stderr, (cmd, p))
+        check(state() == before and os.path.samestat(original, path.stat()), cmd)
+        check(path.read_bytes() == b'unsaved changes\n', cmd)
+        writers.check_locks(r)
+    r.git('fsck --strict')
+    print('ambiguous creation guards', table, 'PASS')
+
+
 def forced_transition(base, trace, cmd, kind):
     table = kind in ('tree', 'ignored', 'delete', 'replace', 'remote-explicit', 'detach-switch', 'prior-switch')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -3110,7 +3133,10 @@ if __name__ == '__main__':
                           ('checkout -qf -', 'prior-checkout'), ('switch -f -', 'prior-switch'),
                           ('switch target', 'plain')):
             forced_transition(root/f'forced-{kind}', trace, cmd, kind)
+        forced_transition(root/'cancel-orphan', trace, 'checkout -fbnext --or born --no-or target', 'create')
+        forced_transition(root/'cancel-create', trace, 'switch -fcother --force-c next --no-cr target', 'replace')
         for table in (False, True):
+            creation_guards(root/f'creation-{table}', trace, table)
             ambiguous_start(root/f'ambiguous-{table}', trace, table)
         print('Forced branch and read-tree updates restored displaced inputs before index publication')
         for kind in ('one', 'two', 'linked', 'delete-all', 'conflict', 'sparse-two', 'sparse-three'):

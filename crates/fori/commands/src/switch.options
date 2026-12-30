@@ -1,6 +1,6 @@
--c --create <branch>|create and switch to a branch; -c accepts an attached name
--C --force-create <branch>|create or reset a branch; -C accepts an attached name
---orphan <branch>|start an unborn branch
+-c --create <branch> --no-create|create or cancel a new branch; -c accepts an attached name
+-C --force-create <branch> --no-force-create|create or reset a branch, or cancel that request
+--orphan <branch> --no-orphan|start an unborn branch or cancel orphan mode
 -d --detach --no-detach|select or cancel detached checkout
 -t --track[=<mode>] --no-track|configure upstream tracking
 --guess --no-guess|infer a branch from remote matches
