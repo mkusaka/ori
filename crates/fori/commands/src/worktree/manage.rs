@@ -234,65 +234,72 @@ pub(super) fn prune(ctx: &Context<'_>, dry: bool, verbose: bool, expiry: u64) ->
 
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
     if cmd == b"repair" {
+        let super::selection::RepairArgs { paths, relative } = match super::selection::repair(ctx, args)? {
+            Ok(options) => options,
+            Err(status) => return Ok(status),
+        };
         let trees = registrations(ctx)?;
-        let mut relative = ctx.repo.config.boolean("worktree.userelativepaths", false)?;
         let mut explicit = std::collections::BTreeMap::new();
         let mut inspected = std::collections::BTreeMap::new();
-        for arg in args {
-            match arg.as_bytes() {
-                b"--relative-paths" => relative = true,
-                b"--no-relative-paths" => relative = false,
-                s if s.starts_with(b"-") => return Err(Error::unsupported("worktree repair option")),
-                _ => {
-                    let Ok(root) = ctx.cwd.join(arg).canonicalize() else {
-                        eprintln!("error: not a valid path: {}", arg.to_string_lossy());
-                        return Ok(ExitStatus::Failure);
-                    };
-                    let file = root.join(".git");
-                    if file.symlink_metadata().is_ok_and(|m| !m.is_file()) {
-                        eprintln!("error: .git is not a file: {}", root.display());
-                        return Ok(ExitStatus::Failure);
-                    }
-                    let Some(data) = link_data(&file)? else {
-                        eprintln!("error: unable to locate repository; .git file broken: {}", file.display());
-                        return Ok(ExitStatus::Failure);
-                    };
-                    let Some(target) = data.strip_prefix(b"gitdir: ") else {
-                        eprintln!("error: unable to locate repository; .git file broken: {}", file.display());
-                        return Ok(ExitStatus::Failure);
-                    };
-                    let old = root.join(OsStr::from_bytes(target));
-                    let Some(id) = old
-                        .file_name()
-                        .filter(|_| old.parent().and_then(Path::file_name) == Some(OsStr::new("worktrees")))
-                    else {
-                        eprintln!(
-                            "error: unable to locate repository; .git file does not reference a repository: {}",
-                            file.display()
-                        );
-                        return Ok(ExitStatus::Failure);
-                    };
-                    let dir = ctx.repo.layout.common_dir.join("worktrees").join(id);
-                    if canonical(&dir)? != dir || !dir.join("HEAD").is_file() || !dir.join("commondir").is_file() {
-                        return Err(Error::invalid("invalid worktree registration"));
-                    }
-                    // A moved pair can still name the previous common directory.
-                    // Never redirect a live link on just a matching worktree id.
-                    if old != dir && !old.canonicalize().is_ok_and(|path| path == dir) {
-                        let Some(wt) = trees.iter().find(|wt| wt.dir == dir) else {
-                            return Err(Error::invalid("unrelated worktree gitfile"));
-                        };
-                        if (exists(&old)? || exists(&wt.root)?) && !copied_pair(&old, &wt.root, &dir, &root)? {
-                            return Err(Error::invalid("unrelated worktree gitfile"));
-                        }
-                    }
-                    inspected.insert(dir.clone(), data);
-                    explicit.insert(dir, root);
+        let mut invalid = false;
+        let base = ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.cwd);
+        if paths.is_empty() && ctx.repo.layout.git_dir != ctx.repo.layout.common_dir {
+            explicit.insert(ctx.repo.layout.git_dir.clone(), canonical(ctx.root()?)?);
+        }
+        for arg in paths {
+            let Ok(root) = base.join(arg).canonicalize() else {
+                eprintln!("error: not a valid path: {}", arg.to_string_lossy());
+                invalid = true;
+                continue;
+            };
+            // The main checkout has no backlink. Still scan its linked registrations below.
+            if root == ctx.repo.layout.common_dir || trees.first().is_some_and(|main| main.root == root) {
+                continue;
+            }
+            let file = root.join(".git");
+            if file.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+                eprintln!("error: unable to locate repository; .git is not a file: {}", file.display());
+                invalid = true;
+                continue;
+            }
+            let data = link_data(&file)?.unwrap_or_default();
+            let Some(target) = data.strip_prefix(b"gitdir: ").filter(|s| !s.is_empty()) else {
+                eprintln!("error: unable to locate repository; .git file broken: {}", file.display());
+                invalid = true;
+                continue;
+            };
+            let old = root.join(OsStr::from_bytes(target));
+            let Some(id) =
+                old.file_name().filter(|_| old.parent().and_then(Path::file_name) == Some(OsStr::new("worktrees")))
+            else {
+                eprintln!(
+                    "error: unable to locate repository; .git file does not reference a repository: {}",
+                    file.display()
+                );
+                return Ok(ExitStatus::Failure);
+            };
+            let dir = ctx.repo.layout.common_dir.join("worktrees").join(id);
+            if canonical(&dir)? != dir || !dir.join("HEAD").is_file() || !dir.join("commondir").is_file() {
+                return Err(Error::invalid("invalid worktree registration"));
+            }
+            // A moved pair can still name the previous common directory.
+            // Never redirect a live link on just a matching worktree id.
+            if old != dir && !old.canonicalize().is_ok_and(|path| path == dir) {
+                let Some(wt) = trees.iter().find(|wt| wt.dir == dir) else {
+                    return Err(Error::invalid("unrelated worktree gitfile"));
+                };
+                if (exists(&old)? || exists(&wt.root)?) && !copied_pair(&old, &wt.root, &dir, &root)? {
+                    return Err(Error::invalid("unrelated worktree gitfile"));
                 }
             }
+            if explicit.get(&dir).is_some_and(|prior| *prior != root) {
+                return Err(Error::invalid("conflicting worktree repair paths"));
+            }
+            inspected.insert(dir.clone(), data);
+            explicit.insert(dir, root);
         }
-        if explicit.is_empty() && ctx.repo.layout.git_dir != ctx.repo.layout.common_dir {
-            explicit.insert(ctx.repo.layout.git_dir.clone(), canonical(ctx.root()?)?);
+        if invalid {
+            return Ok(ExitStatus::Failure);
         }
         let mut format = super::add::link_format(ctx, relative)?;
         let mut changes = Vec::new();
@@ -328,12 +335,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
             let mut misplaced = None;
             let reason = if back.is_none() && selected.is_some() {
                 Some(("gitdir unreadable", pointer))
-            } else if root != registered {
-                Some(("gitdir incorrect", pointer))
             } else if selected.is_some()
                 && back.as_deref().is_some_and(|b| Path::new(OsStr::from_bytes(b)).is_relative() != relative)
             {
                 Some(("gitdir absolute/relative path mismatch", pointer))
+            } else if root != registered {
+                Some(("gitdir incorrect", pointer))
             } else {
                 let broken = (".git file broken", root.clone());
                 if let Some(data) = &data {

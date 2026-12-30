@@ -2313,6 +2313,76 @@ def worktree_manage(r):
     yield step('worktree', 'remove', '-f', '../renamed')
 
 
+def worktree_repair_main(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    link = r.base / 'linked/.git'
+    original = link.read_bytes()
+    link.unlink()
+    yield step('worktree', 'repair', '.')
+    assert link.read_bytes() == original
+    yield step('worktree', 'repair', '.git', './.')
+    yield step('-C', '../linked', 'worktree', 'repair', '../' + r.root.name)
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_repair_options(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    link = r.base / 'linked/.git'
+    saved = link.read_bytes()
+    link.unlink()
+    for args in [('-h',), ('--help-all',), ('--bad',), ('-z',), ('missing', '--bad'),
+                 ('--relative-paths=yes',), ('--no-r=1',), ('--no-',)]:
+        yield step('worktree', 'repair', *args)
+        assert not link.exists()
+    yield step('worktree', 'repair', '--relative', '--no-r', '--')
+    assert link.read_bytes() == saved
+
+
+def worktree_repair_dash(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    moved = r.root / '-moved'
+    (r.base / 'linked').rename(moved)
+    yield step('worktree', 'repair', '--', '-moved')
+    assert (r.root / '.git/worktrees/linked/gitdir').read_bytes().rstrip() == os.fsencode(moved / '.git')
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_repair_relative(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    moved = r.base / 'moved'
+    (r.base / 'linked').rename(moved)
+    pointer = r.root / '.git/worktrees/linked/gitdir'
+    link = moved / '.git'
+    yield step('worktree', 'repair', '../moved', '--rel')
+    assert not os.path.isabs(pointer.read_bytes().rstrip())
+    assert link.read_bytes().startswith(b'gitdir: ../')
+    yield step('worktree', 'repair', '--relative-paths', '../moved', '--no-relative-paths')
+    assert pointer.read_bytes().rstrip() == os.fsencode(link)
+    assert link.read_bytes().rstrip() == b'gitdir: ' + os.fsencode(pointer.parent)
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_repair_subdir(r):
+    seed(r)
+    (r.root / 'here').mkdir()
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    (r.base / 'linked').rename(r.base / 'moved')
+    yield step('-C', 'here', 'worktree', 'repair', '../moved')
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_repair_errors(r):
+    seed(r)
+    (r.root / 'empty').mkdir()
+    (r.root / 'other/.git').mkdir(parents=True)
+    yield step('worktree', 'repair', 'absent', 'empty', 'other', 'missing')
+    yield step('worktree', 'repair', '--', '--missing', '-')
+
+
 def worktree_repair(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
@@ -4411,6 +4481,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'switch.cwd-replace': cwd_replace, 'switch.undo': switch_undo, 'stash.unmerged': stash_unmerged, 'stash.missing-add': stash_missing_add,
          'stash.conflict-extras': stash_conflict_extras, 'stash.empty-dirs': stash_empty_dirs,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
+         'worktree.repair-main': worktree_repair_main,
+         'worktree.repair-options': worktree_repair_options,
+         'worktree.repair-dash': worktree_repair_dash,
+         'worktree.repair-relative': worktree_repair_relative,
+         'worktree.repair-subdir': worktree_repair_subdir,
+         'worktree.repair-errors': worktree_repair_errors,
          'worktree.misdirected': worktree_misdirected,
          'worktree.relocated': worktree_relocated, 'worktree.replaced': worktree_replaced,
          'checkout.detached-messages': checkout_detached_messages, 'checkout.detach-paths': checkout_detach_paths, 'checkout.log': checkout_log, 'checkout.bisect': checkout_bisect, 'worktree.relative': worktree_relative,

@@ -27,6 +27,7 @@ fn main() -> Test {
         Fixture::new(hash)?.linked_paths(hash)?;
         Fixture::new(hash)?.remove_after_refresh()?;
         Fixture::new(hash)?.worktree_expiry()?;
+        Fixture::new(hash)?.repair_conflicts()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
         Fixture::new(hash)?.recursive_depth(hash)?;
@@ -721,6 +722,27 @@ echo post >>.git/seen"#,
         assert_eq!(self.setup(&["log", "-1", "--format=%an", "refs/notes/commits"])?.stdout, b"Other\n");
         self.driver(&["commit", "--amend", "--no-post-rewrite", "-m", "third"])?;
         assert!(!self.command(false)?.args(["notes", "show"]).output()?.status.success());
+        Ok(())
+    }
+
+    fn repair_conflicts(&self) -> Test {
+        self.setup(&["worktree", "add", "-q", "--detach", "linked"])?;
+        let pointer = self.dir.join(".git/worktrees/linked/gitdir");
+        let original = fs::read(&pointer)?;
+        let link = fs::read(self.dir.join("linked/.git"))?;
+        fs::rename(self.dir.join("linked"), self.dir.join("moved"))?;
+        fs::create_dir(self.dir.join("second"))?;
+        self.write("second/.git", &link)?;
+        for paths in [["moved", "second"], ["second", "moved"]] {
+            let out = self.command(true)?.args(["worktree", "repair"]).args(paths).output()?;
+            assert_eq!(out.status.code(), Some(128));
+            assert_eq!(fs::read(&pointer)?, original);
+            for path in paths {
+                assert_eq!(fs::read(self.dir.join(path).join(".git"))?, link);
+            }
+        }
+        self.driver(&["worktree", "repair", "moved", "./moved"])?;
+        assert_ne!(fs::read(pointer)?, original);
         Ok(())
     }
 

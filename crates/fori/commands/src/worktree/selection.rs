@@ -39,6 +39,61 @@ pub(super) fn lookup<'a>(ctx: &Context<'_>, trees: &'a [Registration], name: &Os
     Ok(wt)
 }
 
+pub(super) struct RepairArgs<'a> {
+    pub(super) paths: Vec<&'a OsStr>,
+    pub(super) relative: bool,
+}
+
+pub(super) fn repair<'a>(
+    ctx: &mut Context<'_>,
+    args: &'a [OsString],
+) -> Result<std::result::Result<RepairArgs<'a>, ExitStatus>> {
+    const USAGE: &str =
+        "usage: git worktree repair [<path>...]\n\n    --[no-]relative-paths use relative paths for worktrees\n\n";
+    let mut relative = ctx.repo.config.boolean("worktree.userelativepaths", false)?;
+    let mut paths = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--" => {
+                paths.extend(args.map(OsString::as_os_str));
+                break;
+            }
+            b"-h" | b"--help" | b"--help-all" => {
+                ctx.out.write_all(USAGE.as_bytes()).map_err(output_error)?;
+                return Ok(Err(ExitStatus::Success));
+            }
+            [b'-', b'-', long @ ..] => {
+                let key = long.split(|&b| b == b'=').next().unwrap_or_default();
+                let option = if !key.is_empty() && b"relative-paths".starts_with(key) {
+                    "relative-paths"
+                } else if key == b"no-" {
+                    eprint!(
+                        "error: ambiguous option: no- (could be --no-relative-paths or --no-relative-paths)\n{USAGE}"
+                    );
+                    return Ok(Err(ExitStatus::Usage));
+                } else if !key.is_empty() && b"no-relative-paths".starts_with(key) {
+                    "no-relative-paths"
+                } else {
+                    eprint!("error: unknown option `{}'\n{USAGE}", String::from_utf8_lossy(long));
+                    return Ok(Err(ExitStatus::Usage));
+                };
+                if key.len() != long.len() {
+                    eprintln!("error: option `{option}' takes no value");
+                    return Ok(Err(ExitStatus::Usage));
+                }
+                relative = option == "relative-paths";
+            }
+            [b'-', flag, ..] => {
+                eprint!("error: unknown switch `{}'\n{USAGE}", char::from(*flag));
+                return Ok(Err(ExitStatus::Usage));
+            }
+            _ => paths.push(arg.as_os_str()),
+        }
+    }
+    Ok(Ok(RepairArgs { paths, relative }))
+}
+
 pub(super) struct Selection<'a> {
     pub(super) src: &'a OsStr,
     pub(super) dest: Option<&'a OsStr>,
