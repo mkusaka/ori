@@ -23,6 +23,44 @@ fn entries(version: u32, rows: &[(&[u8], u8)]) -> Result<Image<Sha1>> {
 }
 
 #[test]
+fn split_replacements_use_original_slots_across_word_boundaries() -> Result<()> {
+    let names: Vec<_> = (0..66).map(|i| format!("file{i:02}")).collect();
+    let rows: Vec<_> = names.iter().map(|name| (name.as_bytes(), 0)).collect();
+    let base = entries(4, &rows)?;
+    let delta = |removed: u64, second: &[u8]| -> Result<Index<Sha1>> {
+        let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x03".to_vec();
+        let mut previous: &[u8] = b"";
+        for (path, size) in [(b"".as_slice(), 101), (second, 102), (b"file62", 103)] {
+            let mut entry = base.cursor().advance()?.ok_or_else(bad)?;
+            entry.path = path;
+            entry.stat.size = size;
+            encode::entry(&mut bytes, entry, true, previous)?;
+            previous = path;
+        }
+        let mut link = base.checksum().as_bytes().to_vec();
+        bitmap::write(&mut link, &[removed])?;
+        bitmap::write(&mut link, &[1 << 63, 1])?;
+        bytes.extend_from_slice(b"link");
+        bytes.extend_from_slice(&(link.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&link);
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        Index::parse(bytes)
+    };
+    // Deleting and re-adding file62 must not renumber the following updates.
+    let expanded = delta(1 << 62, b"")?.expand_split(&base)?;
+    let mut cursor = expanded.cursor();
+    cursor.seek(61)?;
+    for (name, size) in [("file61", 0), ("file62", 103), ("file63", 101), ("file64", 102), ("file65", 0)] {
+        let entry = cursor.advance()?.ok_or_else(bad)?;
+        assert_eq!((entry.path, entry.stat.size), (name.as_bytes(), size));
+    }
+    assert!(cursor.advance()?.is_none());
+    assert!(delta((1 << 62) | (1 << 63), b"")?.expand_split(&base).is_err());
+    assert!(delta(1 << 62, b"file61")?.expand_split(&base).is_err());
+    Ok(())
+}
+
+#[test]
 fn ordinals_are_bound_to_one_open_image() -> Result<()> {
     let a = entries(2, &[(b"a", 0)])?;
     let b = entries(2, &[(b"b", 0)])?;

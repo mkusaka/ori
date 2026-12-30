@@ -3,6 +3,8 @@ use super::decode::{bad, take, word};
 use fori_core::{Error, Result};
 
 mod marker;
+pub(super) mod slot;
+pub(super) use slot::set;
 
 fn long(data: &mut &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(take(data, 8)?.try_into().map_err(|_| bad())?))
@@ -34,8 +36,9 @@ pub(super) fn bitmap(data: &mut &[u8], limit: usize) -> Result<Vec<u64>> {
     }
     Ok(result)
 }
-pub(super) fn set(words: &[u64], pos: usize) -> bool {
-    words.get(pos / 64).is_some_and(|word| word & (1u64 << (pos % 64)) != 0)
+
+pub(super) fn mark(words: &mut Vec<u64>, pos: usize) -> Result<()> {
+    slot::mark(words, pos).ok_or_else(bad)
 }
 
 // Match Git's ewah_set stream: runs of zero or full words followed by

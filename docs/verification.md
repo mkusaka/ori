@@ -665,6 +665,30 @@ operations, the entire stream loop or which index rows the bits represent.
 Controls change field boundaries, overflow and capacity checks, literal slicing,
 fill selection, final marker position and partial-word handling.
 
+### F20 — split-index base slots and replacement names
+
+`compat/verify/fori_slot.rs` imports `crates/fori/index/src/bitmap/slot.rs`.
+After F19's marker checks, split-index expansion uses `action` at the original
+base position, not the number of rows already emitted. An absent word reads as
+zero. Neither bit keeps the row, deletion alone skips it, replacement alone
+selects an update and both bits together are invalid. `inherited` accepts only
+an unnamed update and returns the original path bytes.
+
+The split writer and untracked-cache builder share `mark`. They visit positions
+in ascending order: the vector must not extend past the word being marked,
+since resizing a longer vector would truncate it. Given that bound, the harness
+proves the bit is set and every other position keeps its previous value,
+including positions in a zero-filled gap and beyond the vector. It composes a
+mark with selection: deletion preserves any other slot's decision, and marking
+either bitmap at a position already marked in the other makes selection fail.
+Controls change word and bit indexing, growth and write semantics, individual
+decisions and path inheritance.
+
+The caller supplies the original position, decoded bitmaps and the next update.
+Cursor advancement, population counts, path ordering, addition merging and
+monotone writer traversal are not proved. A v4 expansion test exercises deletion
+and re-addition immediately before replacements at slots 63 and 64.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

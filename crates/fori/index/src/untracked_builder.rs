@@ -1,4 +1,4 @@
-use crate::{StatData, UntrackedDir, UntrackedHeader, bitmap, decode::bad, encode::varint};
+use crate::{StatData, UntrackedDir, UntrackedHeader, bitmap, bitmap::mark, decode::bad, encode::varint};
 use fori_core::{HashKind, Result};
 use std::marker::PhantomData;
 
@@ -7,11 +7,7 @@ fn stat(out: &mut Vec<u8>, s: StatData) {
         out.extend_from_slice(&n.to_be_bytes());
     }
 }
-fn mark(bits: &mut Vec<u64>, n: usize) -> Result<()> {
-    bits.resize(n / 64 + 1, 0);
-    *bits.last_mut().ok_or_else(bad)? |= 1u64 << (n % 64);
-    Ok(())
-}
+
 /// Serialize directories in preorder. Each push consumes its input bytes
 /// immediately, so even a scanner with just one reusable scratch page can write.
 pub struct UntrackedBuilder<H: HashKind> {

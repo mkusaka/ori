@@ -1,4 +1,4 @@
-use crate::{Entry, Index, bitmap, decode::bad, encode};
+use crate::{Entry, Index, bitmap, bitmap::mark, decode::bad, encode};
 use fori_core::{Error, HashKind, Result};
 
 /// A new base must be installed under its checksum before publishing the delta.
@@ -16,13 +16,6 @@ struct Changes {
     count: u32,
     added: u32,
     previous: Vec<u8>,
-}
-
-fn mark(words: &mut Vec<u64>, pos: usize) -> Result<()> {
-    let word = pos / 64;
-    words.resize(word + 1, 0);
-    *words.last_mut().ok_or_else(bad)? |= 1 << (pos % 64);
-    Ok(())
 }
 
 impl Changes {
