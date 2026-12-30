@@ -8,6 +8,7 @@ mod expand;
 mod frame;
 pub(super) mod marker;
 pub(super) mod slot;
+mod stream;
 pub(super) use slot::set;
 
 fn long(data: &mut &[u8]) -> Result<u64> {
@@ -28,26 +29,17 @@ pub(super) fn mark(words: &mut Vec<u64>, pos: usize) -> Result<()> {
 
 // Match Git's ewah_set stream: runs of zero or full words followed by
 // literal words. The last field points to the final run marker.
-pub(super) fn write(out: &mut Vec<u8>, mut words: &[u64]) -> Result<()> {
-    let bits = match words.last() {
-        Some(last) => {
-            words.len().checked_mul(64).and_then(|n| n.checked_sub(last.leading_zeros() as usize)).ok_or_else(bad)?
-        }
-        None => 0,
-    };
-    out.extend_from_slice(&u32::try_from(bits).map_err(|_| bad())?.to_be_bytes());
+pub(super) fn write(out: &mut Vec<u8>, words: &[u64]) -> Result<()> {
+    let mut words = stream::trim(words);
+    let bits = stream::length(words).ok_or_else(bad)?;
+    out.extend_from_slice(&bits.to_be_bytes());
     let size = out.len();
     out.extend_from_slice(&[0; 4]);
     let start = out.len();
     loop {
         let marker = (out.len() - start) / 8;
-        let fill = words.first().copied().unwrap_or_default();
-        let run = if fill == 0 || fill == u64::MAX { words.iter().take_while(|&&w| w == fill).count() } else { 0 };
-        words = words.get(run..).ok_or_else(bad)?;
-        let n = words.iter().take_while(|&&w| w != 0 && w != u64::MAX).count();
-        let control = marker::pack(run, n, fill == u64::MAX);
+        let (control, literal, tail) = stream::next(words).ok_or_else(bad)?;
         out.extend_from_slice(&control.to_be_bytes());
-        let (literal, tail) = words.split_at_checked(n).ok_or_else(bad)?;
         for w in literal {
             out.extend_from_slice(&w.to_be_bytes());
         }
@@ -222,6 +214,29 @@ mod tests {
         assert!(marker::decode(control, 1, 3, &input).is_none());
         assert!(marker::decode(control, usize::MAX - 2, usize::MAX, &input).is_none());
         assert_eq!(marker::decode(control, 1, 4, &input), Some((3, u64::MAX, &input[..8], &input[8..])));
+    }
+
+    #[test]
+    fn bitmap_writer_omits_clean_tails_without_dropping_internal_zero_runs() -> Result<()> {
+        for (words, kept, bits) in [
+            (&[0, 0, 0, 0, 0, 0], 0, 0u32),
+            (&[1, 0, 0, 0, 0, 0], 1, 1),
+            (&[0, u64::MAX, 0, 0, 0, 0], 2, 128),
+            (&[u64::MAX, 0, 0, 7, 0, 0], 4, 195),
+            (&[0, 7, u64::MAX, u64::MAX, 1 << 63, 0], 5, 320),
+        ] {
+            let mut bytes = Vec::new();
+            write(&mut bytes, words)?;
+            let mut canonical = Vec::new();
+            write(&mut canonical, &words[..kept])?;
+            assert_eq!(bytes, canonical);
+            assert_eq!(bytes[..4], bits.to_be_bytes());
+            bytes.extend_from_slice(b"next");
+            let mut data = bytes.as_slice();
+            assert_eq!(bitmap(&mut data, bits as usize)?, words[..kept]);
+            assert_eq!(data, b"next");
+        }
+        Ok(())
     }
 
     #[test]

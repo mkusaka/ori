@@ -1520,6 +1520,28 @@ callback accepts each state, row and optional ordinal. It does not prove
 actual entry decoding, the callback's path inheritance and named addition
 loop together, the trailing additions or the encoded result.
 
+### F59 — bitmap writer length and marker groups
+
+`compat/verify/fori_stream.rs` imports `index/src/bitmap/{stream,marker,slot}.rs`.
+The split and file monitor writer trims only trailing zero words. Otherwise
+the run encoder could include more words than the declared bit length
+allows. The proof shows that trimming preserves every membership query.
+`length` accepts the trimmed slice exactly when the length fits in a `u32`.
+Using vstd's `u64::leading_zeros` specification, the harness proves that
+the length is zero for an empty set and otherwise one past the highest set
+bit. The trimmed words satisfy F19's capacity and padding check.
+
+For a slice bounded by that capacity, `next` emits a maximal run of zeros
+or ones followed by maximal literal words. An empty slice gives a zero
+marker. Both scans terminate and nonempty input strictly shrinks. With
+the correct remaining capacity, F19's `decode` accepts the marker exactly
+when all literal bytes are available; it recovers the fill, run end and
+exact byte span, leaving the following bytes untouched.
+
+This checks the length and individual group boundaries, not the complete
+serialization loop, big-endian byte conversion, allocation or backpatching
+of the encoded word count and final marker index.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
