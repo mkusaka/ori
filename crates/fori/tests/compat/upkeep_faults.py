@@ -388,15 +388,61 @@ def original_tables(repo):
     return {path: private_stamp(path) for path in (repo.dot / 'reftable').iterdir()}
 
 
-def recover(repo, tool, command, names, expected, done, *, stacks, protected):
+def file_refs(repo):
+    # A loose ref can hide a torn or stale packed row from both readers.
+    packed = repo.dot / 'packed-refs'
+    stamp = private_stamp(packed, optional=True)
+    image = None if stamp is None else (packed.stat().st_mode, stamp[-1])
+    loose = {}
+    root = repo.dot / 'refs'
+    check(stat.S_ISDIR(root.lstat().st_mode), 'invalid loose reference directory')
+    for path in root.rglob('*'):
+        if path.name.endswith('.lock') or stat.S_ISDIR(path.lstat().st_mode):
+            continue
+        loose[path.relative_to(repo.dot)] = private_stamp(path)
+    return image, loose
+
+
+def file_image(repo):
+    # Clean runs start on separate copies, so inode numbers cannot be compared.
+    packed, loose = file_refs(repo)
+    return packed, {path: stamp[-1] for path, stamp in loose.items()}
+
+
+class FilePublication:
+    """Check one pack-refs transaction: publish before pruning, never resurrect loose refs."""
+    def __init__(self, repo, completed):
+        self.packed, self.loose = file_refs(repo)
+        self.completed, self.survivors = completed
+        check(not os.path.lexists(repo.dot / 'packed-refs.new'), 'packed draft in seed')
+
+    def observe(self, repo, stage):
+        packed, loose = file_refs(repo)
+        check(packed == self.packed or packed == self.completed, 'torn or reverted packed references')
+        check(self.survivors.keys() <= loose.keys() <= self.loose.keys(), 'lost or resurrected loose reference')
+        for path, stamp in loose.items():
+            check(stamp == self.loose[path], ('changed loose reference generation', path))
+        if packed != self.completed:
+            check(loose == self.loose, 'loose reference removed before packed publication')
+        if stage is not None:
+            check(packed != self.completed and self.completed is not None and self.completed[1].startswith(stage[-1]),
+                  'invalid packed reference draft')
+        self.packed, self.loose = packed, loose
+
+    def finished(self):
+        return self.packed == self.completed and {p: s[-1] for p, s in self.loose.items()} == self.survivors
+
+
+def recover(repo, tool, command, names, expected, done, *, stacks, protected, files=None):
     pins = {}
     drafts = {}
 
     def check_state(published=None):
         check_pins(repo, pins)
         check_drafts(repo, drafts, published)
-        if staged is not None:
-            check(private_stamp(stage, optional=True) == staged, 'lost or changed staging file during retry')
+        check(private_stamp(stage, optional=True) == staged, 'lost or changed staging file during retry')
+        if files is not None:
+            files.observe(repo, staged)
         # An empty symbolic HEAD log may still display the branch's entries.
         # Compare the original bytes before a retry can conceal any damage.
         for path, contents in protected.items():
@@ -406,6 +452,9 @@ def recover(repo, tool, command, names, expected, done, *, stacks, protected):
     # The seed has no locks and the only writer group has exited. Snapshot
     # before even the first retry; a substituted lock must never be removed.
     dead = locks(repo)
+    packing = repo.dot / 'packed-refs.lock' in dead
+    if packing:
+        locked = private_stamp(repo.dot / 'packed-refs', optional=True)
     stage = repo.dot / 'packed-refs.new'
     staged = private_stamp(stage, optional=True)
     check((repo.dot / 'reftable').exists() == (stacks is not None), 'changed reference storage')
@@ -415,6 +464,9 @@ def recover(repo, tool, command, names, expected, done, *, stacks, protected):
         if residue:
             print('interrupted tables', tool.name, residue, flush=True)
     check_state()
+    if files is not None and command in (COMMANDS['gc'], COMMANDS['pack-refs']):
+        print('interrupted file refs', tool.name, 'published', files.packed == files.completed,
+              'loose', len(files.loose), 'draft bytes', len(staged[-1]) if staged else None, flush=True)
     if drafts:
         print('interrupted pack drafts', tool.name, sorted(pack_effects(repo, drafts)), flush=True)
     published = published_links(repo, drafts)
@@ -423,6 +475,9 @@ def recover(repo, tool, command, names, expected, done, *, stacks, protected):
     effects = []
     if dead:
         check(locks(repo) == dead, 'lock changed during retry')
+        if packing:
+            check(private_stamp(repo.dot / 'packed-refs', optional=True) == locked,
+                  'changed packed reference generation under lock')
         if stacks is not None:
             blocked, pending = table_inventory(repo)
             check(blocked in stacks, ('torn blocked table stack', blocked))
@@ -457,8 +512,12 @@ def recover(repo, tool, command, names, expected, done, *, stacks, protected):
     surviving = private_stamp(stage, optional=True)
     if surviving is not None:
         check(staged == surviving, 'new or changed staging file after retry')
-    if retry.returncode or result(repo) not in done or surviving is not None:
-        named = (repo.dot / 'packed-refs.lock' in dead and retry.returncode and surviving is not None
+    if files is not None:
+        files.observe(repo, surviving)
+    # A valid publication prefix is not a completed retry, even on exit zero.
+    if (retry.returncode or result(repo) not in done or surviving is not None
+            or (files is not None and not files.finished())):
+        named = (packing and retry.returncode and surviving is not None
                  and os.fsencode(stage.name) in retry.stderr)
         effects.append(('blocked-stage' if named else 'incomplete', retry.returncode))
         print('retry', retry.returncode, diagnostic(tool, retry.stderr), flush=True)
@@ -533,6 +592,7 @@ def replay(base, trace, args):
     protected = {path: private_stamp(path)[-1] for path in unchanged}
     initial = table_inventory(r, clean=True)[0] if refs == 'reftable' else None
     stacks = None
+    completed_files = None
     deadline = time.monotonic() + 480
     failures = []
     reference = {}
@@ -559,6 +619,12 @@ def replay(base, trace, args):
                 stacks = (initial, completed)
             else:
                 check(completed == stacks[-1], ('clean table stack differs from Git', completed, stacks[-1]))
+        else:
+            check(not os.path.lexists(r.dot / 'packed-refs.new'), 'packed draft after clean run')
+            if control:
+                completed_files = file_image(r)
+            else:
+                check(file_image(r) == completed_files, 'clean file references differ from Git')
         ops = {op for op, *_ in targets}
         check('unlink' in ops and (args.command == 'prune' or 'write' in ops or
               tool == GIT and args.command == 'pack-refs' and 'rename' in ops), ('missing mutation coverage', ops))
@@ -602,6 +668,7 @@ def replay(base, trace, args):
             for error in args.error or ERRORS:
                 check(time.monotonic() < deadline, 'replay budget exceeded')
                 reset()
+                files = FilePublication(r, completed_files) if completed_files is not None else None
                 rollback = not control and error != 'SIGKILL' and number in drafts
                 if rollback:
                     original = original_tables(r)
@@ -619,7 +686,8 @@ def replay(base, trace, args):
                         failures.append(('table rollback', number, error, sorted(residue)))
                     else:
                         print('PASS table rollback before retry', number, error, flush=True)
-                effects = recover(r, tool, command, names, expected, done, stacks=stacks, protected=protected)
+                effects = recover(r, tool, command, names, expected, done, stacks=stacks, protected=protected,
+                                  files=files)
                 if effects:
                     print('effects', tool.name, number, error, sorted(effects), flush=True)
                 if tool == FORI and ('pin', '.keep') in effects and error == 'SIGKILL':
