@@ -1975,7 +1975,7 @@ def descriptor_free(writer, events):
 
 def effects(opts, trial):
     import overlap
-    failures = planned = passed = 0
+    failures = planned = passed = classified = 0
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
         opts.trace_env = overlap.build_trace(base, io_errors=True)
@@ -2285,6 +2285,18 @@ def effects(opts, trial):
                                                   expiry=(baseline, expiry[site[:3]], storage[site[:3]]) if expiry else None,
                                                   clone_tracking=clone_tracking, push_phase=push_phase,
                                                   staged_close=staged.get(site[:3]), late=paired)
+                        if expiry:
+                            import gc_recovery
+                            stop = gc_recovery.stop_peer(site, full)
+                            if stop:
+                                if (code != 128 or diagnostics or not paired or paired[1] != stop[:3]
+                                        or retry_error != ('GC stopped earlier', stop)):
+                                    raise RuntimeError(('invalid GC stop verdict', site, retry_error))
+                                classified += 1
+                                late_counts['classified'] += 1
+                                print('GC stopped earlier', writer, label, site, 'Git', stop,
+                                      'status 128/0 retry 0/0 fsck clean', flush=True)
+                                continue
                         if resets and (not code or retry_error):
                             raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))
                         if staged_archive and (not code or retry_error):
@@ -2432,5 +2444,6 @@ def effects(opts, trial):
                 print(writer, 'late retry counts', dict(late_counts), flush=True)
             if retries:
                 print(writer, 'retry counts', dict(retries), flush=True)
-    print('I/O writers', len(opts.effects), 'planned', planned, 'passed', passed, 'failures', failures)
+    extra = ('classified', classified) if classified else ()
+    print('I/O writers', len(opts.effects), 'planned', planned, 'passed', passed, 'failures', failures, *extra)
     return int(bool(failures))

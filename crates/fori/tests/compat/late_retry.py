@@ -299,7 +299,7 @@ class Outcome:
     images: tuple | None = None
 
 
-def counterpart(r, algorithm, result, args, data, env, writer, *, staged=None):
+def counterpart(r, algorithm, result, args, data, env, writer, *, staged=None, gc_stop=False):
     capture = (writer in ('merge-pending', 'merge-driver', 'pull', 'commit-staged')
                or (writer == 'commit-amend' and not result.returncode))
     first, before = snapshot(r, algorithm, gc=writer == 'gc-full')
@@ -311,6 +311,8 @@ def counterpart(r, algorithm, result, args, data, env, writer, *, staged=None):
         retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
         if retry.returncode < 0:
             raise RuntimeError(('Git retry signal', retry.returncode))
+        if gc_stop and (retry.returncode or retry.stdout or retry.stderr):
+            raise RuntimeError(('unexpected Git GC retry', retry.returncode, retry.stdout[:160], retry.stderr[:160]))
         if writer == 'commit-staged':
             staged_refusal(retry)
             staged_unchanged(r.root, staged)

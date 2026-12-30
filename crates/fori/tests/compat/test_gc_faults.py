@@ -562,6 +562,93 @@ class Expiry(unittest.TestCase):
                     recovery.next_gc(repo, 'gc --quiet', b'', self.once, 'sha1', source, gc.physical(source))
             repo.run.assert_not_called()
 
+    def test_only_the_36_one_shot_gc_stops_have_a_class(self):
+        import gc_recovery as recovery
+        import io_delta
+        pairs = {}
+        for n, name, git_n, git_name in io_delta.gc_stops():
+            for error in (errno.ENOSPC, errno.EIO):
+                site = 'write', n, '.git/'+name, error
+                peer = 'write', git_n, '.git/'+git_name, error
+                self.assertEqual(recovery.stop_peer(site, False), peer)
+                pairs[site] = peer
+                self.assertIsNone(recovery.stop_peer(site, True))
+                self.assertIsNone(recovery.stop_peer(('close', *site[1:]), False))
+                self.assertIsNone(recovery.stop_peer((*site[:3], errno.EACCES), False))
+                with self.assertRaisesRegex(AssertionError, 'wrong GC stop path'):
+                    recovery.stop_peer(('write', n, 'other', error), False)
+        self.assertEqual(len(pairs), 36)
+        self.assertEqual(len(set(pairs.values())), 20)
+        for n in [*range(1, 8), *range(24, 29), 31, 32]:
+            self.assertIsNone(recovery.stop_peer(('write', n, gc.TMP, errno.ENOSPC), False))
+
+    def test_class_requires_both_clients_exact_states_before_and_after_retry(self):
+        from dataclasses import replace
+        import gc_recovery as recovery
+        from late_retry import Outcome, State
+        logs = [name+b'@{0}:original' for name in tables.LOGS]
+        files = {'loose objects': [], 'installed pack': ('verified',), 'objects': {b'one': b'blob'}}
+        files.update({'repo/.git/'+name: (420, name.encode()) for name in gc.ADS})
+        loose = {'objects': files['objects'], 'loose objects': [('one', 0o100444)]}
+        initial = State({}, tables.members(self.initial), b'\n'.join(logs), loose)
+        reference = State({}, tables.members(self.clean), b'', files)
+        phase = 'append', gc.BASE+((5, 5),)
+        site = 'write', 8, gc.TMP, errno.ENOSPC
+        peer = recovery.stop_peer(site, False)
+        # Git skips keep-tip and expires main. Native stops with both still
+        # live; the symbolic HEAD view therefore still follows main.
+        first = State({}, tables.members(self.once), initial.logs, loose)
+        _, native_end = tables.gc(self.clean, phase[1])
+        native = Outcome(128, first, first, 0, replace(reference, layers=tables.assemble(self.clean, native_end)))
+        git_start, git_end = tables.gc(self.clean, gc.BASE+((5, 6),), skipped=tables.LOGS[1])
+        other = replace(reference, layers=tables.assemble(self.clean, git_start), logs=logs[1])
+        git = Outcome(0, other, other, 0, replace(reference, layers=tables.assemble(self.clean, git_end)))
+
+        def verify(left=native, right=git, expected=phase, match=peer, full=False):
+            recovery.check_early_stop(self.clean, reference, initial, expected, left, right, site, match, full)
+
+        verify()
+        with self.assertRaisesRegex(AssertionError, 'counterpart'):
+            verify(full=True)
+        for wrong in (None, (*peer[:3], errno.EIO), ('write', 6, *peer[2:])):
+            with self.assertRaisesRegex(AssertionError, 'counterpart'):
+                verify(match=wrong)
+        with self.assertRaisesRegex(AssertionError, 'phase'):
+            verify(expected=('append', gc.BASE+((5, 6),)))
+        for client in ('left', 'right'):
+            outcome = native if client == 'left' else git
+            for field in ('status', 'retry_status'):
+                with self.assertRaisesRegex(AssertionError, 'statuses'):
+                    verify(**{client: replace(outcome, **{field: 1})})
+            for stage in ('first', 'maintenance', 'retry'):
+                current = getattr(outcome, stage)
+                for field, value in [('layers', {}), ('refs', {b'other': b'ref'}), ('logs', b'changed'),
+                                     ('outputs', current.outputs | {'objects': {}})]:
+                    damaged = replace(current, **{field: value})
+                    with self.subTest(client=client, stage=stage, field=field), self.assertRaisesRegex(
+                            AssertionError, 'wrong GC stop state'):
+                        verify(**{client: replace(outcome, **{stage: damaged})})
+
+        for n, target in ((29, '.git/info/tmp'), (30, '.git/objects/info/tmp')):
+            cut = 'write', n, target, errno.EIO
+            expected = 'objects', gc.BASE+((5, 7),)
+            _, layers = tables.gc(self.clean, expected[1])
+            end = replace(reference, layers=tables.assemble(self.clean, layers))
+            git_files = files.copy()
+            del git_files['repo/.git/'+recovery.SERVER[n]]
+            partial = files.copy()
+            for name in gc.ADS[n-29:]:
+                del partial['repo/.git/'+name]
+            one = replace(reference, outputs=partial)
+            two = replace(reference, outputs=git_files)
+            left = Outcome(128, one, one, 0, end)
+            right = Outcome(0, two, two, 0, end)
+            args = cut, recovery.stop_peer(cut, False), False
+            recovery.check_early_stop(self.clean, reference, initial, expected, left, right, *args)
+            with self.assertRaisesRegex(AssertionError, 'wrong GC stop state'):
+                recovery.check_early_stop(self.clean, reference, initial, expected, left,
+                                          replace(right, first=reference), *args)
+
     def test_supplement_never_replaces_ordinary_verdicts(self):
         import faults
         opts = SimpleNamespace(upstream='git', fori='candidate', effects=['gc-full'], io_errors=True,

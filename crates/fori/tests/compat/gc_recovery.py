@@ -190,25 +190,97 @@ def check_layers(clean, physical, expected, stage):
           ('wrong Git input layers', stage, expiry.ranges(physical), [layer['range'] for layer in expected]))
 
 
-def git_outputs(proc, site, outputs, actual):
-    fields, mode, result = outputs
-    expected = fields.copy()
+def git_diagnostic(proc, site):
     if site[1] in (23, 25):
         target = SERVER[29 if site[1] == 23 else 30]
         check(site[2] == '.git/'+target+'_#', ('wrong Git server site', site))
         message = f'error: unable to update .git/{target}: {os.strerror(site[3])}'.encode()
-        if site[1] == 23:
-            del expected['repo/.git/info/refs']
-        else:
-            mode = None
     else:
         message = b'error: failed to run reflog'
     check(proc.returncode == 0 and not proc.stdout and proc.stderr == message+b'\n',
           ('unexpected Git GC diagnostic', site, proc.returncode, proc.stderr[:200]))
+
+
+def git_outputs(proc, site, outputs, actual):
+    git_diagnostic(proc, site)
+    fields, mode, result = outputs
+    expected = fields.copy()
+    if site[1] == 23:
+        del expected['repo/.git/info/refs']
+    elif site[1] == 25:
+        mode = None
     if actual[:2] != (expected, mode) or actual[2][:4] != result[:4]:
         changed = sorted(k for k in expected.keys() | actual[0].keys() if expected.get(k) != actual[0].get(k))
         raise AssertionError(('wrong Git GC output', site, changed, 'pack mode', actual[1], mode,
                               'membership differs', actual[2][:4] != result[:4]))
+
+
+def stop_peer(site, full):
+    # A persistent fault also hits later Git writes. It is never an early stop.
+    op, n, path, error = site
+    if full or op != 'write' or error not in (errno.EIO, errno.ENOSPC):
+        return None
+    if 8 <= n <= 23:
+        group, offset = divmod(n-8, 4)
+        lo, hi = ((6, 6), (5, 6), (7, 7), (5, 7))[group]
+        expected = gc_faults.LOCK if offset else gc_faults.TMP
+        ordinal = 5 + 3*group + (2 if offset else 0)
+        target = gc_faults.LOCK if offset else gc_faults.table((lo, hi)).replace('#.ref', '#.temp')
+    elif n in SERVER:
+        expected = '.git/info/tmp' if n == 29 else '.git/objects/info/tmp'
+        ordinal = 23 if n == 29 else 25
+        target = '.git/'+SERVER[n]+'_#'
+    else:
+        return None
+    check(path == expected, ('wrong GC stop path', site))
+    return 'write', ordinal, target, error
+
+
+def check_early_stop(clean, reference, initial, phase, native, git, site, peer, full):
+    # Neither a successful retry nor matching final objects prove the interrupted
+    # states. Check both clients against their own predicted expiry sequences.
+    check(peer is not None and stop_peer(site, full) == peer, ('wrong GC stop counterpart', site, peer))
+    check((native.status, git.status, native.retry_status, git.retry_status) == (128, 0, 0, 0),
+          ('wrong GC stop statuses', site))
+    check(reference.refs == clean['references'] and reference.layers == retry_tables.members(clean)
+          and not reference.logs and reference.outputs and 'installed pack' in reference.outputs,
+          'wrong clean GC reference')
+    check(initial.refs == reference.refs and initial.layers == retry_tables.assemble(clean, retry_tables.parts(clean)[:1])
+          and initial.outputs and initial.outputs.get('loose objects') and 'installed pack' not in initial.outputs
+          and {row.partition(b'@{')[0] for row in initial.logs.splitlines()} == set(retry_tables.LOGS),
+          'wrong GC stop input')
+    # The clean trace fixes the exact prefix at each write, including split
+    # layers whose last update number alone would also fit a compacted list.
+    prefixes = [('append', ((5, 5),)), ('compact', ((5, 5), (6, 6))),
+                ('append', ((5, 6),)), ('compact', ((5, 6), (7, 7))), ('objects', ((5, 7),))]
+    action, suffix = prefixes[4 if site[1] in SERVER else (site[1]-8)//4]
+    ranges = gc_faults.BASE + suffix
+    check(phase == (action, ranges), ('wrong GC stop phase', site, phase))
+    end = ranges[-1][1]
+    stopped, retried = retry_tables.gc(clean, ranges)
+    repaired, _ = retry_tables.gc(clean, gc_faults.BASE + ((5, end),))
+    other = git_layers(clean, phase)
+    # Only an append error leaves the skipped log live on Git. Native GC
+    # stops at the first error and cannot expire any subsequent log.
+    expired = retry_tables.LOGS[:end-4]
+    git_expired = list(retry_tables.LOGS)
+    if action == 'append':
+        del git_expired[end-4]
+    git_files = reference.outputs.copy()
+    if site[1] in SERVER:
+        del git_files['repo/.git/'+SERVER[site[1]]]
+        files = reference.outputs.copy()
+        for name in gc_faults.ADS[site[1]-29:]:
+            del files['repo/.git/'+name]
+    else:
+        files = initial.outputs
+    for outcome, layers, removed, outputs in ((native, (stopped, repaired, retried), expired, files),
+                                               (git, other, git_expired, git_files)):
+        visible = expiry.visible_before_retry(initial.logs+b'\n', [(name, None) for name in removed]).rstrip(b'\n')
+        for i, state in enumerate((outcome.first, outcome.maintenance, outcome.retry)):
+            expected = late_retry.State(reference.refs, retry_tables.assemble(clean, layers[i]),
+                                        b'' if i == 2 else visible, reference.outputs if i == 2 else outputs)
+            check(state == expected, ('wrong GC stop state', site, 'Git' if outcome is git else 'native', i))
 
 
 @contextmanager
