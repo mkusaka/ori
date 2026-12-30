@@ -155,7 +155,7 @@ mod session;
 pub(crate) use session::{RebaseDir, after_switch, bisect_checked, reset_bisect};
 mod cleanup;
 pub(super) use cleanup::remove_checked;
-pub(crate) use cleanup::{check_journal, retire_rebase_checked};
+pub(crate) use cleanup::{check_journal, retire_rebase_checked, retire_rebase_with};
 pub(crate) mod resolution;
 mod todo;
 pub(crate) use todo::{Publication, ReplayFile, TodoFile};

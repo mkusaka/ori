@@ -16,22 +16,46 @@ use std::path::Path;
 
 // Only the plain, completed pick journal. Never retire an extra instruction,
 // reservation, stash, label, lock or draft along with this recovery.
-fn receipt(dir: &Path) -> Result<Option<Vec<Stamp>>> {
-    let files = [
-        "head-name",
-        "orig-head",
-        "onto",
-        "interactive",
-        "drop_redundant_commits",
-        "no-reschedule-failed-exec",
-        "author-script",
-        "done",
-        "end",
-        "msgnum",
-        "git-rebase-todo",
-        "git-rebase-todo.backup",
-        "rewritten-list",
-    ];
+fn receipt(dir: &Path, mails: usize) -> Result<Option<Vec<Stamp>>> {
+    let files: &[&str] = if mails != 0 {
+        &[
+            "head-name",
+            "orig-head",
+            "onto",
+            "rebasing",
+            "next",
+            "last",
+            "abort-safety",
+            "rewritten",
+            "apply-opt",
+            "keep",
+            "messageid",
+            "patch",
+            "patch-merge-index",
+            "quiet",
+            "quoted-cr",
+            "scissors",
+            "sign",
+            "threeway",
+            "utf8",
+        ]
+    } else {
+        &[
+            "head-name",
+            "orig-head",
+            "onto",
+            "interactive",
+            "drop_redundant_commits",
+            "no-reschedule-failed-exec",
+            "author-script",
+            "done",
+            "end",
+            "msgnum",
+            "git-rebase-todo",
+            "git-rebase-todo.backup",
+            "rewritten-list",
+        ]
+    };
     if !dir.symlink_metadata().map_err(|e| Error::io("stat", dir, e))?.is_dir() {
         return Ok(None);
     }
@@ -40,9 +64,21 @@ fn receipt(dir: &Path) -> Result<Option<Vec<Stamp>>> {
         let Some(stamp) = Stamp::get(&dir.join(name))? else { return Ok(None) };
         stamps.push(stamp);
     }
+    for n in 1..=mails {
+        let Some(stamp) = Stamp::get(&dir.join(format!("{n:04}")))? else { return Ok(None) };
+        stamps.push(stamp);
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| Error::io("read", dir, e))?;
     for entry in entries {
         let name = entry.map_err(|e| Error::io("read", dir, e))?.file_name();
+        let bytes = name.as_encoded_bytes();
+        if mails != 0
+            && bytes.len() == 4
+            && bytes.iter().all(u8::is_ascii_digit)
+            && (1..=mails).contains(&revision::number(bytes)?)
+        {
+            continue;
+        }
         if !files.iter().any(|&key| name == key) {
             return Ok(None);
         }
@@ -60,18 +96,32 @@ fn completed<H: HashKind>(
     tip: Id<H>,
 ) -> Result<bool> {
     let required = |name| read(dir, name)?.ok_or_else(|| Error::invalid("missing rebase receipt"));
-    let done = required("done")?;
+    let apply = dir.ends_with("rebase-apply");
+    let rewritten = required(if apply { "rewritten" } else { "rewritten-list" })?;
+    let picks = if apply { None } else { Some(required("done")?) };
+    let done = picks.as_deref().unwrap_or(&rewritten);
     let count = done.split_inclusive(|&b| b == b'\n').count();
     let end = format!("{count}\n");
     if count == 0
         || !done.ends_with(b"\n")
-        || !required("git-rebase-todo")?.is_empty()
-        || !required("git-rebase-todo.backup")?.starts_with(&done)
-        || required("end")? != end.as_bytes()
-        || required("msgnum")? != end.as_bytes()
         || required("head-name")?.trim_ascii_end() != branch.as_bytes()
         || required("orig-head")?.trim_ascii_end() != original.hex().as_bytes()
         || required("onto")?.trim_ascii_end() != onto.hex().as_bytes()
+    {
+        return Ok(false);
+    }
+    if apply {
+        if required("last")? != end.as_bytes()
+            || required("next")? != format!("{}\n", count + 1).as_bytes()
+            || required("abort-safety")? != format!("{tip}\n").as_bytes()
+            || !required("rebasing")?.is_empty()
+        {
+            return Ok(false);
+        }
+    } else if !required("git-rebase-todo")?.is_empty()
+        || !required("git-rebase-todo.backup")?.starts_with(done)
+        || required("end")? != end.as_bytes()
+        || required("msgnum")? != end.as_bytes()
     {
         return Ok(false);
     }
@@ -83,13 +133,11 @@ fn completed<H: HashKind>(
     }
     let head = refs.reflog(RefName::new(b"HEAD")?)?;
     let mut entries = head.checked_entries().rev();
-    let rewritten = required("rewritten-list")?;
     let mut rows = rewritten.split_inclusive(|&b| b == b'\n').rev().peekable();
     let mut next = tip;
     for (i, line) in done.split_inclusive(|&b| b == b'\n').rev().enumerate() {
-        let Some(source) =
-            line.strip_prefix(b"pick ").and_then(|s| s.split(|&b| b == b' ').next()).and_then(Id::<H>::from_hex)
-        else {
+        let source = if apply { Some(line) } else { line.strip_prefix(b"pick ") };
+        let Some(source) = source.and_then(|s| s.split(|&b| b == b' ').next()).and_then(Id::<H>::from_hex) else {
             return Ok(false);
         };
         let Some(entry) = entries.next().transpose()? else { return Ok(false) };
@@ -115,7 +163,7 @@ fn completed<H: HashKind>(
         let row = format!("{source} {next}\n");
         if rows.peek().copied() == Some(row.as_bytes()) {
             rows.next();
-        } else if i != 0 {
+        } else if apply || i != 0 {
             return Ok(false);
         }
         next = entry.old;
@@ -128,20 +176,130 @@ fn completed<H: HashKind>(
         && start.message.starts_with(b"rebase (start): checkout "))
 }
 
+// A later clean mail can leave the earlier fallback's AUTO_MERGE in place.
+// Identify that patch in the series and recompute its conflict without drivers.
+fn mail_conflict<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    dir: &Path,
+    count: usize,
+    onto: Id<H>,
+) -> Result<Option<Id<H>>> {
+    let mut budget = crate::bounded::Budget::new(128 << 20);
+    let (labels, _) = budget.regular_file(&ctx.repo.layout.git_dir.join("MERGE_LABELS"))?;
+    let Some(title) = labels.strip_prefix(b"constructed fake ancestor\nHEAD\n").and_then(|s| s.strip_suffix(b"\n"))
+    else {
+        return Ok(None);
+    };
+    let (rewritten, _) = budget.regular_file(&dir.join("rewritten"))?;
+    let mut previous = onto;
+    let mut prior_source = None;
+    let mut candidate = None;
+    let mut raw = Vec::new();
+    let mut rows = rewritten.split_inclusive(|&b| b == b'\n');
+    for n in 1..=count {
+        let (mail, _) = budget.regular_file(&dir.join(format!("{n:04}")))?;
+        let source = super::apply::envelope::<H>(&mail)?;
+        if n == count {
+            let (patch, _) = budget.regular_file(&dir.join("patch"))?;
+            let start: usize = mail
+                .split_inclusive(|&b| b == b'\n')
+                .take_while(|line| !line.starts_with(b"diff --git "))
+                .map(<[u8]>::len)
+                .sum();
+            if patch.is_empty()
+                || !mail[start..]
+                    .strip_prefix(patch.as_slice())
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(b"-- \n"))
+            {
+                return Ok(None);
+            }
+        }
+        let Some(row) = rows.next() else { return Ok(None) };
+        let Some(id) = row
+            .strip_prefix(source.hex().as_bytes())
+            .and_then(|r| r.strip_prefix(b" "))
+            .and_then(|r| r.strip_suffix(b"\n"))
+            .and_then(Id::<H>::from_hex)
+        else {
+            return Ok(None);
+        };
+        if objects.read(&source, &mut raw)? != fori_core::ObjectKind::Commit {
+            return Ok(None);
+        }
+        let commit = Commit::<H>::parse(&raw)?;
+        let Some(parent) = plan::parent(None, &commit)? else { return Ok(None) };
+        if prior_source.is_some_and(|prior| prior != parent) {
+            return Ok(None);
+        }
+        prior_source = Some(source);
+        if message::subject(commit.message()) == title {
+            if candidate.is_some() {
+                return Ok(None);
+            }
+            candidate = Some((parent, previous, commit.tree));
+        }
+        if objects.read(&id, &mut raw)? != fori_core::ObjectKind::Commit
+            || !Commit::<H>::parse(&raw)?.parents().eq([previous])
+        {
+            return Ok(None);
+        }
+        previous = id;
+    }
+    let Some((parent, before, theirs)) = candidate else { return Ok(None) };
+    if rows.next().is_some() {
+        return Ok(None);
+    }
+    let base = revision::tree(objects, parent, &mut raw)?;
+    let ours = revision::tree(objects, before, &mut raw)?;
+    let attrs = fori_index::Image::empty();
+    let mut replay = merge::replay_trees(&ctx.repo, objects, &attrs, ours)?;
+    let options = fori_diff::merge::Options {
+        labels: [b"constructed fake ancestor", b"HEAD", title],
+        ..merge::settings(&ctx.repo.config)?
+    };
+    let merged = replay([base, ours, theirs], &options, &Default::default())?;
+    let Some((path, [_, Some(_), Some(incoming)])) = merged.plan.conflicts.first_key_value() else { return Ok(None) };
+    let (index, _) = budget.regular_file(&dir.join("patch-merge-index"))?;
+    let image = fori_index::Image::<H>::open_for_diff(index)?;
+    let mut slots = image.slots();
+    let Some(slot) = slots.next() else { return Ok(None) };
+    let entry = image.entry(slot)?;
+    if merged.plan.conflicts.len() != 1
+        || slots.next().is_some()
+        || entry.stage != 0
+        || entry.path != path.as_slice()
+        || entry.id != incoming.id
+        || entry.mode != incoming.mode
+    {
+        return Ok(None);
+    }
+    Ok(Some(merged.root))
+}
+
 pub(super) fn published<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     store: &dyn RefStore<H>,
+    dir: &Path,
     name: &[u8],
-    original: Id<H>,
-    onto: Id<H>,
+    (original, onto): (Id<H>, Id<H>),
     tip: Id<H>,
 ) -> Result<bool> {
     let git = &ctx.repo.layout.git_dir;
-    let dir = git.join("rebase-merge");
+    let mails = if dir.ends_with("rebase-apply") {
+        let Some(last) = read(dir, "last")? else { return Ok(false) };
+        let n = revision::number(last.trim_ascii())?;
+        if !(1..=9999).contains(&n) {
+            return Ok(false);
+        }
+        n
+    } else {
+        0
+    };
     let branch = RefName::new(name)?;
-    let Some(stamps) = receipt(&dir)? else { return Ok(false) };
-    let complete = || completed(&dir, objects, store, branch, original, onto, tip);
+    let Some(stamps) = receipt(dir, mails)? else { return Ok(false) };
+    let complete = || completed(dir, objects, store, branch, original, onto, tip);
     if !complete()? {
         return Ok(false);
     }
@@ -157,9 +315,17 @@ pub(super) fn published<H: HashKind>(
         }
     };
     let pick = direct(b"CHERRY_PICK_HEAD")?;
-    if pick.is_some_and(|id| id != original) {
+    if pick.is_some_and(|id| mails != 0 || id != original) {
         return Ok(false);
     }
+    let labels = git.join("MERGE_LABELS");
+    let (auto, marker) = if mails != 0 {
+        let Some(stamp) = Stamp::get(&labels)? else { return Ok(false) };
+        let Some(auto) = mail_conflict(ctx, objects, dir, mails, onto)? else { return Ok(false) };
+        (auto, Some(stamp))
+    } else {
+        (tree, None)
+    };
     let check = || {
         for file in [
             "MERGE_HEAD",
@@ -169,13 +335,13 @@ pub(super) fn published<H: HashKind>(
             "MERGE_RR",
             "BISECT_LOG",
             "sequencer",
-            "rebase-apply",
+            if mails == 0 { "rebase-apply" } else { "rebase-merge" },
         ] {
             if Stamp::get(&git.join(file))?.is_some() {
                 return Err(Error::invalid("another operation during rebase rollback"));
             }
         }
-        if receipt(&dir)?.as_ref() != Some(&stamps)
+        if receipt(dir, mails)?.as_ref() != Some(&stamps)
             || crate::worktree::registrations(ctx)?.iter().any(|wt| wt.dir != *git)
             || direct(b"ORIG_HEAD")? != Some(original)
             || direct(b"REBASE_HEAD")?.is_some()
@@ -188,7 +354,8 @@ pub(super) fn published<H: HashKind>(
     let detached = || {
         check()?;
         super::check_checkout(store, b"HEAD", tip)?;
-        if direct(b"AUTO_MERGE")? != Some(tree)
+        if direct(b"AUTO_MERGE")? != Some(auto)
+            || (mails != 0 && Stamp::get(&labels)? != marker)
             || direct(b"CHERRY_PICK_HEAD")? != pick
             || direct(name)? != Some(tip)
             || !complete()?
@@ -242,15 +409,42 @@ pub(super) fn published<H: HashKind>(
         eprintln!("hint: Check the index and branch before retrying; the rebased tip was {tip} and the original was {original}.");
     })?;
     super::move_checkout(ctx, store, (b"HEAD", tip), Some(branch), original, &log)?;
-    for (key, id) in [(b"CHERRY_PICK_HEAD".as_slice(), pick), (b"AUTO_MERGE", Some(tree))] {
-        if let Some(id) = id {
-            check()?;
-            super::check_checkout(store, name, original)?;
-            super::update(ctx, store, key, Expected::Direct(id), Change::Delete, b"")?;
+    let restored = || {
+        check()?;
+        super::check_checkout(store, name, original)
+    };
+    if let Some(stamp) = marker {
+        // Check both the locked labels and the prepared AUTO_MERGE deletion.
+        let verify = || {
+            restored()?;
+            if direct(b"AUTO_MERGE")? != Some(auto) || direct(b"CHERRY_PICK_HEAD")?.is_some() {
+                return Err(Error::invalid("apply conflict changed during rollback"));
+            }
+            Ok(())
+        };
+        state::finish_merge_checked(
+            ctx,
+            store,
+            || {
+                verify()?;
+                if !stamp.matches(&labels) {
+                    return Err(Error::invalid("apply labels changed"));
+                }
+                Ok(())
+            },
+            verify,
+        )?;
+        if direct(b"AUTO_MERGE")?.is_some() || Stamp::get(&labels)?.is_some() {
+            return Err(Error::invalid("apply conflict cleanup incomplete"));
+        }
+    } else {
+        for (key, id) in [(b"CHERRY_PICK_HEAD".as_slice(), pick), (b"AUTO_MERGE", Some(tree))] {
+            if let Some(id) = id {
+                restored()?;
+                super::update(ctx, store, key, Expected::Direct(id), Change::Delete, b"")?;
+            }
         }
     }
-    check()?;
-    super::check_checkout(store, name, original)?;
-    state::retire_rebase_checked::<H>(&dir, None)?;
+    state::retire_rebase_with::<H>(dir, None, restored)?;
     Ok(true)
 }

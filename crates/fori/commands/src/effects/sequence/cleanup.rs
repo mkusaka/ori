@@ -120,7 +120,18 @@ pub(super) fn retire(dir: &Path, allowed: Option<&[&str]>) -> Result<()> {
 }
 
 pub(crate) fn retire_rebase_checked<H: HashKind>(dir: &Path, saved: Option<Id<H>>) -> Result<()> {
-    inspect(dir, None)?.with_autostash(saved).retire()
+    retire_rebase_with(dir, saved, || Ok(()))
+}
+
+pub(crate) fn retire_rebase_with<H: HashKind>(
+    dir: &Path,
+    saved: Option<Id<H>>,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // Pin the inventory first so retirement cannot adopt edits made after verification.
+    let journal = inspect(dir, None)?.with_autostash(saved);
+    verify()?;
+    journal.retire()
 }
 
 enum Receipt {
@@ -407,6 +418,13 @@ fn preserve_edited_journal() -> std::result::Result<(), Box<dyn std::error::Erro
     let private = root.join("private");
     fs::create_dir(&dir)?;
     fs::write(dir.join("todo"), b"pick")?;
+    let result = retire_rebase_with::<fori_core::Sha1>(&dir, None, || {
+        fs::write(dir.join("draft"), b"peer").map_err(|e| Error::io("edit", &dir, e))
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(dir.join("draft"))?, b"peer");
+    assert_eq!(fs::read(dir.join("todo"))?, b"pick");
+    fs::remove_file(dir.join("draft"))?;
     let result = retire_to(
         inspect(&dir, None)?,
         &private,
