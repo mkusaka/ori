@@ -18,6 +18,11 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     execute(&ctx.config, &ctx.cwd, ctx.out, args)
 }
 
+// Git connect.c:check_ref with REF_NORMAL checks the suffix, not the full name.
+fn normal_ref(name: &[u8]) -> bool {
+    name.strip_prefix(b"refs/").is_some_and(|suffix| fori_refs::RefName::new(suffix).is_ok())
+}
+
 fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
     let (url, named) = match args {
         [url] => (url, false),
@@ -41,7 +46,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     transfer::check_url(config, url)?;
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
-    let mut refs = None;
+    let mut refs: Option<(bool, fori_net::session::HttpRefs)> = None;
     let mut object_format = false;
     loop {
         line.clear();
@@ -66,19 +71,31 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
         } else if named
             && matches!(
                 line.as_slice(),
-                b"list" | b"stateless-connect git-upload-archive" | b"stateless-connect git-upload-pack"
+                b"list"
+                    | b"list for-push"
+                    | b"stateless-connect git-upload-archive"
+                    | b"stateless-connect git-upload-pack"
             )
         {
             let version = transfer::version(config)?;
-            let list = line == b"list";
-            if refs.is_none() && (list || !matches!(version, fori_net::process::Version::V2)) {
-                refs = Some(
-                    transfer::http::authenticated(config, cwd, url)?
-                        .list_refs(cwd, &transfer::anonymize(url), version)
-                        .map_err(transfer::transport_error)?,
-                );
+            let push = line == b"list for-push";
+            let list = push || line == b"list";
+            // Only the last service is cached. Never reuse receiver refs for upload negotiation.
+            if refs.as_ref().is_some_and(|(previous, _)| *previous != push) {
+                refs = None;
             }
-            let listing = refs.get_or_insert_default();
+            if refs.is_none() && (list || !matches!(version, fori_net::process::Version::V2)) {
+                let settings = transfer::http::authenticated(config, cwd, url)?;
+                let target = transfer::anonymize(url);
+                let discovered = if push {
+                    settings.list_for_push(cwd, &target, version, normal_ref)
+                } else {
+                    settings.list_refs(cwd, &target, version)
+                }
+                .map_err(transfer::transport_error)?;
+                refs = Some((push, discovered));
+            }
+            let (_, listing) = refs.get_or_insert_default();
             if list {
                 listing.write(out, object_format).map_err(output_error)?;
             } else {

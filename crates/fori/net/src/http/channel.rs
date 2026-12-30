@@ -40,6 +40,13 @@ pub struct HttpRefs {
     lines: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ListingStage {
+    First,
+    Refs,
+    Shallow,
+}
+
 impl HttpRefs {
     pub fn write(&self, out: &mut dyn Write, object_format: bool) -> io::Result<()> {
         if object_format && let Some(format) = self.format {
@@ -57,17 +64,21 @@ impl HttpRefs {
         &mut self,
         line: &[u8],
         caps: &mut super::Capabilities,
-        first: bool,
-    ) -> io::Result<()> {
+        stage: ListingStage,
+        include: fn(&[u8]) -> bool,
+    ) -> io::Result<ListingStage> {
         use crate::protocol::{Advertisement, advertise};
         let (id, name, capabilities) = match advertise::<H>(line)? {
+            Advertisement::Reference { .. } if stage == ListingStage::Shallow => {
+                return Err(crate::invalid("unexpected reference after advertisement"));
+            }
             Advertisement::Reference { id, name, capabilities } => (id, name, capabilities),
-            Advertisement::Shallow(_) => return Ok(()),
+            Advertisement::Shallow(_) => return Ok(ListingStage::Shallow),
             _ => return Err(crate::invalid("unexpected version in advertisement")),
         };
         super::check_name(name)?;
         if !capabilities.is_empty() {
-            if !first {
+            if stage != ListingStage::First {
                 return Err(crate::invalid("misplaced capabilities"));
             }
             for word in capabilities.split(|&b| b == b' ') {
@@ -79,8 +90,15 @@ impl HttpRefs {
                 return Err(crate::invalid("inconsistent object format"));
             }
         }
-        if id.is_null() && name == b"capabilities^{}" {
-            return Ok(());
+        if name == b"capabilities^{}" {
+            if !id.is_null() || stage != ListingStage::First {
+                return Err(crate::invalid("unexpected capabilities sentinel"));
+            }
+            return Ok(ListingStage::Shallow);
+        }
+        // A filtered first ref still carries the format and symbolic target capabilities.
+        if !include(name) {
+            return Ok(ListingStage::Refs);
         }
         let target = caps.symrefs.get(name);
         let hex = id.hex();
@@ -96,13 +114,21 @@ impl HttpRefs {
         self.lines.push(b' ');
         self.lines.extend_from_slice(name);
         self.lines.push(b'\n');
-        Ok(())
+        Ok(ListingStage::Refs)
     }
 }
 
 // The worker has already verified the smart HTTP preamble. A legacy server
 // declines stateless-connect; malformed discovery is not a fallback signal.
-fn discovery(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<HttpRefs> {
+fn discovery(reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<HttpRefs> {
+    discover_refs(reader, out, |_| true)
+}
+
+fn discover_refs(
+    mut reader: Reader<impl Read>,
+    out: &mut dyn Write,
+    include: fn(&[u8]) -> bool,
+) -> io::Result<HttpRefs> {
     use fori_core::{Format, Sha1, Sha256};
 
     let first = reader.read_untraced()?;
@@ -136,13 +162,12 @@ fn discovery(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<H
     };
     let mut refs = HttpRefs { format: Some(format), lines: Vec::new() };
     let mut caps = super::Capabilities::default();
-    let mut first = true;
+    let mut stage = ListingStage::First;
     while let Packet::Data(line) = packet {
-        match format {
-            Format::Sha256 => refs.record::<Sha256>(line, &mut caps, first)?,
-            Format::Sha1 => refs.record::<Sha1>(line, &mut caps, first)?,
-        }
-        first = false;
+        stage = match format {
+            Format::Sha256 => refs.record::<Sha256>(line, &mut caps, stage, include)?,
+            Format::Sha1 => refs.record::<Sha1>(line, &mut caps, stage, include)?,
+        };
         packet = reader.read_untraced()?;
     }
     if packet != Packet::Flush {
@@ -234,6 +259,27 @@ impl crate::http_settings::Settings {
         let mut channel = Channel::http(cwd, url, version, false, self)?;
         let refs = discovery(Reader::new(&mut channel), &mut io::sink())?;
         channel.finish()?;
+        Ok(refs)
+    }
+
+    /// Discover receive-pack refs only. No request body or update is sent.
+    pub fn list_for_push(
+        self,
+        cwd: &Path,
+        url: &[u8],
+        version: Version,
+        include: fn(&[u8]) -> bool,
+    ) -> io::Result<HttpRefs> {
+        let version = match version {
+            Version::V2 => Version::V0,
+            other => other,
+        };
+        let mut channel = Channel::http(cwd, url, version, true, self)?;
+        let refs = discover_refs(Reader::new(&mut channel), &mut io::sink(), include)?;
+        channel.finish()?;
+        if !refs.legacy() {
+            return Err(crate::invalid("unexpected receive-pack version"));
+        }
         Ok(refs)
     }
 

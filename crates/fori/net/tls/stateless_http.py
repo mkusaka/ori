@@ -137,9 +137,20 @@ def fallback(root, git, tool, peer, url, env):
     for client in (git, tool):
         assert run(client, v2, b'option object-format true\nlist\nlist\n\n') == b'ok\n\n\n'
     print('capabilities-only list paired')
+    first = pkt(b'1'*40+b' HEAD\0multi_ack\n')
+    sentinel = pkt(b'0'*40+b' capabilities^{}\n')
+    row = pkt(b'1'*40+b' refs/heads/fixture-private\n')
+    shallow = pkt(b'shallow '+b'1'*40+b'\n')
+    for label, body in [('after-shallow', first+shallow+row), ('late-sentinel', first+sentinel),
+                        ('after-sentinel', sentinel+row), ('non-null-sentinel', pkt(b'1'*40+b' capabilities^{}\n'))]:
+        for client in (git, tool):
+            run(client, preamble+body+b'0000', b'list\n\n', bad=True)
+        if tool != git:
+            for request in requests:
+                run(tool, preamble+body+b'0000', request+b'\n', bad=True)
+        print('legacy', label, 'list refusal paired')
     if tool == git:
         return
-    first = pkt(b'1'*40+b' HEAD\0multi_ack\n')
     for label, body in [('cut', first[:-1]), ('no-flush', first), ('delimiter', first+b'0001'),
                         ('end', first+b'0002'), ('extra', first+b'00000000'),
                         ('error', pkt(b'ERR fixture-private\n')+b'0000'),
