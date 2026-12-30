@@ -147,7 +147,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         recurse: ctx.repo.config.boolean("submodule.recurse", false)?,
         ..Options::default()
     };
-    let mut file = crate::add::PathFile::default();
+    let mut input = crate::reset::PathInput::default();
     let mut incompatible = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -157,11 +157,11 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 opts.paths.extend(args.cloned());
                 break;
             }
-            b"--pathspec-from-file" if args.as_slice().is_empty() => {
-                eprintln!("error: option `pathspec-from-file' requires a value");
-                return Ok(ExitStatus::Usage);
+            _ if let Some(flag) = crate::reset::path_input(arg) => {
+                if let Some(status) = input.option(ctx, flag, &mut args)? {
+                    return Ok(status);
+                }
             }
-            flag if file.option(flag, &mut args)? => (),
             b"-p" | b"--patch" => incompatible = Some("--patch"),
             flag if checkout && let Some(option) = crate::switch::detach_option(flag) => incompatible = Some(option),
             b"--worktree" | b"-W" if !checkout => opts.work = true,
@@ -219,7 +219,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         opts.stage = 2;
     }
     // Parse the entire input before selecting the index or starting checkout.
-    if let Some(paths) = file.read(ctx, &opts.paths, incompatible)? {
+    if let Some(paths) = input.file.read(ctx, &opts.paths, incompatible)? {
         if checkout && paths.is_empty() {
             return Err(Error::unsupported("empty checkout pathspec file"));
         }
@@ -227,6 +227,8 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         opts.paths = paths;
     } else if let Some(option) = incompatible {
         return Err(Error::unsupported(option));
+    } else if checkout && opts.paths.is_empty() {
+        return Err(Error::unsupported("branch checkout without a pathspec source"));
     }
     dispatch(ctx, opts)
 }

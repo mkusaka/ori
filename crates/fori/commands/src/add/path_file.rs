@@ -43,21 +43,6 @@ impl<'a> PathFile<'a> {
         super::file_paths(ctx, self.file, self.nul, input, decoded, specs)
     }
 
-    pub(crate) fn option(&mut self, flag: &'a [u8], args: &mut std::slice::Iter<'a, OsString>) -> Result<bool> {
-        match flag {
-            b"--pathspec-file-nul" => self.nul = true,
-            b"--no-pathspec-file-nul" => self.nul = false,
-            b"--pathspec-from-file" => {
-                self.file = Some(args.next().ok_or_else(|| Error::invalid("--pathspec-from-file requires a value"))?);
-            }
-            _ if let Some(file) = flag.strip_prefix(b"--pathspec-from-file=") => {
-                self.file = Some(OsStr::from_bytes(file))
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
     pub(crate) fn read(
         self,
         ctx: &Context<'_>,

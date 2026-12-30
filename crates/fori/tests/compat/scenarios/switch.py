@@ -1488,6 +1488,77 @@ def index_refresh(r):
     yield step('checkout-index', '--ignore-skip-worktree-bits', 'a')
 
 
+def optional_paths(r, command, case):
+    names = ('a', 'b', 'sub/c', '--patch')
+    for name in names:
+        os.utime(r.write(name, b'original\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'original')
+    for name in names:
+        os.utime(r.write(name, b'staged\n'), (1577880010,) * 2)
+    r.setup('add', '.')
+    for name in names:
+        r.write(name, b'local edits\n')
+    r.write('list', b'a\n')
+    r.write('second', b'b\n')
+    r.write('sub/list', b'c\n')
+    r.write('nul', b'--patch\0b\0')
+    r.write('-p', b'a\n')
+    r.write('--', b'a\n')
+    # The literal spelling is a different list and must never supply a path.
+    for name in ('list', 'absent', 'second', 'nul'):
+        r.write(':(optional)' + name, b'sub/c\n')
+    (r.root/'dangling').symlink_to('nowhere')
+    option = '--pathspec-from-file'
+    missing = option + '=:(optional)absent'
+    first = option + '=list'
+    args = {
+        'present': [option + '=:(optional)list'],
+        'detached': [option, ':(optional)list'],
+        'explicit': [missing, '--', 'a'],
+        'previous': [first, missing],
+        'replace': [first, option, ':(optional)second'],
+        'negated': [first, '--no-pathspec-from-file'],
+        'clear': [first, option + '=', '--', 'a'],
+        'nul': ['--pathspec-fr=:(optional)nul', '--pathspec-fi'],
+        'cancel-nul': ['--pathspec-fi', '--pathspec-fr', 'list', '--no-pathspec-fi'],
+        'subdir': [option + '=:(optional)list'],
+        'stdin': [option + '=-', missing],
+        'dash': [option + '=:(optional)-'],
+        'dangling': [first, option + '=:(optional)dangling'],
+        'separator': ['--pathspec-fr', '--'],
+        'flag': ['--pathspec-fr', '-p'],
+        'ambiguous': ['--pathspec-f=list'],
+        'bad-nul': [first, '--pathspec-file-nul=yes'],
+        'bad-negative': [first, '--no-pathspec-from-file=no'],
+        'missing-value': ['--pathspec-fr'],
+        'no-source': [missing, '--pathspec-file-nul'],
+        'conflict': [first, '--no-pathspec-fr', '--', 'b'],
+    }[case]
+    if case == 'dash':
+        r.write('-', b'b\n')
+    selected = {'replace': {'b'}, 'nul': {'--patch', 'b'}, 'subdir': {'sub/c'}}.get(case, {'a'})
+    if case in ('ambiguous', 'bad-nul', 'bad-negative', 'missing-value', 'no-source', 'conflict'):
+        selected = set()
+    before = r.setup('reflog', '--format=%H', 'HEAD')
+    index = (r.root/'.git/index').read_bytes()
+    stats = {name: (r.root/name).stat() for name in names}
+    prefix = ('-C', 'sub') if case == 'subdir' else ()
+    yield step(*prefix, command, *args, data=b'a\n')
+    assert r.setup('reflog', '--format=%H', 'HEAD') == before
+    assert not (r.root/'.git/ORIG_HEAD').exists() and not (r.root/'.git/index.lock').exists()
+    if not selected:
+        assert (r.root/'.git/index').read_bytes() == index
+    for name in names:
+        path = r.root/name
+        if command == 'reset' or name not in selected:
+            assert os.path.samestat(stats[name], path.stat()) and path.read_bytes() == b'local edits\n'
+        else:
+            assert path.read_bytes() == b'staged\n'
+        expected = b'original\n' if command == 'reset' and name in selected else b'staged\n'
+        assert r.setup('show', ':' + name) == expected
+
+
 def path_file(r, command, case):
     seed(r)
     names = ('a', 'd/b', 'd/c', 'line\nbreak', '"quoted"', '--patch', 'topic')
@@ -6568,6 +6639,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{'checkout-index.stage-' + case: lambda r, case=case: index_stage_refresh(r, case)
             for case in ('base', 'all', 'stdin', 'repeat', 'prefix-digit', 'partial', 'blocked', 'missing', 'invalid')},
          'restore.paths': restore, 'restore.list-targets': restore_list_targets,
+         **{f'{cmd}.optional-list-{case}': lambda r, cmd=cmd, case=case: optional_paths(r, cmd, case)
+            for cmd in ('restore', 'checkout', 'reset')
+            for case in ('present', 'detached', 'explicit', 'previous', 'replace', 'negated', 'clear', 'nul',
+                         'cancel-nul', 'subdir', 'stdin', 'dash', 'dangling', 'separator', 'flag', 'ambiguous',
+                         'bad-nul', 'bad-negative', 'missing-value', 'no-source', 'conflict')},
          **{f'{cmd}.list-{case}': lambda r, cmd=cmd, run=run: run(r, cmd)
             for cmd in ('restore', 'checkout')
             for case, run in [('conflict', list_conflict), ('sparse', list_sparse), ('literal', list_literal_option)]},
