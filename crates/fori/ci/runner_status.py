@@ -143,10 +143,91 @@ def timing_report(path, jobs):
     return len(closed) == len(jobs)
 
 
-def inspect(paths, *, timings=False):
+def occupancy(intervals):
+    changes = Counter()
+    for start, end in intervals:
+        changes[start] += 1
+        changes[end] -= 1
+    active = 0
+    previous = None
+    for instant in sorted(changes):
+        if active:
+            yield previous, instant, active
+        active += changes[instant]
+        previous = instant
+
+
+def delay_for(placed, incoming, limit):
+    """Keep the actual overlap if it fits; otherwise reserve a peak-sized window."""
+    required, _ = peak(incoming)
+    if required > limit:
+        raise ValueError(f'one run alone exceeds {limit} machines; reduce its parallelism')
+    if peak([*placed, *incoming])[0] <= limit:
+        return 0
+    start = min(left for left, _ in incoming)
+    duration = max(right for _, right in incoming) - start
+    candidate = start
+    for left, right, used in occupancy(placed):
+        if left >= candidate + duration:
+            break
+        if used + required > limit:
+            candidate = max(candidate, right)
+    return candidate - start
+
+
+def stagger_report(batches, limit):
+    if limit <= 0 or not batches:
+        raise ValueError('expected a positive machine limit and at least one run')
+    # Actions jobs timestamps are UTC to whole seconds. Do not mix offset
+    # formats or fractional endpoints in the half-open interval sweep.
+    for jobs in batches:
+        for job in jobs:
+            for key in ('created_at', 'started_at', 'completed_at'):
+                stamp = job.get(key)
+                if not isinstance(stamp, str) or len(stamp) != 20:
+                    raise ValueError(f"{job['id']}: missing or invalid {key}")
+                datetime.strptime(stamp, '%Y-%m-%dT%H:%M:%SZ')
+    origin = min(job['created_at'] for jobs in batches for job in jobs)
+    original = []
+    placed = []
+    runs = set()
+    lines = []
+    for jobs in batches:
+        run = jobs[0]['run_id']
+        if run in runs or not jobs[0].get('head_sha') or any(
+                job.get('head_sha') != jobs[0]['head_sha'] for job in jobs):
+            raise ValueError(f'{run}: expected one snapshot per run and one head SHA')
+        runs.add(run)
+        intervals = []
+        for job in jobs:
+            if (classify(job) not in ('success', 'failed-step') or not job.get('runner_id')
+                    or any(s['started_at'] and not s['completed_at'] for s in job['steps'])
+                    or not job['created_at'] <= job['started_at'] < job['completed_at']):
+                raise ValueError(f"{job['id']}: need closed assigned jobs without interruptions")
+            intervals.append((seconds(origin, job['started_at']), seconds(origin, job['completed_at'])))
+        delay = delay_for(placed, intervals, limit)
+        original.extend(intervals)
+        placed.extend((start + delay, end + delay) for start, end in intervals)
+        finish = max(end for _, end in intervals)
+        lines.append(f"run {run} head={jobs[0]['head_sha']} starts={len(jobs)} "
+                     f"delay={delay:g}s finish={finish:g}s->{finish + delay:g}s")
+    minutes = sum(end - start for start, end in original) / 60
+    # Both sums describe the recorded schedule, not additional machine time.
+    over = [(end - start, count - limit) for start, end, count in occupancy(original) if count > limit]
+    print(f'stagger projection from {origin}, limit={limit}, input priority:')
+    print(f'observed above limit={sum(duration for duration, _ in over):g}s '
+          f'excess machine-minutes={sum(duration * n for duration, n in over)/60:.2f}')
+    for line in lines:
+        print(line)
+    print(f'starts={len(original)} minutes={minutes:.2f} peak={peak(original)[0]}->{peak(placed)[0]} '
+          f'span={max(end for _, end in original):g}s->{max(end for _, end in placed):g}s')
+
+
+def inspect(paths, *, timings=False, stagger=None):
     seen = set()
     pools = {}
     pickups = {}
+    batches = []
     review = False
     for path in paths:
         data = json.loads(path.read_text())
@@ -174,11 +255,15 @@ def inspect(paths, *, timings=False):
                 pickups[label] = max(pickup, pickups.get(label, pickup))
             if job['completed_at']:
                 pools.setdefault(label, []).append((job['started_at'], job['completed_at']))
-        if timings:
+        if timings or stagger is not None:
             jobs = [j for j in data['jobs'] if j['conclusion'] != 'skipped']
             if len({(j['run_id'], j['run_attempt']) for j in jobs}) > 1:
                 raise ValueError(f'{path}: use one run attempt per timing snapshot')
-            if not timing_report(path, jobs):
+            if stagger is not None:
+                if not jobs:
+                    raise ValueError(f'{path}: no jobs to replay')
+                batches.append(jobs)
+            if timings and not timing_report(path, jobs):
                 review = True
         if not states:
             review = True
@@ -192,12 +277,20 @@ def inspect(paths, *, timings=False):
         count, when = peak(intervals)
         duration = sum(seconds(start, end) for start, end in intervals if start < end)
         print(label, 'closed job intervals: peak', count, 'at', when, 'minutes', round(duration/60, 2))
+    if stagger is not None:
+        stagger_report(batches, stagger)
     return int(review)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timings', action='store_true', help='show job and step seconds and combined peak')
+    parser.add_argument('--stagger', type=int, metavar='LIMIT',
+                        help='model delaying whole runs in input priority order to fit LIMIT machines')
     parser.add_argument('paths', type=Path, nargs='+')
     args = parser.parse_args()
-    raise SystemExit(inspect(args.paths, timings=args.timings))
+    try:
+        result = inspect(args.paths, timings=args.timings, stagger=args.stagger)
+    except ValueError as error:
+        parser.error(str(error))
+    raise SystemExit(result)
