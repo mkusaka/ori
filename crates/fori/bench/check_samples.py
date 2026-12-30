@@ -8,6 +8,8 @@ import subprocess
 import sys
 from tempfile import TemporaryFile
 
+from client_receipt import verify
+
 
 def inventory(root, replicas, shards, results):
     expected = {
@@ -19,13 +21,18 @@ def inventory(root, replicas, shards, results):
     systems = {replica['os'] for replica in replicas}
     if systems - results.keys():
         raise ValueError('unknown sample platform')
-    found = {path.name for path in root.glob('raw-*') if path.is_dir()}
+    return collect(root, 'raw-*', expected, results)
+
+
+def collect(root, pattern, expected, results):
+    systems = set(expected.values())
+    found = {path.name for path in root.glob(pattern) if path.is_dir()}
     errors = []
     for system, result in results.items():
         required = 'success' if system in systems else 'skipped'
         if result != required:
             errors.append(f'{system}: expected {required}, got {result}')
-    panels = {system: [] for system in systems}
+    panels = {system: [] for system in results if system in systems}
     for name in sorted(expected.keys() - found):
         errors.append(f'missing: {name}')
     for name in sorted(found - expected.keys()):
@@ -46,11 +53,8 @@ def check(root, replicas, shards, results):
     print(f'{sum(map(len, panels.values()))} planned benchmark samples present')
 
 
-def join_panels(output, panels, results, errors):
-    for system in results:
-        if system not in panels:
-            continue
-        files = panels[system]
+def join_panels(output, panels, errors):
+    for system, files in panels.items():
         print(f'\n## {system}\n', file=output)
         if not files:
             print('No planned samples returned.', file=output)
@@ -66,11 +70,31 @@ def join_panels(output, panels, results, errors):
             print('Join failed. See the job log and raw samples.', file=output)
 
 
-def summarize(root, replicas, shards, results, commit, ref, download):
+def summarize(root, replicas, shards, results, commit, ref, download, run, producers):
     panels, errors = inventory(root, replicas, shards, results)
+    return report(panels, errors, commit, ref, download, run, producers)
+
+
+def report(panels, errors, commit, ref, download, run, producers, *, check_rows=None):
     with TemporaryFile(mode='w+') as tables:
         if download == 'success':
-            join_panels(tables, panels, results, errors)
+            for system, files in panels.items():
+                verified = []
+                for samples in files:
+                    try:
+                        verify(samples, run, commit, producers[system])
+                    except (KeyError, OSError, TypeError, ValueError) as error:
+                        errors.append(f'{samples.parent.name}: invalid client receipt: {error}')
+                        continue
+                    if check_rows:
+                        try:
+                            check_rows(samples, system)
+                        except (KeyError, OSError, TypeError, ValueError) as error:
+                            errors.append(f'{samples.parent.name}: invalid sample: {error}')
+                            continue
+                    verified.append(samples)
+                panels[system] = verified
+            join_panels(tables, panels, errors)
         else:
             errors.append(f'artifact download: {download}')
             print('Artifact download incomplete. No statistics calculated.', file=tables)
@@ -101,7 +125,9 @@ if __name__ == '__main__':
                   {'ubuntu-24.04-arm': os.environ['LINUX'], 'macos-26': os.environ['MACOS']})
         if parser.parse_args().summary:
             sys.exit(summarize(*inputs, os.environ['GITHUB_SHA'], os.environ['GITHUB_REF_NAME'],
-                               os.environ['DOWNLOAD']))
+                               os.environ['DOWNLOAD'], os.environ['GITHUB_RUN_ID'],
+                               {'ubuntu-24.04-arm': os.environ['LINUX_PRODUCER'],
+                                'macos-26': os.environ['MACOS_PRODUCER']}))
         check(*inputs)
     except ValueError as error:
         raise SystemExit(str(error))

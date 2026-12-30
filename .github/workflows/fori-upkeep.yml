@@ -436,21 +436,35 @@ jobs:
           echo "TMPDIR=$RUNNER_TEMP/fixtures" >> "$GITHUB_ENV"
       - shell: bash
         run: python3 "$SUITE/upkeep_bench.py" --upstream "$FORI_GIT" --fori "$FORI" --size '${{ matrix.size }}' --pairs 20 --rss-limit 2147483648 2>&1 | tee run.log
+      - name: Bind upkeep samples to the hosted client
+        if: ${{ !cancelled() && hashFiles('samples.json') != '' }}
+        env:
+          SAMPLE_NAME: &sample-name sample-${{ matrix.size }}-${{ matrix.sample }}
+          PRODUCER: &producer ${{ needs.bench-tools.outputs.digest }}
+        run: python3 -B crates/fori/bench/client_receipt.py
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sample-${{ matrix.size }}-${{ matrix.sample }}
+          name: *sample-name
           path: |
             samples.json
             run.log
+            client.json
+          if-no-files-found: error
   summary:
-    needs: bench
+    needs: [bench, bench-tools]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - *checkout
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: sample-*
-      - run: bash crates/fori/ci/upkeep_samples.sh
+      - if: ${{ !cancelled() }}
+        env:
+          BENCH: ${{ needs.bench.result }}
+          PRODUCER: *producer
+          DOWNLOAD: ${{ steps.download.outcome }}
+        run: python3 -B crates/fori/bench/upkeep_samples.py >> "$GITHUB_STEP_SUMMARY"

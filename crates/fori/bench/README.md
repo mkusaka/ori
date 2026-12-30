@@ -358,9 +358,17 @@ For each upkeep run, `bench-tools` makes one release on the same hosted
 platform as the ten timing jobs. Check the SHA-256 printed when packing and
 restoring the client. Each sample installs its own pinned Git, restores the
 native release link and runs on a separate machine. Compare `sample-go-1`
-through `sample-go-5` and `sample-linux-1` through `sample-linux-5`. The
-summary shows available panels even after a failed join. A partial table
-is not a successful run; require all ten jobs and the summary to pass.
+through `sample-go-5` and `sample-linux-1` through `sample-linux-5`. Each
+archive includes `client.json` binding the sample bytes to the run, commit,
+replica and hosted producer. The summary excludes files with missing or
+inconsistent receipts. It also rejects unfinished checkpoints: each replica
+must report `gc`, `repack` and `commit-graph` for its size, with 20 pairs
+per operation and successful pack-size and memory checks.
+
+The summary still shows available replicas after a failed matrix or a
+missing file. A failed join discards its own table, not the other panel.
+The job stays red in all three cases. Check the raw logs for failures;
+require all ten jobs and the summary to pass.
 
 Use a regular `fori-ci/upkeep-*` branch for Linux recovery, storage, stress
 and all Linux random seeds. The Mac branch does not repeat that Linux work.

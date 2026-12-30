@@ -247,6 +247,24 @@ When reviewing a run, check the producer output, every matching restore
 step and the expected sample inventory separately. A successful download
 alone is not a successful measurement.
 
+### Check the client again after a hosted benchmark
+
+Each `fori-bench` raw sample archive also contains `client.json`. After
+measurement, `bench/client_receipt.py` resolves the release link, hashes the
+CLI and compares its ordered manifest with the producer output. It checks
+any `host.candidate_sha256` values in the returned rows and records the
+relative client path, executable SHA-256, sample SHA-256, run ID, commit and
+raw artifact name. Some panels do not record an in-process candidate hash;
+the before and after checks cannot detect temporary changes during a trial.
+
+The summary receives both producers' outputs directly. It verifies each
+receipt against its own platform, replica, run, commit and sample bytes
+before passing the file to `join.py`. A missing or inconsistent receipt
+excludes that file and keeps the job red. The raw upload still runs after a
+failed check so the original observations remain available for diagnosis.
+Neither a receipt nor the archive digest is a signature. Only compare them
+with the corresponding run and independently obtained producer evidence.
+
 ## Check the hosted x64 comparison
 
 When ARM is primary, the additional hosted x64 overlap job needs two x64

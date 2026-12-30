@@ -167,13 +167,20 @@ jobs:
             python3 crates/fori/bench/bench.py --a "$FORI_GIT" --b "$FORI" --json samples.json --pairs "$PAIRS" --sizes "$SIZE" "${args[@]}"
           fi
           python3 crates/fori/bench/join.py samples.json | tee summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Bind returned samples to the restored client
+        if: ${{ !cancelled() && hashFiles('samples.json') != '' }}
+        env:
+          SAMPLE_NAME: &sample-name raw-${{ matrix.replica.os }}-${{ matrix.replica.job }}-${{ matrix.shard.id }}
+          PRODUCER: ${{ join(needs.*.outputs.digest, '') }}
+        run: python3 -B crates/fori/bench/client_receipt.py
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: raw-${{ matrix.replica.os }}-${{ matrix.replica.job }}-${{ matrix.shard.id }}
+          name: *sample-name
           path: |
             samples.json
             summary.md
+            client.json
           if-no-files-found: error
   sample-macos:
     needs: [plan, macos-tools]
@@ -189,7 +196,7 @@ jobs:
     steps: *measure
   join:
     timeout-minutes: 15
-    needs: [plan, sample, sample-macos]
+    needs: [plan, sample, sample-macos, linux-tools, macos-tools]
     if: ${{ !cancelled() && !startsWith(github.ref_name, 'fori-ci/bench-storage-') }}
     runs-on: ubuntu-24.04
     steps:
@@ -206,6 +213,8 @@ jobs:
         shell: bash
         env:
           DOWNLOAD: ${{ steps.download.outcome }}
+          LINUX_PRODUCER: ${{ needs.linux-tools.outputs.digest }}
+          MACOS_PRODUCER: ${{ needs.macos-tools.outputs.digest }}
           REPLICAS: ${{ needs.plan.outputs.runners }}
           SHARDS: ${{ needs.plan.outputs.shards }}
           LINUX: ${{ needs.sample.result }}
