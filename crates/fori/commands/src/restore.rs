@@ -7,6 +7,7 @@ use crate::{
     effects::index::{Action, LockedIndex, Updates},
     read_tree, revision,
     stage::Store,
+    switch::Source,
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
 use fori_diff::Item;
@@ -17,6 +18,8 @@ use std::{ffi::OsString, ops::Range, os::unix::ffi::OsStrExt};
 
 #[derive(Default)]
 struct Options<'a> {
+    source_kind: Source,
+    pinned_tree: Option<fori_core::Hex>,
     source: Option<&'a [u8]>,
     staged: bool,
     work: bool,
@@ -218,6 +221,7 @@ pub(super) fn checkout_selected(
 fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count: bool) -> Result<ExitStatus> {
     let checkout = paths.is_some();
     let mut opts = Options {
+        source_kind: if checkout { Source::Checkout } else { Source::Restore },
         work: checkout,
         overlay: checkout,
         count,
@@ -227,10 +231,12 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     };
     let mut selection = Selection::default();
     let mut input = crate::reset::PathInput::default();
+    let mut args_has_separator = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
             b"--" => {
+                args_has_separator = true;
                 opts.count = false;
                 opts.paths.extend(args.cloned());
                 break;
@@ -282,9 +288,9 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             b"--no-progress" if checkout => (),
             b"--no-recurse-submodules" => opts.recurse = false,
             b"--recurse-submodules" => opts.recurse = true,
-            name if !name.starts_with(b"-") && !checkout => opts.paths.push(arg.clone()),
-            name if !name.starts_with(b"-") && opts.source.is_none() => {
-                opts.source = Some(name);
+            name if (name == b"-" || !name.starts_with(b"-")) && !checkout => opts.paths.push(arg.clone()),
+            name if (name == b"-" || !name.starts_with(b"-")) && opts.source.is_none() => {
+                opts.source = Some(crate::switch::checkout_name(name));
                 opts.staged = true;
             }
             _ => return Err(Error::unsupported(if checkout { "path checkout option" } else { "restore option" })),
@@ -316,6 +322,18 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     }
     if opts.merge {
         opts.stage = 2;
+    }
+    // Resolve the previous checkout before waiting for a list on stdin. A later
+    // HEAD log entry must not redirect a path update to another tree.
+    if checkout
+        && opts.paths.is_empty()
+        && let Some(name) = opts.source.filter(|s| s.starts_with(b"@{-"))
+    {
+        let kind = if args_has_separator { Source::Checkout } else { Source::BeforeList };
+        opts.pinned_tree = Some(match ctx.repo.layout.format {
+            Format::Sha1 => crate::switch::source_tree(ctx, &ctx.objects::<Sha1>()?, name, kind)?.hex(),
+            Format::Sha256 => crate::switch::source_tree(ctx, &ctx.objects::<Sha256>()?, name, kind)?.hex(),
+        });
     }
     // Parse the entire input before selecting the index or starting checkout.
     if let Some(paths) = input.file.read(ctx, &opts.paths, incompatible)? {
@@ -629,7 +647,10 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let head = revision::head::<H>(&ctx.repo.layout)?.id;
     let objects = ctx.objects::<H>()?;
     let from = opts.source.or_else(|| opts.staged.then_some(b"HEAD".as_slice()));
-    let root = from.map(|name| crate::switch::source_tree(ctx, &objects, name)).transpose()?;
+    let root = match opts.pinned_tree {
+        Some(hex) => Some(Id::from_hex(hex.as_bytes()).ok_or_else(|| Error::invalid("invalid checkout tree"))?),
+        None => from.map(|name| crate::switch::source_tree(ctx, &objects, name, opts.source_kind)).transpose()?,
+    };
     let objects = checkout_index::promised(ctx, &objects, || Ok(root.into_iter().collect()))?.unwrap_or(objects);
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if opts.merge {

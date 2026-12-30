@@ -2691,7 +2691,7 @@ def ambiguous_start(base, trace, table):
 
 
 def forced_transition(base, trace, cmd, kind):
-    table = kind in ('tree', 'ignored', 'delete', 'replace', 'remote-explicit', 'detach-switch')
+    table = kind in ('tree', 'ignored', 'delete', 'replace', 'remote-explicit', 'detach-switch', 'prior-switch')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     if kind == 'replace':
         seed.git('branch next')
@@ -2711,6 +2711,10 @@ def forced_transition(base, trace, cmd, kind):
     seed.git('add .')
     seed.git('commit -qm target')
     seed.git('switch -q main')
+    if kind in ('prior-switch', 'prior-checkout'):
+        seed.git('branch wrong')
+        tip = seed.oid()
+        seed.git(['reflog', 'write', 'HEAD', tip, tip, 'checkout: moving from wrong'])
     detached = kind in ('detach-switch', 'detach-checkout')
     if detached:
         seed.git('tag target main')
@@ -2972,6 +2976,7 @@ if __name__ == '__main__':
                           ('checkout -qfbnext target', 'create'), ('switch -fqCnext target', 'replace'),
                           ('checkout -f next', 'remote'), ('checkout -qf next --', 'remote-explicit'),
                           ('checkout -qdf target', 'detach-checkout'), ('switch -fd target', 'detach-switch'),
+                          ('checkout -qf -', 'prior-checkout'), ('switch -f -', 'prior-switch'),
                           ('switch target', 'plain')):
             forced_transition(root/f'forced-{kind}', trace, cmd, kind)
         for table in (False, True):

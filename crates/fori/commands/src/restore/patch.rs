@@ -457,9 +457,10 @@ fn parse<'a, H: HashKind>(
         && let Some((value, rest)) = paths.split_first()
     {
         // Before `--`, checkout tries the previous branch before falling back to a literal dash.
-        let name = if value == "-" { b"@{-1}".as_slice() } else { value.as_bytes() };
+        let name = crate::switch::checkout_name(value.as_bytes());
         let explicit = rest.first().is_some_and(|s| s == "--");
-        if explicit || name.windows(3).any(|w| w == b"...") || revision::resolve::<H>(ctx, name).is_ok() {
+        if explicit || name.windows(3).any(|w| w == b"...") || crate::switch::checkout_revision::<H>(ctx, name).is_ok()
+        {
             if !explicit && ctx.cwd.join(std::ffi::OsStr::from_bytes(name)).symlink_metadata().is_ok() {
                 return Err(Error::unsupported("ambiguous interactive path and revision"));
             }
@@ -476,7 +477,8 @@ fn parse<'a, H: HashKind>(
     // A side flag is accepted for worktree patches, but does not change the patch input.
     selection.conflicts.check(matches!(target, Target::RestoreBoth | Target::RestoreIndex), source.is_some(), true)?;
     if let Some(name) = source {
-        tree = Some(crate::switch::source_tree(ctx, &ctx.objects::<H>()?, name)?);
+        let kind = if target == Target::Checkout { super::Source::Checkout } else { super::Source::Restore };
+        tree = Some(crate::switch::source_tree(ctx, &ctx.objects::<H>()?, name, kind)?);
     }
     let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
     if spec.needs_attributes() {

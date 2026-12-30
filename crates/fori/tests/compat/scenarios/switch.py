@@ -2584,6 +2584,78 @@ def detach_target(r, command, case):
                 assert path.read_bytes() == b'new file\n'
 
 
+PREVIOUS = {
+    'dash': '-', 'explicit': '@{-1}', 'plus': '@{-+1}', 'space-plus': '@{- +1}',
+    'zero': '@{-0}', 'invalid': '@{-1x}', 'missing': '@{-3}', 'second': '@{-2}',
+    'incomplete': '-', 'spaces': '-', 'deleted': '-', 'collision': '-', 'peel': '@{-1}^0',
+}
+
+
+def previous_checkout(r, case):
+    patch_seed(r)
+    r.setup('branch', 'topic')
+    os.utime(r.write('a', b'main version\n'), (1577880010,) * 2)
+    r.write('-', b'dash\n')
+    r.setup('add', '--', 'a', '-')
+    r.setup('commit', '-qm', 'main')
+    r.setup('switch', '-q', 'topic')
+    r.setup('switch', '-q', 'main')
+    if case in ('incomplete', 'spaces'):
+        r.setup('branch', 'wrong')
+        tip = r.setup('rev-parse', 'HEAD').decode().strip()
+        message = 'checkout: moving from wrong' + (' suffix to main' if case == 'spaces' else '')
+        r.setup('reflog', 'write', 'HEAD', tip, tip, message)
+        assert r.setup('reflog', '-1', '--format=%gs').strip() == message.encode()
+    elif case == 'deleted':
+        r.setup('branch', '-D', 'topic')
+    elif case == 'collision':
+        r.setup('tag', 'topic')
+    return r.write('a', b'unsaved changes\n'), r.write('-', b'unsaved dash\n')
+
+
+def previous_branch(r, command, case):
+    path, dash = previous_checkout(r, case)
+    before = branch_state(r)
+    original = path.stat()
+    yield step(command, '-f', PREVIOUS[case])
+    if case in ('deleted', 'spaces') and command == 'checkout':
+        assert dash.read_bytes() == b'dash\n' and branch_state(r)[1:] == before[1:]
+    elif case in ('zero', 'invalid', 'missing', 'spaces', 'deleted') or case == 'peel' and command == 'switch':
+        assert branch_state(r) == before and dash.read_bytes() == b'unsaved dash\n'
+    elif case == 'second':
+        assert path.read_bytes() == b'main version\n' and r.setup('branch', '--show-current') == b'main\n'
+        return
+    else:
+        assert path.read_bytes() == b'first\n' and not dash.exists()
+        assert r.setup('branch', '--show-current') == (b'' if case == 'peel' else b'topic\n')
+        return
+    assert path.read_bytes() == b'unsaved changes\n' and os.path.samestat(original, path.stat())
+
+
+PREVIOUS_PATHS = {
+    'checkout': ('checkout', '-f', '-', '--', 'a'), 'implicit': ('checkout', '-', '-qf', 'a'),
+    'list': ('checkout', '-', '--pathspec-from-file=-'), 'patch': ('checkout', '-p', '-', '--', 'a'),
+    'restore': ('restore', '-s', '@{-1}', '--', 'a'), 'restore-patch': ('restore', '-ps@{-1}', '--', 'a'),
+    'literal': ('checkout', '-f', '--', '-'), 'plus': ('checkout', '@{- +1}', '--', 'a'),
+}
+
+
+def previous_paths(r, case, mode):
+    path, dash = previous_checkout(r, case)
+    original = dash.stat()
+    before = branch_state(r)
+    yield step(*PREVIOUS_PATHS[mode], data=b'a\n' if mode == 'list' else b'y\ny\n')
+    assert branch_state(r)[1:] == before[1:]
+    if case == 'deleted' and mode == 'implicit':
+        # Neither operand resolved as a tree, so both are paths from the index.
+        assert dash.read_bytes() == b'dash\n' and path.read_bytes() == b'main version\n'
+    elif mode == 'literal':
+        assert dash.read_bytes() == b'dash\n' and path.read_bytes() == b'unsaved changes\n'
+    else:
+        assert os.path.samestat(original, dash.stat()) and dash.read_bytes() == b'unsaved dash\n'
+        assert path.read_bytes() == (b'unsaved changes\n' if case == 'deleted' else b'first\n')
+
+
 SOURCE_NAMES = {
     'branch': 'topic', 'silent': 'topic', 'tag': 'refs/tags/topic', 'marked': 'marked',
     'nested': 'nested', 'tree': 'tree', 'base': 'main...topic', 'blob': 'blob',
@@ -7957,6 +8029,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'checkout.force-conflict-{case}': lambda r, case=case: force_conflict(r, case) for case in FORCE_CONFLICT},
          **{f'checkout.source-{cmd}-{case}': pin_replaced(lambda r, cmd=cmd, case=case: named_source(r, cmd, case))
             for cmd in ('checkout', 'restore', 'patch', 'checkout-patch') for case in SOURCE_NAMES},
+         **{f'{cmd}.previous-{case}': pin_replaced(lambda r, cmd=cmd, case=case: previous_branch(r, cmd, case))
+            for cmd in ('checkout', 'switch') for case in PREVIOUS},
+         **{f'checkout.prior-path-{case}-{mode}': pin_replaced(lambda r, case=case, mode=mode: previous_paths(r, case, mode))
+            for case in ('incomplete', 'collision', 'deleted') for mode in PREVIOUS_PATHS},
          **{f'switch.target-{case}': lambda r, case=case: switch_target(r, case) for case in SWITCH_TARGETS},
          **{f'{cmd}.detach-target-{case}': lambda r, cmd=cmd, case=case: detach_target(r, cmd, case)
             for cmd in ('switch', 'checkout') for case in DETACH_TARGETS},

@@ -1,4 +1,5 @@
 """Stop either writer while a branch checkout races a destination change."""
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -6,6 +7,44 @@ import time
 from tempfile import TemporaryDirectory
 
 from overlap import FORI, GIT, TIMEOUT, Repo, argv, build_trace, check, require_dynamic
+
+
+def previous_list(base, trace, algorithm, table):
+    r = Repo(base, FORI, trace, table, algorithm=algorithm)
+    r.git('switch -qc prior')
+    (r.root/'one').write_bytes(b'previous version\n')
+    r.git('commit -qam previous')
+    r.git('switch -q main')
+    listing = r.root/'paths'
+    os.mkfifo(listing)
+    cmd = argv(FORI, 'checkout - --pathspec-from-file=paths')
+    with subprocess.Popen(cmd, cwd=r.root, env=r.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        try:
+            deadline = time.monotonic() + TIMEOUT
+            while True:
+                try:
+                    writer = os.open(listing, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as e:
+                    if e.errno != errno.ENXIO or p.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.003)
+            with os.fdopen(writer, 'wb') as stream:
+                r.git(['reflog', 'write', 'HEAD', r.b, r.b, 'checkout: moving from main to main'])
+                check(r.oid('@{-1}') == r.b, 'peer did not change previous checkout')
+                stream.write(b'one\n')
+            out, err = p.communicate(timeout=TIMEOUT)
+            check(p.returncode == 0, (out, err))
+        finally:
+            if p.poll() is None:
+                p.kill()
+            listing.unlink()
+    check(r.oid() == r.b and r.oid('@{-1}') == r.b, 'lost peer reflog')
+    check(r.oid(':one') == r.oid('prior:one') and (r.root/'one').read_bytes() == b'previous version\n',
+          'reflog redirected checkout while reading paths')
+    r.verify()
+    check(not r.errors, r.errors)
+    print('previous checkout list', algorithm, 'PASS pinned source')
 
 
 def destination(base, trace, algorithm, table, checkout_first, peer):
@@ -1228,6 +1267,8 @@ def main():
         print('Sparse cleanup kept excluded files when patterns changed before or during removal')
         checkout_exclusions(root/'checkout-exclusions', trace)
         print('Checkout preserved ignored inputs when peers withdrew exclusion rules or edited files')
+        for algorithm, table in [('sha1', False), ('sha256', True)]:
+            previous_list(root/f'previous-list-{algorithm}', trace, algorithm, table)
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
         intent_patch_peers(root/'intent-patch', trace)

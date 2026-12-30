@@ -163,7 +163,7 @@ fn path_arguments<'a>(args: &'a [OsString], ordered: &'a mut Vec<OsString>) -> O
     let mut paths = Vec::new();
     while let Some((i, arg)) = words.next() {
         let raw = arg.as_bytes();
-        if !raw.starts_with(b"-") {
+        if raw == b"-" || !raw.starts_with(b"-") {
             if !ordered.is_empty() {
                 paths.push(arg.clone());
             }
@@ -214,7 +214,8 @@ fn implicit<H: HashKind>(
     paths: &[OsString],
     name: &[u8],
 ) -> Result<ExitStatus> {
-    match revision::resolve::<H>(ctx, name) {
+    let name = checkout_name(name);
+    match checkout_revision::<H>(ctx, name) {
         Ok(_) if paths.len() > 1 => {
             // A lone branch wins over a file. With implicit paths the
             // source must be unambiguous in the caller's directory.
@@ -493,16 +494,23 @@ fn checked_switch(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     }
 }
 
-pub(super) fn previous<H: HashKind>(store: &dyn RefStore<H>) -> Result<Vec<u8>> {
-    let log = store.reflog(RefName::new(b"HEAD")?)?;
-    for item in log.entries().rev() {
-        if let Some(tail) = item.message.strip_prefix(b"checkout: moving from ")
-            && let Some(name) = tail.split(|b| *b == b' ').next().filter(|s| !s.is_empty())
-        {
-            return Ok(name.to_vec());
-        }
+pub(super) fn checkout_name(name: &[u8]) -> &[u8] {
+    if name == b"-" { b"@{-1}" } else { name }
+}
+
+pub(super) fn checkout_revision<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<revision::Revision<H>> {
+    // The revision parser expects decimal digits, while checkout also accepts
+    // leading whitespace and a plus sign in a checkout ordinal.
+    if let Some(index) = crate::branch::previous_index(name) {
+        return revision::resolve(ctx, format!("@{{-{}}}", index + 1).as_bytes());
     }
-    Err(Error::invalid("no previous branch"))
+    revision::resolve(ctx, name)
+}
+
+fn previous_at<H: HashKind>(store: &dyn RefStore<H>, index: usize) -> Result<Option<Vec<u8>>> {
+    // Reflog text is a former name, never a fresh revision expression.
+    Ok(crate::refs::previous_in(store, index)?
+        .filter(|name| !name.starts_with(b"-") && RefName::new(&[b"refs/heads/".as_slice(), name].concat()).is_ok()))
 }
 
 struct Destination<H: HashKind> {
@@ -545,23 +553,34 @@ fn resolve<H: HashKind>(
     old: &Resolved<H>,
     objects: &ObjectStore<H>,
 ) -> Result<Destination<H>> {
-    let start = match opts.name {
-        Some(b"-") => previous(store)?,
-        Some(b"@") => b"HEAD".to_vec(),
-        Some(name) if name.starts_with(b"@{-") && name.ends_with(b"}") => {
-            let count = name
-                .strip_prefix(b"@{-")
-                .and_then(|n| n.strip_suffix(b"}"))
-                .ok_or_else(|| Error::invalid("invalid checkout selector"))?;
-            let ordinal =
-                revision::number(count)?.checked_sub(1).ok_or_else(|| Error::invalid("invalid checkout selector"))?;
-            crate::refs::previous::<H>(ctx, ordinal)?.ok_or_else(|| Error::invalid("no previous branch"))?
+    let input = opts.name.unwrap_or(b"HEAD");
+    let selector = checkout_name(input);
+    let missing = || {
+        if let Some(branch) =
+            opts.create.filter(|_| !selector.starts_with(b"@{-") || opts.checkout && !opts.branch_only)
+        {
+            Error::invalid(format!(
+                "'{}' is not a commit and a branch '{}' cannot be created from it",
+                String::from_utf8_lossy(input),
+                String::from_utf8_lossy(branch)
+            ))
+        } else {
+            Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(selector)))
         }
-        Some(name) if opts.create.is_none() && !opts.detach && revision::upstream_selector(name) => {
+    };
+    let base = selector.split(|b| matches!(b, b'^' | b'~')).next().unwrap_or_default();
+    let start = match selector {
+        b"@" => b"HEAD".to_vec(),
+        _ if let Some(index) = crate::branch::previous_index(base) => {
+            let mut prior = previous_at(store, index)?.ok_or_else(missing)?;
+            prior.extend_from_slice(&selector[base.len()..]);
+            prior
+        }
+        name if opts.create.is_none() && !opts.detach && revision::upstream_selector(name) => {
             let upstream = revision::resolve::<H>(ctx, name)?;
             upstream.name.as_deref().and_then(|s| s.strip_prefix(b"refs/heads/")).unwrap_or(name).to_vec()
         }
-        name => name.unwrap_or(b"HEAD").to_vec(),
+        name => name.to_vec(),
     };
     let full = match opts.create {
         Some(name) => change::branch_name(ctx, name)?,
@@ -589,7 +608,7 @@ fn resolve<H: HashKind>(
         if ctx.repo.config.boolean("core.warnambiguousrefs", true)?
             && store.read(RefName::new(&[b"refs/tags/".as_slice(), &label].concat())?)?.is_some()
         {
-            eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(&label));
+            eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(selector));
         }
         (!opts.detach).then_some(full)
     } else {
@@ -603,7 +622,7 @@ fn resolve<H: HashKind>(
     }
     let resolve_start = || {
         if opts.create.is_some() && opts.name.is_some() {
-            named_source(ctx, objects, &start, !opts.orphan)
+            named_source(ctx, objects, &start, &start, !opts.orphan)
         } else {
             revision::strict_in(ctx, &start, objects)
         }
@@ -613,16 +632,7 @@ fn resolve<H: HashKind>(
         (None, Some(id)) => id,
         _ if start.windows(3).any(|w| w == b"...") => checkout_base(ctx, objects, &start)?,
         _ => match resolve_start() {
-            Err(e) if opts.create.is_none() && (!opts.checkout || opts.branch_only) && revision::is_missing(&e) => {
-                return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&start))));
-            }
-            Err(e) if opts.create.is_some() && revision::is_missing(&e) => {
-                return Err(Error::invalid(format!(
-                    "'{}' is not a commit and a branch '{}' cannot be created from it",
-                    String::from_utf8_lossy(&start),
-                    String::from_utf8_lossy(&label)
-                )));
-            }
+            Err(e) if revision::is_missing(&e) => return Err(missing()),
             result => {
                 let rev = result?;
                 resolved = rev.name;
@@ -642,12 +652,16 @@ fn named_source<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     start: &[u8],
+    spelling: &[u8],
     creating: bool,
 ) -> Result<revision::Revision<H>> {
     let local = [b"refs/heads/".as_slice(), start].concat();
     let Ok(name) = RefName::new(&local) else { return revision::strict_in(ctx, start, objects) };
     let (mut rev, ambiguous) =
-        revision::parse_named::<H>(ctx, start, revision::ambiguity::Hint::Any, true, &mut false)?;
+        revision::parse_named::<H>(ctx, start, revision::ambiguity::Hint::Any, start == spelling, &mut false)?;
+    if ambiguous && start != spelling {
+        eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(spelling));
+    }
     // Branch creation resolves its start again. Reject conflicting interpretations
     // before discarding any edits, even when ambiguity warnings are disabled.
     let conflict = || Error::invalid(format!("ambiguous object name: '{}'", String::from_utf8_lossy(start)));
@@ -667,14 +681,47 @@ fn named_source<H: HashKind>(
     Ok(rev)
 }
 
-pub(super) fn source_tree<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, name: &[u8]) -> Result<Id<H>> {
+#[derive(Clone, Copy, Default)]
+pub(super) enum Source {
+    #[default]
+    Restore,
+    Checkout,
+    BeforeList,
+}
+
+pub(super) fn source_tree<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    name: &[u8],
+    source: Source,
+) -> Result<Id<H>> {
     if matches!(name, b"HEAD" | b"@") {
         return revision::tree(objects, revision::strict_in(ctx, b"HEAD", objects)?.id, &mut Vec::new());
     }
     let id = if !name.contains(&b':') && name.windows(3).any(|w| w == b"...") {
         checkout_base(ctx, objects, name)?
     } else {
-        named_source(ctx, objects, name, false)?.id
+        let missing = || {
+            let label = String::from_utf8_lossy(name);
+            match source {
+                Source::Checkout => Error::invalid(format!("invalid reference: {label}")),
+                Source::Restore => Error::invalid(format!("could not resolve '{label}'")),
+                Source::BeforeList => {
+                    Error::invalid("'--pathspec-from-file' and pathspec arguments cannot be used together")
+                }
+            }
+        };
+        let prior;
+        let start = if let Some(index) = crate::branch::previous_index(name) {
+            prior = previous_at(&*refs::store::<H>(ctx)?, index)?.ok_or_else(missing)?;
+            &prior[..]
+        } else {
+            name
+        };
+        match named_source(ctx, objects, start, name, false) {
+            Err(e) if name.starts_with(b"@{-") && revision::is_missing(&e) => return Err(missing()),
+            result => result?.id,
+        }
     };
     let mut scratch = Vec::new();
     let (peeled, kind) = fori_history::peel(objects, id, fori_history::Peel::Tags, &mut scratch)?;

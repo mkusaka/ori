@@ -205,7 +205,7 @@ Specific git-branch actions:
     Ok(ExitStatus::Success)
 }
 
-fn previous_index(input: &[u8]) -> Option<usize> {
+pub(crate) fn previous_index(input: &[u8]) -> Option<usize> {
     let digits = input.strip_prefix(b"@{-")?.strip_suffix(b"}")?;
     std::str::from_utf8(digits.trim_ascii_start()).ok()?.parse::<usize>().ok()?.checked_sub(1)
 }
