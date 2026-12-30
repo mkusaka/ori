@@ -2325,6 +2325,139 @@ def prune_batch(base, trace, table, change):
     r.git('fsck --full --strict')
 
 
+def link_boundary(r, trace, command, stop, peer):
+    gates = r.base/'gates'
+    gates.mkdir()
+    env = dict(r.env, **trace, OV_MOVE_DIR=str(gates))
+    with subprocess.Popen(argv(FORI, command), cwd=r.root, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            deadline = time.monotonic() + TIMEOUT
+            while proc.poll() is None:
+                check(time.monotonic() < deadline, 'link publication timeout')
+                for marker in gates.iterdir():
+                    if marker.name.startswith(stop[0]) and Path(os.readlink(marker)).name == stop[1]:
+                        peer()
+                    marker.unlink()
+                time.sleep(.002)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            _, err = proc.communicate(timeout=TIMEOUT)
+    return proc.returncode, err
+
+
+def move_link_peer(base, trace, table, phase, change, relative):
+    r = Repo(base, FORI, trace, table)
+    root, moved = base/'linked', base/'moved'
+    admin = r.dot/'worktrees/linked'
+    r.git('worktree add -q --detach ../linked HEAD')
+    (root/'pending').write_bytes(b'staged\n')
+    r.git('add pending', cwd=root)
+    (root/'pending').write_bytes(b'local\n')
+    r.git('update-ref refs/worktree/keep HEAD^', cwd=root)
+    before_move = phase in ('take', 'stale', 'format')
+    current = root if before_move else moved
+    front, back = current/'.git', admin/'gitdir'
+    paths = {'front': front, 'back': back, 'draft': admin/'gitdir.lock',
+             'reservation': current/'.git.lock', 'marker': admin/'locked', 'other': current/'pending',
+             'reconnect': root/'.git'}
+    victim = paths[change.split('-')[0]]
+    command = 'worktree move ' + ('--relative-paths ' if relative else '') + '../linked ../moved'
+    receipt = []
+
+    def image(path):
+        return path.stat().st_ino, path.read_bytes()
+
+    saved = image(admin/'index')
+    if phase == 'stale':
+        r.git('worktree add -q --detach ../moved HEAD')
+        (moved/'offline').write_bytes(b'private\n')
+        r.git('add offline', cwd=moved)
+        moved.rename(base/'offline')
+        stale = r.dot/'worktrees/moved/index'
+        original = image(stale)
+        command = command.replace('move ', 'move -f ')
+
+    def peer():
+        check(not receipt and (admin/'gitdir.lock').is_file(), 'missing move reservation')
+        if change.endswith('-edit'):
+            data = victim.read_bytes()
+            check(len(data) > 2, 'expected a populated move link')
+            (base/'saved').write_bytes(data)
+            with victim.open('r+b') as out:
+                out.seek(-2, os.SEEK_END)
+                out.write(b'X' if data[-2:] != b'X\n' else b'Y')
+        elif change == 'reconnect':
+            root.mkdir()
+            victim.write_bytes(b'gitdir: ' + os.fsencode(admin) + b'\n')
+        elif change.endswith('-replace'):
+            shutil.copy2(victim, base/'new')
+            (base/'new').replace(victim)
+        elif change.endswith('-space'):
+            with victim.open('ab') as out:
+                out.write(b' \t\n')
+        else:
+            victim.write_bytes(b'peer edit\n')
+        receipt.append((image(victim), image(front), image(back)))
+
+    if phase in ('take', 'stale', 'rewrite'):
+        lock = 'worktrees/linked/gitdir.lock'
+        gate = {'take': lock, 'stale': 'worktrees/moved/index.lock', 'rewrite': 'moved/.git.lock'}[phase]
+        status, other = r.overlap(command, 'after-create ' + gate, 'rev-parse HEAD', pause_candidate=True,
+                                  held=[lock], receipt=peer, success=(change == 'other', True))
+        if phase == 'stale' and change != 'other':
+            check(stale.is_file() and image(stale) == original, ('retired offline index', change, status))
+        check(not other and not r.errors, ('move gate', r.errors))
+        err = r.gated_stderr
+    else:
+        name = {'format': 'config', 'moved': 'moved', 'published': '.git'}[phase]
+        status, err = link_boundary(r, trace, command, ('rename-after-', name), peer)
+    check(len(receipt) == 1 and image(admin/'index') == saved, ('missed move or changed index', phase, change))
+    if change == 'other':
+        check(not status and image(moved/'pending') == receipt[0][0], ('lost local edit', err))
+        current = moved
+    else:
+        check(status == 128 and current.is_dir() and ((moved if before_move else root).exists() == (change == 'reconnect')),
+              ('unexpected move publication', phase, change, status, err))
+        check((image(victim), image(front), image(back)) == receipt[0], ('lost move peer', phase, change))
+        if not before_move:
+            check(b'could not finish worktree move' in err and os.fsencode(moved) in err, ('missing recovery path', err))
+        if phase == 'published':
+            check(b'gitfile published' in err and os.fsencode(back) in err, ('missing partial move diagnostic', err))
+        if change in ('draft', 'reservation', 'marker', 'reconnect') or change.startswith('draft-'):
+            victim.unlink()
+        elif change.endswith('-edit'):
+            victim.write_bytes((base/'saved').read_bytes())
+        elif change.endswith('-space'):
+            victim.write_bytes(receipt[0][0][1][:-3])
+        check((current/'pending').read_bytes() == b'local\n', 'lost local content')
+    check(not (admin/'gitdir.lock').exists() and not (current/'.git.lock').exists(), 'leaked move lock')
+    if phase == 'stale' and status:
+        check(image(stale) == original and r.git('show :offline', cwd=base/'offline') == b'private',
+              'lost offline staging on disputed move')
+    if current == moved and status:
+        r.git('worktree repair ../moved')
+    check(r.git('show :pending', cwd=current) == b'staged', 'lost staged content')
+    check(r.git('rev-parse refs/worktree/keep', cwd=current).decode() == r.a, 'lost private reference')
+    r.git('fsck --full --strict', cwd=current)
+    r.git('fsck --full --strict')
+
+
+def move_link_peers(base, trace, table):
+    for relative in (False, True):
+        phases = ('take', 'format', 'moved', 'rewrite', 'published') if relative else ('take', 'stale', 'moved')
+        for phase in phases:
+            changes = ['front-space', 'back-space', 'back-replace', 'draft', 'other']
+            if phase in ('moved', 'published'):
+                changes.extend(['front-replace', 'marker', 'reservation', 'draft-replace', 'reconnect',
+                                'front-edit', 'back-edit', 'draft-edit'])
+            if phase == 'rewrite':
+                changes.append('reservation')
+            for change in changes:
+                move_link_peer(base/str(relative)/phase/change, trace, table, phase, change, relative)
+
+
 def repair_peer(base, trace, table, phase, side, change):
     r = Repo(base, FORI, trace, table)
     root, admin = base/'linked', r.dot/'worktrees/linked'
@@ -2371,27 +2504,9 @@ def repair_peer(base, trace, table, phase, side, change):
         check(not other and not r.errors, ('repair gate', r.errors))
         err = r.gated_stderr
     else:
-        gates = base/'gates'
-        gates.mkdir()
-        env = dict(r.env, **trace, OV_MOVE_DIR=str(gates))
         stop = {'format': ('rename-after-', 'config'), 'between': ('rename-after-', '.git'),
                 'install': ('rename-before-', victim.name)}[phase]
-        with subprocess.Popen(argv(FORI, command), cwd=r.root, env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            try:
-                deadline = time.monotonic() + TIMEOUT
-                while proc.poll() is None:
-                    check(time.monotonic() < deadline, 'repair publication timeout')
-                    for marker in gates.iterdir():
-                        if marker.name.startswith(stop[0]) and Path(os.readlink(marker)).name == stop[1]:
-                            peer()
-                        marker.unlink()
-                    time.sleep(.002)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                _, err = proc.communicate(timeout=TIMEOUT)
-        status = proc.returncode
+        status, err = link_boundary(r, trace, command, stop, peer)
     check(len(receipt) == 1 and image(index) == saved, ('missed repair or changed index', phase, side, change))
     if change == 'other':
         check(not status and r.oid('side') == r.a, ('unrelated edit refused', err))
@@ -2777,6 +2892,7 @@ def retire_refs(base, trace, table):
         pending_metadata(base/'table-draft', trace, table, 'reftable/peer.ref', 'prepared')
     for change in ('config.worktree.lock', 'sequencer/todo'):
         pending_metadata(base/'veto'/change, trace, table, change, 'prepared')
+    move_link_peers(base/'move-links', trace, table)
     repair_peers(base/'repair', trace, table)
     private_history_peers(base/'history', trace, table)
     cleanup_peers(base/'cleanup', trace, table)

@@ -1,7 +1,7 @@
 use super::{Context, Error, ExitStatus, HashKind, Registration, Result, fs, read, registrations};
 use crate::effects::registration::{
-    LinkedRoot, OwnedRegistration, Repair, RepairLink, Reserved, Retirement, canonical, link_data, linked_dir,
-    ownership, pin, unchanged,
+    LinkedRoot, MoveSource, Repair, RepairLink, Reserved, Retirement, canonical, link_data, linked_dir, ownership, pin,
+    unchanged,
 };
 use crate::stage::Snapshot;
 use std::{
@@ -631,11 +631,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         let relative = relative.unwrap_or(ctx.repo.config.boolean("worktree.userelativepaths", false)?);
         let format = super::add::link_format(ctx, relative)?;
         let mut candidate = Candidate::check(ctx, &trees, &target, force, "move", &label)?;
-        let source = OwnedRegistration::take(wt, registration, force)?;
+        let (backlink, link) = super::add::links(relative, &candidate.root, &wt.dir);
+        let source = MoveSource::take(wt, registration, pins, force, &backlink)?;
         let stale = candidate.reserve()?;
         let retiring = stale.is_some();
         let target = &candidate.root;
-        let (backlink, link) = super::add::links(relative, target, &wt.dir);
         let expected = [b"gitdir: ".as_slice(), &link].concat();
         let verify = || {
             let from = wt.root.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
@@ -658,12 +658,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
             }
             Ok(existing)
         };
-        pins.check(wt)?;
+        source.check()?;
         verify()?;
         if let Some(format) = format {
             format.enable(ctx)?;
         }
-        let moved = source.relocate(pins, target, &backlink, stale, verify)?;
+        let moved = source.relocate(target, stale, verify)?;
         moved.publish(&link).map_err(|e| {
             Error::invalid(format!(
                 "could not finish worktree move from '{}' to '{}': {e}",

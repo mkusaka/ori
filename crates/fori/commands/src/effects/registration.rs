@@ -606,55 +606,94 @@ impl LinkedRoot {
     }
 }
 
-pub(crate) struct MovedRoot<'a> {
-    source: OwnedRegistration<'a>,
-    target: PathBuf,
+struct MoveLinks<'a> {
+    wt: &'a Registration,
+    directory: fs::File,
     pins: LinkedRoot,
+    force: u8,
+    file: RepairLink,
+    back: RepairLink,
+    draft: RepairLink,
+}
+
+impl MoveLinks<'_> {
+    fn check(&self, root: &Path) -> Result<()> {
+        if !unchanged(root, &self.pins.root)
+            || canonical(root)? != root
+            || !unchanged(&self.wt.dir, &self.directory)
+            || (root != self.wt.root
+                && !OwnedRegistration::link_absent(self.wt)
+                && linked_dir(&self.wt.root)? == self.wt.dir)
+        {
+            return Err(Error::invalid("worktree changed during move"));
+        }
+        OwnedRegistration::check_links(self.wt, self.force)?;
+        self.back.check()?;
+        self.draft.check()
+    }
+
+    fn original(&self, root: &Path) -> Result<()> {
+        self.check(root)?;
+        if !unchanged(&self.file.path, &self.pins.gitfile) {
+            return Err(Error::invalid("worktree gitfile replaced during move"));
+        }
+        self.file.check()
+    }
+}
+
+pub(crate) struct MoveSource<'a> {
+    links: MoveLinks<'a>,
+    pointer: fori_core::ClosedLock,
+}
+
+pub(crate) struct MovedRoot<'a> {
+    source: MoveSource<'a>,
+    target: PathBuf,
 }
 
 impl MovedRoot<'_> {
     pub(crate) fn publish(self, link: &[u8]) -> Result<()> {
-        let file = self.target.join(".git");
-        let contents = [b"gitdir: ".as_slice(), link].concat();
-        let lock = (link_data(&file)?.as_deref() != Some(&contents))
-            .then(|| Lock::take(&file, FileMode::Normal))
-            .transpose()?;
-        self.source.check()?;
-        if canonical(&self.target)? != self.target
-            || !unchanged(&self.target, &self.pins.root)
-            || !unchanged(&file, &self.pins.gitfile)
-        {
-            return Err(Error::invalid("worktree changed during move"));
-        }
-        if let Some(mut lock) = lock {
-            lock.write_all(&[contents.as_slice(), b"\n"].concat())
-                .map_err(|e| Error::io("move worktree link", &file, e))?;
-            lock.commit()?;
-            return self.source.pointer.commit();
-        }
-        // An unchanged gitfile can travel back with its pinned directory.
-        // Never replace a root recreated by another process.
-        let wt = self.source.wt;
-        if !self.target.join(".git.lock").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            || linked_dir(&self.target)? != wt.dir
-        {
-            return Err(Error::invalid("worktree changed or locked"));
-        }
-        if let Err(error) = self.source.pointer.commit() {
-            if unchanged(&self.target, &self.pins.root)
-                && unchanged(&file, &self.pins.gitfile)
-                && unchanged(&wt.dir, &self.source.directory)
-                && link_data(&file)?.as_deref() == Some(&contents)
-                && link_data(&wt.dir.join("gitdir"))?.is_some_and(|back| {
-                    let dot = wt.root.join(".git");
-                    back == dot.as_os_str().as_bytes() || back == crate::rev_parse::relative(&wt.dir, &dot)
-                })
+        let MoveSource { links, pointer } = self.source;
+        let root = &self.target;
+        let unlocked = || {
+            if !root.join(".git.lock").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                || linked_dir(root)? != links.wt.dir
             {
-                let _ = super::claim::move_new(&self.target, &wt.root);
+                return Err(Error::invalid("worktree changed or locked"));
             }
-            return Err(error);
+            Ok(())
+        };
+        links.original(root)?;
+        let contents = [b"gitdir: ".as_slice(), link].concat();
+        if links.file.data() == Some(&contents) {
+            unlocked()?;
+            // Roll back only while the original pair and reservation are still ours.
+            return pointer.commit_or_rollback(|| {
+                unlocked()?;
+                links.original(root)?;
+                super::claim::move_new(root, &links.wt.root).map_err(|e| Error::io("restore worktree", root, e.into()))
+            });
         }
-        Ok(())
+        let file = &links.file.path;
+        let mut lock = Lock::take(file, FileMode::Normal)?;
+        lock.protect_empty()?;
+        let front = [contents.as_slice(), b"\n"].concat();
+        let written = lock.write_all(&front);
+        let (lock, meta) = super::seal_draft(lock, &front, "inspect move gitfile")?;
+        written.map_err(|e| Error::io("move worktree link", file, e))?;
+        let _published = fori_core::pin_verified_file(lock.path(), &meta, &front)?;
+        links.original(root)?;
+        lock.commit()?;
+        // After rewriting a relative gitfile it cannot safely travel back.
+        let finish = || {
+            unlocked()?;
+            links.check(root)?;
+            fori_core::verify_file(file, &meta, &front)?;
+            pointer.commit()
+        };
+        finish().map_err(|e| {
+            Error::invalid(format!("gitfile published; check backlink {}: {e}", links.back.path.display()))
+        })
     }
 }
 impl LinkedRoot {
@@ -662,22 +701,45 @@ impl LinkedRoot {
         Ok(Self { root: pin(&wt.root)?, gitfile: pin(&wt.root.join(".git"))? })
     }
 }
-impl<'a> OwnedRegistration<'a> {
+impl<'a> MoveSource<'a> {
+    pub(crate) fn take(
+        wt: &'a Registration,
+        directory: fs::File,
+        pins: LinkedRoot,
+        force: u8,
+        backlink: &[u8],
+    ) -> Result<Self> {
+        let file = RepairLink::read(&wt.root.join(".git"))?;
+        let back = RepairLink::read(&wt.dir.join("gitdir"))?;
+        let OwnedRegistration { mut pointer, directory, .. } = OwnedRegistration::take(wt, directory, force)?;
+        pointer.protect_empty()?;
+        let bytes = [backlink, b"\n"].concat();
+        let written = pointer.write_all(&bytes);
+        let (pointer, meta) = super::seal_draft(pointer, &bytes, "inspect move backlink")?;
+        written.map_err(|e| Error::io("write worktree link", &wt.dir, e))?;
+        let draft = RepairLink {
+            path: pointer.path().to_owned(),
+            parent: back.parent,
+            original: Some((Stamp::from_metadata(&meta), bytes)),
+        };
+        let links = MoveLinks { wt, directory, pins, force, file, back, draft };
+        Ok(Self { links, pointer })
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        self.links.pins.check(self.links.wt)?;
+        self.links.original(&self.links.wt.root)
+    }
+
     pub(crate) fn relocate(
         mut self,
-        pins: LinkedRoot,
         target: &Path,
-        backlink: &[u8],
         stale: Option<Reserved<'_>>,
         destination: impl Fn() -> Result<Option<fs::Metadata>>,
     ) -> Result<MovedRoot<'a>> {
-        let wt = self.wt;
-        self.pointer
-            .write_all(&[backlink, b"\n"].concat())
-            .map_err(|e| Error::io("write worktree link", &wt.dir, e))?;
+        let wt = self.links.wt;
         let validate = || {
             self.check()?;
-            pins.check(wt)?;
             destination()
         };
         if let Some(stale) = stale {
@@ -689,7 +751,8 @@ impl<'a> OwnedRegistration<'a> {
             super::claim::move_new(&wt.root, target).map_err(Into::into)
         };
         moved.map_err(|e| Error::io("move worktree", target, e))?;
-        Ok(MovedRoot { source: self, target: target.to_owned(), pins })
+        self.links.file.path = target.join(".git");
+        Ok(MovedRoot { source: self, target: target.to_owned() })
     }
 }
 impl Reserved<'_> {

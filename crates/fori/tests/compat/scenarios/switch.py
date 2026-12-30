@@ -6385,6 +6385,28 @@ echo '-----END PGP SIGNATURE-----'
     assert b'gpgsig' in r.setup('cat-file', 'commit', 'HEAD')
 
 
+def worktree_move_private(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '--lock', '--reason', 'keep', '../linked')
+    (r.base / 'linked/pending').write_bytes(b'staged\n')
+    r.setup('-C', '../linked', 'add', 'pending')
+    r.setup('-C', '../linked', 'update-ref', 'refs/worktree/keep', 'HEAD')
+    (r.base / 'linked/pending').write_bytes(b'local\n')
+    (r.base / 'parent').mkdir()
+    admin = r.root / '.git/worktrees/linked'
+    for source, target, mode in [('linked', 'again', '--no-relative-paths'),
+                                 ('again', 'parent/deep', '--relative-paths'),
+                                 ('parent/deep', 'parent/last', '--relative-paths')]:
+        yield step('worktree', 'move', '-f', '-f', mode, '../' + source, '../' + target)
+        root = r.base / target
+        assert (root / 'pending').read_bytes() == b'local\n'
+        assert (admin / 'locked').read_bytes().strip() == b'keep'
+        assert (admin / os.fsdecode((admin / 'gitdir').read_bytes().rstrip())).resolve() == root.resolve() / '.git'
+        assert r.setup('-C', '../' + target, 'show', ':pending').strip() == b'staged'
+        assert r.setup('-C', '../' + target, 'rev-parse', 'refs/worktree/keep') == r.setup('rev-parse', 'HEAD')
+        yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_move_links(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '--detach', '../original')
@@ -6727,6 +6749,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.legacy': stash_legacy, 'stash.labels': stash_labels, 'clean.root': clean_root,
          'stash.patch-scope': stash_patch_scope, 'stash.intent': stash_intent,
          'worktree.move-links': worktree_move_links, 'ls-files.monitor-flags': monitor_flags,
+         'worktree.move-private': worktree_move_private,
          'worktree.linked-modules': linked_modules,
          'submodule.move-link': module_move,
          'submodule.duplicate-link': module_duplicate,
