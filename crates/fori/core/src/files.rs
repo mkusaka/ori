@@ -663,6 +663,12 @@ impl Lock {
         Ok(ClosedLock { target: self.target, guard: self.temp.close()? })
     }
 
+    /// Close a disputed draft without publishing it or removing it on error or signal.
+    pub fn close_disputed(self) -> Result<()> {
+        live().remove(&self.temp.guard.1);
+        self.close().map(drop)
+    }
+
     /// Protect a completed draft across a hook, including cleanup on early return.
     /// Take the generation from the writer, never from a possibly replaced pathname.
     pub fn close_sealed(self) -> Result<(ClosedLock, fs::Metadata)> {
@@ -678,23 +684,19 @@ impl Lock {
         let stamp = {
             let mut files = live();
             let stamp = self.file().metadata().map_err(|e| Error::io("inspect lock", self.path(), e))?;
-            if empty && (stamp.len() != 0 || stamp.nlink() != 1) {
+            if stamp.nlink() != 1 || (empty && stamp.len() != 0) {
                 // Disarm signal and drop cleanup before even a failing close can release the writer.
                 files.remove(&self.temp.guard.1);
                 drop(files);
                 self.close()?;
-                return Err(Error::invalid("expected an empty private lock"));
+                let message = if empty { "expected an empty private lock" } else { "expected a private lock" };
+                return Err(Error::invalid(message));
             }
             let file = files.get_mut(&self.temp.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
             file.sealed = Some(Box::new(stamp.clone()));
             stamp
         };
-        let lock = self.close()?;
-        if stamp.nlink() != 1 {
-            lock.guard.keep();
-            return Err(Error::invalid("expected a private lock"));
-        }
-        Ok((lock, stamp))
+        Ok((self.close()?, stamp))
     }
 
     pub fn commit(self) -> Result<()> {

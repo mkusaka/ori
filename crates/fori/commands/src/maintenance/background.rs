@@ -4,8 +4,9 @@ use crate::{Context, ExitStatus, prune_packed::Stamp};
 use fori_core::{Error, FileMode, Lock, Result};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -168,7 +169,32 @@ pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Resu
     }
 }
 
-pub(crate) fn release(log: Option<(&Path, Option<Stamp>, &crate::gc::Guard)>) -> Result<Option<Lock>> {
+pub(crate) struct Diagnostic {
+    lock: Lock,
+    empty: Stamp,
+}
+
+impl Diagnostic {
+    fn check(&self) -> Result<u64> {
+        let path = self.lock.path();
+        let inspect = |e| Error::io("inspect GC diagnostic", path, e);
+        // fd 2 and the lock share a file offset. A peer's writes do not advance it.
+        let mut file = self.lock.file();
+        let written = file.stream_position().map_err(inspect)?;
+        let meta = file.metadata().map_err(inspect)?;
+        let current = Stamp::from_metadata(&meta);
+        if meta.nlink() != 1
+            || current.len != written
+            || (written == 0 && current != self.empty)
+            || !current.matches(path)
+        {
+            return Err(Error::invalid("gc.log draft changed during collection"));
+        }
+        Ok(written)
+    }
+}
+
+pub(crate) fn release(log: Option<(&Path, Option<Stamp>, &crate::gc::Guard)>) -> Result<Option<Diagnostic>> {
     // The parent waits through foreground work. This acknowledgement, not
     // the earlier re-exec, is the point where maintenance detaches.
     let _detach = log.is_none().then(|| fori_core::trace::region("maintenance", "detach"));
@@ -179,17 +205,26 @@ pub(crate) fn release(log: Option<(&Path, Option<Stamp>, &crate::gc::Guard)>) ->
             if current != previous {
                 return Err(Error::invalid("gc.log changed before detach"));
             }
-            pid.check()
+            pid.check()?;
+            let meta = lock.file().metadata().map_err(|e| Error::io("inspect GC diagnostic", lock.path(), e))?;
+            let empty = Stamp::from_metadata(&meta);
+            if meta.nlink() != 1 || empty.len != 0 || !empty.matches(lock.path()) {
+                return Err(Error::invalid("gc.log draft changed before detach"));
+            }
+            Ok(empty)
         });
-        if let Err(err) = ready {
-            lock.close_empty_sealed()?;
-            return Err(err);
-        }
-        Some(lock)
+        let empty = match ready {
+            Ok(empty) => empty,
+            Err(err) => {
+                lock.close_empty_sealed()?;
+                return Err(err);
+            }
+        };
+        Some(Diagnostic { lock, empty })
     } else {
         None
     };
-    rustix::stdio::dup2_stderr(lock.as_ref().map_or(&null, Lock::file))
+    rustix::stdio::dup2_stderr(lock.as_ref().map_or(&null, |log| log.lock.file()))
         .map_err(|e| Error::io("redirect", "stderr", e.into()))?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(&[1]).and_then(|()| stdout.flush()).map_err(|e| Error::io("signal", "maintenance", e))?;
@@ -198,28 +233,36 @@ pub(crate) fn release(log: Option<(&Path, Option<Stamp>, &crate::gc::Guard)>) ->
 }
 
 pub(crate) fn finish(
-    log: Option<Lock>,
+    log: Option<Diagnostic>,
     result: Result<ExitStatus>,
     path: &Path,
     previous: Option<Stamp>,
     check_owner: impl FnOnce() -> Result<()>,
 ) -> Result<ExitStatus> {
-    let status = match result {
-        Ok(status) => status,
-        Err(err) => {
-            let Some(lock) = &log else { return Err(err) };
-            // The same full disk can also reject the diagnostic. Never publish a partial line.
-            writeln!(io::stderr().lock(), "fatal: {err}")
-                .map_err(|e| Error::io("write GC diagnostic", lock.path(), e))?;
-            ExitStatus::Failure
-        }
-    };
-    let log = if let Some(lock) = log {
+    let (status, log) = if let Some(log) = log {
+        let mut checked = log.check();
+        let status = match result {
+            Err(err) if checked.is_ok() => {
+                // The same full disk can also reject the diagnostic. Never publish a partial line.
+                let written = writeln!(io::stderr().lock(), "fatal: {err}");
+                checked = log.check();
+                written.map(|()| ExitStatus::Failure).map_err(|e| Error::io("write GC diagnostic", log.lock.path(), e))
+            }
+            status => status,
+        };
         // stdout is already /dev/null. Do not append cleanup errors to a disputed draft via fd 2.
         rustix::stdio::dup2_stderr(io::stdout()).map_err(|e| Error::io("redirect", "stderr", e.into()))?;
-        Some(lock.close_sealed()?)
+        let closed = match checked {
+            Ok(0) => log.lock.close_empty_sealed()?,
+            Ok(_) => log.lock.close_sealed()?,
+            Err(err) => {
+                log.lock.close_disputed()?;
+                return Err(err);
+            }
+        };
+        (status?, Some(closed))
     } else {
-        None
+        (result?, None)
     };
     // Even a clean worker must not retire a diagnostic after another collector takes over.
     check_owner()?;

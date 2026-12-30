@@ -171,6 +171,30 @@ fn sealed_publication_and_cleanup_refuse_late_edits() -> Test {
 }
 
 #[test]
+fn disputed_close_preserves_the_name_and_writer_contents() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-disputed-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let target = dir.join("diagnostic");
+    let mut lock = Lock::take(&target, FileMode::Private)?;
+    let path = lock.path().to_owned();
+    lock.write_all(b"draft")?;
+    fs::write(&path, b"later")?;
+    lock.close_disputed()?;
+    assert_eq!(fs::read(&path)?, b"later");
+    assert!(!target.exists());
+    assert!(Lock::take(&target, FileMode::Private).is_err());
+
+    let mut shared = Lock::take(&dir.join("shared"), FileMode::Private)?;
+    shared.write_all(b"written")?;
+    fs::hard_link(shared.path(), dir.join("alias"))?;
+    assert!(shared.close_sealed().is_err());
+    assert_eq!(fs::read(dir.join("shared.lock"))?, b"written");
+    assert_eq!(fs::read(dir.join("alias"))?, b"written");
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn empty_reservations_preserve_edits_before_and_after_seal() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-empty-lock-{}", std::process::id()));
     fs::create_dir(&dir)?;
