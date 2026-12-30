@@ -637,6 +637,18 @@ def patch_outputs(repo, client):
                 assert child.returncode == 128 and not out and b'output' in err and b'not supported' not in err, (
                     layout, action, child.returncode, out, err)
                 assert repo.state(raw=True) == before, (layout, action)
+    for token in ('--no-signature', '--stdout', '--no-signat', '-sn'):
+        repo.write(token, b'peer data\n')
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '-1', '--output', token])
+        expected = 129 if token in ('--no-signature', '--stdout') else 128
+        assert code == expected and not out and err and repo.state(raw=True) == before, (token, code, out, err)
+    for option in ('signature-file', 'description-file'):
+        repo.write('input', b'not for publication\n')
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '-1', '--cover-letter', '-o', 'unsent',
+                                            f'--{option}=input', f'--no-{option}'])
+        assert code == 128 and not out and b'negating a selected' in err and repo.state(raw=True) == before, option
     # Zero is a valid patch serial but cannot share a file with the cover.
     repo.write('numbered/0', b'keep cover')
     for args in (['--numbered-files', '-o', 'numbered'], ['--filename-max-length=10', '-o', 'new']):

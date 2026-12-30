@@ -1786,6 +1786,78 @@ def mail_output_options(r):
     yield step('format-patch', '-1', '--output-directory')
 
 
+def mail_output_binding(r):
+    output_series(r)
+    r.write('--no-signature', b'keep this file\n')
+    yield step('format-patch', '-1', '--output', '--no-signature')
+    yield step('format-patch', '-1', '--output', '--stdout')
+    yield step('format-patch', '-1', '--output', '--', 'f')
+    yield step('format-patch', '-1', '--output', '--no-signature', 'series')
+    yield step('format-patch', '-1', '--output', '--cover-letter', '--subject-prefix', 'A=B', 'cover')
+    yield step('format-patch', '-1', '--output', '-p', '-n', '--to=a@example.org', 'plain')
+    yield step('format-patch', '-1', '--output=--literal', '--no-signature')
+
+
+def mail_required_values(r):
+    output_series(r)
+    for flag in ('--base', '--to', '--cc', '--add-header', '--in-reply-to', '--signature', '--signature-file',
+                 '--suffix', '--range-diff', '--range-diff-notes', '--interdiff', '--commit-list-format',
+                 '--cover-from-description', '--description-file', '--reroll-count', '--subject-prefix',
+                 '--creation-factor', '--output', '-v', '-O', '--encoding', '--grep', '--max-count'):
+        yield step('format-patch', '--stdout', '-1', flag)
+
+
+def mail_revision_values(r):
+    output_series(r)
+    yield step('format-patch', '--stdout', '--grep', '--no-signature', 'change 1', '--root')
+    yield step('format-patch', '--stdout', '--max-count', '--zero-commit', '1')
+    yield step('format-patch', '--stdout', '--encoding', '--subject-prefix', 'Test', 'UTF-8', '-1')
+    yield step('format-patch', '--stdout', '-O', '--no-signature', 'signature', '-1')
+    yield step('format-patch', '--stdout', '--base', 'HEAD~2', '--base', 'HEAD~', '-1')
+    yield step('format-patch', '--stdout', '--signature', '--', '--subject-prefix=A=B', '-1', '--', 'f')
+    yield step('format-patch', '--stdout', '--signature', '--cover-letter', '--to=a=b', '-1')
+
+
+def mail_file_operands(r):
+    output_series(r)
+    r.write('desc', b'Mail subject\n\nDetails\n')
+    yield step('format-patch', '--stdout', '--signature-file=:(optional)missing', '-1')
+    yield step('format-patch', '--stdout', '--signature-file', ':(optional)signature', '-1')
+    yield step('format-patch', '--stdout', '--signature-file', 'signature', '--signature-file=:(optional)missing', '-1')
+    yield step('format-patch', '--stdout', '--description-file=:(optional)desc', '--cover-letter', '-1')
+    yield step('format-patch', '--stdout', '--description-file', 'desc', '--description-file=:(optional)missing',
+               '--cover-letter', '-1')
+
+
+def mail_undo_options(r):
+    output_series(r)
+    r.setup('config', 'branch.main.description', 'Heading\n\nBody')
+    yield step('format-patch', '--stdout', '--no-progress', '--in-reply-to=parent', '--no-in-reply-to', '-1')
+    yield step('format-patch', '--stdout', '--interdiff', 'HEAD~', '--no-interdiff', '-1')
+    yield step('format-patch', '--stdout', '--range-diff=HEAD~2..HEAD~', '--no-range-diff', '-2')
+    yield step('format-patch', '--stdout', '--cover-from-description=bad', '--no-cover-from-description',
+               '--cover-letter', '-1')
+    yield step('format-patch', '--stdout', '--cover-from-description=bad', '--cover-from-description', 'subject',
+               '--cover-letter', '-1')
+    yield step('format-patch', '--stdout', '--cover-from-description=bad', '-1')
+    yield step('format-patch', '-o', 'missing', '--interdiff=not-a-revision', '--no-interdiff', '-1')
+
+
+def mail_creation_factor(r):
+    output_series(r)
+    for value in ('-5', '075', '0x64', '09', '2g'):
+        yield step('format-patch', '--stdout', '--creation-factor', value, '--range-diff', 'HEAD~2..HEAD~', '-1')
+    yield step('format-patch', '--stdout', '--creation-factor=-1', '-1')
+    yield step('format-patch', '--stdout', '--no-creation-factor', '-1')
+
+
+def mail_stat_switches(r):
+    output_series(r)
+    for options in (('--patch',), ('-p',), ('--stat', '--no-stat'), ('--stat', '-p'), ('--no-stat', '--stat'),
+                    ('--inline=part', '--no-inline'), ('--no-subject-prefix',)):
+        yield step('format-patch', '--stdout', '-1', *options)
+
+
 def mail_output_nested(r):
     output_series(r)
     yield step('format-patch', '-o', 'new/empty', 'HEAD..HEAD')
@@ -3758,6 +3830,13 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-auto-number': mail_auto_number,
          'patches.mail-cover-list-reset': mail_cover_list_reset,
          'patches.mail-output-options': mail_output_options,
+         'patches.mail-output-binding': mail_output_binding,
+         'patches.mail-required-values': mail_required_values,
+         'patches.mail-revision-values': mail_revision_values,
+         'patches.mail-file-operands': mail_file_operands,
+         'patches.mail-undo-options': mail_undo_options,
+         'patches.mail-creation-factor': mail_creation_factor,
+         'patches.mail-stat-switches': mail_stat_switches,
          'patches.mail-output-nested': mail_output_nested,
          'patches.mail-output-config': mail_output_config,
          'patches.am-messages': am_messages,

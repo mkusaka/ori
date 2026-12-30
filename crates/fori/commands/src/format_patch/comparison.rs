@@ -89,28 +89,8 @@ impl<'a> Comparison<'a> {
             _ if let Some(style) = arg.strip_prefix(b"--thread=") => {
                 self.thread = super::headers::Thread::parse(Some(style))?
             }
-            _ if let Some(id) = arg.strip_prefix(b"--in-reply-to=") => self.reply = Some(super::headers::reply_id(id)?),
             b"--no-commit-list-format" => self.list = None,
-            _ if let Some(fmt) = arg.strip_prefix(b"--commit-list-format=") => self.list = Some(fmt.to_vec()),
-            _ if let Some(value) = arg.strip_prefix(b"--cover-from-description=") => {
-                self.description = super::cover::Mode::parse(value)?
-            }
-            _ if let Some(file) = arg.strip_prefix(b"--description-file=") => self.description_file = Some(file),
-            b"--notes" => {
-                self.notes.enabled = Some(true);
-                self.notes.defaults = true;
-            }
-            b"--no-notes" => self.notes = Selection::default(),
             b"--no-range-diff-notes" => self.range_notes = Some(Selection::default()),
-            _ if let Some(name) = arg.strip_prefix(b"--notes=") => self.notes.add(name),
-            _ if let Some(name) = arg.strip_prefix(b"--range-diff-notes=") => {
-                self.range_notes.get_or_insert_with(Selection::default).add(name)
-            }
-            _ if let Some(name) = arg.strip_prefix(b"--range-diff=") => self.previous = Some(name),
-            _ if let Some(name) = arg.strip_prefix(b"--interdiff=") => self.interdiff = Some(name),
-            _ if let Some(version) = arg.strip_prefix(b"-v").or_else(|| arg.strip_prefix(b"--reroll-count=")) => {
-                self.reroll(version)?;
-            }
             _ => return Ok(false),
         }
         Ok(true)

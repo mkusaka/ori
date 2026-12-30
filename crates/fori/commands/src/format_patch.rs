@@ -81,11 +81,7 @@ pub(crate) fn rebase_mail<H: HashKind>(ctx: &mut Context<'_>, id: fori_core::Id<
     Ok(mail)
 }
 
-fn integer_option(name: &str, value: Option<&[u8]>) -> Option<i32> {
-    let Some(value) = value else {
-        eprintln!("error: option `{name}' requires a value");
-        return None;
-    };
+fn integer_option(name: &str, value: &[u8]) -> Option<i32> {
     match fori_repo::config_integer(value) {
         Ok(n) => match i32::try_from(n) {
             Ok(n) => return Some(n),
@@ -110,12 +106,15 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     let configured_dir = ctx.repo.config.get("format.outputdirectory").map(<[u8]>::to_vec);
     let optional_base =
         ctx.repo.config.get("format.useautobase").is_some_and(|value| value.eq_ignore_ascii_case(b"whenAble"));
-    let mut signature_file = if ctx.repo.config.get("format.signature").is_none() {
+    let configured_signature_file = if ctx.repo.config.get("format.signature").is_none() {
         ctx.repo.config.get("format.signaturefile").map(<[u8]>::to_vec)
     } else {
         None
     };
+    let mut signature_file = None;
     let mut explicit_signature = false;
+    let mut description = None;
+    let mut interdiff = None;
     let encoding = ctx
         .repo
         .config
@@ -183,22 +182,184 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         }
     };
     opts.diff.push(prefix_mode.into());
+    // Mail options come out before revision and diff options bind operands.
+    // In particular, `--output --no-signature` must not write a file named --no-signature.
+    let mut remaining = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
+        let raw = arg.as_bytes();
+        let (key, attached) = match raw {
+            [b'-', b'o' | b'v', tail @ ..] if !tail.is_empty() => (&raw[..2], Some(tail)),
+            [b'-', b'-', ..] if let Some(i) = raw.iter().position(|&b| b == b'=') => (&raw[..i], Some(&raw[i + 1..])),
+            _ => (raw, None),
+        };
+        macro_rules! required {
+            () => {{
+                let Some(value) = attached.or_else(|| iter.next().map(|v| v.as_bytes())) else {
+                    if let Some(name) = key.strip_prefix(b"--") {
+                        eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(name));
+                    } else {
+                        eprintln!("error: switch `{}' requires a value", char::from(key[1]));
+                    }
+                    return Ok(ExitStatus::Usage);
+                };
+                value
+            }};
+        }
+        match key {
+            b"--creation-factor" | b"--start-number" | b"--filename-max-length" => {
+                let Some(n) = integer_option(&String::from_utf8_lossy(&key[2..]), required!()) else {
+                    return Ok(ExitStatus::Usage);
+                };
+                match key {
+                    b"--creation-factor" => opts.comparison.factor = usize::try_from(n).ok(),
+                    b"--start-number" => opts.start = usize::try_from(n).unwrap_or(1),
+                    _ => opts.filename_max = n.max(0) as usize,
+                }
+            }
+            b"--in-reply-to" => opts.comparison.reply = Some(headers::reply_id(required!())?),
+            b"--commit-list-format" => opts.comparison.list = Some(required!().to_vec()),
+            b"--base" => {
+                opts.base = Some(required!());
+                opts.optional_base = false;
+            }
+            b"--signature-file" | b"--description-file" => {
+                let value = required!();
+                let file = if let Some(file) = value.strip_prefix(b":(optional)") {
+                    let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(file));
+                    if !path.try_exists().map_err(|e| Error::io("stat optional file", path, e))? {
+                        continue;
+                    }
+                    file
+                } else {
+                    value
+                };
+                if key == b"--signature-file" {
+                    signature_file = Some(file);
+                } else {
+                    opts.comparison.description_file = Some(file);
+                }
+            }
+            b"--to" | b"--cc" | b"--add-header" => opts.headers.add(key, required!())?,
+            b"-v" | b"--reroll-count" => opts.comparison.reroll(required!())?,
+            b"--suffix" => opts.suffix = required!(),
+            b"--range-diff-notes" => opts.comparison.range_notes.get_or_insert_with(Default::default).add(required!()),
+            b"--interdiff" => {
+                // Unlike --range-diff, each object name is resolved even if later cleared.
+                let value = required!();
+                let id = match ctx.repo.layout.format {
+                    Format::Sha1 => revision::resolve::<Sha1>(ctx, value).map(|rev| rev.id.hex()),
+                    Format::Sha256 => revision::resolve::<Sha256>(ctx, value).map(|rev| rev.id.hex()),
+                };
+                match id {
+                    Ok(id) => interdiff = Some(id),
+                    Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                        eprintln!("error: malformed object name '{}'", String::from_utf8_lossy(value));
+                        return Ok(ExitStatus::Usage);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            b"--range-diff" => opts.comparison.previous = Some(required!()),
+            b"--cover-from-description" => description = Some(required!()),
+            b"--signature" => {
+                explicit_signature = true;
+                opts.signature = required!();
+            }
+            b"--subject-prefix" => {
+                explicit_prefix = true;
+                opts.prefix = required!();
+            }
+            b"-o" | b"--output-directory" => {
+                if opts.dir.replace(required!()).is_some() {
+                    return Err(Error::invalid("two output directories?"));
+                }
+            }
+            _ => match raw {
+                b"--" => {
+                    paths = iter.as_slice();
+                    break;
+                }
+                b"--stdout" | b"--no-stdout" => opts.stdout = arg == "--stdout",
+                b"--no-progress" => (),
+                b"--no-base" => opts.base = None,
+                b"--no-creation-factor" => opts.comparison.factor = Some(0),
+                b"--no-in-reply-to" => opts.comparison.reply = None,
+                b"--no-signature-file" if signature_file.is_none() && configured_signature_file.is_none() => (),
+                b"--no-description-file" if opts.comparison.description_file.is_none() => (),
+                b"--no-signature-file" | b"--no-description-file" => {
+                    return Err(Error::unsupported("negating a selected mail input file"));
+                }
+                b"--no-cover-from-description" => description = None,
+                b"--no-range-diff" => opts.comparison.previous = None,
+                b"--no-interdiff" => interdiff = None,
+                b"--no-stat" | b"-p" => opts.stat = false,
+                b"--rfc" => rfc = b"RFC",
+                b"--no-rfc" => rfc = b"",
+                v if let Some(value) = v.strip_prefix(b"--rfc=") => rfc = value,
+                b"--from" => opts.comparison.sender = headers::Sender::Committer,
+                b"--no-from" => opts.comparison.sender = headers::Sender::Author,
+                v if let Some(from) = v.strip_prefix(b"--from=") => {
+                    opts.comparison.sender = headers::Sender::explicit(from)?
+                }
+                b"--force-in-body-from" | b"--no-force-in-body-from" => {
+                    opts.comparison.force_from = arg == "--force-in-body-from"
+                }
+                b"--ignore-if-in-upstream" | b"--no-ignore-if-in-upstream" => {
+                    opts.ignore_upstream = arg == "--ignore-if-in-upstream"
+                }
+                key @ (b"--no-to" | b"--no-cc" | b"--no-add-header") => opts.headers.reset(key),
+                b"--attach" | b"--inline" => {
+                    let disposition = if arg == "--attach" { Disposition::Attachment } else { Disposition::Inline };
+                    opts.multipart = Some(Multipart { disposition, boundary: b"2.98.0" });
+                }
+                v if let Some(boundary) = v.strip_prefix(b"--attach=") => {
+                    opts.multipart = Some(Multipart { disposition: Disposition::Attachment, boundary });
+                }
+                v if let Some(boundary) = v.strip_prefix(b"--inline=") => {
+                    opts.multipart = Some(Multipart { disposition: Disposition::Inline, boundary });
+                }
+                b"--no-attach" => opts.multipart = None,
+                b"--numbered-files" | b"--no-numbered-files" => opts.numbered_files = arg == "--numbered-files",
+                b"--no-reroll-count" => opts.comparison.version = None,
+                b"--no-suffix" => opts.suffix = &suffix,
+                b"--no-filename-max-length" => opts.filename_max = 0,
+                v if opts.comparison.option(v)? => (),
+                b"-q" | b"--quiet" | b"--no-quiet" => opts.quiet = arg != "--no-quiet",
+                b"--zero-commit" | b"--no-zero-commit" => opts.zero = arg == "--zero-commit",
+                b"--numbered" | b"-n" => opts.number = Some(true),
+                b"--no-start-number" => opts.start = 0,
+                b"--no-numbered" | b"-N" => opts.number = Some(false),
+                b"-k" | b"--keep-subject" => opts.keep = true,
+                b"--no-signature" => {
+                    explicit_signature = true;
+                    opts.signature = b"";
+                }
+                b"--signoff" | b"-s" => opts.signoff = true,
+                b"--no-signoff" => opts.signoff = false,
+                b"--no-binary" | b"--binary" => opts.no_binary = arg == "--no-binary",
+                _ => remaining.push(arg),
+            },
+        }
+    }
+    opts.comparison.interdiff = interdiff.as_ref().map(|id| id.as_bytes());
+    if let Some(mode) = description {
+        opts.comparison.description = cover::Mode::parse(mode)?;
+    }
+    let mut iter = remaining.into_iter();
+    while let Some(arg) = iter.next() {
         match arg.as_bytes() {
-            b"--stdout" | b"--no-stdout" => opts.stdout = arg == "--stdout",
             b"--output" => {
-                opts.output = Some(iter.next().ok_or_else(|| Error::invalid("missing output path"))?.as_bytes())
+                let Some(path) = iter.next() else {
+                    eprintln!("error: option `output' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                if path.as_bytes().starts_with(b"-") && path != "-" {
+                    return Err(Error::unsupported("ambiguous format-patch output operand"));
+                }
+                opts.output = Some(path.as_bytes());
             }
             v if let Some(path) = v.strip_prefix(b"--output=") => opts.output = Some(path),
-            b"--creation-factor" => {
-                opts.comparison.factor = Some(revision::number(
-                    iter.next().ok_or_else(|| Error::invalid("missing creation factor"))?.as_bytes(),
-                )?)
-            }
-            v if let Some(n) = v.strip_prefix(b"--creation-factor=") => {
-                opts.comparison.factor = Some(revision::number(n)?)
-            }
             b"--name-only" | b"--name-status" | b"--check" => {
                 return Err(Error::invalid(format!("{} does not make sense", arg.to_string_lossy())));
             }
@@ -206,130 +367,38 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 opts.stat = false;
                 opts.diff.push(arg.clone());
             }
-            b"--in-reply-to" => {
-                let value = iter.next().ok_or_else(|| Error::invalid("missing in-reply-to"))?;
-                opts.comparison.reply = Some(headers::reply_id(value.as_bytes())?);
-            }
-            b"--commit-list-format" => {
-                let value = iter.next().ok_or_else(|| Error::invalid("missing commit list format"))?;
-                opts.comparison.list = Some(value.as_bytes().to_vec());
-            }
             b"--right-only" => opts.right_only = true,
             b"--cherry-pick" => opts.cherry_pick = true,
             b"--topo-order" => opts.topo = true,
-            b"--no-base" => opts.base = None,
-            v if let Some(base) = v.strip_prefix(b"--base=") => {
-                opts.base = Some(base);
-                opts.optional_base = false;
+            b"--encoding" | b"--grep" | b"--max-count" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| Error::invalid(format!("Option '{}' requires a value", arg.to_string_lossy())))?
+                    .as_bytes();
+                match arg.as_bytes() {
+                    b"--encoding" => opts.encoding = value,
+                    b"--grep" => opts.grep.push(value),
+                    _ => opts.limit = Some(revision::number(value)?),
+                }
             }
-            b"--rfc" => rfc = b"RFC",
-            b"--no-rfc" => rfc = b"",
-            v if let Some(value) = v.strip_prefix(b"--rfc=") => rfc = value,
             v if let Some(label) = v.strip_prefix(b"--encoding=") => opts.encoding = label,
-            [b'-', b'U', n @ ..] if !n.is_empty() => opts.diff.push(arg.clone()),
-            b"--signature-file" => {
-                signature_file =
-                    Some(iter.next().ok_or_else(|| Error::invalid("missing signature file"))?.as_bytes().to_vec())
-            }
-            v if let Some(file) = v.strip_prefix(b"--signature-file=") => signature_file = Some(file.to_vec()),
             v if let Some(pattern) = v.strip_prefix(b"--grep=") => opts.grep.push(pattern),
-            b"--from" => opts.comparison.sender = headers::Sender::Committer,
-            b"--no-from" => opts.comparison.sender = headers::Sender::Author,
-            v if let Some(from) = v.strip_prefix(b"--from=") => {
-                opts.comparison.sender = headers::Sender::explicit(from)?
-            }
-            b"--force-in-body-from" | b"--no-force-in-body-from" => {
-                opts.comparison.force_from = arg == "--force-in-body-from"
-            }
+            [b'-', b'U', n @ ..] if !n.is_empty() => opts.diff.push(arg.clone()),
             b"--always" => (),
-            b"--no-always" => return Err(Error::invalid("unrecognized argument: --no-always")),
             b"--encode-email-headers" | b"--no-encode-email-headers" => opts.encode = arg == "--encode-email-headers",
-            b"--ignore-if-in-upstream" | b"--no-ignore-if-in-upstream" => {
-                opts.ignore_upstream = arg == "--ignore-if-in-upstream"
-            }
-            key @ (b"--no-to" | b"--no-cc" | b"--no-add-header") => opts.headers.reset(key),
-            key @ (b"--to" | b"--cc" | b"--add-header") => {
-                let value = iter.next().ok_or_else(|| Error::invalid("missing header value"))?;
-                opts.headers.add(key, value.as_bytes())?;
-            }
-            v if v.starts_with(b"--to=") || v.starts_with(b"--cc=") || v.starts_with(b"--add-header=") => {
-                let mut parts = v.splitn(2, |&c| c == b'=');
-                opts.headers.add(parts.next().unwrap_or_default(), parts.next().unwrap_or_default())?;
-            }
-            b"--attach" | b"--inline" => {
-                let disposition = if arg == "--attach" { Disposition::Attachment } else { Disposition::Inline };
-                opts.multipart = Some(Multipart { disposition, boundary: b"2.98.0" });
-            }
-            v if let Some(boundary) = v.strip_prefix(b"--attach=") => {
-                opts.multipart = Some(Multipart { disposition: Disposition::Attachment, boundary });
-            }
-            v if let Some(boundary) = v.strip_prefix(b"--inline=") => {
-                opts.multipart = Some(Multipart { disposition: Disposition::Inline, boundary });
-            }
-            b"--no-attach" | b"--no-inline" => opts.multipart = None,
-            b"--numbered-files" | b"--no-numbered-files" => opts.numbered_files = arg == "--numbered-files",
-            b"--no-reroll-count" => opts.comparison.version = None,
-            b"--no-suffix" => opts.suffix = &suffix,
-            b"-v" | b"--reroll-count" => {
-                opts.comparison.reroll(iter.next().ok_or_else(|| Error::invalid("missing reroll count"))?.as_bytes())?
-            }
-            b"--no-filename-max-length" => opts.filename_max = 0,
-            v if v == b"--filename-max-length" || v.starts_with(b"--filename-max-length=") => {
-                let value = v.strip_prefix(b"--filename-max-length=").or_else(|| iter.next().map(|v| v.as_bytes()));
-                let Some(n) = integer_option("filename-max-length", value) else { return Ok(ExitStatus::Usage) };
-                opts.filename_max = n.max(0) as usize;
-            }
-            b"--suffix" => opts.suffix = iter.next().ok_or_else(|| Error::invalid("missing suffix"))?.as_bytes(),
-            v if let Some(suffix) = v.strip_prefix(b"--suffix=") => opts.suffix = suffix,
-            b"--range-diff-notes" => {
-                let Some(value) = iter.next() else {
-                    eprintln!("error: option `range-diff-notes' requires a value");
-                    return Ok(ExitStatus::Usage);
-                };
-                opts.comparison.range_notes.get_or_insert_with(Default::default).add(value.as_bytes());
-            }
-            b"--interdiff" => {
-                opts.comparison.interdiff =
-                    Some(iter.next().ok_or_else(|| Error::invalid("missing interdiff value"))?.as_bytes())
-            }
-            b"--range-diff" => {
-                opts.comparison.previous =
-                    Some(iter.next().ok_or_else(|| Error::invalid("missing range-diff value"))?.as_bytes())
-            }
-            b"--cover-from-description" => {
-                opts.comparison.description =
-                    cover::Mode::parse(iter.next().ok_or_else(|| Error::invalid("missing cover mode"))?.as_bytes())?
-            }
-            b"--description-file" => {
-                opts.comparison.description_file =
-                    Some(iter.next().ok_or_else(|| Error::invalid("missing description file"))?.as_bytes())
-            }
-            v if opts.comparison.option(v)? => (),
-            b"-q" | b"--quiet" | b"--no-quiet" => opts.quiet = arg != "--no-quiet",
             b"--root" => opts.root = true,
-            b"--zero-commit" | b"--no-zero-commit" => opts.zero = arg == "--zero-commit",
-            b"--numbered" | b"-n" => opts.number = Some(true),
-            b"--no-start-number" => opts.start = 0,
-            v if v == b"--start-number" || v.starts_with(b"--start-number=") => {
-                let value = v.strip_prefix(b"--start-number=").or_else(|| iter.next().map(|v| v.as_bytes()));
-                let Some(n) = integer_option("start-number", value) else { return Ok(ExitStatus::Usage) };
-                opts.start = usize::try_from(n).unwrap_or(1);
+            b"--notes" => {
+                opts.comparison.notes.enabled = Some(true);
+                opts.comparison.notes.defaults = true;
             }
-            b"--no-numbered" | b"-N" => opts.number = Some(false),
-            b"-k" | b"--keep-subject" => opts.keep = true,
-            b"--no-signature" => {
-                explicit_signature = true;
-                opts.signature = b"";
-            }
-            b"--signature" => {
-                explicit_signature = true;
-                opts.signature = iter.next().ok_or_else(|| Error::invalid("missing signature"))?.as_bytes()
-            }
-            b"--signoff" | b"-s" => opts.signoff = true,
-            b"--no-signoff" => opts.signoff = false,
-            b"--no-binary" | b"--binary" => opts.no_binary = arg == "--no-binary",
+            b"--no-notes" => opts.comparison.notes = Default::default(),
+            v if let Some(name) = v.strip_prefix(b"--notes=") => opts.comparison.notes.add(name),
             b"-m" => opts.per_parent = true,
-            b"--no-stat" | b"-p" | b"--patch" => opts.stat = false,
+            b"--no-always" | b"--no-inline" | b"--no-subject-prefix" => {
+                return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
+            }
+            // The diff switch does not suppress format-patch's default stat like -p does.
+            b"--patch" => (),
             b"--stat" => {
                 opts.stat = true;
                 opts.summary = false;
@@ -344,49 +413,20 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             [b'-', b'O', path @ ..] => {
                 opts.diff.push(arg.clone());
                 if path.is_empty() {
-                    opts.diff.push(iter.next().ok_or_else(|| Error::invalid("missing orderfile"))?.clone());
+                    let Some(order) = iter.next() else {
+                        eprintln!("error: switch `O' requires a value");
+                        return Ok(ExitStatus::Usage);
+                    };
+                    opts.diff.push(order.clone());
                 }
-            }
-            v if v.starts_with(b"-o") || v == b"--output-directory" || v.starts_with(b"--output-directory=") => {
-                let name = match v {
-                    b"-o" | b"--output-directory" => {
-                        let Some(value) = iter.next() else {
-                            let label = if v == b"-o" { "switch `o'" } else { "option `output-directory'" };
-                            eprintln!("error: {label} requires a value");
-                            return Ok(ExitStatus::Usage);
-                        };
-                        value.as_bytes()
-                    }
-                    [b'-', b'o', name @ ..] => name,
-                    _ => v.strip_prefix(b"--output-directory=").unwrap_or_default(),
-                };
-                if opts.dir.replace(name).is_some() {
-                    return Err(Error::invalid("two output directories?"));
-                }
-            }
-            v if let Some(prefix) = v.strip_prefix(b"--subject-prefix=") => {
-                explicit_prefix = true;
-                opts.prefix = prefix;
-            }
-            b"--subject-prefix" => {
-                explicit_prefix = true;
-                opts.prefix = iter.next().ok_or_else(|| Error::invalid("missing subject prefix"))?.as_bytes();
             }
             b"--pretty=mboxrd" => opts.comparison.mboxrd = true,
             b"--relative" | b"--no-relative" | b"--ignore-submodules" => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--ignore-submodules=") => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--relative=") => opts.diff.push(arg.clone()),
-            v if let Some(sig) = v.strip_prefix(b"--signature=") => {
-                explicit_signature = true;
-                opts.signature = sig;
-            }
             v if let Some(n) = v.strip_prefix(b"--max-count=") => opts.limit = Some(revision::number(n)?),
             [b'-', n @ ..] if !n.is_empty() && n.iter().all(u8::is_ascii_digit) => {
                 opts.limit = Some(revision::number(n)?)
-            }
-            b"--" => {
-                paths = iter.as_slice();
-                break;
             }
             [b'-', ..] => return Err(Error::unsupported("format-patch option")),
             v => opts.revs.push(v),
@@ -451,6 +491,8 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     }
     if explicit_signature {
         signature_file = None;
+    } else {
+        signature_file = signature_file.or(configured_signature_file.as_deref());
     }
     if !paths.is_empty() {
         opts.paths = paths;
@@ -465,8 +507,8 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         opts.comparison.mboxrd = false;
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => series::<Sha1>(ctx, &opts, capture, signature_file.as_deref()),
-        Format::Sha256 => series::<Sha256>(ctx, &opts, capture, signature_file.as_deref()),
+        Format::Sha1 => series::<Sha1>(ctx, &opts, capture, signature_file),
+        Format::Sha256 => series::<Sha256>(ctx, &opts, capture, signature_file),
     }
 }
 

@@ -19,7 +19,9 @@ impl Mode {
             b"none" => Ok(Self::None),
             b"subject" => Ok(Self::Subject),
             b"auto" => Ok(Self::Auto),
-            _ => Err(Error::invalid("invalid cover from description mode")),
+            _ => {
+                Err(Error::invalid(format!("{}: invalid cover from description mode", String::from_utf8_lossy(value))))
+            }
         }
     }
 }
