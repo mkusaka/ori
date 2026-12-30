@@ -1587,6 +1587,33 @@ def reset_directory(r):
     assert not (r.root / 'outside').exists()
 
 
+def cleanup_aliases(clean):
+    def scenario(r):
+        r.write('keep/file', b'keep\n')
+        r.write('out/tracked', b'tracked\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'keep')
+        if not clean:
+            r.write('.git/info/exclude', b'out/\n')
+        local = r.write('out/deep/local', b'private\n')
+        outside = r.root / 'keep/local'
+        os.link(local, outside)
+        os.link(local, r.root / 'out/alias')
+        (r.root / 'out/link').symlink_to('../keep/file')
+        (r.root / 'out/empty').mkdir()
+        if clean:
+            yield step('sparse-checkout', 'clean', '-n')
+            assert outside.stat().st_nlink == 3
+            yield step('sparse-checkout', 'clean', '-f')
+        else:
+            yield step('sparse-checkout', 'reapply')
+        assert not (r.root / 'out').exists()
+        assert outside.stat().st_nlink == 1 and outside.read_bytes() == b'private\n'
+        assert (r.root / 'keep/file').read_bytes() == b'keep\n'
+    return scenario
+
+
 def reapply_staged(r):
     r.write('one/a', b'one\n')
     r.write('two/b', b'two\n')
@@ -1696,6 +1723,8 @@ cases['sparse.stash-create'] = stash_create(False)
 cases['sparse.stash-create-index'] = stash_create(True)
 cases['sparse.apply-outside'] = apply_outside
 cases['sparse.reapply-staged'] = reapply_staged
+cases['sparse.clean-aliases'] = cleanup_aliases(True)
+cases['sparse.reapply-aliases'] = cleanup_aliases(False)
 cases.update({f'sparse.add-inside.v{v}': add_inside(v) for v in (2, 4)})
 cases.update({f'sparse.status-conversion.v{v}': status_conversion(v) for v in (2, 4)})
 cases.update({f'sparse.populated-gitlink.v{v}': populated_gitlink(v) for v in (2, 4)})

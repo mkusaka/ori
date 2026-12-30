@@ -13,13 +13,14 @@ pub(super) fn apply<H: HashKind>(
     ctx: &Context<'_>,
     base: Snapshot<H>,
     rules: &Rules,
+    patterns: Option<&[u8]>,
     metadata: Update,
     conversion: Option<bool>,
 ) -> Result<ExitStatus> {
     if conversion == Some(true) && !matches!(&rules.0, super::Matcher::Cone(_)) {
         return Err(Error::unsupported("non-cone sparse index"));
     }
-    let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let mut tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let store = ctx.objects::<H>()?;
     // Expanding a sparse index can validate the staged trees before checkout.
     let store = checkout_index::promised(ctx, &store, || {
@@ -158,11 +159,13 @@ pub(super) fn apply<H: HashKind>(
     cleanup.warnings.append(&mut directories);
     updates.force_write = conversion.is_some();
     if conversion.is_none() && updates.is_empty() && cleanup.names.is_empty() {
-        let _held = LockedIndex::reserve(ctx, &base)?;
+        let held = LockedIndex::reserve(ctx, &base)?;
+        super::verify_patterns(ctx, patterns, "sparse reapply")?;
         if let Some(trees) = pending {
             trees.objects.commit()?;
         }
         metadata.start()?.publish()?;
+        held.release_submodule()?;
         warn_dirty(&cleanup.warnings, &dirty, &unmerged);
         return Ok(ExitStatus::Success);
     }
@@ -190,7 +193,7 @@ pub(super) fn apply<H: HashKind>(
     let prepared = checkout_index::prepare(ctx, &store, &base, None, &plan)?;
     updates.updated_workdir = !changes.is_empty();
     updates.updated_skipworktree = true;
-    let discard = prepared.cleanup(&base, &plan);
+    let discard = prepared.cleanup_paths(&base, &plan, false, None, !plan.removals.is_empty());
     let mut written = Vec::new();
     let mut finish = None;
     let edit = || {
@@ -201,11 +204,14 @@ pub(super) fn apply<H: HashKind>(
             }
         }
         cleanup.verify(&tree)?;
+        super::verify_patterns(ctx, patterns, "sparse reapply")?;
+        cleanup.save(ctx, &mut tree, &plan)?;
         if let Some(trees) = pending {
             trees.objects.commit()?;
         }
         finish = Some(metadata.start()?);
         written = checkout_index::materialize(ctx, &store, prepared, &tree, &plan)?;
+        super::verify_patterns(ctx, patterns, "sparse reapply")?;
         Ok(plan.files.iter().zip(&written).map(|((path, _), &stat)| (path.as_bytes().to_vec(), stat)).collect())
     };
     let result = if conversion == Some(true) {
@@ -214,8 +220,21 @@ pub(super) fn apply<H: HashKind>(
         let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
         checked.publish_sparse(ctx, cache, edit)
     };
-    result.inspect_err(|_| discard(ctx, &tree, &written))?;
-    finish.ok_or_else(|| Error::invalid("missing sparse checkout transition"))?.publish()?;
+    let installed = result.is_ok();
+    let result = result.inspect_err(|_| discard(ctx, &tree, &written)).and_then(|()| {
+        finish.ok_or_else(|| Error::invalid("missing sparse checkout transition"))?.publish().inspect_err(|_| {
+            eprintln!("warning: sparse index update was installed; inspect sparse settings before retrying");
+        })
+    });
+    // Tracked-only evictions are byte-proven against the installed index.
+    // A batch containing ignored inputs has no such backup on metadata failure.
+    if installed && cleanup.names.is_empty() {
+        let release = crate::restore::finish_inputs(&mut tree, true, Ok(()));
+        result?;
+        release?;
+    } else {
+        crate::restore::finish_inputs(&mut tree, true, result)?;
+    }
     warn_dirty(&cleanup.warnings, &dirty, &unmerged);
     Ok(ExitStatus::Success)
 }

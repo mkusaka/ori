@@ -304,8 +304,16 @@ impl Preimages {
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let link = OFlags::NOFOLLOW | OFlags::NONBLOCK;
             link | OFlags::CLOEXEC
-        } else {
+        } else if expected.metadata.mode & 0o170000 == 0o100000 {
             flags() | OFlags::NONBLOCK
+        } else {
+            // Never open a device or FIFO for reading during sparse recovery.
+            #[cfg(target_os = "linux")]
+            {
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(Errno::NOTSUP);
         };
         let pin = fs::openat(&self.directory, slot.leaf.as_str(), options, Mode::empty())?;
         if Input::from(fs::fstat(&pin)?) != expected || self.stat(slot)? != expected {

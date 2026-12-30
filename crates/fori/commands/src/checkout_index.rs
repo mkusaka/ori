@@ -326,7 +326,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     }
     let local = crate::restore::can_save_inputs(&plan);
     if local {
-        crate::restore::save_displaced(ctx, &mut tree, &plan, &displaced)?;
+        crate::restore::save_displaced(ctx, &mut tree, &plan, displaced.iter().map(|(name, _)| name.as_slice()))?;
     }
     let cleanup = opts.update.then(|| prepared.cleanup_paths(base, &plan, false, None, local));
     let stats = match materialize(ctx, &store, prepared, &tree, &plan) {

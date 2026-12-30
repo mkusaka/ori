@@ -39,22 +39,28 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if !dry && !force && config.boolean("clean.requireforce", true)? {
         return Err(Error::invalid("for safety, refusing to clean without one of --force or --dry-run"));
     }
-    let Some(Rules(Matcher::Cone(cone))) = Rules::open(ctx)? else {
+    let (Rules(Matcher::Cone(cone)), patterns) = Rules::load(&ctx.repo)? else {
         return Err(Error::invalid("invalid sparse-checkout cone"));
     };
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, &cone, dry, verbose),
-        Format::Sha256 => execute::<Sha256>(ctx, &cone, dry, verbose),
+        Format::Sha1 => execute::<Sha1>(ctx, &cone, &patterns, dry, verbose),
+        Format::Sha256 => execute::<Sha256>(ctx, &cone, &patterns, dry, verbose),
     }
 }
 
-fn execute<H: HashKind>(ctx: &mut Context<'_>, cone: &super::Cone, dry: bool, verbose: bool) -> Result<ExitStatus> {
+fn execute<H: HashKind>(
+    ctx: &mut Context<'_>,
+    cone: &super::Cone,
+    patterns: &[u8],
+    dry: bool,
+    verbose: bool,
+) -> Result<ExitStatus> {
     let (base, sparse) = read_expanded::<H>(ctx)?;
     let mut expanded = false;
     if base.index.conflicts().len() != 0 {
         return Err(Error::invalid("failed to convert index to a sparse index; resolve merge conflicts and try again"));
     }
-    let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let mut tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let mut cleanup = Cleanup::default();
     let mut output = Vec::new();
     let mut previous = &[][..];
@@ -128,8 +134,26 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, cone: &super::Cone, dry: bool, ve
             return Err(Error::invalid("invalid sparse cleanup plan"));
         };
         cleanup.include(&mut removals, Vec::new())?;
-        let _held = LockedIndex::reserve(ctx, &base)?;
-        tree.execute(&removals, |_| Err(Error::invalid("unexpected writes during sparse clean")))?;
+        let held = LockedIndex::reserve(ctx, &base)?;
+        let verify = || super::verify_patterns(ctx, Some(patterns), "sparse clean");
+        verify()?;
+        cleanup.save(ctx, &mut tree, &removals)?;
+        let result = tree
+            .execute(&removals, |_| Err(Error::invalid("unexpected writes during sparse clean")))
+            .and_then(|_| verify());
+        let result = match result {
+            Err(error) => {
+                tree.restore_unopened();
+                Err(error)
+            }
+            Ok(()) => held.release_submodule().inspect_err(|_| {
+                // A failed unlock can still have let a different writer in.
+                if let Ok(_guard) = LockedIndex::reserve(ctx, &base) {
+                    tree.restore_unopened();
+                }
+            }),
+        };
+        crate::restore::finish_inputs(&mut tree, false, result)?;
     }
     if advice {
         super::expansion_advice(ctx);

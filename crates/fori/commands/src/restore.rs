@@ -62,19 +62,19 @@ pub(super) fn finish_inputs(tree: &mut Worktree, publish: bool, result: Result<(
 
 // Retirement moves the original inode, not a clean approximation of its bytes.
 pub(super) fn save_inputs<H: HashKind>(ctx: &Context<'_>, work: &mut Worktree, plan: &Plan<'_, H>) -> Result<()> {
-    save_displaced(ctx, work, plan, &[])
+    save_displaced(ctx, work, plan, [])
 }
 
-pub(super) fn save_displaced<H: HashKind>(
+pub(super) fn save_displaced<'a, H: HashKind>(
     ctx: &Context<'_>,
     work: &mut Worktree,
     plan: &Plan<'_, H>,
-    displaced: &[(Vec<u8>, fori_work::FileStat)],
+    displaced: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<()> {
     let mut removed: std::collections::HashSet<_> = plan.removals.iter().map(|p| p.as_bytes()).collect();
     let keep: Vec<_> = plan.edits.iter().map(|(p, _)| removed.remove(p.as_bytes())).collect();
-    for (name, _) in displaced {
-        removed.remove(name.as_slice());
+    for name in displaced {
+        removed.remove(name);
     }
     if !removed.is_empty() {
         return Err(Error::invalid("checkout removal set changed"));

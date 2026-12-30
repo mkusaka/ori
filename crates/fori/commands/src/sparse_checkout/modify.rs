@@ -113,7 +113,7 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
     };
     let fold = config.boolean("core.ignorecase", false)?;
     if op == Operation::Disable {
-        return reapply::apply(ctx, base, &Rules::patterns(b"/*\n", true, fold), update, conversion);
+        return reapply::apply(ctx, base, &Rules::patterns(b"/*\n", true, fold), None, update, conversion);
     }
     let file = ctx.repo.layout.git_dir.join("info/sparse-checkout");
     if file.is_symlink() || file.parent().is_some_and(|p| p.is_symlink()) {
@@ -126,7 +126,7 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
     };
     if op == Operation::Reapply || (op == Operation::Init && old.is_some()) {
         let data = old.as_deref().ok_or_else(|| Error::invalid("missing sparse-checkout rules"))?;
-        return reapply::apply(ctx, base, &Rules::patterns(data, cone, fold), update, conversion);
+        return reapply::apply(ctx, base, &Rules::patterns(data, cone, fold), Some(data), update, conversion);
     }
     let mut input = Vec::new();
     if opts.stdin {
@@ -191,7 +191,7 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         base
     };
     update.patterns(file, old, data);
-    reapply::apply(ctx, base, &rules, update, conversion)
+    reapply::apply(ctx, base, &rules, None, update, conversion)
 }
 
 fn validate<H: HashKind>(
