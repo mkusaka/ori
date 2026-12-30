@@ -409,18 +409,16 @@ jobs:
       - *download-writers
       - *restore-writers
       - *trace
-      - shell: bash
-        run: |
-          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}' --seed 3001)
-          python3 "$SUITE/faults.py" "${args[@]}" --controls
-          python3 -u "$SUITE/faults.py" "${args[@]}" --sample 250 2>&1 | tee run.log
-          python3 -B "$SUITE/mixed_receipts.py" . '${{ matrix.kind }}' 3001
-      - if: ${{ !cancelled() }}
+      - name: Trial interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
+        id: trial
+        run: bash crates/fori/ci/mixed_trial.sh kills '${{ matrix.kind }}'
+      - name: Publish interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
+        if: &mixed-results ${{ !cancelled() && steps.trial.outputs.dir != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           if-no-files-found: error
           name: interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
-          path: run.log
+          path: &mixed-log ${{ steps.trial.outputs.dir }}/run.log
   kills-arm:
     needs: [plan, writer-arm-tools]
     if: needs.plan.outputs.kills_arm != ''
@@ -468,17 +466,18 @@ jobs:
           done
           echo "FORI=$HOME/fori-work/fori" >> "$GITHUB_ENV"
       - *trace
-      - shell: bash
+      - name: Trial writer-sites-${{ matrix.shard }}
+        id: trial
         env:
           WRITERS: ${{ matrix.writers }}
-        run: |
-          read -ra names <<< "$WRITERS"
-          python3 -u "$SUITE/faults.py" --upstream "$FORI_GIT" --fori "$FORI" --effects "${names[@]}" 2>&1 | tee run.log
-      - if: ${{ !cancelled() }}
+        run: bash crates/fori/ci/mixed_trial.sh effects
+      - name: Publish writer-sites-${{ matrix.shard }}
+        if: *mixed-results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: writer-sites-${{ matrix.shard }}
-          path: run.log
+          path: *mixed-log
+          if-no-files-found: error
   io-linux-tools:
     needs: plan
     if: &has-linux-io needs.plan.outputs.io_linux != ''
@@ -728,20 +727,20 @@ jobs:
       - *checkout
       - *series-clients
       - &run-series
-        shell: bash
-        run: |
-          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
-          python3 "$SUITE/sequences.py" "${args[@]}" --controls
-          python3 -u "$SUITE/mixed_jobs.py" --kind '${{ matrix.kind }}' --seed '${{ matrix.seed }}' --count '${{ matrix.count }}' 2>&1 | tee run.log
+        name: Trial series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
+        id: trial
+        run: bash crates/fori/ci/mixed_trial.sh series '${{ matrix.kind }}' '${{ matrix.seed }}' '${{ matrix.count }}'
       - &series-results
-        if: ${{ !cancelled() }}
+        name: Publish series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
+        if: *mixed-results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
+          if-no-files-found: error
           path: |
-            run.log
-            series-*.log
-            mixed-failures/
+            ${{ steps.trial.outputs.dir }}/run.log
+            ${{ steps.trial.outputs.dir }}/series-*.log
+            ${{ steps.trial.outputs.dir }}/mixed-failures/
   series-x64:
     needs: [plan, series-x64-tools]
     if: *has-x64-series
