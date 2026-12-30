@@ -6,9 +6,10 @@ use std::{fmt, io};
 pub struct Error(Box<Detail>);
 
 // Keep the broad Corrupt classification for callers handling damaged objects.
-enum Detail {
-    General(Reason),
-    HashPathMismatch(Reason),
+struct Detail {
+    reason: Reason,
+    hash_path_mismatch: bool,
+    ref_published: bool,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -41,11 +42,24 @@ impl Error {
     }
 
     pub fn hash_path_mismatch(actual: impl fmt::Display) -> Self {
-        Self(Box::new(Detail::HashPathMismatch(Reason::Corrupt(format!("{actual}: hash-path mismatch").into()))))
+        let mut error = Self::corrupt(format!("{actual}: hash-path mismatch"));
+        error.0.hash_path_mismatch = true;
+        error
     }
 
     pub fn is_hash_path_mismatch(&self) -> bool {
-        matches!(*self.0, Detail::HashPathMismatch(_))
+        self.0.hash_path_mismatch
+    }
+
+    /// Mark a failure following a successful reference publication, without changing its cause.
+    pub fn after_ref_publication(mut self) -> Self {
+        self.0.ref_published = true;
+        self
+    }
+
+    /// The reference transaction took effect. This says nothing about subsequent command steps.
+    pub fn is_ref_published(&self) -> bool {
+        self.0.ref_published
     }
 
     pub fn invalid(what: impl Into<String>) -> Self {
@@ -68,9 +82,7 @@ impl Error {
     }
 
     pub fn reason(&self) -> &Reason {
-        match &*self.0 {
-            Detail::General(reason) | Detail::HashPathMismatch(reason) => reason,
-        }
+        &self.0.reason
     }
 
     /// Whether a file or directory was not there.
@@ -82,7 +94,7 @@ impl Error {
 impl From<Reason> for Error {
     #[cold]
     fn from(reason: Reason) -> Self {
-        Self(Box::new(Detail::General(reason)))
+        Self(Box::new(Detail { reason, hash_path_mismatch: false, ref_published: false }))
     }
 }
 

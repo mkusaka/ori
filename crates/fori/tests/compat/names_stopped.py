@@ -421,6 +421,127 @@ def paired_cleanup(base, trace):
     r.git('fsck --full --strict')
 
 
+def late_compaction(base, trace, algorithm):
+    warning = b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update'
+    seed = Repo(base / 'seed', FORI, trace, True, algorithm=algorithm)
+    seed.git('config branch.main.description saved')
+    seed.git('config reftable.geometricFactor 255')
+    (seed.root / 'trace').touch()
+    hook = seed.dot / 'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
+    hook.chmod(0o755)
+
+    def members(r):
+        directory = r.dot / 'reftable'
+        listed = (directory / 'tables.list').read_text().splitlines()
+        check(set(p.name for p in directory.iterdir()) == {'tables.list', *listed}, listed)
+        return [(directory / name).read_bytes() for name in listed]
+
+    def receipt(r):
+        state = r.snapshot()
+        check(not r.errors and not list(r.dot.rglob('*.lock')), r.errors)
+        return state, r.git('reflog show --format=%H:%gs HEAD'), (r.dot / 'config').read_bytes()
+
+    def inject(r, command, op, nth, error):
+        leaf = 'tables.list' if op == 'rename' else 'tmp_fori_*'
+        events, hit = r.base / 'events', r.base / 'hit'
+        events.write_bytes(b'')
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_NTH=str(nth),
+                        OV_IO_LEAF=str(r.dot / 'reftable' / leaf), OV_IO_ERR=str(error), OV_IO_HIT=str(hit)):
+            result = r.run(command, exe=FORI)
+        check(hit.is_dir() and result.returncode == 128 and os.strerror(error).encode() in result.stderr,
+              (command, op, nth, result))
+        hit.rmdir()
+        return result.stderr
+
+    for label, command in (('move', 'branch -m main moved'), ('copy', 'branch -c main copied'),
+                           ('update', 'update-ref -m changed refs/heads/main HEAD~'),
+                           ('expire', 'reflog expire --expire=all refs/heads/main')):
+        clean = Repo(base / label / 'clean', FORI, trace, True, seed=seed)
+        clean.run(command, exe=FORI).check_returncode()
+        expected, compacted = receipt(clean), members(clean)
+        check(len(compacted) == 1, label)
+        hooks = (clean.root / 'trace').read_bytes()
+        # Relocation itself and expiry do not run transaction hooks; the HEAD move does.
+        check(hooks.count(b'committed\n') == int(label in ('move', 'update')), label)
+
+        # Fail the first manifest rename: the update did not happen.
+        early = Repo(base / label / 'early', FORI, trace, True, seed=seed)
+        original = receipt(early), members(early)
+        err = inject(early, command, 'rename', 1, errno.EIO)
+        check(warning not in err and original == (receipt(early), members(early)), label)
+        check(b'committed\n' not in (early.root / 'trace').read_bytes(), label)
+
+        if label == 'move':
+            blocked = Repo(base / label / 'blocked', FORI, trace, True, seed=seed)
+            blocked.git('config core.configLockTimeout 0')
+            config = (blocked.dot / 'config').read_bytes()
+            lock = blocked.dot / 'config.lock'
+            lock.write_bytes(b'peer')
+            inode = lock.stat().st_ino
+            err = inject(blocked, command, 'rename', 2, errno.EIO)
+            check(warning in err and b'config' in err and b'is not updated' not in err, err)
+            check(lock.stat().st_ino == inode and lock.read_bytes() == b'peer', err)
+            check((blocked.dot / 'config').read_bytes() == config, err)
+            check(blocked.git('symbolic-ref HEAD') == b'refs/heads/moved' and blocked.oid() == blocked.b, err)
+            lock.unlink()
+            blocked.git('fsck --full --strict')
+
+        # The second manifest is maintenance. A rename also updates HEAD separately.
+        for nth in ((2, 4) if label == 'move' else (2,)):
+            for op, error in (('write', errno.ENOSPC), ('rename', errno.EIO)):
+                r = Repo(base / label / f'{nth}-{op}', FORI, trace, True, seed=seed)
+                err = inject(r, command, op, nth, error)
+                check(err.splitlines().count(warning) == 1 and b'pack-refs --auto' in err, err)
+                check(b'is not updated' not in err, err)
+                check(receipt(r) == expected and (r.root / 'trace').read_bytes() == hooks, (command, nth))
+                before = members(r)
+                if label != 'move' or nth == 4:
+                    check(len(before) == 2, (label, nth))
+                    # A manual failure is not another committed reference transaction.
+                    err = inject(r, 'pack-refs --auto', 'rename', 1, errno.EIO)
+                    check(warning not in err and members(r) == before and receipt(r) == expected, err)
+                r.run('pack-refs --auto', exe=FORI).check_returncode()
+                check(members(r) == compacted and receipt(r) == expected, (command, nth))
+                check((r.root / 'trace').read_bytes() == hooks, 'maintenance repeated the transaction')
+
+
+def late_compaction_peer(base, trace, algorithm):
+    for change in ('reborn', 'switched', 'moved'):
+        # The Git peer appends while the original writer is between publication and compaction.
+        r = Repo(base / change, FORI, dict(trace, GIT_TEST_REFTABLE_AUTOCOMPACTION='true'),
+                 True, algorithm=algorithm)
+        r.git('config branch.main.description saved')
+        r.git('config reftable.geometricFactor 255')
+        r.git('branch other HEAD~')
+        r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+        peer = {'reborn': f'update-ref refs/heads/main {r.a}',
+                'switched': 'symbolic-ref HEAD refs/heads/other',
+                'moved': f'update-ref refs/heads/moved {r.a}'}[change]
+        events, hit = r.base / 'events', r.base / 'fault'
+        events.touch()
+        directory = r.dot / 'reftable'
+        saved = []
+
+        def state():
+            return r.snapshot(), (r.dot / 'config').read_bytes()
+
+        def save():
+            if change == 'moved':
+                r.git('symbolic-ref HEAD refs/heads/other')
+            saved.append((state(), {p.name: p.read_bytes() for p in directory.iterdir()}))
+
+        with patch.dict(r.env, OV_IO_LOG=str(events), OV_IO_OP='rename', OV_IO_NTH='2',
+                        OV_IO_LEAF=str(directory / 'tables.list'), OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+            status = r.overlap('branch -m main moved', 'after-rename reftable/tables.list', peer,
+                               pause_candidate=True, success=(False, True), receipt=save)
+        check(status == (128, 0) and hit.is_dir() and not r.errors, (change, status, r.errors))
+        check(saved == [(state(), {p.name: p.read_bytes() for p in directory.iterdir()})], change)
+        r.run('pack-refs --auto', exe=FORI).check_returncode()
+        check(state() == saved[0][0] and not r.errors and not list(r.dot.rglob('*.lock')), (change, r.errors))
+
+
 def failed_list(base, trace, command):
     r = Repo(base, FORI, trace, True)
     r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
@@ -1115,6 +1236,8 @@ if __name__ == '__main__':
         for target in ('suffix', 'log', 'guard', 'before-publish'):
             append_peer(root / 'append-peer' / target, injection, target)
         for algo in ('sha1', 'sha256'):
+            late_compaction(root / 'late-compact' / algo, injection, algo)
+            late_compaction_peer(root / 'late-peer' / algo, injection, algo)
             for writer in ('push', 'history', 'commit-amend', 'commit-staged'):
                 append_retry(root / 'append' / algo / writer, injection, algo, writer)
             packed_deletion(root / 'delete' / algo, injection, algo)
