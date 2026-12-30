@@ -281,7 +281,7 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
     print('verified exact published transaction and pending compaction', writer, site, flush=True)
 
 
-def filter_phases(events):
+def filter_schedule():
     # The first list publishes both generations. Only the rewrite is compacted.
     root = '.git/reftable/'
     manifest = root+'tables.list'
@@ -294,31 +294,75 @@ def filter_phases(events):
     compact = ([('close', table(a, b)+'.lock') for a, b in ((6, 6), (5, 5), (1, 4))]
                + [('close', lock), ('write', tmp)] + [('write', lock)]*4
                + [('close', lock), ('close', tmp), ('link', table(1, 6)), ('rename', manifest)])
-    if ([e[::2] for e in events] != pair + compact + [('close', lock)]
-            or len(set(events)) != len(events)
-            or [n for op, n, _ in events if op == 'write'] != list(range(1, 13))):
+    counts = {}
+    schedule = {}
+    for phase, calls in (('rewrite', pair), ('compact', compact), ('guard', [('close', lock)])):
+        for op, path in calls:
+            counts[op] = counts.get(op, 0) + 1
+            if op == 'close' and path != lock:
+                counts[path] = counts.get(path, 0) + 1
+                nth = counts[path]
+            else:
+                nth = counts[op]
+            schedule[op, nth, path] = phase
+    return schedule
+
+
+def filter_phases(events):
+    phases = filter_schedule()
+    if events != list(phases):
         raise RuntimeError(('wrong paired filter publication', events))
-    phases = ['rewrite']*len(pair) + ['compact']*len(compact) + ['guard']
-    return dict(zip(events, phases, strict=True))
+    return phases
 
 
-def check_filter(r, initial, clean, algorithm, result, site, phase, events):
+def filter_prefix(site, phase, events):
+    from io_errors import unordered_leaf
+    schedule = filter_schedule()
+    op, nth, target, _ = site
+    local = unordered_leaf(op, target)
+    prefix = [e for e in schedule if e[0] == op and (not local or e[2] == target)][:nth]
+    if schedule.get(site[:3]) != phase or events[:nth] != prefix or (op == 'write' and len(events) != nth):
+        raise RuntimeError(('shifted filter fault', site, phase, events))
+
+
+def filter_preserved(original, actual, phase):
+    # Compaction consumes the old inputs, never the separate generation 7.
+    manifest = Path('.git/reftable/tables.list')
+    if phase == 'rewrite':
+        if actual != original:
+            raise RuntimeError('changed filter input before publication')
+        return
+    old = original[manifest][-1].decode().splitlines()
+    new = actual[manifest][-1].decode().splitlines()
+    if phase == 'compact' and new[:len(old)] != old:
+        raise RuntimeError('replaced filter inputs before compaction')
+    if phase == 'maintenance' and (old[-1] != new[-1] or (old == new and original != actual)):
+        raise RuntimeError('maintenance replaced the filter backup or a completed stack')
+    changed = {manifest.parent/name for name in set(old) ^ set(new)}
+    for path in original.keys() | actual.keys():
+        if path != manifest and path not in changed and original.get(path) != actual.get(path):
+            raise RuntimeError(('changed retained filter file', path))
+
+
+def check_filter(r, initial, clean, algorithm, result, site, phase, events, original):
+    import io_errors
+    filter_prefix(site, phase, events)
+    source = io_errors.physical_tree(r.root)
+    filter_preserved(original, source, phase)
     writers.check_listed_tables(r)
     before = writers.retry_state(r, algorithm)
     topic = b'refs/heads/topic'
     backup = b'refs/original/' + topic
     old = initial['references'][topic][1]
     new = initial['references'][b'HEAD'][1]
-    if (old == new or backup in initial['references'] or result.returncode != 128
-            or b'fatal: ' not in result.stderr):
+    if (old == new or backup in initial['references'] or result.returncode != 128 or result.stdout
+            or not result.stderr.rstrip().endswith(f'(os error {site[3]})'.encode()) or b'fatal: ' not in result.stderr):
         raise RuntimeError(('unexpected filter failure', site, result.returncode, result.stderr[:200]))
-    if site[0] == 'write' and len(events) != site[1]:
-        raise RuntimeError(('unexpected write after failed filter operation', site, events))
     if phase == 'rewrite':
         if before != initial:
             raise RuntimeError('failed filter preparation changed the original image')
         print('verified filter unchanged before retry', site, flush=True)
-        return before
+        return before, source
     compaction_diagnostic(result, 'filter-branch', site)
     base, keep = parts(initial)
     merged, saved = parts(clean)
@@ -334,22 +378,29 @@ def check_filter(r, initial, clean, algorithm, result, site, phase, events):
     if saved != header | {'range': (7, 7), ('ref', backup): (0, 1, (old.decode(),))}:
         raise RuntimeError('wrong filter backup generation')
     split = header | {'range': (6, 6), ('ref', topic): (0, 1, (new.decode(),)), rewrite: log}
-    original = members(clean)
-    expected = {k: v for k, v in clean.items() if k not in original}
+    compacted = members(clean)
+    expected = {k: v for k, v in clean.items() if k not in compacted}
     stack = [base, keep, split, saved] if phase == 'compact' else [merged, saved]
     if before != expected | assemble(clean, stack):
         raise RuntimeError(('wrong paired filter image', phase, site))
+    for exe in (r.upstream, r.exe):
+        maintenance_copy(r, algorithm, before, members(before), compacted, exe, source=source, label='filter')
     print('verified filter pair before retry', phase, site, new.decode(), old.decode(), flush=True)
-    return before
+    return before, source
 
 
-def check_filter_refusal(r, before, clean, algorithm, retry):
+def check_filter_refusal(r, before, clean, algorithm, retry, source):
     # A backup refusal is not a successful retry, even if Git also refuses.
+    import io_errors
+    if io_errors.physical_tree(r.root) != source:
+        raise RuntimeError('refused filter retry replaced files')
     writers.check_listed_tables(r)
     after = writers.retry_state(r, algorithm)
     if before != after:
         raise RuntimeError('refused filter retry changed the interrupted image')
-    if (retry.returncode != 1 or b'A previous backup already exists in refs/original/' not in retry.stderr
+    message = (b'Cannot create a new backup.\nA previous backup already exists in refs/original/\n'
+               b'Force overwriting the backup with -f\n')
+    if (retry.returncode != 1 or retry.stdout or retry.stderr != message
             or b'refs/original/refs/heads/topic' not in after['references']):
         raise RuntimeError(('unexpected filter refusal', retry.returncode, retry.stderr[:200]))
     changed = sorted(k for k in clean.keys() | after.keys() if clean.get(k) != after.get(k))
@@ -514,7 +565,7 @@ def compact_copy(r, root, exe):
         raise RuntimeError('maintenance changed the raw index')
 
 
-def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=None):
+def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=None, label='driver'):
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
         copy = shutil.copytree(r.root, base/'repo', symlinks=True)
@@ -525,9 +576,10 @@ def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=N
             raise RuntimeError('changed publication stack in maintenance copy')
         if source is not None:
             import io_errors
-            io_errors.check_recovery_copy(source, io_errors.physical_tree(copy), 'driver')
+            copied = io_errors.physical_tree(copy)
+            io_errors.check_recovery_copy(source, copied, label)
             if io_errors.physical_tree(r.root) != source:
-                raise RuntimeError('changed driver source before maintenance')
+                raise RuntimeError(f'changed {label} source before maintenance')
         compact_copy(r, copy, exe)
         writers.check_locks(peer)
         writers.check_listed_tables(peer)
@@ -535,8 +587,11 @@ def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=N
         after = writers.retry_state(r, algorithm, base)
         if after != {k: v for k, v in initial.items() if k not in expected} | compacted:
             raise RuntimeError('maintenance did not restore just the compacted stack')
-        if source is not None and io_errors.physical_tree(r.root) != source:
-            raise RuntimeError('maintenance changed driver source')
+        if source is not None:
+            if label == 'filter':
+                filter_preserved(copied, io_errors.physical_tree(copy), 'maintenance')
+            if io_errors.physical_tree(r.root) != source:
+                raise RuntimeError(f'maintenance changed {label} source')
 
 
 def paired(r, writer, cmd, clean, algorithm):

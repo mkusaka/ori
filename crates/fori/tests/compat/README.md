@@ -151,6 +151,12 @@ Run `python3 -B trace_gates.py` here with dynamic `FORI_GIT` and `FORI` clients.
 
 An error moving the first manifest must preserve the initial stack. Holding an input lock lets the ref update succeed but prevents compaction. That gives an independent `[1-3,4]` image, including both reflogs, for every error during automatic compaction. Each such failure must exit 128 with that exact image; only `pack-refs --auto` may then restore the uninterrupted `[1-4]` image. The probes cover ENOSPC and EIO at each late operation plus persistent ENOSPC at each late write. They do not contribute to ordinary writer counts or excuse a failed command retry.
 
+## Review paired filter-branch publication
+
+For the reftable `filter-branch` fixture, require the full 27-site schedule and the actual operation prefix through each injected hit. The first 13 sites prepare a rewrite and a backup for one manifest installation. Failure here must preserve the original files and generations, then succeed on a disposable retry. The next 13 sites compact only the rewrite prefix. The final list close guards an already compacted stack.
+
+After publication, `verified filter pair before retry` requires independent `pack-refs --auto` checks by both clients on separate copies. Each must produce layers `[1–6, 7]`, preserve the backup member, and leave the source unchanged. If compaction was already complete, even the manifest must not move. Only the disposable fixture attempts the original command again. Require the exact backup refusal and unchanged files, including raw index, table names and identities. Neither maintenance nor an unchanged refusal counts as a successful retry. Never force the rewrite to obtain a passing result.
+
 ## Review loose filter-branch publication
 
 For each files format, `faults.py --io-errors --effects filter-branch` needs 25 ordinary trials: five persistent writes and both errors at ten sites. Require topic log write 5 and close 3, backup link 1 and topic rename 1 in that order. The older backup rename and topic rename 2 do not prove this protocol. Each `verified site` needs `verified loose filter unchanged before retry normal` and `PASS retry state` for the same fault. A surviving backup, duplicated log, empty directory or successful retry over a different initial image fails the check.

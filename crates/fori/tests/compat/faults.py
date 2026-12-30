@@ -555,6 +555,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         merge_pair = writer in ('merge-pending', 'merge-driver') and bool(late)
         cleanup = bool(late and not compacting and writer in ('commit-amend', 'pull', 'commit-staged'))
         receiver_close = writer == 'push' and io_site and io_site[::2] == ('close', '../'+push_faults.REMOTE_LOG)
+        if filter_phase:
+            filter_source = io_errors.physical_tree(r.root)
         if receiver_close or filter_phase or push_phase:
             # Compare complete images outside the lifetime of the fixture's foreign lock.
             if filter_phase or opts.kind.endswith('-reftable'):
@@ -898,8 +900,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if gc_inputs and phase == 'before':
                     gc_inputs.check(r, opts.kind.split('-')[0], expiry, p, io_site)
                 if filter_phase and phase == 'before':
-                    filter_image = retry_tables.check_filter(r, initial_stack, baseline, opts.kind.split('-')[0],
-                                                             p, io_site, filter_phase, events)
+                    filter_image, filter_source = retry_tables.check_filter(
+                        r, initial_stack, baseline, opts.kind.split('-')[0], p, io_site, filter_phase, events, filter_source)
                 if cleanup and phase == 'before':
                     late_retry.check_cleanup(io_site, p, baseline, writers.retry_state(r, opts.kind.split('-')[0]))
                 if compacting and not publication and phase == 'before':
@@ -1021,6 +1023,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         peer = r.run(cmd, data, cwd=copy)
                     if writer == 'diagnose':
                         archive_start = int(time.time())
+                    if filter_phase and io_errors.physical_tree(r.root) != filter_source:
+                        raise RuntimeError('changed filter input before retry')
                     if volume is not None and transition and io_errors.physical_tree(r.root) != volume_files:
                         raise RuntimeError(('changed volume input before retry', writer))
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
@@ -1092,8 +1096,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError('retry did not publish download')
                 if io and publication:
                     writers.check_listed_tables(r)
-                if filter_phase and retry_error:
-                    retry_error = retry_tables.check_filter_refusal(r, filter_image, baseline, opts.kind.split('-')[0], retry)
+                if filter_phase in ('compact', 'guard'):
+                    retry_error = retry_tables.check_filter_refusal(
+                        r, filter_image, baseline, opts.kind.split('-')[0], retry, filter_source)
+                elif filter_phase and retry_error:
+                    raise RuntimeError(('failed filter retry before publication', retry_error))
                 refused_merge = merge_pair and writer == 'merge-pending'
                 if refused_merge:
                     late_retry.check_refusal(retry, r.root/'three', addition)
