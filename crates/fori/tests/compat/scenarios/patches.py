@@ -696,6 +696,110 @@ def am_attributes(r):
     yield step('ls-files', '-s')
 
 
+def am_rule_change(r, prefix='', *, old=None, new=b'*.txt ident\n', same=False, three=False):
+    rules = prefix + '.gitattributes'
+    name = prefix + 'f.txt'
+    if old is not None:
+        r.write(rules, old)
+        r.setup('add', rules)
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    if new is None:
+        r.setup('rm', rules)
+    else:
+        r.write(rules, new)
+        r.setup('add', rules)
+    if not same:
+        r.setup('commit', '-qm', 'rules')
+    text = 'hello $Id$\n'
+    wide = new and b'UTF-16LE' in new
+    r.write(name, text.encode('utf-16le' if wide else 'ascii'))
+    r.setup('add', name)
+    r.setup('commit', '-qm', 'file')
+    count = '1' if same else '2'
+    mail = r.setup('format-patch', '--stdout', '-' + count)
+    r.setup('reset', '-q', '--hard', 'HEAD~' + count)
+    yield step('am', *(['-3'] if three else []), data=mail)
+    yield step('ls-files', '-s')
+    yield step('show', ':' + name)
+    assert r.setup('show', ':' + name) == text.encode()
+    effective = (old if same else new) or b''
+    if b'ident' in effective:
+        oid = r.setup('rev-parse', ':' + name).strip().decode()
+        text = text.replace('$Id$', f'$Id: {oid} $')
+    if b'crlf' in effective:
+        text = text.replace('\n', '\r\n')
+    assert (r.root / name).read_bytes() == text.encode('utf-16le' if b'UTF-16LE' in effective else 'ascii')
+
+
+def am_rule_transient(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.write('.gitattributes', b'*.txt filter=transient\n')
+    r.write('first', b'first\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'add rules')
+    r.setup('rm', '.gitattributes')
+    r.write('second', b'second\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'remove rules')
+    r.write('a.txt', b'clean\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'content')
+    mail = r.setup('format-patch', '--stdout', '-3')
+    r.setup('reset', '-q', '--hard', 'HEAD~3')
+    r.setup('config', 'filter.transient.smudge', 'echo unexpected')
+    yield step('am', data=mail)
+    yield step('ls-files', '-s')
+    assert (r.root / 'a.txt').read_bytes() == b'clean\n'
+    assert not (r.root / '.gitattributes').exists()
+
+
+def am_rule_conflict(r):
+    r.write('f.txt', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('.gitattributes', b'*.txt conflict-marker-size=10\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'rules')
+    r.write('f.txt', b'theirs\n')
+    r.setup('commit', '-qam', 'incoming')
+    mail = r.setup('format-patch', '--stdout', '-2')
+    r.setup('reset', '-q', '--hard', 'HEAD~2')
+    r.write('f.txt', b'ours\n')
+    r.setup('commit', '-qam', 'local')
+    yield step('am', '-3', data=mail)
+    assert (r.root / 'f.txt').read_bytes() == b'<<<<<<<<<< HEAD\nours\n==========\ntheirs\n>>>>>>>>>> incoming\n'
+    yield step('ls-files', '-u')
+    yield step('am', '--abort')
+    assert not (r.root / '.gitattributes').exists()
+    assert (r.root / 'f.txt').read_bytes() == b'ours\n'
+
+
+def am_rule_layers(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.write('.gitattributes', b'[attr]expand ident text eol=crlf\n*.txt expand\n')
+    r.write('dir/.gitattributes', b'*.txt -ident eol=lf\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'rules')
+    for path in ('a.txt', 'dir/one.txt', 'dir/sub/two.txt', 'other/three.txt'):
+        r.write(path, b'$Id$\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'content')
+    r.setup('rm', 'dir/.gitattributes')
+    r.setup('commit', '-qm', 'inherit')
+    r.write('dir/four.txt', b'$Id$\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'more')
+    mail = r.setup('format-patch', '--stdout', '-4')
+    r.setup('reset', '-q', '--hard', 'HEAD~4')
+    yield step('am', data=mail)
+    yield step('ls-files', '-s')
+    expanded = b'$Id: ' + r.setup('rev-parse', ':a.txt').strip() + b' $\r\n'
+    for path in ('a.txt', 'other/three.txt', 'dir/four.txt'):
+        assert (r.root / path).read_bytes() == expanded
+    for path in ('dir/one.txt', 'dir/sub/two.txt'):
+        assert (r.root / path).read_bytes() == b'$Id$\n'
+
+
 def am_sparse_structural(r):
     r.write('in/a', b'base\n')
     r.write('out/b', b'other\n')
@@ -3546,6 +3650,15 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.am-selection': am_selection,
          'patches.am-hook-edits': am_hook_edits,
          'patches.am-attributes': am_attributes,
+         'patches.am-rules-same': lambda r: am_rule_change(r, same=True),
+         'patches.am-rules-later': am_rule_change,
+         'patches.am-rules-edit': lambda r: am_rule_change(r, 'd/', old=b'*.txt text eol=lf\n', same=True),
+         'patches.am-rules-replace': lambda r: am_rule_change(r, old=b'*.txt text eol=crlf\n', three=True),
+         'patches.am-rules-remove': lambda r: am_rule_change(r, 'd/', old=b'*.txt ident\n', new=None, three=True),
+         'patches.am-rules-wide': lambda r: am_rule_change(r, 'd/', new=b'*.txt working-tree-encoding=UTF-16LE\n'),
+         'patches.am-rules-layers': am_rule_layers,
+         'patches.am-rules-conflict': am_rule_conflict,
+         'patches.am-rules-transient': am_rule_transient,
          'patches.worktrees': patch_worktrees,
          'patches.am-sparse-structural': am_sparse_structural,
          'patches.am-sparse-move': am_sparse_move,

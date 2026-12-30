@@ -231,7 +231,8 @@ pub(crate) struct MailPatch<'a> {
 pub(crate) struct MailSeries {
     pub after_skip: bool,
     pub dirty: bool,
-    pub attributes: HashSet<Vec<u8>>,
+    pub attributes: super::mail_rules::Changes,
+    pub interactive: bool,
 }
 
 impl<'a> MailPatch<'a> {
@@ -259,7 +260,6 @@ impl<'a> MailPatch<'a> {
         let resumable = series.is_some();
         let after_skip = series.as_ref().is_some_and(|s| s.after_skip);
         let dirty = series.as_ref().is_some_and(|s| s.dirty);
-        let mut attributes = series.map(|s| &mut s.attributes);
         let (mut opts, _) = options(&ctx.repo.config, args)?;
         opts.target = Target::Both;
         opts.am = resumable;
@@ -361,34 +361,13 @@ impl<'a> MailPatch<'a> {
                 if !touched.insert(name) && !replacement {
                     return Err(Error::unsupported("am overlapping paths"));
                 }
-                // No later patch may depend on a rule we have not projected yet.
-                if let Some(changed) = &attributes
-                    && !changed.is_empty()
-                    && (changed.contains(b"".as_slice())
-                        || super::obstructions::parents(name).any(|dir| changed.contains(&dir.to_ascii_lowercase())))
-                {
-                    return Err(Error::unsupported("am path below changed attributes"));
-                }
-                if name.rsplit(|&b| b == b'/').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(b".gitattributes")) {
-                    let Some(changed) = &mut attributes else {
+                if super::mail_rules::is_rule(name) {
+                    if !resumable {
                         return Err(Error::unsupported("patch changes attributes"));
-                    };
-                    let dir = super::obstructions::parents(name).last().unwrap_or_default();
-                    if patches.iter().filter(|other| !std::ptr::eq(*other, patch)).flat_map(parse::Patch::paths).any(
-                        |path| {
-                            dir.is_empty()
-                                || super::obstructions::parents(path).any(|parent| parent.eq_ignore_ascii_case(dir))
-                        },
-                    ) || patch.copy
-                        || patch.rename
-                        || patch.gitlink()
-                        || three
-                        || opts.reject
-                        || patch.after == Some(0o120000)
-                    {
-                        return Err(Error::unsupported("am mixed or non-regular attributes change"));
                     }
-                    changed.insert(dir.to_ascii_lowercase());
+                    if patch.copy || patch.rename || patch.gitlink() || opts.reject || patch.after == Some(0o120000) {
+                        return Err(Error::unsupported("am non-regular attributes change"));
+                    }
                 }
                 if let Some(entry) = entry {
                     // A dirty start saves the series for abort, but never applies it.
@@ -420,7 +399,11 @@ impl<'a> MailPatch<'a> {
                 }
             }
         }
-        super::preflight(ctx, fallback.as_ref().unwrap_or(&opts), &patches, &index, &store, after_skip)?;
+        let check = fallback.as_ref().unwrap_or(&opts);
+        let current = super::preflight(ctx, check, &patches, &index, &store, after_skip)?;
+        if let Some(series) = series {
+            series.preview(ctx, check, &index, &store, &patches, current)?;
+        }
         Ok(Self { opts, fallback, patches: Ok(patches) })
     }
     pub(crate) fn apply<H: HashKind>(self, ctx: &Context<'_>) -> Result<ExitStatus> {

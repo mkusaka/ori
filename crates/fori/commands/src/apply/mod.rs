@@ -6,6 +6,7 @@ mod image;
 mod index;
 pub(crate) use index::{SparseTrees, refresh_sparse_mail};
 mod mail;
+mod mail_rules;
 mod obstructions;
 pub(crate) use mail::{MailPatch, MailResult, MailSeries, replay, validate_mail_options};
 
@@ -817,6 +818,28 @@ fn check_filter(attrs: &fori_repo::Resolved<'_>) -> Result<()> {
     }
     Ok(())
 }
+fn path_rules(
+    ctx: &Context<'_>,
+    opts: &Options,
+    attrs: &fori_repo::Resolved<'_>,
+) -> Result<(space::Style, Favor, Driver, u16)> {
+    let style = opts.rules.style.resolve(attrs.get(b"whitespace"))?;
+    let (favor, driver, marker_size) = if opts.three {
+        use fori_diff::merge::MergeDriver;
+        let selection = crate::merge::selection(attrs, &ctx.repo.config, None)?;
+        let (favor, driver) = match selection.driver {
+            MergeDriver::Text => (opts.favor, Driver::Auto),
+            MergeDriver::Union => (Favor::Union, Driver::Auto),
+            MergeDriver::Binary if opts.am => (opts.favor, Driver::Binary),
+            _ => return Err(Error::unsupported("three-way attributes")),
+        };
+        (favor, driver, selection.marker_size)
+    } else {
+        (opts.favor, Driver::Auto, 7)
+    };
+    check_filter(attrs)?;
+    Ok((style, favor, driver, marker_size))
+}
 fn preflight<H: HashKind>(
     ctx: &Context<'_>,
     opts: &Options,
@@ -877,19 +900,7 @@ fn preflight<H: HashKind>(
                     cached.as_mut().ok_or_else(|| Error::corrupt("missing index attributes"))?.query(name, false)?
                 }
             };
-            style = opts.rules.style.resolve(attrs.get(b"whitespace"))?;
-            if opts.three {
-                use fori_diff::merge::MergeDriver;
-                let selection = crate::merge::selection(&attrs, &ctx.repo.config, None)?;
-                marker_size = selection.marker_size;
-                (favor, driver) = match selection.driver {
-                    MergeDriver::Text => (opts.favor, Driver::Auto),
-                    MergeDriver::Union => (Favor::Union, Driver::Auto),
-                    MergeDriver::Binary if opts.am => (opts.favor, Driver::Binary),
-                    _ => return Err(Error::unsupported("three-way attributes")),
-                };
-            }
-            check_filter(&attrs)?;
+            (style, favor, driver, marker_size) = path_rules(ctx, opts, &attrs)?;
             if opts.target != Target::Cached
                 && let Some(recipe) = fori_work::checkout::Smudge::select(&attrs, &ctx.repo.policies()?.conversion)?
             {
