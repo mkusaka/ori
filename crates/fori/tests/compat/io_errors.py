@@ -1508,6 +1508,7 @@ def effects(opts, trial):
         import checkpoint_marks
         import commit_retirement
         import index_retirement
+        import mail_faults
         import midx_faults
         import pending_merge
         import resolution_retirement
@@ -1606,6 +1607,8 @@ def effects(opts, trial):
                     late_commit_index(opts, True)
                 if writer == 'import-checkpoint':
                     check_edge_output(opts, base/'edges', refs == 'reftable')
+                if writer in mail_faults.OUTPUTS and opts.fori == opts.upstream:
+                    mail_faults.controls(opts, base/writer, writer)
                 baseline = {}
                 candidate = trial(opts, writer, baseline=baseline)
                 if not candidate:
@@ -1626,6 +1629,7 @@ def effects(opts, trial):
                     phases = [key[2] for key in purposes(candidate, writer) if key[:2] == ('rename', '.git/index')]
                     if phases not in ([1, 2], [('pre', 1), 1, 2]):
                         raise RuntimeError(('missing staged or cache-tree index publication', phases))
+                staged_mail = opts.fori != opts.upstream and mail_faults.staged(writer, candidate)
                 trials = list(replays(writer, candidate))
                 events = [event for event, _, _ in trials]
                 if not any(op == 'close' for op, _, _ in events) and not descriptor_free(writer, events):
@@ -1676,6 +1680,13 @@ def effects(opts, trial):
                 continue
             print(writer, opts.kind, 'baseline', dict(Counter(s[0] for s in candidate)), flush=True)
             print('site trials', writer, sum(1 if full else len(ERRORS) for _, _, full in trials))
+            if staged_mail:
+                # A supplemental failure must not hide the ordinary site inventory.
+                try:
+                    mail_faults.controls(opts, base/writer, writer)
+                except Exception as exc:
+                    failures += 1
+                    print('FAIL mail body', writer, repr(exc), flush=True)
             upstream = None
             guard_image = {} if writer == 'module-fetch' else None
             retries = Counter()
@@ -1701,13 +1712,15 @@ def effects(opts, trial):
                         am_index = writer == 'am-apply' and path in ('.git/index', '.git/index.lock')
                         compacting = (op, nth, path) in final
                         filter_phase = filters.get((op, nth, path))
-                        compare_image = (op == 'write' or retirement or reset_table or checkout_table or publication
+                        compare_image = (op == 'write' or staged_mail or retirement or reset_table or checkout_table or publication
                                          or filter_phase or compacting or tool_output or record or absorb or guard
                                          or writer == 'diagnose' or am_index or (writer == 'push' and op == 'close'))
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
                                                   baseline=baseline if compare_image else None,
                                                   am_phase=purpose if am_index else None, compacting=compacting,
-                                                  filter_phase=filter_phase)
+                                                  filter_phase=filter_phase, staged_mail=staged_mail)
+                        if staged_mail and retry_error:
+                            raise RuntimeError(('staged mail retry failed', retry_error))
                         if (writer == 'merge-driver' and opts.fori != opts.upstream and op == 'rename'
                                 and path == '0' and retry_error):
                             raise RuntimeError(('merge input retirement retry failed', retry_error))
