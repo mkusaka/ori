@@ -673,6 +673,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 p = run_full(base, r.root, args, env, data)
             else:
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+                if writer == 'push' and (io_site or not p.returncode):
+                    io_errors.push_closes(opts.push_closes, r.exe, events, io_site)
+                    if io_site and io_site[::2] == ('close', push_faults.LOCK):
+                        io_errors.tracking_trace('Git' if git_writer else 'native', events, io_site)
                 if writer == 'send-pack' and not io_site and not p.returncode and sys.platform == 'darwin':
                     io_errors.check_receiver(events, (tip, r.oid('HEAD^{tree}'), r.oid('HEAD:three')))
                 if writer == trailer_faults.WRITER:

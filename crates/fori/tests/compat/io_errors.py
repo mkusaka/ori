@@ -78,11 +78,45 @@ def unordered_leaf(op, path):
         return path.endswith('.lock')
     if retired_unlink(op, path):
         return True
-    # Receiver maintenance can finish on either side of the sender's tracking update.
+    # Keep the path-local numbering of maintenance and tracking closes.
     if op == 'close' and (path in PUSH_CLOSE or path == '.git/reftable/tmp'):
         return True
     # Directory enumeration changes with each table's random filename.
     return op == 'unlink' and (path == 'tables.list' or re.fullmatch(r'0x[0-9a-f]+-0x[0-9a-f]+-#\.ref', path))
+
+
+def push_closes(plans, exe, events, site):
+    # The sender can close tables.list.lock twice in succession. A shifted
+    # receiver close can leave both the target ordinal and pathname unchanged.
+    if site is None:
+        closes = [event for event in events if event[0] == 'close']
+        maintenance = ('close', 1, PUSH_CLOSE[0])
+        remote = push_faults.receiver_close(events)
+        sender = [i for i, (_, _, path) in enumerate(closes) if path.startswith('.git/')]
+        if (closes.count(maintenance) != 1 or closes.count(remote) != 1
+                or closes.index(maintenance) != closes.index(remote) + 1 or not sender
+                or sender != list(range(closes.index(maintenance)+1, len(closes)))):
+            raise RuntimeError(('unexpected receiver close order', closes))
+        if plans.setdefault(exe, closes) != closes:
+            raise RuntimeError(('changed push close baseline', plans[exe], closes))
+        return
+    op, nth, path, _ = site
+    if op != 'close':
+        return
+    expected = plans[exe]
+    if unordered_leaf(op, path):
+        # The interposer only records matching paths for a leaf-local trial.
+        expected = [event for event in expected if event[2] == path]
+    if nth < 1 or nth > len(expected) or expected[nth-1] != site[:3] or events[:nth] != expected[:nth]:
+        raise RuntimeError(('shifted push close prefix', site, expected[:nth], events[:nth]))
+
+
+def tracking_trace(client, events, site):
+    # Report only closes through the actual hit, never the error cleanup tail.
+    prefix = events[:site[1]]
+    maintenance, = (i for i, (_, _, path) in enumerate(prefix, 1) if path == PUSH_CLOSE[0])
+    locks = [i for i, (_, _, path) in enumerate(prefix, 1) if path == push_faults.LOCK]
+    print('tracking close trace', client, site, 'maintenance', maintenance, 'list', locks, flush=True)
 
 
 def check_module_add(events):
@@ -159,6 +193,9 @@ def check_receiver(events, objects):
 
 def run(trace, base, root, args, env, data, site, writer, *, full=False):
     log, hit = base/'io.log', base/'injected'
+    # A helper can exit 125 on a failed mkdir without its parent propagating that status.
+    if site and os.path.lexists(hit):
+        raise RuntimeError(('preexisting injection marker', site))
     log.write_bytes(b'')
     env = dict(env, **trace, OV_IO_LOG=str(log))
     if writer == 'config-edit':
@@ -200,7 +237,7 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
     if not site and not p.returncode and writer == 'clone-claimed' and not any(
             op == 'link' and path.endswith('.pack') for op, _, path in events):
         raise RuntimeError('missing clone pack link')
-    if site and (not hit.is_dir() or len(events) < nth or events[nth-1] != site[:3]):
+    if site and (hit.is_symlink() or not hit.is_dir() or len(events) < nth or events[nth-1] != site[:3]):
         raise RuntimeError(('missed or shifted injection', site, events[nth-1:nth], p.stderr[:160],
                             'returncode', p.returncode, 'events', len(events)))
     if site and writer == 'linked-remove' and retired_unlink(op, path):
@@ -569,6 +606,34 @@ def build_control(base):
     return exe
 
 
+def push_close_control(trace, root, exe, tmp):
+    # Delaying maintenance until after the two equal lock names changes
+    # which close failed without changing the third event's tuple.
+    lock = push_faults.LOCK
+    clean = [PUSH_CLOSE[0], tmp, lock, lock]
+    result, baseline = run(trace, root, root, [exe, '0', '0', *clean], os.environ, b'', None, None)
+    result.check_returncode()
+    plans = {exe: baseline}
+    if baseline[2:] != [('close', n, lock) for n in (3, 4)]:
+        raise RuntimeError(('missing consecutive list lock closes', baseline))
+    for error in ERRORS:
+        site = (*baseline[2], error)
+        for order in (clean, clean[1:]+clean[:1]):
+            with tempfile.TemporaryDirectory(dir=root) as log:
+                args = [exe, '5', str(error), *order]
+                result, events = run(trace, Path(log), root, args, os.environ, b'', site, 'push')
+                result.check_returncode()
+                try:
+                    push_closes(plans, exe, events, site)
+                except RuntimeError as exc:
+                    if order == clean or exc.args[0][0] != 'shifted push close prefix':
+                        raise
+                else:
+                    if order != clean:
+                        raise RuntimeError('accepted a different list close at the same ordinal')
+    print('PASS push close prefix: same ordinal and path, shifted maintenance rejected x ENOSPC EIO')
+
+
 def controls(trace, base):
     log = base/'migration-sites'
     paths = ('Ya3q8x/HEAD', 'b92Dc0/HEAD', 'Ya3q8x/refs/heads', '123-4/HEAD', 'foreign/HEAD')
@@ -601,6 +666,7 @@ def controls(trace, base):
                     assert not p.returncode and events == [(op, nth, path)]
         (root/'.git/reftable').mkdir()
         temps = ['.git/reftable/tmp_fori_1_1', '.git/reftable/tmp_fori_1_2']
+        push_close_control(trace, root, exe, temps[0])
         p, baseline = run(trace, root, root, [exe, '0', '0', PUSH_CLOSE[0], *temps], os.environ, b'', None, None)
         assert not p.returncode and baseline[1:] == [('close', n, '.git/reftable/tmp') for n in (1, 2)]
         for op, nth, path in baseline[1:]:
@@ -618,6 +684,21 @@ def controls(trace, base):
                 p, _ = run(trace, root, root, [exe, op, str(error)], os.environ, b'', (op, 1, path, error), None)
                 if p.returncode or (root/'new').exists() or (root/'data').read_bytes():
                     raise RuntimeError(('failed I/O control', op, error, p.returncode))
+                if op == 'close':
+                    # A second trial must not count the first trial's hit or erase its trace.
+                    log = root/'io.log'
+                    previous = log.read_bytes()
+                    site = ('write', 1, 'data', error)
+                    try:
+                        run(trace, root, root, [exe, 'write', str(error)], os.environ, b'', site, None)
+                    except RuntimeError as exc:
+                        if exc.args[0] != ('preexisting injection marker', site):
+                            raise
+                    else:
+                        raise RuntimeError('reused a previous injection marker')
+                    if log.read_bytes() != previous or not (root/'injected').is_dir():
+                        raise RuntimeError('discarded evidence from the first injection')
+    print('PASS stale injection control: previous hit refused before trace reset x ENOSPC EIO')
     with tempfile.TemporaryDirectory(dir=base) as td:
         root = Path(td)
         p, events = run(trace, root, root, [exe, 'write', 'full'], os.environ, b'',
@@ -1554,6 +1635,7 @@ def effects(opts, trial):
         for exe in (opts.upstream, opts.fori):
             overlap.require_dynamic(exe, opts.trace_env, base)
         opts.io_editor = controls(opts.trace_env, base)
+        opts.push_closes = {}
         if 'module-fetch' in opts.effects:
             root = base/'guard-control'
             path = root/module_guard.LOCK

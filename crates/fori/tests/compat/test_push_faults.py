@@ -1,6 +1,7 @@
 """A local tracking error cannot undo or repeat an acknowledged remote update."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 import errno
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import io_errors
 import overlap
 import push_faults as push
 import retry_tables
@@ -43,6 +45,96 @@ class Push(unittest.TestCase):
                     push.receiver_close(trace[:i]+replacement+trace[i+1:])
         with self.assertRaisesRegex(RuntimeError, 'receiver publication'):
             push.receiver_close(trace[:-2]+trace[-2:][::-1])
+
+    def test_global_close_needs_the_entire_prefix_for_that_client(self):
+        incoming = [('close', n, f'../source/object-{n}') for n in (1, 2, 3)]
+        maintenance = ('close', 1, io_errors.PUSH_CLOSE[0])
+        remote = incoming + self.receiver_trace() + [maintenance]
+        draft = ('close', 1, '.git/reftable/tmp')
+        first, second = ('close', 8, push.LOCK), ('close', 9, push.LOCK)
+        plans = {}
+        for exe, path in (('native', draft), ('peer', ('close', 7, '.git/reftable/draft.temp'))):
+            events = remote + [path, first, second]
+            io_errors.push_closes(plans, exe, events, None)
+            io_errors.push_closes(plans, exe, events, None)
+            closes = [e for e in events if e[0] == 'close']
+            for target in (first, second):
+                site = (*target, errno.EIO)
+                # Failure can truncate or change only the suffix after the hit.
+                io_errors.push_closes(plans, exe, closes[:target[1]], site)
+                for i in range(target[1]):
+                    damaged = closes.copy()
+                    damaged[i] = ('close', i+1, 'other')
+                    with self.assertRaisesRegex(RuntimeError, 'shifted push close prefix'):
+                        io_errors.push_closes(plans, exe, damaged, site)
+            # A late maintenance close shifts the second lock onto the first one's ordinal.
+            shifted = closes[:5] + [path, ('close', 7, push.LOCK), first, maintenance]
+            self.assertEqual(shifted[7], closes[7])
+            with self.assertRaisesRegex(RuntimeError, 'shifted push close prefix'):
+                io_errors.push_closes(plans, exe, shifted, (*first, errno.ENOSPC))
+        with self.assertRaisesRegex(RuntimeError, 'shifted push close prefix'):
+            io_errors.push_closes(plans, 'native', plans['peer'], (*second, errno.EIO))
+        with self.assertRaisesRegex(RuntimeError, 'changed push close baseline'):
+            io_errors.push_closes(plans, 'native', events, None)
+
+    def test_list_close_trace_ends_at_the_hit_not_cleanup(self):
+        # Path-local 1 for maintenance is position 6 in the global close trace.
+        closes = [('close', i, 'receiver') for i in range(1, 6)] + [('close', 1, io_errors.PUSH_CLOSE[0]),
+                  ('close', 7, push.LOCK), ('close', 1, '.git/reftable/tmp'), ('close', 1, 'new.ref.lock'),
+                  ('close', 1, 'old.ref.lock'), ('close', 11, push.LOCK), ('close', 12, push.LOCK)]
+        for n, positions in ((7, [7]), (11, [7, 11]), (12, [7, 11, 12])):
+            site = (*closes[n-1], errno.EIO)
+            output = StringIO()
+            with redirect_stdout(output):
+                io_errors.tracking_trace('native', closes, site)
+            self.assertEqual(output.getvalue(), f'tracking close trace native {site} maintenance 6 list {positions}\n')
+
+    def test_push_baseline_requires_maintenance_and_tracking_in_order(self):
+        maintenance = ('close', 1, io_errors.PUSH_CLOSE[0])
+        tracking = self.site[:3]
+        for tail in ([maintenance], [tracking], [maintenance, maintenance, tracking], [tracking, maintenance],
+                     [maintenance, tracking, ('close', 8, '../source/late')]):
+            with self.assertRaisesRegex(RuntimeError, 'receiver close order'):
+                io_errors.push_closes({}, 'client', self.receiver_trace()+tail, None)
+
+    def test_path_local_close_still_needs_its_own_occurrence(self):
+        path = '.git/reftable/tmp'
+        first, second = [('close', n, path) for n in (1, 2)]
+        plans = {'client': [first, ('close', 2, push.LOCK), second]}
+        site = (*second, errno.ENOSPC)
+        io_errors.push_closes(plans, 'client', [first, second], site)
+        for trace in ([second], [first], [second, second], [('close', 1, push.LOCK), second]):
+            with self.assertRaisesRegex(RuntimeError, 'shifted push close prefix'):
+                io_errors.push_closes(plans, 'client', trace, site)
+
+    def test_stale_child_marker_rejected_before_launch(self):
+        with TemporaryDirectory() as td, patch.object(io_errors.subprocess, 'run') as launch:
+            base = Path(td)
+            hit = base/'injected'
+            log = base/'io.log'
+            log.write_bytes(b'previous')
+            hit.mkdir()
+            for target in (None, base, base/'absent'):
+                if target:
+                    hit.symlink_to(target)
+                with self.assertRaisesRegex(RuntimeError, 'preexisting injection marker'):
+                    io_errors.run({}, base, base, ['client'], {}, b'', self.site, 'push')
+                self.assertEqual(log.read_bytes(), b'previous')
+                if target:
+                    hit.unlink()
+                else:
+                    hit.rmdir()
+            launch.assert_not_called()
+
+    def test_marker_must_be_a_real_directory_created_by_this_attempt(self):
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            def child(*args, **kwargs):
+                (base/'injected').symlink_to(base)
+                (base/'io.log').write_bytes(('close '+self.site[2]).encode().ljust(1024, b'\0'))
+                return SimpleNamespace(returncode=0, stderr=b'')
+            with patch.object(io_errors.subprocess, 'run', child), self.assertRaisesRegex(RuntimeError, 'missed or shifted'):
+                io_errors.run({}, base, base, ['client'], {}, b'', self.site, 'push')
 
     def test_rejected_creation_cannot_publish_or_damage_either_repository(self):
         self.clean['source/.git/objects/ab/cd'] = (0, b'object')
