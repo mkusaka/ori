@@ -1062,13 +1062,26 @@ impl WhitespaceErrors {
             if all || errors.count <= 5 {
                 errors.details.extend_from_slice(source);
                 writeln!(errors.details, ":{number}: {message}.").map_err(output_error)?;
-                errors.details.extend_from_slice(text);
+                // apply compensates for the missing terminator only when reporting incomplete-line.
+                if text.ends_with(b"\n") {
+                    errors.details.extend_from_slice(text);
+                } else {
+                    if rules.style.incomplete() {
+                        errors.details.extend_from_slice(text);
+                    } else if let Some((_, body)) = text.split_last() {
+                        errors.details.extend_from_slice(body);
+                    }
+                    errors.details.push(b'\n');
+                }
             } else {
                 errors.squelched = true;
             }
             Ok(())
         };
-        for (i, line) in hunks.split_inclusive(|&b| b == b'\n').enumerate() {
+        let mut lines = hunks.split_inclusive(|&b| b == b'\n').enumerate().peekable();
+        while let Some((i, line)) = lines.next() {
+            let incomplete = lines.peek().is_some_and(|(_, next)| next.starts_with(b"\\ "));
+            let line = if incomplete { line.strip_suffix(b"\n").unwrap_or(line) } else { line };
             let Some(text) = line.strip_prefix(&[added]) else {
                 let context = line.starts_with(b" ");
                 if line.starts_with(&[preimage]) || context {

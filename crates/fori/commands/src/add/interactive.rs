@@ -1,7 +1,7 @@
 //! The menu holds a list of choices, not a lock. Revalidate the original
 //! index after the last prompt and before writing any selected content.
 use super::{Context, Snapshot, patch::Settings, working};
-use crate::{output_error, revision, stage};
+use crate::{output_error, revision};
 use fori_core::{Error, HashKind, Result};
 use fori_diff::{Item, text::Workspace};
 use fori_work::{Cleaner, Untracked};
@@ -416,8 +416,12 @@ fn round<H: HashKind>(
     let mut workspace = Workspace::default();
     let (mut old, mut new) = (Vec::new(), Vec::new());
     if tracked {
-        stage::changes(&store, head.id, &base.index, false, |change| {
-            let gitlink = change.after.or(change.before).is_some_and(|item| item.mode == 0o160000);
+        // The menu compares like diff-index, including the empty staged side of intent entries.
+        let trees = crate::show::Trees::new(&store);
+        let tree = head.id.map(|id| revision::tree_id(trees.read(&id, &mut old)?, id, &old)).transpose()?;
+        fori_diff::staged(&trees, tree, &base.index, fori_diff::Intent::Show, |change| {
+            let mode = change.after.or(change.before).map_or(0, |item| item.mode);
+            let gitlink = mode == 0o160000;
             if !attrs.matches(&specs, change.path, gitlink)? {
                 return Ok(());
             }
@@ -438,7 +442,7 @@ fn round<H: HashKind>(
                 }
             }
             let diff = attrs.cleaner.indexed_attributes(change.path)?.get(b"diff");
-            let staged = Some(delta(ctx, &mut workspace, diff, &old, &new)?);
+            let staged = Some(delta(ctx, &mut workspace, super::patch::diff_attribute(mode, diff), &old, &new)?);
             rows.insert(change.path.to_vec(), Row { head: change.before, staged, ..Row::empty() });
             Ok(())
         })?;
@@ -474,7 +478,9 @@ fn round<H: HashKind>(
                 {
                     continue;
                 }
-                attrs.cleaner.preflight(e.path)?;
+                if file.mode & 0o170000 == 0o100000 {
+                    attrs.cleaner.preflight(e.path)?;
+                }
             }
             candidates.push((e, actual));
         }
@@ -492,7 +498,7 @@ fn round<H: HashKind>(
             }
             let diff = attrs.cleaner.indexed_attributes(e.path)?.get(b"diff");
             rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work =
-                Some(delta(ctx, &mut workspace, diff, &old, &new)?);
+                Some(delta(ctx, &mut workspace, super::patch::diff_attribute(e.mode, diff), &old, &new)?);
         }
     }
     let mut untracked = Vec::new();

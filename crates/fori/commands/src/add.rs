@@ -842,6 +842,18 @@ fn skip_link(
     Ok(true)
 }
 
+fn link_guard(ctx: &Context<'_>) -> Result<impl Fn(&[u8]) -> Result<()> + use<>> {
+    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
+    Ok(move |name: &[u8]| {
+        if let Err(e) = RepoPath::checked(name, hfs, ntfs)?.check_symlink(hfs, ntfs) {
+            eprintln!("error: {e}\nerror: unable to add '{}' to index", String::from_utf8_lossy(name));
+            return Err(Error::invalid("adding files failed"));
+        }
+        Ok(())
+    })
+}
+
 fn plan<H: HashKind>(
     ctx: &mut Context<'_>,
     base: &Snapshot<H>,
@@ -886,15 +898,7 @@ fn plan<H: HashKind>(
         }
     };
     let policy = working::policy(ctx)?;
-    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
-    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
-    let check_link = |name: &[u8]| -> Result<()> {
-        if let Err(e) = RepoPath::checked(name, hfs, ntfs)?.check_symlink(hfs, ntfs) {
-            eprintln!("error: {e}\nerror: unable to add '{}' to index", String::from_utf8_lossy(name));
-            return Err(Error::invalid("adding files failed"));
-        }
-        Ok(())
-    };
+    let check_link = link_guard(ctx)?;
     let mut directories = (!opts.update_index && ctx.repo.config.boolean("core.ignorecase", false)?)
         .then(|| directories::Directories::new(&base.index));
     use fori_work::{Literal, Scan};

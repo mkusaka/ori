@@ -247,6 +247,7 @@ fn plan_with_draft<H: HashKind>(
     let mut attrs = crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, |id, out| {
         store.read(id, out).map(|_| ())
     })?;
+    let check_link = super::link_guard(ctx)?;
     let mut files = Vec::new();
     for (slot, file) in base.index.slots().zip(&scan.tracked) {
         let e = base.index.entry(slot)?;
@@ -277,14 +278,23 @@ fn plan_with_draft<H: HashKind>(
             }
             continue;
         }
-        if e.mode & 0o170000 != 0o100000 || file.is_some_and(|f| f.mode & 0o170000 != 0o100000) {
+        let kind = e.mode & 0o170000;
+        if !matches!(kind, 0o100000 | 0o120000) {
             return Err(Error::unsupported("interactive type change or gitlink"));
         }
         if let Some(f) = file {
+            if working::mode(f, Some(e.mode), policy)? & 0o170000 != kind {
+                return Err(Error::unsupported("interactive type change or gitlink"));
+            }
             if !e.flags.intent_to_add && unchanged(e, *f, base.timestamp(), policy) {
                 continue;
             }
-            attrs.cleaner.preflight(e.path)?;
+            if kind == 0o120000 {
+                check_link(e.path)?;
+            }
+            if f.mode & 0o170000 == 0o100000 {
+                attrs.cleaner.preflight(e.path)?;
+            }
         }
         files.push((e, file, None));
     }
@@ -327,7 +337,8 @@ fn plan_with_draft<H: HashKind>(
             continue;
         }
         let rules = cleaner.indexed_attributes(e.path)?;
-        let is_binary = old != new && crate::restore::patch::binary_change(ctx, rules.get(b"diff"), &old, &new)?;
+        let diff = diff_attribute(e.mode, rules.get(b"diff"));
+        let is_binary = old != new && crate::restore::patch::binary_change(ctx, diff, &old, &new)?;
         let mode_change = file.is_some() && !addition && work_mode != e.mode;
         if is_binary && (mode == Mode::Edit || file.is_some() && !mode_change) {
             binary = true;
@@ -337,6 +348,7 @@ fn plan_with_draft<H: HashKind>(
             continue;
         }
         let style = style.resolve(rules.get(b"whitespace"))?;
+        let style = if e.mode == 0o120000 { style.symlink() } else { style };
         let id = match tip {
             Some(tip) => tip,
             None => hash_object::<H>(ObjectKind::Blob, &new)?,
@@ -520,6 +532,11 @@ fn plan_with_draft<H: HashKind>(
         }
     }
     Ok(Some(checked))
+}
+
+// Git selects path-specific diff drivers only for regular files.
+pub(super) fn diff_attribute(mode: u32, diff: fori_repo::Attribute<'_>) -> fori_repo::Attribute<'_> {
+    if mode & 0o170000 == 0o100000 { diff } else { fori_repo::Attribute::Unspecified }
 }
 
 fn gitlink_line<H: HashKind>(id: fori_core::Id<H>) -> Vec<u8> {
