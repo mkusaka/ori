@@ -13,6 +13,7 @@ import writers
 from compaction_gate import check_compaction
 from graft_retirement import check_grafts
 from index_preimages import check_indexes
+from journal_locks import check_journals
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from path_overlap import trial
 from upkeep_linked import scenario
@@ -186,5 +187,6 @@ if __name__ == '__main__':
         injections(base, trace)
         check_indexes(base / 'index', trace)
         check_grafts(base / 'grafts', trace)
+        check_journals(base / 'journals', trace)
         for algorithm in ('sha1', 'sha256'):
             check_compaction(base / 'compaction' / algorithm, trace, algorithm)

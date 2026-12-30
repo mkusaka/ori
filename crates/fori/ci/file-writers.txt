@@ -42,7 +42,7 @@ commands/src/effects/remove_link.rs .set_permissions*2 Lock::take*3 TempFile::ne
 commands/src/effects/rerere.rs .persist*2 .persist_new .set_modified TempFile::new*2 fs::create_dir*2 fs::remove_dir fs::remove_file lock.commit lock.file_mut().write_all tmp.file_mut().write_all
 commands/src/effects/sequence.rs .commit_new*2 .persist_new Lock::take file.write_all fs::create_dir*2 fs::remove_dir_all fs::remove_file fs::write lock.commit*3
 commands/src/effects/sequence/apply.rs Lock::take*3 file.write_all fs::create_dir*3 fs::remove_file*2 fs::rename fs::write*7
-commands/src/effects/sequence/cleanup.rs .unlock*2 Lock::take*3 OFlags::CREATE OFlags::WRONLY fs::create_dir*9 fs::remove_dir*6 fs::remove_dir_all fs::remove_file*3 fs::rename fs::write*14 import:unlinkat unlinkat*3
+commands/src/effects/sequence/cleanup.rs .unlock*2 Lock::take*3 OFlags::CREATE OFlags::WRONLY fs::create_dir*10 fs::remove_dir*6 fs::remove_dir_all fs::remove_file*3 fs::rename fs::write*16 import:unlinkat unlinkat*3
 commands/src/effects/sequence/resolution.rs .set_permissions OFlags::CREATE OFlags::RDWR OFlags::WRONLY file.write_all fs::create_dir fs::hard_link fs::remove_dir fs::remove_file*3 fs::rename fs::set_permissions fs::symlink fs::write import:unlinkat renameat symlink unlinkat
 commands/src/effects/sequence/session.rs .persist TempFile::new fs::create_dir fs::remove_file*2
 commands/src/effects/sequence/todo.rs Lock::take lock.commit lock.write_all

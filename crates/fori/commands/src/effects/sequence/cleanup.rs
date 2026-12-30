@@ -319,48 +319,64 @@ fn retire_to(
             .map_err(|e| Error::io("lock", dir.join(&lock), e.into()))?;
         let file = File::from(fd);
         let path = dir.join(&lock);
-        let stat = match fstat(&file) {
-            Ok(stat) => stat,
-            Err(error) => {
-                // Identify the new lock for cleanup only; never proceed after a failed stat.
-                if let Ok(stat) = fstat(&file) {
-                    locks.names.push((lock, Stamp::of(stat)));
-                } else {
-                    eprintln!("warning: cannot verify new journal lock '{}'; leaving it in place", path.display());
-                }
-                return Err(Error::io("inspect lock", path, error.into()));
-            }
-        };
-        locks.names.push((lock, Stamp::of(stat)));
-        close(file).map_err(|e| Error::io("close journal lock", path, e))?;
+        let inspected = fstat(&file).map(Stamp::of);
+        // A peer may already have written through the new name. Never adopt
+        // its edit for cleanup, even on a failed stat or close.
+        let owned = inspected
+            .ok()
+            .or_else(|| fstat(&file).ok().map(Stamp::of))
+            .filter(|stamp| stamp.2 == 0 && stamp.3.nlink == 1);
+        if let Some(stamp) = owned {
+            locks.names.push((lock, stamp));
+        } else {
+            eprintln!("warning: cannot verify new journal lock '{}'; leaving it in place", path.display());
+        }
+        close(file).map_err(|e| Error::io("close journal lock", &path, e))?;
+        inspected.map_err(|e| Error::io("inspect lock", &path, e.into()))?;
+        if owned.is_none() {
+            return Err(Error::invalid("journal lock changed during creation"));
+        }
     }
     same(dir)?;
     if let (Receipt::Saved(id), Some((_, stamp))) = (&receipt, saved) {
         check_receipt(&pin, dir, *stamp, id)?;
     }
-    let mut expected: std::collections::BTreeMap<_, _> =
-        files.iter().chain(&locks.names).map(|(n, s)| (n, s)).collect();
-    for entry in fs::read_dir(dir).map_err(io)? {
-        let entry = entry.map_err(io)?;
-        let name = entry.file_name();
-        let stat = statat(&pin, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| io(e.into()))?;
-        if expected.remove(&name) != Some(&Stamp::of(stat)) {
-            return Err(Error::invalid("journal changed while locking"));
+    let verify = |path: &Path, locks: &Locks<'_>| -> Result<()> {
+        let mut expected: std::collections::BTreeMap<_, _> =
+            files.iter().chain(&locks.names).map(|(n, s)| (n, s)).collect();
+        for entry in fs::read_dir(path).map_err(io)? {
+            let name = entry.map_err(io)?.file_name();
+            let stat = statat(&pin, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| io(e.into()))?;
+            if expected.remove(&name) != Some(&Stamp::of(stat)) {
+                return Err(Error::invalid("journal changed while locking"));
+            }
         }
-    }
-    if !expected.is_empty() {
-        return Err(Error::invalid("journal entry disappeared"));
-    }
-    same(dir)?;
+        if !expected.is_empty() {
+            return Err(Error::invalid("journal entry disappeared"));
+        }
+        same(path)
+    };
+    verify(dir, &locks)?;
     let parent = private;
     let retired = crate::effects::claim::retire(dir, parent).map_err(|e| Error::io("retire journal", dir, e.into()))?;
     let private = retired.as_path();
+    // A writer with an open descriptor can change any entry across the move.
     let mut cleanup = || -> Result<()> {
         same(private)?;
+        verify(private, &locks)?;
+        let absent_autostash = locks.names.get(files.len());
         for ((name, stamp), (lock, guard)) in files.iter().zip(&locks.names) {
             let path = private.join(name);
             before_remove(&path)?;
             same(private)?;
+            if let Some((name, held)) = absent_autostash {
+                held.check(&pin, Path::new(name)).map_err(|e| Error::io("verify lock", private.join(name), e))?;
+                match statat(&pin, "autostash", AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => return Err(Error::io("verify autostash", private.join("autostash"), e.into())),
+                    Ok(_) => return Err(Error::invalid("unexpected autostash during retirement")),
+                }
+            }
             guard.check(&pin, Path::new(lock)).map_err(|e| Error::io("verify lock", private.join(lock), e))?;
             stamp.check(&pin, Path::new(name)).map_err(|e| Error::io("verify marker", &path, e))?;
             unlinkat(&pin, name, AtFlags::empty()).map_err(|e| Error::io("remove", path, e.into()))?;
@@ -519,6 +535,38 @@ fn preserve_edited_journal() -> std::result::Result<(), Box<dyn std::error::Erro
     assert_eq!(fs::read(&file)?, b"later edit");
     assert_eq!(fs::read_dir(file.parent().unwrap())?.count(), 1);
     fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn recheck_absent_autostash_before_each_marker() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    for peer in ["autostash", "autostash.lock"] {
+        let dir = root.path().join("rebase-merge");
+        fs::create_dir(&dir)?;
+        for name in ["done", "onto", "head-name"] {
+            fs::write(dir.join(name), b"saved")?;
+        }
+        let journal = inspect(&dir, None)?.with_autostash::<fori_core::Sha1>(None);
+        let mut count = 0;
+        let mut blocked = None;
+        let private = root.path().join(format!("private-{peer}"));
+        let result = retire_to(journal, &private, fori_core::close, |path| {
+            count += 1;
+            if count == 2 {
+                let other = path.with_file_name(peer);
+                fs::write(&other, b"peer").map_err(|e| Error::io("edit", other, e))?;
+                blocked = Some(path.to_owned());
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(count, 2);
+        let path = blocked.unwrap();
+        assert_eq!(fs::read(&path)?, b"saved");
+        assert_eq!(fs::read(path.with_file_name(peer))?, b"peer");
+        assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 3);
+    }
     Ok(())
 }
 
