@@ -42,24 +42,17 @@ fn field<'a>(config: &'a Config, name: &[u8], suffix: &[u8]) -> Option<&'a [u8]>
     config.branch_values(name, suffix).next_back()?
 }
 
-pub(super) fn mappings<'a>(
-    config: &'a Config,
-    remote: Option<&[u8]>,
-    name: &[u8],
-) -> Result<Option<(&'a [u8], Vec<u8>)>> {
+fn mappings<'a>(config: &'a Config, name: &[u8], first_only: bool) -> Result<Option<(&'a [u8], Vec<u8>)>> {
     let mut found: Option<(&[u8], Vec<u8>)> = None;
     let mut ambiguous = Vec::new();
     let mut owners = Vec::new();
     let mut groups = std::collections::BTreeMap::new();
     for (owner, value) in config.remote_fields(b".fetch") {
-        if remote.is_some_and(|r| r != owner) {
-            continue;
-        }
         groups
             .entry(owner)
             .or_insert_with(|| {
                 owners.push(owner);
-                FetchMap::new(remote.is_none())
+                FetchMap::new(true)
             })
             .add(value)?;
     }
@@ -67,6 +60,10 @@ pub(super) fn mappings<'a>(
         let Some(specs) = groups.get(owner) else { continue };
         let Some(expanded) = specs.lookup(name) else { continue };
         RefName::new(&expanded)?;
+        // Inheritance only asks whether this is a remote-tracking ref, not who owns it.
+        if first_only {
+            return Ok(Some((owner, expanded)));
+        }
         if let Some((previous, _)) = &found
             && *previous != owner
         {
@@ -131,15 +128,25 @@ pub(super) fn resolved(
         ))
     };
     let Some(full) = full else {
-        return if matches!(requested, Mode::Direct | Mode::Inherit) { Err(invalid()) } else { Ok(None) };
+        return if requested == Mode::Direct { Err(invalid()) } else { Ok(None) };
     };
     let local = full.strip_prefix(b"refs/heads/");
     let (remote, merge) = if mode == Mode::Inherit {
-        let Some(branch) = local else { return Ok(None) };
-        let Some(remote) = field(config, branch, b".remote") else { return Ok(None) };
-        let Some(merge) = field(config, branch, b".merge") else { return Ok(None) };
+        if local.is_none() && mappings(config, full, true)?.is_none() {
+            return Ok(None);
+        }
+        let branch = local.unwrap_or(full);
+        let warn = |missing: &str| {
+            eprintln!(
+                "warning: asked to inherit tracking from '{}', but no {missing} is set",
+                String::from_utf8_lossy(branch)
+            );
+            Ok(None)
+        };
+        let Some(remote) = field(config, branch, b".remote") else { return warn("remote") };
+        let Some(merge) = field(config, branch, b".merge") else { return warn("merge configuration") };
         (remote, merge.to_vec())
-    } else if let Some((remote, merge)) = mappings(config, None, full)? {
+    } else if let Some((remote, merge)) = mappings(config, full, false)? {
         if mode == Mode::Simple && merge.strip_prefix(b"refs/heads/") != Some(name) {
             return Ok(None);
         }

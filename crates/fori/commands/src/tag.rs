@@ -125,6 +125,21 @@ fn lookup<H: HashKind>(
     }
 }
 
+// A redirect can preserve both terminal name and ID. Compare every link again
+// under the transaction locks, including a dangling chain being filled in.
+fn unchanged<H: HashKind>(
+    store: &dyn fori_refs::RefStore<H>,
+    full: &[u8],
+    id: Option<Id<H>>,
+    expected: &[Vec<u8>],
+) -> Result<()> {
+    let mut links = Vec::new();
+    if lookup(store, full, &mut links)? != id || links != expected {
+        return Err(Error::invalid("tag changed during update"));
+    }
+    Ok(())
+}
+
 fn verify<H: HashKind>(
     ctx: &mut Context<'_>,
     names: &[&[u8]],
@@ -285,20 +300,15 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
     let mut deletes = Vec::new();
     let mut observed = Vec::new();
     let mut output = Vec::new();
-    if !opt.delete && opt.names.len() > 2 {
-        return Err(Error::invalid("too many arguments"));
-    }
     refs::log_policy(ctx)?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     for &tag in &opt.names {
         let full = [b"refs/tags/".as_slice(), tag].concat();
         let invalid = || Error::invalid(format!("'{}' is not a valid tag name.", String::from_utf8_lossy(tag)));
-        if !opt.delete && (tag == b"HEAD" || tag.starts_with(b"-")) {
-            return Err(invalid());
-        }
+        let mut links = Vec::new();
+        let prior = lookup(&*store, &full, &mut links);
         let (old, new, action) = if opt.delete {
-            let mut links = Vec::new();
-            let Some(id) = lookup(&*store, &full, &mut links)? else {
+            let Some(id) = prior? else {
                 eprintln!("error: tag '{}' not found.", String::from_utf8_lossy(tag));
                 status = ExitStatus::Failure;
                 continue;
@@ -307,14 +317,11 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             deletes.push(refs::UnconditionalDelete(full));
             (Some(id), None, b"Deleted tag '".as_slice())
         } else {
-            let name = RefName::new(&full).map_err(|_| invalid())?;
-            let old = match store.read(name)? {
-                Some(Target::Direct(id, _)) => Some(id),
-                Some(Target::Symbolic(_)) => return Err(Error::unsupported("symbolic tag")),
-                None => None,
-            };
-            if old.is_some() && !opt.force {
-                return Err(Error::invalid(format!("tag '{}' already exists", String::from_utf8_lossy(tag))));
+            // Snapshot the destination before blocking on -F, but report file,
+            // arity and target errors before checking the destination, as Git does.
+            let raw = message(ctx, opt)?;
+            if opt.names.len() > 2 {
+                return Err(Error::invalid("too many arguments"));
             }
             let target = opt.names.get(1).copied().unwrap_or(b"HEAD");
             let id = revision::resolve::<H>(ctx, target)
@@ -329,6 +336,17 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
                     }
                 })?
                 .id;
+            if tag == b"HEAD" || tag.starts_with(b"-") {
+                return Err(invalid());
+            }
+            let name = RefName::new(&full).map_err(|_| invalid())?;
+            let old = prior?;
+            if old.is_some() && !opt.force {
+                return Err(Error::invalid(format!("tag '{}' already exists", String::from_utf8_lossy(tag))));
+            }
+            if links.iter().any(|link| !link.starts_with(b"refs/tags/")) {
+                return Err(Error::unsupported("symbolic tag update outside refs/tags"));
+            }
             if let Some(mode) = opt.cleanup
                 && !matches!(mode, b"strip" | b"verbatim" | b"whitespace")
             {
@@ -338,7 +356,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             let log = log_message(ctx, &objects, id, kind)?;
             let advise =
                 opt.annotate && kind == ObjectKind::Tag && ctx.repo.config.boolean("advice.nestedtag", true)?;
-            let new = if opt.annotate { annotated(ctx, opt, &objects, tag, id, kind, old)? } else { id };
+            let new = if opt.annotate { annotated(ctx, opt, &objects, tag, (id, kind), old, raw)? } else { id };
             if advise {
                 eprintln!(
                     concat!(
@@ -351,14 +369,15 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
                     String::from_utf8_lossy(target)
                 );
             }
-            let edit = Edit {
-                name,
-                expected: old.map_or(Expected::Missing, Expected::Direct),
-                change: Change::Set(new),
-                follow: Follow::NoDeref,
-                message: &log,
+            let (expected, follow) = if links.is_empty() {
+                (old.map_or(Expected::Missing, Expected::Direct), Follow::NoDeref)
+            } else {
+                (old.map_or(Expected::Missing, Expected::Id), Follow::Dereference)
             };
-            refs::publish_named(ctx, &*store, edit, opt.log)?;
+            let edit = Edit { name, expected, change: Change::Set(new), follow, message: &log };
+            refs::publish_named_with(ctx, &*store, edit, opt.log, || {
+                if links.is_empty() { Ok(()) } else { unchanged(&*store, &full, old, &links) }
+            })?;
             if opt.edit || (opt.annotate && opt.messages.is_empty() && opt.file.is_none()) {
                 crate::effects::message::Message::discard_tag(ctx);
             }
@@ -378,14 +397,10 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
     if crate::refs::duplicate_deletion(&deletes) {
         return Ok(ExitStatus::Failure);
     }
-    // A redirect can preserve both the terminal name and ID. Recheck every hop
-    // under the deletion locks, without changing the hook's null old ID.
+    // Keep the deletion hook's null old ID.
     if !refs::delete_names(ctx, &*store, &deletes, || {
         for (name, (id, expected)) in deletes.iter().zip(observed) {
-            let mut links = Vec::new();
-            if lookup(&*store, &name.0, &mut links)? != Some(id) || links != expected {
-                return Err(Error::invalid("tag changed during deletion"));
-            }
+            unchanged(&*store, &name.0, Some(id), &expected)?;
         }
         Ok(())
     })? {
@@ -397,17 +412,8 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
     Ok(status)
 }
 
-fn annotated<H: HashKind>(
-    ctx: &Context<'_>,
-    opt: &Options<'_>,
-    objects: &ObjectStore<H>,
-    tag: &[u8],
-    id: Id<H>,
-    kind: ObjectKind,
-    old: Option<Id<H>>,
-) -> Result<Id<H>> {
-    let config = &ctx.repo.config;
-    let mut raw = match opt.file {
+fn message(ctx: &Context<'_>, opt: &Options<'_>) -> Result<Vec<u8>> {
+    Ok(match opt.file {
         Some(b"-") => {
             let mut buf = Vec::new();
             std::io::stdin().read_to_end(&mut buf).map_err(|e| Error::io("read", "stdin", e))?;
@@ -421,8 +427,24 @@ fn annotated<H: HashKind>(
                 Error::invalid(format!("could not open or read '{}': {reason}", String::from_utf8_lossy(file)))
             })?
         }
-        None => opt.messages.join(b"\n\n".as_slice()),
-    };
+        None => {
+            // Git inserts a separator only when the accumulated message is nonempty.
+            let start = opt.messages.iter().position(|m| !m.is_empty()).unwrap_or(opt.messages.len());
+            opt.messages[start..].join(b"\n\n".as_slice())
+        }
+    })
+}
+
+fn annotated<H: HashKind>(
+    ctx: &Context<'_>,
+    opt: &Options<'_>,
+    objects: &ObjectStore<H>,
+    tag: &[u8],
+    (id, kind): (Id<H>, ObjectKind),
+    old: Option<Id<H>>,
+    mut raw: Vec<u8>,
+) -> Result<Id<H>> {
+    let config = &ctx.repo.config;
     let given = opt.file.is_some() || !opt.messages.is_empty();
     let comment = editor::comment(ctx)?;
     if opt.edit || !given {

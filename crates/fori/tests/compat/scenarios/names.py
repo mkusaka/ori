@@ -2840,6 +2840,81 @@ def duplicate_deletes(r):
     yield step('branch', '-D', 'missing', 'missing', 'z', 'a')
 
 
+def inherit_sources(r):
+    seed(r)
+    r.setup('branch', 'team/feature')
+    r.setup('tag', 'release')
+    r.setup('update-ref', 'refs/remotes/team/tip', 'HEAD')
+    yield step('branch', '--track=inherit', 'child', 'team/feature')
+    yield step('branch', '-q', '-tinherit', 'quiet', 'HEAD')
+    yield step('-c', 'branch.autoSetupMerge=inherit', 'branch', 'configured')
+    yield step('-c', 'branch.team/feature.remote=.', 'branch', '--track=inherit', 'partial', 'team/feature')
+    yield step('-c', 'branch.team/feature.merge=refs/heads/main', 'branch', '-tinherit', 'missing', 'team/feature')
+    for child, start in [('tagged', 'release'), ('exact', 'HEAD~0'), ('base', 'main...main'), ('tip', 'team/tip')]:
+        yield step('branch', '--track=inherit', child, start)
+    yield step('-c', 'remote.team.fetch=+refs/heads/*:refs/remotes/team/*',
+               'branch', '--track=inherit', 'mapped', 'team/tip')
+    yield step('branch', '--no-track', 'plain', 'team/feature')
+    yield step('branch', '--format=%(refname) %(upstream)')
+    yield step('config', '--get-regexp', '^branch[.]')
+
+
+def tag_link_updates(r):
+    seed(r)
+    r.setup('tag', '--create-reflog', 'base')
+    r.setup('pack-refs', '--all')
+    r.setup('symbolic-ref', 'refs/tags/mid', 'refs/tags/base')
+    r.setup('symbolic-ref', 'refs/tags/link', 'refs/tags/mid')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('tag', 'link')
+    yield step('tag', '-f', '--create-reflog', 'link', 'HEAD')
+    yield step('tag', '-f', 'link', 'HEAD')
+    for tag in ('link', 'mid', 'base'):
+        yield step('reflog', 'show', '--format=%H %gs', 'refs/tags/' + tag)
+    yield step('tag', '-fm', 'changed', 'link', 'HEAD~')
+    yield step('cat-file', '-p', 'refs/tags/base')
+    yield step('show-ref', '--tags', '-d')
+    for tag in ('link', 'mid', 'base'):
+        yield step('symbolic-ref', '--no-recurse', 'refs/tags/' + tag)
+        r.write('observed-' + tag, r.setup('reflog', 'show', '--format=%H %gs', 'refs/tags/' + tag))
+    yield step('tag', '-d', 'link')
+    yield step('show-ref', '--tags')
+
+
+def tag_link_create(r):
+    seed(r)
+    r.setup('symbolic-ref', 'refs/tags/mid', 'refs/tags/new')
+    r.setup('symbolic-ref', 'refs/tags/link', 'refs/tags/mid')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('tag', '--create-reflog', '-F', '-', 'link', data=b'new message\n')
+    yield step('symbolic-ref', '--no-recurse', 'refs/tags/link')
+    yield step('symbolic-ref', '--no-recurse', 'refs/tags/mid')
+    yield step('cat-file', '-p', 'refs/tags/new')
+    yield step('tag', 'mid')
+    yield step('tag', '-f', 'mid', 'HEAD')
+    yield step('show-ref', '--tags')
+    r.write('observed-new', r.setup('reflog', 'show', '--format=%H %gs', 'refs/tags/new'))
+    yield step('reflog', 'exists', 'refs/tags/new')
+
+
+def tag_creation_order(r):
+    seed(r)
+    r.setup('tag', 'keep')
+    r.setup('symbolic-ref', 'refs/tags/link', 'refs/tags/keep')
+    for tag in ('keep', 'link', 'bad..name', 'HEAD', '-bad'):
+        yield step('tag', '--', tag, 'missing')
+        yield step('tag', '-F', 'absent', '--', tag, 'missing')
+    yield step('tag', '-F', 'absent', 'a', 'b', 'c')
+    yield step('tag', '-F', 'absent', '--cleanup=unknown', 'new')
+    yield step('tag', '--cleanup=unknown', 'keep')
+    yield step('tag', '--cleanup=verbatim', '-m', '', '-m', '', '-m', 'body', '-m', '', '-m', 'end', 'msg')
+    yield step('cat-file', '-p', 'refs/tags/msg')
+    yield step('show-ref', '--tags')
+
+
 def tag_links_delete(r):
     seed(r)
     r.setup('tag', '--create-reflog', 'base')
@@ -3761,6 +3836,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.branch-tracking-switches': branch_tracking_switches,
          'names.branch-action-errors': branch_action_errors,
          'names.branch-option-boundaries': branch_option_boundaries,
+         'names.inherit-sources': inherit_sources, 'names.tag-creation-order': tag_creation_order,
+         'names.tag-link-updates': tag_link_updates, 'names.tag-link-create': tag_link_create,
          'names.duplicate-deletes': duplicate_deletes, 'names.tag-links-delete': tag_links_delete,
          'names.deletion-operands': deletion_operands, 'names.deletion-checkout': deletion_checkout,
          'names.delete-push-local': delete_push_local, 'names.delete-push-remote': delete_push_remote,

@@ -191,7 +191,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     let start = rest.first().copied().unwrap_or_else(|| head.name.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD"));
     let objects = ctx.objects::<H>()?;
     let (id, tracking) = if let Some(pos) = start.windows(3).position(|part| part == b"...") {
-        if matches!(opts.track, Mode::Direct | Mode::Inherit) {
+        if opts.track == Mode::Direct {
             return Err(Error::invalid("cannot track a merge base"));
         }
         let (left, suffix) = start.split_at(pos);

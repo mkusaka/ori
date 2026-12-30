@@ -2269,6 +2269,11 @@ def overwrite_races(base, trace, table, algorithm):
         ('tag-link-redirect', 'tag -d topic twin', 'symbolic-ref refs/tags/topic refs/tags/other'),
         ('tag-link-middle', 'tag -d topic twin', 'symbolic-ref refs/tags/mid refs/tags/other'),
         ('tag-link-tip', 'tag -d topic twin', 'update-ref -m moved refs/tags/base HEAD~'),
+        ('tag-link-force', 'tag -f topic HEAD~', 'update-ref --no-deref refs/tags/topic HEAD'),
+        ('tag-link-via', 'tag -f topic HEAD~', 'symbolic-ref refs/tags/mid refs/tags/other'),
+        ('tag-link-branch', 'tag -f topic HEAD~', 'symbolic-ref refs/tags/mid refs/heads/main'),
+        ('tag-link-advance', 'tag -f topic HEAD~', 'update-ref -m moved refs/tags/base HEAD~'),
+        ('tag-link-fill', 'tag topic HEAD~', 'tag --create-reflog base'),
         ('child-checkout', 'branch --recurse-submodules -f topic HEAD', '-C sub checkout -q topic'),
         ('child-alias', 'branch --recurse-submodules -f topic HEAD',
          '-C sub symbolic-ref refs/heads/topic refs/heads/other'),
@@ -2287,7 +2292,8 @@ def overwrite_races(base, trace, table, algorithm):
             for name in ('topic', 'twin'):
                 r.git('tag --create-reflog ' + name)
             if case.startswith('tag-link-'):
-                r.git('tag --create-reflog base')
+                if case != 'tag-link-fill':
+                    r.git('tag --create-reflog base')
                 r.git('symbolic-ref refs/tags/other refs/tags/base')
                 r.git('symbolic-ref refs/tags/mid refs/tags/base')
                 r.git('symbolic-ref refs/tags/topic refs/tags/mid')
@@ -2332,6 +2338,11 @@ def overwrite_races(base, trace, table, algorithm):
                   receipt=lambda: saved.append(state()), expected_stdout=b'')
         after = state()
         check(not r.errors and saved == [after], (case, r.errors))
+        if case == 'tag-link-branch':
+            # Refuse an existing cross-namespace chain before writing even a tag object.
+            p = r.run('tag -fm blocked topic HEAD~', exe=FORI)
+            check(p.returncode == 128 and not p.stdout and b'outside refs/tags' in p.stderr, p)
+            check(state() == after and not r.errors, (case, r.errors))
         if case == 'dangling':
             check(after[0] == b'refs/heads/absent', case)
             r.git('update-ref refs/heads/absent HEAD')
