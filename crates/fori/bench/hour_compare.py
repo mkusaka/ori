@@ -261,7 +261,7 @@ def transfer(root):
         for row in job:
             receiver(row)  # Check both clients, even for unmatched CPU models.
             if (row['op'], row['client']) == ('fetch-ssh-little', 'fori'):
-                overlaps.add(('pack_overlap' in row, 'walk_work' in row))
+                overlaps.add(('pack_overlap' in row, 'walk_work' in row, 'sources' in row.get('pack_overlap', {})))
                 if 'walk_work' in row:
                     if 'pack_overlap' not in row:
                         raise ValueError('missing pack probe for walk work')
@@ -345,7 +345,15 @@ def overlap_report(row):
             raise ValueError('pack stream disagrees with boundary scan')
         fields.append(f'{name} {calls}/{size}/{size - union}')
     shared = [f'{key} {coverage.get(key, 0)}' for key in groups if '+' in key]
-    return ', '.join(fields) + '; exclusive overlaps B: ' + ', '.join(shared)
+    result = ', '.join(fields) + '; exclusive overlaps B: ' + ', '.join(shared)
+    if 'sources' in summary:
+        import transfer_profile
+        s = summary['sources']
+        transfer_profile.check_sources(s, row, streams['base']['calls'])
+        window = s['bases'] - s['backward'] - s['forward'] - s['split']
+        result += (f"; targets {s['targets']}, OFS/REF/prefixes {s['ofs']}/{s['ref']}/{s['prefixes']}, "
+                   f"base parses backward/forward/split/window {s['backward']}/{s['forward']}/{s['split']}/{window}")
+    return result
 
 
 def receiver(row):
@@ -409,6 +417,11 @@ def compare_transfer(before, after, *, counts_only=False):
                 if not counts_only:
                     print(f"  separate walk µs {w['walk_us']}, header/body/links ns "
                           f"{w['walk_header_ns']}/{w['walk_body_ns']}/{w['walk_links_ns']}")
+                    parts = {k: w[f'walk_{k}_ns'] for k in ('header', 'body', 'links')}
+                    parts['unattributed'] = max(0, w['walk_us'] * 1000 - sum(parts.values()))
+                    ranked = sorted(parts.items(), key=lambda item: -item[1])
+                    print('  walk breakdown µs (separate probe): ' + ', '.join(
+                        f'{key} {ns / 1000:.1f}' for key, ns in ranked))
     if not counts_only:
         phase_report((f'{side} {name}', rows[name]['fori'][1])
                      for side, rows in [('old', before), ('new', after)] for name in sorted(before))

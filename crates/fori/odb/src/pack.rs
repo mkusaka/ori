@@ -418,10 +418,12 @@ fn blob_headers<H: HashKind>(
     end: u64,
     offsets: Vec<u64>,
 ) -> Result<Option<(usize, u64, u64)>> {
-    if trace_ranges() {
+    let trace = trace_ranges();
+    if trace {
         fori_core::trace::number("odb", "boundary_pack", index.checksum);
     }
     let mut scan = ordered::Scan::buffered(file, end);
+    let mut sources = ordered::Sources::default();
     let mut bases = window::Window::default();
     // Requested offsets already have dense slots. Only unrequested bases need a map.
     let Some(limit) = index.count.checked_sub(offsets.len()) else { return Ok(None) };
@@ -453,16 +455,22 @@ fn blob_headers<H: HashKind>(
             }
             // Keep the ordered scan resident during out-of-order base reads.
             let entry = if pos == start {
-                ordered::Scan::position(&mut scan, pos, &offsets[row + 1..]);
+                scan.position(pos, &offsets[row + 1..]);
                 boundary_entry::<H>(&mut scan, pos, true, &mut state)?
             } else {
-                // A forward REF can already be in the ordered buffer. Borrow
-                // its suffix without moving the scan, even for a split header.
-                let prefix = ordered::Scan::buffered_at(&scan, pos);
+                // Borrow either side of the ordered cursor without moving it.
+                let prefix = scan.buffered_at(pos);
                 let next = pos + prefix.len() as u64;
-                let tail = bases.cursor(index.checksum, Region { file, pos: next, end });
-                boundary_entry::<H>(prefix.chain(tail), pos, target.is_some(), &mut state)?
+                let mut tail = bases.cursor(index.checksum, Region { file, pos: next, end });
+                let entry = boundary_entry::<H>(prefix.chain(&mut tail), pos, target.is_some(), &mut state)?;
+                if trace {
+                    sources.base(pos, start, next, tail.region.pos);
+                }
+                entry
             };
+            if trace {
+                sources.record(&entry, target.is_some());
+            }
             let base = match entry {
                 Entry::Whole(ObjectKind::Blob) => break,
                 Entry::Whole(_) => return Ok(None),
@@ -473,7 +481,9 @@ fn blob_headers<H: HashKind>(
             target = offsets.binary_search(&base).ok();
         }
     }
-    let scan = scan.into_inner();
+    if trace {
+        sources.emit(offsets.len());
+    }
     Ok(Some((offsets.len() + extra.len(), scan.calls, scan.bytes)))
 }
 

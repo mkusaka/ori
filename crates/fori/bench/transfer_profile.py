@@ -116,6 +116,24 @@ def check_walk(work, visits):
         raise ValueError('inconsistent walk tree counts')
 
 
+def check_sources(s, row, base_calls):
+    if (not isinstance(s, dict) or set(s) != set(bench.SCAN_FIELDS)
+            or any(type(n) is not int or n < 0 for n in s.values())
+            or len(row.get('boundary_headers', [])) != 1 or len(row.get('boundary_blob_edges', [])) != 1):
+        raise ValueError('incomplete boundary scan sources')
+    parsed, edges = row['boundary_headers'][0], row['boundary_blob_edges'][0]
+    targets, bases = s['targets'], s['bases']
+    extra = parsed - targets
+    deltas = s['ofs'] + s['ref']
+    borrowed = s['backward'] + s['forward']
+    # A base can itself be a later target. Each new base has an incoming
+    # delta, and at least one whole blob terminates every successful batch.
+    if (not 1 <= targets <= min(parsed, edges) or not extra <= bases <= deltas < parsed
+            or not 0 <= deltas - s['prefixes'] <= extra or s['prefixes'] > targets
+            or borrowed + s['split'] > bases or bool(base_calls) != (borrowed < bases)):
+        raise ValueError('inconsistent boundary scan sources')
+
+
 def pack_overlap(events, probe):
     # Count each covered byte in exactly one bucket, even across three streams
     # or repeated visits by the same stream. Never combine different packs.
@@ -165,7 +183,11 @@ def pack_overlap(events, probe):
                 coverage[group] += pos - last
             active[stream] += delta
             last = pos
-    return dict(streams=streams, coverage=dict(coverage))
+    result = dict(streams=streams, coverage=dict(coverage))
+    if 'scan_sources' in probe:
+        check_sources(probe['scan_sources'], probe, streams['base']['calls'])
+        result['sources'] = probe['scan_sources']
+    return result
 
 
 def fetch_reads(lines, receiver):
@@ -360,6 +382,8 @@ def profile(args, root):
                     cases.check_edit(bench.git, label, cmd)
                     row['walk_work'] = walk_summary(row, detail, timed)
                     row['pack_overlap'] = pack_overlap(ranges, detail)
+                    if 'sources' not in row['pack_overlap']:
+                        raise ValueError('missing boundary scan counters')
                     print(label, 'walk work', row['walk_work'])
                     print(label, 'pack coverage', row['pack_overlap'])
             if client == bench.A:
