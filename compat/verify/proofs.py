@@ -90,6 +90,7 @@ BITMAP_SLOT = "crates/fori/index/src/bitmap/slot.rs"
 BITMAP_DIRTY = "crates/fori/index/src/bitmap/dirty.rs"
 BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
+INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -624,6 +625,24 @@ PROOFS = [
         ("baseline", MONITOR_EVENT, "crate::bitmap::marker::capacity(count)", "count / 64", "postcondition not satisfied"),
         ("baseline", MONITOR_EVENT, "*last >>= 64 - count % 64;", "*last <<= 64 - count % 64;", "postcondition not satisfied"),
         ("baseline", MONITOR_EVENT, "*last >>= 64 - count % 64;", "*last >>= count % 64;", "postcondition not satisfied"),
+    ]),
+    ("F24", "verus", "compat/verify/fori_cursor.rs", set(), [
+        ("seek", INDEX_CURSOR, "if target > count", "if target >= count", "postcondition not satisfied"),
+        ("seek", INDEX_CURSOR, "return false;", "*position = count; return false;", "postcondition not satisfied"),
+        ("seek", INDEX_CURSOR, "return false;", "return true;", "postcondition not satisfied"),
+        ("seek", INDEX_CURSOR, "*position = target;", "*position = count;", "postcondition not satisfied"),
+        ("advance", INDEX_CURSOR, "if *position == count", "if *position <= count", "postcondition not satisfied"),
+        ("advance", INDEX_CURSOR, "return Ok(None);", "*position = 0; return Ok(None);", "postcondition not satisfied"),
+        ("advance", INDEX_CURSOR, "read(*position)?", "read(0)?",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("advance", INDEX_CURSOR, "let row = read(*position)?;\n    *position += 1;",
+         "let result = read(*position);\n    *position += 1;\n    let row = result?;", "postcondition not satisfied"),
+        ("advance", INDEX_CURSOR, "*position += 1;", "*position = count;", "postcondition not satisfied"),
+        ("advance", INDEX_CURSOR, "Ok(Some(row))\n}", "Ok(None)\n}", "postcondition not satisfied"),
+        ("exact", INDEX_CURSOR, "actual == stage && same_path()", "actual == stage", "postcondition not satisfied"),
+        ("exact", INDEX_CURSOR, "actual == stage && same_path()", "actual == stage && !same_path()", "postcondition not satisfied"),
+        ("exact", INDEX_CURSOR, "actual == stage && same_path()", "same_path() && actual == stage",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

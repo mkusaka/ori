@@ -96,7 +96,10 @@ impl<H: HashKind> Index<H> {
         }
     }
     fn matches(&self, pos: usize, path: &[u8], stage: u8) -> bool {
-        self.layout.rows.get(pos).is_some_and(|s| s.stage() == stage && s.path(self.names()).is_ok_and(|p| p == path))
+        self.layout
+            .rows
+            .get(pos)
+            .is_some_and(|s| super::cursor::exact(s.stage(), stage, || s.path(self.names()).is_ok_and(|p| p == path)))
     }
     /// Check a new leaf before object creation. A collapsed `dir/` sorts
     /// separately from `dir`, so check both spellings at each ancestor.
