@@ -182,7 +182,8 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         if nth != 1 or len(paths) != 2 or paths[0] != paths[1]:
             raise RuntimeError(('expected a single retry of the same retired path', paths))
     if p.returncode < 0 or p.returncode == 125:
-        raise RuntimeError(('signal or tracer failure', p.returncode, p.stderr[:160]))
+        raise RuntimeError(('signal or tracer failure', p.returncode, p.stderr[:160],
+                            'events', len(events), 'last', events[-3:]))
     return p, events
 
 
@@ -235,6 +236,11 @@ int main(int argc, char **argv) {
         const char text[] = "[edited]\n value = saved\n";
         int fd = open(argv[1],O_WRONLY|O_APPEND);
         return fd < 0 || write(fd,text,sizeof text-1) != sizeof text-1 || close(fd);
+    }
+    if (argc == 3 && !strcmp(argv[1],"tracer")) {
+        int fd = open(argv[2],O_CREAT|O_WRONLY|O_EXCL,0600);
+        if (fd < 0 || write(fd,"x",1) != 1 || close(fd)) return 2;
+        return 125;
     }
     if (argc == 3 && !strcmp(argv[1],"guard")) {
         int fd = open(argv[2],O_CREAT|O_WRONLY|O_EXCL,0600);
@@ -363,6 +369,21 @@ def check_retry_tables():
         except RuntimeError:
             continue
         raise RuntimeError(('accepted incomplete compaction trace', missing))
+
+    trace = []
+    for n, (low, high) in enumerate(((6, 6), (1, 6), (7, 7)), 1):
+        trace.extend([('write', n, root+'tmp'), ('link', n, f'{root}0x{low:012x}-0x{high:012x}-#.ref'),
+                      ('rename', n, root+'tables.list')])
+    trace.append(('close', 1, root+'tables.list.lock'))
+    phases = rt.filter_phases(trace)
+    if [phases[event] for event in trace[::3]] != ['rewrite', 'compact', 'backup', 'guard']:
+        raise RuntimeError('confused filter rewrite with backup')
+    for missing in trace:
+        try:
+            rt.filter_phases([e for e in trace if e != missing])
+        except RuntimeError:
+            continue
+        raise RuntimeError(('accepted incomplete filter trace', missing))
 
     header = {'version': 1, 'width': 20}
     zero, tip, start, midpoint = (c * 40 for c in '0123')
@@ -578,6 +599,14 @@ def controls(trace, base):
                 raise
         else:
             raise RuntimeError('accepted an unfired injection')
+        try:
+            run(trace, root, root, [exe, 'tracer', 'receipt'], os.environ, b'', None, None)
+        except RuntimeError as exc:
+            tail = [('write', 1, 'receipt'), ('close', 1, 'receipt')]
+            if exc.args[0] != ('signal or tracer failure', 125, b'', 'events', 2, 'last', tail):
+                raise
+        else:
+            raise RuntimeError('accepted tracer failure on an uninterrupted control')
     log = base/'names'
     log.write_bytes(b''.join(line.ljust(1024, b'\0') for line in (
         b'write out/git-blob-4aa21e/two', b'close out/git-blob-6D5fbF/two', b'link .merge_file_p4tszu')))
@@ -920,6 +949,68 @@ def migration_peer(opts, change):
         r.git('fsck --full --strict')
 
 
+def linked_prefix(r, original, first, second, phase):
+    """Check the actual pair boundary before damage, or the exact split after failed compensation."""
+    from state import TABLE
+    from tables import table
+    import stat
+
+    current = physical_tree(r.base)
+    expected = original.copy()
+    additions = []
+
+    def draft(path):
+        entry = current[path]
+        if not stat.S_ISREG(entry[2]) or entry[3] != 1 or path in original:
+            raise RuntimeError(('unexpected linked draft', path, entry[:4]))
+        expected[path] = entry
+        return entry[-1]
+
+    for directory in (first, second):
+        root = Path('repo')/directory
+        live = root/'tables.list'
+        old = original[live]
+        if phase == 'split' and directory == second:
+            continue
+        # Match the new immutable table to the exact draft line, not merely a range or a suffix.
+        member, = [p for p in current.keys() - original.keys() if p.parent == root and p.suffix == '.ref']
+        additions.append(r.base/member)
+        data = table(draft(member))
+        private = directory == Path('.git/worktrees/linked/reftable')
+        name, n = (b'HEAD', 4) if private else (b'refs/heads/linked', 5)
+        previous = table(original[root/os.fsdecode(old[-1].splitlines()[-1])][-1])
+        header = {k: previous[k] for k in ('width', 'version')}
+        record = (r.b, r.a, r.env['GIT_COMMITTER_NAME'].encode(), r.env['GIT_COMMITTER_EMAIL'].encode(),
+                  int(r.env['GIT_COMMITTER_DATE'].split()[0]), 0, b'inspected\n')
+        wanted = header | {'range': (n, n), ('log', name, n): record}
+        if not private:
+            wanted['ref', name] = (0, 1, (r.a,))
+        match = TABLE.fullmatch(os.fsencode(member.name))
+        if (not match or match[1] != f'0x{n:012x}-0x{n:012x}-'.encode() or previous['range'][1] != n - 1
+                or data != wanted):
+            raise RuntimeError(('wrong linked addition', member, data))
+        manifest = old[-1] + os.fsencode(member.name) + b'\n'
+        if phase != 'split' and draft(root/'tables.list.lock') != manifest:
+            raise RuntimeError(('incorrect paired list lock', directory))
+        if directory == first:
+            saved = root/'tables.list.prev'
+            if phase == 'candidate':
+                # Before the first move, the backup and live manifest share the original inode.
+                expected[live] = expected[saved] = (*old[:3], 2, old[-1])
+                if draft(root/'tables.list.new') != manifest:
+                    raise RuntimeError('incorrect paired list candidate')
+            else:
+                expected[saved] = old
+                replacement = current[live]
+                if replacement[:2] == old[:2] or replacement[2:] != (old[2], 1, manifest):
+                    raise RuntimeError('first paired list not installed as expected')
+                expected[live] = replacement
+    if current != expected:
+        delta = sorted(str(k) for k in expected.keys() | current.keys() if expected.get(k) != current.get(k))
+        raise RuntimeError(('unexpected linked publication boundary', phase, delta))
+    return additions
+
+
 def linked_damage(opts, target, change):
     import overlap
     with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as gates:
@@ -934,13 +1025,13 @@ def linked_damage(opts, target, change):
             point = f'after-link /{first}/tables.list.prev'
 
         def edit():
+            left, right = linked_prefix(r, original, first, second, change)
             if change == 'candidate':
                 path = r.root/first/'tables.list.new'
             elif change == 'list':
                 path = r.root/second/'tables.list.lock'
             else:
-                directory = r.root/(first if change == 'first' else second)
-                path, = [p for p in directory.glob('*.ref') if p.relative_to(r.base) not in original]
+                path = left if change == 'first' else right
             damage(path)
 
         held = [directory.relative_to('.git')/'tables.list.lock' for directory in (first, second)]
@@ -1094,15 +1185,18 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
         if restore:
             prev = r.root/(restore[2] + '.prev')
             original = (r.root/restore[2]).read_bytes()
+            physical = physical_tree(r.base)
             result, events = paired_rename(opts.trace_env, r.root, overlap.argv(r.exe, cmd), r.env, restore, site[:3])
             check()
             current = snapshot(same_fixture=True)
-            if result.returncode != 128 or current != before or logs() != old or r.oid('linked') != r.b:
+            if (result.returncode != 128 or current != before or logs() != old or r.oid('linked') != r.b
+                    or physical_tree(r.base) != physical):
                 retained = (prev.is_file() and not prev.is_symlink() and prev.read_bytes() == original
                             and os.fsencode(prev) in result.stderr)
                 # Never replay over a visible partial transaction, even with a named backup.
+                linked_prefix(r, physical, Path(restore[2]).parent, Path(site[2]).parent, 'split')
                 raise RuntimeError(('paired rename split', result.returncode, events, 'exact named backup', retained,
-                                    r.oid('linked'), linked_records(current)))
+                                    r.oid('linked'), linked_records(current), 'verified first stack only'))
         elif race:
             move, peer = race
             result, events = linked_peer(r, opts.trace_env, cmd, move, site, peer)
@@ -1396,6 +1490,7 @@ def effects(opts, trial):
         import checkpoint_marks
         import commit_retirement
         import index_retirement
+        import midx_faults
         import pending_merge
         import resolution_retirement
         from retirement import LEGACY, gitfile_trials, legacy_trials, relink_trials
@@ -1409,9 +1504,11 @@ def effects(opts, trial):
                                       ('module-rm-embedded', ('module-rm-embedded',), gitfile_trials),
                                       ('module-rm-populated', ('module-rm-populated',), gitfile_trials),
                                       ('refs-migrate', LEGACY, legacy_trials),
-                                      ('merge-driver', (True, False), relink_trials)):
+                                      ('merge-driver', (True, False), relink_trials),
+                                      ('repack-rollup', ('write', 'detached', 'compact'), midx_faults.trials)):
             if writer not in opts.effects or (writer == 'merge-driver' and opts.fori == opts.upstream):
                 continue
+            group = 'MIDX' if writer == 'repack-rollup' else 'retirement'
             for case in cases:
                 try:
                     for label, check in trials(opts, case):
@@ -1419,13 +1516,14 @@ def effects(opts, trial):
                         try:
                             check()
                             passed += 1
-                            print('verified retirement', writer, case, label, flush=True)
+                            print('verified', group, writer, case, label, flush=True)
                         except Exception as exc:
                             failures += 1
-                            print('FAIL retirement', writer, case, label, repr(exc), flush=True)
+                            print('FAIL', group, writer, case, label, repr(exc), flush=True)
                 except Exception as exc:
                     failures += 1
-                    print('FAIL retirement baseline', writer, case, repr(exc), flush=True)
+                    label = 'MIDX setup' if group == 'MIDX' else 'retirement baseline'
+                    print('FAIL', label, writer, case, repr(exc), flush=True)
         if 'refs-migrate' in opts.effects and opts.fori != opts.upstream:
             for change in ('config', 'replace', 'draft', 'member', 'foreign', 'adopt', 'cleanup'):
                 planned += 1
@@ -1494,6 +1592,9 @@ def effects(opts, trial):
                 candidate = trial(opts, writer, baseline=baseline)
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
+                filters = {}
+                if writer == 'filter-branch' and refs == 'reftable' and opts.fori != opts.upstream:
+                    filters = retry_tables.filter_phases(candidate)
                 final = set()
                 if writer in ('merge-pending', 'merge-driver', 'pull') and refs == 'reftable' and opts.fori != opts.upstream:
                     final = retry_tables.final_compaction(writer, candidate)
@@ -1581,12 +1682,14 @@ def effects(opts, trial):
                         # Fault traces contain only the injected operation; derive the phase from the full trace.
                         am_index = writer == 'am-apply' and path in ('.git/index', '.git/index.lock')
                         compacting = (op, nth, path) in final
+                        filter_phase = filters.get((op, nth, path))
                         compare_image = (op == 'write' or retirement or reset_table or checkout_table or publication
-                                         or compacting or tool_output or record or absorb or guard or writer == 'diagnose'
-                                         or am_index or (writer == 'push' and op == 'close'))
+                                         or filter_phase or compacting or tool_output or record or absorb or guard
+                                         or writer == 'diagnose' or am_index or (writer == 'push' and op == 'close'))
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
                                                   baseline=baseline if compare_image else None,
-                                                  am_phase=purpose if am_index else None, compacting=compacting)
+                                                  am_phase=purpose if am_index else None, compacting=compacting,
+                                                  filter_phase=filter_phase)
                         if (writer == 'merge-driver' and opts.fori != opts.upstream and op == 'rename'
                                 and path == '0' and retry_error):
                             raise RuntimeError(('merge input retirement retry failed', retry_error))
