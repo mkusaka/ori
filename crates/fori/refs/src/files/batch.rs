@@ -149,6 +149,11 @@ impl<H: HashKind> Files<H> {
         }
         rows.sort_unstable_by(|a, b| names.get(a.0.clone()).cmp(&names.get(b.0.clone())));
         let data = packed_image()?;
+        // An absent namespace (usually refs/replace/) needs no merge. Still
+        // observe the packed image last, even when no loose name matched.
+        if rows.is_empty() && data.is_empty() {
+            return Ok(Next::Done);
+        }
         // An unresolved loose alias can point outside the prefix or behind the cursor.
         let records = if unresolved || (after.is_none() && matches!(prefix, b"" | b"refs/")) {
             PackedRefs::<H>::parse_in(&data, Some(&self.common))?

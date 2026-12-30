@@ -38,6 +38,36 @@ fn prefix_keeps_alias_targets_and_checks_skipped_records() -> Result<(), Box<dyn
 }
 
 #[test]
+fn empty_prefix_result_still_observes_packed_errors_and_clears_prior_rows() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-empty-prefix-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let store = Files::<fori_core::Sha1>::new(&root, &root);
+    let mut page = RefPage::default();
+    let query = Query::Prefix { prefix: b"refs/replace/", after: None };
+    let key = format!("refs/replace/{}", "cd".repeat(20));
+    let packed = format!("{} {key}\n", "ab".repeat(20));
+    store.observe(query, &mut page, || Ok(packed.as_bytes()))?;
+    assert_eq!(page.rows().next().map(|row| row.name), Some(key.as_bytes()));
+    page.report_broken(b"refs/replace/broken");
+    page.report_dangling(b"refs/replace/dangling");
+    let mut observed = false;
+    let next = store.observe(query, &mut page, || {
+        observed = true;
+        Ok(b"".as_slice())
+    })?;
+    assert!(observed && next == crate::Next::Done);
+    assert_eq!(page.rows().count() + page.broken().count() + page.dangling().count(), 0);
+    assert!(store.observe(query, &mut page, || Ok(b"bad\n".as_slice())).is_err());
+    assert!(store.observe::<Vec<u8>>(query, &mut page, || Err(fori_core::Error::invalid("packed read"))).is_err());
+    fs::create_dir_all(root.join("refs/replace"))?;
+    fs::write(root.join(&key), b"ref: refs/heads/missing\n")?;
+    store.observe(query, &mut page, || Ok(b"".as_slice()))?;
+    assert_eq!(page.dangling().collect::<Vec<_>>(), [key.as_bytes()]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn raw_presence_survives_packing_and_keeps_dangling_aliases() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-ref-presence-{}", std::process::id()));
     fs::create_dir(&root)?;
