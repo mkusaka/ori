@@ -3144,10 +3144,34 @@ harness checks the payload size before framing and proves the chain on
 the bytes after the IEOT version field. Only a generated payload exceeding
 `u32` can take the size refusal. The proof assumes a `u32` row count and
 one supplied `u32` offset per output row. It does not derive those offsets
-from the entry encoder, verify the capturing run callbacks or prove the
-reader accepts the resulting table. The regression checks all four pairs
+from the entry encoder or verify the capturing run callbacks. F122 checks
+reader acceptance below. The regression checks all four pairs
 and reopens ten rows after a deletion, an insertion and two replacement
 stages move a former v4 restart into a block interior.
+
+### F122 — read back generated splice restart positions (F60 root)
+
+`compat/verify/splice_restarts.rs` checks production `offsets/table.rs::read`
+on the version and pairs emitted by F120–121. The proof uses two vectors:
+the byte positions used to write the table and the positions observed by
+the row lookup callback. For a generated nonempty table the reader succeeds
+**if and only if** those vectors agree at every output block start. On
+success the returned ordinals are strictly increasing and contain exactly
+the multiples of the block width below the row count. Positions inside a
+block need not match. Byte offsets need not be sorted for this statement;
+it checks equality at the indicated rows, not the validity of either layout.
+
+`replay` reconciles the writer's last-pair induction with the reader's
+first-pair recursion by carrying an arbitrary unread suffix. A mismatch
+in the prefix forces rejection regardless of the suffix. The splice
+harness passes the actual IEOT payload to the reader before appending the
+monitor, with matching positions for the successful round trip. Empty
+tables are omitted as in F121. This does not derive the observed vector
+from the encoded rows or verify lookup of IEOT in the final image.
+
+The regression substitutes a different real row offset in each of four
+pairs separately and recomputes the image checksum. The image still opens
+and EOIE is unchanged, but `Index::blocks` rejects each misplaced offset.
 
 ## Properties
 

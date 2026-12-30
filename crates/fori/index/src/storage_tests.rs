@@ -2501,6 +2501,20 @@ fn splice_records_count_across_changed_stages_and_shifted_raw_restarts() -> Resu
     assert_eq!(offsets.len(), 10);
     let table = [1, offsets[0], 3, offsets[3], 3, offsets[6], 3, offsets[9], 1].map(u32::to_be_bytes);
     assert_eq!(index.extension(b"IEOT"), Some(table.as_flattened()));
+    let range = index.extensions.iter().find(|row| &row.tag == b"IEOT").ok_or_else(bad)?.payload.clone();
+    // Substitute another real row start without changing the record counts,
+    // framing or EOIE header digest. Even a late mismatch must reject the table.
+    for (pair, wrong) in [1, 4, 7, 8].into_iter().enumerate() {
+        let mut bytes = index.as_bytes().to_vec();
+        bytes.truncate(bytes.len() - Sha1::LEN);
+        let at = range.start + 4 + 8 * pair;
+        bytes[at..at + 4].copy_from_slice(&offsets[wrong].to_be_bytes());
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        let misplaced = Index::<Sha1>::parse(bytes)?;
+        misplaced.verify_checksum()?;
+        assert_eq!(misplaced.extension(b"EOIE"), index.extension(b"EOIE"));
+        assert!(misplaced.blocks().is_err(), "pair {pair}");
+    }
     for (i, offset) in offsets.into_iter().enumerate() {
         assert_eq!(offset as usize, index.offset(i)?);
         let row = index.row(i)?;

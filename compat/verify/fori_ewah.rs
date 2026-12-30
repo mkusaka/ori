@@ -40,6 +40,9 @@ mod eoie_headers;
 mod splice_table;
 mod splice_offsets;
 mod splice_records;
+#[path = "../../crates/fori/index/src/offsets/table.rs"]
+mod table;
+mod splice_restarts;
 #[path = "../../crates/fori/index/src/split/delta.rs"]
 mod delta;
 #[path = "../../crates/fori/index/src/split/link.rs"]

@@ -11,7 +11,8 @@ pub(super) fn blocks(out: &mut Vec<u8>, data: &[u8], a: Around)
     ensures valid(final(out)@, a),
         final(out)@.take(old(out)@.len() as int) == old(out)@,
         data.len() == 0 ==> final(out)@ == old(out)@,
-        data.len() > 0 ==> final(out)@.skip(a.cut + 12) == data@ &&
+        data.len() > 0 ==> final(out)@.len() == a.cut + 12 + data.len() &&
+            final(out)@.skip(a.cut + 12) == data@ &&
             stat_words::be(final(out)@, a.cut + 8) == 1,
 {
     records::write(data, out).unwrap();

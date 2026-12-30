@@ -128,6 +128,13 @@ fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], mut out: Vec<u8>, 
             super::splice_offsets::blocks(&mut out, &data, around);
             if !data.is_empty() {
                 assert(splice_records::complete(offsets@, requested, out@.skip(around.cut + 12)));
+                let end = out.len();
+                assert(around.cut + 12 < end);
+                let payload = &out[around.cut + 8..];
+                assert(payload@.skip(4) =~= data@);
+                assert(super::table::be(payload@, 0) == 1);
+                let starts = super::splice_restarts::read(payload, offsets, offsets, requested);
+                assert(starts is Some);
             }
         },
     }

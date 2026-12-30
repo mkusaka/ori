@@ -1489,6 +1489,9 @@ PROOFS = [
         ("run", INDEX_RECORDS, "block::rows(width, entries, first)", "block::rows(n, entries, first)", "postcondition not satisfied"),
         ("run", INDEX_RECORDS, "block::run(width, first, len)", "block::run(width, 0, len)", "postcondition not satisfied"),
         ("piece", "compat/verify/splice_records.rs", "let offset = offsets[at]", "let offset = offsets[first]", "precondition not satisfied"),
+        ("read", INDEX_TABLE, "!matches(pos, offset)", "!matches(pos, count)", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "starts.push(pos);", "starts.push(next);", "invariant not satisfied at end of loop body"),
+        ("read", "compat/verify/splice_restarts.rs", "observed[i] as usize == off", "offsets[i] as usize == off", "unable to prove post-condition of closure"),
     ]),
     ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
         ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),

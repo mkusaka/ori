@@ -8,7 +8,7 @@ verus! {
 // A pair covers a whole output block, even while we are still inside it.
 // The preceding bytes must end at this block's first output ordinal.
 #[verifier::opaque]
-spec fn chain(offsets: Seq<u32>, width: usize, data: Seq<u8>, end: int) -> bool
+pub(super) open spec fn chain(offsets: Seq<u32>, width: usize, data: Seq<u8>, end: int) -> bool
     decreases data.len(),
 {
     if end == 0 { data.len() == 0 } else {
@@ -109,7 +109,7 @@ pub(super) open spec fn inputs(pieces: Seq<Piece<bool>>, count: usize, offsets: 
     &&& forall|i: int| 0 <= i < caps.len() ==> #[trigger] caps[i] > 0
 }
 
-pub(super) closed spec fn complete(offsets: Seq<u32>, requested: usize, data: Seq<u8>) -> bool {
+pub(super) open spec fn complete(offsets: Seq<u32>, requested: usize, data: Seq<u8>) -> bool {
     if offsets.len() <= 1 || requested <= 1 { data.len() == 0 }
     else {
         let blocks = if requested < offsets.len() { requested as int } else { offsets.len() as int };
