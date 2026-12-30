@@ -44,9 +44,19 @@ impl<H: HashKind> ObjectStore<H> {
             through,
             order,
             |id, index| visit(id, &index.path),
-            |_, _| {},
+            |_, _, _| {},
             |index| index.path.clone(),
         )
+    }
+
+    /// Verified physical paths in chain order, including zero-row members.
+    /// Report the checksum, object count and pack count of each layer.
+    pub fn multi_pack_layout(
+        &self,
+        object_dir: &Path,
+        layer_end: impl FnMut(Id<H>, usize, usize),
+    ) -> Result<Vec<std::path::PathBuf>> {
+        self.visit_layers(object_dir, None, None, |_, _| {}, layer_end, |index| index.path.clone())
     }
 
     /// Verify a prefix and optionally recover its global pseudo-pack order.
@@ -56,14 +66,14 @@ impl<H: HashKind> ObjectStore<H> {
         through: Option<Id<H>>,
         order: Option<&mut Vec<Id<H>>>,
         mut visit: impl FnMut(Id<H>, Id<H>),
-        layer_end: impl FnMut(Id<H>, usize),
+        mut layer_end: impl FnMut(Id<H>, usize),
     ) -> Result<Vec<Id<H>>> {
         self.visit_layers(
             object_dir,
             through,
             order,
             |id, index| visit(id, index.checksum()),
-            layer_end,
+            |sum, rows, _| layer_end(sum, rows),
             PackIndex::checksum,
         )
     }
@@ -74,7 +84,7 @@ impl<H: HashKind> ObjectStore<H> {
         through: Option<Id<H>>,
         mut order: Option<&mut Vec<Id<H>>>,
         mut visit: impl FnMut(Id<H>, &PackIndex<H>),
-        mut layer_end: impl FnMut(Id<H>, usize),
+        mut layer_end: impl FnMut(Id<H>, usize, usize),
         member: impl Fn(&PackIndex<H>) -> T,
     ) -> Result<Vec<T>> {
         // Catalog paths are canonical even if the caller opened the repository
@@ -112,7 +122,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
             let checksum = Id::from_bytes(data.get(data.len().saturating_sub(H::LEN)..).ok_or_else(invalid)?)
                 .ok_or_else(invalid)?;
-            layer_end(checksum, layer.count);
+            layer_end(checksum, layer.count, layer.packs.len());
             if through == Some(checksum) {
                 return Ok(packs);
             }

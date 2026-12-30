@@ -9,7 +9,7 @@ mod retirement;
 mod rollup;
 #[cfg(test)]
 mod tests;
-use crate::multi_pack_index::{Existing, Writer};
+use crate::multi_pack_index::{Existing, Writer, pack_name};
 use crate::prune_packed::{Pack, Stamp, catalogs};
 use crate::{Context, ExitStatus, count_objects, prune, prune_packed, ranges, revision};
 use fori_core::{Error, FileMode, Format, HashKind, Id, Reason, Result, Sha1, Sha256, TempFile};
@@ -1202,7 +1202,7 @@ fn geometry<'a, H: HashKind>(
     mut dirs: impl Iterator<Item = &'a Path>,
     factor: usize,
     opts: &Options,
-    base: Option<Id<H>>,
+    base: Option<&Path>,
     exclude_cruft: bool,
     promises: bool,
 ) -> Result<Rollup<H>> {
@@ -1238,7 +1238,7 @@ fn geometry<'a, H: HashKind>(
             continue;
         }
         let marked = Stamp::get(&pack.path.with_extension("keep"))?.is_some();
-        if base == Some(pack.catalog.checksum())
+        if (!borrowed && base.map(pack_name) == Some(pack_name(&pack.path)))
             || kept.contains(&pack.path)
             || (marked && !opts.pack_kept)
             || Stamp::get(&pack.path.with_extension("bitmap"))?.is_some()
@@ -1531,9 +1531,10 @@ fn apply<H: HashKind>(
     #[cfg(test)]
     tests::pause(tests::Phase::Published, ctx.repo.layout.worktree.as_deref());
     if let (Some(bitmap), Some(result)) = (&plan.bitmap, &installed) {
+        let output = dir.join(format!("pack-{}.pack", result.checksum));
         let pack = catalogs::<H>(&dir)?
             .into_iter()
-            .find(|p| p.catalog.checksum() == result.checksum)
+            .find(|p| p.path == output)
             .ok_or_else(|| Error::invalid("missing bitmap pack"))?;
         if !pack.unchanged() {
             return Err(Error::invalid("bitmap pack changed"));
@@ -1568,7 +1569,6 @@ fn apply<H: HashKind>(
         (Some(ids), None) if !ids.is_empty() => Some(store.install_repack_from(ids, &opts.pack, &options, &sources)?),
         _ => None,
     };
-    let mut published_cruft = HashSet::new();
     let mut cruft_packs = Vec::new();
     let mut pending = plan.cruft.into_iter().filter(|c| !c.ids.is_empty()).collect::<Vec<_>>();
     let mut age_sources = HashMap::new();
@@ -1625,7 +1625,6 @@ fn apply<H: HashKind>(
             }
             stamp = cruft.refresh(&path, stamp, options.fsync_index.then_some(options.fsync_method))?;
         }
-        published_cruft.insert(result.checksum);
         copies.push((path, stamp));
         cruft_packs.push((result, cruft.ids));
     }
@@ -1660,13 +1659,11 @@ fn apply<H: HashKind>(
     let published = if let Some(writer) = plan.midx {
         let mut packs =
             if plan.midx_ids.is_some() { prune_packed::midx_catalogs::<H>(&dir)? } else { catalogs::<H>(&dir)? };
-        let removed = plan.old.iter().map(|old| old.pack.catalog.checksum()).collect::<HashSet<_>>();
-        packs.retain(|p| {
-            let id = p.catalog.checksum();
-            !removed.contains(&id)
-                || installed.as_ref().is_some_and(|new| new.checksum == id)
-                || published_cruft.contains(&id)
-        });
+        let mut removed = plan.old.iter().map(|old| pack_name(&old.pack.path)).collect::<HashSet<_>>();
+        for receipt in installed.iter().chain(filtered_pack.iter()).chain(cruft_packs.iter().map(|(p, _)| p)) {
+            removed.remove(OsStr::new(&format!("pack-{}.pack", receipt.checksum)));
+        }
+        packs.retain(|p| !removed.contains(pack_name(&p.path)));
         let mut preferred = None;
         if let Some((expected, exclude_cruft)) = plan.midx_ids {
             if exclude_cruft {
@@ -1703,9 +1700,10 @@ fn apply<H: HashKind>(
             .chain(filtered_pack.iter().zip(&plan.filtered))
             .chain(cruft_packs.iter().map(|(p, ids)| (p, ids)));
         for (receipt, ids) in expected {
+            let output = dir.join(format!("pack-{}.pack", receipt.checksum));
             let slot = inventory
                 .iter()
-                .position(|p| p.catalog.checksum() == receipt.checksum)
+                .position(|p| p.path == output)
                 .ok_or_else(|| Error::invalid("missing replacement pack"))?;
             let mut new = inventory.swap_remove(slot);
             // An identical output is already installed. Reuse the verified

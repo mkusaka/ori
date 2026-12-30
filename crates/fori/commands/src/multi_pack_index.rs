@@ -598,7 +598,7 @@ fn requested_packs<H: HashKind>(packs: &[Pack<H>]) -> Result<HashSet<Vec<u8>>> {
 
 // One MIDX covers a single pack directory. Compare basenames even when
 // the repository was opened through a symlink, never pack checksums.
-fn pack_name(path: &Path) -> &OsStr {
+pub(super) fn pack_name(path: &Path) -> &OsStr {
     path.file_name().unwrap_or(path.as_os_str())
 }
 

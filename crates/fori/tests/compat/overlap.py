@@ -954,6 +954,54 @@ def tip_compact(r):
     r.git('rev-list --test-bitmap HEAD')
 
 
+@case('tip-alias-keep')
+@case('tip-alias-base')
+def tip_alias_peer(r):
+    r.git('repack -ad')
+    base, = r.packs.glob('*.pack')
+    r.git('multi-pack-index write --incremental --bitmap')
+    alias = base.with_name(base.name.replace('pack-', 'loose-'))
+    for ext in ('.pack', '.idx'):
+        shutil.copyfile(base.with_suffix(ext), alias.with_suffix(ext))
+    for name in ('three', 'four', 'five'):
+        r.commit(name)
+        r.git('pack-objects --revs .git/objects/pack/pack', b'HEAD\n^HEAD^\n')
+    r.git('prune-packed')
+    r.git('multi-pack-index write --incremental --bitmap')
+    chain = r.packs / 'multi-pack-index.d/multi-pack-index-chain'
+    check(len(chain.read_bytes().splitlines()) == 2, 'expected two layers')
+    old = {p: p.stat().st_ino for p in r.packs.glob('*.pack')}
+    cmd = '-c repack.midxNewLayerThreshold=2 repack -dn --geometric=2 --write-midx=incremental --write-bitmap-index'
+    peer = alias.with_suffix('.keep') if r.name == 'tip-alias-keep' else base.with_suffix('.idx')
+    saved = []
+
+    def protect():
+        check(len(chain.read_bytes().splitlines()) == 1, 'expected absorbed base')
+        r.git('multi-pack-index verify')
+        r.git('rev-list --test-bitmap HEAD')
+        if r.exe != GIT:
+            if peer.suffix == '.keep':
+                peer.write_bytes(b'peer\n')
+            else:
+                copy = r.base / 'new-index'
+                shutil.copyfile(peer, copy)
+                copy.replace(peer)
+            saved.append((peer.stat().st_ino, peer.read_bytes()))
+
+    status, _ = r.overlap(cmd, 'after-rename multi-pack-index-chain', 'branch peer', pause_candidate=True,
+                          receipt=protect, success=(r.exe == GIT or peer.suffix == '.keep', True))
+    check(base.stat().st_ino == old[base], 'retired the base instead of its alias')
+    if r.exe == GIT:
+        check(status == 0 and not alias.exists(), 'unexpected rollup control')
+    else:
+        check(saved == [(peer.stat().st_ino, peer.read_bytes())], 'lost peer receipt')
+        check(alias.stat().st_ino == old[alias], 'retired protected alias')
+        if peer.suffix == '.idx':
+            check(status == 128 and all(p.stat().st_ino == ino for p, ino in old.items()),
+                  'retired inputs after base replacement')
+    r.git('multi-pack-index verify')
+
+
 @case('tip-rollup')
 @case('tip-chain')
 @case('tip-layer')

@@ -187,6 +187,10 @@ pub(super) fn index_inputs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
     inventory(dir, Vec::new(), Names::IndexWrite)
 }
 
+pub(super) fn standard_hash(stem: &[u8]) -> Option<&[u8]> {
+    stem.strip_prefix(b"pack-").or_else(|| stem.strip_prefix(b"loose-"))
+}
+
 fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Names) -> Result<Vec<Pack<H>>> {
     let mut packs = Vec::new();
     if !directory(dir) {
@@ -220,7 +224,7 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Nam
         } else if matches!(names, Names::MultiIndex) {
             stem.rsplit(|&b| b == b'-').next()
         } else {
-            stem.strip_prefix(b"pack-").or_else(|| stem.strip_prefix(b"loose-"))
+            standard_hash(stem)
         };
         let path = idx.with_extension("pack");
         let Some(pack) = Stamp::get(&path)? else { continue };

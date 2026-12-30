@@ -1269,6 +1269,84 @@ def pack_alias(pack, prefix='pack-copy-'):
     return alias
 
 
+def check_geometric_alias(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    flat = case.startswith('geo-flat-')
+    base = case.startswith('geo-base-')
+    reverse = case == 'geo-base-reverse'
+    keep = case.endswith('-keep')
+    bitmap = case != 'geo-tip-plain' and case != 'geo-flat-keep'
+    flags = ['--bitmap'] if bitmap else []
+    write = ['multi-pack-index', 'write', '--incremental', *flags]
+    ids = set()
+    for name in 'ABC':
+        oid = git('hash-object', '-w', '--stdin', data=name.encode())
+        ids.add(oid.strip())
+        git('update-ref', 'refs/tags/' + name, oid.strip().decode())
+        digest = git('pack-objects', '.git/objects/pack/pack', data=oid).strip().decode()
+        if name == 'A':
+            original = directory / f'pack-{digest}.pack'
+            if reverse:
+                for ext in ('.pack', '.idx'):
+                    original.with_suffix(ext).rename(directory / f'loose-{digest}{ext}')
+                original = directory / f'loose-{digest}.pack'
+            if base:
+                git(*write)
+    git('prune-packed')
+    if reverse:
+        alias = original.with_name(original.name.replace('loose-', 'pack-'))
+        for ext in ('.pack', '.idx'):
+            shutil.copyfile(original.with_suffix(ext), alias.with_suffix(ext))
+    else:
+        alias = pack_alias(original, 'loose-')
+    if keep:
+        alias.with_suffix('.keep').write_bytes(b'peer\n')
+    if not flat:
+        git(*write)
+        assert len(chain.read_bytes().splitlines()) == 1 + int(base)
+    survivors = ({original} if base else set()) | ({alias} if keep else set())
+    protected = survivors | {p.with_suffix('.idx') for p in survivors}
+    if keep:
+        protected.add(alias.with_suffix('.keep'))
+    saved = {p: (p.stat().st_ino, p.read_bytes()) for p in protected}
+    old = set(directory.glob('*.pack'))
+    assert len(old) == 4
+    mode = '--write-midx' if flat else '--write-midx=incremental'
+    candidate(repo, tool, '-c', 'repack.midxNewLayerThreshold=2', 'repack', '-dn', '--geometric=2', mode,
+              *(['--write-bitmap-index'] if bitmap else []))
+    packs = set(directory.glob('*.pack'))
+    assert old & packs == survivors, packs
+    assert all((p.stat().st_ino, p.read_bytes()) == state for p, state in saved.items())
+    output, = packs - old
+    if not keep:
+        rows = git('show-index', data=output.with_suffix('.idx').read_bytes()).splitlines()
+        assert {row.split()[1] for row in rows} == ids
+    if flat:
+        index = directory / 'multi-pack-index'
+    else:
+        tip, = chain.read_text().splitlines()
+        index = layers / f'multi-pack-index-{tip}.midx'
+    data = index.read_bytes()
+    assert int.from_bytes(data[8:12], 'big') == len(packs)
+    for p in packs:
+        assert p.with_suffix('.idx').name.encode() + b'\0' in data
+    if bitmap:
+        checksum = data[-hashlib.new(repo.algo).digest_size:]
+        sidecar = index.parent / f'multi-pack-index-{checksum.hex()}.bitmap'
+        assert sidecar.read_bytes()[12:12+len(checksum)] == checksum
+    if base:
+        # The absorbed prefix remains preferred over its byte-identical copy.
+        row = sorted(ids).index(git('rev-parse', 'refs/tags/A').strip())
+        start = int.from_bytes(data[data.index(b'OOFF')+4:][:8], 'big') + row * 8
+        assert int.from_bytes(data[start:start+4], 'big') == sorted(packs).index(original)
+    assert objects(repo) == ids
+    git('multi-pack-index', 'verify')
+    git('fsck', '--strict', '--full')
+
+
 def check_midx_alias_batch(repo, tool, case):
     git = repo.setup
     ids = [git('hash-object', '-w', '--stdin', data=body).strip() for body in (b'A', b'B', b'C')]
@@ -4686,6 +4764,13 @@ def main():
                   'pack-promisor-order',
                   'pack-promisor-midx',
                   'pack-promisor-chain',
+                  'geo-flat-keep',
+                  'geo-flat-bitmap-keep',
+                  'geo-tip-plain',
+                  'geo-tip-keep',
+                  'geo-base-alias',
+                  'geo-base-reverse',
+                  'geo-base-keep',
                   'midx-alias-full',
                   'midx-alias-batch',
                   'midx-alias-late',
@@ -4824,6 +4909,9 @@ def main():
                 check_pack_promisor_midx(repo, args.fori.resolve())
             elif case == 'pack-promisor-chain':
                 check_pack_promisor_chain(repo, args.fori.resolve())
+            elif case in ('geo-flat-keep', 'geo-flat-bitmap-keep', 'geo-tip-plain', 'geo-tip-keep',
+                          'geo-base-alias', 'geo-base-reverse', 'geo-base-keep'):
+                check_geometric_alias(repo, args.fori.resolve(), case)
             elif case in ('midx-alias-retire', 'midx-alias-indexed'):
                 check_midx_alias_retire(repo, args.fori.resolve(), case == 'midx-alias-indexed')
             elif case == 'midx-alias-update':
