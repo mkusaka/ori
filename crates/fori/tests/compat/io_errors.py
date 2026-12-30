@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+import gc_faults
 import module_guard
 import module_retirement
 import reset_faults
@@ -1687,6 +1688,9 @@ def effects(opts, trial):
                 resets = {}
                 if writer == 'reset-hard' and opts.fori != opts.upstream:
                     resets = reset_faults.phases(candidate, refs == 'reftable')
+                expiry = None
+                if writer == 'gc-full' and refs == 'reftable' and opts.fori != opts.upstream:
+                    expiry = gc_faults.phases(candidate)
                 filters = {}
                 if writer == 'filter-branch' and refs == 'reftable' and opts.fori != opts.upstream:
                     filters = retry_tables.filter_phases(candidate)
@@ -1807,7 +1811,8 @@ def effects(opts, trial):
                                                   baseline=baseline if compare_image else None,
                                                   am_phase=purpose if am_index else None, compacting=compacting,
                                                   filter_phase=filter_phase, staged_mail=staged_mail,
-                                                  reset_phase=resets.get((op, nth, path)))
+                                                  reset_phase=resets.get((op, nth, path)),
+                                                  expiry=(baseline, expiry[op, nth, path]) if expiry else None)
                         if resets and (not code or retry_error):
                             raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))
                         if staged_archive and (not code or retry_error):

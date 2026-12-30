@@ -47,6 +47,12 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Check GC expiry before retry
+
+Run `python3 -B faults.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-reftable --io-errors --effects gc-full` here and repeat with `sha256-reftable`. In native runs, `verified GC expiry prefix` checks the first attempt, not recovery. The current fixture has 189 trials per hash: 13 startup, two pack-refs, 60 append, two idle guard, 52 compaction and 60 object maintenance. Each must still pass its ordinary retry checks.
+
+An installed table does not change the active stack until the list rename succeeds. Starting at `[1-4]`, the three expiries append 5, 6 and 7; automatic compaction replaces the suffix first with `[5-6]`, then with `[5-7]`. Even at the same final update number, the split and compacted images differ in their records. Check the expected layers, tombstones, marker bytes, original table and manifest generations before a retry can hide a misplaced publication. A matching retry by Git from the same interrupted state does not prove this first image was correct.
+
 ## Check the reftable publication boundary
 
 Run `python3 -B trace_gates.py` here with dynamic `FORI_GIT` and `FORI` clients. For each hash, require `PASS compaction boundary` from Git (26 late injections) and fori (23). Setting both clients to Git runs the oracle alone. The clients write and install tables differently, so check their own schedules, not matching syscall numbers.

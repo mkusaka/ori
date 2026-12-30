@@ -19,6 +19,7 @@ import time
 
 import diagnostic_zip
 import filter_files
+import gc_faults
 import io_errors
 import module_guard
 import module_retirement
@@ -481,7 +482,7 @@ def trace_failed_removal(opts, writer, env):
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
-                 filter_phase=None, staged_mail=False, reset_phase=None):
+                 filter_phase=None, staged_mail=False, reset_phase=None, expiry=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -540,6 +541,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         work = (r.root / 'one').read_bytes()
         lock = r.dot / 'info/exclude.lock'
         lock.parent.mkdir(exist_ok=True)
+        gc_inputs = gc_faults.Expiry(r, stack) if expiry else None
         loose_filter = None
         if (io and writer == 'filter-branch' and r.exe != opts.upstream and opts.kind.endswith('-files')
                 and volume is None):
@@ -825,6 +827,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if reset_phase and phase == 'before':
                     committed_reset = reset_faults.check(r, initial_reset, baseline, opts.kind.split('-')[0],
                                                          p, io_site, reset_phase, tip)
+                if gc_inputs and phase == 'before':
+                    gc_inputs.check(r, opts.kind.split('-')[0], expiry, p, io_site)
                 if filter_phase and phase == 'before':
                     filter_image = retry_tables.check_filter(r, initial_stack, baseline, opts.kind.split('-')[0],
                                                              p, io_site, filter_phase, events)
