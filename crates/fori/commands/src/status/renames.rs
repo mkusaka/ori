@@ -4,9 +4,35 @@ use crate::{
     diff_tree::{options::Detection, queue::Queue},
 };
 use fori_core::{Error, HashKind, ObjectKind, Result, hash_object};
-use fori_diff::{Change, Item};
+use fori_diff::{Change, Item, text::rename::MAX_SCORE};
 use fori_odb::ObjectStore;
 use fori_work::Cleaner;
+
+// Unlike diff's option parser, status uses just the numeric prefix (diff.c:6316).
+pub(super) fn score(value: &[u8]) -> u16 {
+    let (mut number, mut scale) = (0u64, 1u64);
+    let mut decimal = false;
+    for &byte in value {
+        match byte {
+            b'.' if !decimal => {
+                decimal = true;
+                scale = 1;
+            }
+            b'%' => {
+                scale = if decimal { scale * 100 } else { 100 };
+                break;
+            }
+            b'0'..=b'9' => {
+                if scale < 100_000 {
+                    number = number * 10 + u64::from(byte - b'0');
+                    scale *= 10;
+                }
+            }
+            _ => break,
+        }
+    }
+    u16::try_from(number.min(scale) * u64::from(MAX_SCORE) / scale).unwrap_or(MAX_SCORE)
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Renames {
