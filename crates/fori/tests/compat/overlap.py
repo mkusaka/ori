@@ -197,7 +197,7 @@ RECORD(renameat)
 #define MOVE(f) WRAP(f)(int x,const char *a,int y,const char *b,unsigned int flags) { \
     if (event("rename",b)) return -1; \
     boundary("rename","rename-before",b); int r = REAL(f)(x,a,y,b,flags); \
-    if (!r) boundary("rename","rename-after",b); return r; } RECORD(f)
+    if (!r) { gate("after-exclusive",b); boundary("rename","rename-after",b); } return r; } RECORD(f)
 MOVE(EXCLUSIVE)
 #define FOPEN(f) STREAM(f)(const char *p, const char *mode) { \
     FILE *file = REAL(f)(p,mode); if (file && *mode == 'a') gate("append",p); return file; } RECORD(f)
@@ -395,6 +395,7 @@ class Repo:
                     p.kill()
                     p.communicate()
                     raise
+        self.gated_stderr = err
         for cmd, status, msg, want in zip((first, second), (p.returncode, q.returncode),
                                           (err, q.stderr), success):
             self.detail.append(str(status))
