@@ -1,11 +1,12 @@
 use super::filter::Rules;
+use super::omitted::Omitted;
 use super::{Listing, output_error, ranges, revision};
 use crate::Context;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::TreeIter;
 use fori_history::{Commit, History, Need, Page, Tag};
 use fori_odb::ObjectStore;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) enum Missing {
@@ -78,12 +79,18 @@ pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>, marker: Option<&str>) -
     Ok(indexes)
 }
 
+struct Absent {
+    serial: usize,
+    kind: Option<ObjectKind>,
+    info: Vec<u8>,
+}
+
 pub(super) struct Objects<'p, H: HashKind> {
     boundary: Option<&'p super::promisor::Boundary<H>>,
     max_depth: usize,
     selection: Option<Rules>,
     provided: HashSet<Id<H>>,
-    omitted: Option<BTreeSet<Id<H>>>,
+    omitted: Option<Omitted<H>>,
     depths: HashMap<Id<H>, usize>,
     sparse_paths: HashSet<(Id<H>, Vec<u8>)>,
     pending: Vec<Pending<H>>,
@@ -97,7 +104,7 @@ pub(super) struct Objects<'p, H: HashKind> {
     missing: Missing,
     fetch_missing: bool,
     missing_only: bool,
-    absent: BTreeMap<Id<H>, (usize, Vec<u8>)>,
+    absent: BTreeMap<Id<H>, Absent>,
     path: Vec<u8>,
     paths: Vec<Vec<u8>>,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
@@ -210,7 +217,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                     && !present(store, &id)?
                 {
                     let serial = result.absent.len();
-                    result.absent.entry(id).or_insert((serial, Vec::new()));
+                    result.absent.entry(id).or_insert(Absent { serial, kind: None, info: Vec::new() });
                     continue;
                 }
                 let rev = revision::resolve::<H>(ctx, name).map_err(|err| list.range_error(index, arg, err))?;
@@ -413,7 +420,13 @@ impl<'p, H: HashKind> Objects<'p, H> {
             result.provided.extend(range.tips.iter().copied());
             result.provided.extend(result.direct.iter().map(|&(id, _, _)| id));
         }
-        result.omitted = list.print_omitted.then(BTreeSet::new);
+        if list.print_omitted {
+            result.omitted = Some(if result.selection.as_ref().is_some_and(Rules::combined) {
+                Omitted::subfilter()
+            } else {
+                Omitted::new()
+            });
+        }
         result.total = 0;
         result.count = list.count || list.quiet;
         Ok(result)
@@ -474,7 +487,8 @@ impl<'p, H: HashKind> Objects<'p, H> {
     }
     pub(super) fn absent(&mut self, id: Id<H>, kind: ObjectKind) {
         let serial = self.absent.len();
-        let (_, info) = self.absent.entry(id).or_insert((serial, Vec::new()));
+        let entry = self.absent.entry(id).or_insert(Absent { serial, kind: Some(kind), info: Vec::new() });
+        let info = &mut entry.info;
         if self.missing != Missing::Info || !info.is_empty() {
             return;
         }
@@ -530,27 +544,14 @@ impl<'p, H: HashKind> Objects<'p, H> {
         self.direct.is_empty()
     }
 
-    pub(super) fn print_omitted(&self, ctx: &mut Context<'_>) -> Result<()> {
-        if let Some(ids) = &self.omitted {
-            for id in ids {
-                writeln!(ctx.out, "~{id}").map_err(output_error)?;
-            }
-        }
-        Ok(())
-    }
-
     fn omit(&mut self, id: Id<H>) {
         if let Some(ids) = &mut self.omitted {
             ids.insert(id);
         }
     }
 
-    pub(super) fn commit(&mut self, id: Id<H>) -> bool {
-        if self.provided.contains(&id) || self.selection.as_ref().is_none_or(|f| f.accepts(ObjectKind::Commit, 0)) {
-            return true;
-        }
-        self.omit(id);
-        false
+    pub(super) fn commit(&self, id: Id<H>) -> bool {
+        self.provided.contains(&id) || self.selection.as_ref().is_none_or(|f| f.accepts(ObjectKind::Commit, 0))
     }
 
     pub(super) fn covered(&mut self, id: Id<H>, kind: ObjectKind) -> Result<()> {
@@ -566,8 +567,15 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 return Ok(());
             }
         }
-        if !self.provided.contains(&id) && self.selection.as_ref().is_some_and(|f| !f.accepts(kind, size)) {
-            self.omit(id);
+        if !self.provided.contains(&id)
+            && let Some(filter) = &self.selection
+            && !filter.accepts(kind, size)
+        {
+            if kind == ObjectKind::Blob && filter.omits_blob(size) {
+                self.omit(id);
+            } else if let Some(ids) = &mut self.omitted {
+                ids.remove(&id);
+            }
             return Ok(());
         }
         if let Some(ids) = &mut self.omitted {
@@ -658,7 +666,13 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 }
                 return Err(Error::invalid(format!("bad tree object {id}")));
             }
-            self.absent(id, ObjectKind::Tree);
+            if !matches!(self.missing, Missing::Print | Missing::Info)
+                || emit
+                    && (self.provided.contains(&id)
+                        || self.selection.as_ref().is_none_or(|f| f.accepts(ObjectKind::Tree, 0)))
+            {
+                self.absent(id, ObjectKind::Tree);
+            }
             return Ok(());
         }
         if emit {
@@ -750,17 +764,36 @@ impl<'p, H: HashKind> Objects<'p, H> {
         }
         if let Some(filter) = &self.selection
             && !self.provided.contains(&id)
-            && (filter.depth.is_some_and(|n| depth >= n)
-                || !filter.matches(&self.path)
-                || !filter.accepts(ObjectKind::Blob, 0))
         {
-            if !self.seen.contains_key(&id) {
-                if filter.first_path() {
-                    self.visit(id, ObjectKind::Blob)?;
+            if filter.depth.is_some_and(|n| depth >= n) || !filter.matches(&self.path) || filter.omits_blob(0) {
+                if !self.seen.contains_key(&id) {
+                    if filter.first_path() {
+                        self.visit(id, ObjectKind::Blob)?;
+                    }
+                    self.omit(id);
                 }
-                self.omit(id);
+                return Ok(());
             }
-            return Ok(());
+            // A shallow path can undo a depth omission even if a type predicate hid the blob.
+            if filter.first_path()
+                && !filter.needs_size()
+                && let Some(ids) = &mut self.omitted
+            {
+                ids.remove(&id);
+            }
+            if !filter.accepts(ObjectKind::Blob, 0) {
+                if self.omitted.is_some() && !self.seen.contains_key(&id) {
+                    let omitted =
+                        filter.needs_size() && present(store, &id)? && filter.omits_blob(store.header(&id)?.1);
+                    if filter.first_path() {
+                        self.visit(id, ObjectKind::Blob)?;
+                    }
+                    if omitted {
+                        self.omit(id);
+                    }
+                }
+                return Ok(());
+            }
         }
         if !self.visit(id, ObjectKind::Blob)? {
             return Ok(());
@@ -799,7 +832,10 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 }
             }
         }
-        if let Some(id) = self.absent.keys().next() {
+        if let Some((id, entry)) = self.absent.iter().min_by_key(|(_, entry)| entry.serial) {
+            if let Some(kind) = entry.kind {
+                return Err(Error::invalid(format!("unexpected missing {} object '{id}'", kind.name())));
+            }
             return Err(fori_core::Reason::Missing(id.to_string()).into());
         }
         Ok(())
@@ -880,6 +916,25 @@ impl<'p, H: HashKind> Objects<'p, H> {
         if self.missing == Missing::Promisor && !self.absent.is_empty() {
             self.check_promises(store, ctx)?;
         }
+        ctx.out.write_all(&self.bytes).map_err(output_error)?;
+        self.bytes.clear();
+        Ok(self.total)
+    }
+
+    // Git builtin/rev-list.c reports omissions before missing objects, after all traversal pages.
+    pub(super) fn print_reports(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        if let Some(mut ids) = self.omitted.take() {
+            if self.selection.as_ref().is_some_and(Rules::combined) {
+                let mut union = Omitted::new();
+                for &id in ids.iter() {
+                    union.insert(id);
+                }
+                ids = union;
+            }
+            for id in ids.iter() {
+                writeln!(ctx.out, "~{id}").map_err(output_error)?;
+            }
+        }
         if matches!(self.missing, Missing::Print | Missing::Info) {
             // rev-list initializes its oidmap for 16K entries; hashmap.c
             // iterates buckets in ascending order and prepends collisions.
@@ -888,11 +943,11 @@ impl<'p, H: HashKind> Objects<'p, H> {
             while absent.len() > buckets * 4 / 5 {
                 buckets *= 4;
             }
-            absent.sort_unstable_by_key(|(id, (serial, _))| {
+            absent.sort_unstable_by_key(|(id, entry)| {
                 let hash = u32::from_ne_bytes(id.as_bytes()[..4].try_into().expect("object ID"));
-                (hash as usize & (buckets - 1), std::cmp::Reverse(*serial))
+                (hash as usize & (buckets - 1), std::cmp::Reverse(entry.serial))
             });
-            for (id, (_, info)) in absent {
+            for (id, Absent { info, .. }) in absent {
                 if !self.missing_only && !self.nul {
                     self.bytes.push(b'?');
                 }
@@ -904,8 +959,6 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 self.bytes.push(if self.nul { 0 } else { b'\n' });
             }
         }
-        ctx.out.write_all(&self.bytes).map_err(output_error)?;
-        self.bytes.clear();
-        Ok(self.total)
+        ctx.out.write_all(&self.bytes).map_err(output_error)
     }
 }

@@ -13,6 +13,7 @@ pub(super) struct Rules {
     pub depth: Option<usize>,
     pub sparse: Vec<Ignore>,
     predicates: Vec<Filter>,
+    parts: usize,
 }
 
 pub(crate) use fori_net::protocol::each_filter;
@@ -24,6 +25,7 @@ impl Rules {
 
     fn part(&mut self, ctx: &Context<'_>, spec: &[u8]) -> Result<()> {
         for part in BlobFilter::parts(spec) {
+            self.parts += 1;
             match part
                 .map_err(|e| if spec.starts_with(b"tree:") { Error::invalid("expected 'tree:<depth>'") } else { e })?
             {
@@ -39,6 +41,10 @@ impl Rules {
         Ok(())
     }
 
+    pub(super) fn combined(&self) -> bool {
+        self.parts > 1
+    }
+
     pub(super) fn accepts(&self, kind: ObjectKind, size: u64) -> bool {
         !self.predicates.iter().any(|f| f.excludes(kind, size))
     }
@@ -47,6 +53,11 @@ impl Rules {
     // when the depth predicate skipped it. Depth alone allows re-emission.
     pub(super) fn first_path(&self) -> bool {
         self.depth.is_some() && !self.predicates.is_empty()
+    }
+
+    // Git list-objects-filter.c: filter_object_type hides rows without reporting omissions.
+    pub(super) fn omits_blob(&self, size: u64) -> bool {
+        self.predicates.iter().any(|f| matches!(f, Filter::BlobLimit(limit) if size >= *limit))
     }
 
     pub(super) fn needs_size(&self) -> bool {

@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use fori_core::{Error, HashKind, Id, Result};
 
@@ -137,7 +137,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     retain: bool,
     saved: Vec<u8>,
     saved_id: Option<Id<H>>,
-    missing: Option<Vec<Id<H>>>,
+    missing: Option<Missing<H>>,
     crossed_promise: bool,
     child_edges: Option<ChildEdges>,
     maximal: HashSet<Position>,
@@ -362,6 +362,11 @@ impl<'a, H: HashKind> History<'a, H> {
     }
 }
 
+struct Missing<H: HashKind> {
+    pending: VecDeque<Position>,
+    selected: Vec<Id<H>>,
+}
+
 // Git prepends each child. Store links by position rather than allocating a
 // vector per parent or copying two full object IDs per edge.
 #[derive(Default)]
@@ -437,7 +442,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
         {
             return Err(Error::unsupported("missing parents in ordered or path-limited walks"));
         }
-        self.missing = Some(Vec::new());
+        self.missing = Some(Missing { pending: VecDeque::new(), selected: Vec::new() });
         Ok(())
     }
 
@@ -448,7 +453,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
     }
 
     pub fn missing_parents(&self) -> &[Id<H>] {
-        self.missing.as_deref().unwrap_or_default()
+        self.missing.as_ref().map_or(&[], |m| m.selected.as_slice())
     }
 
     /// Collect direct edges before output limits and message filters. A later
@@ -549,8 +554,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 match time {
                     Ok(time) => time,
                     Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
-                        missing.push(id);
-                        return Ok(());
+                        // Missing parents have date zero and still participate in skip and count limits.
+                        missing.pending.push_back(pos);
+                        0
                     }
                     Err(e) => return Err(e),
                 }
@@ -653,11 +659,40 @@ impl<H: HashKind> Walk<'_, '_, H> {
         self.advance_row()?.map(|(pos, _)| self.history.id(pos)).transpose()
     }
 
-    fn advance_row(&mut self) -> Result<Option<(Position, paths::Choice)>> {
-        if self.options.max_count == Some(0) {
-            return Ok(None);
+    fn select(&mut self, time: u64, count: usize) -> bool {
+        let Parents { min, max } = self.options.parents;
+        if count < min
+            || max.is_some_and(|limit| count > limit)
+            || self.options.since_as_filter.is_some_and(|min| time < min)
+            || self.options.until.is_some_and(|max| time > max)
+        {
+            return false;
         }
-        while let Some((_, _, pos)) = self.queue.pop() {
+        if self.options.skip != 0 {
+            self.options.skip -= 1;
+            return false;
+        }
+        if let Some(limit) = &mut self.options.max_count {
+            *limit = limit.saturating_sub(1);
+        }
+        true
+    }
+
+    fn advance_row(&mut self) -> Result<Option<(Position, paths::Choice)>> {
+        while self.options.max_count != Some(0)
+            && let Some((key, _, pos)) = self.queue.pop()
+        {
+            // Default-order ties retain discovery order, including real epoch-zero commits.
+            if key == 0 && self.missing.as_ref().is_some_and(|m| m.pending.front() == Some(&pos)) {
+                let selected = self.options.since.unwrap_or(0) == 0 && self.select(0, 0);
+                if let Some(missing) = &mut self.missing {
+                    missing.pending.pop_front();
+                    if selected {
+                        missing.selected.push(self.history.id(pos)?);
+                    }
+                }
+                continue;
+            }
             let time = self.history.get(pos)?.time;
             if self.options.since.is_some_and(|min| time < min) {
                 continue;
@@ -747,25 +782,13 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 self.paths.last_hidden = Some(pos);
                 continue;
             }
-            if self.options.maximal_only && !self.maximal.remove(&pos)
-                || self.options.since_as_filter.is_some_and(|min| time < min)
-                || self.options.until.is_some_and(|max| time > max)
-            {
+            if self.options.maximal_only && !self.maximal.remove(&pos) {
                 continue;
             }
             let count = self.paths.rewritten.get(&pos).map_or(count, ExactSizeIterator::len);
-            let Parents { min, max } = self.options.parents;
-            if count < min || max.is_some_and(|limit| count > limit) {
-                continue;
+            if self.select(time, count) {
+                return Ok(Some((pos, choice)));
             }
-            if self.options.skip != 0 {
-                self.options.skip -= 1;
-                continue;
-            }
-            if let Some(limit) = &mut self.options.max_count {
-                *limit = limit.saturating_sub(1);
-            }
-            return Ok(Some((pos, choice)));
         }
         Ok(None)
     }

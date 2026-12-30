@@ -1,4 +1,6 @@
 """Revision expressions and history reads compared with upstream."""
+from contextlib import contextmanager
+
 from . import seed, step
 from .ordinary_options import elapsed_time
 
@@ -1807,6 +1809,99 @@ def object_modes(r):
     yield step('rev-list', '--objects', 'HEAD', '--not', '--indexed-objects')
 
 
+def omission_history(r):
+    seed(r)
+    # The first pair shares an initial oidset slot on SHA-1, the second on SHA-256.
+    for name, number in zip(('aa', 'bb', 'cc', 'dd'), (61, 100, 176, 278)):
+        r.write(name, f'item {number}\n'.encode())
+    r.write('deep/sub/copy', b'shared\n')
+    r.write('z', b'shared\n')
+    r.write('dir/large', b'longer content\n')
+    r.write('dir/tiny', b'x')
+    r.write('pattern', b'/dir/\n/z\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'nested')
+    r.setup('tag', '-a', 'nested', '-m', 'nested')
+
+
+def omitted_slots(r):
+    omission_history(r)
+    for flags in [(), ('--quiet',), ('-z',), ('--count',), ('--no-object-names',), ('--reverse',)]:
+        yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=blob:none', *flags, 'HEAD')
+    yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=blob:limit=8', 'HEAD', 'HEAD:aa')
+
+
+def omitted_types(r):
+    omission_history(r)
+    for kind in ('tree', 'blob', 'commit', 'tag'):
+        for flags in [(), ('--filter-provided-objects',), ('--count',)]:
+            yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=object:type=' + kind,
+                       *flags, 'nested')
+
+
+def omitted_paths(r):
+    omission_history(r)
+    for spec in ('tree:0', 'tree:1', 'tree:2', 'tree:3', 'sparse:oid=HEAD:pattern'):
+        yield step('rev-list', '--objects', '--quiet', '--filter-print-omitted', '--filter=' + spec, 'HEAD')
+    yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=tree:1', 'HEAD', '--', 'dir')
+
+
+def omitted_combined(r):
+    omission_history(r)
+    for spec in ('object:type=commit+tree:2', 'object:type=tree+blob:limit=8', 'object:type=tree+blob:none'):
+        yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=combine:' + spec, 'HEAD')
+    yield step('rev-list', '--objects', '--quiet', '--filter-print-omitted', '--filter=object:type=blob',
+               '--filter=tree:2', 'HEAD')
+
+
+@contextmanager
+def missing_loose(r, name):
+    oid = r.setup('rev-parse', name).strip().decode()
+    path = r.root / '.git/objects' / oid[:2] / oid[2:]
+    hidden = path.with_suffix('.hidden')
+    path.rename(hidden)
+    try:
+        yield
+    finally:
+        hidden.rename(path)
+
+
+def missing_parents(r):
+    omission_history(r)
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    with missing_loose(r, 'HEAD^'):
+        for flags in [('-1',), ('-2',), ('--skip=1',), ('--skip=2',), ('--min-parents=1',),
+                      ('--max-parents=0',), ('--reverse', '-1'), ('--filter=object:type=tree',)]:
+            yield step('rev-list', '--objects', '--missing=print-info', '--count', *flags, 'HEAD')
+        yield step('rev-list', '--objects', '--missing=print', '-1', 'HEAD')
+        yield step('rev-list', '--objects', '--missing=allow-promisor', '--count', 'HEAD')
+        yield step('rev-list', '--objects', '--missing=print', '--count', '--grep=tip', '-1', 'HEAD')
+        yield step('rev-list', '--objects', '--missing=print', '--count', '--grep=tip', 'HEAD')
+
+
+def missing_counts(r):
+    omission_history(r)
+    with missing_loose(r, 'HEAD:dir/large'):
+        for action in ('print', 'print-info', 'allow-any'):
+            yield step('rev-list', '--objects', '--count', '--missing=' + action, 'HEAD')
+        yield step('rev-list', '--objects', '--count', '--missing=print-info', '-z',
+                   '--filter-print-omitted', '--filter=blob:limit=5', 'HEAD')
+        yield step('rev-list', '--objects', '--missing=print', '--count', '--missing-only', 'HEAD')
+        yield step('rev-list', '--objects', '--missing=print', '--disk-usage', '--missing-only', 'HEAD')
+        yield step('rev-list', '--objects', '--missing=allow-promisor', '--count', 'HEAD')
+
+
+def omitted_missing(r):
+    omission_history(r)
+    with missing_loose(r, 'HEAD:dir'):
+        for spec in ('blob:none', 'tree:1', 'object:type=commit', 'object:type=blob'):
+            yield step('rev-list', '--objects', '--missing=print-info', '--filter-print-omitted',
+                       '--filter=' + spec, 'HEAD')
+        for flags in [('-z',), ('--missing-only',), ('--in-commit-order',)]:
+            yield step('rev-list', '--objects', '--missing=print', '--filter-print-omitted',
+                       '--filter=blob:limit=5', *flags, 'HEAD')
+
+
 def filters(r):
     seed(r)
     r.write('pattern', b'/z/\n')
@@ -2650,6 +2745,13 @@ cases = {
     'revision.separate-common': separate_common,
     'revision.git-path-formats': git_path_formats,
     'revision.partial-walk': partial_walk,
+    'revision.omitted-slots': omitted_slots,
+    'revision.omitted-types': omitted_types,
+    'revision.omitted-paths': omitted_paths,
+    'revision.omitted-combined': omitted_combined,
+    'revision.omitted-missing': omitted_missing,
+    'revision.missing-counts': missing_counts,
+    'revision.missing-parents': missing_parents,
     'revision.filters': filters,
     'revision.search': search,
     'revision.message-tips': message_tips,

@@ -8,6 +8,7 @@ pub(super) use connectivity::alternate_refs;
 mod incremental;
 pub(crate) mod input;
 mod objects;
+mod omitted;
 mod promisor;
 use crate::{
     Context, ExitStatus, output_error, ranges,
@@ -707,7 +708,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut missing = objects::Missing::Error;
     let missing_only = flags.clone().any(|s| s == "--missing-only");
     if missing_only && (disk_usage || flags.clone().any(|s| s == "--count")) {
-        return Err(Error::invalid("--missing-only and count or disk usage cannot be used together"));
+        let other = if flags.clone().any(|s| s == "--count") { "--count" } else { "--disk-usage" };
+        return Err(Error::invalid(format!("options '--missing-only' and '{other}' cannot be used together")));
     }
     if filtered
         && !flags
@@ -1023,7 +1025,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.filter_provided = filter_provided;
     list.print_omitted = print_omitted;
     if missing != objects::Missing::Error
-        && (!list.objects || list.count || list.sides || list.has_paths() || list.walk.order != Order::Default)
+        && (!list.objects || list.sides || list.has_paths() || list.walk.order != Order::Default)
     {
         return Err(Error::unsupported("missing object walk options"));
     }
@@ -1308,7 +1310,8 @@ fn show<H: HashKind>(
     } else {
         usize::MAX
     };
-    let (mut skip, mut remaining) = if list.search.is_some() {
+    let search = list.search.is_some();
+    let (mut skip, mut remaining) = if search {
         (std::mem::take(&mut list.walk.skip), list.walk.max_count.take().unwrap_or(usize::MAX))
     } else {
         (0, usize::MAX)
@@ -1531,10 +1534,15 @@ fn show<H: HashKind>(
     }
     if let Some(mut o) = objects {
         for &id in walk.missing_parents() {
-            o.absent(id, fori_core::ObjectKind::Commit);
+            if search {
+                return Err(Error::invalid(format!("cannot read commit object {id}")));
+            }
+            if o.commit(id) {
+                o.absent(id, fori_core::ObjectKind::Commit);
+            }
         }
         let count = o.finish(&store, ctx)?;
-        o.print_omitted(ctx)?;
+        o.print_reports(ctx)?;
         if list.verify {
             o.verify(&store)?;
         }
