@@ -2993,6 +2993,36 @@ version. F114's input and callback assumptions still apply. The proof
 ends at payload selection, not monitor bitmap decoding, token freshness,
 checksum validation or the enclosing `Index::decode` closure.
 
+### F116 — decode deferred monitor bits at merged ordinals (F64 root)
+
+The delta length, replacement count and base length can all differ from
+an expanded index's row count. `merged_bytes.rs::seal` passes the count
+recovered by `envelope::read` and the same v4 spans accepted by F114 to
+`merged_monitor.rs::read`. Its payload is F115's selection from the full
+image. The result is checked against the first `FSMN` in the source
+delta, not a supplied bitmap or a later extension.
+
+Production `bitmap/fsmn.rs::parse` checks the version, token, declared
+length and complete EWAH frame against that count. The proof uses the
+checked first-NUL and big-endian word witnesses from `merged_reader.rs`
+and combines two words for the eight-byte reader. It distinguishes
+unsupported versions from malformed data. On success it checks the
+borrowed timestamp or opaque token and every output row's monitor flag
+against the decoded words. A missing monitor sets no validity flags;
+an empty dirty map in a present monitor sets all of them.
+
+`apply` calls production `bitmap/slot.rs::set` at the **output** ordinal
+and `flags.rs::decode` with the negated dirty bit. `projected_flags`
+relates the persisted flags of each result to its merged source. The
+regression shifts an anonymous replacement from base slot 63 to output
+64. Deleting the first base row makes the same bit out of range; a later
+clean monitor cannot override it.
+
+F115's preconditions still apply. The traversal and callbacks are proof
+adapters, not a proof of native reads, timestamp formatting, token
+freshness, how the producer chose dirty bits or the enclosing parser.
+There is no extra traversal in production.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

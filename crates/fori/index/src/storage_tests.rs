@@ -432,6 +432,61 @@ fn split_sparse_marker_precedes_the_first_deferred_monitor() -> Result<()> {
 }
 
 #[test]
+fn split_monitor_uses_merged_ordinals_across_the_word_boundary() -> Result<()> {
+    use fori_core::Reason;
+
+    let paths: Vec<_> = (0..64).map(|i| format!("file{i:02}")).collect();
+    let rows: Vec<_> = paths.iter().map(|name| (name.as_bytes(), 0)).collect();
+    let base = Index::<Sha1>::parse(encoded(4, &rows)?)?;
+    let expand = |delete: bool, monitors: &[u8]| -> Result<Result<Index<Sha1>>> {
+        let mut link = base.checksum().as_bytes().to_vec();
+        bitmap::write(&mut link, &[u64::from(delete)])?;
+        bitmap::write(&mut link, &[1 << 63])?;
+        // The first anonymous update replaces file63. The named addition
+        // sorts before the entire base and shifts that update to bit 64.
+        let mut delta = encoded(4, &[(b"", 0), (b"a", 0)])?;
+        delta.truncate(delta.len() - Sha1::LEN);
+        delta[12 + 60] |= 0x80;
+        delta.extend_from_slice(monitors);
+        delta.extend_from_slice(b"link");
+        delta.extend_from_slice(&(link.len() as u32).to_be_bytes());
+        delta.extend_from_slice(&link);
+        encode::finish::<Sha1>(&mut delta, 0, false)?;
+        let parsed = Index::<Sha1>::parse(delta)?;
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.monitor.is_none());
+        Ok(parsed.expand_split(&base))
+    };
+
+    let mut monitors = Vec::new();
+    bitmap::Monitor::baseline(b"first", 65)?.write(&mut monitors, &[1, 1])?;
+    let mut clean = Vec::new();
+    bitmap::Monitor::baseline(b"second", 65)?.write(&mut clean, &[])?;
+    monitors.extend_from_slice(&clean);
+    let merged = expand(false, &monitors)??;
+    assert_eq!(merged.len(), 65);
+    assert_eq!(merged.monitor.as_ref().ok_or_else(bad)?.token, b"first");
+    assert_eq!(merged.row(0)?.path, b"a");
+    assert_eq!(merged.row(64)?.path, b"file63");
+    for i in 0..65 {
+        let row = merged.row(i)?;
+        assert_eq!(row.flags.fsmonitor_valid, i != 0 && i != 64);
+        assert_eq!(row.flags.assume_valid, i == 64);
+    }
+    // Now bit 64 is out of range. A later clean monitor cannot rescue it.
+    assert!(matches!(expand(true, &monitors)?, Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+    for (data, valid) in [(clean.as_slice(), true), (b"".as_slice(), false)] {
+        let shorter = expand(true, data)??;
+        assert_eq!(shorter.len(), 64);
+        let replacement = shorter.row(63)?;
+        assert_eq!(replacement.path, b"file63");
+        assert!(replacement.flags.assume_valid);
+        assert_eq!(replacement.flags.fsmonitor_valid, valid);
+    }
+    Ok(())
+}
+
+#[test]
 fn closing_nested_directories_keeps_only_shared_ancestors() -> Result<()> {
     let image = entries(
         4,

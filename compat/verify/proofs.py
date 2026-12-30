@@ -1648,6 +1648,9 @@ PROOFS = [
         ("admit", INDEX_EXTENSION, "|| sparse && sdir.is_none()", "|| sparse && link.is_none()", "postcondition not satisfied"),
         ("monitor", INDEX_METADATA, "Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))", "Ok(marker)", "postcondition not satisfied"),
         ("admit", MERGED_BYTES, "metadata::monitor(image, table, false, sparse, width)", "metadata::monitor(image, table, false, false, width)", "postcondition not satisfied"),
+        ("parse", INDEX_FSMN, "&mut data, count, trailer, read", "&mut data, usize::MAX, trailer, read", "assertion failed"),
+        ("set", BITMAP_SLOT, "words.get(pos / 64)", "words.get(pos / 32)", "postcondition not satisfied"),
+        ("apply", "compat/verify/merged_monitor.rs", "Some(w) => !slot::set(w, i)", "Some(w) => slot::set(w, i)", "invariant not satisfied at end of loop body"),
     ]),
     ("F65", "verus", "compat/verify/fori_compare.rs", set(), [
         ("compare", SPLIT_WALK, "(0, 0);", "(1, 0);", "invariant not satisfied before loop"),

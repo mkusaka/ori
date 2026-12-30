@@ -11,7 +11,7 @@ pub(super) fn word(a: [u8; 4]) -> (n: u32)
     a[0] as u32 * 0x1000000 + a[1] as u32 * 0x10000 + a[2] as u32 * 256 + a[3] as u32
 }
 
-fn zero(s: &[u8]) -> (n: Option<usize>)
+pub(super) fn zero(s: &[u8]) -> (n: Option<usize>)
     ensures compressed::first(s@, n),
 {
     let mut i = 0usize;

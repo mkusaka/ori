@@ -1,9 +1,9 @@
 //! F108: serialize the sources at F107's cuts with the production writer.
-use super::{Flags, StatData, dispatch::Extension, expanded_envelope, expand, forward, origins, range, row,
+use super::{Flags, StatData, dispatch::Extension, expanded_envelope, split_expand as expand, forward, origins, range, row,
     envelope, merged_reader as reader, name, reparsed, sections, slot, stat_words, storage, streaming, survivors};
 use origins::{Entry, Origin, Original, Source, bounded, position, projected, selected};
 use super::row_validation::{self as policy, Row};
-use super::{extension::Failure, metadata};
+use super::{extension::Failure, merged_monitor, metadata};
 use survivors::{Survivor, layout, monotone};
 use vstd::prelude::*;
 verus! {
@@ -649,7 +649,7 @@ fn validate_prefix(body: &[u8], names: &[u8], width: u8, spans: &[storage::Span]
     x: Ghost<Inputs>, slots: Ghost<Seq<Origin>>, cuts: Ghost<Seq<usize>>) -> (r: Option<bool>)
     requires valid(x@), table(x@, slots@, cuts@, body@, names@, width, spans@), spans.len() <= total,
         spans.len() < total ==> refused(x@, slots@, cuts@, spans.len(), names@, limit),
-    ensures r is Some ==> validated(x@, slots@, cuts@, total, r->Some_0),
+    ensures r is Some ==> spans.len() == total && validated(x@, slots@, cuts@, total, r->Some_0),
 {
     let rows = inspect(body, names, width, spans, false, x, slots, cuts);
     let first = Row { path: &[], bits: 0, extra: 0, mode: 0 };
@@ -800,6 +800,8 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
     assert(decoded.rows@.skip(stop - 12) =~= decoded.body@.skip(stop as int));
     assert(decoded.rows@.skip(stop - 12) == forward::kept(ext@, source@, ext@.len() as int, true));
     let mut sparse = None;
+    let mut names = Vec::new();
+    let mut spans = Vec::new();
     let unread = if let Some(size) = width {
         let ghost bytes = decoded.body@.take(stop as int);
         let ghost following = decoded.body@.skip(stop as int);
@@ -811,8 +813,6 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
         if decoded.version == 4 {
             if let Some(limit) = storage::budget(decoded.body.len()) {
                 assert(limit == if decoded.body.len() * 8 <= u32::MAX { decoded.body.len() * 8 } else { u32::MAX as int });
-                let mut names = Vec::new();
-                let mut spans = Vec::new();
                 assert(decoded.body@ =~= bytes + following);
                 match collect(decoded.rows, decoded.count, size, limit, &mut names, decoded.body, &mut spans,
                     Ghost(x), Ghost(slots@), Ghost(cuts@), Ghost(bytes), Ghost(out.previous), Ghost(following)) {
@@ -833,6 +833,7 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
         Some(cursor)
     } else { None };
     let ghost body = decoded.body@;
+    let merged_count = decoded.count;
     let table = extensions(source, start, end, &ext, decoded.body, decoded.rows, stop, tag, unread);
     if let Some(seen) = sparse {
         assert(validated(x, slots@, cuts@, total, seen));
@@ -841,6 +842,41 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
         let selected = admit(image, &table, seen, width.unwrap() as usize,
             Ghost(body), Ghost(source@), Ghost(ext@), Ghost(start), Ghost(end), Ghost(stop));
         assert(selection(source@, ext@, seen, selected));
+        if let Ok(data) = selected {
+            let result = merged_monitor::read(data, merged_count, spans.as_slice());
+            assert(merged_monitor::outcome(metadata::payload(source@, ext@, [b'F', b'S', b'M', b'N']),
+                total, spans@, result));
+            if let Ok((_, flags)) = result {
+                proof {
+                    projected_flags(x, slots@, cuts@, body, names@, width->Some_0, spans@, flags@);
+                }
+            }
+        }
+    }
+}
+
+// A dirty bit changes only the monitor evidence, never the persisted flags
+// belonging to the selected addition, original or anonymous replacement.
+spec fn same_flags(f: Flags, e: Disk) -> bool {
+    f.assume_valid == e.data.flags.assume_valid && f.skip_worktree == e.data.flags.skip_worktree &&
+        f.intent_to_add == e.data.flags.intent_to_add
+}
+
+spec fn sourced_flags(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, i: int, f: Flags) -> bool {
+    exists|e: Disk| from(x, slots, cuts, i, e) && #[trigger] same_flags(f, e)
+}
+
+proof fn projected_flags(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, body: Seq<u8>, names: Seq<u8>,
+    width: u8, spans: Seq<storage::Span>, flags: Seq<Flags>)
+    requires table(x, slots, cuts, body, names, width, spans), flags.len() == spans.len(),
+        forall|i: int| 0 <= i < spans.len() ==> merged_monitor::projected(spans[i], #[trigger] flags[i], flags[i].fsmonitor_valid),
+    ensures forall|i: int| 0 <= i < spans.len() ==> sourced_flags(x, slots, cuts, i, #[trigger] flags[i]),
+{
+    reveal(points);
+    assert forall|i: int| 0 <= i < spans.len() implies sourced_flags(x, slots, cuts, i, #[trigger] flags[i]) by {
+        assert(located(x, slots, cuts, body, names, width, spans, i));
+        let e = choose|e: Disk| from(x, slots, cuts, i, e) && #[trigger] points(body, names, width, spans[i], e);
+        assert(same_flags(flags[i], e));
     }
 }
 

@@ -67,7 +67,18 @@ mod envelope;
 #[path = "../../crates/fori/index/src/split/forward.rs"]
 mod forward;
 #[path = "../../crates/fori/index/src/split/expand.rs"]
+mod split_expand;
+#[path = "../../crates/fori/index/src/bitmap/marker.rs"]
+mod marker;
+#[path = "../../crates/fori/index/src/bitmap/frame.rs"]
+mod frame;
+#[path = "../../crates/fori/index/src/bitmap/expand.rs"]
 mod expand;
+#[path = "../../crates/fori/index/src/bitmap/decode.rs"]
+mod decode;
+#[path = "../../crates/fori/index/src/bitmap/fsmn.rs"]
+mod fsmn;
+mod merged_monitor;
 use flags::Flags;
 use stat::StatData;
 mod survivors;
