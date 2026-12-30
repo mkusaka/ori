@@ -1,9 +1,15 @@
 //! A todo checkpoint records the detached tip, not a branch write. The
 //! branch still has to match the original value at the end of the rebase.
-use super::{Journal, update};
-use crate::{Context, branch::change::in_use, effects::sequence as state, ranges};
+use super::{Journal, check_checkout};
+use crate::{
+    Context,
+    branch::change::{in_use_batch, in_use_rebase_batch},
+    effects::{refs, sequence as state},
+    prune_packed::Stamp,
+    ranges,
+};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_refs::{Change, Expected, RefName, RefStore};
+use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) type Decorations<H> = BTreeMap<Id<H>, Vec<(Vec<u8>, Option<std::path::PathBuf>)>>;
@@ -13,24 +19,38 @@ pub(super) fn branches<H: HashKind>(
     ids: &[Id<H>],
     current: &[u8],
     interactive: bool,
+    updates: &mut Updates<H>,
 ) -> Result<Decorations<H>> {
     let selected: BTreeSet<_> = ids.iter().copied().collect();
-    let mut branches = Decorations::new();
+    let mut candidates = Vec::new();
     ranges::ref_pages(store, b"refs/heads/", |page| {
         for row in page.rows() {
             if selected.contains(&row.id) && row.name != current {
-                let occupied = in_use(ctx, store, row.name)?.map(|(path, _)| path);
-                if interactive || occupied.is_none() {
-                    branches.entry(row.id).or_default().push((row.name.to_vec(), occupied));
-                }
+                candidates.push((row.id, row.name.to_vec()));
             }
         }
         Ok(())
     })?;
+    let keys: Vec<_> = candidates.iter().map(|(_, key)| key.as_slice()).collect();
+    let occupied = in_use_batch(ctx, store, &keys)?;
+    let mut branches = Decorations::new();
+    for ((id, key), owner) in candidates.into_iter().zip(occupied) {
+        if owner.is_none() {
+            // Autosquash can move the instruction, not its original expected tip.
+            updates.entries.insert(key.clone(), (id, Id::null()));
+        }
+        if interactive || owner.is_none() {
+            branches.entry(id).or_default().push((key, owner.map(|(path, _)| path)));
+        }
+    }
     Ok(branches)
 }
 
-pub(super) struct Updates<H: HashKind>(BTreeMap<Vec<u8>, (Id<H>, Id<H>)>);
+pub(super) struct Updates<H: HashKind> {
+    entries: BTreeMap<Vec<u8>, (Id<H>, Id<H>)>,
+    stamp: Option<Stamp>,
+}
+const FILE: &str = "rebase-merge/update-refs";
 fn name(raw: &[u8]) -> Result<RefName<'_>> {
     if !raw.starts_with(b"refs/heads/") {
         return Err(Error::invalid("expected a local branch for update-ref"));
@@ -70,117 +90,188 @@ pub(super) fn reorder<H: HashKind>(
 }
 
 impl<H: HashKind> Updates<H> {
-    pub(super) fn prepare(
-        ctx: &Context<'_>,
-        store: &dyn RefStore<H>,
-        journal: &Journal,
-        saved: Option<&[u8]>,
-    ) -> Result<Self> {
-        let mut updates = BTreeMap::new();
-        if let Some(data) = saved {
+    pub(super) fn new() -> Self {
+        Self { entries: BTreeMap::new(), stamp: None }
+    }
+    pub(super) fn load(ctx: &Context<'_>) -> Result<Self> {
+        let path = ctx.repo.layout.git_dir.join(FILE);
+        let mut updates = Self::new();
+        if let Some(stamp) = Stamp::get(&path)? {
+            let (data, meta) = crate::bounded::Budget::new(64 * 1024 * 1024).regular_file(&path)?;
+            if Stamp::from_metadata(&meta) != stamp || !stamp.matches(&path) {
+                return Err(Error::invalid("update-refs changed during read"));
+            }
+            updates.stamp = Some(stamp);
             let mut lines = data.split_inclusive(|b| *b == b'\n').map(<[u8]>::trim_ascii_end);
             while let Some(key) = lines.next() {
                 name(key)?;
                 let mut oid = || Id::<H>::parse(lines.next().ok_or_else(|| Error::corrupt("truncated update-refs"))?);
                 let (before, after) = (oid()?, oid()?);
-                if updates.insert(key.to_vec(), (before, after)).is_some() {
+                if updates.entries.insert(key.to_vec(), (before, after)).is_some() {
                     return Err(Error::corrupt("duplicate update-refs entry"));
                 }
             }
         }
+        Ok(updates)
+    }
+    pub(super) fn check(&self, ctx: &Context<'_>) -> Result<()> {
+        if Stamp::get(&ctx.repo.layout.git_dir.join(FILE))? != self.stamp {
+            return Err(Error::invalid("update-refs changed during rebase"));
+        }
+        Ok(())
+    }
+    pub(super) fn resume(ctx: &Context<'_>, journal: &Journal) -> Result<Self> {
+        let updates = Self::load(ctx)?;
+        // Continuing a torn journal must not adopt a peer's current tip as the old value.
+        let mut marked = BTreeSet::new();
+        for i in 0..journal.count() {
+            let (verb, key) = super::edit::word(journal.line(i)?);
+            if matches!(verb, b"update-ref" | b"u") {
+                let (_, after) =
+                    updates.entries.get(key).ok_or_else(|| Error::corrupt("missing update-ref reservation"))?;
+                if i < journal.completed {
+                    if after.is_null() {
+                        return Err(Error::corrupt("incomplete update-ref checkpoint"));
+                    }
+                    marked.insert(key);
+                }
+            }
+        }
+        if updates.entries.iter().any(|(key, (_, after))| !after.is_null() && !marked.contains(key.as_slice())) {
+            return Err(Error::corrupt("unexpected update-ref checkpoint"));
+        }
+        Ok(updates)
+    }
+    pub(super) fn prepare(
+        &mut self,
+        ctx: &Context<'_>,
+        store: &dyn RefStore<H>,
+        journal: &Journal,
+        previous: &[u8],
+    ) -> Result<()> {
+        self.check(ctx)?;
         let mut remaining = BTreeSet::new();
         for i in journal.completed..journal.count() {
-            let line = journal.line(i)?;
-            let Some(key) = line.strip_prefix(b"update-ref ").or_else(|| line.strip_prefix(b"u ")) else { continue };
-            remaining.insert(key);
-            if updates.contains_key(key) {
-                continue;
+            let (verb, key) = super::edit::word(journal.line(i)?);
+            if matches!(verb, b"update-ref" | b"u") {
+                remaining.insert(key);
             }
+        }
+        // An unchanged instruction with a lost reservation is not a newly added target.
+        for line in previous.split(|&b| b == b'\n') {
+            let (verb, key) = super::edit::word(line.trim_ascii_end());
+            if matches!(verb, b"update-ref" | b"u") && remaining.contains(key) && !self.entries.contains_key(key) {
+                return Err(Error::corrupt("missing update-ref reservation"));
+            }
+        }
+        let added: Vec<_> = remaining.iter().copied().filter(|key| !self.entries.contains_key(*key)).collect();
+        let occupied = in_use_batch(ctx, store, &added)?;
+        for (key, owner) in added.into_iter().zip(occupied) {
             let target = store.resolve(name(key)?)?;
-            if target.name != key || in_use(ctx, store, key)?.is_some() {
+            if target.name != key || owner.is_some() {
                 return Err(Error::invalid("cannot update a checked out or symbolic branch"));
             }
-            updates.insert(key.to_vec(), (target.id.unwrap_or_else(Id::null), Id::null()));
+            self.entries.insert(key.to_vec(), (target.id.unwrap_or_else(Id::null), Id::null()));
         }
         // Once a checkpoint has run its recorded value survives subsequent
         // edits. A deleted pending instruction no longer reserves the branch.
-        updates.retain(|key, (_, after)| !after.is_null() || remaining.contains(key.as_slice()));
-        Ok(Self(updates))
+        self.entries.retain(|key, (_, after)| !after.is_null() || remaining.contains(key.as_slice()));
+        Ok(())
     }
-    pub(super) fn edit(ctx: &Context<'_>, todo: &[u8]) -> Result<()> {
+    pub(super) fn edit(mut self, ctx: &Context<'_>, previous: &[u8], todo: &[u8]) -> Result<()> {
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-        let saved = crate::sequence::resume::read(&dir, "update-refs")?;
-        if saved.is_none() && !todo.split(|&b| b == b'\n').any(|line| line.starts_with(b"update-ref ")) {
-            return Ok(());
+        if self.stamp.is_none()
+            && !todo.split(|&b| b == b'\n').any(|line| matches!(super::edit::word(line).0, b"update-ref" | b"u"))
+        {
+            return self.check(ctx);
         }
         let store = crate::effects::refs::store::<H>(ctx)?;
         let (journal, _, _) =
             Journal::resume::<H>(crate::sequence::resume::read(&dir, "done")?.unwrap_or_default(), todo)?;
-        let next = Self::prepare(ctx, &*store, &journal, saved.as_deref())?;
-        if next.0.is_empty() { state::discard(ctx, "rebase-merge/update-refs") } else { next.save(ctx) }
+        self.prepare(ctx, &*store, &journal, previous)?;
+        self.save(ctx)
     }
-    pub(super) fn save(&self, ctx: &Context<'_>) -> Result<()> {
-        if self.0.is_empty() {
-            return Ok(());
+    pub(super) fn save(&mut self, ctx: &Context<'_>) -> Result<()> {
+        if self.entries.is_empty() && self.stamp.is_none() {
+            return self.check(ctx);
         }
         let mut image = Vec::new();
-        for (key, (before, after)) in &self.0 {
+        for (key, (before, after)) in &self.entries {
             for part in [key.as_slice(), before.hex().as_bytes(), after.hex().as_bytes()] {
                 image.extend_from_slice(part);
                 image.push(b'\n');
             }
         }
-        state::state(ctx, "rebase-merge/update-refs", &image)
+        self.stamp =
+            state::update_rebase_refs(ctx, (!image.is_empty()).then_some(image.as_slice()), || self.check(ctx))?;
+        Ok(())
     }
     pub(super) fn mark(&mut self, ctx: &Context<'_>, key: &[u8], tip: Id<H>) -> Result<()> {
-        let entry = self.0.get_mut(key).ok_or_else(|| Error::invalid("unknown update-ref target"))?;
+        let entry = self.entries.get_mut(key).ok_or_else(|| Error::invalid("unknown update-ref target"))?;
         entry.1 = tip;
         self.save(ctx)
     }
-    pub(super) fn finish(self, ctx: &Context<'_>, store: &dyn RefStore<H>, quiet: bool) -> Option<Vec<Vec<u8>>> {
-        let names: Vec<_> =
-            self.0.iter().filter(|(_, (_, new))| !new.is_null()).map(|(key, _)| key.as_slice()).collect();
-        match crate::branch::change::in_use_rebase_batch(ctx, store, &names) {
-            Ok(owners) => {
-                for (name, owner) in names.iter().zip(owners) {
-                    if let Some((path, _)) = owner {
-                        eprintln!(
-                            "error: cannot update '{}' used by worktree at '{}'",
-                            String::from_utf8_lossy(name),
-                            path.display()
-                        );
-                        return None;
-                    }
-                }
-            }
-            Err(error) => {
-                eprintln!("error: cannot check branches for --update-refs: {error}");
-                return None;
-            }
-        }
+    pub(super) fn finish(
+        &self,
+        ctx: &Context<'_>,
+        store: &dyn RefStore<H>,
+        checkout: (&[u8], Id<H>),
+        quiet: bool,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        let check = || {
+            self.check(ctx)?;
+            check_checkout(store, checkout.0, checkout.1)
+        };
+        check()?;
+        let keys: Vec<_> =
+            self.entries.iter().filter(|(_, (_, new))| !new.is_null()).map(|(key, _)| key.as_slice()).collect();
+        let occupied = in_use_rebase_batch(ctx, store, &keys)?;
         let mut updated = Vec::new();
         let mut failed = Vec::new();
-        for (key, (old, new)) in self.0 {
-            if new.is_null() {
-                continue;
-            }
-            let expect = if old.is_null() { Expected::Missing } else { Expected::Direct(old) };
-            // Each ref has its own CAS. Failure must not suppress later updates.
-            match update(ctx, store, &key, expect, Change::Set(new), b"rewritten during rebase") {
-                Ok(()) => updated.push(key),
+        for (key, owner) in keys.into_iter().zip(occupied) {
+            let (old, new) = self.entries[key];
+            let edit = Edit {
+                name: name(key)?,
+                expected: if old.is_null() { Expected::Missing } else { Expected::Direct(old) },
+                change: Change::Set(new),
+                follow: Follow::NoDeref,
+                message: b"rewritten during rebase",
+            };
+            // Each transaction can run its own hooks. Never reuse the discovery snapshot under lock.
+            let result = if owner.is_some() {
+                Err(Error::invalid("branch is in use"))
+            } else {
+                refs::publish_with(ctx, store, &[edit], false, || {
+                    check()?;
+                    if in_use_rebase_batch(ctx, store, &[key])?.iter().any(Option::is_some) {
+                        return Err(Error::invalid("branch became occupied during rebase"));
+                    }
+                    Ok(())
+                })
+            };
+            match result {
+                Ok(()) => updated.push(key.to_vec()),
                 Err(error) => {
-                    eprintln!("error: update_ref failed for ref '{}': {error}", String::from_utf8_lossy(&key));
-                    failed.push(key);
+                    eprintln!("error: update_ref failed for ref '{}': {error}", String::from_utf8_lossy(key));
+                    failed.push(key.to_vec());
                 }
             }
+            check().inspect_err(|_| {
+                if updated.last().is_some_and(|last| last == key) {
+                    eprintln!(
+                        "warning: {} was updated to {new} (previously {old}); do not retry",
+                        String::from_utf8_lossy(key)
+                    );
+                }
+            })?;
         }
         if failed.is_empty() {
-            return Some(updated);
+            return Ok(Some(updated));
         }
         if !quiet {
             report(&updated, &failed);
         }
-        None
+        Ok(None)
     }
 }
 

@@ -329,7 +329,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         }
         state::discard(ctx, "rebase-merge/dropped")?;
     }
-    let updates = super::updates::Updates::prepare(ctx, &*refs, &journal, read(&dir, "update-refs")?.as_deref())?;
+    let updates = super::updates::Updates::resume(ctx, &journal)?;
     let sentinel = read(&dir, "squash-onto")?.map(|raw| Id::<H>::parse(raw.trim_ascii_end())).transpose()?;
     let signoff = read(&dir, "signoff")?.is_some();
     // The stopped message already has trailers. The remaining picks need

@@ -1244,6 +1244,17 @@ fn start<H: HashKind>(
     {
         return Err(Error::invalid("invalid --pretty format"));
     }
+    let minimum = machine.minimum;
+    let plan = |ctx: &Context<'_>, steps: &[fold::Step<H>], updates: &mut updates::Updates<H>| {
+        let branches = if request.update_refs {
+            let branches = updates::branches(ctx, &*refs, &ids, branch, request.interactive, updates)?;
+            if request.autosquash { updates::reorder(&ids, steps, branches) } else { branches }
+        } else {
+            Default::default()
+        };
+        Journal::plan(&objects, steps, (upstream, before), onto, minimum, &request.exec, &branches)
+    };
+    let mut updates = updates::Updates::new();
     let (mut journal, steps) = if let Some(graph_ids) = graph_ids {
         let text = if graph_ids.is_empty() && join.is_none() {
             if request.interactive
@@ -1272,13 +1283,7 @@ fn start<H: HashKind>(
         (journal.help(&objects, (upstream, before), onto, machine.minimum)?, steps)
     } else {
         let steps = fold::order(&objects, &ids, request.autosquash)?;
-        let branches = if request.update_refs {
-            let branches = updates::branches(ctx, &*refs, &ids, branch, request.interactive)?;
-            if request.autosquash { updates::reorder(&ids, &steps, branches) } else { branches }
-        } else {
-            Default::default()
-        };
-        (Journal::plan(&objects, &steps, (upstream, before), onto, machine.minimum, &request.exec, &branches)?, steps)
+        (plan(ctx, &steps, &mut updates)?, steps)
     };
     let inputs = match steps.as_slice() {
         [step] if !pull && !request.apply && !request.merges && synthetic.is_none() => {
@@ -1389,6 +1394,11 @@ fn start<H: HashKind>(
             check_saved(ctx, mails.is_some(), captured)?;
             check_checkout(&*refs, checkout.0, current)?;
             check_orig()?;
+            // Git selects branch decorations after pre-rebase, but before the sequence editor.
+            if request.update_refs {
+                updates = updates::Updates::new();
+                journal = plan(ctx, &steps, &mut updates)?;
+            }
         }
     }
     ctx.out.write_all(&statistics).map_err(crate::output_error)?;
@@ -1437,6 +1447,7 @@ fn start<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     if request.interactive {
+        updates.save(ctx)?;
         let edited = (|| -> Result<_> {
             let (next, order) = match journal.edit(ctx, &objects, machine.minimum, onto)? {
                 edit::Edited::Ready(pair) => pair,
@@ -1456,6 +1467,7 @@ fn start<H: HashKind>(
         check_saved(ctx, false, captured)?;
         check_checkout(&*refs, checkout.0, current)?;
         check_orig()?;
+        updates.check(ctx)?;
         if matches!(&edited, Ok(edit::Edited::Cancelled) | Err(_))
             && let Some(id) = captured
         {
@@ -1502,7 +1514,7 @@ fn start<H: HashKind>(
             }
         };
     }
-    let updates = updates::Updates::prepare(ctx, &*refs, &journal, None)?;
+    updates.prepare(ctx, &*refs, &journal, &[])?;
     // The empty root checkout can succeed even if a file blocking the
     // first pick is absent again from the final tree.
     if synthetic.is_some()
@@ -1899,6 +1911,7 @@ impl<H: HashKind> Chain<H> {
                     restore.apply(ctx, objects, refs)?;
                 }
                 if early || request.interactive || request.autostash {
+                    updates.check(ctx)?;
                     check_saved(ctx, false, saved)?;
                     journal.finish(ctx, saved)?;
                 }
@@ -1993,7 +2006,8 @@ impl<H: HashKind> Chain<H> {
                     })?
             {
                 journal = replacement.journal;
-                updates = replacement.updates;
+                updates.prepare(ctx, refs, &journal, &[])?;
+                updates.save(ctx)?;
                 visible = replacement.chain.start.tree;
                 self.pending = replacement.chain.pending;
                 self.end = replacement.chain.end;
@@ -2512,6 +2526,7 @@ impl<H: HashKind> Chain<H> {
             }
             mapped(ctx, &mut rewritten, head)?;
         }
+        updates.check(ctx)?;
         finish_branch(ctx, refs, request.action, branch, original, onto, head)?;
         if let Some(diff) = &request.verbose {
             let old = revision::tree(objects, original, &mut Vec::new())?;
@@ -2541,9 +2556,10 @@ impl<H: HashKind> Chain<H> {
             check_restore(ctx, refs, branch, head)?;
             restore.apply(ctx, objects, refs)?;
         }
-        let Some(updated) = updates.finish(ctx, refs, request.quiet) else {
+        let Some(updated) = updates.finish(ctx, refs, (branch, head), request.quiet)? else {
             return Ok(ExitStatus::Failure);
         };
+        updates.check(ctx)?;
         check_saved(ctx, false, saved)?;
         if let Err(error) = journal.finish(ctx, saved) {
             // The branch is already published. Retrying the pick or aborting can undo it.

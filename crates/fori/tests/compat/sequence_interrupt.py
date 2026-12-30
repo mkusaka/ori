@@ -183,6 +183,8 @@ def check_retry(base, trace, kind):
     for event in ('pre-orig', 'orig', 'detach', 'detached', 'pick', 'picked', 'finish', 'symbolic', 'return',
                   'update', 'label'):
         check_rebase_redirect(base/'redirect'/event, kind, event)
+    for event in UPDATE_EVENTS:
+        check_update_reservation(base/'update'/event, kind, event)
     for event in ('create', 'replace', 'symbolic', 'alias', 'abort'):
         check_rebase_origin(base/'origin'/event, kind, event)
     check_checkout_hook(base/'checkout', kind)
@@ -298,6 +300,102 @@ def check_replay_locks(base, kind, name):
     assert (r.root/'file').read_bytes() == b'resolution\n'
     assert (r.root/'three').exists() == (name != 'revert')
     r.setup('fsck', '--strict')
+
+
+UPDATE_EVENTS = ('editor', 'identical', 'removed', 'edit-todo', 'exec', 'post', 'preparing', 'committed',
+                 'worktree', 'reservation', 'late-reservation', 'bisect', 'redirect', 'self', 'missing',
+                 'incomplete', 'unexpected')
+
+
+def check_update_reservation(base, kind, event):
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, False)
+    r.setup('branch', 'mid')
+    r.setup('branch', 'tail')
+    old = r.setup('rev-parse', 'mid')
+    args = ['rebase', '--update-refs', 'topic']
+    path = r.root/'.git/rebase-merge/update-refs'
+    change = 'echo foreign >.git/rebase-merge/update-refs'
+    if event in ('missing', 'incomplete', 'unexpected'):
+        commands = ['break', 'update-ref refs/heads/mid']
+        if event == 'incomplete':
+            commands.reverse()
+        r.env['GIT_SEQUENCE_EDITOR'] = 'printf "%s\\n" ' + ' '.join('"'+s+'"' for s in commands) + ' >"$1"; :'
+        assert r.call(TOOLS[0], ['rebase', '-i', '--update-refs', 'topic'])[0] == 0
+        if event == 'missing':
+            path.unlink()
+            r.setup('update-ref', 'refs/heads/mid', 'main^')
+        else:
+            after = b'0'*len(old.strip())+b'\n' if event == 'incomplete' else r.setup('rev-parse', 'topic')
+            path.write_bytes(b'refs/heads/mid\n'+old+after)
+        before = r.state(raw=True)
+        code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+        assert code and event.encode()+b' update-ref' in err and r.state(raw=True) == before, err
+        if event == 'missing':
+            peer = r.setup('rev-parse', 'mid')
+            r.env['GIT_SEQUENCE_EDITOR'] = ':'
+            code, _, err = r.call(TOOLS[1], ['rebase', '--edit-todo'])
+            assert code and b'missing update-ref reservation' in err and not path.exists(), err
+            assert r.call(TOOLS[1], ['rebase', '--continue'])[0] and r.setup('rev-parse', 'mid') == peer
+        r.setup('fsck', '--full', '--strict')
+        return
+    if event in ('editor', 'identical', 'removed', 'edit-todo'):
+        if event == 'edit-todo':
+            r.env['GIT_SEQUENCE_EDITOR'] = 'printf "break\\nupdate-ref refs/heads/mid\\n" >"$1"; :'
+            assert r.call(TOOLS[0], ['rebase', '-i', '--update-refs', 'topic'])[0] == 0
+            args = ['rebase', '--edit-todo']
+            change += ' && echo noop >"$1"'
+        else:
+            args.insert(1, '-i')
+        if event == 'identical':
+            change = 'cp .git/rebase-merge/update-refs .git/copy && mv .git/copy .git/rebase-merge/update-refs'
+        if event == 'removed':
+            change = 'rm .git/rebase-merge/update-refs'
+        r.env['GIT_SEQUENCE_EDITOR'] = change + '; :'
+    elif event == 'exec':
+        args[1:1] = ['--exec', change]
+    elif event != 'self':
+        hook = 'post-rewrite'
+        if event in ('worktree', 'reservation', 'late-reservation'):
+            r.setup('worktree', 'add', '--detach', '-q', '../peer', 'mid')
+            if event == 'worktree':
+                change = 'git -C ../peer symbolic-ref HEAD refs/heads/mid'
+            else:
+                change = ('mkdir .git/worktrees/peer/rebase-merge && '
+                          'echo refs/heads/mid >.git/worktrees/peer/rebase-merge/update-refs')
+        if event == 'bisect':
+            change = 'touch .git/BISECT_LOG && echo mid >.git/BISECT_START'
+        if event == 'redirect':
+            change = 'git symbolic-ref HEAD refs/heads/topic'
+        if event in ('preparing', 'committed', 'late-reservation', 'redirect'):
+            hook = 'reference-transaction'
+            phase = 'committed' if event == 'committed' else 'preparing'
+            change = f'test "$1" = {phase} && grep -q " refs/heads/mid$" || exit 0\n' + change
+        r.write('.git/hooks/'+hook, ('#!/bin/sh\n'+change+'\n').encode()).chmod(0o755)
+    code, _, err = r.call(TOOLS[1], args)
+    head = r.setup('rev-parse', 'main')
+    assert (code == 0) == (event == 'self'), (event, code, err)
+    assert path.exists() == (event not in ('self', 'removed')), (event, err)
+    if event in ('editor', 'edit-todo', 'exec', 'post', 'preparing', 'committed'):
+        assert path.read_bytes() == b'foreign\n', (event, err)
+    if event in ('identical', 'removed', 'editor', 'edit-todo'):
+        assert b'update-refs changed' in err and head == old, (event, err)
+    if event == 'redirect':
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/topic\n'
+    if event == 'committed':
+        assert b'refs/heads/mid was updated to '+head.strip() in err and b'do not retry' in err
+    if event == 'worktree':
+        assert r.setup('-C', '../peer', 'symbolic-ref', 'HEAD') == b'refs/heads/mid\n'
+    if event in ('reservation', 'late-reservation'):
+        assert (r.root/'.git/worktrees/peer/rebase-merge/update-refs').read_bytes() == b'refs/heads/mid\n'
+    published = ('self', 'committed')
+    independent = ('self', 'worktree', 'reservation', 'late-reservation', 'bisect')
+    if event in published + independent:
+        assert head != old, (event, err)
+    assert r.setup('rev-parse', 'mid') == (head if event in published else old)
+    assert r.setup('rev-parse', 'tail') == (head if event in independent else old), (event, err)
+    assert not path.with_suffix('.lock').exists()
+    r.setup('fsck', '--full', '--strict')
 
 
 def check_rebase_origin(base, kind, event):

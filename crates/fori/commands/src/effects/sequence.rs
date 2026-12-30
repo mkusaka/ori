@@ -174,6 +174,28 @@ pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
     draft(&ctx.repo.layout.git_dir, name, data)?.commit()
 }
 
+pub(crate) fn update_rebase_refs(
+    ctx: &Context<'_>,
+    data: Option<&[u8]>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<Option<crate::prune_packed::Stamp>> {
+    let dir = &ctx.repo.layout.git_dir;
+    let name = "rebase-merge/update-refs";
+    let path = dir.join(name);
+    let Some(data) = data else {
+        cleanup::remove_checked([path], check)?;
+        return Ok(None);
+    };
+    let lock = draft(dir, name, data)?;
+    let before = lock.path().symlink_metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
+    check()?;
+    lock.commit()?;
+    crate::prune_packed::Stamp::get(&path)?
+        .filter(|s| before.is_file() && s.published_from(&before))
+        .map(Some)
+        .ok_or_else(|| Error::invalid("update-refs changed during publication"))
+}
+
 pub(crate) fn fresh_bisect(
     ctx: &Context<'_>,
     files: &[(&str, &[u8])],

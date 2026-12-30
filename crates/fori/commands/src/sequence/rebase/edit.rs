@@ -66,7 +66,6 @@ pub(super) fn observe<H: HashKind>(
 pub(super) struct Replacement<H: HashKind> {
     pub journal: super::Journal,
     pub chain: super::Chain<H>,
-    pub updates: super::updates::Updates<H>,
 }
 
 /// An exec can amend HEAD, add a commit, or rewrite the remaining todo.
@@ -88,8 +87,6 @@ pub(super) fn reload<H: HashKind>(
         return Ok(None);
     }
     let (journal, steps, completed) = super::Journal::resume(done.to_vec(), &todo)?;
-    let saved = crate::sequence::resume::read(&dir, "update-refs")?;
-    let updates = super::updates::Updates::prepare(ctx, machine.refs, &journal, saved.as_deref())?;
     let tree = revision::tree(machine.objects, head, &mut Vec::new())?;
     let mut chain = super::prepare(
         ctx,
@@ -107,7 +104,7 @@ pub(super) fn reload<H: HashKind>(
     }
     super::merge::preflight::target(ctx, machine.objects, tree, chain.end.tree, Some(&chain.pending))?;
     journal.begin(ctx)?;
-    Ok(Some(Replacement { journal, chain, updates }))
+    Ok(Some(Replacement { journal, chain }))
 }
 
 fn changed<H: HashKind>(ctx: &Context<'_>, machine: &super::Replay<'_, H>, head: fori_core::Id<H>) -> Result<bool> {
@@ -322,11 +319,12 @@ pub(super) fn ongoing<H: HashKind>(ctx: &Context<'_>, todo: &[u8]) -> Result<Exi
         state::state(ctx, "rebase-merge/git-rebase-todo.backup", &backup)?;
         backup
     };
+    let updates = super::updates::Updates::<H>::load(ctx)?;
     let Edited::Ready(full) = checked(ctx, &objects, &baseline, &template)? else { return Ok(ExitStatus::Failure) };
     if repair {
         state::discard(ctx, "rebase-merge/dropped")?;
     }
-    super::updates::Updates::<H>::edit(ctx, &full)?;
+    updates.edit(ctx, todo, &full)?;
     state::state(ctx, "rebase-merge/git-rebase-todo", &full)?;
     Ok(ExitStatus::Success)
 }
