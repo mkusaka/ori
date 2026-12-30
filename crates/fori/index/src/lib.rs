@@ -11,6 +11,7 @@ mod dispatch;
 mod emit;
 mod encode;
 mod extension;
+mod flags;
 mod image;
 pub use image::{Image, MonitorView, Slot};
 mod layout;
@@ -35,19 +36,13 @@ mod untracked_builder;
 mod varint;
 use decode::{bad, take, word};
 use dispatch::Extension;
+pub use flags::Flags;
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 pub use stat::{Comparison, StatData, StatOptions, Timestamp};
 use std::ops::Range;
 pub use untracked::{UntrackedCache, UntrackedDir, UntrackedHeader};
 pub use untracked_builder::UntrackedBuilder;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Flags {
-    pub assume_valid: bool,
-    pub skip_worktree: bool,
-    pub intent_to_add: bool,
-    pub fsmonitor_valid: bool,
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Entry<'a, H: HashKind> {
     pub path: &'a [u8],

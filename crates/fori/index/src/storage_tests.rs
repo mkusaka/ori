@@ -254,6 +254,38 @@ fn two_word_image() -> Result<Image<Sha1>> {
 }
 
 #[test]
+fn long_names_keep_stage_and_persistent_flags_but_not_monitor_state() -> Result<()> {
+    use fori_core::Reason;
+
+    let image = entries(3, &[(b"file", 0)])?;
+    let mut row = image.cursor().advance()?.ok_or_else(bad)?;
+    let name = vec![b'x'; 4096];
+    row.flags = Flags { assume_valid: true, skip_worktree: true, intent_to_add: true, fsmonitor_valid: true };
+    row.stage = 2;
+    for version in [3u32, 4] {
+        for (len, bits) in [(4094, 0xeffeu16), (4095, 0xefff), (4096, 0xefff)] {
+            row.path = &name[..len];
+            let mut bytes = b"DIRC".to_vec();
+            bytes.extend_from_slice(&version.to_be_bytes());
+            bytes.extend_from_slice(&1u32.to_be_bytes());
+            encode::entry(&mut bytes, row, version == 4, b"")?;
+            encode::finish::<Sha1>(&mut bytes, 0, true)?;
+            let at = 12 + 40 + Sha1::LEN;
+            assert_eq!(&bytes[at..at + 2], &bits.to_be_bytes());
+            assert_eq!(&bytes[at + 2..at + 4], &[0x60, 0]);
+            let index = Index::<Sha1>::parse(bytes.clone())?;
+            let actual = index.cursor().advance()?.ok_or_else(bad)?;
+            assert_eq!(actual.path, row.path);
+            assert_eq!(actual.stage, 2);
+            assert_eq!(actual.flags, Flags { fsmonitor_valid: false, ..row.flags });
+            bytes[at + 3] |= 1;
+            assert!(matches!(Index::<Sha1>::parse(bytes), Err(e) if matches!(e.reason(), Reason::Unsupported(_))));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn split_output_promotes_version_two_only_for_extended_rows() -> Result<()> {
     let image = entries(3, &[(b"file", 0)])?;
     let mut row = image.cursor().advance()?.ok_or_else(bad)?;

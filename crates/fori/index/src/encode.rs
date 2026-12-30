@@ -28,11 +28,7 @@ pub(super) fn entry_at<H: HashKind>(
         out.extend_from_slice(&n.to_be_bytes());
     }
     out.extend_from_slice(e.id.as_bytes());
-    let extra = (u16::from(e.flags.skip_worktree) << 14) | (u16::from(e.flags.intent_to_add) << 13);
-    let flags = (u16::from(e.flags.assume_valid) << 15)
-        | (u16::from(extra != 0) << 14)
-        | (u16::from(e.stage) << 12)
-        | (e.path.len().min(4095) as u16);
+    let (flags, extra) = e.flags.encode(e.stage, e.path.len());
     out.extend_from_slice(&flags.to_be_bytes());
     if extra != 0 {
         out.extend_from_slice(&extra.to_be_bytes());

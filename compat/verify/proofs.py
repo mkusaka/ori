@@ -96,6 +96,7 @@ INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
+INDEX_FLAGS = "crates/fori/index/src/flags.rs"
 INDEX_TALLY = "crates/fori/index/src/split/tally.rs"
 INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
@@ -916,6 +917,24 @@ PROOFS = [
         ("increment", INDEX_TALLY, "if addition { added.checked_add", "if !addition { added.checked_add", "postcondition not satisfied"),
         ("increment", INDEX_TALLY, "else { added };", "else { count };", "postcondition not satisfied"),
         ("increment", INDEX_TALLY, "Some((count, added))", "Some((added, count))", "postcondition not satisfied"),
+    ]),
+    ("F41", "verus", "compat/verify/fori_flags.rs", set(), [
+        ("encode", INDEX_FLAGS, "self.skip_worktree as u16", "self.fsmonitor_valid as u16", "requires not satisfied"),
+        ("encode", INDEX_FLAGS, "self.intent_to_add as u16", "self.skip_worktree as u16", "requires not satisfied"),
+        ("encode", INDEX_FLAGS, "self.assume_valid as u16", "self.fsmonitor_valid as u16", "requires not satisfied"),
+        ("encode", INDEX_FLAGS, "let name = len.min(4095)", "let name = len.min(4094)", "postcondition not satisfied"),
+        ("encode", INDEX_FLAGS, "let name = len.min(4095)", "let name = len.min(4096)", "assertion failed"),
+        ("encode", INDEX_FLAGS, "let bits = ((self.assume_valid as u16) << 15) | (((extra != 0)", "let bits = ((self.assume_valid as u16) << 15) | (((extra == 0)", "requires not satisfied"),
+        ("encode", INDEX_FLAGS, "<< 12) | name;\n        #[cfg", "<< 11) | name;\n        #[cfg", "requires not satisfied"),
+        ("encode", INDEX_FLAGS, "(bits, extra)\n    }", "(bits, 0)\n    }", "postcondition not satisfied"),
+        ("decode", INDEX_FLAGS, "assume_valid: bits & 0x8000", "assume_valid: bits & 0x4000", "postcondition not satisfied"),
+        ("decode", INDEX_FLAGS, "skip_worktree: extra & 0x4000", "skip_worktree: extra & 0x2000", "postcondition not satisfied"),
+        ("decode", INDEX_FLAGS, "intent_to_add: extra & 0x2000", "intent_to_add: bits & 0x2000", "postcondition not satisfied"),
+        ("decode", INDEX_FLAGS, "fsmonitor_valid: valid", "fsmonitor_valid: true", "postcondition not satisfied"),
+        ("extended", INDEX_FLAGS, "    bits & 0x4000 != 0\n}", "    bits & 0x8000 != 0\n}", "postcondition not satisfied"),
+        ("supported", INDEX_FLAGS, "extra & !0x6000 == 0", "extra & !0x6001 == 0", "postcondition not satisfied"),
+        ("supported", INDEX_FLAGS, "extra & !0x6000 == 0", "extra & !0x4000 == 0", "postcondition not satisfied"),
+        ("expected", INDEX_FLAGS, "    (bits & 4095) as usize", "    (bits & 8191) as usize", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
