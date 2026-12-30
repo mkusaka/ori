@@ -3766,6 +3766,75 @@ def clone_resets(r, flags):
     get('fsck', '--strict')
 
 
+def clone_cluster(r, mode):
+    refs = clone_source(r)
+    r.setup('branch', 'release=next')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    source = r.cwd.as_uri()
+    dst = '../cluster'
+    if mode == 'attached':
+        yield step('clone', '-vqncbatch.item=a=b', source, '-qobrelease', dst, '-qnbrelease=next',
+                   '-qj0x2', '-qugit-upload-pack')
+    elif mode == 'separate':
+        yield step('clone', source, '-nqcbatch.item=a=b', '-vqo', 'brelease', '-nqb', 'release=next',
+                   '-qj', '1k', '-qu', 'git-upload-pack', dst)
+    elif mode == 'shared':
+        yield step('clone', '--no-local', '-snlq', '.', dst)
+        assert (r.base/'cluster/.git/objects/info/alternates').read_bytes() == bytes(r.root) + b'/./.git/objects\n'
+    elif mode == 'link':
+        yield step('clone', '-nqls', '--no-shared', '--no-hardlinks', '--no-no-hardlinks',
+                   '--no-no-checkout', '.', dst)
+        oid = r.setup('rev-parse', 'HEAD').strip().decode()
+        obj = '.git/objects/' + oid[:2] + '/' + oid[2:]
+        assert (r.base/'cluster'/obj).samefile(r.root/obj)
+    elif mode == 'ssh':
+        script = r.write('../ssh', b'''#!/bin/sh
+printf '%s\\n' "$1" >../family
+exec git-upload-pack .
+''')
+        script.chmod(0o755)
+        r.env.update(GIT_SSH='../ssh', GIT_SSH_VARIANT='ssh', GIT_TEST_PROTOCOL_VERSION='0')
+        yield step('clone', '-q4vn6q', 'fixture:source', dst)
+        assert (r.base/'family').read_bytes() == b'-6\n'
+    elif mode == 'stop':
+        dst = '-qnbmain'
+        yield step('clone', '-qj-1', '--', source, dst)
+    elif mode == 'bare':
+        dst = '../cluster/.git'
+        yield step('clone', '-q', '--naked', source, dst)
+    elif mode == 'storage':
+        other = 'files' if refs == 'reftable' else 'reftable'
+        yield step('clone', '-q', '--ref-format=' + other, '--no-ref-storage-format',
+                   '--object-storage-format=unused', '--no-object-storage-format', source, dst)
+    elif mode == 'replace':
+        yield step('clone', '-q', '--ref-storage-format=unused', '--ref-format=' + refs,
+                   '--object-storage-format=unused', '--object-storage-format=files', source, dst)
+    else:
+        raise AssertionError(mode)
+
+    def get(*args):
+        return r.setup('-C', dst, *args).strip()
+    assert get('rev-parse', '--show-ref-format') == refs.encode()
+    assert get('rev-parse', '--is-bare-repository') == (b'true' if mode == 'bare' else b'false')
+    branch = mode in ('attached', 'separate')
+    if branch:
+        assert get('config', 'batch.item') == b'a=b'
+        assert get('config', 'branch.release=next.remote') == b'brelease'
+    assert get('rev-parse', 'HEAD') == r.setup('rev-parse', 'release=next' if branch else 'HEAD').strip()
+    if mode != 'bare':
+        assert (r.cwd/dst/'a').exists() == (mode not in ('attached', 'separate', 'shared', 'ssh'))
+    get('fsck', '--strict')
+
+
+def clone_usage(r, *flags):
+    clone_source(r)
+    ssh_script(r)
+    r.env['REQUEST_LOG'] = str(r.base/'contacted')
+    yield step('clone', 'fixture:' + str(r.root), '../unstarted', *flags)
+    assert not (r.base/'unstarted').exists()
+    assert not (r.base/'contacted').exists()
+
+
 def clone_attached(r):
     clone_source(r)
     r.setup('branch', 'release=next')
@@ -8199,6 +8268,27 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.reset-seed': lambda r: clone_resets(r, ['--bundle-uri=missing', '--no-bundle-uri', '--server-option=test', '--no-server-option']),
          'clone.reset-service': lambda r: clone_resets(r, ['--upload-pack=unused', '--no-upload-pack', '--jobs=2', '--no-jobs']),
          'clone.reset-config': clone_reset_config,
+         'clone.cluster-attached': lambda r: clone_cluster(r, 'attached'),
+         'clone.cluster-separate': lambda r: clone_cluster(r, 'separate'),
+         'clone.cluster-shared': lambda r: clone_cluster(r, 'shared'),
+         'clone.cluster-link': lambda r: clone_cluster(r, 'link'),
+         'clone.cluster-ssh': lambda r: clone_cluster(r, 'ssh'),
+         'clone.cluster-stop': lambda r: clone_cluster(r, 'stop'),
+         'clone.cluster-bare': lambda r: clone_cluster(r, 'bare'),
+         'clone.cluster-storage': lambda r: clone_cluster(r, 'storage'),
+         'clone.cluster-replace': lambda r: clone_cluster(r, 'replace'),
+         'clone.cluster-reset': lambda r: clone_resets(r, ['--naked', '--no-naked', '--ref-format=unused', '--no-ref-format']),
+         'clone.usage-value': lambda r: clone_usage(r, '--bare=1'),
+         'clone.usage-reset': lambda r: clone_usage(r, '--no-filter=ignored'),
+         'clone.usage-missing': lambda r: clone_usage(r, '--branch'),
+         'clone.usage-switch': lambda r: clone_usage(r, '-nqo'),
+         'clone.usage-unknown': lambda r: clone_usage(r, '-nqz'),
+         'clone.usage-negative': lambda r: clone_usage(r, '--no-ipv4'),
+         'clone.usage-jobs': lambda r: clone_usage(r, '-qj08'),
+         'clone.usage-overflow': lambda r: clone_usage(r, '--jobs=2147483648'),
+         'clone.usage-scaled': lambda r: clone_usage(r, '--jobs=2g'),
+         'clone.usage-empty': lambda r: clone_usage(r, '--jobs='),
+         'clone.usage-storage': lambda r: clone_usage(r, '--ref-format=files', '--ref-storage-format=invalid'),
          'clone.attached': clone_attached,
          'clone.hardlinks': clone_hardlinks,
          'clone.replace-depth': clone_depth_replace,

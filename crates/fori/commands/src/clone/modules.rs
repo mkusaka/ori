@@ -391,13 +391,6 @@ pub(super) fn populate<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
-pub(super) fn jobs(raw: &[u8]) -> Result<usize> {
-    std::str::from_utf8(raw)
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .ok_or_else(|| Error::invalid("invalid number of clone jobs"))
-}
-
 struct Job<'a, H: HashKind> {
     shallow: bool,
     config: Config,
