@@ -2,7 +2,7 @@
 -S --staged|restore index entries
 -W --worktree|restore working files
 -p --patch|select individual hunks
---pathspec-from-file=<file>|read pathspecs from a file or stdin
+--pathspec-from-file=<file> --pathspec-fr=<file>|read paths from a file or stdin; clear with an empty filename
 --pathspec-file-nul --no-pathspec-file-nul|use NUL or line separators for pathspec input
 -2 --ours -3 --theirs|choose a side of an unmerged entry
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation

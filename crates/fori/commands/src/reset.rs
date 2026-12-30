@@ -50,14 +50,9 @@ fn report_ref(name: &str, error: &Error) {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut options = args.iter().take_while(|arg| *arg != "--");
-    let patch = options.clone().any(|arg| match arg.as_bytes() {
-        b"--patch" => true,
-        [b'-', short @ ..] => short.iter().find(|&&c| !matches!(c, b'q' | b'N')) == Some(&b'p'),
-        _ => false,
-    });
-    if patch && !options.any(|arg| path_input(arg).is_some() && arg != "--no-pathspec-file-nul") {
-        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Reset, args);
+    use crate::restore::patch::{self, Target};
+    if let Some(end) = patch::requested(Target::Reset, args) {
+        return patch::run(ctx, Target::Reset, args, end);
     }
     crate::add::patch::check_standalone(args)?;
     match ctx.repo.layout.format {
@@ -66,13 +61,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-pub(super) fn path_input(arg: &OsString) -> Option<&[u8]> {
-    let flag = arg.as_bytes().strip_prefix(b"--")?;
+pub(super) fn path_input(arg: &[u8]) -> Option<&[u8]> {
+    let flag = arg.strip_prefix(b"--")?;
     flag.strip_prefix(b"no-").unwrap_or(flag).starts_with(b"pathspec").then_some(flag)
 }
 
 pub(super) fn has_path_file(args: &[OsString]) -> bool {
-    args.iter().take_while(|arg| *arg != "--").any(|arg| path_input(arg).is_some())
+    args.iter().take_while(|arg| *arg != "--").any(|arg| path_input(arg.as_bytes()).is_some())
+}
+
+const FROM_FILE: &[u8] = b"pathspec-from-file";
+const FILE_NUL: &[u8] = b"pathspec-file-nul";
+
+pub(super) fn takes_path_filename(arg: &[u8]) -> bool {
+    path_input(arg).is_some_and(|name| FROM_FILE.starts_with(name) && !FILE_NUL.starts_with(name))
 }
 
 #[derive(Default)]
@@ -86,28 +88,27 @@ impl<'a> PathInput<'a> {
         &mut self,
         ctx: &Context<'_>,
         flag: &'a [u8],
-        args: &mut std::slice::Iter<'a, OsString>,
+        next: impl FnOnce() -> Option<&'a [u8]>,
     ) -> Result<Option<ExitStatus>> {
-        let names: &[&[u8]] = &[b"pathspec-from-file", b"pathspec-file-nul"];
-        let Some((name, positive)) = crate::options::long_option(flag, names)? else {
+        let Some((name, positive)) = crate::options::long_option(flag, &[FROM_FILE, FILE_NUL])? else {
             return Ok(Some(ExitStatus::Usage));
         };
         let mut parts = flag.splitn(2, |&b| b == b'=');
         let spelling = parts.next().unwrap_or_default();
         self.restricted |= spelling.strip_prefix(b"no-").unwrap_or(spelling) != name;
         let attached = parts.next();
-        if name == b"pathspec-file-nul" || !positive {
+        if name == FILE_NUL || !positive {
             if attached.is_some() {
                 return crate::options::no_value(name, positive).map(Some);
             }
-            if name == b"pathspec-file-nul" {
+            if name == FILE_NUL {
                 self.file.nul = positive;
             } else {
                 // Negating an OPTION_FILENAME leaves a previous source in force.
                 self.restricted = true;
             }
         } else {
-            let Some(value) = attached.or_else(|| args.next().map(|arg| arg.as_bytes())) else {
+            let Some(value) = attached.or_else(next) else {
                 eprintln!("error: option `pathspec-from-file' requires a value");
                 return Ok(Some(ExitStatus::Usage));
             };
@@ -115,6 +116,17 @@ impl<'a> PathInput<'a> {
             self.file.source(ctx, value)?;
         }
         Ok(None)
+    }
+
+    pub(super) fn check_patch(self, ctx: &Context<'_>, paths: &[OsString], reset: bool) -> Result<()> {
+        // Checkout diagnoses explicit paths first. Reset diagnoses --patch first.
+        // Either conflict rejects an active list without consuming answers on stdin.
+        let conflict = (reset || paths.is_empty()).then_some("--patch");
+        self.file.read(ctx, paths, conflict)?;
+        if self.restricted && paths.is_empty() {
+            return Err(Error::unsupported("unbounded interactive selection without a pathspec source"));
+        }
+        Ok(())
     }
 }
 
@@ -142,8 +154,7 @@ pub(super) fn patch_option(flag: &[u8]) -> Result<bool> {
         | b"--refresh"
         | b"--no-refresh"
         | b"--recurse-submodules"
-        | b"--no-recurse-submodules"
-        | b"--no-pathspec-file-nul" => Ok(true),
+        | b"--no-recurse-submodules" => Ok(true),
         _ => Ok(false),
     }
 }
@@ -287,7 +298,6 @@ fn checked<H: HashKind>(
 ) -> Result<ExitStatus> {
     // Consume detached filenames before reordering, even if they look like flags.
     let mut input = PathInput::default();
-    let mut patch = false;
     let mut filtered = Vec::new();
     let args = if has_path_file(args) {
         let mut iter = args.iter();
@@ -296,10 +306,8 @@ fn checked<H: HashKind>(
                 filtered.push(arg.clone());
                 filtered.extend(iter.cloned());
                 break;
-            } else if matches!(arg.as_bytes(), b"--patch" | b"-p") {
-                patch = true;
-            } else if let Some(flag) = path_input(arg) {
-                if let Some(status) = input.option(ctx, flag, &mut iter)? {
+            } else if let Some(flag) = path_input(arg.as_bytes()) {
+                if let Some(status) = input.option(ctx, flag, || iter.next().map(|a| a.as_bytes()))? {
                     return Ok(status);
                 }
             } else {
@@ -329,10 +337,7 @@ fn checked<H: HashKind>(
     if opts.kind == Kind::Mixed && ctx.repo.layout.worktree.is_none() && ctx.repo.config.boolean("core.bare", true)? {
         return Err(Error::invalid("mixed reset is not allowed in a bare repository"));
     }
-    let list = input.file.read(ctx, opts.paths, patch.then_some("--patch"))?;
-    if patch {
-        return Err(Error::refused("reset --patch with --no-pathspec-file-nul"));
-    }
+    let list = input.file.read(ctx, opts.paths, None)?;
     if let Some(paths) = &list {
         opts.paths = paths;
     }

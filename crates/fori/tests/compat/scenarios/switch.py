@@ -4554,6 +4554,72 @@ def stash_exchange(r):
     yield step('stash', 'list')
 
 
+def patch_list_options(r, cmd, case):
+    option = '--pathspec-from-file'
+    missing = option + '=:(optional)absent'
+    active = option + '=list'
+    names = ('a', 'b', '-p', '--', missing)
+    for name in names:
+        os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for name in names:
+        os.utime(r.write(name, b'staged\n'), (1577880010,) * 2)
+    r.setup('add', '.')
+    original = {name: r.write(name, b'local edits\n').stat() for name in names}
+    r.write('list', b'b\n')
+    r.write(':(optional)absent', b'b\n')
+    args = {
+        'missing': [missing, '-p'],
+        'detached': ['-p', option, ':(optional)absent'],
+        'clear': [active, option + '=', '--patch'],
+        'empty': [option, '', '-p'],
+        'negated': ['--no-pathspec-from-file', '-p'],
+        'nul': ['-p', '--pathspec-file-nul', '--no-pathspec-fi'],
+        'late': ['-p', 'a', missing],
+        'context': ['-U', '1', missing, '-p'],
+        'cluster': [missing, '-pU1'],
+        'flag-value': [option, '-p', option + '=', '-p'],
+        'separator-value': ['-p', '--pathspec-fr', '--', option + '='],
+        'literal': ['-p', missing],
+        'literal-separator': [missing, '-p'],
+        'literal-flag': [missing, '-p'],
+        'previous': [active, missing, '-p'],
+        'retained': [active, '--no-pathspec-from-file', '-p'],
+        'stdin': ['-p', option + '=-'],
+        'active': ['-p', option + '=:(optional)list'],
+        'orphan-nul': [missing, '--pathspec-file-nul', '-p'],
+        'staged': [missing, '-Sp'],
+        'both': ['-SWp', missing],
+        'source': ['--source', 'HEAD', '--pathspec-fr=:(optional)absent', '-p'],
+        'quiet': ['-qp', missing],
+        'intent': [missing, '-Np'],
+        'tree': ['HEAD', missing, '-p'],
+    }[case]
+    name = {'literal': missing, 'literal-separator': '--', 'literal-flag': '-p'}.get(case, 'a')
+    if case not in ('late', 'active'):
+        args.extend(['--', name])
+    index = r.root/'.git/index'
+    before = index.read_bytes()
+    head = r.setup('reflog', '--format=%H', 'HEAD')
+    yield step(cmd, *args, data=b'y\n' * len(names))
+    assert r.setup('reflog', '--format=%H', 'HEAD') == head
+    assert not (r.root/'.git/index.lock').exists() and not (r.root/'.git/ORIG_HEAD').exists()
+    rejected = case in ('previous', 'retained', 'stdin', 'active', 'orphan-nul')
+    if rejected:
+        assert index.read_bytes() == before
+    for path, stat in original.items():
+        selected = path == name and not rejected
+        # Divergent combined changes fall back to the worktree, not the index.
+        unstaged = selected and (cmd == 'reset' or case == 'staged')
+        assert r.setup('show', ':' + path) == (b'base\n' if unstaged else b'staged\n')
+        file = r.root/path
+        if not selected or cmd == 'reset' or case == 'staged':
+            assert os.path.samestat(stat, file.stat()) and file.read_bytes() == b'local edits\n'
+        else:
+            assert file.read_bytes() == (b'base\n' if case in ('both', 'source', 'tree') else b'staged\n')
+
+
 def reset_patch_options(case):
     def scenario(r):
         names = ('a', 'b', '-U1', '-p', '--', '--hard', '--soft', '--mixed', '--keep', '--merge',
@@ -7029,6 +7095,13 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'commit.verify-order': commit_verify,
          'commit.home-program': commit_program,
          'stash.exchange': stash_exchange, 'reset.patch-source': reset_patch_source,
+         **{f'{cmd}.patch-list-{case}': lambda r, cmd=cmd, case=case: patch_list_options(r, cmd, case)
+            for cmd in ('checkout', 'restore', 'reset')
+            for case in ('missing', 'detached', 'clear', 'empty', 'negated', 'nul', 'late', 'context', 'cluster',
+                         'flag-value', 'separator-value', 'literal', 'literal-separator', 'literal-flag', 'previous',
+                         'retained', 'stdin', 'active', 'orphan-nul') + {
+                             'checkout': ('tree',), 'restore': ('staged', 'both', 'source'),
+                             'reset': ('quiet', 'intent', 'tree')}[cmd]},
          'reset.patch-options-ambiguous': reset_patch_ambiguous,
          **{f'reset.patch-options-{case}': reset_patch_options(case)
             for case in ('late', 'between', 'repeat', 'context', 'before', 'cluster', 'quiet', 'intent', 'controls',

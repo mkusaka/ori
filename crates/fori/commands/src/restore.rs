@@ -107,13 +107,12 @@ pub(super) fn overlay_option(arg: &[u8]) -> Option<bool> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if crate::reset::has_path_file(args) {
-        return parse(ctx, args, None, false);
+    if let Some(end) = patch::requested(patch::Target::Restore, args) {
+        return patch::run(ctx, patch::Target::Restore, args, end);
     }
-    if patch::requested(args) {
-        return patch::run(ctx, patch::Target::Restore, args);
+    if !crate::reset::has_path_file(args) {
+        crate::add::patch::check_standalone(args)?;
     }
-    crate::add::patch::check_standalone(args)?;
     parse(ctx, args, None, false)
 }
 
@@ -157,12 +156,11 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 opts.paths.extend(args.cloned());
                 break;
             }
-            _ if let Some(flag) = crate::reset::path_input(arg) => {
-                if let Some(status) = input.option(ctx, flag, &mut args)? {
+            raw if let Some(flag) = crate::reset::path_input(raw) => {
+                if let Some(status) = input.option(ctx, flag, || args.next().map(|a| a.as_bytes()))? {
                     return Ok(status);
                 }
             }
-            b"-p" | b"--patch" => incompatible = Some("--patch"),
             flag if checkout && let Some(option) = crate::switch::detach_option(flag) => incompatible = Some(option),
             b"--worktree" | b"-W" if !checkout => opts.work = true,
             flag if let Some(overlay) = overlay_option(flag) => opts.overlay = overlay,

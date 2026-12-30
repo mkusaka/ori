@@ -2,6 +2,7 @@
 import errno
 import os
 import stat
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -28,6 +29,7 @@ def path_inputs(base, trace, kind):
            'checkout-list': 'checkout --pathspec-file-nul --pathspec-from-file=-',
            'patch': 'checkout -p -- one two', 'patch-unlock': 'restore -p --source=HEAD -- one two',
            'patch-options': 'checkout -p one -U1 two',
+           'patch-list': 'checkout --pathspec-fr -- -p --pathspec-from-file= -- one two',
            'patch-manual': 'checkout -p one --no-auto-advance two',
            'patch-binary': 'restore -p -- one picture two',
            'patch-names': ['checkout', '-p', '--', *names],
@@ -38,7 +40,7 @@ def path_inputs(base, trace, kind):
     writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
-               'patch-binary': b'y\ny\n', 'patch-names': b'y\ny\n',
+               'patch-binary': b'y\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n',
                'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
     if kind == 'delete':
@@ -90,7 +92,7 @@ def path_inputs(base, trace, kind):
     if kind != 'delete':
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', names[0]), ('close', names[1])])
-    if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names'):
+    if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names', 'patch-list'):
         # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('write', 'close'))
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -590,6 +592,41 @@ def binary_patch_inputs(base, trace):
                     check(not two.exists(), case)
             check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
             r.git('fsck --strict')
+
+
+def patch_list_preflight(base, trace, table):
+    r = Repo(base, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    names = ('one', 'two', '-p', '--')
+    for name in names:
+        (r.root/name).write_bytes(b'staged\n')
+    r.git(['add', '--', *names])
+    stats = {}
+    for name in names:
+        path = r.root/name
+        path.write_bytes(b'unsaved edits\n')
+        stats[path] = path.stat()
+    index = r.dot/'index'
+    before = index.read_bytes(), r.oid(), r.git('reflog --format=%H HEAD')
+    answers = r.root/'answers'
+    answers.write_bytes(b'y\n' * len(names))
+    source = '--pathspec-from-file=-'
+    missing = '--pathspec-from-file=:(optional)absent'
+    for cmd in ('checkout', 'restore', 'reset'):
+        for args in ([source, missing, '-p'], ['-p', source, '--no-pathspec-fr', '--', 'one'],
+                     ['--pathspec-fr', '--', '-p'], ['--pathspec-from-file', '-p', '--patch'],
+                     ['-p', missing], ['-p', source, '--pathspec-fr='],
+                     ['-p', '--pathspec-file-nul', missing, '--', 'two']):
+            with answers.open('rb') as stream:
+                p = subprocess.run(argv(FORI, [cmd, *args]), cwd=r.root, env=r.env, stdin=stream,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+                check(stream.tell() == 0, (cmd, args, 'consumed patch answers'))
+            check(p.returncode == 128 and p.stderr and not p.stdout, (cmd, args, p))
+            check(before == (index.read_bytes(), r.oid(), r.git('reflog --format=%H HEAD')), args)
+            for path, original in stats.items():
+                check(os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved edits\n', path)
+            check(not list(r.dot.glob('.fori-stage-*')), args)
+            writers.check_locks(r)
+    r.git('fsck --strict')
 
 
 def reset_patch_inputs(base, trace, table, manual=False):
@@ -2778,6 +2815,7 @@ if __name__ == '__main__':
             optional_list_preflight(root/f'optional-list-{table}', trace, table)
         path_list_preflight(root/'path-list-preflight', trace)
         for table in (False, True):
+            patch_list_preflight(root/f'patch-list-{table}', trace, table)
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
             reset_patch_inputs(root/f'reset-manual-{table}', trace, table, manual=True)
         intent_patch_guards(root/'intent-guards', trace)
@@ -2800,7 +2838,7 @@ if __name__ == '__main__':
         overlay_preflight(root/'overlay-preflight', trace)
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
                      'restore-optional', 'checkout-optional',
-                     'overlay-work', 'overlay-both', 'patch-unlock', 'patch-options', 'patch-manual', 'patch-binary',
+                     'overlay-work', 'overlay-both', 'patch-unlock', 'patch-options', 'patch-list', 'patch-manual', 'patch-binary',
                      'patch-names'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')

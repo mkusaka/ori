@@ -267,27 +267,50 @@ pub(crate) enum Target {
     RestoreBoth,
 }
 
-pub(crate) fn requested(args: &[OsString]) -> bool {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
+// Find the real separator as well as the request: a detached filename can
+// itself be `-p` or `--`, even when a later option clears that filename.
+pub(crate) fn requested(target: Target, args: &[OsString]) -> Option<usize> {
+    let mut words = args.iter().enumerate();
+    let mut patch = false;
+    while let Some((i, arg)) = words.next() {
         match arg.as_bytes() {
-            b"--" => break,
-            b"--patch" => return true,
-            b"--source" | b"-s" => {
-                args.next();
+            b"--" => return patch.then_some(i),
+            b"--patch" => patch = true,
+            b"--source" if target == Target::Restore => {
+                words.next();
             }
-            [b'-', short @ ..] if short.iter().find(|&&c| !matches!(c, b'S' | b'W')) == Some(&b'p') => return true,
+            b"--unified" | b"--inter-hunk-context" => {
+                words.next();
+            }
+            name if crate::reset::takes_path_filename(name) => {
+                words.next();
+            }
+            [b'-', short @ ..] => {
+                for (j, &c) in short.iter().enumerate() {
+                    match c {
+                        b'p' => patch = true,
+                        b'q' | b'N' if target == Target::Reset => (),
+                        b'S' | b'W' if target == Target::Restore => (),
+                        _ => {
+                            if j + 1 == short.len() && (c == b'U' || (c == b's' && target == Target::Restore)) {
+                                words.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             _ => (),
         }
     }
-    false
+    patch.then_some(args.len())
 }
 
-pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> Result<ExitStatus> {
+pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString], end: usize) -> Result<ExitStatus> {
     use crate::options::{Argument, Flags};
 
     let mut unified = crate::add::patch::configured(ctx)?;
-    let mut positional = None;
+    let mut input = crate::reset::PathInput::default();
     let mut overlay = false;
     let mut manual = false;
     let mut source = None;
@@ -298,7 +321,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
     let mut context = -1;
     let mut inter_hunk = -1;
     // Only the separator ends option parsing. A late option must never select a same-named file.
-    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let (before, literal) = args.split_at(end);
     let mut flags = Flags::with_dash_operand(before);
     let mut patch = false;
@@ -312,6 +334,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
         };
         match flag {
             b"p" | b"--patch" => patch = true,
+            raw if let Some(name) = crate::reset::path_input(raw) => {
+                if let Some(status) = input.option(ctx, name, || flags.value())? {
+                    return Ok(status);
+                }
+            }
             flag if target != Target::Restore
                 && let Some(advance) = crate::reset::auto_advance(flag) =>
             {
@@ -371,19 +398,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
     if target == Target::Checkout && !literal.is_empty() && operands.len() > 1 {
         return Err(Error::invalid(format!("only one reference expected, {} given.", operands.len())));
     }
-    let paths = if target == Target::Checkout && !operands.is_empty() {
-        operands.extend_from_slice(literal);
-        positional = operands.first();
-        &operands[1..]
-    } else {
-        // Reset disambiguates its revision with the separator still present.
-        operands.extend_from_slice(if target == Target::Reset {
-            literal
-        } else {
-            literal.get(1..).unwrap_or_default()
-        });
-        &operands
-    };
+    // Checkout and reset need the separator for revision disambiguation.
+    operands.extend_from_slice(if target == Target::Restore { literal.get(1..).unwrap_or_default() } else { literal });
     if overlay {
         return Err(Error::invalid("options '-p' and '--overlay' cannot be used together"));
     }
@@ -393,22 +409,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
         _ => target,
     };
     match ctx.repo.layout.format {
-        Format::Sha1 => parse::<Sha1>(ctx, target, positional, paths, unified, source, manual),
-        Format::Sha256 => parse::<Sha256>(ctx, target, positional, paths, unified, source, manual),
+        Format::Sha1 => parse::<Sha1>(ctx, target, input, &operands, unified, source, manual),
+        Format::Sha256 => parse::<Sha256>(ctx, target, input, &operands, unified, source, manual),
     }
 }
 
 fn parse<'a, H: HashKind>(
     ctx: &mut Context<'_>,
     target: Target,
-    positional: Option<&'a OsString>,
-    paths: &[OsString],
+    input: crate::reset::PathInput<'_>,
+    paths: &'a [OsString],
     unified: Unified<'_>,
     mut source: Option<&'a [u8]>,
     manual: bool,
 ) -> Result<ExitStatus> {
     let mut paths = paths;
-    let mut by_path = Vec::new();
     let mut tree = None;
     if target == Target::Reset {
         let (name, selected) = crate::reset::operands::<H>(ctx, paths)?;
@@ -424,24 +439,23 @@ fn parse<'a, H: HashKind>(
                     .0,
             );
         }
-    } else if let Some(value) = positional {
+    } else if target == Target::Checkout && paths.first().is_some_and(|arg| arg == "--") {
+        paths = &paths[1..];
+    } else if target == Target::Checkout
+        && let Some((value, rest)) = paths.split_first()
+    {
         // Before `--`, checkout tries the previous branch before falling back to a literal dash.
         let name = if value == "-" { b"@{-1}".as_slice() } else { value.as_bytes() };
-        let explicit = paths.first().is_some_and(|s| s == "--");
+        let explicit = rest.first().is_some_and(|s| s == "--");
         if explicit || name.windows(3).any(|w| w == b"...") || revision::resolve::<H>(ctx, name).is_ok() {
             if !explicit && ctx.cwd.join(std::ffi::OsStr::from_bytes(name)).symlink_metadata().is_ok() {
                 return Err(Error::unsupported("ambiguous interactive path and revision"));
             }
             source = Some(name);
-            if explicit {
-                paths = paths.get(1..).unwrap_or_default();
-            }
-        } else {
-            by_path.push(value.clone());
-            by_path.extend_from_slice(paths);
-            paths = &by_path;
+            paths = if explicit { &rest[1..] } else { rest };
         }
     }
+    input.check_patch(ctx, paths, target == Target::Reset)?;
     if let Some(name) = source {
         let id = if name.windows(3).any(|w| w == b"...") {
             crate::switch::checkout_base::<H>(ctx, name)?

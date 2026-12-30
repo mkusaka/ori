@@ -84,13 +84,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    use crate::restore::patch::{self, Target};
+    if let Some(end) = patch::requested(Target::Checkout, args) {
+        return patch::run(ctx, Target::Checkout, args, end);
+    }
     // A file supplies path operands even without `--`. Never reinterpret
     // decoded records or an empty list as a request to switch branches.
     if crate::reset::has_path_file(args) {
         return crate::restore::checkout_selected(ctx, args, &[], true);
-    }
-    if crate::restore::patch::requested(args) {
-        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, args);
     }
     crate::add::patch::check_standalone(args)?;
     if let Some(pos) = args.iter().position(|arg| arg == "--") {
