@@ -940,6 +940,33 @@ fn raw_offsets_follow_reencoded_prefixes_relative_to_the_appended_index() -> Res
 }
 
 #[test]
+fn offset_records_count_across_pieces_and_reject_partial_pairs() -> Result<()> {
+    use super::offsets::Blocks;
+
+    let mut blocks = Blocks::new(7, 2);
+    assert_eq!(blocks.run(0, 1, 12)?, (1, true));
+    assert_eq!(blocks.run(1, 6, usize::MAX)?, (3, false));
+    assert_eq!(blocks.run(4, 3, 0x12345678)?, (3, true));
+    let mut out = vec![0xff];
+    blocks.write(&mut out)?;
+    assert_eq!(&out[..5], b"\xffIEOT");
+    assert_eq!(&out[5..], [20u32, 1, 12, 4, 0x12345678, 3].map(u32::to_be_bytes).as_flattened());
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut oversized = Blocks::new(1usize << 33, 2);
+        assert!(oversized.run(0, 1, 12).is_err());
+        let mut invalid = Blocks::new(2, 2);
+        assert!(invalid.run(0, 1, 1usize << 32).is_err());
+        let mut prefix = vec![0xff];
+        oversized.write(&mut prefix)?;
+        invalid.write(&mut prefix)?;
+        assert_eq!(prefix, [0xff]);
+    }
+    Ok(())
+}
+
+#[test]
 fn shifted_v4_blocks_rewrite_old_and_new_boundaries() -> Result<()> {
     let rows: &[(&[u8], u8)] = &[
         (b"dir/a", 0),

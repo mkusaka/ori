@@ -1322,6 +1322,29 @@ harness verifies an arithmetic instance; production supplies the standard
 allocation, metadata collection, the choice of hash width or the entire
 layout loop and its slot list.
 
+### F50 — splice offset records and IEOT framing
+
+`compat/verify/fori_records.rs` checks the production `offsets/records.rs`
+used by `Blocks::run` and `Blocks::write` for changed and raw pieces.
+F43 supplies the run geometry. A positive request advances by at most its
+length and stops at the next output boundary. Only a restart emits a pair:
+the supplied byte offset and the row count of the **whole block**, clipped
+to the remaining entries, not the length of the piece. Both conversions
+must fit before either field is appended. A rejected pair leaves the prior
+record bytes intact. Interior offsets are not converted.
+
+The writer omits an empty table. Otherwise it appends `IEOT`, a checked
+payload size including the version word, version 1 and the unchanged record
+bytes. The proof uses F49's big-endian encoder. `append` checks any aligned
+restart with a one-row piece and an arbitrary existing prefix. `split`
+feeds the actual output to F44's reader for two blocks, with the first
+split across calls and a possibly shorter final block. The reader checks
+both supplied offsets and returns exactly the two expected row ordinals.
+
+This assumes the requested ordinals, offsets and total row count describe
+the splice. It does not verify the outer piece loop, arbitrary sequences
+of calls, allocation, EOIE hashing or publication.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
