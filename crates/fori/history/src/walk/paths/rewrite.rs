@@ -44,14 +44,14 @@ impl<H: HashKind> Paths<H> {
         &mut self,
         history: &mut History<'_, H>,
         options: &Options,
-        pos: Position,
+        row: super::WalkRow,
         choice: &super::Choice,
     ) -> Result<()> {
         let start = self.edges.len();
         let mut chain = Vec::new();
         let mut targets = HashMap::new();
         for i in choice.follow.clone() {
-            let mut p = *history.get(pos)?.parents.get(i).ok_or_else(|| Error::corrupt("invalid parent range"))?;
+            let mut p = *row.parents(history)?.get(i).ok_or_else(|| Error::corrupt("invalid parent range"))?;
             chain.clear();
             let target = loop {
                 if !self.bottoms.is_empty() && (self.irrelevant.contains(&p) || self.bottoms.contains(&p))
@@ -66,7 +66,8 @@ impl<H: HashKind> Paths<H> {
                     }
                     break self.edges.get(range.clone()).and_then(|s| s.first().copied());
                 }
-                let parent = self.choose(history, options, p)?;
+                let step = history.walk_row(p)?;
+                let parent = self.choose(history, options, step)?;
                 if parent.show || parent.follow.len() > 1 {
                     break Some(p);
                 }
@@ -74,7 +75,7 @@ impl<H: HashKind> Paths<H> {
                 if chain.len() > self.choices.len() {
                     return Err(Error::corrupt("cycle in history"));
                 }
-                let Some(&next) = history.get(p)?.parents.get(parent.follow.start) else { break None };
+                let Some(&next) = step.parents(history)?.get(parent.follow.start) else { break None };
                 p = next;
             };
             let index = match target {
@@ -97,9 +98,9 @@ impl<H: HashKind> Paths<H> {
             }
         }
         if options.first_parent {
-            self.edges.extend(history.get(pos)?.parents.iter().skip(1).copied());
+            self.edges.extend(row.parents(history)?.iter().skip(1).copied());
         }
-        self.rewritten.insert(pos, start..self.edges.len());
+        self.rewritten.insert(row.pos, start..self.edges.len());
         Ok(())
     }
 
@@ -129,9 +130,10 @@ impl<H: HashKind> Paths<H> {
                     {
                         continue;
                     }
-                    let follow = self.choose(history, options, pos)?.follow;
+                    let row = history.walk_row(pos)?;
+                    let follow = self.choose(history, options, row)?.follow;
                     let parents =
-                        history.get(pos)?.parents.get(follow).ok_or_else(|| Error::corrupt("invalid parent range"))?;
+                        row.parents(history)?.get(follow).ok_or_else(|| Error::corrupt("invalid parent range"))?;
                     stack.extend(parents.iter().rev().copied());
                 }
             }
@@ -180,11 +182,11 @@ impl<H: HashKind> Paths<H> {
             if excluded.contains(&pos) {
                 continue;
             }
-            let mut choice = self.choose(history, options, pos)?;
+            let row = history.walk_row(pos)?;
+            let mut choice = self.choose(history, options, row)?;
             parents.clear();
-            for &p in history
-                .get(pos)?
-                .parents
+            for &p in row
+                .parents(history)?
                 .get(choice.follow.clone())
                 .ok_or_else(|| Error::corrupt("invalid parent range"))?
             {

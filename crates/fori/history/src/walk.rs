@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use fori_core::{Error, HashKind, Id, Result};
 
-use crate::{History, Position};
+use crate::{History, Position, table::WalkRow};
 mod page;
 pub use page::{Need, Page};
 mod paths;
@@ -206,16 +206,16 @@ impl<'a, H: HashKind> History<'a, H> {
         }
         let mut edges = Vec::new();
         let mut packed = HashSet::new();
-        while let Some((pos, choice)) = walk.advance_row()? {
+        while let Some((row, choice)) = walk.advance_row()? {
             // First-parent limits traversal, but an excluded second parent
             // is still an edge unless path simplification removed it.
             let inspect = if options.first_parent && options.paths.is_empty() && walk.history.tree_filter.is_none() {
-                0..walk.history.get(pos)?.parents.len()
+                0..row.parent_count()
             } else {
                 choice.follow
             };
             for i in inspect {
-                let Some(&parent) = walk.history.get(pos)?.parents.get(i) else { continue };
+                let Some(&parent) = row.parents(walk.history)?.get(i) else { continue };
                 let crossing = excluded.remove(&parent);
                 if !crossing && walk.history.stops.is_none() {
                     continue;
@@ -422,10 +422,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if !self.options.rewrite_parents && self.history.stops.is_none() {
                 return Ok(false);
             }
-            for i in 0..self.history.get(pos)?.parents.len() {
-                if let Some(&parent) = self.history.get(pos)?.parents.get(i) {
-                    out.push(self.history.id(parent)?);
-                }
+            let row = self.history.walk_row(pos)?;
+            for &parent in row.parents(self.history)? {
+                out.push(self.history.id(parent)?);
             }
             return Ok(true);
         };
@@ -581,11 +580,12 @@ impl<H: HashKind> Walk<'_, '_, H> {
         for &pos in &tips {
             // Check initial path comparisons in queue order before the
             // generation heap can reorder equal-generation failures.
+            let row = self.history.walk_row(pos)?;
             if self.promisor_paths() {
-                self.paths.choose(self.history, &self.options, pos)?;
+                self.paths.choose(self.history, &self.options, row)?;
             }
             self.children.insert(pos, 0);
-            let generation = self.history.get(pos)?.generation;
+            let generation = row.generation;
             cutoff = cutoff.min(generation);
             self.pending.push((generation, pos));
         }
@@ -617,16 +617,16 @@ impl<H: HashKind> Walk<'_, '_, H> {
         while self.pending.peek().is_some_and(|&(level, _)| level >= cutoff) {
             let Some((_, pos)) = self.pending.pop() else { break };
             self.check_author(pos)?;
-            let row = self.history.get(pos)?;
+            let row = self.history.walk_row(pos)?;
             if self.options.since.is_some_and(|min| row.time < min) {
                 continue;
             }
             if self.order_selected_parents() {
-                side_parents.extend(self.history.get(pos)?.parents.iter().skip(1).copied());
+                side_parents.extend(row.parents(self.history)?.iter().skip(1).copied());
             }
-            let choice = self.paths.choose(self.history, &self.options, pos)?;
+            let choice = self.paths.choose(self.history, &self.options, row)?;
             for i in choice.follow {
-                let Some(&parent) = self.history.get(pos)?.parents.get(i) else { continue };
+                let Some(&parent) = row.parents(self.history)?.get(i) else { continue };
                 if self.discover(parent)? {
                     self.pending.push((self.history.get(parent)?.generation, parent));
                     self.children.insert(parent, 0);
@@ -656,7 +656,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
     }
 
     fn advance(&mut self) -> Result<Option<Id<H>>> {
-        self.advance_row()?.map(|(pos, _)| self.history.id(pos)).transpose()
+        self.advance_row()?.map(|(row, _)| self.history.id(row.pos)).transpose()
     }
 
     fn select(&mut self, time: u64, count: usize) -> bool {
@@ -678,7 +678,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
         true
     }
 
-    fn advance_row(&mut self) -> Result<Option<(Position, paths::Choice)>> {
+    fn advance_row(&mut self) -> Result<Option<(WalkRow, paths::Choice)>> {
         while self.options.max_count != Some(0)
             && let Some((key, _, pos)) = self.queue.pop()
         {
@@ -693,11 +693,12 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 }
                 continue;
             }
-            let time = self.history.get(pos)?.time;
+            let row = self.history.walk_row(pos)?;
+            let time = row.time;
             if self.options.since.is_some_and(|min| time < min) {
                 continue;
             }
-            let count = self.history.get(pos)?.parents.len();
+            let count = row.parent_count();
             if self.options.order != Order::Default
                 && self.children.is_empty()
                 && count > 1
@@ -717,16 +718,16 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if promisor_paths && self.paths.covered(self.history, pos)? {
                 continue;
             }
-            let choice = self.paths.choose(self.history, &self.options, pos)?;
+            let choice = self.paths.choose(self.history, &self.options, row)?;
             if promisor_paths {
                 if self.tips_only && self.history.boundary(pos)? != WalkBoundary::Follow {
                     continue;
                 }
                 if count > 1 && self.options.order != Order::Default && self.child_edges.is_none() {
-                    self.paths.cover_merge(self.history, pos, &choice)?;
+                    self.paths.cover_merge(self.history, row, &choice)?;
                 }
                 if choice.show && self.options.rewrite_parents && !self.options.sparse {
-                    self.paths.rewrite_tip(self.history, &self.options, pos, &choice)?;
+                    self.paths.rewrite_tip(self.history, &self.options, row, &choice)?;
                 }
             }
             if let Some(edges) = &mut self.child_edges {
@@ -740,7 +741,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                         choice.follow.clone()
                     };
                 let parents =
-                    self.history.get(pos)?.parents.get(range).ok_or_else(|| Error::corrupt("invalid parent range"))?;
+                    row.parents(self.history)?.get(range).ok_or_else(|| Error::corrupt("invalid parent range"))?;
                 for &parent in parents {
                     edges.links.push((pos, edges.heads.insert(parent, edges.links.len())));
                 }
@@ -754,7 +755,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 if self.tips_only {
                     break;
                 }
-                if let Some(&parent) = self.history.get(pos)?.parents.get(i) {
+                if let Some(&parent) = row.parents(self.history)?.get(i) {
                     // Git marks a parent when it visits the child, not before
                     // the walk. Equal-time tips can be emitted in either order.
                     if self.options.maximal_only {
@@ -787,7 +788,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             }
             let count = self.paths.rewritten.get(&pos).map_or(count, ExactSizeIterator::len);
             if self.select(time, count) {
-                return Ok(Some((pos, choice)));
+                return Ok(Some((row, choice)));
             }
         }
         Ok(None)

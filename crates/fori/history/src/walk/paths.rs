@@ -4,7 +4,7 @@ use std::ops::Range;
 use fori_core::{HashKind, Id, Result};
 mod trie;
 
-use super::{History, Options, Position};
+use super::{History, Options, Position, WalkRow};
 mod rewrite;
 
 #[derive(Clone)]
@@ -164,12 +164,12 @@ impl<H: HashKind> Paths<H> {
     // Generation-ordered exploration marks the ancestry of uninteresting
     // merge parents too. Stay within the graph and stop at the requested
     // generation instead of reading through a promisor boundary.
-    pub(super) fn cover_merge(&mut self, history: &mut History<'_, H>, pos: Position, choice: &Choice) -> Result<()> {
+    pub(super) fn cover_merge(&mut self, history: &mut History<'_, H>, row: WalkRow, choice: &Choice) -> Result<()> {
         if choice.simplified || !history.graph().is_some_and(crate::Graph::has_generations) {
             return Ok(());
         }
-        for i in 0..history.get(pos)?.parents.len() {
-            let Some(&p) = history.get(pos)?.parents.get(i) else { continue };
+        for i in 0..row.parent_count() {
+            let Some(&p) = row.parents(history)?.get(i) else { continue };
             if history.boundary(p)? == super::WalkBoundary::Packed {
                 let id = history.id(p)?;
                 if self.covered.insert(id) {
@@ -202,11 +202,12 @@ impl<H: HashKind> Paths<H> {
         Ok(self.covered.contains(&id))
     }
 
-    pub(super) fn choose(&mut self, history: &mut History<'_, H>, options: &Options, pos: Position) -> Result<Choice> {
+    pub(super) fn choose(&mut self, history: &mut History<'_, H>, options: &Options, row: WalkRow) -> Result<Choice> {
+        let pos = row.pos;
         if let Some(choice) = self.choices.get(&pos) {
             return Ok(choice.clone());
         }
-        let n = history.get(pos)?.parents.len();
+        let n = row.parent_count();
         let count = if options.first_parent { n.min(1) } else { n };
         let mut choice = Choice { follow: 0..count, show: true, pull: false, simplified: false };
         if options.paths.is_empty() && history.tree_filter.is_none() && history.decorated.is_none() {
@@ -224,7 +225,7 @@ impl<H: HashKind> Paths<H> {
             let mut changed = false;
             let mut other_change = false;
             for i in 0..count {
-                let Some(&parent) = history.get(pos)?.parents.get(i) else { continue };
+                let Some(&parent) = row.parents(history)?.get(i) else { continue };
                 if history.stops.is_some() {
                     match history.boundary(parent)? {
                         super::WalkBoundary::Packed => {
@@ -274,7 +275,7 @@ impl<H: HashKind> Paths<H> {
             // Sparse output and boundaries without --parents use the selected
             // merge edge, without bypassing unchanged commits on that edge.
             let start = self.edges.len();
-            let parents = history.get(pos)?.parents;
+            let parents = row.parents(history)?;
             self.edges.push(
                 *parents.get(choice.follow.start).ok_or_else(|| fori_core::Error::corrupt("invalid parent range"))?,
             );

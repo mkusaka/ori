@@ -420,6 +420,88 @@ fn interleaved_history_pages_keep_edges_dates_and_failed_slots_separate() -> Tes
 }
 
 #[test]
+fn merge_edges_survive_parent_loads_during_the_same_walk_step() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let mut input = String::from(
+            "commit refs/heads/base\nmark :1\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\nM 100644 inline file\ndata 1\na\n\n",
+        );
+        // Loading the first side commit appends a ninth edge while the walk
+        // still needs the seven remaining parents of the original merge.
+        for i in 2..=9 {
+            writeln!(
+                input,
+                "commit refs/heads/b{i}\nmark :{i}\ncommitter A <a@b> 170000000{i} +0000\ndata 1\nx\nfrom :1\n"
+            )?;
+        }
+        input.push_str("commit refs/heads/main\ncommitter A <a@b> 1700000010 +0000\ndata 1\nx\nfrom :2\n");
+        for i in 3..=9 {
+            writeln!(input, "merge :{i}")?;
+        }
+        input.push_str("M 100644 inline file\ndata 1\nb\n\n");
+        repo.git(&["fast-import", "--quiet"], &input)?;
+        let ids = repo.list::<H>(&["rev-parse", "HEAD", "base", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9"])?;
+        let (tip, base, parents) = (ids[0], ids[1], &ids[2..]);
+        let store = repo.store::<H>()?;
+        repo.git(&["commit-graph", "write", "--reachable"], "")?;
+        for indexed in [false, true] {
+            for (order, flag) in [
+                (Order::Default, "--max-count=10"),
+                (Order::Date, "--date-order"),
+                (Order::Topo, "--topo-order"),
+                (Order::AuthorDate, "--author-date-order"),
+            ] {
+                let graph = indexed.then(|| Graph::open(&repo.0.join(".git/objects"))).flatten();
+                assert_eq!(graph.is_some(), indexed);
+                let mut history = History::with_graph(&store, Overrides::default(), graph);
+                let options = Options { order, rewrite_parents: true, ..Options::default() };
+                let mut walk = history.walk(&[tip], options)?;
+                walk.prepare_children()?;
+                let mut edges = Vec::new();
+                assert!(walk.rewritten_parents(tip, &mut edges)?);
+                assert_eq!(edges, parents);
+                for &parent in parents {
+                    walk.child_ids(parent, &mut edges)?;
+                    assert_eq!(edges, [tip]);
+                    assert!(walk.rewritten_parents(parent, &mut edges)?);
+                    assert_eq!(edges, [base]);
+                }
+                walk.child_ids(base, &mut edges)?;
+                let expected = repo.list::<H>(&["rev-list", flag, "HEAD"])?;
+                assert_eq!(edges, expected[1..9].iter().rev().copied().collect::<Vec<_>>());
+                assert_eq!(walk.collect::<fori_core::Result<Vec<_>>>()?, expected);
+                let edge = history.object_edges(&[tip], &[base], &Options::default(), &[], false)?;
+                assert_eq!(edge.len(), 1);
+                assert_eq!(edge[0].id, base);
+                assert!(edge[0].tree.is_some());
+            }
+            // All eight unchanged sides must project to a single parent,
+            // without replacing the original merge's edge range.
+            let graph = indexed.then(|| Graph::open(&repo.0.join(".git/objects"))).flatten();
+            let mut history = History::with_graph(&store, Overrides::default(), graph);
+            let options = Options {
+                paths: vec![b"file".to_vec()],
+                rewrite_parents: true,
+                order: Order::Topo,
+                ..Options::default()
+            };
+            let mut walk = history.walk(&[tip], options)?;
+            let mut projected = Vec::new();
+            assert!(walk.rewritten_parents(tip, &mut projected)?);
+            assert_eq!(projected, [base]);
+            let expected = repo.list::<H>(&["rev-list", "--topo-order", "HEAD", "--", "file"])?;
+            assert_eq!(walk.collect::<fori_core::Result<Vec<_>>>()?, expected);
+            let mut original = history.walk(&[tip], Options { rewrite_parents: true, ..Options::default() })?;
+            assert!(original.rewritten_parents(tip, &mut projected)?);
+            assert_eq!(projected, parents);
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn overlapping_tips_keep_git_order_across_walks() -> Test {
     let repo = Repo::init::<Sha1>()?;
     let mut input = String::new();

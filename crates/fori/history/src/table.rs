@@ -116,6 +116,27 @@ struct Row<H: HashKind> {
     edges: Range<u32>,
 }
 
+// A walk can load more rows between parent visits. Published edges never
+// move logically, but a borrowed slice cannot survive a vector reallocation.
+#[derive(Clone, Copy)]
+pub(crate) struct WalkRow {
+    pub(crate) pos: Position,
+    pub(crate) time: u64,
+    pub(crate) generation: u64,
+    start: u32,
+    end: u32,
+}
+
+impl WalkRow {
+    pub(crate) fn parent_count(self) -> usize {
+        (self.end - self.start) as usize
+    }
+
+    pub(crate) fn parents<'a, H: HashKind>(&self, history: &'a History<'_, H>) -> Result<&'a [Position]> {
+        history.edges.get(self.start as usize..self.end as usize).ok_or_else(|| Error::invalid("missing history edges"))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Parsed<'a, H: HashKind> {
     pub id: Id<H>,
@@ -609,6 +630,14 @@ impl<'a, H: HashKind> History<'a, H> {
         }
         let row = self.rows.get(pos).ok_or_else(|| Error::invalid("missing history row"))?;
         Ok((id, row))
+    }
+
+    pub(crate) fn walk_row(&mut self, pos: Position) -> Result<WalkRow> {
+        let (_, row) = self.row(pos)?;
+        let view =
+            WalkRow { pos, time: row.time, generation: row.generation, start: row.edges.start, end: row.edges.end };
+        view.parents(self)?;
+        Ok(view)
     }
 
     pub fn get(&mut self, pos: Position) -> Result<Parsed<'_, H>> {
