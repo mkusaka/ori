@@ -115,6 +115,31 @@ fn replaced_lock_is_not_published_or_used_for_rollback() -> Test {
 }
 
 #[test]
+fn private_index_cleanup_stops_following_edits_after_seal() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-private-index-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let target = dir.join("index");
+    let lock = Lock::take(&target, FileMode::Private)?.close()?;
+    let path = lock.editable_path().to_owned();
+    fs::write(dir.join("edit"), b"hook")?;
+    fs::rename(dir.join("edit"), &path)?;
+    lock.seal_edit()?;
+    lock.unlock()?;
+    assert!(!path.exists());
+
+    let lock = Lock::take(&target, FileMode::Private)?.close()?;
+    fs::write(lock.editable_path(), b"hook")?;
+    lock.seal_edit()?;
+    fs::rename(lock.editable_path(), dir.join("saved"))?;
+    fs::write(&path, b"peer")?;
+    assert!(lock.seal_edit().is_err());
+    drop(lock);
+    assert_eq!(fs::read(&path)?, b"peer");
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn failed_rename_keeps_ownership_during_rollback() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-rollback-{}", std::process::id()));
     fs::create_dir(&dir)?;

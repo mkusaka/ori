@@ -94,6 +94,7 @@ struct OwnedFile {
     parent: Option<Parent>,
     id: (u64, u64),
     editable: bool,
+    sealed: Option<Box<fs::Metadata>>,
 }
 
 impl OwnedFile {
@@ -102,10 +103,20 @@ impl OwnedFile {
         !self.path.parent().is_some_and(|p| fs::metadata(p).is_ok_and(|m| identity(m) == parent.id))
     }
 
+    fn check_version(&self, version: (u64, i64, i64, i64, i64)) -> io::Result<()> {
+        if let Some(s) = &self.sealed
+            && version != (s.len(), s.mtime(), s.mtime_nsec(), s.ctime(), s.ctime_nsec())
+        {
+            return Err(io::Error::other("file changed after editing; leaving it in place"));
+        }
+        Ok(())
+    }
+
     fn check_identity(&self) -> io::Result<()> {
         let inspect = || self.path.symlink_metadata();
         let stat =
             ownership::inspect(inspect(), |e| e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()), inspect)?;
+        self.check_version((stat.len(), stat.mtime(), stat.mtime_nsec(), stat.ctime(), stat.ctime_nsec()))?;
         if identity(stat) != self.id {
             return Err(io::Error::other("file was replaced; leaving it in place"));
         }
@@ -132,6 +143,13 @@ impl OwnedFile {
         let leaf = self.path.file_name().ok_or_else(|| io::Error::other("missing lock name"))?;
         let inspect = || statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW);
         let stat = ownership::inspect(inspect(), |e| *e == rustix::io::Errno::IO, inspect)?;
+        self.check_version((
+            stat.st_size as _,
+            stat.st_mtime as _,
+            stat.st_mtime_nsec as _,
+            stat.st_ctime as _,
+            stat.st_ctime_nsec as _,
+        ))?;
         let original = ownership::same(i128::from(stat.st_dev), stat.st_ino, self.id);
         if !ownership::may_unlink(original, self.editable, || self.moved()) {
             return Err(io::Error::other("file was replaced; leaving it in place"));
@@ -344,7 +362,8 @@ impl TempFile {
             Err(e) => {
                 // Retry only to identify our draft for cleanup, never infer ownership from the path.
                 if let Ok(stat) = file.metadata() {
-                    OwnedFile { path: path.clone().into(), parent, id: identity(stat), editable: false }.cleanup();
+                    OwnedFile { path: path.clone().into(), parent, id: identity(stat), editable: false, sealed: None }
+                        .cleanup();
                 }
                 return Err(Error::io("stat newly created file", &path, e));
             }
@@ -352,7 +371,7 @@ impl TempFile {
         // A relocated lock and a new registration can have the same original pathname.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let guard = Guard(path.into(), NEXT.fetch_add(1, Ordering::Relaxed));
-        files.insert(guard.1, OwnedFile { path: guard.0.clone(), parent, id, editable: false });
+        files.insert(guard.1, OwnedFile { path: guard.0.clone(), parent, id, editable: false, sealed: None });
         Ok(Self { guard, file })
     }
 
@@ -487,10 +506,29 @@ impl ClosedLock {
     /// The path to hand to a hook that may atomically replace this private index.
     /// The replacement is then ours to publish or remove.
     pub fn editable_path(&self) -> &Path {
-        if let Some(file) = live().get_mut(&self.guard.1) {
+        if let Some(file) = live().get_mut(&self.guard.1)
+            && file.sealed.is_none()
+        {
             file.editable = true;
         }
         self.path()
+    }
+
+    /// After message hooks, only the editor's final generation may be removed.
+    pub fn seal_edit(&self) -> Result<()> {
+        let mut files = live();
+        let file = files.get_mut(&self.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
+        if !file.editable {
+            return Err(Error::invalid("lock is not editable"));
+        }
+        file.editable = false;
+        let stat = self.path().symlink_metadata().map_err(|e| Error::io("inspect edited index", self.path(), e))?;
+        if file.moved() || !stat.is_file() || stat.nlink() != 1 {
+            return Err(Error::invalid("expected a private regular index"));
+        }
+        file.id = (stat.dev(), stat.ino());
+        file.sealed = Some(Box::new(stat));
+        Ok(())
     }
 
     /// Check both close and cleanup when a lock guards a migration.
