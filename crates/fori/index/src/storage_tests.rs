@@ -2,6 +2,10 @@ use super::*;
 use fori_core::{ObjectKind, Sha1, hash_object};
 
 fn entries(version: u32, rows: &[(&[u8], u8)]) -> Result<Image<Sha1>> {
+    Image::open(encoded(version, rows)?, Timestamp::default(), false)
+}
+
+fn encoded(version: u32, rows: &[(&[u8], u8)]) -> Result<Vec<u8>> {
     let mut bytes = b"DIRC".to_vec();
     bytes.extend_from_slice(&version.to_be_bytes());
     bytes.extend_from_slice(&(rows.len() as u32).to_be_bytes());
@@ -19,7 +23,30 @@ fn entries(version: u32, rows: &[(&[u8], u8)]) -> Result<Image<Sha1>> {
         previous = path;
     }
     encode::finish::<Sha1>(&mut bytes, 0, true)?;
-    Image::open(bytes, Timestamp::default(), false)
+    Ok(bytes)
+}
+
+#[test]
+fn compact_and_full_layouts_agree_at_shared_component_limits() -> Result<()> {
+    let parent = "x/".repeat(128);
+    let first = format!("{parent}!");
+    let last = format!("{parent}b");
+    let bytes = encoded(
+        4,
+        &[(first.as_bytes(), 1), (first.as_bytes(), 2), (first.as_bytes(), 3), (last.as_bytes(), 0), (b"z/a", 0)],
+    )?;
+    let full = Image::<Sha1>::open(bytes.clone(), Timestamp::default(), false)?;
+    let compact = Image::<Sha1>::open_for_diff(bytes)?;
+    for image in [&full, &compact] {
+        assert_eq!(image.directory(parent.as_bytes()), 0..4);
+        assert_eq!(image.directory(b"z"), 4..5);
+    }
+    for bad in [format!("{parent}/b"), format!("{parent}b/c"), String::from("z/")] {
+        let bytes = encoded(4, &[(first.as_bytes(), 0), (bad.as_bytes(), 0)])?;
+        assert!(Image::<Sha1>::open(bytes.clone(), Timestamp::default(), false).is_err());
+        assert!(Image::<Sha1>::open_for_diff(bytes).is_err());
+    }
+    Ok(())
 }
 
 fn two_word_image() -> Result<Image<Sha1>> {
