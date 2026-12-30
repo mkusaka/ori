@@ -89,32 +89,34 @@ def paired_retry(receipts, writer, mode, site, error):
     raise ValueError(f'unmatched late Git retry: {writer} {mode} {site}')
 
 
+def gc_stops():
+    # Three native list writes correspond to one Git list write per edit.
+    for i, (lo, hi) in enumerate(((6, 6), (5, 6), (7, 7), (5, 7))):
+        start, git = 8 + 4*i, 5 + 3*i
+        yield start, 'reftable/tmp', git, f'reftable/0x{lo:012x}-0x{hi:012x}-#.temp'
+        for n in range(start + 1, start + 4):
+            yield n, 'reftable/tables.list.lock', git + 2, 'reftable/tables.list.lock'
+    yield 29, 'info/tmp', 23, 'info/refs_#'
+    yield 30, 'objects/info/tmp', 25, 'objects/info/packs_#'
+
+
 def gc_recovery(sites, markers):
     """Bind the supplemental comparisons to ordinary targets, never to their verdicts."""
     expected = {}
-
-    def pair(n, path, git_n, git_path):
+    for n, path, git_n, git_path in gc_stops():
         for error, mode in ((5, 'EIO'), (28, 'ENOSPC')):
             site = ('write', n, '.git/' + path, error)
             peer = ('write', git_n, '.git/' + git_path, error)
             line = f'GC recovery stops earlier than Git {site} Git {peer} full False'
             expected[line] = ('gc-full', mode, repr(site))
 
-    # Three native list writes correspond to one Git list write per edit.
-    for i, (lo, hi) in enumerate(((6, 6), (5, 6), (7, 7), (5, 7))):
-        start, git = 8 + 4*i, 5 + 3*i
-        pair(start, 'reftable/tmp', git, f'reftable/0x{lo:012x}-0x{hi:012x}-#.temp')
-        for n in range(start + 1, start + 4):
-            pair(n, 'reftable/tables.list.lock', git + 2, 'reftable/tables.list.lock')
-    pair(29, 'info/tmp', 23, 'info/refs_#')
-    pair(30, 'objects/info/tmp', 25, 'objects/info/packs_#')
     for n in (27, 28):
         for error, mode in ((5, 'EIO'), (28, 'ENOSPC'), (28, 'full disk')):
             site = ('write', n, '.git/objects/pack/tmp', error)
             line = f"GC recovery no Git counterpart, recovery verified {site} full {mode == 'full disk'}"
             expected[line] = ('gc-full', mode, repr(site))
-    if (len(markers) != 43 or markers[-1] != 'GC recovery counts stops 36 private 6'
-            or set(markers[:-1]) != expected.keys() or set(expected.values()) - sites.keys()):
+    if (markers != ['PASS Git server writes existing 4 forced 4', *expected, 'GC recovery counts stops 36 private 6']
+            or set(expected.values()) - sites.keys()):
         raise ValueError('missing, displaced or contradictory GC recovery evidence')
 
 
@@ -190,10 +192,10 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             if len(driver) < 5:
                 driver.append(line if not baselines and not refused and kind.endswith('-reftable') else None)
             continue
-        if gc is not None and line.startswith('GC recovery '):
-            if baselines or refused or not kind.endswith('-reftable') or len(gc) >= 43:
-                raise ValueError('unexpected GC recovery receipt')
-            gc.append(line)
+        if gc is not None and line.startswith(('GC recovery ', 'PASS Git server writes')):
+            # Save at most one excess row; a broken supplement must not hide ordinary failures.
+            if len(gc) < 45:
+                gc.append(line if not baselines and not refused and kind.endswith('-reftable') else None)
             continue
         if line.startswith(('late counterpart ', 'verified late Git retry ')):
             prefix = 'late counterpart ' if not receipts else 'verified late Git retry '
@@ -502,7 +504,8 @@ def main():
     for platform, kind in sorted(driver):
         print('after', platform, kind, 'driver output preserved at 3 full-disk sites; not equality')
     for platform, kind in sorted(gc):
-        print('after', platform, kind, 'GC stopped earlier than Git 36, no Git counterpart 6; not equality')
+        print('after', platform, kind, 'Git server writes existing 4 forced 4;',
+              'GC stopped earlier than Git 36, no Git counterpart 6; not equality')
     for label, (writers, sites, other) in [('before', before), ('after', after)]:
         print(label, len(writers), 'successful baselines;', dict(Counter(sites.values())))
         for path, kind, failure in other:

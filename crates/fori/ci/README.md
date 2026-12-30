@@ -265,6 +265,15 @@ agree. Use the embedded job name, never the archive member number. Example:
 python3 crates/fori/ci/arm_handoffs.py transfer DIRECTORY
 ```
 
+For the Linux hour placement pilot, compare `fori-ci/bench-hour-pilot-hosted-1`
+with `fori-ci/bench-hour-pilot-pool-1` at the same revision. Both build on
+hosted ARM and run ten Linux samples. Only the latter samples on
+`FORI_LINUX_ARM`; an unset or hosted default label invalidates the pool plan.
+Require the actual job labels and the matching `FORI_ARM_SAMPLE` source in
+`host.arm_sample`, including the unscored Git/Git controls. Keep the two
+`hour-linux` reports separate. Neither pilot schedules Mac samples or the
+cross-platform join. Do not use a pilot as a release timing result.
+
 `transfer` checks the three transfer profiles. `hour` checks ten Linux ARM
 hour samples. Run `hour-macos` separately on the same directory for the ten
 Mac samples. Each panel requires its own producer, client path, digest and

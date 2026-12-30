@@ -185,12 +185,39 @@ class RunnerPlacement(unittest.TestCase):
             self.assertEqual(runner(bench, job), '*reader')
         self.assertEqual(runner(bench, 'linux-tools'), 'ubuntu-24.04-arm')
         self.assertEqual(runner(bench, 'macos-tools'), 'macos-26')
-        for job in ('sample', 'sample-macos'):
-            self.assertEqual(runner(bench, job), '${{ matrix.replica.os }}')
+        self.assertEqual(runner(bench, 'sample-macos'), '${{ matrix.replica.os }}')
+        self.assertEqual(runner(bench, 'sample'),
+                         "${{ needs.plan.outputs.pilot == 'pool' && vars.FORI_LINUX_ARM || matrix.replica.os }}")
         self.assertEqual(runner(WORKFLOW, 'count-plan'), 'ubuntu-24.04-arm')
         self.assertIn("vars.FORI_LINUX_X64 || 'ubuntu-24.04'", runner(WORKFLOW, 'static-tools'))
         for job in ('faults', 'counts'):
             self.assertEqual(runner(WORKFLOW, job), '*linux-x64')
+
+
+    def test_hour_pilots_are_explicit_and_linux_only(self):
+        bench = (ROOT / '.github/workflows/fori-bench.yml').read_text()
+        plan = bench.split('      - id: select')[1].split('  # A queued Mac')[0]
+        script = textwrap.dedent(plan.split('run: |\n')[1])
+        self.assertIn('pilot: ${{ steps.select.outputs.pilot }}', bench)
+        self.assertIn('PILOT: ${{ needs.plan.outputs.pilot }}', bench)
+        self.assertIn('if [[ -n $PILOT ]]; then export FORI_ARM_SAMPLE="$PILOT"; fi', bench)
+        for job in ('macos-tools', 'join'):
+            self.assertIn("needs.plan.outputs.pilot == ''", bench.split(f'\n  {job}:')[1].split('runs-on:')[0])
+        for branch, pool, expected in [('ordinary', 'arm-pool', ''), ('pilot-hosted', '', 'hosted'),
+                                       ('pilot-pool', 'arm-pool', 'pool'), ('pilot-pool', '', None),
+                                       ('pilot-pool', 'ubuntu-24.04-arm', None), ('pilot-unknown', '', None)]:
+            with self.subTest(branch=branch, pool=pool), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'plan'
+                env = dict(os.environ, POOL=pool, OPS='', GITHUB_OUTPUT=str(output),
+                           GITHUB_REF_NAME=f'fori-ci/bench-hour-{branch}-1')
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=ROOT, env=env, timeout=10)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    continue
+                self.assertEqual(result.returncode, 0)
+                rows = dict(line.split('=', 1) for line in output.read_text().splitlines())
+                self.assertEqual(rows.get('pilot', ''), expected)
+                self.assertEqual(len(json.loads(rows['linux'])) * len(json.loads(rows['shards'])), 10)
 
 
 class RestoredChecks(unittest.TestCase):

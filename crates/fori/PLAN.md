@@ -2,7 +2,7 @@
 
 [DESIGN.md](DESIGN.md#goal-fixed) sets the goal. [STATUS.md](STATUS.md) separates measurements from later changes.
 
-Compare the next interrupted sequence run with [the complete run at `d9cc4769`](https://github.com/mkusaka/ori/actions/runs/52733912343). Track the 162 lost `revert --continue` successes separately from matching refusals. Verify the earlier reset and repeated manual resolution controls in each native detach trial. Keep the four `done.lock` write errors (18 with files, 19 with reftable) separate: retaining the original total does not prove that a retry cannot skip a pick.
+Compare [the reset and manual resolution run](https://github.com/mkusaka/ori/actions/runs/52737766761) by exact action key with [the complete run at `d9cc4769`](https://github.com/mkusaka/ori/actions/runs/52733912343). On later revisions, require separate ambiguous replay refusals and check that an unrelated edit with the same attribution cannot advance a revert. Track the 162 lost `revert --continue` successes separately from matching refusals. Verify the earlier reset and repeated manual resolution controls in each native detach trial. Keep the four `done.lock` write errors (18 with files, 19 with reftable) separate: retaining the original total does not prove that a retry cannot skip a pick.
 
 Repeat the fast-forward rebase faults at write 15, close 1 and rename 15 in both files formats. Check the interrupted journal, the explicit continuation, the restored branch and the original tip. For GC, require the four Git server information writes before the commit graph. Compare the earlier stops and private writes separately from the ordinary retries.
 
@@ -34,7 +34,7 @@ Stop checkout after it creates the index lock and edit a destination. Replace th
 
 ## Now
 
-Check the next overlap archives for all 26 worktree destination changes, both linked draft controls and all 340 reference pairs. Check the paused rebase results against the independent damaged-receipt controls. Keep successful submodule removal retries separate from failed private-directory cleanup and from interrupted maintenance.
+Verify all 22 recursive clone destination and hook retries on Linux and macOS. These exercise the parent checkout, not a failure while populating a child module. Check the next overlap archives for all 26 worktree destination changes, both linked draft controls and all 340 reference pairs. Check the paused rebase results against the independent damaged-receipt controls. Keep successful submodule removal retries separate from failed private-directory cleanup and from interrupted maintenance.
 
 1. **Confirm the latest repairs.** Run concurrent writers, random upkeep, injected errors and the complete matrix at one commit that contains the shallow fetch repair (`925afb65`) and the journal lock close checks (`665866be`). See [open safety problems](STATUS.md#open-safety-problems).
 2. **Check every writer.** Repeat migration errors on writable descriptors, the missed `pull` interruption after `baacacf7` and the missed `merge-one-file` interruption from job `162586009703`. Keep directory sync errors in the replay. Verify rollback, overlap, concurrent writers and random series on one commit. Require the controls to fire. Include the [stash and late freshening regressions](STATUS.md#safety-repairs), the stash pop overlaps in `1a5bd26d` and the competing `HEAD` updates in `38f5fa50`.

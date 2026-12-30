@@ -24,18 +24,22 @@ class InterruptLog(unittest.TestCase):
     def test_storage_failure_keeps_stderr_and_status(self):
         self.check_reference_log('Check delayed closes', 'closes', prefix='storage')
 
-    def test_audit_follows_all_seven_logs(self):
+    def test_recursive_clone_keeps_stderr_and_status(self):
+        self.check_reference_log('Check recursive clone destinations', 'recursive', prefix='clone', folder='net/tls')
+
+    def test_audit_follows_all_eight_logs(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
         steps = workflow.split('steps: &overlap-steps')[1].split('\n  overlap-macos:')[0]
         before, after = steps.split('python3 -B crates/fori/tests/compat/overlap_results.py .')
         inventory = before.split('FILES: &overlap-files |')[1].split('run:')[0].split()
-        for name in ('overlap', 'path-overlap', 'interrupt', 'trace-gates', 'names-pairs', 'names-stopped', 'storage-closes'):
+        for name in ('overlap', 'path-overlap', 'interrupt', 'trace-gates', 'names-pairs', 'names-stopped',
+                     'storage-closes', 'clone-recursive'):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
         self.assertIn('path: *overlap-files', after)
 
-    def check_reference_log(self, title, suite, prefix='names'):
+    def check_reference_log(self, title, suite, prefix='names', folder='tests/compat'):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
         step = workflow.split('- name: ' + title)[1].split('- name:')[0]
         self.assertIn('shell: bash', step)
@@ -47,7 +51,7 @@ class InterruptLog(unittest.TestCase):
             result = subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + script], cwd=tmp,
                                     capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 128)
-            self.assertEqual(result.stdout, f'crates/fori/tests/compat/{prefix}_{suite}.py\nfailed pair\n'.encode())
+            self.assertEqual(result.stdout, f'crates/fori/{folder}/{prefix}_{suite}.py\nfailed pair\n'.encode())
             self.assertEqual((Path(tmp)/name).read_bytes(), result.stdout)
 
     def test_archive_helper_runs_both_clients_independently(self):

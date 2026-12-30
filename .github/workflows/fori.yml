@@ -392,6 +392,7 @@ jobs:
             names-stopped.txt
             trace-gates.txt
             storage-closes.txt
+            clone-recursive.txt
             damaged.txt
             damaged.jsonl
         run: |
@@ -487,6 +488,11 @@ jobs:
         if: *checkpoints
         timeout-minutes: 5
         run: python3 -B crates/fori/net/tls/helper_archive.py "$FORI"
+      - name: Check recursive clone destinations and hook recovery
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: python3 -Bu crates/fori/net/tls/clone_recursive.py "$FORI" 2>&1 | tee clone-recursive.txt
       - name: Interrupt clone, fetch and push before publication
         if: *checkpoints
         timeout-minutes: 8

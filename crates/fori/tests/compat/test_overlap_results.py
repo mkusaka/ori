@@ -8,9 +8,15 @@ import zipfile
 
 from overlap import Repo, compare
 from names_pairs import PAIRS
-from overlap_results import (CASES, audit, interruptions, pairs, paths, reference_pairs, stopped_branches,
+from overlap_results import (CASES, audit, interruptions, pairs, paths, recursive_clone, reference_pairs, stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops
+
+
+def clone_rows():
+    modes = 'config config.lock index.lock head ignored index both public veto sibling swap'.split()
+    return [f'{backend} {receipt}' for backend in ('files', 'reftable')
+            for receipt in ('clean paired', 'fail paired', *(mode + ' checked, retry passed' for mode in modes))]
 
 
 def transport():
@@ -172,6 +178,16 @@ def gates():
 
 
 class Evidence(unittest.TestCase):
+    def test_recursive_clone_requires_every_retry_in_each_backend(self):
+        rows = clone_rows()
+        self.assertEqual(recursive_clone(rows), '4 paired clones, 22 destination and hook checks with retries')
+        for i, row in enumerate(rows):
+            for replacement in ([], [row, row], [rows[i-1]]):
+                with self.assertRaisesRegex(AssertionError, 'recursive clone'):
+                    recursive_clone(rows[:i] + replacement + rows[i+1:])
+        with self.assertRaisesRegex(AssertionError, 'recursive clone'):
+            recursive_clone([row for row in rows if row.endswith('paired')])
+
     def test_trace_receipts_are_independent(self):
         rows = gates()
         self.assertEqual(trace_controls(['module-rm-populated baseline git'] + rows + ['verified removal retry']),
@@ -427,19 +443,19 @@ class Evidence(unittest.TestCase):
             root = Path(tmp)
             data = {'overlap.txt': registry(), 'path-overlap.txt': schedules(), 'interrupt.txt': transport(),
                     'names-pairs.txt': references(), 'names-stopped.txt': stopped(), 'trace-gates.txt': gates(),
-                    'storage-closes.txt': list(storage_schedule())}
+                    'storage-closes.txt': list(storage_schedule()), 'clone-recursive.txt': clone_rows()}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
                     archive.write(root/name, name)
             audit(root)
             audit(root/'results.zip')
-            for name in ('names-pairs.txt', 'names-stopped.txt', 'trace-gates.txt', 'storage-closes.txt'):
+            for name in ('names-pairs.txt', 'names-stopped.txt', 'trace-gates.txt', 'storage-closes.txt', 'clone-recursive.txt'):
                 with patch.object(zipfile.ZipFile, 'namelist', return_value=[*data, name]):
                     with self.assertRaisesRegex(AssertionError, f'expected one {name}'):
                         audit(root/'results.zip')
                 (root/name).unlink()
-            with self.assertRaisesRegex(AssertionError, 'names-stopped.txt: .*names-pairs.txt: .*trace-gates.txt: .*storage-closes.txt:'):
+            with self.assertRaisesRegex(AssertionError, 'names-stopped.txt: .*names-pairs.txt: .*trace-gates.txt: .*storage-closes.txt: .*clone-recursive.txt:'):
                 audit(root)
             (root/'interrupt.txt').unlink()
             (root/'overlap.txt').write_text('')

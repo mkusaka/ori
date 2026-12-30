@@ -47,22 +47,26 @@ def gc_log(kind):
     targets = [('write', n, path) for n, path in enumerate(paths, 1)]
     lines = [f"gc-full {kind} baseline {{'write': 30}}", 'site targets gc-full ' + json.dumps(targets),
              'site trials gc-full 90']
-    markers = []
+    markers = ['PASS Git server writes existing 4 forced 4']
     tables = {8: '0x000000000006-0x000000000006', 12: '0x000000000005-0x000000000006',
               16: '0x000000000007-0x000000000007', 20: '0x000000000005-0x000000000007'}
     peers = dict(zip(range(8, 24), (5, 7, 7, 7, 8, 10, 10, 10, 11, 13, 13, 13, 14, 16, 16, 16)))
     peers.update({29: 23, 30: 25})
     outputs = {29: '.git/info/refs_#', 30: '.git/objects/info/packs_#'}
+    for n, ordinal in peers.items():
+        target = f'.git/reftable/{tables[n]}-#.temp' if n in tables else outputs.get(n, lock)
+        for error in (5, 28):
+            site = (*targets[n-1], error)
+            peer = ('write', ordinal, target, error)
+            markers.append(f'GC recovery stops earlier than Git {site} Git {peer} full False')
+    for n in (27, 28):
+        for error, full in ((5, False), (28, False), (28, True)):
+            site = (*targets[n-1], error)
+            markers.append(f'GC recovery no Git counterpart, recovery verified {site} full {full}')
     for full in (True, False):
         for op, n, path in targets:
             for error, mode in ([(28, 'full disk')] if full else [(28, 'ENOSPC'), (5, 'EIO')]):
                 site = (op, n, path, error)
-                if not full and n in peers:
-                    target = f'.git/reftable/{tables[n]}-#.temp' if n in tables else outputs.get(n, lock)
-                    peer = (op, peers[n], target, error)
-                    markers.append(f'GC recovery stops earlier than Git {site} Git {peer} full False')
-                if n in (27, 28):
-                    markers.append(f'GC recovery no Git counterpart, recovery verified {site} full {full}')
                 if n == 8 and mode == 'EIO':
                     lines.append(f"FAIL gc-full EIO {site} RuntimeError('retry differs from uninterrupted run')")
                 else:
@@ -154,6 +158,7 @@ class Inventory(unittest.TestCase):
                 z.writestr(kind + '.log', '\n'.join((markers if root == self.new else []) + lines))
         code, out = self.run_delta('--require-plan', ARM, '--require-gc-recovery')
         self.assertEqual(code, 1)
+        self.assertIn('Git server writes existing 4 forced 4;', out)
         self.assertIn('GC stopped earlier than Git 36, no Git counterpart 6; not equality', out)
         self.assertIn('verified late Git retries 0', out)
         self.assertIn('repeated ubuntu-24.04-arm sha1-reftable gc-full EIO', out)
@@ -165,14 +170,20 @@ class Inventory(unittest.TestCase):
         kind = 'sha256-reftable'
         markers, lines = gc_log(kind)
         for damaged in ([], markers[:-1], markers[:-2] + markers[-1:], markers + markers[-1:],
-                        [markers[1], *markers[1:]], [markers[0].replace('True', 'False'), *markers[1:]],
+                        markers[1:], [markers[0], *markers], [markers[1], markers[0], *markers[2:]],
+                        [markers[0], markers[2], markers[1], *markers[3:]],
+                        [markers[0].replace('existing 4', 'existing 3'), *markers[1:]],
+                        [markers[0].replace('forced 4', 'forced 5'), *markers[1:]],
+                        [line.replace('full True', 'full False') for line in markers],
                         [line.replace("Git ('write', 25,", "Git ('write', 23,") for line in markers],
                         [line.replace('006-0x', '007-0x') for line in markers],
                         [line.replace('counts stops 36', 'counts stops 35') for line in markers]):
             with ZipFile(next(self.new.glob('*.zip')), 'w') as z:
                 z.writestr(kind + '.log', '\n'.join(damaged + lines))
             gc = set()
-            _, _, other = load(self.new, require_plan=ARM, require_gc=True, gc=gc)
+            _, sites, other = load(self.new, require_plan=ARM, require_gc=True, gc=gc)
+            self.assertEqual(len(sites), 90)
+            self.assertEqual(sum(v != 'passed' for v in sites.values()), 1)
             self.assertTrue(other)
             self.assertFalse(gc)
         for bad in (lines[:1] + markers + lines[1:], markers + [s.replace('info/tmp', 'info/other') for s in lines]):

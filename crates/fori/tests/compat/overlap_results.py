@@ -292,10 +292,22 @@ def interruptions(lines):
     return f'{groups} transport groups, {cuts} interruptions'
 
 
+def recursive_clone(lines):
+    expected = []
+    for backend in ('files', 'reftable'):
+        expected.extend([f'{backend} clean paired', f'{backend} fail paired'])
+        for mode in ('config', 'config.lock', 'index.lock', 'head', 'ignored', 'index', 'both', 'public', 'veto',
+                     'sibling', 'swap'):
+            expected.append(f'{backend} {mode} checked, retry passed')
+    check(lines == expected, 'missing, reordered or unexpected recursive clone evidence')
+    return '4 paired clones, 22 destination and hook checks with retries'
+
+
 def audit(path):
     reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
                'names-stopped.txt': stopped_branches, 'names-pairs.txt': reference_pairs,
-               'trace-gates.txt': trace_controls, 'storage-closes.txt': storage_controls}
+               'trace-gates.txt': trace_controls, 'storage-closes.txt': storage_controls,
+               'clone-recursive.txt': recursive_clone}
     failures = []
     with (nullcontext(None) if path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():

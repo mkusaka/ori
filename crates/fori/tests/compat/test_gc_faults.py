@@ -286,7 +286,8 @@ class Expiry(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'wrong expiry prefix'):
                 gc.check_image(self.clean, image, expected)
 
-    def test_only_successful_list_moves_advance_the_prefix(self):
+    @staticmethod
+    def expiry_trace():
         # Generate syscall ordinals with the actual tracer decoder.
         pid = '.git/gc.pid.lock'
         events = [('write', pid)]*3 + [('close', pid), ('rename', '.git/gc.pid'), ('close', gc.LOCK)]
@@ -300,7 +301,10 @@ class Expiry(unittest.TestCase):
                 events.append(('close', gc.LOCK))
         events.append(('write', '.git/objects/pack/tmp'))
         with patch.object(io_errors, 'records', return_value=events):
-            trace = list(io_errors.sites(None, None, 'gc-full'))
+            return list(io_errors.sites(None, None, 'gc-full'))
+
+    def test_only_successful_list_moves_advance_the_prefix(self):
+        trace = self.expiry_trace()
         plan = gc.phases(trace)
         self.assertEqual(plan['rename', 2, gc.LIST], ('append', gc.BASE))
         self.assertEqual(plan['close', 5, gc.LOCK], ('idle', gc.BASE+((5, 5),)))

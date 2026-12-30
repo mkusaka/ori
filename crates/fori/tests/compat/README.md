@@ -95,6 +95,10 @@ For runs with `driver_recovery.py`, add `--require-driver-recovery` to `--requir
 
 ## Check GC expiry before retry
 
+Run `python3 -B gc_results.py DIRECTORY PLATFORM` on the saved writer archives after verifying their digests. It checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. The command exits nonzero for incomplete evidence **or** ordinary failures.
+
+`io_delta.py --require-plan PLATFORM --require-gc-recovery` reports missing or misplaced controls separately. Require the server write control, the 36 earlier stops in native trace order, the six private trials and the final counts per hash. Use the reader from the tested revision for older logs.
+
 Run `python3 -B faults.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-reftable --io-errors --effects gc-full` here and repeat with `sha256-reftable`. In native runs, `verified GC expiry prefix` checks the first attempt, not recovery. The current fixture has 189 trials per hash: 13 startup, two pack-refs, 60 append, two idle guard, 52 compaction and 60 object maintenance. Each must still pass its ordinary retry checks.
 
 For each cut, compare native storage to the same native fixture, not to the independently encoded Git pack. Before the index link, the original loose objects must retain their contents and generations. A failed pack link leaves no pack; failed keep and reverse-index links leave only the pack; a failed index link leaves the pack and reverse index. No temporary keep may remain. Check the exact bytes and modes even when no index makes those files visible to object readers. After the index link the fixture has one complete pack and no loose copies. Require only the server refs, pack listing and commit graph whose renames preceded the fault. A successful retry must restore all three outputs and the complete pack, including for non-write faults.
@@ -211,7 +215,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision and archive digest separately. The reviewer checks seven logs independently, each at most 8 MiB. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision and archive digest separately. The reviewer checks eight logs independently, each at most 8 MiB. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -296,6 +300,8 @@ With `--before`, `coverage` counts shared, lost and new action keys. The `recove
 Add `--details` to print one `action ` line followed by JSON for each missing or new action, changed verdict or exit status, unclassified action or exception. The key is `[format, case, producer, phase, ordinal, path, fault, action]`. `before` and `after` are verdicts; `old` and `new` hold `[producer exit, Git recovery exit, fori recovery exit]`. A missing side has null verdict and statuses. An exception has its own key and no recovery statuses. Only complete traces with matching step verdicts contribute rows.
 
 The reference-pair step writes `names-pairs.txt`, including standard error. Require all 340 ordered rows, not just the four shards covering rows 181–340. Each row reports both command orders with each client paused in turn. In cases 138 and 260 the last result must be `(0, 1)`: native rebase completes while Git pull or merge fails. The producer checks the actual failed peer, index, worktree, references, logs and journals. The archive cannot repeat those live checks.
+
+`clone-recursive.txt` must contain the clean and failing-hook pairs followed by 11 checked native retries per reference backend. These include a competing public destination, a swapped private checkout and a sibling created by a hook. The paired Git controls do not test native preservation of those edits. Check the workflow exit separately from the archived output.
 
 Check `storage-closes.txt` against the schedule at the tested revision. The 12 Git baselines and 108 native injections are ordered, not interchangeable. Require exit 128 at the recorded operation, ordinal, path and error, then the expected publication state and retry result. In particular:
 

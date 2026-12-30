@@ -58,10 +58,11 @@ jobs:
     permissions:
       contents: read
     if: ${{ !startsWith(github.ref_name, 'fori-ci/bench-storage-') }}
-    # Only planning and report readers use the pool. Keep measured clients and replicas hosted.
+    # Keep ordinary timed replicas hosted. Only the paired pilot changes sample placement.
     runs-on: &reader ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 5
     outputs:
+      pilot: ${{ steps.select.outputs.pilot }}
       shards: ${{ steps.select.outputs.shards }}
       runners: ${{ steps.select.outputs.runners }}
       linux: ${{ steps.select.outputs.linux }}
@@ -74,7 +75,17 @@ jobs:
       - id: select
         env:
           OPS: ${{ inputs.operations }}
-        run: python3 crates/fori/bench/shards.py bench --runners >> "$GITHUB_OUTPUT"
+          POOL: ${{ vars.FORI_LINUX_ARM }}
+        shell: bash
+        run: |
+          case "$GITHUB_REF_NAME" in
+            fori-ci/bench-hour-pilot-hosted-*) echo 'pilot=hosted' >> "$GITHUB_OUTPUT" ;;
+            fori-ci/bench-hour-pilot-pool-*)
+              [[ -n $POOL && $POOL != ubuntu-24.04-arm ]] || exit 1
+              echo 'pilot=pool' >> "$GITHUB_OUTPUT" ;;
+            fori-ci/bench-hour-pilot-*) exit 1 ;;
+          esac
+          python3 crates/fori/bench/shards.py bench --runners >> "$GITHUB_OUTPUT"
   # A queued Mac build must not hold up Linux measurements, or vice versa.
   linux-tools:
     permissions:
@@ -103,7 +114,7 @@ jobs:
     permissions:
       contents: read
     needs: plan
-    if: needs.plan.outputs.macos != ''
+    if: needs.plan.outputs.macos != '' && needs.plan.outputs.pilot == ''
     runs-on: macos-26
     timeout-minutes: 45
     outputs: *client-outputs
@@ -121,7 +132,7 @@ jobs:
       matrix:
         replica: ${{ fromJSON(needs.plan.outputs.linux) }}
         shard: &shards ${{ fromJSON(needs.plan.outputs.shards) }}
-    runs-on: ${{ matrix.replica.os }}
+    runs-on: ${{ needs.plan.outputs.pilot == 'pool' && vars.FORI_LINUX_ARM || matrix.replica.os }}
     steps: &measure
       - *checkout
       - uses: ./crates/fori/ci
@@ -147,6 +158,7 @@ jobs:
           echo "TMPDIR=$RUNNER_TEMP/fixtures" >> "$GITHUB_ENV"
       - shell: bash
         env:
+          PILOT: ${{ needs.plan.outputs.pilot }}
           OPS: ${{ matrix.shard.ops }}
           SIZE: ${{ matrix.shard.size }}
           PAIRS: ${{ matrix.replica.pairs }}
@@ -156,6 +168,7 @@ jobs:
           GIT_DEFAULT_HASH: ${{ matrix.shard.algo || 'sha1' }}
           GIT_DEFAULT_REF_FORMAT: ${{ matrix.shard.refs || 'files' }}
         run: |
+          if [[ -n $PILOT ]]; then export FORI_ARM_SAMPLE="$PILOT"; fi
           if [[ $GITHUB_REF_NAME == fori-ci/bench-age-* ]]; then
             if [[ $RUNNER_OS == Linux ]]; then command -v strace || sudo apt-get install -y strace; fi
             python3 crates/fori/bench/status_age.py --a "$FORI_GIT" --b "$FORI" --size "$SIZE" --replica "$REPLICA"
@@ -245,7 +258,7 @@ jobs:
       contents: read
     timeout-minutes: 15
     needs: [plan, sample, sample-macos, linux-tools, macos-tools]
-    if: ${{ !cancelled() && !startsWith(github.ref_name, 'fori-ci/bench-storage-') }}
+    if: ${{ !cancelled() && needs.plan.outputs.pilot == '' && !startsWith(github.ref_name, 'fori-ci/bench-storage-') }}
     runs-on: *reader
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
