@@ -390,9 +390,8 @@ fn execute_for<H: HashKind>(
         return Err(Error::invalid("options '--porcelain' and '--recurse-submodules' cannot be used together"));
     }
     opts.no_recurse = opts.recursion == Some(Mode::No) || opts.porcelain;
-    opts.default_mode = Some(submodules::configured(ctx, opts.default_mode)?);
+    opts.configure(config)?;
     opts.write_graph = write_graph.unwrap_or(config.boolean("fetch.writecommitgraph", false)?);
-    opts.compact = compact_output(config)?;
     // Even an empty remote group can truncate FETCH_HEAD before starting a transfer.
     transfer::negotiate::Algorithm::parse(ctx)?;
     // Validate once per dispatch, not once per candidate in the group preview.
@@ -445,7 +444,7 @@ fn execute_for<H: HashKind>(
             }));
         }
         let mut selected = if all {
-            config::ordered_names(config).collect::<Vec<_>>()
+            config::fetch_all_names(config)?
         } else if let Some(members) = selected_group {
             members
         } else {
@@ -470,14 +469,6 @@ fn execute_for<H: HashKind>(
         let mut remotes = Vec::new();
         for name in selected {
             let remote = resolve(Some(name))?.ok_or_else(|| Error::invalid("no remote configured"))?;
-            let skip = remote
-                .field(config, b".skipfetchall")?
-                .last()
-                .copied()
-                .or(remote.field(config, b".skipdefaultupdate")?.last().copied());
-            if all && skip.map(|v| fori_repo::config_boolean(Some(v))).transpose()?.unwrap_or(false) {
-                continue;
-            }
             if name.starts_with(b"-") {
                 return Err(Error::invalid("invalid remote name"));
             }
@@ -486,9 +477,6 @@ fn execute_for<H: HashKind>(
                 && *value != b"auto"
             {
                 receive::blob_filter(value)?;
-            }
-            if remote.field(config, b".tagopt")?.last().is_some_and(|v| !matches!(*v, b"--tags" | b"--no-tags")) {
-                return Err(Error::unsupported("remote tag policy"));
             }
             remotes.push(name);
         }
@@ -543,14 +531,14 @@ fn execute_for<H: HashKind>(
                 std::borrow::Cow::Borrowed(arg)
             });
         }
-        expanded.iter().map(|s| explicit_spec(s)).collect::<Result<Vec<_>>>()?
+        expanded.iter().map(|s| explicit_spec::<H>(s)).collect::<Result<Vec<_>>>()?
     } else {
-        rest.map(explicit_spec).collect::<Result<Vec<_>>>()?
+        rest.map(explicit_spec::<H>).collect::<Result<Vec<_>>>()?
     };
     let mut configured = if refmap.is_empty() {
-        remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
+        remote.field(config, b".fetch")?.into_iter().map(explicit_spec::<H>).collect::<Result<Vec<_>>>()?
     } else {
-        refmap.into_iter().map(explicit_spec).collect::<Result<Vec<_>>>()?
+        refmap.into_iter().map(explicit_spec::<H>).collect::<Result<Vec<_>>>()?
     };
     // fetch_one adds the tag mapping before reading stdin. A named remote's
     // mapping is opportunistic with explicit input; a literal URL's is primary.
@@ -572,7 +560,7 @@ fn execute_for<H: HashKind>(
         // fetch_one uses strbuf_getline_lf: a blank record selects HEAD, whereas
         // no records can enable the remote's configured mappings and pruning.
         for line in input.split_inclusive(|&c| c == b'\n') {
-            specs.push(explicit_spec(line.strip_suffix(b"\n").unwrap_or(line))?);
+            specs.push(explicit_spec::<H>(line.strip_suffix(b"\n").unwrap_or(line))?);
         }
     }
     let (explicit_maps, config_maps);
@@ -580,11 +568,11 @@ fn execute_for<H: HashKind>(
         // do_fetch decides whether to follow HEAD before filtering refspecs.
         opts.prefetch_explicit = !specs.is_empty();
         explicit_maps = prefetch(&specs);
-        specs = explicit_maps.iter().map(|v| Spec::fetch(v)).collect::<Result<_>>()?;
+        specs = explicit_maps.iter().map(|v| explicit_spec::<H>(v)).collect::<Result<_>>()?;
         // Git filters remote.fetch, not the separate --refmap override.
         if !opts.refmap {
             config_maps = prefetch(&configured);
-            configured = config_maps.iter().map(|v| Spec::fetch(v)).collect::<Result<_>>()?;
+            configured = config_maps.iter().map(|v| explicit_spec::<H>(v)).collect::<Result<_>>()?;
         }
     }
     let maintenance = maintenance_options(ctx, &opts)?;
@@ -696,18 +684,13 @@ impl Options {
     }
 }
 
-fn explicit_spec(raw: &[u8]) -> Result<Spec<'_>> {
-    Spec::fetch(raw).map_err(|_| {
-        let text: String =
-            String::from_utf8_lossy(raw).chars().map(|c| if c.is_ascii_control() { '?' } else { c }).collect();
-        Error::invalid(format!("invalid refspec '{text}'"))
-    })
+fn explicit_spec<H: HashKind>(raw: &[u8]) -> Result<Spec<'_>> {
+    Spec::fetch_in(raw, Some(H::FORMAT)).map_err(|_| transfer::refspec::invalid(raw))
 }
 
 fn remote_policy(ctx: &Context<'_>, remote: &Remote<'_>, opts: &mut Options) -> Result<()> {
     let config = &ctx.repo.config;
     opts.negotiation_defaults(config, remote)?;
-    let name = std::str::from_utf8(remote.name).ok();
     let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
     let promisor = transfer::promisor::registered(ctx, remote.name)?;
     // Git uses the literal URL as the promisor subsection. Never persist userinfo or query credentials.
@@ -735,24 +718,28 @@ fn remote_policy(ctx: &Context<'_>, remote: &Remote<'_>, opts: &mut Options) -> 
     // A secondary promisor can have no default filter. A normal fetch
     // from it must still accept previously promised, unchanged blobs.
     opts.existing_promises = !opts.auto_filter && opts.filter.is_none() && crate::fsck::has_promisor(ctx)?;
-    for (key, setting) in [("prune", &mut opts.prune), ("prunetags", &mut opts.prune_tags)] {
-        if setting.is_none() {
-            let default = config.boolean(&format!("fetch.{key}"), false)?;
-            *setting = Some(if let Some(name) = name {
-                config.boolean(&format!("remote.{name}.{key}"), default)?
-            } else {
-                default
-            });
+    // Subsections are bytes. Dropping a non-UTF-8 remote's explicit false
+    // would let a global prune setting delete its tracking refs or tags.
+    let mut prune = config.boolean("fetch.prune", false)?;
+    let mut prune_tags = config.boolean("fetch.prunetags", false)?;
+    let mut tags = Tags::Auto;
+    for (_, key, value) in config.entries() {
+        let Some(field) = key.strip_prefix(b"remote.").and_then(|rest| rest.strip_prefix(remote.name)) else {
+            continue;
+        };
+        match field {
+            b".prune" => prune = config::boolean(key, value)?,
+            b".prunetags" => prune_tags = config::boolean(key, value)?,
+            // An unrecognized tagOpt leaves the last policy intact.
+            b".tagopt" if value == Some(b"--tags") => tags = Tags::All,
+            b".tagopt" if value == Some(b"--no-tags") => tags = Tags::None,
+            _ => (),
         }
     }
-    if opts.tags == Tags::Auto
-        && let Some(value) = remote.field(config, b".tagopt")?.last()
-    {
-        opts.tags = match *value {
-            b"--tags" => Tags::All,
-            b"--no-tags" => Tags::None,
-            _ => return Err(Error::unsupported("remote tag policy")),
-        };
+    opts.prune.get_or_insert(prune);
+    opts.prune_tags.get_or_insert(prune_tags);
+    if opts.tags == Tags::Auto {
+        opts.tags = tags;
     }
     Ok(())
 }
@@ -1451,22 +1438,59 @@ fn pretty_ref(name: &[u8]) -> &[u8] {
         .unwrap_or(name)
 }
 
-fn compact_output(config: &fori_repo::Config) -> Result<bool> {
-    let Some((source, _, raw)) = config.entries().rfind(|(_, key, _)| *key == b"fetch.output") else {
-        return Ok(false);
-    };
-    let Some(value) = raw else {
-        eprintln!("error: missing value for 'fetch.output'");
-        let origin = if source.scope == fori_repo::Scope::Command { "command-line config" } else { "config" };
-        return Err(Error::invalid(format!("unable to parse 'fetch.output' from {origin}")));
-    };
-    if value.eq_ignore_ascii_case(b"compact") {
-        return Ok(true);
+impl Options {
+    // builtin/fetch.c validates each declaration, even if a later one or the CLI
+    // overrides it. Waiting for a worker can lose the previous FETCH_HEAD.
+    fn configure(&mut self, config: &fori_repo::Config) -> Result<()> {
+        let mut mode = self.default_mode.unwrap_or(Mode::Demand);
+        self.compact = false;
+        for (source, key, value) in config.entries() {
+            match key {
+                b"fetch.recursesubmodules" => mode = Mode::parse(value)?,
+                b"submodule.recurse" => mode = if config::boolean(key, value)? { Mode::Yes } else { Mode::No },
+                b"fetch.all" | b"fetch.prune" | b"fetch.prunetags" | b"fetch.showforcedupdates" => {
+                    config::boolean(key, value)?;
+                }
+                b"fetch.parallel" | b"submodule.fetchjobs" => {
+                    let raw = value.unwrap_or_default();
+                    let invalid = |why: &str| {
+                        Error::invalid(format!(
+                            "bad numeric config value '{}' for '{}': {why}",
+                            String::from_utf8_lossy(raw),
+                            String::from_utf8_lossy(key)
+                        ))
+                    };
+                    let n = fori_repo::config_integer(raw).map_err(|_| invalid("invalid unit"))?;
+                    let n = i32::try_from(n).map_err(|_| invalid("out of range"))?;
+                    if n < 0 {
+                        return Err(Error::invalid(if key == b"fetch.parallel" {
+                            "fetch.parallel cannot be negative"
+                        } else {
+                            "negative values not allowed for submodule.fetchJobs"
+                        }));
+                    }
+                }
+                b"fetch.output" => {
+                    let Some(value) = value else {
+                        eprintln!("error: missing value for 'fetch.output'");
+                        let origin =
+                            if source.scope == fori_repo::Scope::Command { "command-line config" } else { "config" };
+                        return Err(Error::invalid(format!("unable to parse 'fetch.output' from {origin}")));
+                    };
+                    self.compact = value.eq_ignore_ascii_case(b"compact");
+                    if !self.compact && !value.eq_ignore_ascii_case(b"full") {
+                        return Err(Error::invalid(format!(
+                            "invalid value for 'fetch.output': '{}'",
+                            String::from_utf8_lossy(value)
+                        )));
+                    }
+                }
+                _ => (),
+            }
+        }
+        self.default_mode = Some(mode);
+        Ok(())
     }
-    if !value.eq_ignore_ascii_case(b"full") {
-        return Err(Error::invalid(format!("invalid value for 'fetch.output': '{}'", String::from_utf8_lossy(value))));
-    }
-    Ok(false)
 }
 
 // Git builtin/fetch.c: prefer the suffix, and only replace whole path components.

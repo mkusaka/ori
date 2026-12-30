@@ -34,18 +34,6 @@ impl Mode {
     }
 }
 
-pub(super) fn configured(ctx: &Context<'_>, inherited: Option<Mode>) -> Result<Mode> {
-    let mut mode = inherited.unwrap_or(Mode::Demand);
-    for (_, key, value) in ctx.repo.config.entries() {
-        match key {
-            b"fetch.recursesubmodules" => mode = Mode::parse(value)?,
-            b"submodule.recurse" => mode = if fori_repo::config_boolean(value)? { Mode::Yes } else { Mode::No },
-            _ => (),
-        }
-    }
-    Ok(mode)
-}
-
 pub(super) fn needed<H: HashKind>(ctx: &Context<'_>, opts: &Options) -> Result<bool> {
     if opts.integrate != super::Integration::None {
         return Ok(true);
@@ -193,9 +181,8 @@ impl<H: HashKind> Task<H> {
             let args = task_args(&opts, opts.default_mode.unwrap_or(Mode::Demand));
             fori_core::trace::builtin("fetch", &args);
             let action = super::action(b"fetch", &args);
-            opts.default_mode = Some(configured(&ctx, opts.default_mode)?);
-            opts.compact = super::compact_output(&ctx.repo.config)?;
             let config = &ctx.repo.config;
+            opts.configure(config)?;
             if config.boolean("fetch.writecommitgraph", false)? {
                 return Err(Error::unsupported("recursive child fetch policy"));
             }
@@ -205,7 +192,7 @@ impl<H: HashKind> Task<H> {
             }
             super::forced_updates(config, &mut opts, None)?;
             super::remote_policy(&ctx, &remote, &mut opts)?;
-            let configured = configured_specs(config, &remote, &opts)?;
+            let configured = configured_specs::<H>(config, &remote, &opts)?;
             let follow = opts.follow_head::<H>(&ctx, &remote, &[], &configured)?;
             let observed = updates::tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured)?;
             let mut peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
@@ -501,13 +488,13 @@ fn children<H: HashKind>(
     Ok(planned)
 }
 
-fn configured_specs<'a>(
+fn configured_specs<'a, H: HashKind>(
     config: &'a fori_repo::Config,
     remote: &'a config::Remote<'a>,
     opts: &Options,
 ) -> Result<Vec<super::Spec<'a>>> {
     let mut configured =
-        remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<Vec<_>>>()?;
+        remote.field(config, b".fetch")?.into_iter().map(super::explicit_spec::<H>).collect::<Result<Vec<_>>>()?;
     if opts.prune_tags == Some(true) {
         configured.push(super::Spec::fetch(b"refs/tags/*:refs/tags/*")?);
     }
@@ -532,7 +519,7 @@ pub(super) fn multiple<H: HashKind>(
         child.prefetch = false;
         child.append = true;
         super::remote_policy(ctx, &remote, &mut child)?;
-        let configured = configured_specs(config, &remote, &child)?;
+        let configured = configured_specs::<H>(config, &remote, &child)?;
         let mut args = super::child_args(opts, jobs > 1);
         args.push(name.clone());
         let action = super::action(b"fetch", &args);

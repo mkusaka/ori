@@ -2631,6 +2631,153 @@ def fetch_parallel_actions(r):
         assert b'--end-of-options '+name.encode()+b':' in action
 
 
+def policy_remotes(r):
+    seed(r)
+    for name in ('up', 'side.one'):
+        r.setup('remote', 'add', name, '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    return r.write('.git/FETCH_HEAD', b'original\n')
+
+
+def check_policy_failure(r, receipt, *config):
+    yield step(*config, 'fetch', '--all', '-q', '--jobs=1', '--no-auto-maintenance')
+    assert receipt.read_bytes() == b'original\n'
+    assert not r.setup('for-each-ref', 'refs/remotes/')
+    assert not (r.root/'called').exists()
+
+
+def fetch_missing_fields(r):
+    receipt = policy_remotes(r)
+    for field in ('fetch', 'push', 'url', 'pushurl', 'proxy', 'proxyauthmethod', 'vcs'):
+        key = 'remote.side.one.'+field
+        yield from check_policy_failure(r, receipt, '-c', key)
+        yield step('-c', key, 'ls-remote', '--upload-pack=./gate', 'up')
+    with (r.root/'.git/config').open('ab') as f:
+        f.write(b'[remote "not.selected"]\n fetch\n')
+    yield step('ls-remote', '--get-url', 'up')
+    yield step('fetch', '--upload-pack=./gate', 'up')
+    assert receipt.read_bytes() == b'original\n' and not (r.root/'called').exists()
+
+
+def fetch_missing_routes(r):
+    receipt = policy_remotes(r)
+    for key in ('branch.unused.remote', 'branch.unused.merge', 'branch.other.topic.pushremote',
+                'url.other.path.insteadof', 'url.other.path.pushinsteadof', 'remote.pushdefault'):
+        yield from check_policy_failure(r, receipt, '-c', key)
+        yield step('-c', key, 'ls-remote', '--get-url', 'up')
+    yield step('-c', 'branch.remote', '-c', 'remote.side.one.unknown', 'ls-remote', '--get-url', 'up')
+
+
+def fetch_skipped_specs(r):
+    receipt = policy_remotes(r)
+    for field, raw in [('fetch', 'refs/*'), ('push', 'HEAD:'), ('fetch', 'bad..name'), ('push', 'bad..name')]:
+        args = ('-c', 'remote.side.one.skipfetchall=true', '-c', 'remote.side.one.'+field+'='+raw)
+        yield from check_policy_failure(r, receipt, *args)
+        yield step(*args, 'ls-remote', '--get-url', 'up')
+        yield step(*args, 'fetch', '--upload-pack=./gate', 'up')
+        assert not (r.root/'called').exists()
+    yield step('-c', 'remote.side.one.push=HEAD~1:next', '-c', 'remote.side.one.push=:',
+               'ls-remote', '--get-url', 'up')
+
+
+def fetch_negative_width(r):
+    receipt = policy_remotes(r)
+    local = r.setup('rev-parse', 'HEAD').strip().decode()
+    foreign = 'a'*(64 if len(local) == 40 else 40)
+    for field in ('fetch', 'push'):
+        key = 'remote.side.one.'+field+'=^'
+        yield from check_policy_failure(r, receipt, '-c', key+local)
+        yield step('-c', key+foreign, 'ls-remote', '--get-url', 'side.one')
+        yield step('-c', key+foreign, 'ls-remote', '--get-url', 'up')
+    yield step('fetch', '-q', 'up', 'main', '^'+local)
+    assert receipt.read_bytes() == b'original\n'
+    yield step('fetch', '-q', 'up', 'main', '^'+foreign)
+    assert receipt.read_bytes().startswith(local.encode())
+    yield step('-c', 'remote.side.one.fetch=^'+foreign, 'fetch', '-q', '--all', '--jobs=1')
+    assert len(receipt.read_bytes().splitlines()) == 2
+
+
+def fetch_remote_booleans(r):
+    receipt = policy_remotes(r)
+    for field in ('prune', 'prunetags', 'mirror', 'skipfetchall', 'skipdefaultupdate'):
+        key = 'remote.side.one.'+field
+        yield from check_policy_failure(r, receipt, '-c', key+'=bad', '-c', key+'=true')
+        yield step('-c', key+'=bad', 'ls-remote', '--get-url', 'up')
+    yield from check_policy_failure(r, receipt, '-c', 'remote.side.one.prune=bad')
+    yield step('-c', 'remote.up.prune=bad', 'fetch', '--no-prune', '--upload-pack=./gate', 'up')
+    assert receipt.read_bytes() == b'original\n' and not (r.root/'called').exists()
+
+
+def fetch_config_order(r):
+    receipt = policy_remotes(r)
+    for key in ('fetch.all', 'fetch.prune', 'fetch.prunetags', 'fetch.showforcedupdates', 'submodule.recurse'):
+        yield from check_policy_failure(r, receipt, '-c', key+'=bad', '-c', key+'=true')
+    yield from check_policy_failure(r, receipt, '-c', 'fetch.prune=bad')
+    yield from check_policy_failure(r, receipt, '-c', 'fetch.output=bad', '-c', 'fetch.output=full')
+    yield from check_policy_failure(r, receipt, '-c', 'fetch.output', '-c', 'fetch.output=compact')
+    yield step('-c', 'fetch.prune=bad', 'ls-remote', '--get-url', 'up')
+    yield step('-c', 'fetch.writecommitgraph=bad', '-c', 'fetch.writecommitgraph=false',
+               'fetch', '-q', '--no-auto-maintenance', 'up')
+
+
+def fetch_job_config(r):
+    receipt = policy_remotes(r)
+    for key in ('fetch.parallel', 'submodule.fetchjobs'):
+        for suffix in ('', '=bad', '=-1', '=2147483648'):
+            yield from check_policy_failure(r, receipt, '-c', key+suffix, '-c', key+'=1')
+        yield step('-c', key+'=-1', 'fetch', '--jobs=1', '--upload-pack=./gate', 'up')
+        assert not (r.root/'called').exists()
+    yield step('-c', 'fetch.parallel=0x1', '-c', 'submodule.fetchjobs=0', 'fetch', '-q', '--all')
+
+
+def fetch_skip_aliases(r):
+    receipt = policy_remotes(r)
+    for options, count in [(('skipfetchall',), 1), (('skipdefaultupdate',), 1),
+                           (('skipfetchall=true', 'skipdefaultupdate=false'), 2),
+                           (('skipfetchall=false', 'skipdefaultupdate=true'), 1),
+                           (('skipdefaultupdate', 'skipfetchall='), 2)]:
+        args = [arg for opt in options for arg in ('-c', 'remote.side.one.'+opt)]
+        yield step(*args, 'fetch', '-q', '--all', '--jobs=1')
+        assert len(receipt.read_bytes().splitlines()) == count
+    yield step('-c', 'remote.side.one.skipfetchall', 'fetch', '-q', '--multiple', 'side.one')
+    assert len(receipt.read_bytes().splitlines()) == 1
+    yield step('-c', 'remote.up.skipdefaultupdate', '-c', 'remote.side.one.skipfetchall', 'fetch', '--all')
+    assert receipt.read_bytes() == b''
+
+
+def fetch_byte_policy(r):
+    seed(r)
+    r.setup('clone', '-q', '--bare', '.', '../peer')
+    r.setup('-C', '../peer', 'config', 'remote.origin.url', '../repo')
+    r.setup('update-ref', 'refs/remotes/up/gone', 'HEAD')
+    r.setup('tag', 'stale')
+    with (r.root/'.git/config').open('ab') as f:
+        f.write(b'[fetch]\n prune = true\n pruneTags = true\n[remote "up-\xff"]\n url = ../peer\n'
+                b' fetch = +refs/heads/*:refs/remotes/up/*\n prune = false\n pruneTags = false\n')
+    yield step('fetch', '-q', b'up-\xff')
+    assert r.setup('rev-parse', '--verify', 'refs/remotes/up/gone') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('tag', '-l') == b'stale\n'
+    yield step('fetch', '-q', '--prune', b'up-\xff')
+    assert not r.setup('for-each-ref', 'refs/remotes/up/gone')
+    assert r.setup('tag', '-l') == b'stale\n'
+    yield step('fetch', '-q', '--prune', '--prune-tags', b'up-\xff')
+    assert not r.setup('tag', '-l')
+
+
+def fetch_tag_options(r):
+    prefetch_peer(r)
+    key = 'remote.up.tagopt'
+    r.setup('config', key, '--no-tags')
+    for arg in (key+'=unknown', key+'=', key):
+        yield step('-c', arg, 'fetch', '-q', 'up')
+        assert not r.setup('tag', '-l')
+    yield step('-c', key+'=--tags', '-c', key+'=ignore', 'fetch', '-q', '--no-tags', 'up')
+    assert not r.setup('tag', '-l')
+    yield step('-c', key+'=--tags', '-c', key+'=ignore', 'fetch', '-q', 'up')
+    assert r.setup('tag', '-l') == b'one\n'
+    yield step('-c', key, 'ls-remote', '--get-url', 'up')
+
+
 def fetch_all(r):
     seed(r)
     for name in ('z', 'a', 'other'):
@@ -7493,6 +7640,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.upload-selection': upload_selection,
          'fetch.upload-missing': upload_missing,
          'fetch.transport-missing': transport_missing,
+         'fetch.missing-fields': fetch_missing_fields,
+         'fetch.missing-routes': fetch_missing_routes,
+         'fetch.remote-booleans': fetch_remote_booleans,
+         'fetch.skipped-specs': fetch_skipped_specs,
+         'fetch.negative-width': fetch_negative_width,
+         'fetch.config-order': fetch_config_order,
+         'fetch.job-config': fetch_job_config,
+         'fetch.skip-aliases': fetch_skip_aliases,
+         'fetch.tag-options': fetch_tag_options,
+         'fetch.byte-policy': fetch_byte_policy,
          'fetch.upload-lazy': upload_lazy,
          'ls-remote.option-prefixes': listing_option_prefixes,
          'ls-remote.option-stop': listing_option_stop,
