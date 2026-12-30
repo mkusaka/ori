@@ -27,11 +27,19 @@ fn start_response(
     crate::http_frames::start_response(&mut child.output, &mut child.input, login)
 }
 
+#[derive(Default)]
+struct Request {
+    fetch: bool,
+    banded: bool,
+}
+
 // Only the helper may emit the response-end packet between HTTP entities.
-fn relay(mut reader: Reader<impl Read>, out: &mut dyn Write, advertisement: bool) -> io::Result<()> {
+fn relay(mut reader: Reader<impl Read>, out: &mut dyn Write, advertisement: bool) -> io::Result<Request> {
     let mut buf = Vec::new();
+    let mut request = Request::default();
+    let mut arguments = false;
     if advertisement {
-        let version = reader.read()?;
+        let version = reader.read_untraced()?;
         if !matches!(version, Packet::Data(b"version 2\n" | b"version 2")) {
             return Err(unsupported("stateless-connect requires protocol v2"));
         }
@@ -39,15 +47,74 @@ fn relay(mut reader: Reader<impl Read>, out: &mut dyn Write, advertisement: bool
         version.encode(&mut buf)?;
     }
     loop {
-        let packet = reader.read()?;
-        if packet == Packet::ResponseEnd {
-            return Err(crate::invalid("unexpected response-end packet"));
+        // The caller owns packet tracing; opaque options and replies may contain private data.
+        let packet = reader.read_untraced()?;
+        match packet {
+            Packet::ResponseEnd => return Err(crate::invalid("unexpected response-end packet")),
+            Packet::Delimiter => arguments = true,
+            Packet::Data(b"command=fetch" | b"command=fetch\n") if !arguments => request.fetch = true,
+            Packet::Data(b"sideband-all" | b"sideband-all\n") if arguments => request.banded = true,
+            _ => (),
         }
         packet.encode(&mut buf)?;
         out.write_all(&buf)?;
         if packet == Packet::Flush {
+            return Ok(request);
+        }
+        buf.clear();
+    }
+}
+
+// Charge metadata across all rounds. Only the final pack section bypasses the
+// allowance, and only until this entity's flush. Reader does not read ahead.
+fn reply(input: &mut io::Take<impl Read>, out: &mut dyn Write, request: Request) -> io::Result<()> {
+    let mut reader = Reader::new(input);
+    let mut header = true;
+    let mut buf = Vec::new();
+    loop {
+        let packet = reader.read_untraced()?;
+        let mut pack = false;
+        match packet {
+            Packet::ResponseEnd => return Err(crate::invalid("unexpected response-end packet")),
+            Packet::Delimiter => header = true,
+            Packet::Data(data) if header && request.fetch => {
+                // Leave early ERR replies opaque. Progress may precede a section header.
+                if !request.banded || !data.starts_with(&[2]) {
+                    header = false;
+                    pack = if request.banded {
+                        matches!(data, b"\x01packfile" | b"\x01packfile\n")
+                    } else {
+                        matches!(data, b"packfile" | b"packfile\n")
+                    };
+                }
+            }
+            _ => (),
+        }
+        packet.encode(&mut buf)?;
+        out.write_all(&buf)?;
+        if pack {
+            return pack_packets(Reader::new(reader.into_inner().get_mut()), out);
+        }
+        if packet == Packet::Flush {
             return Ok(());
         }
+        buf.clear();
+    }
+}
+
+fn pack_packets(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<()> {
+    let mut buf = Vec::new();
+    loop {
+        let packet = reader.read_untraced()?;
+        match packet {
+            Packet::Data(bytes) => {
+                crate::packet::sideband(bytes)?;
+            }
+            Packet::Flush => return out.write_all(b"0000"),
+            _ => return Err(crate::invalid("invalid pack packet")),
+        }
+        packet.encode(&mut buf)?;
+        out.write_all(&buf)?;
         buf.clear();
     }
 }
@@ -62,24 +129,28 @@ impl crate::http_settings::Settings {
         out: &mut dyn Write,
     ) -> io::Result<()> {
         let mut channel = Channel::http(cwd, url, Version::V2, false, self)?;
-        let mut advertisement = true;
-        loop {
-            relay(Reader::new(&mut channel), out, advertisement)?;
+        relay(Reader::new(&mut channel), out, true)?;
+        if channel.read(&mut [0])? != 0 {
+            return Err(crate::invalid("trailing HTTP response data"));
+        }
+        out.flush()?;
+        while !input.fill_buf()?.is_empty() {
+            let mut request = Request::default();
+            channel.send(|body| {
+                request = relay(Reader::new(input.by_ref().take(64 << 20)), body, false)?;
+                Ok(())
+            })?;
+            let Channel::Stateless(response, _) = &mut channel else {
+                return Err(crate::invalid("expected HTTP response"));
+            };
+            reply(response, out, request)?;
             if channel.read(&mut [0])? != 0 {
                 return Err(crate::invalid("trailing HTTP response data"));
             }
-            if advertisement {
-                channel = channel.streaming_pack();
-                advertisement = false;
-            } else {
-                out.write_all(b"0002")?;
-            }
+            out.write_all(b"0002")?;
             out.flush()?;
-            if input.fill_buf()?.is_empty() {
-                return channel.finish();
-            }
-            channel.send(|body| relay(Reader::new(input.by_ref().take(64 << 20)), body, false))?;
         }
+        channel.finish()
     }
 
     /// The v2 capability listing belongs to upload-pack, not to the archive client.
@@ -146,13 +217,12 @@ fn archive_packets(input: impl Read, out: &mut dyn Write, request: bool) -> io::
             return Err(crate::invalid("missing archive flush"));
         }
         Packet::Flush.encode(&mut buf)?;
+        out.write_all(&buf)?;
+        return pack_packets(reader, out);
     }
     loop {
         let packet = reader.read_untraced()?;
         match packet {
-            Packet::Data(data) if !request => {
-                crate::packet::sideband(data)?;
-            }
             Packet::Data(data) if data.starts_with(b"argument ") => (),
             Packet::Flush => (),
             _ => return Err(crate::invalid("invalid archive packet")),
@@ -237,6 +307,31 @@ fn fragmented_resource_retries_the_same_writes() -> io::Result<()> {
         copy_resource(a.chain(b), &mut retry)?;
         assert_eq!(retry.writes, [65_536, 65_536, 3]);
         assert_eq!(retry.bytes, data);
+    }
+    Ok(())
+}
+
+#[test]
+fn stateless_metadata_budget() -> io::Result<()> {
+    let pack = b"0006\x01P0008\x01ACK0000";
+    for (arguments, section) in
+        [(b"0001".as_slice(), b"000dpackfile\n".as_slice()), (b"00010011sideband-all\n", b"0005\x02000e\x01packfile\n")]
+    {
+        let request = [b"0011command=fetch".as_slice(), arguments, b"0000"].concat();
+        let fetch = relay(Reader::new(request.as_slice()), &mut io::sink(), false)?;
+        let response = [section, pack, b"0000"].concat();
+        let mut wire = response.as_slice().take(section.len() as u64 + 3);
+        let mut copied = Vec::new();
+        reply(&mut wire, &mut copied, fetch)?;
+        assert_eq!(copied, [section, pack].concat());
+        assert_eq!(wire.limit(), 3);
+        assert!(reply(&mut wire, &mut copied, Request::default()).is_err());
+    }
+    // Neither a different command nor a data line inside a section starts a pack.
+    for (fetch, prefix) in [(false, b"".as_slice()), (true, b"0008NAK\n")] {
+        let data = [prefix, b"000cpackfile", pack].concat();
+        let mut wire = data.as_slice().take(prefix.len() as u64 + 12);
+        assert!(reply(&mut wire, &mut io::sink(), Request { fetch, banded: false }).is_err());
     }
     Ok(())
 }
