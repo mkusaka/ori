@@ -1058,7 +1058,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     // skips merge_working_tree altogether. Even -f must not discard edits,
     // lock the index, clear REUC, or recompute the cache tree in this case.
     let do_merge = !opts.plain_create || opts.create.is_none() || opts.name.is_some() || opts.orphan;
-    let mut retry = false;
+    let mut retry = Retry::None;
     let mut conflict = false;
     let verify =
         target.branch.as_deref().filter(|_| !opts.orphan).map(RefName::new).transpose()?.map(|name| fori_refs::Edit {
@@ -1128,7 +1128,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             }
             return Ok(ExitStatus::Failure);
         }
-        let Some(base) = from.filter(|_| retry) else {
+        let Some(base) = from.filter(|_| retry != Retry::None) else {
             return Ok(if opts.discard { ExitStatus::Fatal } else { ExitStatus::Failure });
         };
         let label = old.name.strip_prefix(b"refs/heads/").unwrap_or(&old.name);
@@ -1138,8 +1138,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             options.style = style;
         }
         let ignored = if opts.preserve_ignored { Ignored::Preserve } else { Ignored::Overwrite };
-        let Some(unmerged) = crate::stash::switch_with_local(ctx, &*store, &objects, base, to, options, ignored)?
-        else {
+        let reset = (retry == Retry::Merge).then_some(ignored);
+        let Some(unmerged) = crate::stash::switch_with_local(ctx, &*store, &objects, base, to, options, reset)? else {
             return Ok(ExitStatus::Failure);
         };
         conflict = unmerged;
@@ -1252,7 +1252,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
     }
     ctx.out.write_all(&tracking_report).map_err(crate::output_error)?;
-    if retry && !opts.quiet {
+    if retry == Retry::Merge && !opts.quiet {
         ctx.line(b"The following paths have local changes:")?;
         // The original scan predates autostash application. Report the new
         // worktree, including conflict paths, against the published target.
@@ -1384,6 +1384,16 @@ pub(super) fn restore_saved<H: HashKind>(
     if transition(ctx, objects, None, to, (operation, Ignored::Overwrite), true)? {
         return Ok(true);
     }
+    refresh_refused(ctx, objects, image, operation)?;
+    Ok(false)
+}
+
+pub(super) fn refresh_refused<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    image: crate::stage::Snapshot<H>,
+    operation: Operation,
+) -> Result<()> {
     if image.index.conflicts().next().is_none()
         && let Some(lock) = LockedIndex::optional(ctx, image)
     {
@@ -1400,7 +1410,7 @@ pub(super) fn restore_saved<H: HashKind>(
         }
         checked.refresh(ctx)?;
     }
-    Ok(false)
+    Ok(())
 }
 
 pub(super) fn clone_checkout<H: HashKind>(
@@ -1556,6 +1566,13 @@ pub(super) fn discard_scanned<H: HashKind>(
     install(ctx, objects, None, tree, Operation::Discard, true, Extras { observed: Some(observed), ..Extras::EMPTY })
 }
 
+#[derive(PartialEq, Eq)]
+enum Retry {
+    None,
+    Merge,
+    SaveOnly,
+}
+
 struct Extras<'a, H: HashKind> {
     recursion: Option<nested::Phase<'a>>,
     observed: Option<Scanned<H>>,
@@ -1564,7 +1581,7 @@ struct Extras<'a, H: HashKind> {
     unresolved: Option<&'a mut Option<fori_index::Image<H>>>,
     destination: Option<(Id<H>, Option<&'a [u8]>)>,
     verify: Option<&'a dyn Fn() -> Result<()>>,
-    retry: Option<&'a mut bool>,
+    retry: Option<&'a mut Retry>,
     preserve_ignored: bool,
 }
 
@@ -2351,7 +2368,7 @@ fn install_checked<H: HashKind>(
                 })
             {
                 if let Some(retry) = retry {
-                    *retry = true;
+                    *retry = Retry::Merge;
                 } else {
                     report(
                         ctx,
@@ -2685,11 +2702,12 @@ fn install_checked<H: HashKind>(
     }
     if !untracked_removals.is_empty() {
         // A staged deletion also needs the -m recovery ref before the protected reset.
-        if !preserve_ignored
-            && !untracked_removals.iter().any(|path| directories.contains(path))
-            && let Some(retry) = retry
-        {
-            *retry = true;
+        if !preserve_ignored && let Some(retry) = retry {
+            *retry = if untracked_removals.iter().any(|path| directories.contains(path)) {
+                Retry::SaveOnly
+            } else {
+                Retry::Merge
+            };
             return Ok(false);
         }
         let reasons: Vec<_> =
@@ -2725,7 +2743,7 @@ fn install_checked<H: HashKind>(
                 && (!reasons.iter().any(|(_, reason)| *reason == Refusal::Untracked)
                     || changes.as_ref().is_some_and(|out| !out.is_empty()))
             {
-                *retry = true;
+                *retry = Retry::Merge;
             } else {
                 report(ctx, &reasons, operation == Operation::Integrate, &directories, &parents, &[])?;
             }

@@ -20,7 +20,7 @@ pub(crate) fn switch_with_local<H: HashKind>(
     old: Id<H>,
     target: Id<H>,
     options: fori_diff::merge::Options<'_>,
-    ignored: Ignored,
+    reset: Option<Ignored>,
 ) -> Result<Option<bool>> {
     let name = RefName::new(b"CHECKOUT_AUTOSTASH_HEAD")?;
     if let Some(id) = store.resolve(name)?.id {
@@ -57,6 +57,11 @@ pub(crate) fn switch_with_local<H: HashKind>(
     refs::publish(ctx, store, &[edit], false)
         .inspect_err(|_| super::Recovery::published(store, name, id, "CHECKOUT_AUTOSTASH_HEAD"))?;
     let recovery = super::Recovery::new("CHECKOUT_AUTOSTASH_HEAD", id);
+    // A directory refusal survives the save, even if a peer has since moved the obstruction.
+    let Some(ignored) = reset else {
+        crate::switch::refresh_refused(ctx, objects, snapshot, Operation::DiscardTracked)?;
+        return Err(Error::invalid("could not reset --hard"));
+    };
     if !crate::switch::restore_saved(ctx, objects, old, Operation::DiscardTracked)? {
         return Err(Error::invalid("checkout failed; changes saved in CHECKOUT_AUTOSTASH_HEAD"));
     }

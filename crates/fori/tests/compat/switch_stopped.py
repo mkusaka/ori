@@ -138,6 +138,59 @@ def before_head(base, trace, algorithm, table):
     check(not r.errors, r.errors)
 
 
+def blocked_autostash(base, trace):
+    for dispute in ('unchanged', 'moved', 'replaced', 'index'):
+        r = Repo(base/dispute, FORI, trace, False)
+        r.git('switch -qc topic')
+        dirty, directory = r.root/'one', r.root/'three'
+        dirty.write_bytes(b'incoming\n')
+        directory.write_bytes(b'tracked\n')
+        r.git('add three')
+        r.git('commit -qam incoming')
+        tip = r.oid()
+        r.git('rm three')
+        dirty.write_bytes(b'dirty\n')
+        directory.mkdir()
+        child = directory/'child'
+        child.write_bytes(b'untracked\n')
+        original = child.stat(), dirty.stat()
+        index = r.dot/'index'
+        receipt = []
+
+        def replace():
+            if dispute in ('moved', 'replaced'):
+                directory.rename(r.root/'away')
+                if dispute == 'replaced':
+                    directory.write_bytes(b'peer replacement\n')
+            if dispute == 'index':
+                (r.root/'two').write_bytes(b'peer stage\n')
+                r.git('add two')
+            receipt.append((index.stat(), index.read_bytes()))
+
+        cmd = 'checkout -m main'
+        r.overlap(cmd, 'rename CHECKOUT_AUTOSTASH_HEAD', 'rev-parse HEAD', pause_candidate=True,
+                  receipt=replace, success=(False, True), expected_status=128)
+        check(not r.errors and len(receipt) == 1, (dispute, r.errors))
+        saved = r.oid('CHECKOUT_AUTOSTASH_HEAD')
+        check(r.oid(saved + '^') == tip and r.git('show ' + saved + ':one') == b'dirty', saved)
+        check(not r.git('ls-tree ' + saved + '^2 -- three') and not r.git('ls-tree ' + saved + ' -- three'), saved)
+        check(saved.encode() in r.gated_stderr and b'could not reset --hard' in r.gated_stderr, r.gated_stderr)
+        if dispute == 'index':
+            check(os.path.samestat(receipt[0][0], index.stat()) and receipt[0][1] == index.read_bytes(), dispute)
+            check(r.git('show :two') == b'peer stage', dispute)
+        retry = r.run(cmd, exe=FORI)
+        check(retry.returncode == 128 and r.oid('CHECKOUT_AUTOSTASH_HEAD') == saved, retry.stderr)
+        check(r.oid() == tip and not r.git('ls-files three'), dispute)
+        check(os.path.samestat(original[1], dirty.stat()) and dirty.read_bytes() == b'dirty\n', dispute)
+        if dispute in ('moved', 'replaced'):
+            child = r.root/'away/child'
+            check(not directory.exists() if dispute == 'moved' else directory.read_bytes() == b'peer replacement\n', dispute)
+        check(os.path.samestat(original[0], child.stat()) and child.read_bytes() == b'untracked\n', dispute)
+        check(not list(r.dot.rglob('*.lock')), dispute)
+        r.git('fsck --strict')
+        print('blocked checkout autostash', dispute, 'PASS recovery and retry')
+
+
 def editor(base, trace, algorithm, table):
     r = Repo(base, FORI, trace, table, algorithm=algorithm)
     r.git('branch dest HEAD~')
@@ -1323,6 +1376,7 @@ def main():
             source_lists(root/f'source-lists-{algorithm}', trace, algorithm, table)
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
+        blocked_autostash(root/'blocked-autostash', trace)
         intent_patch_peers(root/'intent-patch', trace)
         print('Interactive intent-to-add selections preserved peer indexes and worktree edits')
         empty_patch_peers(root/'empty-patch', trace)
