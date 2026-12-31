@@ -220,7 +220,11 @@ impl Endpoint {
         version: Version,
         command: Option<&OsStr>,
     ) -> io::Result<Negotiated> {
-        let service = command.map_or(Service::Push(version), |program| Service::Custom(version, program));
+        let standard = Service::Push(version);
+        let service = match command {
+            Some(program) if program != standard.program() => Service::Custom(version, program),
+            _ => standard,
+        };
         self.connect(cwd, ssh, service)
     }
 
@@ -249,7 +253,7 @@ impl Endpoint {
         service: Service<'_>,
         depth: Option<u8>,
     ) -> io::Result<Negotiated> {
-        let upload = match self {
+        let mut upload = match self {
             Self::Local(path) | Self::File(path) => {
                 let mut command = if let Service::Custom(_, program) = service {
                     Upload::custom_service(program)
@@ -271,6 +275,10 @@ impl Endpoint {
             Self::Git(git) => git.open(cwd, service, ssh.family)?,
             Self::Http | Self::Https => return Err(crate::unsupported("HTTP transport requires configured session")),
         };
+        // A commandless receive-pack sends no report. Close both pipes before waiting for it.
+        if matches!(service, Service::Push(_)) && matches!(self, Self::Local(_) | Self::File(_) | Self::Ssh { .. }) {
+            upload.flush_echo = false;
+        }
         Negotiated::start(upload)
     }
 }

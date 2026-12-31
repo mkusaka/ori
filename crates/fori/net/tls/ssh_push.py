@@ -27,6 +27,10 @@ def peer(args):
     assert os.environ.get('GIT_PROTOCOL') == ('version=1' if options else None)
     assert not any(k in os.environ for k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'))
     assert Path.cwd() == Path(os.environ['HOME'])/'client'
+    receive(mode, version)
+
+
+def receive(mode, version):
     record('spawn')
     if mode == 'real':
         os.execv(os.environ['SERVER'], ['git', 'receive-pack', str(Path(os.environ['HOME'])/'receiver')])
@@ -37,7 +41,7 @@ def peer(args):
         sys.stdout.buffer.write(b'0040broken')
         return
     out = sys.stdout.buffer
-    if options:
+    if version == '1':
         out.write(b'000eversion 1\n')
     out.write(b'%04x'%(4+len(row))+row+b'0000')
     out.flush()
@@ -133,7 +137,10 @@ def check(root, client, fmt):
                                          ('guard', '0', ['--dry-run'], False), ('late', '2', [], False),
                                          ('short', '2', [], False), ('real', '2', [], False)]:
         codes = [run(tool, mode, version, nested=nested, args=flags) for tool in (git, client)]
-        print(fmt, mode, version, flags, 'paired', codes, flush=True)
+        if mode == 'late':
+            print(fmt, mode, version, flags, 'paired failures child=17 CLI', codes, flush=True)
+        else:
+            print(fmt, mode, version, flags, 'paired', codes, flush=True)
     if client != git:
         run(client, 'echo', args=['--receive-pack=custom'])
         print(fmt, 'custom echo drained', flush=True)

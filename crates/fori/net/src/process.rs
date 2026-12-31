@@ -93,7 +93,7 @@ pub struct Upload {
     pub input: Box<dyn io::Write + Send>,
     pub output: Box<dyn io::Read + Send>,
     child: Option<Running>,
-    flush_echo: bool,
+    pub(super) flush_echo: bool,
 }
 impl Upload {
     pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
@@ -634,9 +634,6 @@ impl Ssh {
         }
         let mut c = make(kind, false);
         c.arg(remote(service, path));
-        let mut upload = Upload::spawn(c)?;
-        // A commandless receive-pack has no reply. Close both pipes before waiting, as Git does.
-        upload.flush_echo = !matches!(service, Service::Push(_));
-        Ok(upload)
+        Upload::spawn(c)
     }
 }
