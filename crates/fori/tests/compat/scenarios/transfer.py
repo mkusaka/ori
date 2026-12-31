@@ -4535,6 +4535,36 @@ def fetch_linked_branch(r):
     assert r.setup('rev-parse', 'topic') == r.setup('rev-parse', 'main^')
 
 
+def fetch_branch_owner(r, mode):
+    seed(r)
+    r.setup('worktree', 'add', '-qb', 'topic', '../linked')
+    r.setup('branch', 'free')
+    old = r.setup('rev-parse', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'incoming')
+    new = r.setup('rev-parse', 'HEAD')
+    args = ['fetch', '-q', '--no-tags']
+    if mode == 'atomic':
+        args.append('--atomic')
+    if mode == 'staged':
+        (r.root/'.git/modules').mkdir()
+        args.append('--no-write-fetch-head')
+        r.write('.git/FETCH_HEAD', b'previous\n')
+    if mode == 'packed':
+        r.setup('pack-refs', '--all')
+    specs = ['.', '+main:refs/heads/free', '+main:refs/heads/topic']
+    # The branch checked out elsewhere is not a lock rejection. It
+    # prevents the other destination from being published as well.
+    yield step(*args, *specs)
+    assert r.setup('rev-parse', 'free') == r.setup('-C', '../linked', 'rev-parse', 'HEAD') == old
+    yield step(*args, '--update-head-ok', *specs)
+    assert r.setup('rev-parse', 'free') == r.setup('-C', '../linked', 'rev-parse', 'HEAD') == new
+    assert r.setup('-C', '../linked', 'symbolic-ref', 'HEAD') == b'refs/heads/topic\n'
+    if mode == 'staged':
+        assert (r.root/'.git/FETCH_HEAD').read_bytes() == b'previous\n'
+    assert not list((r.root/'.git').rglob('*.lock'))
+    r.setup('--no-lazy-fetch', 'fsck', '--strict', '--full')
+
+
 def fetch_renamed_default(r):
     seed(r)
     r.setup('remote', 'add', 'source', '.')
@@ -17595,6 +17625,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.recursive-all': lambda r: recursive_policy(r, True),
          'push.offline-promisor': offline_promisor,
          'fetch.linked-branch': fetch_linked_branch,
+         'fetch.owner-ordinary': lambda r: fetch_branch_owner(r, 'ordinary'),
+         'fetch.owner-atomic': lambda r: fetch_branch_owner(r, 'atomic'),
+         'fetch.owner-staged': lambda r: fetch_branch_owner(r, 'staged'),
+         'fetch.owner-packed': lambda r: fetch_branch_owner(r, 'packed'),
          'fetch.readonly': fetch_readonly,
          'fetch.renamed-default': fetch_renamed_default,
          'fetch.refetch-changed': refetch_changed,

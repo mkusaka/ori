@@ -1347,9 +1347,9 @@ fn fetch<H: HashKind>(
         let mode = if opts.dry_run {
             Publication::DryRun
         } else if opts.atomic {
-            Publication::Atomic
+            Publication::Atomic { update_head: opts.update_head }
         } else {
-            Publication::Each
+            Publication::Each { update_head: opts.update_head }
         };
         let locked = match updates::publish(ctx, &*refs, action, &rows, &deletions, mode, prune_receipt) {
             Ok(paths) => {

@@ -819,7 +819,11 @@ impl<H: HashKind> Pending<H> {
             // Even a dry run installs objects, so it needs their verified cut.
             prepared.finish(&store)?;
         }
-        let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };
+        let mode = if self.opts.dry_run {
+            Publication::DryRun
+        } else {
+            Publication::Atomic { update_head: self.opts.update_head }
+        };
         let mut deletions = self
             .stale
             .iter()

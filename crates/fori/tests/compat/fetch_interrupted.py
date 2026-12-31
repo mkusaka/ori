@@ -436,6 +436,125 @@ def competing_tracking(base, cli, trace, table, peer):
     print('reftable' if table else 'files', peer, 'tracking update retained', flush=True)
 
 
+def protected_updates(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    for path in ('ordinary', 'atomic', 'staged'):
+        modes = ['checkout', 'create', 'reserve', 'allow']
+        if path == 'ordinary':
+            modes.extend(['redirect', 'tag'])
+        elif path == 'atomic':
+            modes.append('prune')
+        for mode in modes:
+            root = base/path/mode
+            r = overlap.Repo(root, cli, trace, table, algorithm=algo)
+            r.git('clone -q . ../source')
+            r.git('remote add origin ../source')
+            r.git('-C ../source commit -qm incoming --allow-empty')
+            incoming = r.git('-C ../source rev-parse HEAD')
+            old = r.git('rev-parse HEAD')
+            r.git('worktree add -q --detach ../linked HEAD')
+            dest = 'refs/heads/topic'
+            args = ['fetch', '-q', '--no-tags']
+            if mode == 'prune':
+                dest = 'refs/heads/copied/topic'
+                r.git('branch copied/stale')
+                r.git('-C ../source branch sent/topic')
+                (r.dot/'FETCH_HEAD').write_bytes(b'previous\n')
+                args.append('--prune')
+            if path == 'staged':
+                (r.dot/'modules').mkdir()
+            if path == 'atomic':
+                args.append('--atomic')
+            if mode == 'allow':
+                args.append('--update-head-ok')
+            if mode in ('redirect', 'tag'):
+                dest = 'refs/tags/topic' if mode == 'tag' else 'refs/remotes/origin/main'
+                action = 'git -c core.hooksPath=/dev/null symbolic-ref '+dest+' refs/heads/main'
+            elif mode == 'reserve':
+                action = 'touch .git/BISECT_LOG; echo topic >.git/BISECT_START'
+            else:
+                action = 'git -c core.hooksPath=/dev/null -C ../linked symbolic-ref HEAD '+dest
+            if mode != 'create':
+                r.git('update-ref '+dest+' HEAD')
+            r.git('branch free')
+            # Change ownership after mapping, while servicing the pack request.
+            # Atomic and staged transactions must also recheck after prepare.
+            if path == 'ordinary':
+                hook = root/'serve'
+                args.append('--upload-pack=../serve')
+                hook.write_text(f'''#!/bin/sh
+set -e
+git upload-pack --stateless-rpc --advertise-refs "$@"
+git upload-pack --stateless-rpc "$@"
+git upload-pack --stateless-rpc "$@" >../reply
+{action}
+touch ../changed
+exec cat ../reply
+''')
+            else:
+                hook = r.dot/'hooks/reference-transaction'
+                hook.parent.mkdir(exist_ok=True)
+                hook.write_text(f'''#!/bin/sh
+set -e
+if grep -q '{dest}$'; then
+    echo "$1" >>../phases
+    if test "$1" = prepared; then
+        {action}
+        touch ../changed
+    fi
+fi
+''')
+            if mode == 'prune':
+                args.extend(['../source', '+refs/heads/sent/*:refs/heads/copied/*'])
+            else:
+                args.extend(['origin', '+main:refs/heads/free', '+main:'+dest])
+            cmd = ' '.join(args)
+            hook.chmod(0o755)
+            result = r.run(cmd, exe=cli)
+            assert (root/'changed').exists(), result
+            assert r.git('rev-parse main') == old
+            assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+            if path != 'ordinary':
+                end = 'committed' if mode == 'allow' else 'aborted'
+                assert (root/'phases').read_text().splitlines() == ['preparing', 'prepared', end]
+            if mode == 'allow':
+                assert not result.returncode and r.git('rev-parse '+dest) == incoming, result
+                assert r.git('rev-parse free') == incoming
+            else:
+                assert r.git('rev-parse free') == old
+                if mode == 'prune':
+                    assert r.git('rev-parse copied/stale') == old
+                    assert (r.dot/'FETCH_HEAD').read_bytes() == b'previous\n'
+                message = b'changed during fetch' if mode in ('redirect', 'tag') else b'refusing to fetch into branch'
+                assert result.returncode and message in result.stderr, result
+                if mode == 'create':
+                    assert not r.git('for-each-ref '+dest)
+                else:
+                    assert r.git('rev-parse '+dest) == old
+            hook.unlink()
+            if mode in ('redirect', 'tag'):
+                assert r.git('symbolic-ref '+dest) == b'refs/heads/main'
+                r.git('symbolic-ref --delete '+dest)
+                r.git('update-ref '+dest+' HEAD')
+            elif mode == 'reserve':
+                assert (r.dot/'BISECT_START').read_bytes() == b'topic\n'
+                (r.dot/'BISECT_START').unlink()
+                (r.dot/'BISECT_LOG').unlink()
+            else:
+                assert r.git('-C ../linked symbolic-ref HEAD') == dest.encode()
+                r.git('-C ../linked update-ref --no-deref HEAD '+old.decode())
+            retry = r.run(cmd.replace(' --upload-pack=../serve', ''), exe=cli)
+            assert not retry.returncode and r.git('rev-parse '+dest) == incoming, retry
+            if mode == 'prune':
+                assert not r.git('for-each-ref refs/heads/copied/stale')
+                assert r.git('rev-parse FETCH_HEAD') == incoming
+            else:
+                assert r.git('rev-parse free') == incoming
+            assert r.git('rev-parse main') == old and r.git('-C ../linked rev-parse HEAD') == old
+            r.git('--no-lazy-fetch fsck --full --strict')
+            print(algo, path, mode, 'fetch update and retry PASS', flush=True)
+
+
 def protected_prune(base, cli, trace, table):
     r = overlap.Repo(base, cli, trace, table)
     r.git('branch copied/stale')
@@ -2148,6 +2267,7 @@ def check(base, cli):
         competing_registration(base/('register'+str(table)), cli, trace, table)
         competing_upstream(base/('upstream'+str(table)), cli, trace, table)
         redirected_upstream(base/('redirect'+str(table)), cli, trace, table)
+        protected_updates(base/('updates'+str(table)), cli, trace, table)
         protected_prune(base/('protected'+str(table)), cli, trace, table)
         for peer in ('fetch', 'push'):
             competing_tracking(base/(peer+str(table)), cli, trace, table, peer)

@@ -115,13 +115,6 @@ pub(crate) fn prepare<'a, H: HashKind>(
     let mut targets = Vec::new();
     let mut rows = Vec::with_capacity(plan.rows.len());
     let mut head = None;
-    let checked_out = |name: &[u8], path: &std::path::Path| {
-        Error::invalid(format!(
-            "refusing to fetch into branch '{}' checked out at '{}'",
-            String::from_utf8_lossy(name),
-            path.display()
-        ))
-    };
     for row in &plan.rows {
         let dest = row.destination(&plan.destinations).map(RefName::qualified).transpose()?;
         if let Some(name) = dest {
@@ -153,9 +146,8 @@ pub(crate) fn prepare<'a, H: HashKind>(
             action: Mapping { force: force || row.force, wildcard: row.wildcard, peer_changed: false },
         });
     }
-    if !update_head && let Some((name, root)) = occupied_branch(ctx, refs, targets.iter().map(|name| name.as_bytes()))?
-    {
-        return Err(checked_out(name, &root));
+    if !update_head {
+        check_branches(ctx, refs, targets.iter().map(|name| name.as_bytes()))?;
     }
     let mut page = RefPage::default();
     let next = refs.read_batch(Query::Candidates(&targets), &mut page)?;
@@ -302,9 +294,28 @@ pub(crate) fn decide<'a, H: HashKind>(
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Publication {
-    Atomic,
-    Each,
+    Atomic { update_head: bool },
+    Each { update_head: bool },
     DryRun,
+}
+
+fn checked_out(name: &[u8], path: &std::path::Path) -> Error {
+    Error::invalid(format!(
+        "refusing to fetch into branch '{}' checked out at '{}'",
+        String::from_utf8_lossy(name),
+        path.display()
+    ))
+}
+
+fn check_branches<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    names: impl Iterator<Item = &'a [u8]>,
+) -> Result<()> {
+    if let Some((name, root)) = occupied_branch(ctx, refs, names)? {
+        return Err(checked_out(name, &root));
+    }
+    Ok(())
 }
 
 fn occupied_branch<'a, H: HashKind>(
@@ -396,14 +407,21 @@ pub(crate) fn publish_tracking_with<H: HashKind>(
     })
 }
 
-// An ID comparison alone can accept a peer's new symref to the same
-// commit. Check the raw shape after prepare, while the edits are locked.
-fn check_direct<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>]) -> Result<()> {
+// A peer can check out a destination or redirect it to the same commit
+// during transfer. Neither change is detected by comparing IDs alone.
+fn check_updates<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>], update_head: bool) -> Result<()> {
     let names: Vec<_> = edits.iter().filter(|e| matches!(e.expected, Expected::Id(_))).map(|e| e.name).collect();
-    if names.is_empty() {
+    let branches = !update_head && edits.iter().any(|e| e.name.as_bytes().starts_with(b"refs/heads/"));
+    if names.is_empty() && !branches {
         return Ok(());
     }
     let refs = effects::refs::store::<H>(ctx)?;
+    if branches {
+        check_branches(ctx, &*refs, edits.iter().map(|e| e.name.as_bytes()))?;
+        if names.is_empty() {
+            return Ok(());
+        }
+    }
     let mut page = RefPage::default();
     let next = refs.read_batch(Query::Candidates(&names), &mut page)?;
     let current: HashMap<_, _> = complete_destinations(&page, next)?
@@ -461,19 +479,23 @@ pub(crate) fn publish<H: HashKind>(
     }
     // Git invokes reference-transaction even for an empty fetch or a dry run.
     match mode {
-        Publication::Atomic => {
+        Publication::Atomic { update_head } => {
             if deletions.is_empty() {
-                effects::refs::publish_with(ctx, refs, &edits, false, || check_direct(ctx, &edits))?;
+                effects::refs::publish_with(ctx, refs, &edits, false, || check_updates(ctx, &edits, update_head))?;
             } else {
                 publish_tracking_with(ctx, refs, deletions, &edits, || {
-                    check_direct(ctx, &edits)?;
+                    check_updates(ctx, &edits, update_head)?;
                     prune_receipt()
                 })?;
             }
             Ok(Vec::new())
         }
         Publication::DryRun => effects::refs::publish(ctx, refs, &[], false).map(|()| Vec::new()),
-        Publication::Each => effects::refs::publish_partial(ctx, refs, &edits),
+        Publication::Each { update_head } => {
+            // shortcut: pre-lock only until partial publication supports a post-prepare check.
+            check_updates(ctx, &edits, update_head)?;
+            effects::refs::publish_partial(ctx, refs, &edits)
+        }
     }
 }
 
