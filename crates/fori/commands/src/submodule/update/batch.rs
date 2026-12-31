@@ -162,42 +162,53 @@ impl<H: HashKind> Move<H> {
     }
 }
 
+type PreparedGroup<H> = Vec<Move<H, Prepared<H>>>;
+
 pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     changes: Vec<Move<H>>,
-    populated: Vec<Move<H>>,
+    descendants: &mut super::recursive::Groups<H>,
     force: bool,
-) -> Result<Vec<Move<H, Prepared<H>>>> {
-    if changes.len().saturating_add(populated.len()) > 32 {
+) -> Result<Vec<PreparedGroup<H>>> {
+    let count = changes.len() + descendants.values().map(|group| group.populated.len()).sum::<usize>();
+    if count > 32 {
         return Err(Error::unsupported("large submodule update group"));
     }
-    // Recursive planning has already checked the parent and its incoming
-    // gitlinks. Only siblings must be disjoint, not a leaf and its parent.
-    for siblings in [&changes, &populated] {
-        for (i, change) in siblings.iter().enumerate() {
-            let admin = &change.repo.layout.git_dir;
-            if siblings.iter().take(i).any(|other| {
-                let prior = &other.repo.layout.git_dir;
-                prior.starts_with(admin)
-                    || admin.starts_with(prior)
-                    || other.dir.starts_with(&change.dir)
-                    || change.dir.starts_with(&other.dir)
-            }) {
-                return Err(Error::invalid("overlapping submodule destinations"));
+    // Only a leaf and its own planned parent may overlap. Check across groups
+    // before preparing any fetch, including aliases through custom gitdirs.
+    let mut seen: Vec<&Move<H>> = Vec::with_capacity(count);
+    for (i, change) in changes.iter().enumerate() {
+        let parent = seen.len();
+        let leaves = descendants.get(&i).into_iter().flat_map(|group| &group.populated);
+        for item in std::iter::once(change).chain(leaves) {
+            let admin = &item.repo.layout.git_dir;
+            for (j, prior) in seen.iter().enumerate() {
+                if j == parent {
+                    continue;
+                }
+                let path = &prior.repo.layout.git_dir;
+                if path.starts_with(admin)
+                    || admin.starts_with(path)
+                    || prior.dir.starts_with(&item.dir)
+                    || item.dir.starts_with(&prior.dir)
+                {
+                    return Err(Error::invalid("overlapping submodule destinations"));
+                }
             }
+            seen.push(item);
         }
     }
-    if populated.is_empty() {
-        let group = changes.len() > 1;
-        return changes.into_iter().map(|m| m.prepare(ctx, force, group)).collect();
-    }
-    // The first parent was preflighted by recursive::plan. Visit its leaves
-    // before moving to the remaining independent top-level checkouts.
-    let mut changes = changes.into_iter();
-    let parent = changes.next().ok_or_else(|| Error::invalid("missing submodule parent"))?;
-    let mut ready = vec![parent.prepare(ctx, force, false)?];
-    for change in populated.into_iter().chain(changes) {
-        ready.push(change.prepare(ctx, force, true)?);
+    let mut ready = Vec::with_capacity(changes.len());
+    for (i, change) in changes.into_iter().enumerate() {
+        // recursive::plan already probed each recursive parent and its leaves.
+        let tree = descendants.get_mut(&i);
+        let mut group = vec![change.prepare(ctx, force, count > 1 && tree.is_none())?];
+        if let Some(tree) = tree {
+            for leaf in tree.populated.drain(..) {
+                group.push(leaf.prepare(ctx, force, false)?);
+            }
+        }
+        ready.push(group);
     }
     Ok(ready)
 }

@@ -8219,6 +8219,40 @@ def module_recursive_hook(r):
     assert (r.base / 'outer/middle/note').read_bytes() == b'ok\n'
 
 
+def module_recursive_groups(r, moving, blocked, init=False):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    outer = ('-C', '../outer')
+    paths = ('a/left', 'z/right')
+    for path, name in zip(paths, ('alpha', 'omega')):
+        r.setup(*outer, *permit, 'submodule', 'add', '--name', name, '../repo', path)
+    r.setup(*outer, 'commit', '-qm', 'parents')
+    r.setup(*outer, *permit, 'submodule', 'update', '--init', '--recursive')
+    pin = r.setup('rev-parse', ':sub')
+    old = r.setup('-C', '../child', 'rev-parse', 'HEAD^')
+    for path in paths:
+        parent = (*outer, '-C', path)
+        r.setup(*parent, '-C', 'sub', 'checkout', '-q', 'HEAD^')
+        if path in moving:
+            r.setup(*parent, 'commit', '-qam', 'previous pin')
+        if path in blocked:
+            r.write('../outer/' + path + '/sub/a', b'local')
+    if init:
+        yield step(*outer, 'submodule--helper', 'update', '--recursive', '--init', '--super-prefix=prefix//')
+    else:
+        yield step(*outer, 'submodule', 'update', '--recursive')
+    for path in paths:
+        parent = (*outer, '-C', path)
+        leaf = (*parent, '-C', 'sub')
+        assert r.setup(*parent, 'rev-parse', 'HEAD') == r.setup(*outer, 'rev-parse', ':' + path)
+        assert r.setup(*parent, 'rev-parse', ':sub') == pin
+        assert r.setup(*leaf, 'rev-parse', 'HEAD') == (old if path in blocked else pin)
+        assert (r.base/'outer'/path/'sub/a').read_bytes() == (b'local' if path in blocked else b'two')
+        r.setup(*parent, 'fsck', '--strict')
+        r.setup(*leaf, 'fsck', '--strict')
+
+
 def module_recursive_ancestors(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -9504,6 +9538,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
          'submodule.recursive-ancestors': module_recursive_ancestors,
+         'submodule.recursive-groups': lambda r: module_recursive_groups(r, ('a/left', 'z/right'), ()),
+         'submodule.recursive-stable': lambda r: module_recursive_groups(r, (), ()),
+         'submodule.recursive-registered': lambda r: module_recursive_groups(r, ('a/left', 'z/right'), (), True),
+         'submodule.recursive-both-blocked': lambda r: module_recursive_groups(r, ('a/left',), ('a/left', 'z/right')),
+         'submodule.recursive-left-blocked': lambda r: module_recursive_groups(r, ('a/left',), ('a/left',)),
+         'submodule.recursive-right-blocked': lambda r: module_recursive_groups(r, ('z/right',), ('z/right',)),
          'submodule.recursive-prefix-obstruction': module_recursive_prefix_obstruction,
          'submodule.recursive-hook': module_recursive_hook,
          'submodule.missing-reference': module_missing_reference,

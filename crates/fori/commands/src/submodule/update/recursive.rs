@@ -28,6 +28,15 @@ pub(super) fn check_manifest(repo: &Repository, expected: Option<Stamp>) -> Resu
     Ok(())
 }
 
+// Descendants are keyed by the scheduled move, never by a display prefix.
+pub(super) type Groups<H> = std::collections::BTreeMap<usize, Descendants<H>>;
+
+pub(super) struct Scope<H: HashKind> {
+    pub(super) groups: std::ops::Range<usize>,
+    pub(super) display: Vec<u8>,
+    pub(super) ancestor: Ancestor<H>,
+}
+
 #[derive(Default)]
 pub(super) struct Descendants<H: HashKind> {
     pub(super) fresh: Vec<Fresh<H>>,
@@ -143,15 +152,23 @@ pub(super) fn plan<H: HashKind>(
         let resolved = revision::head::<H>(&leaf.repo.layout)?;
         let head = resolved.id.ok_or_else(|| Error::unsupported("unborn submodule leaf"))?;
         if head != *target {
-            // Batch preparation records local obstructions without aborting later siblings.
+            // Probe in traversal order so each obstruction is reported with its own parent.
+            let checkout = super::batch::Checkout::capture(&leaf.repo, resolved.name)?;
+            let display = super::display_path(&options.super_prefix, top, &dir);
+            let destination = if switch::probe_submodule_update(&leaf, &store, head, *target, false)? {
+                super::Destination::Local(*target)
+            } else {
+                super::checkout_failure(*target, &display)?;
+                super::Destination::Blocked
+            };
             pins.push((path.clone(), *target));
             populated.push(super::Move {
-                checkout: super::batch::Checkout::capture(&leaf.repo, resolved.name)?,
+                checkout,
                 repo: leaf.repo,
-                display: super::display_path(&options.super_prefix, top, &dir),
+                display,
                 dir,
                 head: Some(head),
-                target: super::Destination::Local(*target),
+                target: destination,
             });
         }
     }

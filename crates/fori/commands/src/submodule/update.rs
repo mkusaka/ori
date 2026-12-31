@@ -96,9 +96,10 @@ struct Plan<H: HashKind> {
     changes: Vec<Move<H>>,
     strategy: Option<Strategy>,
     nested: Vec<Nested<H>>,
-    descendants: Option<recursive::Descendants<H>>,
+    descendants: recursive::Groups<H>,
     warnings: Vec<u8>,
-    parents: Vec<(Vec<u8>, recursive::Ancestor<H>)>,
+    parents: Vec<recursive::Scope<H>>,
+    last_blocked: Option<usize>,
 }
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Result<ExitStatus> {
@@ -433,9 +434,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         changes: Vec::new(),
         strategy: None,
         nested: Vec::new(),
-        descendants: None,
+        descendants: recursive::Groups::new(),
         warnings: Vec::new(),
         parents: Vec::new(),
+        last_blocked: None,
     };
     let mut initial = Initial::default();
     if !plan.visit(ctx, paths, 0, &mut initial)? {
@@ -486,11 +488,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         io::stderr().write_all(&plan.warnings).map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }
-    if plan.descendants.is_none() && !plan.changes.is_empty() && initial.needed() {
+    if !plan.changes.is_empty() && initial.needed() && (plan.changes.len() != 1 || !plan.descendants.contains_key(&0)) {
         return Err(Error::unsupported("mixed submodule update and registration or clone"));
     }
     if matches!(plan.strategy, Some(Strategy::Command(_))) && plan.changes.is_empty() {
-        if initial.register || initial.clones.len() != 1 || plan.descendants.is_some() {
+        if initial.register || initial.clones.len() != 1 || !plan.descendants.is_empty() {
             return Err(Error::unsupported("mixed initial custom submodule update"));
         }
         let retained = initial.clones.pop().ok_or_else(|| Error::invalid("missing retained submodule"))?;
@@ -503,12 +505,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     // Never follow an arbitrary command with a planned write. A leading merge
     // or rebase may precede disjoint, preflighted ordinary checkouts.
     if plan.strategy.is_some()
-        && (plan.descendants.is_some()
+        && (!plan.descendants.is_empty()
             || matches!(plan.strategy, Some(Strategy::Command(_))) && plan.changes.len() != 1)
     {
         return Err(Error::unsupported("multiple submodule strategy transitions"));
     }
-    let recursive::Descendants { mut fresh, populated, pins, manifest } = plan.descendants.unwrap_or_default();
+    // Fresh registration still requires a single changing tree.
+    let mut fresh = plan.descendants.get_mut(&0).map(|d| std::mem::take(&mut d.fresh)).unwrap_or_default();
+    if !fresh.is_empty() && plan.changes.len() != 1 {
+        return Err(Error::unsupported("multiple changing submodule trees with registration"));
+    }
     let references = &plan.opts.references;
     initial.check_references(ctx, &plan.opts, &fresh)?;
     if plan.changes.is_empty() && !initial.needed() {
@@ -516,25 +522,14 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         return Ok(ExitStatus::Success);
     }
     let mut parent = Parent::capture(ctx)?;
-    let leaves = populated.len();
-    let changes = batch::prepare(ctx, plan.changes, populated, plan.opts.force)?;
-    // Only the first transition can have changing descendants. Report its failure once,
-    // after the last blocked leaf, without blaming later independent siblings.
-    let last_blocked = changes.iter().take(1 + leaves).rposition(|m| matches!(m.target, batch::Prepared::Blocked));
-    let parent_display = changes.first().filter(|_| leaves != 0).map(|m| m.display.clone());
-    let report_parents = |position: usize| -> Result<()> {
-        if position <= leaves {
-            if position != 0
-                && let Some(parent) = &parent_display
-            {
-                recurse_failure(parent)?;
-            }
-            for (display, _) in &plan.parents {
-                recurse_failure(display)?;
-            }
+    let groups = batch::prepare(ctx, plan.changes, &mut plan.descendants, plan.opts.force)?;
+    // An unchanged ancestor can own several moves, but not later siblings.
+    let mut scopes = vec![Vec::new(); groups.len()];
+    for scope in &plan.parents {
+        for i in scope.groups.clone() {
+            scopes[i].push(scope);
         }
-        Ok(())
-    };
+    }
     for child in &mut fresh {
         child.stage_clone(ctx, plan.opts.clone, plan.opts.single, plan.opts.quiet, plan.opts.no_fetch, references)?;
     }
@@ -546,125 +541,146 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     let top = ctx.cwd.clone();
     let mut result = ExitStatus::Success;
     let mut listing = plan.opts.listing();
-    let mut moved_parent: Option<recursive::Ancestor<H>> = None;
-    for (position, change) in changes.into_iter().enumerate() {
-        let Move { repo, dir, head, checkout, target, display } = change;
-        let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
-        child.optional_locks = ctx.optional_locks;
-        let verify = |repo: &Repository| {
-            parent.check(&ctx.repo)?;
-            // Only the first transition and its leaves belong to this subtree.
-            if position <= leaves {
-                for (_, ancestor) in &plan.parents {
-                    ancestor.check(&ctx.overrides)?;
+    for (i, group) in groups.into_iter().enumerate() {
+        let leaves = group.len() - 1;
+        let recursive::Descendants { pins, manifest, .. } = plan.descendants.remove(&i).unwrap_or_default();
+        let parent_display = (leaves != 0).then(|| group[0].display.clone());
+        let report_parents = |position: usize| -> Result<()> {
+            if position != 0
+                && let Some(display) = &parent_display
+            {
+                recurse_failure(display)?;
+            }
+            for scope in &scopes[i] {
+                recurse_failure(&scope.display)?;
+            }
+            Ok(())
+        };
+        let mut moved_parent: Option<recursive::Ancestor<H>> = None;
+        for (position, change) in group.into_iter().enumerate() {
+            let Move { repo, dir, head, checkout, target, display } = change;
+            let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
+            child.optional_locks = ctx.optional_locks;
+            let verify = |repo: &Repository| {
+                parent.check(&ctx.repo)?;
+                for scope in &scopes[i] {
+                    scope.ancestor.check(&ctx.overrides)?;
                 }
                 if let Some(ancestor) = &moved_parent {
                     ancestor.check(&ctx.overrides)?;
                 } else if leaves != 0 {
                     recursive::check_manifest(repo, manifest)?;
                 }
-            }
-            checkout.check(repo, &ctx.overrides, head)
-        };
-        verify(&child.repo)?;
-        let target = match target {
-            batch::Prepared::Blocked => {
-                if last_blocked == Some(position) {
-                    report_parents(position)?;
+                checkout.check(repo, &ctx.overrides, head)
+            };
+            verify(&child.repo)?;
+            let target = match target {
+                batch::Prepared::Blocked => {
+                    if plan.strategy.is_some() {
+                        return Ok(ExitStatus::Failure);
+                    }
+                    result = ExitStatus::Failure;
+                    continue;
                 }
-                if plan.strategy.is_some() {
-                    return Ok(ExitStatus::Failure);
+                batch::Prepared::Local(id) => id,
+                batch::Prepared::Fetch(pending) => {
+                    let id = pending.target();
+                    let published = pending.publish(&mut child)?;
+                    // Even a no-op must revalidate the checkout after fetch publication.
+                    verify(&child.repo)?;
+                    match published {
+                        PublishedTarget::Prepared if !plan.opts.force && head == Some(id) => continue,
+                        PublishedTarget::Prepared => id,
+                        PublishedTarget::Mismatch(Some(actual)) if !plan.opts.force && head == Some(actual) => continue,
+                        PublishedTarget::Mismatch(_) => {
+                            return Err(Error::invalid(
+                                "submodule remote HEAD did not resolve to the prepared checkout",
+                            ));
+                        }
+                    }
                 }
-                result = ExitStatus::Failure;
+            };
+            if let Some(strategy) = plan.strategy.take() {
+                let id = target.to_string();
+                let mut args = Vec::new();
+                if plan.opts.quiet {
+                    args.push(OsString::from("-q"));
+                }
+                args.push(id.clone().into());
+                let (status, message) = match strategy {
+                    Strategy::Merge => (crate::merge::run(&mut child, &args)?, format!("merged in '{id}'")),
+                    Strategy::Rebase => {
+                        (crate::sequence::rebase::run(&mut child, &args)?, format!("rebased into '{id}'"))
+                    }
+                    Strategy::Command(command) => {
+                        let mut cmd = std::process::Command::new("/bin/sh");
+                        let mut script = command.clone();
+                        script.push(" \"$@\"");
+                        cmd.arg("-c").arg(script).arg(&command).arg(&id).current_dir(child.root()?);
+                        child.repo.child_env(&mut cmd);
+                        let status = fori_core::child::status(&mut cmd, "submodule")
+                            .map_err(|e| Error::io("run", &command, e))?;
+                        let message = format!("'{} {id}'", command.to_string_lossy());
+                        if !status.success() {
+                            failure(format!("Execution of {message} failed in").as_bytes(), &display)?;
+                            report_parents(position)?;
+                            return Ok(ExitStatus::Fatal);
+                        }
+                        (ExitStatus::Success, message)
+                    }
+                    Strategy::Checkout => return Err(Error::invalid("unexpected checkout strategy")),
+                };
+                if status != ExitStatus::Success {
+                    return Ok(status);
+                }
+                if !plan.opts.quiet {
+                    child.line(&[b"Submodule path '".as_slice(), &display, b"': ", message.as_bytes()].concat())?;
+                }
                 continue;
             }
-            batch::Prepared::Local(id) => id,
-            batch::Prepared::Fetch(pending) => {
-                let id = pending.target();
-                let published = pending.publish(&mut child)?;
-                // Even a no-op must revalidate the checkout after fetch publication.
-                verify(&child.repo)?;
-                match published {
-                    PublishedTarget::Prepared if !plan.opts.force && head == Some(id) => continue,
-                    PublishedTarget::Prepared => id,
-                    PublishedTarget::Mismatch(Some(actual)) if !plan.opts.force && head == Some(actual) => continue,
-                    PublishedTarget::Mismatch(_) => {
-                        return Err(Error::invalid("submodule remote HEAD did not resolve to the prepared checkout"));
-                    }
-                }
-            }
-        };
-        if let Some(strategy) = plan.strategy.take() {
-            let id = target.to_string();
-            let mut args = Vec::new();
-            if plan.opts.quiet {
-                args.push(OsString::from("-q"));
-            }
-            args.push(id.clone().into());
-            let (status, message) = match strategy {
-                Strategy::Merge => (crate::merge::run(&mut child, &args)?, format!("merged in '{id}'")),
-                Strategy::Rebase => (crate::sequence::rebase::run(&mut child, &args)?, format!("rebased into '{id}'")),
-                Strategy::Command(command) => {
-                    let mut cmd = std::process::Command::new("/bin/sh");
-                    let mut script = command.clone();
-                    script.push(" \"$@\"");
-                    cmd.arg("-c").arg(script).arg(&command).arg(&id).current_dir(child.root()?);
-                    child.repo.child_env(&mut cmd);
-                    let status =
-                        fori_core::child::status(&mut cmd, "submodule").map_err(|e| Error::io("run", &command, e))?;
-                    let message = format!("'{} {id}'", command.to_string_lossy());
-                    if !status.success() {
-                        failure(format!("Execution of {message} failed in").as_bytes(), &display)?;
-                        report_parents(position)?;
-                        return Ok(ExitStatus::Fatal);
-                    }
-                    (ExitStatus::Success, message)
-                }
-                Strategy::Checkout => return Err(Error::invalid("unexpected checkout strategy")),
+            // Keep the exact gitlink pin and recheck the plan under the child's index lock.
+            let hex = target.hex();
+            let detached = if plan.opts.force {
+                switch::Reconnected::Detached(hex.as_bytes())
+            } else {
+                switch::Reconnected::Staged(hex.as_bytes())
             };
+            let status = switch::checkout_reconnected(&mut child, detached, &verify)?;
             if status != ExitStatus::Success {
+                checkout_failure(target, &display)?;
+                report_parents(position)?;
                 return Ok(status);
             }
             if !plan.opts.quiet {
-                child.line(&[b"Submodule path '".as_slice(), &display, b"': ", message.as_bytes()].concat())?;
+                child
+                    .out
+                    .write_all(b"Submodule path '")
+                    .and_then(|()| child.out.write_all(&display))
+                    .and_then(|()| writeln!(child.out, "': checked out '{target}'"))
+                    .map_err(output_error)?;
             }
-            continue;
+            if position == 0 && leaves != 0 {
+                let checkout = checkout.detached(&child, target, &pins)?;
+                moved_parent = Some(recursive::Ancestor { repo: child.repo, checkout, head: target, manifest });
+                continue;
+            }
+            if !fresh.is_empty() {
+                Fresh::<H>::check_checkout(&child, target)?;
+            }
+            if plan.opts.init && !fresh.is_empty() {
+                let cwd = std::mem::replace(&mut child.cwd, top.clone());
+                super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
+                child.cwd = cwd;
+            }
+            Fresh::install_all(
+                std::mem::take(&mut fresh),
+                &mut child,
+                &mut listing,
+                &top,
+                plan.opts.clone,
+                references,
+            )?;
         }
-        // Keep the exact gitlink pin and recheck the plan under the child's index lock.
-        let hex = target.hex();
-        let detached = if plan.opts.force {
-            switch::Reconnected::Detached(hex.as_bytes())
-        } else {
-            switch::Reconnected::Staged(hex.as_bytes())
-        };
-        let status = switch::checkout_reconnected(&mut child, detached, &verify)?;
-        if status != ExitStatus::Success {
-            checkout_failure(target, &display)?;
-            report_parents(position)?;
-            return Ok(status);
-        }
-        if !plan.opts.quiet {
-            child
-                .out
-                .write_all(b"Submodule path '")
-                .and_then(|()| child.out.write_all(&display))
-                .and_then(|()| writeln!(child.out, "': checked out '{target}'"))
-                .map_err(output_error)?;
-        }
-        if position == 0 && leaves != 0 {
-            let checkout = checkout.detached(&child, target, &pins)?;
-            moved_parent = Some(recursive::Ancestor { repo: child.repo, checkout, head: target, manifest });
-            continue;
-        }
-        if !fresh.is_empty() {
-            Fresh::<H>::check_checkout(&child, target)?;
-        }
-        if plan.opts.init && !fresh.is_empty() {
-            let cwd = std::mem::replace(&mut child.cwd, top.clone());
-            super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
-            child.cwd = cwd;
-        }
-        Fresh::install_all(std::mem::take(&mut fresh), &mut child, &mut listing, &top, plan.opts.clone, references)?;
     }
     io::stderr().write_all(&plan.warnings).map_err(output_error)?;
     Ok(result)
@@ -952,10 +968,7 @@ impl<H: HashKind> Plan<H> {
                 entry.id
             };
             if self.opts.force || head != Some(target) {
-                if self.opts.recursive
-                    && !self.changes.is_empty()
-                    && (depth != 0 || self.opts.init || self.strategy.is_some())
-                {
+                if self.opts.recursive && !self.changes.is_empty() && self.strategy.is_some() {
                     return Err(Error::unsupported("multiple populated submodule transitions"));
                 }
                 if self.opts.recursive && (self.opts.remote || self.opts.force) {
@@ -995,6 +1008,7 @@ impl<H: HashKind> Plan<H> {
                     };
                     let Some(nested) = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd)? else {
                         checkout_failure(*to, &display)?;
+                        self.last_blocked = Some(self.changes.len());
                         self.schedule(Move {
                             repo: child.repo,
                             dir,
@@ -1005,17 +1019,20 @@ impl<H: HashKind> Plan<H> {
                         })?;
                         continue;
                     };
-                    if self.changes.is_empty() {
-                        self.descendants = Some(nested);
-                    } else if !nested.fresh.is_empty() || !nested.populated.is_empty() {
-                        return Err(Error::unsupported("multiple changing submodule trees"));
+                    if !self.changes.is_empty() && !nested.fresh.is_empty() {
+                        return Err(Error::unsupported("multiple changing submodule trees with registration"));
                     }
+                    if nested.populated.iter().any(|leaf| matches!(leaf.target, Destination::Blocked)) {
+                        recurse_failure(&display)?;
+                        self.last_blocked = Some(self.changes.len());
+                    }
+                    self.descendants.insert(self.changes.len(), nested);
                 }
                 self.schedule(Move { repo: child.repo, dir, head, checkout, target, display })?;
             } else if self.opts.recursive {
                 let mut sink = io::sink();
                 let child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, &mut sink);
-                let first = self.changes.is_empty();
+                let first = self.changes.len();
                 let checkout = batch::Checkout::capture(&child.repo, resolved.name)?;
                 let manifest = crate::prune_packed::Stamp::get(&child.root()?.join(".gitmodules"))?;
                 let mut pending = Initial::default();
@@ -1043,9 +1060,12 @@ impl<H: HashKind> Plan<H> {
                         head: target,
                         initial: pending,
                     });
-                } else if first && !self.changes.is_empty() {
+                } else if first != self.changes.len() {
+                    if self.last_blocked.is_some_and(|i| i >= first) {
+                        recurse_failure(&display)?;
+                    }
                     let ancestor = recursive::Ancestor { repo: child.repo, checkout, head: target, manifest };
-                    self.parents.push((display, ancestor));
+                    self.parents.push(recursive::Scope { groups: first..self.changes.len(), display, ancestor });
                 }
             }
         }

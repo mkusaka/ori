@@ -2400,6 +2400,57 @@ def ancestor_peer(base, trace, table, seed, moving, case):
     r.git('-C middle/deep/sub fsck --strict')
 
 
+def recursive_group_peer(base, trace, table, seed, moving, case):
+    r = Repo(base/case, FORI, trace, table, seed=seed)
+    left, right = 'middle', 'other'
+    command = 'submodule update --recursive --init'
+    old = r.git('-C other/deep/sub rev-parse HEAD')
+    target = r.git('rev-parse :other')
+    pin = r.git('-C other rev-parse ' + target.decode() + ':deep/sub')
+    check(old != pin, case)
+
+    def state(path, name):
+        root = r.root/path
+        admin = r.dot/'modules'/name
+        files = (root/'.gitmodules', admin/'config', admin/'index', admin/'modules/child/index', root/'deep/sub/one')
+        return ([(p.stat().st_ino, p.read_bytes()) for p in files], r.git('-C ' + path + ' rev-parse HEAD'),
+                r.git('-C ' + path + '/deep/sub rev-parse HEAD'), (root/'deep/sub/two').exists())
+
+    if case == 'preflight':
+        r.git('-C other config submodule.child.update none')
+        before = state(left, 'parent'), state(right, 'second')
+        result = r.run(command, exe=FORI)
+        check(result.returncode == 128 and before == (state(left, 'parent'), state(right, 'second')), case)
+    else:
+        saved = []
+
+        def edit():
+            if case == 'later':
+                r.git('-C other config submodule.child.update none')
+            elif case == 'pin':
+                r.git('-C other update-index --cacheinfo 160000,' + old.decode() + ',deep/sub')
+            elif case == 'finished':
+                r.git('-C middle config submodule.child.update none')
+            saved.append(state(right, 'second'))
+
+        name = 'parent' if case == 'later' else 'second'
+        lock = 'modules/' + name + '/modules/child/index.lock'
+        ok = case in ('unchanged', 'finished')
+        result = r.overlap(command, 'after-create ' + lock, '-C other rev-parse HEAD', receipt=edit,
+                           pause_candidate=True, held=[lock], success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (moving, case, result, r.errors))
+        check(r.git('-C middle/deep/sub rev-parse HEAD') == pin, case)
+        if ok:
+            check(r.git('-C other/deep/sub rev-parse HEAD') == pin and (r.root/'other/deep/sub/two').exists(), case)
+            if case == 'finished':
+                check(r.git('-C middle config submodule.child.update') == b'none', case)
+        else:
+            check(saved == [state(right, 'second')], (case, 'changed later subtree'))
+    check(not list(r.dot.rglob('*.lock')), case)
+    for path in ('.', left, right, 'middle/deep/sub', 'other/deep/sub'):
+        r.git('-C ' + path + ' fsck --strict')
+
+
 def ancestor_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     backend = 'reftable' if table else 'files'
@@ -2423,6 +2474,21 @@ def ancestor_peers(base, trace, table):
                 ancestor_peer(base/'hooks', trace, table, seed, moving, case)
         for case in ('pin', 'config', 'manifest', 'attach', 'pointer', 'alternate', 'directory', 'unrelated', 'unchanged'):
             ancestor_peer(base/str(moving), trace, table, seed, moving, case)
+    seed.git('-c protocol.file.allow=always submodule add -q --name second ../middle other')
+    seed.git('commit -qm second')
+    seed.git('-c protocol.file.allow=always submodule update --init --recursive -q other')
+    seed.git('-C other/deep/sub switch -q --detach HEAD^')
+    seed.git('-C other commit -qam older')
+    for moving in (True, False):
+        if not moving:
+            for path in ('middle', 'other'):
+                seed.git('-C ' + path + ' switch -q --detach ' + seed.git('rev-parse :' + path).decode())
+        for case in ('later', 'pin', 'finished', 'unchanged'):
+            recursive_group_peer(base/'groups'/str(moving), trace, table, seed, moving, case)
+    # A late unsupported sibling must stop the first group before it moves.
+    for path in ('middle', 'other'):
+        seed.git('-C ' + path + ' commit -qam previous')
+    recursive_group_peer(base/'groups', trace, table, seed, True, 'preflight')
 
 
 def populated_peer(base, trace, table, seed, mode, case):
