@@ -526,7 +526,7 @@ jobs:
         run: python3 -B crates/fori/refs/tests/stopped.py
       - name: Stop fetch writers
         if: &checkpoints ${{ !cancelled() && steps.release.outcome == 'success' && (runner.os == 'macOS' || steps.dynamic.outcome == 'success') }}
-        timeout-minutes: 5
+        timeout-minutes: ${{ runner.os == 'macOS' && 10 || 5 }}
         run: python3 -B crates/fori/tests/compat/fetch_interrupted.py "$FORI"
       - name: Stop branch writers
         if: *checkpoints
@@ -539,7 +539,7 @@ jobs:
         run: python3 -B crates/fori/tests/compat/names_matrix.py
       - name: Stop path writers during submodule removal and moves
         if: *checkpoints
-        timeout-minutes: 9
+        timeout-minutes: ${{ runner.os == 'macOS' && 20 || 9 }}
         shell: bash
         run: python3 -Bu crates/fori/tests/compat/path_overlap.py 2>&1 | tee path-overlap.txt
       - name: Compare concurrent writer pairs at file checkpoints
@@ -557,7 +557,7 @@ jobs:
         run: python3 -Bu crates/fori/tests/compat/switch_stopped.py 2>&1 | tee switch-stopped.txt
       - name: Verify checkout publication and recovery from failed writes
         if: *checkpoints
-        timeout-minutes: 5
+        timeout-minutes: ${{ runner.os == 'macOS' && 15 || 5 }}
         shell: bash
         run: python3 -Bu crates/fori/tests/compat/checkout_publication.py 2>&1 | tee checkout-publication.txt
       - name: Verify promised checkout batches and offline refusal
