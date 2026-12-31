@@ -290,18 +290,20 @@ fn validate(base: &[Generation], rows: &[Generation], order: &[usize], k: usize,
         recurrence(rows@[order@[k as int] as int],stamp,m),
 {
     let out = arrange(rows,order);
-    verify_view(base,rows,order,k,raw,r,stamp,cursor,tail,corrected,&out)
+    verify_view(base,rows,order,k,raw,r,stamp,cursor,tail,corrected,&out).0
 }
 
 fn verify_view(base: &[Generation], rows: &[Generation], order: &[usize], k: usize,
     raw: &[u32], r: Range<usize>, stamp: u64, cursor: usize, tail: &[[u8; 4]], corrected: bool,
-    out: &[Generation]) -> (m: Generation)
+    out: &[Generation]) -> (result: (Generation,Vec<[u8; 4]>))
     requires idle(base@), permutation(order@,rows@.len()), k < order@.len(), sorted(rows@,order@,out@),
         base@.len()+rows@.len() <= 0x7000_0000, r.start <= r.end <= raw@.len(),
         exact(base@,rows@,raw@,r,stamp,order@[k as int] as int),
         fits(cursor+extra(r.end-r.start)+tail@.len()),
-    ensures prefix(base@,rows@,raw@,r.start as int,r.end as int,zero(),m),
-        recurrence(rows@[order@[k as int] as int],stamp,m),
+    ensures prefix(base@,rows@,raw@,r.start as int,r.end as int,zero(),result.0),
+        recurrence(rows@[order@[k as int] as int],stamp,result.0),
+        result.1@.len() == extra(r.end-r.start)+tail@.len(),
+        result.1@.skip(extra(r.end-r.start)) == tail@,
 {
     let ghost i = order@[k as int] as int;
     let (_,rest) = raw.split_at(r.start);
@@ -314,7 +316,7 @@ fn verify_view(base: &[Generation], rows: &[Generation], order: &[usize], k: usi
         }
         assert(graph_ordinals::clean(base@.len() as usize,i as usize,edges@));
     }
-    let (_,decoded,_,accepted) = round_trip(base.len(),rows.len(),order,k,edges,cursor,tail);
+    let (_,decoded,words,accepted) = round_trip(base.len(),rows.len(),order,k,edges,cursor,tail);
     assert(accepted);
     proof {
         assert forall|j: int| 0 <= j < decoded@.len() implies
@@ -329,7 +331,7 @@ fn verify_view(base: &[Generation], rows: &[Generation], order: &[usize], k: usi
     let (maximum,value) = if corrected { (m.date,child.date) } else { (m.level as u64,level) };
     let invalid = dates::invalid(corrected,maximum,value);
     assert(value > 0 && !invalid);
-    m
+    (m,words)
 }
 
 // F205: remove a discovery index, not a date. Distinct rows can have
@@ -435,9 +437,123 @@ fn readback(base: &[Generation], rows: &[Generation], order: &[usize], k: usize,
     ensures prefix(base@,rows@,raw@,r.start as int,r.end as int,zero(),m),
         recurrence(rows@[order@[k as int] as int],stamps@[order@[k as int] as int],m),
 {
+    let out = image_dates(rows,stamps,order);
+    verify_view(base,rows,order,k,raw,r,stamps[order[k]],cursor,tail,true,&out).0
+}
+
+fn image_dates(rows: &[Generation], stamps: &[u64], order: &[usize]) -> (out: Vec<Generation>)
+    requires idle(rows@), permutation(order@,rows@.len()), rows@.len() < 0x8000_0000,
+        stamps@.len() == rows@.len(), 8*rows@.len() <= usize::MAX,
+        forall|i: int| 0 <= i < rows@.len() ==> (#[trigger] rows@[i]).date >= stamps@[i] % 0x4_0000_0000,
+    ensures sorted(rows@,order@,out@),
+{
     let (src,dst) = project(rows,stamps,order);
     proof { graph_overflow::bound(dst@); }
-    let out = decode(rows,order,&src,&dst);
-    verify_view(base,rows,order,k,raw,r,stamps[order[k]],cursor,tail,true,&out)
+    decode(rows,order,&src,&dst)
+}
+
+// F208: only a fresh plan establishes every equation. A nonzero input
+// level would allow the traversal to skip the corresponding stamp.
+spec fn fresh(initial: Seq<Generation>) -> bool {
+    forall|i: int| 0 <= i < initial.len() ==> (#[trigger] initial[i]).level == 0
+}
+
+spec fn solved(base: Seq<Generation>, rows: Seq<Generation>, stamps: Seq<u64>,
+    ranges: Seq<Range<usize>>, raw: Seq<u32>) -> bool {
+    forall|i: int| 0 <= i < rows.len() ==> #[trigger] exact(base,rows,raw,ranges[i],stamps[i],i)
+}
+
+proof fn writable(base: Seq<Generation>, rows: Seq<Generation>, stamps: Seq<u64>,
+    ranges: Seq<Range<usize>>, raw: Seq<u32>)
+    requires rows.len() == stamps.len() == ranges.len(), solved(base,rows,stamps,ranges,raw),
+    ensures idle(rows), forall|i: int| 0 <= i < rows.len() ==>
+        (#[trigger] rows[i]).date >= stamps[i] >= stamps[i] % 0x4_0000_0000,
+{
+    assert forall|i: int| 0 <= i < rows.len() implies {
+        &&& (#[trigger] rows[i]).date >= stamps[i] >= stamps[i] % 0x4_0000_0000
+        &&& 0 < rows[i].level <= 0x3fff_ffff
+    } by { graph_path::floor(base,rows,raw,ranges[i],stamps[i],i); }
+}
+
+// F209: measure the actual suffix. The cursor advances on descent and
+// the following EDGE words are available on return, including empty lists.
+#[verifier::opaque]
+spec fn remaining(ranges: Seq<Range<usize>>, order: Seq<usize>, k: int) -> nat
+    decreases order.len()-k,
+{
+    if k < 0 || k >= order.len() { 0 } else {
+        let r = ranges[order[k] as int];
+        (extra(r.end-r.start) as nat) + remaining(ranges,order,k+1)
+    }
+}
+
+spec fn checked(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>,
+    ranges: Seq<Range<usize>>, stamps: Seq<u64>, order: Seq<usize>, k: int, m: Generation) -> bool {
+    let i = order[k] as int;
+    let r = ranges[i];
+    &&& prefix(base,rows,raw,r.start as int,r.end as int,zero(),m)
+    &&& recurrence(rows[i],stamps[i],m)
+    &&& rows[i].date > m.date
+}
+
+// The maxima vector is in return order, so a push never shifts any
+// previously checked rank. The EDGE stream itself is in forward order.
+fn suffix(base: &[Generation], rows: &[Generation], stamps: &[u64], ranges: &[Range<usize>],
+    raw: &[u32], order: &[usize], out: &[Generation], k: usize, cursor: usize)
+    -> (result: (Vec<Generation>,Vec<[u8; 4]>))
+    requires idle(base@), permutation(order@,rows@.len()), k <= order@.len(),
+        sorted(rows@,order@,out@), base@.len()+rows@.len() <= 0x7000_0000,
+        rows@.len() == ranges@.len() == stamps@.len(), valid(ranges@,raw@.len()),
+        solved(base@,rows@,stamps@,ranges@,raw@), fits(cursor+remaining(ranges@,order@,k as int)),
+    ensures result.0@.len() == order@.len()-k, result.1@.len() == remaining(ranges@,order@,k as int),
+        forall|j: int| k <= j < order@.len() ==> #[trigger] checked(base@,rows@,raw@,ranges@,stamps@,
+            order@,j,result.0@[order@.len()-1-j]),
+    decreases order@.len()-k,
+{
+    proof { reveal(remaining); }
+    if k == order.len() { return (Vec::new(),Vec::new()); }
+    let i = order[k];
+    let r = ranges[i].start..ranges[i].end;
+    let next = parents::extend(cursor,r.end-r.start).unwrap();
+    let (mut values,tail) = suffix(base,rows,stamps,ranges,raw,order,out,k+1,next);
+    let (m,words) = verify_view(base,rows,order,k,raw,r,stamps[i],cursor,&tail,true,out);
+    let ghost before = values@;
+    values.push(m);
+    assert forall|j: int| k <= j < order@.len() implies #[trigger] checked(base@,rows@,raw@,ranges@,
+        stamps@,order@,j,values@[order@.len()-1-j]) by {
+        if j > k {
+            assert(checked(base@,rows@,raw@,ranges@,stamps@,order@,j,before[order@.len()-1-j]));
+        }
+    }
+    (values,words)
+}
+
+// F210: one traversal and one decoded generation vector for the entire
+// layer. No per-row equation, level or date floor is supplied by the caller.
+fn complete(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
+    ranges: &[Range<usize>], raw: &[u32], order: &[usize])
+    -> (result: Result<(Vec<Generation>,Vec<Generation>,Vec<[u8; 4]>),graph_path::Failure>)
+    requires idle(base@), fresh(old(rows)@), permutation(order@,old(rows)@.len()),
+        old(rows)@.len() == stamps@.len() == ranges@.len(), valid(ranges@,raw@.len()),
+        base@.len()+order@.len() <= 0x7000_0000, 8*order@.len() <= usize::MAX,
+        fits(remaining(ranges@,order@,0) as int),
+    ensures result is Err ==> exists|local: Seq<usize>|
+            #[trigger] graph_path::projected(raw@,base@.len() as int,local) &&
+            graph_path::evidence(result->Err_0,base@.len() as int,ranges@,raw@,local),
+        result is Ok ==> {
+            let (out,values,words) = result->Ok_0;
+            &&& final(rows)@.len() == order@.len()
+            &&& sorted(final(rows)@,order@,out@)
+            &&& values@.len() == order@.len()
+            &&& words@.len() == remaining(ranges@,order@,0)
+            &&& forall|j: int| 0 <= j < order@.len() ==> #[trigger] checked(base@,final(rows)@,raw@,
+                ranges@,stamps@,order@,j,values@[order@.len()-1-j])
+        },
+{
+    if let Some(f) = generations(base,rows,stamps,ranges,raw) { return Err(f); }
+    proof { writable(base@,rows@,stamps@,ranges@,raw@); }
+    let out = image_dates(rows,stamps,order);
+    let (values,words) = suffix(base,rows,stamps,ranges,raw,order,&out,0,0);
+    Ok((out,values,words))
 }
 }

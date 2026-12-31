@@ -239,6 +239,44 @@ fn computed_dates_follow_sorted_parents_across_repeated_high_timestamps() -> Tes
 }
 
 #[test]
+fn fresh_layer_checks_every_generation_across_both_edge_lists() -> Test {
+    let mut plan = plan::<Sha256>();
+    plan.order.clear();
+    let wrap = 1u64 << 34;
+    for row in &mut plan.rows {
+        row.generation = Generation::default();
+        // The first octopus starts the overflow run. The last raises the
+        // floor again, so reading its predecessor's delta would be wrong.
+        row.time += match row.position {
+            64 => wrap,
+            128 => 2 * wrap,
+            _ => 0,
+        };
+    }
+    plan.generations()?;
+    plan.sort_positions()?;
+    let graph = Graph::<Sha256>::parse(plan.encode(true, None)?.bytes).ok_or("layer")?;
+    let layer = graph.layers.first().ok_or("layer")?;
+    assert_eq!(layer.chunks.extra.len(), 18 * 4);
+    assert_eq!(layer.chunks.overflow.len(), 65 * 8);
+    for rank in 0..129u32 {
+        let entry = graph.find(id(rank + 1))?.ok_or("row")?;
+        let stamp = 4_300_000_000 + u64::from(rank);
+        let expected = stamp + u64::from(rank / 64) * wrap;
+        assert_eq!((entry.time, entry.generation), (stamp, expected));
+        let mut maximum = 0;
+        for parent in entry.parents() {
+            let read = graph.find(id(u32::try_from(parent)? + 1))?.ok_or("parent")?;
+            maximum = maximum.max(read.generation);
+        }
+        let row = plan.rows.get(128 - rank as usize).ok_or("discovery row")?;
+        assert_eq!(entry.parents().count(), row.parents.len());
+        assert_eq!(entry.generation, row.time.max(maximum + 1));
+    }
+    Ok(())
+}
+
+#[test]
 fn optional_chunks_must_fill_their_own_ranges_exactly() {
     // Keep the row count fixed while substituting a row with more or
     // fewer extra parents or corrected-date overflow words.

@@ -2259,6 +2259,9 @@ PROOFS = [
         ("offset", GRAPH_DATES, "date.checked_sub(time(stamp))", "date.checked_sub(stamp)", "postcondition not satisfied"),
         ("corrected", GRAPH_DATES, "stamp.checked_add(delta)", "stamp.checked_add(0)", "postcondition not satisfied"),
         ("decode", "compat/verify/fori_graph_handoff.rs", "fields(rows[i].level,dst[k].0)", "fields(rows[k].level,dst[k].0)", "invariant not satisfied at end of loop body"),
+        ("next_date", GRAPH_DATES, "parent.checked_add(1)?", "parent.checked_add(2)?", "postcondition not satisfied"),
+        ("extend", GRAPH_PARENTS, "total.checked_add(count - 1)", "total.checked_add(count - 2)", "postcondition not satisfied"),
+        ("suffix", "compat/verify/fori_graph_handoff.rs", "values.push(m);", "values.push(out[k]);", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

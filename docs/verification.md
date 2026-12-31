@@ -4140,6 +4140,30 @@ boundaries, not byte conversion, I/O or the entire file writer. Controls
 subtract the unmasked timestamp, drop the offset on read and confuse
 sorted rank with discovery index for the packed level.
 
+### F208–F210 — generation and readback of a fresh layer (F199 root)
+
+`fori_graph_handoff::complete` starts with every local level zero. It calls
+`graph_path::generations` once and retains the F183 failure witness on
+error. Success no longer requires a supplied recurrence for each child.
+
+* F208: `floor` and `writable` derive the 30-bit level bound and a date
+  at least as large as the original timestamp, hence also its low 34 bits.
+  This establishes the input conditions of the corrected-date encoder.
+* F209: `suffix` advances the EDGE cursor with production `parents::extend`
+  and passes the actual following lists to `verify_view` on return. The
+  combined word count matches the sum of list widths. The returned maxima
+  are in reverse rank order; EDGE words remain in forward order.
+* F210: all sorted ranks use the same decoded generation vector. For each
+  rank the two parent maxima agree with the raw discovery slots, and the
+  child satisfies the capped level and strict corrected-date equations.
+
+The adapter assumes valid ranges, matching array sizes, a permutation,
+30-bit base levels, a fitting EDGE total, at most `0x70000000` positions
+and room for eight bytes per local row. It does not validate precompleted
+rows, native sorting, byte conversion, I/O or resource availability. The
+recursive assembly is verification-only. Controls advance dates by two,
+undercount each indirect list and substitute the child for its maxima.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

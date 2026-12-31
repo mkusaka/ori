@@ -601,6 +601,19 @@ pub(super) closed spec fn exact(base: Seq<Generation>, rows: Seq<Generation>, ra
         recurrence(rows[i],stamp,m)
 }
 
+// The stamp floor applies even to an empty parent range.
+pub(super) proof fn floor(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>,
+    r: Range<usize>, stamp: u64, i: int)
+    requires 0 <= i < rows.len(), exact(base,rows,raw,r,stamp,i),
+    ensures rows[i].date >= stamp >= stamp % 0x4_0000_0000,
+        0 < rows[i].level <= 0x3fff_ffff,
+{
+    reveal(exact);
+    let m = choose|m: Generation| #[trigger] prefix(base,rows,raw,r.start as int,r.end as int,zero(),m) &&
+        recurrence(rows[i],stamp,m);
+    assert(rows[i].date >= stamp);
+}
+
 // A second scan can attain its maxima at different occurrences. Compare
 // the two fields independently, including the zero seed of an empty list.
 proof fn dominated(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>,
