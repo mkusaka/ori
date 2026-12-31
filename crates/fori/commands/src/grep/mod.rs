@@ -13,6 +13,7 @@ use crate::diff_tree::drivers::Drivers as Converters;
 use crate::{Context, ExitStatus, output_error, revision, stage::Snapshot};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::text::{Drivers, Finder};
+use fori_history::{Overrides, Peel};
 use fori_index::Image;
 use fori_odb::ObjectStore;
 use fori_repo::{Attribute, Pathspec, Repository, Resolved};
@@ -100,6 +101,7 @@ struct Search<'a, H: HashKind> {
     root_repo: &'a Repository,
     overrides: &'a [OsString],
     store: ObjectStore<H>,
+    replacements: Overrides<H>,
     opts: &'a Options,
     paths: &'a Pathspec,
     prefix: &'a [u8],
@@ -109,16 +111,61 @@ struct Search<'a, H: HashKind> {
     quote: bool,
 }
 
+// A named blob ignores pathspec filtering. Validate every operand before searching it.
+fn sources<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: &mut Options,
+    store: &ObjectStore<H>,
+) -> Result<Vec<revision::Revision<H>>> {
+    let mut resolved = Vec::new();
+    if !matches!(opts.source, Source::Work | Source::Cached) {
+        return Ok(resolved);
+    }
+    let args = if opts.explicit_paths { &opts.revisions } else { &opts.paths };
+    let mut index = None;
+    for arg in args {
+        let raw = arg.as_bytes();
+        let source = match raw.strip_prefix(b":") {
+            Some(path) => revision::index_path(ctx, path, &mut index),
+            None => revision::resolve_in(ctx, raw, store),
+        };
+        let rev = match source {
+            Ok(rev) => rev,
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                if opts.explicit_paths {
+                    return Err(Error::invalid(format!("unable to resolve revision: {}", arg.to_string_lossy())));
+                }
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        if !opts.explicit_paths && ctx.repo.layout.worktree.is_some() && ctx.cwd.join(arg).symlink_metadata().is_ok() {
+            return Err(revision::ambiguous_argument(raw, "both revision and filename"));
+        }
+        resolved.push(rev);
+    }
+    if !opts.explicit_paths {
+        opts.revisions.extend(opts.paths.drain(..resolved.len()));
+        for (i, arg) in opts.paths.iter().enumerate() {
+            let raw = arg.as_bytes();
+            if raw.starts_with(b":(") || crate::rev_parse::is_path(ctx, raw, false) {
+                continue;
+            }
+            if i == 0 {
+                if let (name, Some(path)) = revision::split_path(raw) {
+                    crate::rev_parse::diagnose(ctx, name, path, index.as_ref())?;
+                }
+                return Err(revision::unknown_argument(raw));
+            }
+            return Err(crate::rev_parse::missing_path(arg));
+        }
+    }
+    Ok(resolved)
+}
+
 fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitStatus> {
     let store = ctx.display_objects::<H>()?;
-    if opts.source == Source::Work && !opts.explicit_paths {
-        let count = opts
-            .paths
-            .iter()
-            .take_while(|a| !ctx.cwd.join(a).exists() && revision::resolve_in(ctx, a.as_bytes(), &store).is_ok())
-            .count();
-        opts.revisions.extend(opts.paths.drain(..count));
-    }
+    let resolved = sources(ctx, &mut opts, &store)?;
     if opts.source != Source::Work && !opts.revisions.is_empty() {
         // Diagnostics from Git builtin/grep.c.
         return Err(Error::invalid(if opts.source == Source::Cached {
@@ -150,6 +197,7 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
         root_repo: repo,
         overrides: &ctx.overrides,
         store,
+        replacements: replacements(ctx, &opts)?,
         opts: &opts,
         paths: &paths,
         prefix: &repo.layout.prefix,
@@ -162,24 +210,33 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
     if opts.textconv {
         // Check all child indexes and driver configurations before running the first converter.
         if search.checking_conversions {
-            search.converted(ctx, &mut matches)?;
+            search.converted(ctx, &mut matches, &resolved)?;
             search.checking_conversions = false;
         }
-        search.converted(ctx, &mut matches)?;
+        search.converted(ctx, &mut matches, &resolved)?;
     } else if search.opts.revisions.is_empty() {
         search.work(ctx, &mut matches, None)?;
     } else {
         let mut pending = Vec::new();
-        for name in &opts.revisions {
-            let id = revision::resolve_in(ctx, name.as_bytes(), &search.store)?.id;
-            let (tree, _) = fori_history::peel(
-                &search.store,
-                id,
-                fori_history::Peel::To(fori_core::ObjectKind::Tree),
-                &mut Vec::new(),
-            )?;
-            if let Some(download) = search.tree(ctx, tree, name.as_bytes(), &mut matches, &mut pending)? {
-                pending.push(nested::Pending { repo: None, download });
+        for (name, rev) in opts.revisions.iter().zip(resolved) {
+            let name = name.as_bytes();
+            let mut data = Vec::new();
+            let (id, kind) = search.replacements.peel(&search.store, rev.id, Peel::Tags, &mut data)?;
+            if kind == ObjectKind::Blob {
+                search.named_blob(ctx, name, id, None, &mut matches)?;
+            } else {
+                let tree = if kind == ObjectKind::Tree {
+                    id
+                } else {
+                    let physical = search.replacements.resolve(id)?;
+                    if search.store.read(&physical, &mut data)? != ObjectKind::Commit {
+                        return Err(Error::corrupt("expected grep commit"));
+                    }
+                    fori_history::Commit::parse(&data)?.tree
+                };
+                if let Some(download) = search.tree(ctx, tree, name, &mut matches, &mut pending)? {
+                    pending.push(nested::Pending { repo: None, download });
+                }
             }
         }
         for task in pending {
@@ -191,6 +248,14 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
     }
     ctx.out.write_all(&matches.bytes).map_err(output_error)?;
     Ok(if matches.hit { ExitStatus::Success } else { ExitStatus::Failure })
+}
+
+fn replacements<H: HashKind>(ctx: &Context<'_>, opts: &Options) -> Result<Overrides<H>> {
+    if opts.source == Source::Cached || !opts.revisions.is_empty() {
+        crate::ranges::replacements(ctx)
+    } else {
+        Ok(Overrides::default())
+    }
 }
 
 #[derive(Default)]
@@ -254,7 +319,7 @@ impl<H: HashKind> Search<'_, H> {
         let mut files = (needs && bare.is_none())
             .then(|| {
                 crate::check_attr::PathAttributes::new(repo, self.overrides, image, |id: &Id<H>, data| {
-                    if self.store.read(id, data)? != ObjectKind::Blob {
+                    if self.store.read(&self.replacements.resolve(*id)?, data)? != ObjectKind::Blob {
                         return Err(Error::corrupt("expected attribute blob"));
                     }
                     Ok(())
@@ -342,9 +407,81 @@ impl<H: HashKind> Search<'_, H> {
         Ok(())
     }
 
+    // Git diff.c:reuse_worktree_file can give textconv the clean index image.
+    // Use the indexed blob, never unverified worktree bytes or a replacement's cache key.
+    fn converter_image(&self, image: &Image<H>, path: &[u8], physical: Id<H>) -> Result<Option<(Id<H>, Vec<u8>)>> {
+        let Some(entry) = image.cursor().get(path, 0)? else { return Ok(None) };
+        if entry.id == physical
+            || entry.flags.assume_valid
+            || entry.flags.skip_worktree
+            || entry.mode & 0o170000 != 0o100000
+            || self.replacements.resolve(entry.id)? != physical
+        {
+            return Ok(None);
+        }
+        let mut files = Cleaner::new(self.repo, image)?;
+        let Some(file) = files.stat(path)? else { return Ok(None) };
+        let policy = self.repo.policies()?.stat;
+        let empty = entry.id == fori_core::hash_object(ObjectKind::Blob, b"")?;
+        if entry.stat.compare(entry.mode, &file.stat, file.mode, policy, empty, false) != fori_index::Comparison::Clean
+        {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        if self.store.read(&entry.id, &mut bytes)? != ObjectKind::Blob {
+            return Err(Error::corrupt("expected grep blob"));
+        }
+        Ok(Some((entry.id, bytes)))
+    }
+
+    fn named_blob(
+        &self,
+        ctx: &Context<'_>,
+        name: &[u8],
+        id: Id<H>,
+        drivers: Option<&Converters>,
+        out: &mut Matches,
+    ) -> Result<()> {
+        let physical = self.replacements.resolve(id)?;
+        let mut data = Vec::new();
+        if self.store.read(&physical, &mut data)? != ObjectKind::Blob {
+            return Err(Error::corrupt("expected grep blob"));
+        }
+        let mut cache = Drivers::default();
+        let mut kind = FileKind::default();
+        let path = revision::object_path(ctx, name)?;
+        if !path.is_empty() {
+            let mut reuse = if drivers.is_some() && id != physical && name.starts_with(b":") {
+                let snapshot = Snapshot::read_for_lookup(&self.repo.layout.index_file)?;
+                self.converter_image(&snapshot.index, &path, physical)?
+            } else {
+                None
+            };
+            let (key, input) = reuse.as_mut().map_or((physical, &mut data), |(id, bytes)| (*id, bytes));
+            if let Some(drivers) = drivers
+                && drivers.convert_for_display(&path, input, 0o100644, Some(key.hex().as_bytes()))?
+            {
+                if let Some((_, bytes)) = reuse {
+                    data = bytes;
+                }
+                kind.binary = Some(false);
+            } else if self.repo.layout.worktree.is_some() {
+                let empty = Image::<H>::empty();
+                let mut attrs = Cleaner::new(self.repo, &empty)?;
+                kind = self.kind(attrs.checkout_attributes(&path)?, &mut cache)?;
+            }
+        }
+        if let Some(candidate) = self.opts.candidate(&data) {
+            let mut label = Vec::new();
+            self.name(name, b"", &mut label, &mut Vec::new())?;
+            self.opts.search(candidate, &label, kind, out)?;
+        }
+        Ok(())
+    }
+
     // Converters can have side effects. Resolve the source and reject patterns
     // that might refuse the converted bytes before starting any program.
-    fn converted(&self, ctx: &Context<'_>, out: &mut Matches) -> Result<()> {
+    fn converted(&self, ctx: &Context<'_>, out: &mut Matches, resolved: &[revision::Revision<H>]) -> Result<()> {
         let opts = self.opts;
         if !matches!(opts.source, Source::Work | Source::Cached)
             || (opts.recurse || opts.source == Source::Cached) && !opts.revisions.is_empty()
@@ -355,32 +492,21 @@ impl<H: HashKind> Search<'_, H> {
             return Err(Error::unsupported("grep textconv combination"));
         }
         let drivers = Converters::build(Some(ctx), &ctx.repo.config, ctx.root()?, false, true)?;
-        match opts.revisions.as_slice() {
-            [] => self.work(ctx, out, drivers.as_deref())?,
-            [name] if opts.paths.is_empty() => {
+        match (opts.revisions.as_slice(), resolved) {
+            ([], []) => self.work(ctx, out, drivers.as_deref())?,
+            ([name], [rev]) if opts.paths.is_empty() => {
                 let name = name.as_bytes();
-                let rev = revision::resolve_in(ctx, name, &self.store)?;
-                let Some(path) = name.splitn(2, |b| *b == b':').nth(1) else {
+                if revision::split_path(name).1.is_none() {
                     return Err(Error::unsupported("grep textconv tree"));
-                };
-                let path = revision::revision_path(ctx, path)?;
-                let mut data = Vec::new();
-                if rev.mode.is_none() || self.store.read(&rev.id, &mut data)? != ObjectKind::Blob {
+                }
+                if rev.mode.is_none() || self.store.header(&self.replacements.resolve(rev.id)?)?.0 != ObjectKind::Blob {
                     return Err(Error::unsupported("grep textconv object"));
                 }
-                let mut kind = FileKind::default();
-                if let Some(drivers) = &drivers
-                    && drivers.convert_for_display(&path, &mut data, 0o100644, Some(rev.id.hex().as_bytes()))?
-                {
-                    kind.binary = Some(false);
-                }
-                if let Some(candidate) = opts.candidate(&data) {
-                    opts.search(candidate, name, kind, out)?;
-                }
+                self.named_blob(ctx, name, rev.id, drivers.as_deref(), out)?;
             }
-            [name] if !opts.recurse => {
-                let id = revision::resolve_in(ctx, name.as_bytes(), &self.store)?.id;
-                let tree = revision::tree(&self.store, id, &mut Vec::new())?;
+            ([name], [rev]) if !opts.recurse => {
+                let id = rev.id;
+                let (tree, _) = self.replacements.peel(&self.store, id, Peel::To(ObjectKind::Tree), &mut Vec::new())?;
                 self.converted_tree(tree, name.as_bytes(), drivers.as_deref(), out)?;
             }
             _ => return Err(Error::unsupported("grep textconv revisions")),
@@ -458,7 +584,7 @@ impl<H: HashKind> Search<'_, H> {
                 if !cached {
                     assumed.push(paths.len());
                 }
-                ids.push(entry.id);
+                ids.push(self.replacements.resolve(entry.id)?);
             } else if paths.last() == Some(&entry.path) {
                 continue;
             }
@@ -559,7 +685,7 @@ impl<H: HashKind> Search<'_, H> {
     ) -> Result<()> {
         let mut reader = self.store.reader();
         let mut files = Cleaner::with_blobs(self.repo, image, |id: &Id<H>, bytes| {
-            if reader.read(id, bytes)? != ObjectKind::Blob {
+            if reader.read(&self.replacements.resolve(*id)?, bytes)? != ObjectKind::Blob {
                 return Err(Error::corrupt("expected attribute blob"));
             }
             Ok(())
@@ -569,11 +695,15 @@ impl<H: HashKind> Search<'_, H> {
         let mut name = Vec::new();
         let mut scratch = Vec::new();
         for (i, path) in paths.iter().enumerate() {
+            let mut reuse = None;
             let key = if let Some(id) = ids.get(i) {
                 if self.store.read(id, &mut body)? != ObjectKind::Blob {
                     return Err(Error::corrupt("expected grep blob"));
                 }
-                Some(id.hex())
+                if self.opts.source == Source::Cached && converters.is_some() && self.replacements.has_replacements() {
+                    reuse = self.converter_image(image, path, *id)?;
+                }
+                Some(reuse.as_ref().map_or(*id, |(logical, _)| *logical).hex())
             } else {
                 if !files.read_raw(path, &mut body)? {
                     continue;
@@ -584,13 +714,16 @@ impl<H: HashKind> Search<'_, H> {
             let converted = match (converters, &attrs) {
                 (Some(table), Some(attrs)) => table.convert_with_attribute(
                     path,
-                    &mut body,
+                    reuse.as_mut().map_or(&mut body, |(_, bytes)| bytes),
                     0o100644,
                     key.as_ref().map(|k| k.as_bytes()),
                     attrs.get(b"diff"),
                 )?,
                 _ => false,
             };
+            if converted && let Some((_, bytes)) = reuse {
+                body = bytes;
+            }
             let Some(candidate) = self.opts.candidate(&body) else { continue };
             let mut kind = self.kind(
                 match attrs {

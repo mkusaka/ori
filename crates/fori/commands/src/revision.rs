@@ -771,6 +771,16 @@ fn peel_parts(types: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((types.get(..end)?, types.get(end + 1..)?))
 }
 
+pub(super) fn object_path(ctx: &Context<'_>, name: &[u8]) -> Result<Vec<u8>> {
+    let (base, path) = split_path(name);
+    let path = match (base, path) {
+        (b"", Some([b'0'..=b'3', b':', path @ ..])) => path,
+        (_, Some(path)) => path,
+        _ => return Ok(Vec::new()),
+    };
+    Ok(revision_path(ctx, path)?.into_owned())
+}
+
 pub(super) fn split_path(arg: &[u8]) -> (&[u8], Option<&[u8]>) {
     // Colons within a reflog clock or a subject search are not tree paths.
     let mut depth = 0usize;

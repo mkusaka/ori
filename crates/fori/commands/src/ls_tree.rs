@@ -5,7 +5,7 @@ use crate::{
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::{Item, TreeIter};
-use fori_history::{Peel, peel};
+use fori_history::{Overrides, Peel};
 use fori_odb::ObjectStore;
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
@@ -165,13 +165,15 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let name = opts.tree.ok_or_else(|| Error::invalid("missing tree"))?;
     let target = revision::parse_arg::<H>(ctx, name, revision::ambiguity::Hint::Any, true, &mut loaded)?.id;
     let mut scratch = Vec::new();
-    let (id, kind) = peel(&objects, target, Peel::Tags, &mut scratch)?;
-    let tree = if !loaded && kind == ObjectKind::Commit {
-        let mut history = crate::ranges::history(ctx, &objects)?;
+    let replacements = crate::ranges::replacements(ctx)?;
+    let (id, kind) = replacements.peel(&objects, target, Peel::Tags, &mut scratch)?;
+    let (tree, replacements) = if !loaded && kind == ObjectKind::Commit {
+        let mut history = crate::ranges::history_with(ctx, &objects, replacements)?;
         let pos = history.position(id)?;
-        history.get(pos)?.tree
+        (history.get(pos)?.tree, history.into_overrides())
     } else {
-        peel(&objects, id, Peel::To(ObjectKind::Tree), &mut scratch)?.0
+        let tree = replacements.peel(&objects, id, Peel::To(ObjectKind::Tree), &mut scratch)?.0;
+        (tree, replacements)
     };
     let width = match opts.abbrev {
         Some(None) => revision::minimum(&ctx.repo.config, &objects)?,
@@ -180,6 +182,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSta
     };
     let mut listing = Listing {
         objects,
+        replacements,
         out: ctx.out,
         fields,
         specs,
@@ -199,6 +202,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSta
 
 struct Listing<'a, H: HashKind> {
     objects: ObjectStore<H>,
+    replacements: Overrides<H>,
     out: &'a mut dyn Write,
     fields: Vec<Field>,
     specs: Vec<Vec<u8>>,
@@ -223,7 +227,7 @@ impl<H: HashKind> Listing<'_, H> {
                     return Ok(ExitStatus::Failure);
                 }
                 let mut data = self.buffers.pop().unwrap_or_default();
-                if self.objects.read(&id, &mut data)? != ObjectKind::Tree {
+                if self.objects.read(&self.replacements.resolve(id)?, &mut data)? != ObjectKind::Tree {
                     return Err(Error::corrupt("expected tree"));
                 }
                 (data, self.path.len(), None)
@@ -300,7 +304,7 @@ impl<H: HashKind> Listing<'_, H> {
                 Field::Size(padded) => {
                     let width = if *padded { 7 } else { 0 };
                     if kind == "blob" {
-                        let size = self.objects.header(&item.id)?.1;
+                        let size = self.objects.header(&self.replacements.resolve(item.id)?)?.1;
                         write!(line, "{size:>width$}").map_err(output_error)?;
                     } else {
                         write!(line, "{:>width$}", "-").map_err(output_error)?;

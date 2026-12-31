@@ -27,7 +27,9 @@ impl<H: HashKind> Search<'_, H> {
             let mut reader = self.store.reader();
             let names = paths.iter().skip(start).copied();
             if self.repo.layout.worktree.is_none() {
-                let mut attrs = SnapshotAttributes::from_index(self.repo, image, |id, data| reader.read(id, data))?;
+                let mut attrs = SnapshotAttributes::from_index(self.repo, image, |id, data| {
+                    reader.read(&self.replacements.resolve(*id)?, data)
+                })?;
                 return self.blobs(
                     names,
                     chunk,
@@ -39,7 +41,7 @@ impl<H: HashKind> Search<'_, H> {
             // The data comes from the index, but attributes still prefer
             // the working tree, falling back to the corresponding index blob.
             let mut attrs = Cleaner::with_blobs(self.repo, image, |id: &Id<H>, data| {
-                if reader.read(id, data)? != ObjectKind::Blob {
+                if reader.read(&self.replacements.resolve(*id)?, data)? != ObjectKind::Blob {
                     return Err(Error::corrupt("expected attribute blob"));
                 }
                 Ok(())
@@ -127,7 +129,7 @@ impl<H: HashKind> Search<'_, H> {
         if !names.links.is_empty() {
             let snapshot = Snapshot::<H>::read_for_diff(&self.repo.layout.index_file)?;
             let children = Children::active(ctx, &snapshot)?;
-            let historical = children.historical_paths(&self.store, tree)?;
+            let historical = children.historical_paths(&self.store, self.replacements.resolve(tree)?)?;
             for (at, path) in &names.links {
                 self.tree_run(tree, prefix, &names, &ids, start..*at, out)?;
                 let id = ids.get(*at).ok_or_else(|| Error::corrupt("missing grep gitlink"))?;
@@ -157,7 +159,9 @@ impl<H: HashKind> Search<'_, H> {
             let paths = spans.iter().skip(start).filter_map(|r| names.bytes.get(r.clone()));
             if self.repo.layout.worktree.is_none() {
                 let mut reader = self.store.reader();
-                let mut attrs = SnapshotAttributes::from_tree(self.repo, tree, |id, data| reader.read(id, data))?;
+                let mut attrs = SnapshotAttributes::from_tree(self.repo, tree, |id, data| {
+                    reader.read(&self.replacements.resolve(*id)?, data)
+                })?;
                 return self.blobs(
                     paths,
                     chunk,
@@ -213,7 +217,7 @@ impl<H: HashKind> Search<'_, H> {
             return Err(Error::unsupported("deep grep tree"));
         }
         let mut data = Vec::new();
-        if self.store.read(&tree, &mut data)? != ObjectKind::Tree {
+        if self.store.read(&self.replacements.resolve(tree)?, &mut data)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
         }
         let base = path.len();
@@ -254,7 +258,7 @@ impl<H: HashKind> Search<'_, H> {
                     let start = names.bytes.len();
                     names.bytes.extend_from_slice(path);
                     names.spans.push(start..names.bytes.len());
-                    ids.push(entry.item.id);
+                    ids.push(self.replacements.resolve(entry.item.id)?);
                 }
                 _ => (),
             }

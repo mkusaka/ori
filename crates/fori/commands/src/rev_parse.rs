@@ -161,10 +161,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                 select.show(&mut output, &path);
                 if !is_path(ctx, &path, output_prefix.is_some()) {
                     ctx.out.write_all(&output).map_err(crate::output_error)?;
-                    return Err(Error::invalid(format!(
-                        "{}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.",
-                        arg.to_string_lossy()
-                    )));
+                    return Err(missing_path(arg));
                 }
             }
             b"--" | b"--end-of-options" => {
@@ -702,7 +699,7 @@ pub(super) fn superproject(ctx: &Context<'_>) -> Result<Option<std::path::PathBu
     Ok(found.then_some(root))
 }
 
-fn diagnose<H: HashKind>(
+pub(super) fn diagnose<H: HashKind>(
     ctx: &Context<'_>,
     name: &[u8],
     raw: &[u8],
@@ -746,7 +743,14 @@ fn diagnose<H: HashKind>(
     Err(Error::invalid(format!("path '{text}' does not exist {reason}")))
 }
 
-fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
+pub(super) fn missing_path(arg: &std::ffi::OsStr) -> Error {
+    Error::invalid(format!(
+        "{}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.",
+        arg.to_string_lossy()
+    ))
+}
+
+pub(super) fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
     let mut bytes = arg.iter();
     while let Some(b) = bytes.next() {
         match b {

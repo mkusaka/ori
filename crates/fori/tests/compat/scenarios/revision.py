@@ -1891,6 +1891,105 @@ def replace_code(r):
     return new
 
 
+def grep_named_blobs(r):
+    blame_images(r)
+    oid = r.setup('rev-parse', 'HEAD:dir/code').strip().decode()
+    r.setup('tag', '-am', 'file', 'file', oid)
+    for name in ('HEAD:dir/code', ':dir/code', 'file', oid):
+        yield step('grep', '-n', 'changed', name)
+    yield step('grep', '-lz', 'first', 'HEAD^:dir/code', 'HEAD:dir/code')
+    yield step('grep', '-c', '.', 'HEAD:dir/code', 'HEAD', '--', 'a')
+    yield step('grep', 'absent', 'HEAD:dir/code')
+    yield step('-C', 'dir', 'grep', '-n', 'first', 'HEAD:./code')
+    r.write('.gitattributes', b'dir/code -diff\n')
+    for name in ('HEAD:dir/code', ':0:dir/code', oid):
+        yield step('grep', 'changed', name)
+
+
+def grep_operands(r):
+    blame_images(r)
+    r.setup('branch', 'a')
+    for flags in ((), ('--cached',)):
+        yield step('grep', *flags, 'first', 'a')
+        yield step('grep', *flags, 'first', '--', 'a')
+        yield step('grep', *flags, 'first', 'HEAD')
+    yield step('grep', 'first', 'a', '--')
+    yield step('grep', 'first', 'dir/code', 'missing')
+    yield step('grep', 'first', 'HEAD:dir/code', 'missing')
+    yield step('grep', 'first', ':dir/code', ':a')
+    yield step('grep', 'first', ':dir/code', ':missing')
+    yield step('grep', 'first', 'HEAD:dir/code', '--', 'missing')
+    yield step('grep', 'first', 'HEAD:dir/code', 'dir/*')
+    yield step('grep', 'first', 'HEAD:missing', '--')
+    r.setup('replace', 'HEAD', 'HEAD^^')
+    yield step('grep', 'first', 'HEAD:dir/code', 'HEAD^:dir/code')
+
+
+def grep_effective(r, source, target):
+    blame_images(r)
+    r.setup('tag', '-am', 'tip', 'v', 'HEAD')
+    r.setup('tag', '-am', 'old', 'u', 'HEAD^^')
+    r.setup('replace', source, target)
+    for name in ('HEAD', 'v', 'HEAD:dir', 'HEAD^{tree}'):
+        yield step('grep', '-n', '.', name)
+        yield step('ls-tree', '-rlt', name)
+    yield step('grep', '--textconv', '.', 'HEAD', '--', 'dir/code')
+    yield step('grep', '-n', 'changed', 'v', 'HEAD^')
+    yield step('--no-replace-objects', 'grep', '-n', 'changed', 'v')
+    yield step('-c', 'core.useReplaceRefs=false', 'ls-tree', '-rl', 'v')
+
+
+def grep_child_image(r):
+    seed(r)
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.write('sub/leaf', b'first\n')
+    r.setup('-C', 'sub', 'add', 'leaf')
+    r.setup('-C', 'sub', 'commit', '-qm', 'child')
+    r.write('.gitmodules', b'[submodule "child"]\n path = sub\n')
+    r.setup('config', 'submodule.child.active', 'true')
+    r.setup('add', '.gitmodules', 'sub')
+    r.setup('commit', '-qm', 'parent')
+    new = r.setup('-C', 'sub', 'hash-object', '-w', '--stdin', data=b'child image\n').strip().decode()
+    r.setup('-C', 'sub', 'replace', 'HEAD:leaf', new)
+    for flags, names in (((), ('HEAD',)), (('--cached',), ()), ((), ())):
+        yield step('grep', '--recurse-submodules', *flags, '-n', '-e', 'image', '-e', 'first', *names)
+    yield step('-C', 'sub', 'fsck', '--full', '--strict')
+
+
+def grep_converted_images(r):
+    blame_images(r)
+    replace_code(r)
+    r.setup('config', 'diff.upper.textconv', 'tr a-z A-Z <')
+    r.write('.gitattributes', b'dir/code diff=upper\n')
+    for dirty in (False, True):
+        if dirty:
+            r.write('dir/code', b'local\n')
+        yield step('grep', '--textconv', '--cached', '.', '--', 'dir/code')
+        yield step('grep', '--textconv', '.', ':dir/code')
+        yield step('grep', '--textconv', '.', 'HEAD:dir/code')
+        yield step('grep', '--textconv', '.', 'HEAD', '--', 'dir/code')
+        yield step('grep', '--cached', 'replaced')
+
+
+def grep_index_images(r):
+    blame_images(r)
+    new = replace_code(r)
+    for flags in ((), ('--cached',), ('--cached', '--recurse-submodules')):
+        yield step('grep', *flags, 'replaced')
+    yield step('grep', '--cached', '-n', '.', '--', 'dir')
+    yield step('grep', '--textconv', 'replaced', 'HEAD:dir/code')
+    yield step('grep', '--textconv', '--cached', 'replaced')
+    yield step('grep', '-n', 'replaced', 'HEAD', 'HEAD:dir/code', ':dir/code')
+    yield step('ls-tree', '-rl', 'HEAD')
+    yield step('ls-tree', '-r', '--format=%(objectsize):%(objectname):%(path)', 'HEAD')
+    yield step('--no-replace-objects', 'grep', '--cached', '-n', '.')
+    r.setup('update-index', '--assume-unchanged', 'dir/code')
+    yield step('grep', '-n', 'replaced')
+    r.setup('replace', new, 'HEAD^^:dir/code')
+    yield step('grep', '-n', 'third', 'HEAD')
+    yield step('grep', '--cached', '-n', 'third')
+
+
 def blame_blob(r):
     blame_images(r)
     new = replace_code(r)
@@ -5007,6 +5106,15 @@ cases = {
     'revision.history-selection': history_selection,
     'revision.search-origins': search_origins,
     'revision.search-reflog': search_reflog,
+    'revision.grep-named-blobs': grep_named_blobs,
+    'revision.grep-operands': grep_operands,
+    'revision.grep-effective-commit': lambda r: grep_effective(r, 'HEAD', 'HEAD^^'),
+    'revision.grep-effective-tree': lambda r: grep_effective(r, 'HEAD^{tree}', 'HEAD^^^{tree}'),
+    'revision.grep-effective-subtree': lambda r: grep_effective(r, 'HEAD:dir', 'HEAD^^:dir'),
+    'revision.grep-effective-tag': lambda r: grep_effective(r, 'v', 'u'),
+    'revision.grep-index-images': grep_index_images,
+    'revision.grep-child-image': grep_child_image,
+    'revision.grep-converted-images': grep_converted_images,
     'revision.grep-origins': grep_origins,
     'revision.search-errors': search_errors,
     'revision.search-brackets': search_brackets,

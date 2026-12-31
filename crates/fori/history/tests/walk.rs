@@ -320,6 +320,8 @@ fn nested_tags() -> Test {
     let mut overrides = Overrides::default();
     overrides.replace(commit, tree);
     overrides.replace(Id::null(), commit);
+    assert_eq!(overrides.peel(&store, commit, Peel::Tags, &mut buf)?, (commit, ObjectKind::Tree));
+    assert!(overrides.peel(&store, outer, Peel::Tags, &mut buf).is_err());
     let mut links = History::new(&store, overrides);
     links.check(&commit, ObjectKind::Commit)?;
     links.check(&outer, ObjectKind::Tag)?;

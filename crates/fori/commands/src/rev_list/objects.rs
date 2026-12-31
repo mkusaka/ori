@@ -17,16 +17,6 @@ pub(super) enum Missing {
     Info,
 }
 
-fn object_path(ctx: &Context<'_>, name: &[u8]) -> Result<Vec<u8>> {
-    let (base, path) = revision::split_path(name);
-    let path = match (base, path) {
-        (b"", Some([b'0'..=b'3', b':', path @ ..])) => path,
-        (_, Some(path)) => path,
-        _ => return Ok(Vec::new()),
-    };
-    Ok(revision::revision_path(ctx, path)?.into_owned())
-}
-
 fn bitmap_boundary(ctx: &Context<'_>) -> Result<bool> {
     if let Some(value) = std::env::var_os("GIT_TEST_PACK_USE_BITMAP_BOUNDARY_TRAVERSAL") {
         return fori_repo::config_boolean(Some(value.as_encoded_bytes()));
@@ -256,7 +246,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                     || (!name.ends_with(b"^!") && !name.ends_with(b"^@") && ranges::parent_range(name)?.is_none()))
             {
                 let rev = revision::resolve::<H>(ctx, name).map_err(|err| list.range_error(index, arg, err))?;
-                let path = if rev.mode.is_some() { object_path(ctx, name)? } else { Vec::new() };
+                let path = if rev.mode.is_some() { revision::object_path(ctx, name)? } else { Vec::new() };
                 add(range, rev.id, inverted ^ arg.starts_with(b"^"), path)?;
                 continue;
             }
@@ -409,7 +399,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
         if ranges::object_path(name)
             && let kind @ (ObjectKind::Tree | ObjectKind::Blob) = store.header(&id)?.0
         {
-            self.direct.push((id, Some(kind), object_path(ctx, name)?));
+            self.direct.push((id, Some(kind), revision::object_path(ctx, name)?));
         } else {
             self.named(id);
         }

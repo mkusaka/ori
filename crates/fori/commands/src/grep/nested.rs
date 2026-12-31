@@ -112,21 +112,21 @@ impl<H: HashKind> Search<'_, H> {
         }
         let snapshot = Snapshot::<H>::read_for_diff(&self.repo.layout.index_file)?;
         let image = &snapshot.index;
-        let entries = image.slots().map(|slot| image.entry(slot));
-        if !self.opts.recurse {
-            return self.index(image, entries, out, converters);
-        }
-        let cached = self.opts.source == Source::Cached;
-        let replacements = cached.then(|| crate::ranges::replacements::<H>(ctx)).transpose()?;
-        let mut entries = entries.map(|entry| {
-            let mut entry = entry?;
-            if let Some(map) = &replacements
-                && entry.mode & 0o170000 == 0o100000
-            {
+        let mut assumed = None;
+        let mut entries = image.slots().map(|slot| {
+            let mut entry = image.entry(slot)?;
+            if self.opts.source == Source::Work && entry.flags.assume_valid && entry.mode & 0o170000 == 0o100000 {
+                let map = match &assumed {
+                    Some(map) => map,
+                    None => assumed.insert(crate::ranges::replacements::<H>(ctx)?),
+                };
                 entry.id = map.resolve(entry.id)?;
             }
             Ok(entry)
         });
+        if !self.opts.recurse {
+            return self.index(image, entries, out, converters);
+        }
         let mut children = None;
         loop {
             // Keep index order, including when a pathspec matches only a descendant.
@@ -169,20 +169,26 @@ impl<H: HashKind> Search<'_, H> {
         let mut base = self.base.to_vec();
         base.extend_from_slice(path);
         base.push(b'/');
-        let mut nested =
-            Search::<H> { repo: &child.repo, store: child.objects()?, base: &base, depth: self.depth + 1, ..*self };
+        let mut nested = Search::<H> {
+            repo: &child.repo,
+            store: child.objects()?,
+            replacements: super::replacements(&child, self.opts)?,
+            base: &base,
+            depth: self.depth + 1,
+            ..*self
+        };
         match tree {
             Some(rev) => {
                 if crate::submodule::children::partial(&child.repo) {
                     check_refresh(&ctx.repo, &child.repo, checkout)?;
                 }
-                let tree = revision::tree(&nested.store, rev.id, &mut Vec::new())?;
+                let tree = revision::tree(&nested.store, nested.replacements.resolve(rev.id)?, &mut Vec::new())?;
                 if let Some(download) = nested.tree(&child, tree, rev.prefix, out, rev.pending)? {
                     rev.pending.push(Pending { repo: Some(child.repo), download });
                 }
                 Ok(())
             }
-            None if self.opts.textconv => nested.converted(&child, out),
+            None if self.opts.textconv => nested.converted(&child, out, &[]),
             None => nested.work(&child, out, None),
         }
     }
