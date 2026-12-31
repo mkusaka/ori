@@ -59,11 +59,17 @@ impl<H: HashKind> Tips<H> {
         }
     }
 
-    pub(super) fn pending(self) -> Result<Option<Self>> {
-        if let Some(err) = self.missing {
+    pub(super) fn pending(&mut self) -> Result<bool> {
+        if let Some(err) = self.missing.take() {
             return Err(err);
         }
-        Ok(self.tagged.iter().any(|&(_, negative)| negative).then_some(self))
+        if self.tagged.iter().any(|&(_, negative)| negative) {
+            return Ok(true);
+        }
+        if let Some(parsed) = &mut self.parsed {
+            parsed.extend(self.tagged.iter().map(|&(id, _)| id));
+        }
+        Ok(false)
     }
 }
 
@@ -122,11 +128,11 @@ impl<H: HashKind> Pending<H> {
 
 pub(super) fn exclusions<H: HashKind>(
     history: &mut History<'_, H>,
-    tips: Tips<H>,
+    tips: &mut Tips<H>,
     limits: &Options,
 ) -> Result<HashSet<Id<H>>> {
-    let mut pending = Pending { parsed: tips.parsed.unwrap_or_default(), ..Pending::default() };
-    for (id, negative) in tips.tagged {
+    let mut pending = Pending { parsed: tips.parsed.take().unwrap_or_default(), ..Pending::default() };
+    for (id, negative) in tips.tagged.drain(..) {
         let pos = history.position(id)?;
         pending.enqueue(history, pos, limits.exclude_first_parent)?;
         if negative {
@@ -162,5 +168,6 @@ pub(super) fn exclusions<H: HashKind>(
             date = time;
         }
     }
+    tips.parsed = Some(pending.parsed);
     Ok(pending.hidden)
 }

@@ -7,6 +7,17 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
 
+pub(crate) fn display_parents<'a, H: HashKind>(
+    commit: &'a Commit<'_, H>,
+    rewritten: Option<&'a [Id<H>]>,
+) -> impl Iterator<Item = Id<H>> + 'a {
+    rewritten.into_iter().flatten().copied().chain(commit.parents().take(if rewritten.is_some() {
+        0
+    } else {
+        usize::MAX
+    }))
+}
+
 #[derive(Default)]
 pub(crate) struct Format {
     pub(crate) style: Vec<u8>,
@@ -330,13 +341,7 @@ impl<H: HashKind> Entry<'_, H> {
         mut signatures: Option<&mut crate::log::signatures::Fields<'_, '_>>,
         mut reflog: Option<Reflog<'_>>,
     ) -> Result<()> {
-        let parents = || {
-            rewritten.into_iter().flatten().copied().chain(self.commit.parents().take(if rewritten.is_some() {
-                0
-            } else {
-                usize::MAX
-            }))
-        };
+        let parents = || display_parents(&self.commit, rewritten);
         let msg = self.commit.message();
         let commit_colour = fmt.colour.slot("commit", b"\x1b[33m");
         if let Some(mut pattern) = reflog.as_ref().map(|log| log.pattern).or_else(|| fmt.custom()) {

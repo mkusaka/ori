@@ -1,4 +1,5 @@
 //! Render the whole record in one pretty-format pass. Reflog values are data, not format strings.
+mod paths;
 mod tags;
 
 use super::MergeDiff;
@@ -12,7 +13,7 @@ use crate::{
 };
 use fori_core::{Error, HashKind, ObjectKind, Result};
 use fori_refs::{RefName, RefStore};
-use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
+use std::{collections::HashSet, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 #[derive(PartialEq)]
 enum Walk {
@@ -94,8 +95,9 @@ fn display<H: HashKind>(
     {
         let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
         if spec.needs_attributes()
-            || ctx.repo.layout.common_dir.join("shallow").exists()
-            || ctx.repo.layout.common_dir.join("info/grafts").exists()
+            || stash_list
+                && (ctx.repo.layout.common_dir.join("shallow").exists()
+                    || ctx.repo.layout.common_dir.join("info/grafts").exists())
         {
             return Err(Error::unsupported("reflog pathspec with attributes or rewritten ancestry"));
         }
@@ -120,6 +122,12 @@ fn display<H: HashKind>(
     let mut limits = fori_history::Options::default();
     let mut parents = false;
     let mut count = false;
+    let mut boundary = false;
+    let mut timestamp = false;
+    let mut sides = false;
+    let mut left = HashSet::new();
+    let mut left_count = 0;
+    let mut nul = false;
     let mut quiet = false;
     let mut shown = 0;
     let mut style = pretty::Format::default();
@@ -148,7 +156,8 @@ fn display<H: HashKind>(
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(value) = args.next() {
         match value {
-            b"-z" if !rev_list => end = b"\0",
+            b"-z" if rev_list => nul = true,
+            b"-z" => end = b"\0",
             b"--no-color" | b"--color=never" => colour = Some(false),
             b"--color" | b"--color=always" => colour = Some(true),
             b"--color=auto" => colour = None,
@@ -161,6 +170,10 @@ fn display<H: HashKind>(
             _ if !rev_list && let Some(label) = value.strip_prefix(b"--encoding=") => encoding = label,
             b"-g" | b"--walk-reflogs" if rev_list || walk == Walk::Log => (),
             b"--parents" => parents = true,
+            b"--boundary" if !stash_list => boundary = true,
+            b"--left-right" if !stash_list => sides = true,
+            b"--timestamp" if rev_list => timestamp = true,
+            b"--pretty" if rev_list => rev_style = Some(b"medium".as_slice()),
             b"--show-signature" | b"--no-show-signature" => verify = !rev_list && value == b"--show-signature",
             b"--count" if rev_list => count = true,
             b"--quiet" | b"--no-quiet" => quiet = rev_list && value == b"--quiet",
@@ -319,6 +332,9 @@ fn display<H: HashKind>(
         }
         targets.push((Target::Endpoint(b"HEAD"), false));
     }
+    if nul && (timestamp || sides || rev_style.is_some()) {
+        return Err(Error::invalid("-z option used with unsupported option"));
+    }
     // Only an implicit format enables notes by default, including for message grep.
     let notes = if rev_list { super::notes::Selection::default() } else { notes.finish(&mut style) };
     if walk == Walk::Log && style.style.is_empty() {
@@ -382,6 +398,8 @@ fn display<H: HashKind>(
         pretty::Format { abbrev: abbreviate, show_parents: parents, date: commit_date.to_vec(), ..Default::default() };
     if let Some(style) = rev_style {
         standard.select(&ctx.repo.config, style)?;
+        standard.body_only = true;
+        header |= standard.custom().is_none() && standard.style != b"reference";
         if matches!(standard.style.as_slice(), b"email" | b"mboxrd") {
             return Err(Error::unsupported("rev-list reflog format"));
         }
@@ -391,6 +409,7 @@ fn display<H: HashKind>(
             standard.abbrev = false;
         }
     }
+    header |= rev_style.is_none();
     if let Some(enabled) = colour {
         standard.colour = ctx.colour("diff")?.force(enabled);
     }
@@ -404,7 +423,7 @@ fn display<H: HashKind>(
     }
     let mut body = Vec::new();
     let mut changes = Vec::new();
-    let mut parent_bytes = Vec::new();
+    let mut projection = paths::Projection::default();
     let mut first = true;
     let store = ctx.display_objects::<H>()?;
     let labels = if !quiet && !count && standard.decorations() {
@@ -422,7 +441,7 @@ fn display<H: HashKind>(
     let track = targets
         .iter()
         .any(|(target, negative)| *negative || matches!(target, Target::Named(name) if ranges::dots(name).is_some()));
-    let mut tips = tags::Tips::tracking(track);
+    let mut tips = tags::Tips::tracking(track || boundary);
     // Repeated selectors have independent cursors over one physical log.
     type SharedLog<H> = std::rc::Rc<fori_refs::Reflog<H>>;
     let mut cache = std::collections::HashMap::<Vec<u8>, SharedLog<H>>::new();
@@ -499,6 +518,8 @@ fn display<H: HashKind>(
                     if !negative && let Some(base) = range.negative.first() {
                         return Err(Error::invalid(format!("cannot walk reflogs for {base}")));
                     }
+                    // Reflog order does not propagate the left flag to ancestors.
+                    left.insert(a.1.target);
                     for (name, _, _) in [b, a] {
                         targets.push((Target::Endpoint(if name.is_empty() { b"HEAD" } else { name }), negative));
                     }
@@ -735,16 +756,32 @@ fn display<H: HashKind>(
     }
     drop(cache);
     limits.first_parent = first_parent;
-    let hidden = if let Some(tips) = tips.pending()? {
+    let hidden = if tips.pending()? {
         let walk = match &mut history {
             Some(walk) => walk,
             None => history.insert(ranges::display_history(ctx, &store)?),
         };
-        tags::exclusions(walk, tips, &limits)?
+        tags::exclusions(walk, &mut tips, &limits)?
     } else {
         Default::default()
     };
-    drop(history);
+    let mut parsed = tips.parsed.take().filter(|_| boundary).unwrap_or_default();
+    drop(tips);
+    let ancestry = match history {
+        Some(walk) => {
+            if boundary {
+                parsed.extend(walk.loaded_ids());
+            }
+            walk.into_overrides()
+        }
+        None => {
+            let mut overrides = fori_history::Overrides::default();
+            if !stash_list {
+                ranges::read_ancestry(ctx, &mut overrides)?;
+            }
+            overrides
+        }
+    };
     if logs.is_empty() && !count {
         return Ok(ExitStatus::Success);
     }
@@ -773,14 +810,17 @@ fn display<H: HashKind>(
         .collect();
     let mut pending = std::collections::BinaryHeap::new();
     let mut refill = 0..cursors.len();
-    while limits.max_count != Some(shown) {
+    let mut next_record = |parsed: &mut HashSet<_>| -> Result<_> {
         // Compare reflog timestamps only after skipping tags, even if clocks ran backwards.
-        for pos in refill {
+        for pos in refill.by_ref() {
             let (_, cursor) = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
             while let Some((_, record)) = cursor.peek() {
                 if !record.new.is_null() {
                     match store.header(&record.new) {
                         Ok((ObjectKind::Commit, _)) => {
+                            if boundary {
+                                parsed.insert(record.new);
+                            }
                             pending.push((record.timestamp, std::cmp::Reverse(pos)));
                             break;
                         }
@@ -792,38 +832,91 @@ fn display<H: HashKind>(
                 cursor.next();
             }
         }
-        let Some((_, std::cmp::Reverse(pos))) = pending.pop() else { break };
+        let Some((_, std::cmp::Reverse(pos))) = pending.pop() else { return Ok(None) };
         refill = pos..pos + 1;
         let (slot, cursor) = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
         let (index, record) = cursor.next().ok_or_else(|| Error::invalid("empty reflog cursor"))?;
-        let (full, _, label, start, cutoff, _) = logs.get(*slot).ok_or_else(|| Error::invalid("missing reflog"))?;
+        Ok(Some((*slot, index, record)))
+    };
+    // Git revision.c:get_revision_internal collects parents only after skip,
+    // then emits boundaries using the last scanned selector, even if filtered.
+    let mut last = None;
+    let mut emitted = HashSet::new();
+    let mut finished = HashSet::new();
+    let remember_parents = rev_list
+        && (parents
+            || rev_style.is_some()
+            || limits.parents.min > 0
+            || limits.parents.max.is_some()
+            || paths.is_some());
+    let mut candidates = HashSet::new();
+    let mut edges = Vec::new();
+    let mut at_edge = false;
+    loop {
+        if !at_edge {
+            let next = if limits.max_count == Some(shown) { None } else { next_record(&mut parsed)? };
+            if let Some(row) = next {
+                last = Some(row);
+            } else if boundary && !edges.is_empty() {
+                at_edge = true;
+                super::boundaries::sort_with(&mut edges, &emitted, fori_history::Order::Default, |id, out| {
+                    if parsed.contains(&id) {
+                        if let Some(ids) = ancestry.parents(id) {
+                            out.extend_from_slice(ids);
+                        } else {
+                            store.read(&id, &mut raw)?;
+                            out.extend(fori_history::Commit::<H>::parse(&raw)?.parents());
+                        }
+                    }
+                    Ok(0)
+                })?;
+            } else {
+                break;
+            }
+        }
+        let Some((slot, index, record)) = last else { break };
+        let id = if at_edge {
+            let Some(id) = edges.pop() else { break };
+            id
+        } else {
+            if boundary {
+                // get_revision_1 resets SHOWN on every occurrence, before filtering.
+                emitted.remove(&record.new);
+            }
+            record.new
+        };
+        let (full, _, label, start, cutoff, _) = logs.get(slot).ok_or_else(|| Error::invalid("missing reflog"))?;
         let label = label.as_slice();
         // A hidden commit still takes its turn in the date heap before its
         // cursor can expose the next (possibly newer) physical record.
-        if hidden.contains(&record.new)
-            || limits.since.is_some_and(|min| record.timestamp < min)
-            || limits.since_as_filter.is_some_and(|min| record.timestamp < min)
-            || limits.until.is_some_and(|max| record.timestamp > max)
+        if !at_edge
+            && (hidden.contains(&record.new)
+                || limits.since.is_some_and(|min| record.timestamp < min)
+                || limits.since_as_filter.is_some_and(|min| record.timestamp < min)
+                || limits.until.is_some_and(|max| record.timestamp > max))
         {
             continue;
         }
         // Git reflog-walk.c:next_reflog_commit checks the new object itself, not its peel.
-        let id = record.new;
         match store.read(&id, &mut raw) {
             Ok(ObjectKind::Commit) => (),
             Ok(_) => continue,
-            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
+            Err(e) if !at_edge && matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
             Err(e) => return Err(e),
         }
         let original = fori_history::Commit::<H>::parse(&raw)?;
-        let n = original.parents().count();
-        if n < limits.parents.min || limits.parents.max.is_some_and(|max| n > max) {
+        // builtin/rev-list.c:finish_commit releases the parents after display.
+        // A later occurrence still has its commit body but no remaining edges.
+        let mut rewritten =
+            if remember_parents && finished.contains(&id) { Some([].as_slice()) } else { ancestry.parents(id) };
+        let n = pretty::display_parents(&original, rewritten).count();
+        if !at_edge && (n < limits.parents.min || limits.parents.max.is_some_and(|max| n > max)) {
             continue;
         }
         let encoding = original.encoding();
         let bytes = output_encoding.convert(encoding, &raw, &mut converted)?;
         let commit = if std::ptr::eq(bytes, raw.as_slice()) { original } else { fori_history::Commit::parse(bytes)? };
-        if let Some(filter) = &filter {
+        if !at_edge && let Some(filter) = &filter {
             if !filter.matches_reflog(record.message)? {
                 continue;
             }
@@ -832,53 +925,83 @@ fn display<H: HashKind>(
                 continue;
             }
         }
-        if let Some(spec) = &paths {
-            // Reflog order is not ancestry: compare each target with its
-            // commit parents, not with the previous reflog record.
-            let changed = |old| {
-                let mut hit = false;
-                fori_diff::tree_to_tree(&crate::stage::Store(&store), old, Some(commit.tree), |change| {
-                    hit = hit || spec.matches(change.path, None)?;
-                    Ok(())
-                })?;
-                Ok::<_, Error>(hit)
+        if !at_edge && let Some(spec) = &paths {
+            let mut view = paths::View {
+                store: &store,
+                spec,
+                first_parent,
+                ancestry: &ancestry,
+                parsed: boundary.then_some(&mut parsed),
             };
-            let mut keep = true;
-            let mut parents = commit.parents().peekable();
-            if parents.peek().is_none() {
-                keep = changed(None)?;
-            } else {
-                for parent in parents {
-                    keep = changed(Some(revision::tree(&store, parent, &mut parent_bytes)?))?;
-                    if !keep || first_parent {
-                        break;
-                    }
-                }
-            }
-            if !keep {
+            if !projection.select(&mut view, &commit, rewritten, parents && !stash_list)? {
                 continue;
             }
+            if parents && !stash_list {
+                rewritten = Some(&projection.parents);
+            }
         }
-        if limits.skip != 0 {
+        if !at_edge && limits.skip != 0 {
             limits.skip -= 1;
             continue;
         }
+        if boundary && !at_edge {
+            emitted.insert(id);
+            edges.extend(
+                pretty::display_parents(&commit, rewritten).filter(|p| !emitted.contains(p) && candidates.insert(*p)),
+            );
+        }
+        if remember_parents {
+            finished.insert(id);
+        }
         shown += 1;
+        let on_left = !left.is_empty() && left.contains(&id);
+        if on_left && count && !quiet {
+            left_count += 1;
+        }
         if count || quiet {
             continue;
         }
         line.clear();
-        if oneline && (rev_style.is_none() || header && standard.custom().is_some()) {
+        let mark = if at_edge {
+            b'-'
+        } else if on_left {
+            b'<'
+        } else {
+            b'>'
+        };
+        standard.mark = (at_edge || sides || on_left && standard.custom().is_some()).then_some(mark);
+        // The prefix sees only previously parsed parents; pretty fields read the body.
+        let loaded = !at_edge || parsed.contains(&id);
+        standard.show_parents = parents && loaded;
+        if timestamp {
+            write!(line, "{} ", if loaded { commit.time } else { 0 }).map_err(crate::output_error)?;
+        }
+        let rev_oneline = rev_list && standard.style == b"oneline";
+        if oneline {
             if !rev_list {
                 line.extend_from_slice(standard.colour.slot("commit", b"\x1b[33m"));
             }
-            if rev_style.is_some() {
+            if header && rev_style.is_some() && !rev_oneline {
                 line.extend_from_slice(b"commit ");
             }
-            for (i, oid) in
-                std::iter::once(id).chain(commit.parents().take(if parents { usize::MAX } else { 0 })).enumerate()
+            if header && !nul && (at_edge || sides) {
+                line.push(mark);
+                if !rev_list {
+                    line.push(b' ');
+                }
+            }
+            for (i, oid) in std::iter::once(id)
+                .chain(pretty::display_parents(&commit, rewritten).take(if standard.show_parents {
+                    usize::MAX
+                } else {
+                    0
+                }))
+                .enumerate()
             {
                 let short = abbreviate && (i == 0 || !rev_list);
+                if i == 0 && !header {
+                    continue;
+                }
                 if i != 0 {
                     line.push(b' ');
                 }
@@ -888,9 +1011,17 @@ fn display<H: HashKind>(
                 } else {
                     hex.as_bytes()
                 });
+                if i == 0 && nul && at_edge {
+                    line.extend_from_slice(b"\0boundary=yes");
+                }
             }
             if rev_list {
-                ctx.line(&line)?;
+                if rev_oneline {
+                    line.push(b' ');
+                } else if header {
+                    line.push(if nul { 0 } else { b'\n' });
+                }
+                ctx.out.write_all(&line).map_err(crate::output_error)?;
                 if rev_style.is_none() {
                     continue;
                 }
@@ -917,8 +1048,8 @@ fn display<H: HashKind>(
         let mut signatures = super::signatures::Fields::new(ctx, &raw);
         if rev_list {
             // rev-list uses the normal commit formatter, without log's %g fields.
-            entry.render_fields(&standard, &mut line, None, Some(&mut signatures), None)?;
-            if !line.is_empty() {
+            entry.render_fields(&standard, &mut line, rewritten, Some(&mut signatures), None)?;
+            if rev_oneline || !line.is_empty() {
                 ctx.line(&line)?;
             }
             continue;
@@ -932,7 +1063,7 @@ fn display<H: HashKind>(
             who: pretty::Person::parse(record.committer, b""),
             selector: &mut |short, line| {
                 let name = if short {
-                    let slot = short_names.get_mut(*slot).ok_or_else(|| Error::invalid("missing reflog"))?;
+                    let slot = short_names.get_mut(slot).ok_or_else(|| Error::invalid("missing reflog"))?;
                     match *slot {
                         Some(name) => name,
                         None => *slot.insert(if full == b"refs/stash" {
@@ -958,11 +1089,11 @@ fn display<H: HashKind>(
                 Ok(())
             },
         };
-        entry.render_fields(&standard, &mut line, None, Some(&mut signatures), (!reference).then_some(log))?;
+        entry.render_fields(&standard, &mut line, rewritten, Some(&mut signatures), (!reference).then_some(log))?;
         let mut heading_end = 0;
         if multiline.is_some() {
             body.clear();
-            entry.render(&standard, &mut body)?;
+            entry.render_with_parents(&standard, &mut body, rewritten)?;
             super::finish_notes(&standard.style, note, &mut body);
             heading_end = body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1);
             if verify && let Err(error) = super::signatures::show(ctx, &standard.colour, id, &raw, &mut line) {
@@ -977,7 +1108,7 @@ fn display<H: HashKind>(
         let mut separator = b"".as_slice();
         if let Some(diff) = &diff {
             // Stash list implies --first-parent. Never compare adjacent reflog entries.
-            let mut parents = entry.commit.parents();
+            let mut parents = pretty::display_parents(&entry.commit, ancestry.parents(id));
             let parent = parents.next();
             let merge = parents.next().is_some();
             let single = if merge { merge_diff == MergeDiff::First } else { !merges_only };
@@ -1024,7 +1155,9 @@ fn display<H: HashKind>(
     }
     if count {
         // Quiet rev-list skips the counting callback, not the traversal limit.
-        writeln!(ctx.out, "{}", if quiet { 0 } else { shown }).map_err(crate::output_error)?;
+        let total = if quiet { 0 } else { shown };
+        if sides { writeln!(ctx.out, "{left_count}\t{}", total - left_count) } else { writeln!(ctx.out, "{total}") }
+            .map_err(crate::output_error)?;
     }
     if let Some(diff) = diff {
         diff.report_rename_limit();

@@ -1654,6 +1654,131 @@ def reflog_tag_filenames(r):
     yield from tagged_walks(('HEAD', '^tip'), ('tip..HEAD',), ('topic@{0}',), ('topic@{0}', '--'))
 
 
+def boundary_walks(*queries):
+    for args in queries:
+        yield step('log', '-g', '--boundary', '--format=%m%gd:%s|%p|%gs', *args)
+        yield step('reflog', 'show', '--boundary', '--oneline', '--parents', *args)
+        yield step('rev-list', '-g', '--boundary', '--count', *args)
+
+
+def reflog_boundary_limits(r):
+    checkout_marks(r)
+    yield from boundary_walks(('-1', 'HEAD'), ('-2', 'HEAD'), ('-3', 'HEAD'), ('HEAD',),
+                              ('--skip=1', '-1', 'HEAD'), ('-1', 'HEAD@{2}'), ('--max-count=0', 'HEAD'))
+
+
+def reflog_boundary_filters(r):
+    checkout_marks(r)
+    # The boundary uses the last scanned record, not the last matching one.
+    yield from boundary_walks(('--grep=next', 'HEAD'), ('--grep=next', '-1', 'HEAD'),
+                              ('--grep=topic', '--grep=next', 'HEAD'), ('--grep-reflog=checkout', 'HEAD'))
+
+
+def reflog_boundary_tags(r):
+    excluded_tags(r, deep=True)
+    yield from boundary_walks(('middle..HEAD',), ('HEAD', '^middle', '-2'), ('HEAD', '^tip'),
+                              ('--skip=1', 'HEAD', 'main', '^middle', '-3'))
+
+
+def reflog_boundary_merge(r):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    for ref in ('HEAD^^', 'HEAD^', 'HEAD^2', 'HEAD'):
+        r.setup('update-ref', 'refs/heads/rows', ref)
+    yield from boundary_walks(('-1', 'rows'), ('-2', 'rows'), ('-3', 'rows'),
+                              ('--first-parent', '-1', 'rows'), ('-1', 'rows', '--', 'a'))
+    yield step('log', '-g', '--boundary', '--stat', '-1', 'rows')
+
+
+def reflog_boundary_paths(r):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    # Both parents change a; z is unchanged back to the common root, and g is new.
+    for path in ('a', 'z', 'g'):
+        for flags in ((), ('--first-parent',)):
+            args = ('--boundary', '--parents', '-1', *flags, 'HEAD', '--', path)
+            yield step('log', '-g', '--format=%m%h:%p', *args)
+            yield step('rev-list', '-g', '--timestamp', *args)
+            yield step('rev-list', '-g', '--count', *args)
+
+
+def reflog_boundary_repeated(r):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    for ref in ('HEAD^2', 'HEAD', 'HEAD^', 'HEAD'):
+        r.setup('update-ref', 'refs/heads/rows', ref)
+    for flags in (('-3',), ('--merges',), ('--no-merges',)):
+        yield step('log', '-g', '--boundary', '--format=%m%gd:%h:%p', *flags, 'rows')
+        yield step('rev-list', '-g', '--boundary', '--format=%m%h:%p', *flags, 'rows')
+        yield step('rev-list', '-g', '--boundary', '--parents', *flags, 'rows')
+        yield step('rev-list', '-g', '--boundary', '--count', *flags, 'rows')
+
+
+def reflog_boundary_prefix(r):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    # Only a parent already parsed at prefix time contributes its date and parents.
+    for extra in ((), ('HEAD^',), ('HEAD^2',)):
+        yield step('rev-list', '-g', '--boundary', '--timestamp', '--parents', '--format=%m%h:%p', '-1', 'HEAD', *extra)
+        yield step('log', '-g', '--boundary', '--parents', '-1', 'HEAD', *extra)
+        yield step('rev-list', '-g', '--boundary', '-z', '--parents', '--abbrev-commit', '-1', 'HEAD', *extra)
+
+
+def reflog_boundary_formats(r):
+    checkout_marks(r)
+    for fmt in ('oneline', 'short', 'fuller', 'raw', 'reference', 'format:%m%h|%gd|%gs'):
+        yield step('log', '-g', '--boundary', '--pretty=' + fmt, '-1', 'HEAD')
+        yield step('rev-list', '-g', '--boundary', '--pretty=' + fmt, '-1', 'HEAD')
+    yield step('reflog', 'show', '--boundary', '--color=always', '-1', 'HEAD')
+    yield step('log', '-g', '--boundary', '-p', '-1', 'HEAD')
+
+
+def reflog_boundary_sides(r):
+    from scenarios.patches import resolve_merge
+    checkout_marks(r)
+    resolve_merge(r)
+    # The two tips have no common base; only the named left commit gets '<'.
+    for args in (('main...topic',), ('topic...main',), ('HEAD',), ('-1', 'main...topic')):
+        yield step('log', '-g', '--boundary', '--format=%m%gd:%h', *args)
+        yield step('reflog', 'show', '--left-right', '--boundary', *args)
+        yield step('rev-list', '-g', '--left-right', '--boundary', '--count', *args)
+        yield step('rev-list', '-g', '--left-right', '--boundary', '--abbrev-commit', *args)
+        yield step('rev-list', '-g', '--timestamp', '--parents', '--boundary', '--format=%m%h:%p', *args)
+
+
+def reflog_rev_headers(r):
+    checkout_marks(r)
+    for args in (('--oneline', '--parents'), ('--pretty=reference',), ('--pretty',),
+                 ('--format=%m%h', '--parents', '--no-commit-header'), ('--pretty=raw', '--timestamp'),
+                 ('--no-commit-header',), ('--left-right', '--count', '--quiet')):
+        yield step('rev-list', '-g', *args, 'HEAD')
+
+
+def reflog_rev_nul(r):
+    checkout_marks(r)
+    for args in ((), ('--parents',), ('--abbrev-commit',), ('--count',), ('--quiet',),
+                 ('--timestamp',), ('--left-right',), ('--pretty',), ('--format=%m%h',)):
+        yield step('rev-list', '-g', '-z', '--boundary', '-1', *args, 'HEAD')
+
+
+def reflog_shallow(r):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    r.write('.git/shallow', r.setup('rev-parse', 'HEAD'))
+    yield from boundary_walks(('-1', 'HEAD'), ('-1', 'HEAD', '--', 'a'))
+    yield step('log', '-g', '--stat', '--oneline', '-1', 'HEAD')
+    yield step('rev-list', '-g', '--max-parents=0', '--parents', '-1', 'HEAD')
+
+
+def reflog_graft(r):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    r.write('.git/info/grafts', r.setup('rev-parse', 'HEAD').strip() + b' ' + r.setup('rev-parse', 'HEAD^^'))
+    yield from boundary_walks(('-1', 'HEAD'), ('-1', 'HEAD', '--', 'a'))
+    yield step('log', '-g', '--raw', '--no-merges', '-1', 'HEAD')
+    yield step('reflog', 'show', '--pretty=short', '--parents', '-1', 'HEAD')
+
+
 def reflog_tag_order(r):
     seed(r)
     # A hidden tag between commits must not delay its older, later-dated neighbor.
@@ -4592,6 +4717,19 @@ cases = {
     'revision.reflog-tag-gaps': reflog_tag_gaps,
     'revision.reflog-tag-clock': reflog_tag_clock,
     'revision.reflog-tag-filenames': reflog_tag_filenames,
+    'revision.reflog-boundary-limits': reflog_boundary_limits,
+    'revision.reflog-boundary-filters': reflog_boundary_filters,
+    'revision.reflog-boundary-tags': reflog_boundary_tags,
+    'revision.reflog-boundary-merge': reflog_boundary_merge,
+    'revision.reflog-boundary-prefix': reflog_boundary_prefix,
+    'revision.reflog-boundary-paths': reflog_boundary_paths,
+    'revision.reflog-boundary-repeated': reflog_boundary_repeated,
+    'revision.reflog-boundary-formats': reflog_boundary_formats,
+    'revision.reflog-boundary-sides': reflog_boundary_sides,
+    'revision.reflog-rev-headers': reflog_rev_headers,
+    'revision.reflog-rev-nul': reflog_rev_nul,
+    'revision.reflog-shallow': reflog_shallow,
+    'revision.reflog-graft': reflog_graft,
     'revision.reflog-tag-missing': reflog_tag_missing,
     'revision.signature-pgp-capture': signature_pgp_capture,
     'revision.signature-x509-capture': signature_x509_capture,

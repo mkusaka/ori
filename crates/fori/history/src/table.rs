@@ -460,6 +460,16 @@ impl<'a, H: HashKind> History<'a, H> {
         self.changed_paths = version;
     }
 
+    /// Exclude parent names interned without reading the corresponding commits.
+    pub fn loaded_ids(&self) -> impl Iterator<Item = Id<H>> + '_ {
+        (0..).zip(&self.names.ids).filter_map(|(i, &id)| self.loaded(Position(i)).then_some(id))
+    }
+
+    /// Keep the ancestry snapshot when switching from a graph walk to physical log order.
+    pub fn into_overrides(self) -> Overrides<H> {
+        self.overrides
+    }
+
     pub fn graft_ids(&self) -> impl Iterator<Item = Id<H>> + '_ {
         self.overrides.single_shallow.into_iter().chain(self.overrides.grafts.keys().copied())
     }
