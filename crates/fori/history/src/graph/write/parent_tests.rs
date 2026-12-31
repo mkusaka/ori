@@ -53,6 +53,41 @@ fn repack_checks_the_last_parent_and_overflowing_corrected_date() -> Test {
 }
 
 #[test]
+fn generation_cursor_crosses_the_split_boundary_after_resuming() -> Test {
+    let graph = Graph::<Sha256>::parse(octopus::<Sha256>(3, true)?).ok_or("base")?;
+    // Positions 3 and 4 straddle the layer boundary. Row 1 suspends at 6,
+    // whose only parent is the already completed first local row.
+    for last in [3, 7] {
+        let rows = [0..0, 0..4, 4..5]
+            .into_iter()
+            .enumerate()
+            .map(|(i, parents)| Row {
+                id: id(5 + i as u32),
+                tree: id(105 + i as u32),
+                position: i as u32,
+                time: 10,
+                generation: Generation::default(),
+                parents,
+            })
+            .collect();
+        let mut plan = Plan { base: Some(&graph), start: 4, rows, order: Vec::new(), edges: vec![3, 4, 6, last, 4] };
+        super::generation_tests::EDGES.set(0);
+        let result = plan.generations();
+        assert_eq!(super::generation_tests::EDGES.get(), 5);
+        assert_eq!(plan.rows[2].generation.level, 2);
+        if last == 7 {
+            assert!(result.is_err());
+        } else {
+            result?;
+            let g = plan.rows[1].generation;
+            assert_eq!((g.level, g.date), (3, 4_000_000_002));
+            assert!(plan.order.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_octopus_generation_does_not_revisit_extra_edges() -> Test {
     fn check<H: HashKind>() -> Test {
         for corrected in [true, false] {

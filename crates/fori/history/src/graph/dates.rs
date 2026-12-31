@@ -16,6 +16,16 @@ pub(super) struct Generation {
     pub(super) date: u64,
 }
 
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures final(range).end == old(range).end,
+        old(range).start < old(range).end ==> ret == Some(old(range).start) && final(range).start == old(range).start+1,
+        old(range).start >= old(range).end ==> ret is None && final(range).start == old(range).start,
+))]
+#[inline]
+pub(super) fn edge(range: &mut Range<usize>) -> Option<usize> {
+    range.next()
+}
+
 #[cfg_attr(verus_only, verus_verify)]
 pub(super) enum Visit {
     Cycle,

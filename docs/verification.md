@@ -3887,6 +3887,32 @@ They do not prove edge selection, translation of base-layer positions,
 termination or coverage of the enclosing DFS. Controls confuse the active
 marker with a completed level, reuse an active row and save the wrong child.
 
+### F178–F180 — generation edge selection across split layers (F163 root)
+
+`fori_graph_dates.rs` now also imports `history/src/graph/parents.rs`.
+`graph_path.rs` connects the following steps to the F175 path transitions:
+
+* F178: `dates::edge` selects the current absolute slot and advances the
+  range by exactly one, leaving an exhausted range alone. `parents::local`
+  separates earlier-layer positions from local indices. The first local
+  position maps to zero; a past-end index cannot become a base lookup.
+* F179: starting at a valid remaining range, `scan` folds base and completed
+  local generations until exhaustion or the first non-reusable edge. The
+  saved level and date are combined independently with the exact consumed
+  prefix. The path does not change and the remaining length strictly
+  decreases on each continuing iteration.
+* F180: `segment` uses the consumed stop slot for rejection or descent.
+  A bad local position leaves both stacks unchanged. A back edge gives a
+  cycle in the local projection. Descent saves the cursor immediately after
+  that edge and the maxima from before it.
+
+The adapter models readable base generations as a dense prefix and derives
+local edge indices from global positions. Its projection vector and scan
+are proof-only. The cursor must belong to the row and end within the edge
+array. This does not verify base I/O, the outer DFS loop or overall graph
+coverage. Controls stop iteration prematurely, reverse the subtraction and
+lose the previous maxima.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

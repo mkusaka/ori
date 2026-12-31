@@ -1,7 +1,7 @@
 //! Verification reads commits directly. Using a History backed by the graph
 //! under test would make the comparison circular.
 use super::dates::{self, Generation, Visit};
-use super::{Graph, HIGH, Layer, NONE};
+use super::{Graph, HIGH, Layer, NONE, parents};
 use crate::Commit;
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
@@ -267,11 +267,11 @@ impl<'a, H: HashKind> Plan<'a, H> {
             let mut range = row.parents.clone();
             let mut maximum = Generation::default();
             loop {
-                let parent = if let Some(edge) = range.next() {
+                let parent = if let Some(edge) = dates::edge(&mut range) {
                     #[cfg(test)]
                     generation_tests::EDGES.set(generation_tests::EDGES.get() + 1);
                     let pos = *self.edges.get(edge).ok_or_else(invalid)? as usize;
-                    if let Some(local) = pos.checked_sub(self.start) {
+                    if let Some(local) = parents::local(self.start, pos) {
                         let parent = self.rows.get(local).ok_or_else(invalid)?.generation;
                         match dates::follow(parent.level, index, path) {
                             Visit::Cycle => return Err(Error::corrupt("cycle in commit ancestry")),
@@ -315,7 +315,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
     }
 
     fn position(&self, pos: u32) -> Result<u32> {
-        match (pos as usize).checked_sub(self.start) {
+        match parents::local(self.start, pos as usize) {
             Some(local) => self.rows.get(local).map(|r| r.position).ok_or_else(invalid),
             None => Ok(pos),
         }
@@ -595,7 +595,7 @@ impl<H: HashKind> Plan<'_, H> {
             let first = self.edges.get(row.parents.clone()).ok_or_else(invalid)?.first();
             let old = if let Some(&position) = first {
                 let pos = position as usize;
-                Some(if let Some(i) = pos.checked_sub(self.start) {
+                Some(if let Some(i) = parents::local(self.start, pos) {
                     self.rows.get(i).ok_or_else(invalid)?.tree
                 } else {
                     let base = self.base.ok_or_else(invalid)?;

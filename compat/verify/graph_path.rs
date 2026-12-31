@@ -166,6 +166,186 @@ fn advance(rows: &mut Vec<Generation>, path: &mut Vec<usize>, frames: &mut Vec<F
     action
 }
 
+// A base edge has no local endpoint. Use an out-of-range sentinel only in
+// the proof projection so it cannot witness a local cycle.
+spec fn projected(raw: Seq<u32>, start: int, local: Seq<usize>) -> bool {
+    &&& local.len() == raw.len()
+    &&& forall|i: int| 0 <= i < raw.len() ==> #[trigger] local[i] ==
+        if raw[i] < start { usize::MAX } else { (raw[i]-start) as usize }
+}
+
+fn project(raw: &[u32], start: usize) -> (local: Vec<usize>)
+    ensures projected(raw@,start as int,local@),
+{
+    let mut local = Vec::new();
+    while local.len() < raw.len()
+        invariant local@.len() <= raw@.len(),
+            forall|i: int| 0 <= i < local@.len() ==> #[trigger] local@[i] ==
+                if raw@[i] < start { usize::MAX } else { (raw@[i]-start) as usize },
+        decreases raw@.len()-local@.len(),
+    {
+        let pos = raw[local.len()] as usize;
+        local.push(match super::parents::local(start,pos) { Some(i) => i, None => usize::MAX });
+    }
+    local
+}
+
+// Distinguish a malformed global position from a base position. The
+// subtraction alone must not turn a past-end local parent into a base read.
+enum Source {
+    Base(usize),
+    Local(usize),
+    Invalid,
+}
+
+fn source(start: usize, n: usize, pos: usize) -> (r: Source)
+    ensures match r {
+        Source::Base(i) => i == pos && pos < start,
+        Source::Local(i) => i < n && start+i == pos,
+        Source::Invalid => pos >= start+n,
+    },
+{
+    match super::parents::local(start,pos) {
+        None => Source::Base(pos),
+        Some(i) => if i < n { Source::Local(i) } else { Source::Invalid },
+    }
+}
+
+spec fn ready(base: Seq<Generation>, rows: Seq<Generation>, pos: u32) -> bool {
+    if pos < base.len() { true } else {
+        &&& pos < base.len()+rows.len()
+        &&& 0 < rows[pos-base.len()].level <= 0x3fff_ffff
+    }
+}
+
+spec fn parent(base: Seq<Generation>, rows: Seq<Generation>, pos: u32) -> Generation {
+    if pos < base.len() { base[pos as int] } else { rows[pos-base.len()] }
+}
+
+spec fn prefix(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, lo: int, hi: int,
+    saved: Generation, g: Generation) -> bool {
+    &&& saved.level <= g.level && saved.date <= g.date
+    &&& forall|i: int| lo <= i < hi ==> {
+        let r = parent(base,rows,#[trigger] raw[i]);
+        &&& ready(base,rows,raw[i])
+        &&& r.level <= g.level && r.date <= g.date
+    }
+    &&& g.level == saved.level || exists|i: int| lo <= i < hi && parent(base,rows,#[trigger] raw[i]).level == g.level
+    &&& g.date == saved.date || exists|i: int| lo <= i < hi && parent(base,rows,#[trigger] raw[i]).date == g.date
+}
+
+proof fn grow(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, lo: int, i: int,
+    saved: Generation, g: Generation, p: Generation, next: Generation)
+    requires 0 <= lo <= i < raw.len(), prefix(base,rows,raw,lo,i,saved,g),
+        ready(base,rows,raw[i]), p == parent(base,rows,raw[i]),
+        next.level == if g.level >= p.level { g.level } else { p.level },
+        next.date == if g.date >= p.date { g.date } else { p.date },
+    ensures prefix(base,rows,raw,lo,i+1,saved,next),
+{
+    if next.level != saved.level && next.level != p.level {
+        let j = choose|j: int| lo <= j < i && parent(base,rows,#[trigger] raw[j]).level == g.level;
+        assert(parent(base,rows,raw[j]).level == next.level);
+    }
+    if next.date != saved.date && next.date != p.date {
+        let j = choose|j: int| lo <= j < i && parent(base,rows,#[trigger] raw[j]).date == g.date;
+        assert(parent(base,rows,raw[j]).date == next.date);
+    }
+}
+
+// Scan from an arbitrary resumed cursor through the first edge that needs
+// the active-path machinery. No completed local parent may push a frame.
+fn scan(base: &[Generation], rows: &[Generation], raw: &[u32], cursor: &mut Range<usize>,
+    current: usize, path: &mut Vec<usize>, saved: Generation) -> (out: (Generation,Option<usize>))
+    requires old(cursor).start <= old(cursor).end <= raw@.len(), marked(rows@,old(path)@,current),
+    ensures final(path)@ == old(path)@, final(cursor).end == old(cursor).end,
+        ({
+            let stop = match out.1 { Some(i) => i, None => old(cursor).end };
+            &&& old(cursor).start <= stop <= old(cursor).end
+            &&& prefix(base@,rows@,raw@,old(cursor).start as int,stop as int,saved,out.0)
+            &&& out.1 is None ==> final(cursor).start == old(cursor).end
+            &&& out.1 is Some ==> stop < old(cursor).end && final(cursor).start == stop+1 &&
+                !ready(base@,rows@,raw@[stop as int])
+        }),
+{
+    let mut g = saved;
+    loop
+        invariant old(cursor).start <= cursor.start <= cursor.end == old(cursor).end <= raw@.len(),
+            path@ == old(path)@, marked(rows@,path@,current),
+            prefix(base@,rows@,raw@,old(cursor).start as int,cursor.start as int,saved,g),
+        decreases cursor.end-cursor.start,
+    {
+        let Some(edge) = dates::edge(cursor) else { return (g,None); };
+        let pos = raw[edge] as usize;
+        let p = match source(base.len(),rows.len(),pos) {
+            Source::Invalid => return (g,Some(edge)),
+            Source::Base(i) => base[i],
+            Source::Local(i) => {
+                let p = rows[i];
+                if p.level == 0 || p.level == 0x8000_0000 { return (g,Some(edge)); }
+                let visit = dates::follow(p.level,current,path);
+                assert(visit is Reuse);
+                p
+            }
+        };
+        let next = dates::merge(g,p);
+        proof { grow(base@,rows@,raw@,old(cursor).start as int,edge as int,saved,g,p,next); }
+        g = next;
+    }
+}
+
+// Join the scan to F175 at the exact slot consumed by the production
+// iterator. Invalid positions stop before either stack can change.
+enum Stop {
+    End,
+    Bad,
+    Cycle,
+    Descend(usize),
+}
+
+fn segment(base: &[Generation], rows: &mut Vec<Generation>, path: &mut Vec<usize>, frames: &mut Vec<Frame>,
+    ranges: &[Range<usize>], raw: &[u32], local: &[usize], current: usize, cursor: &mut Range<usize>,
+    saved: Generation, Ghost(stack): Ghost<Seq<Frame>>) -> (out: (Generation,Stop))
+    requires projected(raw@,base@.len() as int,local@), old(rows)@.len() == ranges@.len(), current < ranges@.len(),
+        marked(old(rows)@,old(path)@,current), chain(ranges@,local@,old(path)@,current,stack,old(frames)@),
+        ranges@[current as int].start <= old(cursor).start <= old(cursor).end == ranges@[current as int].end <= raw@.len(),
+    ensures final(cursor).end == old(cursor).end, final(cursor).start <= final(cursor).end,
+        !(out.1 is Descend) ==> final(path)@ == old(path)@ && final(frames)@ == old(frames)@ && final(rows)@ == old(rows)@,
+        ({
+            let next = final(cursor).start;
+            let i = next-1;
+            &&& !(out.1 is End) ==> old(cursor).start <= i < old(cursor).end
+            &&& prefix(base@,old(rows)@,raw@,old(cursor).start as int,if out.1 is End { next as int } else { i },saved,out.0)
+            &&& match out.1 {
+                Stop::End => next == old(cursor).end,
+                Stop::Bad => raw@[i] >= base@.len()+old(rows)@.len(),
+                Stop::Cycle => exists|n: int| 1 <= n <= old(path)@.len()+1 &&
+                    #[trigger] reaches(ranges@,local@,local@[i],local@[i],n),
+                Stop::Descend(p) => {
+                    &&& raw@[i] == base@.len()+p
+                    &&& marked(final(rows)@,final(path)@,p)
+                    &&& chain(ranges@,local@,final(path)@,p,stack.push((next,out.0)),final(frames)@)
+                },
+            }
+        }),
+{
+    let (maximum,stop) = scan(base,rows,raw,cursor,current,path,saved);
+    let Some(edge) = stop else { return (maximum,Stop::End); };
+    let pos = raw[edge] as usize;
+    assert(pos >= base@.len());
+    let p = local[edge];
+    assert(p + base@.len() == pos);
+    if p >= rows.len() { return (maximum,Stop::Bad); }
+    let action = advance(rows,path,frames,ranges,local,current,edge,maximum,Ghost(stack));
+    assert(!(action is Reuse));
+    if let Visit::Cycle = action {
+        assert(exists|n: int| 1 <= n <= old(path)@.len()+1 && #[trigger] reaches(ranges@,local@,p,p,n));
+        (maximum,Stop::Cycle)
+    } else {
+        assert(chain(ranges@,local@,path@,p,stack.push((cursor.start,maximum)),frames@));
+        (maximum,Stop::Descend(p))
+    }
+}
+
 fn unwind(rows: &mut Vec<Generation>, path: &mut Vec<usize>, frames: &mut Vec<Frame>,
     ranges: &[Range<usize>], edges: &[usize], current: usize, completed: Generation,
     cursor: &mut Range<usize>, Ghost(saved): Ghost<Seq<Frame>>) -> (result: Option<(usize,Generation)>)
@@ -195,6 +375,7 @@ fn unwind(rows: &mut Vec<Generation>, path: &mut Vec<usize>, frames: &mut Vec<Fr
 {
     proof { reveal(chain); }
     rows[current] = completed;
+    assert(rows.len() == rows@.len());
     let Some(child) = path.pop() else {
         assert forall|i: int| 0 <= i < rows@.len() implies (#[trigger] rows@[i]).level <= 0x3fff_ffff by {
             let j = i as usize;

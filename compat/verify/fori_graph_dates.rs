@@ -2,6 +2,8 @@
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/history/src/graph/bounds.rs"]
 mod bounds;
+#[path = "../../crates/fori/history/src/graph/parents.rs"]
+mod parents;
 #[path = "../../crates/fori/history/src/graph/dates.rs"]
 mod dates;
 mod graph_generation;
