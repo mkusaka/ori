@@ -890,6 +890,34 @@ def stream_literals(repo, client):
             assert repo.setup('write-tree') == repo.setup('rev-parse', expected + '^{tree}')
 
 
+def replacement_patches(repo, client):
+    from scenarios.patches import replacement_series
+    _, mid, tip, other, _ = replacement_series(repo, chain=True)
+    target = repo.setup('rev-parse', tip + '^{tree}')
+    for control, parent in (([], other), (['--no-replace-objects'], mid)):
+        args = [*control, 'format-patch', '--stdout', '-1', tip]
+        before = repo.state(raw=True)
+        code, mail, err = repo.call(client, args)
+        assert (code, mail, err) == repo.call(repo.git, args) and repo.state(raw=True) == before
+        assert not code and not err and mail.startswith(b'From ' + tip.encode() + b' ')
+        repo.setup('--no-replace-objects', 'read-tree', parent)
+        repo.setup('apply', '--cached', data=mail)
+        assert repo.setup('write-tree') == target
+        repo.setup('apply', '--cached', '-R', data=mail)
+        assert repo.setup('write-tree') == repo.setup('--no-replace-objects', 'rev-parse', parent + '^{tree}')
+    repo.setup('read-tree', tip)
+    repo.write('saved', b'peer\n')
+    # A cycle hidden behind a selected parent must fail before any mail is published.
+    ref = 'refs/replace/' + other
+    repo.setup('update-ref', ref, mid)
+    before = repo.state(raw=True)
+    for flags in (['--output=saved'], ['-o', 'series'], ['--stdout', '--no-walk']):
+        code, out, err = repo.call(client, ['format-patch', *flags, '-1', tip])
+        assert code == 128 and not out and b'replace depth too high' in err and repo.state(raw=True) == before
+    assert (repo.cwd / 'saved').read_bytes() == b'peer\n' and not (repo.cwd / 'series').exists()
+    repo.setup('update-ref', '-d', ref, mid)
+
+
 def shallow_patches(repo, client):
     from scenarios.patches import detection_commit, requests
     root = detection_commit(repo, {'file': b'contents\n', 'sub/other': b'more\n'})
@@ -1773,6 +1801,7 @@ if __name__ == '__main__':
         decorated_options(Repo(Path(directory) / 'decorated-options', args.upstream, 'sha256-reftable'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
+        replacement_patches(Repo(Path(directory) / 'replacement-patches', args.upstream, 'sha256-reftable'), client)
         shallow_patches(Repo(Path(directory) / 'shallow-patches', args.upstream, 'sha256-reftable'), client)
         external_selection(Repo(Path(directory) / 'external-selection', args.upstream, 'sha256-reftable'), client)
         conversion_selection(Repo(Path(directory) / 'conversion-selection', args.upstream, 'sha256-reftable'), client)

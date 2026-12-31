@@ -901,6 +901,7 @@ fn series<H: HashKind>(
     let mut ids = Vec::new();
     let mut base = None;
     let mut parents = Vec::new();
+    let mut resolved = Vec::new();
     let signoff = if opts.signoff {
         let actor = ctx.repo.config.committer_without_date()?;
         let person = Person::parse(&actor, b"");
@@ -949,7 +950,7 @@ fn series<H: HashKind>(
             }
             remaining = remaining.saturating_sub(1);
             let parent = if matches!(mode, Mode::First | Mode::Separate) {
-                effective().next().map(|p| revision::tree(&store, p, &mut scratch)).transpose()?
+                crate::patch_id::parent_tree(&store, walk.overrides(), id, &commit, &mut scratch)?
             } else {
                 None
             };
@@ -966,12 +967,20 @@ fn series<H: HashKind>(
             let mut earlier = Vec::new();
             let (mut selected, mut patch_start) = (false, None);
             if let Mode::Combined { all_paths, .. } = mode {
-                diff.mail_combined(all_paths, &store, minimum, commit.tree, effective, &mut patch)?;
+                let sources = crate::log::diff_parents(&commit, rewritten, Some(walk.overrides()), &mut resolved)?;
+                diff.mail_combined(
+                    all_paths,
+                    &store,
+                    minimum,
+                    commit.tree,
+                    || crate::pretty::display_parents(&commit, sources),
+                    &mut patch,
+                )?;
             } else if mode != Mode::Off {
                 (selected, patch_start) = diff.render_mail(&store, minimum, parent, commit.tree, &mut patch)?;
                 if mode == Mode::Separate {
                     for id in effective().skip(1) {
-                        let tree = revision::tree(&store, id, &mut scratch)?;
+                        let tree = revision::tree(&store, walk.overrides().resolve(id)?, &mut scratch)?;
                         let mut next = Vec::new();
                         diff.render(&store, minimum, Some(tree), commit.tree, &mut next)?;
                         if !next.is_empty() {
@@ -1086,6 +1095,9 @@ fn series<H: HashKind>(
         }
     }
     let base_has_parents = base.and_then(|id| walk.graft_parents(id)).map(|ids| !ids.is_empty());
+    if opts.graph {
+        base = base.map(|id| walk.overrides().resolve(id)).transpose()?;
+    }
     let count = series.len();
     let last = opts
         .start
@@ -1111,7 +1123,7 @@ fn series<H: HashKind>(
         message_info.reverse();
         splits.reverse();
     }
-    let cover = comparison::prepare(ctx, opts, &mut series, &ids, parents, minimum, diff)?;
+    let cover = comparison::prepare(ctx, opts, &mut series, (&ids, parents), walk.overrides(), minimum, diff)?;
     if strict
         && cover
         && series.last().is_some_and(|(head, title, body)| !head.is_ascii() || !title.is_ascii() || !body.is_ascii())

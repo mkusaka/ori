@@ -7,6 +7,18 @@ use fori_history::{Commit, History, Need, Options, Page};
 use fori_odb::ObjectStore;
 use std::collections::HashMap;
 
+// Grafts name logical parents. Resolve replacements only when reading the comparison tree.
+pub(crate) fn parent_tree<H: HashKind>(
+    store: &ObjectStore<H>,
+    overrides: &fori_history::Overrides<H>,
+    id: Id<H>,
+    commit: &Commit<'_, H>,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<Id<H>>> {
+    let parent = crate::pretty::display_parents(commit, overrides.parents(id)).next();
+    parent.map(|p| revision::tree(store, overrides.resolve(p)?, scratch)).transpose()
+}
+
 struct Candidate<H: HashKind> {
     base: Option<Id<H>>,
     tree: Id<H>,
@@ -46,8 +58,7 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         while walk.read_page(Need::Bodies, 256, &mut page)? {
             for (id, raw) in page.bodies() {
                 let commit = Commit::<H>::parse(raw)?;
-                let parent = crate::pretty::display_parents(&commit, walk.graft_parents(id)).next();
-                let base = parent.map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
+                let base = parent_tree(store, walk.overrides(), id, &commit, &mut scratch)?;
                 let header = result.fingerprints.compute(store, base, commit.tree, true)?;
                 result.entries.entry(header).or_default().push(Candidate { base, tree: commit.tree, digest: None });
             }
@@ -72,8 +83,7 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         while walk.read_page(Need::Bodies, 256, &mut page)? {
             for (id, bytes) in page.bodies() {
                 let commit = Commit::<H>::parse(bytes)?;
-                let parent = crate::pretty::display_parents(&commit, walk.graft_parents(id)).next();
-                let base = parent.map(|p| revision::tree(store, p, &mut raw)).transpose()?;
+                let base = parent_tree(store, walk.overrides(), id, &commit, &mut raw)?;
                 let header = self.fingerprints.compute(store, base, commit.tree, true)?;
                 if let Some(matches) = self.entries.get(&header) {
                     trees.insert((base, commit.tree));

@@ -1270,7 +1270,7 @@ fn parents<'a, H: HashKind>(commit: &Commit<'a, H>, graft: Option<&'a [Id<H>]>) 
 
 // Keep the logical parent IDs for headings, traversal and --follow. Only the
 // comparison reads the replacement objects (Git log-tree.c:log_tree_diff).
-fn diff_parents<'a, H: HashKind>(
+pub(crate) fn diff_parents<'a, H: HashKind>(
     commit: &Commit<'_, H>,
     graft: Option<&'a [Id<H>]>,
     overrides: Option<&fori_history::Overrides<H>>,

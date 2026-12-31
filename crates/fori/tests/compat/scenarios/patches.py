@@ -1893,6 +1893,134 @@ def graft_patch_ids(r):
         yield step('format-patch', '--stdout', '-1', f'--base={base}', *flags, 'HEAD')
 
 
+def replacement_series(r, *, merge=False, chain=False):
+    def commit(value, *parents):
+        r.write('f', value.encode() + b'\n')
+        r.setup('add', 'f')
+        tree = r.setup('write-tree').strip().decode()
+        args = [arg for parent in parents for arg in ('-p', parent)]
+        return r.setup('commit-tree', tree, *args, '-m', value).strip().decode()
+
+    base = commit('base')
+    mid = commit('middle', base)
+    tip = commit('tip', mid)
+    other = commit('other', base)
+    equivalent = commit('tip', other)
+    r.setup('reset', '--hard', tip)
+    if chain:
+        link = commit('intermediate', base)
+        r.setup('replace', mid, link)
+        r.setup('replace', link, other)
+    else:
+        r.setup('replace', mid, other)
+    if merge:
+        r.setup('replace', tip, commit('merge', mid, base))
+    return base, mid, tip, other, equivalent
+
+
+def replacement_mail(r):
+    replacement_series(r, chain=True)
+    for flags in ((), ('--no-stat',), ('--attach=body',), ('--inline=body',), ('--no-walk',),
+                  ('--graph',), ('--full-index',), ('--grep=tip',), ('--no-max-parents', '--dd')):
+        yield step('format-patch', '--stdout', '-1', *flags, 'HEAD')
+    for flags in ((), ('--reverse',), ('--cover-letter',), ('--max-count-oldest=3',)):
+        yield step('format-patch', '--stdout', '--root', *flags, 'HEAD')
+
+
+def replacement_cover(r):
+    base, mid, tip, _, equivalent = replacement_series(r)
+    r.setup('replace', tip, equivalent)
+    for fmt in ('modern', 'log:%H %s', 'log:%h %p %s', 'log:%P %T'):
+        for count in ('-1', '-2'):
+            yield step('format-patch', '--stdout', '--cover-letter', '--commit-list-format=' + fmt, count, tip)
+    for prior in (mid, base):
+        for flags in ((), ('--cover-letter',)):
+            yield step('format-patch', '--stdout', '-1', '--interdiff=' + prior, *flags, 'HEAD')
+
+
+def replacement_tip(r):
+    base, mid, tip, _, _ = replacement_series(r)
+    r.write('new', b'belonging to the replacement\n')
+    r.setup('add', 'new')
+    tree = r.setup('write-tree').strip().decode()
+    new = r.setup('commit-tree', tree, '-p', mid, '-m', 'new subject').strip().decode()
+    r.setup('replace', tip, new)
+    for flags in ((), ('--interdiff=' + mid,), ('--interdiff=' + base,), ('--commit-list-format=modern',),
+                  ('--commit-list-format=log:%H %T %P %s',)):
+        yield step('format-patch', '--stdout', '-1', '--cover-letter', *flags, tip)
+    yield step('format-patch', '--stdout', '-1', '--grep=new subject', tip)
+    yield step('format-patch', '--stdout', '-1', '--grep=tip', tip)
+    yield step('format-patch', '--stdout', '-1', '--base=' + base, tip)
+
+
+def replacement_boundaries(r):
+    base, mid, tip, _, _ = replacement_series(r)
+    r.setup('replace', '-f', '--graft', mid)
+    for flags in (('--graph',), ('--cover-letter',), ('--cover-letter', '--commit-list-format=log:%H %P')):
+        yield step('format-patch', '--stdout', '-1', *flags, tip)
+    r.setup('replace', '--graft', tip, base)
+    for flags in (('--cover-letter', '--commit-list-format=log:%H %P'), ('--interdiff=' + mid,), ('--graph',)):
+        yield step('format-patch', '--stdout', '-1', *flags, tip)
+
+
+def replacement_merges(r):
+    replacement_series(r, merge=True)
+    for mode in ('-m', '--dd', '-c', '--cc'):
+        for flags in ((), ('--no-stat',), ('--cover-letter',), ('--full-index',)):
+            yield step('format-patch', '--stdout', '-1', '--no-max-parents', mode, *flags, 'HEAD')
+
+
+def replacement_second_parent(r):
+    base, mid, tip, _, _ = replacement_series(r)
+    r.setup('replace', '--graft', tip, base, mid)
+    for mode in ('-m', '-c', '--cc', '--dd'):
+        for flags in ((), ('--no-stat',), ('--full-index',)):
+            yield step('format-patch', '--stdout', '-1', '--no-max-parents', mode, *flags, tip)
+
+
+def replacement_shallow(r):
+    base, mid, tip, _, equivalent = replacement_series(r)
+    r.write('.git/shallow', requests(mid))
+    for fmt in ('modern', 'log:%H:%P:%s', 'log:%h %p %T'):
+        yield step('format-patch', '--stdout', '--root', '--cover-letter', '--commit-list-format=' + fmt, tip)
+    for left, right in ((tip, equivalent), (equivalent, tip)):
+        yield step('range-diff', f'{base}..{left}', f'{base}..{right}')
+    yield step('format-patch', '--stdout', '-1', '--graph', tip)
+
+
+def replacement_cherry(r):
+    _, _, tip, _, equivalent = replacement_series(r)
+    for left, right in ((tip, equivalent), (equivalent, tip)):
+        for flags in ((), ('-v',), ('--abbrev=9',), ('-v', '--abbrev=5')):
+            yield step('cherry', *flags, left, right)
+        yield step('format-patch', '--stdout', '--ignore-if-in-upstream', f'{left}..{right}')
+        yield step('format-patch', '--stdout', '--cherry-pick', '--right-only', f'{left}...{right}')
+
+
+def replacement_ranges(r):
+    base, _, tip, _, equivalent = replacement_series(r)
+    for left, right in ((tip, equivalent), (equivalent, tip)):
+        for flags in ((), ('-s',), ('--abbrev=10',), ('--creation-factor=50',)):
+            yield step('range-diff', *flags, f'{base}..{left}', f'{base}..{right}')
+        yield step('format-patch', '--stdout', '--cover-letter', '--range-diff=' + left, f'{base}..{right}')
+
+
+def replacement_base(r):
+    base, mid, tip, _, _ = replacement_series(r, chain=True)
+    for start in (base, mid):
+        for flags in ((), ('--cover-letter',), ('--no-stat',), ('--attach=body',)):
+            yield step('format-patch', '--stdout', '--base=' + start, '-1', *flags, tip)
+
+
+def replacement_disabled(r):
+    base, _, tip, _, equivalent = replacement_series(r)
+    for control in (('--no-replace-objects',), ('-c', 'core.useReplaceRefs=false')):
+        yield step(*control, 'format-patch', '--stdout', '-1', tip)
+        yield step(*control, 'format-patch', '--stdout', '-2', '--cover-letter', '--commit-list-format=modern', tip)
+        yield step(*control, 'cherry', '-v', tip, equivalent)
+        yield step(*control, 'range-diff', base, tip, equivalent)
+
+
 def transformed_merge(r):
     a, b, c, d, e = [(x.encode() + b'012345678\n') * 55 for x in 'abcde']
     common = {'dir/src': a, 'dir/sub/old': b, 'top': c, 'swap': d, 'copy': e}
@@ -8129,6 +8257,17 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.graft-patch-ids': graft_patch_ids,
          'patches.shallow-series': shallow_series,
          'patches.graft-requests': graft_requests,
+         'patches.replacement-mail': replacement_mail,
+         'patches.replacement-cover': replacement_cover,
+         'patches.replacement-merges': replacement_merges,
+         'patches.replacement-tip': replacement_tip,
+         'patches.replacement-boundaries': replacement_boundaries,
+         'patches.replacement-cherry': replacement_cherry,
+         'patches.replacement-second-parent': replacement_second_parent,
+         'patches.replacement-shallow': replacement_shallow,
+         'patches.replacement-ranges': replacement_ranges,
+         'patches.replacement-base': replacement_base,
+         'patches.replacement-disabled': replacement_disabled,
          'patches.mail-merge-selection': mail_merge_selection,
          'patches.mail-merge-modes': mail_merge_modes,
          'patches.mail-merge-separate': mail_merge_separate,

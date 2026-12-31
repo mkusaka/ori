@@ -240,7 +240,7 @@ fn read<H: HashKind>(
             for source in notes.iter_mut() {
                 source.range_section(store, id, &mut scratch, &mut full)?;
             }
-            let parent = commit.parents().next().map(|id| revision::tree(store, id, &mut scratch)).transpose()?;
+            let parent = crate::patch_id::parent_tree(store, walk.overrides(), id, &commit, &mut scratch)?;
             body.clear();
             diff.render(store, minimum, parent, commit.tree, &mut body)?;
             if body.is_empty() && !settings.paths.is_empty() {

@@ -151,17 +151,15 @@ pub(super) fn base_info<H: HashKind>(
         if included.contains(&id) {
             continue;
         }
-        store.read(&id, &mut raw)?;
+        store.read(&walk.overrides().resolve(id)?, &mut raw)?;
         let commit = fori_history::Commit::<H>::parse(&raw)?;
-        let mut parents = crate::pretty::display_parents(&commit, walk.graft_parents(id));
-        let parent = parents.next();
-        if parents.next().is_some() {
+        if crate::pretty::display_parents(&commit, walk.graft_parents(id)).nth(1).is_some() {
             continue;
         }
         if patches.len() >= 65_536 {
             return Err(Error::unsupported("too many prerequisite patches"));
         }
-        let parent = parent.map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
+        let parent = crate::patch_id::parent_tree(store, walk.overrides(), id, &commit, &mut scratch)?;
         patches.push(fingerprints.compute(store, parent, commit.tree, false)?);
     }
     let mut info = format!("\nbase-commit: {base}\n").into_bytes();
@@ -175,8 +173,8 @@ pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     opts: &Mail<'_>,
     series: &mut Vec<Message>,
-    ids: &[Id<H>],
-    parents: Vec<Id<H>>,
+    (ids, parents): (&[Id<H>], Vec<Id<H>>),
+    overrides: &fori_history::Overrides<H>,
     minimum: usize,
     mut diff: LogDiff,
 ) -> Result<bool> {
@@ -208,8 +206,8 @@ pub(super) fn prepare<H: HashKind>(
         }
         comment.extend_from_slice(b":\n");
         if interdiff {
-            let before = crate::ranges::commit(ctx, &store, prior)?;
-            let tree = revision::tree(&store, tip, &mut Vec::new())?;
+            let before = overrides.resolve(crate::ranges::commit(ctx, &store, prior)?)?;
+            let tree = revision::tree(&store, overrides.resolve(tip)?, &mut Vec::new())?;
             let mut patch = Vec::new();
             diff.mail_comparison(false);
             diff.render(&store, minimum, Some(before), tree, &mut patch)?;
@@ -277,7 +275,7 @@ pub(super) fn prepare<H: HashKind>(
         for (n, &id) in ids.iter().rev().enumerate() {
             fmt.source.clear();
             write!(fmt.source, "{:0digits$}", n + 1).map_err(output_error)?;
-            store.read(&id, &mut raw)?;
+            store.read(&overrides.resolve(id)?, &mut raw)?;
             let commit = fori_history::Commit::parse(&raw)?;
             let encoding = commit.encoding();
             line.clear();
@@ -293,7 +291,7 @@ pub(super) fn prepare<H: HashKind>(
                 refs: labels.get(&id).map_or(&[], Vec::as_slice),
                 notes: total.as_bytes(),
             }
-            .render(&fmt, &mut line)?;
+            .render_with_parents(&fmt, &mut line, overrides.parents(id))?;
             if content.len().saturating_add(line.len()) > 128 << 20 {
                 return Err(Error::invalid("oversized commit list"));
             }
@@ -331,8 +329,8 @@ pub(super) fn prepare<H: HashKind>(
         diff.render(
             &store,
             minimum,
-            Some(revision::tree(&store, base, &mut scratch)?),
-            revision::tree(&store, tip, &mut scratch)?,
+            Some(revision::tree(&store, overrides.resolve(base)?, &mut scratch)?),
+            revision::tree(&store, overrides.resolve(tip)?, &mut scratch)?,
             &mut content,
         )?;
     }
