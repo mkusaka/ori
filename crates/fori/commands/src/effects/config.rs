@@ -14,20 +14,22 @@ pub(super) struct FormatLock {
     original: Vec<u8>,
     metadata: fs::Metadata,
     replacement: Vec<u8>,
-    owner: (u64, u64),
+    owner: fs::Metadata,
 }
 
 impl FormatLock {
+    pub(super) fn verify(&self, path: &Path) -> Result<()> {
+        check_draft(&self.lock, &self.owner, &self.replacement)?;
+        verify(path, path, &self.original, Some(&self.metadata))
+    }
+
     pub(super) fn finish(
         self,
         path: &Path,
         installed: Result<()>,
         rollback: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let checked = installed.and_then(|()| {
-            check_draft(&self.lock, &self.replacement)?;
-            verify(path, path, &self.original, Some(&self.metadata))
-        });
+        let checked = installed.and_then(|()| self.verify(path));
         // Keep config.lock through the last reverse move. A peer can also have
         // selected the newly installed store directly, in which case it must stay.
         let undo = || {
@@ -39,7 +41,8 @@ impl FormatLock {
             rollback()
         };
         if let Err(error) = checked {
-            if !self.lock.path().symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == self.owner) {
+            let id = (self.owner.dev(), self.owner.ino());
+            if !self.lock.path().symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == id) {
                 eprintln!("warning: lost config lock; keeping both reference stores");
             } else if let Err(why) = undo() {
                 eprintln!("warning: rollback failed: {why}");
@@ -63,18 +66,40 @@ fn format_keys(bytes: &[u8]) -> Result<Vec<FormatKey>> {
     Ok(keys)
 }
 
-fn check_draft(lock: &ClosedLock, expected: &[u8]) -> Result<()> {
-    let (draft, metadata) = image(lock.path(), Some(expected.len() as u64))?;
-    if draft != expected || metadata.is_none_or(|m| m.nlink() != 1) {
+fn check_draft(lock: &ClosedLock, owner: &fs::Metadata, expected: &[u8]) -> Result<()> {
+    fori_core::verify_file(lock.path(), owner, expected)?;
+    if !lock
+        .path()
+        .symlink_metadata()
+        .is_ok_and(|m| m.nlink() == 1 && super::Stamp::from_metadata(&m) == super::Stamp::from_metadata(owner))
+    {
         return Err(Error::invalid("config draft changed before publication"));
     }
     Ok(())
 }
 
+fn write_draft(
+    mut lock: Lock,
+    path: &Path,
+    original: Option<&fs::Metadata>,
+    bytes: &[u8],
+) -> Result<(ClosedLock, fs::Metadata)> {
+    // Our chmod changes ctime. Check the original reservation first, then seal the empty file again.
+    if let Some(meta) = original {
+        lock.resume_empty()?;
+        lock.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod config", path, e))?;
+    }
+    lock.protect_empty()?;
+    let written = lock.write_all(bytes);
+    let sealed = super::seal_draft(lock, bytes, "inspect config draft")?;
+    written.map_err(|e| Error::io("write config", path, e))?;
+    Ok(sealed)
+}
+
 pub(super) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Result<FormatLock> {
-    let mut lock = Lock::take(path, FileMode::Normal)?;
+    let lock = Lock::take(path, FileMode::Normal)?;
+    lock.protect_empty()?;
     let (original, metadata) = crate::bounded::Budget::new(usize::MAX).regular_file(path)?;
-    lock.file().set_permissions(metadata.permissions()).map_err(|e| Error::io("chmod config", path, e))?;
     let mut bytes = std::borrow::Cow::Borrowed(original.as_slice());
     let version = if version_one { b"1".as_slice() } else { b"0" };
     for (key, value) in [
@@ -90,10 +115,8 @@ pub(super) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Resul
         }
     }
     fori_repo::parse(&bytes, |_, _| Ok(()))?;
-    lock.write_all(&bytes).map_err(|e| Error::io("write config", path, e))?;
-    let meta = lock.file().metadata().map_err(|e| Error::io("stat config lock", lock.path(), e))?;
-    let owner = (meta.dev(), meta.ino());
-    Ok(FormatLock { lock: lock.close()?, replacement: bytes.into_owned(), original, metadata, owner })
+    let (lock, owner) = write_draft(lock, path, Some(&metadata), &bytes)?;
+    Ok(FormatLock { lock, replacement: bytes.into_owned(), original, metadata, owner })
 }
 
 /// A successful config rename releases config.lock. Reacquire it and prove the
@@ -321,7 +344,8 @@ fn update(
     use rustix::fs::{Mode, OFlags, open};
     let target = if matches!(expected, Expected::Any) { resolve(alias)? } else { alias.to_owned() };
     let path = target.as_path();
-    let mut lock = fori_refs::LockTimeout::from_millis(timeout)?.take(path)?;
+    let lock = fori_refs::LockTimeout::from_millis(timeout)?.take(path)?;
+    lock.protect_empty()?;
     let (bytes, original) = match expected {
         Expected::Any => image(path, None)?,
         Expected::Existing(prior) => {
@@ -340,13 +364,10 @@ fn update(
         request,
         Request::Section { .. } | Request::Copy { .. } | Request::AddSection { .. } | Request::RemoveBranches { .. }
     );
-    if let Some(meta) = &original {
-        if !section {
-            let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let probe = open(path, flags, Mode::empty()).map_err(|e| Error::io("write config", display, e.into()))?;
-            fori_core::close(fs::File::from(probe)).map_err(|e| Error::io("close config", display, e))?;
-        }
-        lock.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod config", path, e))?;
+    if original.is_some() && !section {
+        let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let probe = open(path, flags, Mode::empty()).map_err(|e| Error::io("write config", display, e.into()))?;
+        fori_core::close(fs::File::from(probe)).map_err(|e| Error::io("close config", display, e))?;
     }
     if section && let Some(index) = bytes.split_inclusive(|&b| b == b'\n').position(|line| line.len() >= 512 * 1024) {
         return Err(Error::invalid(format!(
@@ -359,18 +380,40 @@ fn update(
     let result = edit::rewrite_annotated(&bytes, request, &mut output, comment)?;
     if result == Outcome::Changed {
         fori_repo::parse(&output, |_, _| Ok(()))?;
-        lock.write_all(&output).map_err(|e| Error::io("write config", path, e))?;
-        let lock = lock.close()?;
-        check_draft(&lock, &output)?;
-        if matches!(expected, Expected::Absent) {
-            require_absent(path)?;
+        let (lock, owner) = write_draft(lock, path, original.as_ref(), &output)?;
+        check_draft(&lock, &owner, &output)?;
+        verify(path, alias, &bytes, original.as_ref())?;
+        if original.is_none() {
             lock.commit_new()?;
         } else {
-            verify(path, alias, &bytes, original.as_ref())?;
             lock.commit()?;
         }
     }
     Ok(result)
+}
+
+#[test]
+fn config_seal_checks_the_entire_written_prefix() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::temp_dir().join(format!("fori-config-prefix-{}", std::process::id()));
+    let mut bytes = vec![b'x'; 32769];
+    for written in [0, 16384, 16385, bytes.len()] {
+        let mut lock = Lock::take(&path, FileMode::Private)?;
+        lock.protect_empty()?;
+        lock.write_all(&bytes[..written])?;
+        let (sealed, _) = super::seal_draft(lock, &bytes, "inspect config draft")?;
+        let draft = sealed.path().to_owned();
+        sealed.unlock()?;
+        assert!(!draft.exists());
+    }
+    let mut lock = Lock::take(&path, FileMode::Private)?;
+    lock.protect_empty()?;
+    lock.write_all(&bytes)?;
+    let draft = lock.path().to_owned();
+    bytes[16384] = b'y';
+    assert!(super::seal_draft(lock, &bytes, "inspect config draft").is_err());
+    assert_eq!(fs::read(&draft)?, vec![b'x'; bytes.len()]);
+    fs::remove_file(draft)?;
+    Ok(())
 }
 
 #[test]

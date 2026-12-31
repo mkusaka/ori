@@ -217,9 +217,9 @@ impl OwnedFile {
         Ok(stat)
     }
 
-    fn check_version(&self, version: (u64, u64, i64, i64, i64, i64)) -> io::Result<()> {
+    fn check_version(&self, version: (u32, u64, u64, i64, i64, i64, i64)) -> io::Result<()> {
         if let Some(s) = &self.sealed
-            && version != (s.nlink(), s.len(), s.mtime(), s.mtime_nsec(), s.ctime(), s.ctime_nsec())
+            && version != (s.mode(), s.nlink(), s.len(), s.mtime(), s.mtime_nsec(), s.ctime(), s.ctime_nsec())
         {
             return Err(io::Error::other("file changed after editing; leaving it in place"));
         }
@@ -231,6 +231,7 @@ impl OwnedFile {
         let stat =
             ownership::inspect(inspect(), |e| e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()), inspect)?;
         self.check_version((
+            stat.mode(),
             stat.nlink(),
             stat.len(),
             stat.mtime(),
@@ -284,6 +285,7 @@ impl OwnedFile {
             return Err(io::Error::other("expected a private regular index; leaving it in place"));
         }
         self.check_version((
+            stat.st_mode as _,
             stat.st_nlink as _,
             stat.st_size as _,
             stat.st_mtime as _,

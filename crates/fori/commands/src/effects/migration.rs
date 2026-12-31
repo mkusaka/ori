@@ -116,6 +116,7 @@ impl Prepared<'_> {
             }
             return Err(error);
         }
+        lock.verify(&root.join("config"))?;
         stage.keep = true;
         let result = (|| {
             for key in &new {

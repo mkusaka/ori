@@ -44,9 +44,16 @@ fn check_draft(lock: &Lock, expected: &[u8], action: &'static str) -> Result<Sta
     if meta.nlink() != 1 || stamp.len != written || written > expected.len() as u64 {
         return Err(changed());
     }
-    let mut actual = vec![0; written as usize];
-    file.read_exact_at(&mut actual, 0).map_err(inspect)?;
-    if actual != expected[..actual.len()] || !stamp.matches(lock.path()) {
+    let mut buf = [0; 16384];
+    let mut offset = 0;
+    for chunk in expected[..written as usize].chunks(buf.len()) {
+        file.read_exact_at(&mut buf[..chunk.len()], offset).map_err(inspect)?;
+        if &buf[..chunk.len()] != chunk {
+            return Err(changed());
+        }
+        offset += chunk.len() as u64;
+    }
+    if !stamp.matches(lock.path()) {
         return Err(changed());
     }
     Ok(stamp)

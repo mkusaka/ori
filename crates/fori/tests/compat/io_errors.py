@@ -1065,8 +1065,9 @@ def migration_peer(opts, change):
             else:
                 (stage/'peer').write_bytes(b'peer')
             now = physical_tree(r.root)
-            if change in ('config', 'replace'):
-                original[Path('.git/config')] = now[Path('.git/config')]
+            if change in ('config', 'replace', 'draft'):
+                disputed = Path('.git/config.lock' if change == 'draft' else '.git/config')
+                original[disputed] = now[disputed]
             if change == 'adopt':
                 # An independent format switch owns the installed store. No reverse move is safe.
                 retained = stage.relative_to(r.root)
@@ -1115,6 +1116,9 @@ def migration_peer(opts, change):
         if codes != (128, 0) or r.errors or current != original:
             raise RuntimeError(('migration failed to preserve store', change, codes, r.errors,
                                 [k for k in original.keys() | current.keys() if original.get(k) != current.get(k)]))
+        if change == 'draft':
+            # Only the peer can release the exact damaged draft verified above.
+            lock.unlink()
         writers.check_locks(r)
         r.git('fsck --full --strict')
 
