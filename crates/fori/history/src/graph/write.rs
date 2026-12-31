@@ -1,6 +1,6 @@
 //! Verification reads commits directly. Using a History backed by the graph
 //! under test would make the comparison circular.
-use super::dates::{self, Generation};
+use super::dates::{self, Generation, Visit};
 use super::{Graph, HIGH, Layer, NONE};
 use crate::Commit;
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
@@ -263,7 +263,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
             if row.generation.level != 0 {
                 continue;
             }
-            row.generation.level = HIGH;
+            dates::enter(&mut row.generation);
             let mut range = row.parents.clone();
             let mut maximum = Generation::default();
             loop {
@@ -273,24 +273,23 @@ impl<'a, H: HashKind> Plan<'a, H> {
                     let pos = *self.edges.get(edge).ok_or_else(invalid)? as usize;
                     if let Some(local) = pos.checked_sub(self.start) {
                         let parent = self.rows.get(local).ok_or_else(invalid)?.generation;
-                        if parent.level == HIGH {
-                            return Err(Error::corrupt("cycle in commit ancestry"));
+                        match dates::follow(parent.level, index, path) {
+                            Visit::Cycle => return Err(Error::corrupt("cycle in commit ancestry")),
+                            Visit::Reuse => parent,
+                            Visit::Descend => {
+                                let count = self.rows.get(index).ok_or_else(invalid)?.parents.len();
+                                dates::suspend(&mut merges, count, &range, maximum);
+                                #[cfg(test)]
+                                generation_tests::observe(&merges);
+                                index = local;
+                                let row = self.rows.get_mut(index).ok_or_else(invalid)?;
+                                dates::enter(&mut row.generation);
+                                range = row.parents.clone();
+                                maximum = Generation::default();
+                                steps = steps.saturating_add(1);
+                                continue;
+                            }
                         }
-                        if parent.level == 0 {
-                            path.push(index);
-                            let count = self.rows.get(index).ok_or_else(invalid)?.parents.len();
-                            dates::suspend(&mut merges, count, &range, maximum);
-                            #[cfg(test)]
-                            generation_tests::observe(&merges);
-                            index = local;
-                            let row = self.rows.get_mut(index).ok_or_else(invalid)?;
-                            row.generation.level = HIGH;
-                            range = row.parents.clone();
-                            maximum = Generation::default();
-                            steps = steps.saturating_add(1);
-                            continue;
-                        }
-                        parent
                     } else {
                         self.base.ok_or_else(invalid)?.generation_at(pos)?
                     }

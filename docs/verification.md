@@ -3864,6 +3864,29 @@ establish that DFS selects this path or that it visits every graph row.
 Controls save the wrong edge, treat a merge as linear and lose the saved
 maxima on return.
 
+### F175–F177 — active generation paths and back edges (F163 root)
+
+`compat/verify/graph_path.rs` checks local DFS transitions using production
+`dates::{enter,follow,suspend,resume}` from `history/src/graph/dates.rs`.
+
+* F175: `begin` marks an unseen root. `advance` descends only to a zero
+  level, pushing the suspended child index. A completed local parent is
+  reused without modifying the path, row table or merge stack.
+* F176: active markers correspond exactly to the current row and suspended
+  children. The proof links each suspended child to the next active row
+  through its recorded parent edge. A cycle decision therefore witnesses a
+  positive-length walk back to the same row, including a self-loop.
+* F177: the full index path and the smaller stack of merge continuations
+  stay aligned. On completion, `unwind` restores the immediate child and
+  its remaining edges and maxima, or leaves no active markers or frames
+  when the root finishes. A linear return retains the exhausted cursor.
+
+These are inductive steps for valid local edge slots, an initially inactive
+row table with 30-bit levels and a representable nonzero completed level.
+They do not prove edge selection, translation of base-layer positions,
+termination or coverage of the enclosing DFS. Controls confuse the active
+marker with a completed level, reuse an active row and save the wrong child.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

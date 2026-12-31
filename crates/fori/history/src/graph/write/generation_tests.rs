@@ -160,6 +160,31 @@ fn linear_returns_leave_outer_and_inner_merge_cursors_distinct() -> Result<()> {
 }
 
 #[test]
+fn a_completed_shared_parent_is_not_an_active_back_edge() -> Result<()> {
+    // Row 3 finishes through row 1 before row 2 visits it. Only the last
+    // edge distinguishes a second reuse from a return to the active root.
+    for last in [1, 0] {
+        let mut graph = plan(&[vec![1, 2], vec![3], vec![3, last], vec![]]);
+        EDGES.set(0);
+        let result = graph.generations();
+        assert_eq!(EDGES.get(), 5);
+        assert_eq!(graph.rows[3].generation.level, 1);
+        assert_eq!(graph.rows[1].generation.level, 2);
+        if last == 0 {
+            assert_eq!(result.unwrap_err().to_string(), "corrupt data: cycle in commit ancestry");
+            assert_eq!(graph.order, [0]);
+        } else {
+            result?;
+            assert!(graph.order.is_empty());
+            assert_eq!(graph.rows[2].generation.level, 3);
+            assert_eq!(graph.rows[0].generation.level, 4);
+            assert_eq!(graph.rows[0].generation.date, 96);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_parent_cycles_and_date_overflow_still_fail() {
     for parents in [vec![vec![0]], vec![vec![1, 2], vec![], vec![3], vec![1, 0]]] {
         assert_eq!(plan(&parents).generations().unwrap_err().to_string(), "corrupt data: cycle in commit ancestry");

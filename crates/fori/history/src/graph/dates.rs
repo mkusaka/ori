@@ -16,6 +16,39 @@ pub(super) struct Generation {
     pub(super) date: u64,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) enum Visit {
+    Cycle,
+    Descend,
+    Reuse,
+}
+
+#[cfg_attr(verus_only, verus_spec(
+    ensures final(row).level == 0x8000_0000, final(row).date == old(row).date,
+))]
+#[inline]
+pub(super) fn enter(row: &mut Generation) {
+    row.level = HIGH;
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret is Cycle <==> level == 0x8000_0000,
+        ret is Descend <==> level == 0,
+        ret is Reuse <==> level != 0 && level != 0x8000_0000,
+        final(path)@ == if level == 0 { old(path)@.push(child) } else { old(path)@ },
+))]
+#[inline]
+pub(super) fn follow(level: u32, child: usize, path: &mut Vec<usize>) -> Visit {
+    match level {
+        HIGH => Visit::Cycle,
+        0 => {
+            path.push(child);
+            Visit::Descend
+        }
+        _ => Visit::Reuse,
+    }
+}
+
 // Different parents can supply the longest path and the latest corrected date.
 #[cfg_attr(verus_only, verus_spec(ret =>
     ensures ret.level == if saved.level >= parent.level { saved.level } else { parent.level },

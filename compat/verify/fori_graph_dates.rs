@@ -6,6 +6,7 @@ mod bounds;
 mod dates;
 mod graph_generation;
 mod graph_frames;
+mod graph_path;
 mod graph_overflow;
 use vstd::prelude::*;
 

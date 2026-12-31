@@ -2224,6 +2224,9 @@ PROOFS = [
         ("suspend", GRAPH_DATES, "frames.push((remaining.start, maximum))", "frames.push((remaining.end, maximum))", "postcondition not satisfied"),
         ("resume", GRAPH_DATES, "edges.end.checked_sub(edges.start), Some(1)", "edges.end.checked_sub(edges.start), Some(2)", "postcondition not satisfied"),
         ("resume", GRAPH_DATES, "Some(merge(saved, parent))", "Some(parent)", "postcondition not satisfied"),
+        ("enter", GRAPH_DATES, "row.level = HIGH;", "row.level = MAX_LEVEL;", "postcondition not satisfied"),
+        ("follow", GRAPH_DATES, "HIGH => Visit::Cycle", "HIGH => Visit::Reuse", "postcondition not satisfied"),
+        ("follow", GRAPH_DATES, "path.push(child);", "path.push(0);", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
