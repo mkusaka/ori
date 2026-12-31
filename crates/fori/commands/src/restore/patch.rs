@@ -1382,6 +1382,10 @@ pub(crate) struct CheckoutEdit<'a> {
 }
 
 impl<H: HashKind> File<H> {
+    fn mixed_mode(&self) -> bool {
+        self.old.zip(self.new).is_some_and(|(a, b)| a.mode != b.mode && a.id != b.id)
+    }
+
     fn binary_fallback(&self, full: bool) -> Result<bool> {
         let path = &self.name;
         if matches!(self.index, IndexCheck::Exists { .. }) {
@@ -1481,6 +1485,36 @@ impl CheckoutEdit<'_> {
         let policy = self.rules.whitespace;
         errors.report(if policy == Whitespace::Fix { Whitespace::Warn } else { policy })?;
         Ok(policy != Whitespace::Error || errors.count == 0)
+    }
+}
+
+// The filter sees diff, old/new mode, index, --- and +++. The prompt shows the
+// three content labels before the independently selectable mode pair.
+fn filter_mode_header(rendered: &mut [u8]) -> Result<()> {
+    let mut ends = memchr::memchr_iter(b'\n', rendered).map(|i| i + 1);
+    let missing = || Error::invalid("incomplete mode change header");
+    let start = ends.next().ok_or_else(missing)?;
+    let labels = ends.nth(2).ok_or_else(missing)?;
+    let end = ends.nth(1).ok_or_else(missing)?;
+    rendered[start..end].rotate_left(labels - start);
+    Ok(())
+}
+
+// Git regenerates recognizable ranges from the actual hunk, but retains a
+// filter's suffix (or its entire replacement if no range remains).
+fn restore_ranges(pieces: &mut Pieces, color: &[u8]) {
+    fn end(line: &[u8]) -> Option<usize> {
+        let line = line.split(|&b| b == b'\n').next()?;
+        let start = memchr::memmem::find(line, b"@@ -")? + 4;
+        Some(start + memchr::memmem::find(&line[start..], b" @@")? + 3)
+    }
+    for (raw, display) in pieces.displayed_hunks() {
+        if raw.starts_with(b"@@ -")
+            && let (Some(a), Some(b)) = (end(raw), end(display))
+            && display[..b].strip_prefix(color) != Some(&raw[..a])
+        {
+            display.splice(..b, color.iter().chain(&raw[..a]).copied());
+        }
     }
 }
 
@@ -1585,9 +1619,6 @@ fn interact<H: HashKind>(
             .zip(file.new)
             .filter(|(a, b)| a.mode != b.mode)
             .map(|(a, b)| format!("old mode {:o}\nnew mode {:o}\n", a.mode, b.mode).into_bytes());
-        if mode.is_some() && !patch.is_empty() && paint.has_filter() {
-            return Err(Error::unsupported("interactive filtered content and mode change"));
-        }
         let mut pieces =
             Pieces::new(&patch, mode, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
         pieces.set_mode_prompt(destination.mode_prompt());
@@ -1606,7 +1637,11 @@ fn interact<H: HashKind>(
                 Slot::Selectable(file) => {
                     let (header, mut pieces, body) = prepare(ctx, file, &mut paint)?;
                     if paint.has_filter() {
+                        let start = rendered.len();
                         pieces.render(&paint, &header, &mut rendered);
+                        if file.mixed_mode() {
+                            filter_mode_header(&mut rendered[start..])?;
+                        }
                     }
                     Some((header, pieces, body))
                 }
@@ -1654,10 +1689,24 @@ fn interact<H: HashKind>(
                 eprintln!("hint: between its input and output lines.");
                 return Ok(None);
             }
+            let colors = ctx.colour("diff")?;
             let mut lines = filtered.split_inclusive(|&b| b == b'\n');
             for (file, slot) in files.iter().zip(&mut pending) {
-                if let Some((header, pieces, _)) = slot {
-                    pieces.accept_display(header, &mut lines)?;
+                if let (Slot::Selectable(file), Some((header, pieces, _))) = (file, slot) {
+                    if file.mixed_mode() {
+                        let mut prefix: Vec<_> = lines.by_ref().take(6).collect();
+                        if prefix.len() != 6 {
+                            return Err(Error::invalid("missing filtered mode header"));
+                        }
+                        prefix[1..].rotate_left(2);
+                        pieces.accept_display(header, &mut prefix.into_iter().chain(&mut lines))?;
+                    } else {
+                        pieces.accept_display(header, &mut lines)?;
+                    }
+                    // A deletion is a single metadata decision, not a parsed range.
+                    if file.new.is_some() {
+                        restore_ranges(pieces, colors.slot("frag", b"\x1b[36m"));
+                    }
                 } else {
                     // Binary modifications have a diff header, index line and notice.
                     let count = match file {

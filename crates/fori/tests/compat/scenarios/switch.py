@@ -666,6 +666,107 @@ def patch_mode(route, case):
     return scenario
 
 
+def filtered_patch_mode(route, case):
+    def scenario(r):
+        r.setup('config', 'core.filemode', 'true')
+        name = 'a space' if case == 'spoof' else 'a'
+        path = r.write(name, b'original\n')
+        sibling = r.write('two', b'sibling\n')
+        for p in (path, sibling):
+            os.utime(p, (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'prior')
+        path.chmod(0o755)
+        if case == 'twice':
+            sibling.chmod(0o755)
+        path.write_bytes(b'local\n')
+        sibling.write_bytes(b'other\n')
+        for p in (path, sibling):
+            os.utime(p, (1577880010,) * 2)
+        work = route not in ('index', 'stage')
+        staged = route not in ('work', 'source')
+        if staged:
+            r.setup('add', '.')
+        before = (r.root/'.git/index').read_bytes()
+        script = {
+            'short': 'grep -v "old mode "', 'long': "sed '2p'",
+            'spoof': "sed 's/100755/100644/g; s/original/not-applied/g; s/local/preview/g'",
+            'range': "sed 's/@@ -[^@]*@@/@@ -92 +87 @@ changed/'",
+            'replace': "sed 's/.*@@.*/custom header/'",
+        }.get(case, "awk '{print NR \":\" $0}'")
+        helper = 'echo hit >>.git/calls; tee .git/seen | ' + script
+        args = ['-c', 'color.ui=always', '-c', 'color.diff.frag=bold green', '-c', 'interactive.diffFilter=' + helper]
+        if case == 'off':
+            args += ['-c', 'color.diff=never']
+        args.extend(PATCH_MODES[route])
+        if case == 'manual':
+            args.append('--no-auto-advance')
+        answers = {'text': b'n\ny\ny\n', 'twice': b'y\nn\nn\ny\n', 'quit': b'q\n',
+                   'manual': b'y\nn\n>\ny\nq\n'}.get(case, b'y\nn\ny\n')
+        with path.open('rb') as original, sibling.open('rb') as second:
+            yield step(*args, '--', name, 'two', data=answers)
+            calls, seen = r.root/'.git/calls', r.root/'.git/seen'
+            if case == 'off':
+                assert not calls.exists() and not seen.exists()
+            else:
+                assert calls.read_bytes() == b'hit\n'
+                payload = seen.read_bytes()
+                assert payload.count(b'diff --git ') == 2 and payload.count(b'old mode ') == 1 + (case == 'twice')
+                labels = (b'diff --git ', b'old mode ', b'new mode ', b'index ', b'--- ', b'+++ ', b'@@ -')
+                assert all(label in line for label, line in zip(labels, payload.splitlines()[:7], strict=True))
+            applied = case not in ('short', 'long', 'quit')
+            mode = applied and case != 'text'
+            text = case == 'text'
+            if not applied:
+                assert before == (r.root/'.git/index').read_bytes()
+            assert os.path.samestat(os.fstat(original.fileno()), path.stat()) == (not work or not applied)
+            assert os.path.samestat(os.fstat(second.fileno()), sibling.stat()) == (not work or not applied)
+            assert bool(path.stat().st_mode & 0o100) == (not work or not mode)
+            assert bool(sibling.stat().st_mode & 0o100) == (case == 'twice')
+            assert path.read_bytes() == (b'original\n' if work and text else b'local\n')
+            assert sibling.read_bytes() == (b'sibling\n' if work and applied else b'other\n')
+            expected = b'100755 ' if staged and not mode else b'100644 '
+            assert r.setup('ls-files', '-s', name).startswith(expected)
+            assert r.setup('show', ':' + name) == (b'local\n' if staged and not text else b'original\n')
+            assert r.setup('show', ':two') == (b'other\n' if staged and not applied else b'sibling\n')
+            assert not (r.root/'.git/index.lock').exists()
+    return scenario
+
+
+def filtered_patch_range(command, case):
+    def scenario(r):
+        base = b'original\n' + b'context\n' * 18 + b'tail\n'
+        path = r.write('a', base)
+        os.utime(path, (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        with path.open('rb'):
+            if case == 'delete':
+                path.unlink()
+            else:
+                path.write_bytes(base.replace(b'original', b'changed').replace(b'tail', b'longer\nlast'))
+                os.utime(path, (1577880010,) * 2)
+            if command == 'reset':
+                r.setup('add', '-A')
+            script = "sed 's/@@ -[^@]*@@/@@ -92 +87 @@ changed/'"
+            if case == 'opaque':
+                script = "sed 's/.*@@.*/custom header/'"
+            helper = 'echo hit >>.git/calls; tee .git/seen | ' + script
+            yield step('-c', 'color.ui=always', '-c', 'color.diff.frag=bold green', '-c',
+                       'interactive.diffFilter=' + helper, command, '-p', '--', 'a', data=b'y\nn\n')
+            assert (r.root/'.git/calls').read_bytes() == b'hit\n'
+            assert (r.root/'.git/seen').read_bytes().count(b'@@ -') == (1 if case == 'delete' else 2)
+            result = base if case == 'delete' else base.replace(b'tail', b'longer\nlast')
+            if command == 'reset':
+                assert r.setup('show', ':a') == result
+                assert not path.exists() if case == 'delete' else path.read_bytes().startswith(b'changed\n')
+            else:
+                assert path.read_bytes() == result and r.setup('show', ':a') == base
+            assert not (r.root/'.git/index.lock').exists()
+    return scenario
+
+
 def split_patch_mode(command, down, case):
     def scenario(r):
         r.setup('config', 'core.filemode', 'true')
@@ -9847,6 +9948,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
             for cmd in ('checkout', 'restore') for direction in ('up', 'down')
             for case in ('pending', 'binary', 'both', 'quoted', 'skip', 'mode', 'text', 'all',
                          'fallback', 'decline', 'retry-text', 'retry-mode')},
+         **{f'{cmd}.patch-filter-range-{case}': filtered_patch_range(cmd, case)
+            for cmd in ('checkout', 'restore', 'reset') for case in ('delete', 'opaque', 'rewrite')},
+         **{f'{args[0]}.patch-filter-mode-{route}-{case}': filtered_patch_mode(route, case)
+            for route, args in PATCH_MODES.items()
+            for case in ('number', 'text', 'twice', 'quit', 'off', 'spoof', 'short', 'long', 'range', 'replace', 'manual')
+            if case != 'manual' or route in ('work', 'index')},
          **{f'{args[0]}.patch-mode-{route}-{case}': patch_mode(route, case)
             for route, args in PATCH_MODES.items()
             for case in ('up', 'down', 'binary', 'empty', 'reject', 'mode', 'text', 'all', 'skip', 'filter')},

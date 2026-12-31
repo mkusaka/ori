@@ -47,6 +47,9 @@ def path_inputs(base, trace, kind):
            'patch-manual': 'checkout -p one --no-auto-advance two',
            'patch-mode': 'checkout -p -- one two',
            'patch-mode-both': 'restore -SWp -- one two',
+           'patch-mode-filter': ['-c', 'color.ui=always', '-c',
+                                 'interactive.diffFilter=echo hit >>.git/runs; sed "s/100644/100755/g"',
+                                 'checkout', '-p', 'HEAD', '--', 'one', 'two'],
            'patch-mode-pending': 'checkout -p HEAD -- one two',
            'patch-mode-text': 'restore -SWps HEAD^0 -- one two',
            'patch-binary': 'restore -p -- one picture two',
@@ -63,7 +66,7 @@ def path_inputs(base, trace, kind):
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
                'patch-mode': b'y\ny\n', 'patch-mode-both': b'y\ny\ny\n',
-               'patch-mode-pending': b'y\ny\n', 'patch-mode-text': b'n\ny\ny\n',
+               'patch-mode-pending': b'y\ny\n', 'patch-mode-text': b'n\ny\ny\n', 'patch-mode-filter': b'y\ny\ny\n',
                'patch-binary': b'y\ny\n', 'patch-binary-delete': b'y\ny\n',
                'patch-binary-both': b'y\ny\n', 'patch-binary-fallback': b'y\ny\ny\n',
                'patch-binary-wide': b'y\ny\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
@@ -141,7 +144,7 @@ def path_inputs(base, trace, kind):
             if kind == 'patch-mode':
                 a.write_bytes(b'one\n')
             a.chmod(0o755)
-            if kind in ('patch-mode-both', 'patch-mode-pending', 'patch-mode-text'):
+            if kind in ('patch-mode-both', 'patch-mode-pending', 'patch-mode-text', 'patch-mode-filter'):
                 r.git('add one two')
             if kind == 'patch-mode-pending':
                 a.write_bytes(b'one\n')
@@ -172,6 +175,8 @@ def path_inputs(base, trace, kind):
             check(b'Apply mode change' in p.stdout and outputs[0].stat().st_mode & 0o100, p)
         else:
             check(b'Discard mode change' in p.stdout and not outputs[0].stat().st_mode & 0o111, p)
+        if kind == 'patch-mode-filter':
+            check((control.dot/'runs').read_bytes() == b'hit\n' and b'old mode 100755' in p.stdout, p)
         staged = b'unsaved first' if kind == 'patch-mode-pending' else b'one'
         check(control.git('ls-files -s one').startswith(b'100644 ') and control.git('show :one') == staged, cmd)
     # A mixed batch retires the replacement before the pure deletion.
@@ -215,7 +220,11 @@ def path_inputs(base, trace, kind):
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), (cmd, site))
         if identity:
             check(os.path.samestat(identity, retained.stat()) and retained.read_bytes() == b'unsaved addition\n', site)
+        if kind == 'patch-mode-filter':
+            check((r.dot/'runs').read_bytes() == b'hit\n', site)
         r.run(cmd, answers, exe=FORI).check_returncode()
+        if kind == 'patch-mode-filter':
+            check((r.dot/'runs').read_bytes() == b'hit\nhit\n', site)
         check(r.git('ls-files -s') == control.git('ls-files -s'), (cmd, site, 'index retry'))
         if identity:
             check(os.path.samestat(identity, retained.stat()) and retained.read_bytes() == b'unsaved addition\n', site)
@@ -765,8 +774,9 @@ def patch_removal_rules(base, trace):
 def patch_display_inputs(base, trace):
     for command in ('checkout', 'restore', 'reset'):
         for case in ('clean', 'legacy', 'binary', 'file', 'index', 'failed',
-                     'binary-legacy', 'binary-file', 'binary-index', 'binary-failed', 'binary-short'):
-            action = case.removeprefix('binary-')
+                     'binary-legacy', 'binary-file', 'binary-index', 'binary-failed', 'binary-short',
+                     'mode-legacy', 'mode-file', 'mode-index', 'mode-failed', 'mode-short'):
+            action = case.removeprefix('binary-').removeprefix('mode-')
             if command == 'reset' and action == 'file':
                 continue
             r = Repo(base/command/case, FORI, trace, command == 'reset',
@@ -777,6 +787,9 @@ def patch_display_inputs(base, trace):
             if case != 'clean':
                 one.write_bytes(b'local edits\n')
                 two.write_bytes(b'new\0bytes' if case.startswith('binary') else b'other edits\n')
+            if case.startswith('mode-'):
+                r.git('config core.filemode true')
+                two.chmod(0o755)
             if command == 'reset' and case != 'clean':
                 r.git('add .')
             original = [(p, p.stat(), p.read_bytes()) for p in (one, two)]
@@ -790,7 +803,8 @@ def patch_display_inputs(base, trace):
             if action == 'failed':
                 script += '; exit 1'
             if action == 'short':
-                script = 'printf hit >>.git/runs; sed "/Binary files /d"'
+                label = 'old mode ' if case == 'mode-short' else 'Binary files '
+                script = f'printf hit >>.git/runs; sed "/{label}/d"'
             paint = 'diff.color=always' if action == 'legacy' else 'color.ui=always'
             args = ['-c', paint, '-c', 'interactive.diffFilter=' + script, command, '-p', '--', 'one', 'two']
             p = r.run(args, b'y\ny\n', exe=FORI)
@@ -815,7 +829,9 @@ def patch_display_inputs(base, trace):
                     check(path.read_bytes() == b'one\n', case)
                     continue
                 check(os.path.samestat(path.stat(), stat), (case, path))
-                replaced = case == 'file' and path == two or case == 'binary-file' and path == one
+                if case.startswith('mode-'):
+                    check(path.stat().st_mode == stat.st_mode, (case, path))
+                replaced = case in ('file', 'mode-file') and path == two or case == 'binary-file' and path == one
                 check(path.read_bytes() == (b'peer' if replaced else data), case)
             check(not list(r.dot.glob('.fori-stage-*')), case)
             writers.check_locks(r)
@@ -1005,6 +1021,17 @@ def patch_mode_preflight(base, trace, table):
             r.git('add two')
             two.write_bytes(b'two\n')
         args = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=tee .git/seen', 'checkout', '-p']
+        if case == 'filtered':
+            p = r.run([*args, '--', 'one', 'two'], b'y\n' * 4, exe=FORI)
+            check(not p.returncode and not p.stderr and b'Discard mode change' in p.stdout, p)
+            seen = (r.dot/'seen').read_bytes().split(b'diff --git ')
+            check(len(seen) == 3 and seen[2].index(b'old mode ') < seen[2].index(b'index '), case)
+            check(one.read_bytes() == b'one\n' and two.read_bytes() == b'two\n' and not two.stat().st_mode & 0o111, case)
+            check(r.git('show :two') == b'two' and r.git('ls-files -s two').startswith(b'100644 '), case)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+            print('patch filtered mode', table, 'PASS')
+            continue
         if case in ('unstaged', 'divergent'):
             p = r.run([*args, 'HEAD', '--', 'one', 'two'], b'y\n' * 4, exe=FORI)
             check(not p.returncode and b'Apply them to the worktree anyway?' in p.stdout, p)
@@ -3542,7 +3569,7 @@ if __name__ == '__main__':
                      'patch-selection', 'patch-side', 'patch-style', 'patch-resolution-work', 'patch-resolution-both',
                      'overlay-work', 'overlay-both', 'patch-unlock',
                      'patch-options', 'patch-list', 'patch-manual', 'patch-mode', 'patch-mode-both',
-                     'patch-mode-pending', 'patch-mode-text',
+                     'patch-mode-pending', 'patch-mode-text', 'patch-mode-filter',
                      'patch-binary', 'patch-binary-delete',
                      'patch-binary-both', 'patch-binary-fallback', 'patch-binary-wide',
                      'patch-names'):

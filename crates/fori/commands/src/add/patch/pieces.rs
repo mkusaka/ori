@@ -202,6 +202,9 @@ impl Pieces {
         }
         Ok(())
     }
+    pub(crate) fn displayed_hunks(&mut self) -> impl Iterator<Item = (&[u8], &mut Vec<u8>)> {
+        self.hunks.iter_mut().filter_map(|h| Some((h.text.as_slice(), h.display.as_mut()?)))
+    }
     pub(crate) fn visit<H: fori_core::HashKind>(
         &mut self,
         ctx: &mut crate::Context<'_>,
