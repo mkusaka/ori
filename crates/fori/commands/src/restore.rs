@@ -768,6 +768,7 @@ pub(super) fn check_path_rules<H: HashKind>(
 pub(super) fn output_check<H: HashKind>(
     plan: &Plan<'_, H>,
     retained: &[RepoPath<'_>],
+    partial: bool,
 ) -> impl FnOnce(&Worktree, &[StatData]) -> Result<()> + use<H> {
     // Publication consumes the index that owns the path slices.
     let mut names = Vec::new();
@@ -808,6 +809,8 @@ pub(super) fn output_check<H: HashKind>(
             start = end;
             let current = probe(RepoPath::new(name)?)?;
             let valid = match slot {
+                // An omitted filter response or missing blob left this slot unwritten.
+                Some(i) if partial && stats.get(i) == Some(&StatData::default()) => current.is_none(),
                 Some(i) => current.is_some_and(|f| f.nlink == 1 && stats.get(i) == Some(&f.stat)),
                 None => current.is_none(),
             };
@@ -1243,18 +1246,21 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     }
                 },
             )?;
-        if status == ExitStatus::Success {
-            if !inputs.endings.is_empty() {
-                // Route late failures through the same original-index proof as publication errors.
-                rules_check = check_path_rules(ctx, &objects, base, &plan, &prepared, &inputs, Some(tree));
+        let partial = status != ExitStatus::Success;
+        if !inputs.endings.is_empty() {
+            // Route late failures through the same original-index proof as publication errors.
+            rules_check = check_path_rules(ctx, &objects, base, &plan, &prepared, &inputs, Some(tree));
+        }
+        if guarded {
+            check = Some(output_check(&plan, &retained, partial));
+        }
+        if partial && (opts.staged || opts.stage != 0 || nested.is_some()) {
+            // This partial batch has no publication callback. Verify before returning its count.
+            if let Some(verify) = check.take() {
+                rules_check = rules_check.and_then(|()| verify(tree, &stats));
             }
-            if guarded {
-                check = Some(output_check(&plan, &retained));
-            }
-        } else {
-            // A missing blob or omitted response has no output to discard.
-            tree.restore_unopened();
-            if opts.staged || opts.stage != 0 || nested.is_some() {
+            if rules_check.is_ok() {
+                tree.restore_unopened();
                 if let Err(error) = tree.release_inputs(false) {
                     eprintln!("error: {error}");
                 }
@@ -1337,7 +1343,18 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         }
         Ok(())
     })();
-    let verify = || check.zip(tree.as_ref()).map_or(Ok(()), |(check, tree)| check(tree, &stats));
+    let verify = || {
+        if let Some(tree) = &tree {
+            if let Some(check) = check {
+                check(tree, &stats)?;
+            }
+            // Restore skipped originals only after verifying their empty output slots.
+            if status != ExitStatus::Success {
+                tree.restore_unopened();
+            }
+        }
+        Ok(())
+    };
     let result = (|| {
         edits?;
         if !publish {

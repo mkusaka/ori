@@ -572,9 +572,9 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     }
     let local = crate::restore::can_save_inputs(&plan);
     let guarded = local || plan.removals.is_empty();
-    let check = (status == ExitStatus::Success && guarded).then(|| {
+    let mut check = guarded.then(|| {
         prepared.remember_outputs();
-        crate::restore::output_check(&plan, &[])
+        crate::restore::output_check(&plan, &[], false)
     });
     let verify_rules = |installed| {
         if check.is_some() && !inputs.endings.is_empty() {
@@ -602,7 +602,13 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         }
     };
     let publish = opts.update && status == ExitStatus::Success;
-    let result = if let Err(error) = verify_rules(Some(&tree)) {
+    let verified = verify_rules(Some(&tree)).and_then(|()| {
+        if !publish && let Some(check) = check.take() {
+            check(&tree, &stats)?;
+        }
+        Ok(())
+    });
+    let result = if let Err(error) = verified {
         if let Some(held) = lock
             && let Err(secondary) = held.release_submodule()
         {
@@ -645,7 +651,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             held.release_submodule()
         }
     } else {
-        check.map_or(Ok(()), |check| check(&tree, &stats))
+        Ok(())
     };
     if result.is_err()
         && let Some(cleanup) = cleanup

@@ -416,7 +416,7 @@ pub(super) fn recreate<H: HashKind>(
             written = checkout_index::materialize(ctx, objects, prepared, &tree, &plan)
                 .inspect_err(|_| tree.restore_unopened())?;
             if guarded {
-                super::output_check(&plan, &[])(&tree, &written)?;
+                super::output_check(&plan, &[], false)(&tree, &written)?;
             }
             Ok(plan
                 .files

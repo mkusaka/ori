@@ -87,7 +87,14 @@ and checks that removed paths have not reappeared. It also checks saved
 inputs for edits through open descriptors or other hard links. For a worktree-only
 source restore this check precedes releasing the index lock. A detected
 change stops publication and leaves disputed paths for inspection. This
-check is not atomic with the final rename and does not cover partial results.
+check is not atomic with the final rename.
+
+A missing blob or omitted filter response can leave a partial path
+checkout. The file checks still apply to the completed outputs. Before
+restoring a skipped original, fori checks that the unwritten path remains
+empty. A competing change stops the update without a path count. Without
+a competing change, successful paths can remain installed even with a
+nonzero exit status. Inspect any reported saved inputs before retrying.
 
 Worktree patches, conflict recreation and side selection make the same
 file checks after writing the batch, before passing stats to the index
@@ -102,9 +109,10 @@ the reported files rather than assuming that siblings were restored.
 batch replaces `.gitattributes`, the first conversion query in that
 directory matters. Replacing the rule file first uses its indexed blob;
 an earlier query can retain local rules. This follows operand order,
-including `--stdin`, or index order with `--all`. For successful batches
-with saved inputs or only new outputs, it checks the selected rules and
-filter settings before and after writing.
+including `--stdin`, or index order with `--all`. For batches with saved
+inputs or only new outputs, it checks the selected rules and filter
+settings before and after writing. An invalid operand still prevents
+index refresh, but does not bypass checks on the paths written.
 
 For these operations, recovery can
 compare up to 8 MiB of filter output in batches of up to 128 files, including

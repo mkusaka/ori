@@ -379,6 +379,148 @@ def path_inputs(base, trace, kind):
         r.git('fsck --strict')
 
 
+def partial_checkout_inputs(base, trace, table):
+    from scenarios.switch import DELAY_DRIVER
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    names = ('one', 'two', 'good.delayed', 'omit.delayed')
+    for name in names[2:]:
+        (seed.root/name).write_bytes(name.encode() + b'\n')
+    seed.git('add good.delayed omit.delayed')
+    seed.git('commit -qm delayed')
+    (seed.dot/'delay.py').write_bytes(DELAY_DRIVER)
+    seed.git(['config', 'filter.test.process', 'python3 .git/delay.py'])
+    seed.git('config filter.test.required true')
+    rules = b'*.delayed filter=test\n'
+    (seed.dot/'info/attributes').write_bytes(rules)
+    for name in names:
+        (seed.root/name).write_bytes(b'pending ' + name.encode() + b'\n')
+    before = (seed.dot/'index').read_bytes()
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        return r, {n: (r.root/n).stat() for n in names}
+
+    def original(r, old, name, path=None):
+        path = path or r.root/name
+        check(os.path.samestat(old[name], path.stat()) and path.read_bytes() == (seed.root/name).read_bytes(), name)
+
+    def receipts(r, count):
+        log = (r.root/'protocol').read_bytes()
+        check(log.count(b'pathname=good.delayed\n') == 2 * count, log)
+        check(log.count(b'pathname=omit.delayed\n') == count, log)
+        check(log.count(b'command=list_available_blobs\n') == 2 * count, log)
+
+    def partial(r, old, p):
+        check(p.returncode == 1 and b'Updated 3 paths from the index' in p.stderr, p)
+        check(b"'omit.delayed' was not filtered properly" in p.stderr, p)
+        original(r, old, 'omit.delayed')
+        for name in names[:-1]:
+            check((r.root/name).read_bytes() == name.encode() + b'\n', name)
+        check(not list(r.dot.glob('.fori-stage-*')), p)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    cmd = 'checkout ' + ' '.join(names)
+    args = argv(FORI, cmd)
+    control, old = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'restore')
+    partial(control, old, p)
+    receipts(control, 1)
+    for op, leaf in (('write', '.git/index.lock'), ('close', '.git/index.lock'), ('rename', '.git/index')):
+        site = next(s for s in sites if s[0] == op and s[2] == leaf)
+        r, old = prepare(op)
+        full = op == 'write'
+        failure = (*site, errno.ENOSPC if full else errno.EIO)
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', failure, 'restore', full=full)
+        check(p.returncode == 128 and b'Updated ' not in p.stderr and (r.dot/'index').read_bytes() == before, p)
+        for name in names:
+            original(r, old, name)
+        check(not list(r.dot.glob('.fori-stage-*')), p.stderr)
+        writers.check_locks(r)
+        receipts(r, 1)
+        partial(r, old, r.run(cmd, exe=FORI))
+        receipts(r, 2)
+        print('partial checkout retry', table, op, 'PASS')
+
+    for kind, command in (('checkout', cmd), ('restore', 'restore -s HEAD -- ' + ' '.join(names)),
+                          ('both', 'restore -SW -- ' + ' '.join(names)), ('plain', 'checkout-index -f missing one two'),
+                          ('refresh', 'checkout-index -fu missing one two')):
+        delayed = kind not in ('plain', 'refresh')
+        targets = names if delayed else names[:2]
+        for case in ('edit', 'held', 'rules', 'control', *(('fill', 'missing') if delayed else ())):
+            r, old = prepare(f'{kind}-{case}')
+            one, two, omitted = r.root/'one', r.root/'two', r.root/'omit.delayed'
+            if case == 'missing':
+                for name in names:
+                    (r.root/name).unlink()
+            with one.open('r+b', buffering=0) if case == 'held' else nullcontext() as held:
+                def edit():
+                    check(one.read_bytes() == b'one\n' and not two.exists(), command)
+                    check((r.dot/'index.lock').exists() == (kind != 'plain'), command)
+                    if case == 'held':
+                        held.write(b'edited through descriptor\n')
+                    elif case in ('edit', 'missing'):
+                        one.write_bytes(b'peer edit\n')
+                    elif case == 'fill':
+                        check(not omitted.exists(), command)
+                        omitted.write_bytes(b'peer creation\n')
+                    else:
+                        attr = b'one text eol=crlf\n' if case == 'rules' else b'other ident\n'
+                        (r.dot/'info/attributes').write_bytes(rules + attr)
+
+                status = r.overlap(command, 'create two', 'rev-parse HEAD', pause_candidate=True,
+                                   held=[] if kind == 'plain' else ['index.lock'], receipt=edit, success=(False, True))
+            check(status == (1 if case == 'control' else 128, 0) and not r.errors,
+                  (command, case, status, r.errors, r.gated_stderr))
+            if delayed:
+                receipts(r, 1)
+                check(b"'omit.delayed' was not filtered properly" in r.gated_stderr, r.gated_stderr)
+            else:
+                check(b'missing' in r.gated_stderr, r.gated_stderr)
+            saved = list(r.dot.glob('.fori-stage-*/*'))
+            if case != 'control' or kind != 'checkout':
+                check((r.dot/'index').read_bytes() == before and b'Updated ' not in r.gated_stderr, command)
+            if case == 'control':
+                if kind == 'checkout':
+                    check(b'Updated 3 paths from the index' in r.gated_stderr, r.gated_stderr)
+                for name in targets:
+                    if name == 'omit.delayed':
+                        original(r, old, name)
+                    else:
+                        check((r.root/name).read_bytes() == name.encode() + b'\n', command)
+                check(len(saved) == (3 if kind == 'both' else 0), saved)
+                for path in saved:
+                    check(os.fsencode(path) in r.gated_stderr, path)
+                    original(r, old, next(n for n in names if os.path.samestat(old[n], path.stat())), path)
+            else:
+                if case == 'rules':
+                    check(b'attributes changed during path checkout' in r.gated_stderr, r.gated_stderr)
+                    check((r.dot/'info/attributes').read_bytes() == rules + b'one text eol=crlf\n', command)
+                elif case == 'held':
+                    check(b'verify saved checkout input' in r.gated_stderr, r.gated_stderr)
+                else:
+                    check(b'changed before checkout publication' in r.gated_stderr, r.gated_stderr)
+                if case in ('edit', 'missing'):
+                    check(one.read_bytes() == b'peer edit\n', command)
+                if case == 'fill':
+                    check(omitted.read_bytes() == b'peer creation\n', command)
+                disputed = 'omit.delayed' if case == 'fill' else 'one' if case in ('edit', 'held') else None
+                check(len(saved) == int(disputed is not None), (case, saved, r.gated_stderr))
+                for name in targets:
+                    if case == 'missing':
+                        check(name == 'one' or not (r.root/name).exists(), name)
+                    elif name != disputed:
+                        original(r, old, name)
+                    else:
+                        path, = saved
+                        check(os.fsencode(path) in r.gated_stderr and os.path.samestat(old[name], path.stat()), path)
+                        expected = b'edited through descriptor\n' if case == 'held' else (seed.root/name).read_bytes()
+                        check(path.read_bytes() == expected, case)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+            print('partial checkout peer', table, kind, case, 'PASS')
+
+
 def streamed_filter_inputs(base, trace, table, delayed):
     from scenarios.switch import DELAY_DRIVER
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -4827,6 +4969,7 @@ if __name__ == '__main__':
             selection_peers(root/f'selection-peers-{table}', trace, table)
             filtered_index_inputs(root/f'filtered-index-{table}', trace, table)
             index_rule_peers(root/f'index-rules-{table}', trace, table)
+            partial_checkout_inputs(root/f'partial-checkout-{table}', trace, table)
             path_output_peers(root/f'output-peers-{table}', trace, table)
             structural_resolution_inputs(root/f'structural-resolution-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)

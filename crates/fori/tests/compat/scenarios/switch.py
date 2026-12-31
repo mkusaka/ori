@@ -5858,6 +5858,33 @@ def path_filter_outputs(r, command, driver):
         yield step('diff-files', '--name-only', '-z')
 
 
+def omitted_checkout(r, command, missing):
+    names = ['good.delayed', 'omit.delayed', 'one', 'two']
+    for name in names:
+        os.utime(r.write(name, name.encode() + b'\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    r.write('.git/info/attributes', b'*.delayed filter=test\n')
+    delay_driver(r)
+    with ExitStack() as held:
+        for name in names:
+            path = r.root/name
+            held.enter_context(path.open('rb'))
+            if missing or name == 'omit.delayed':
+                path.unlink()
+            else:
+                path.write_bytes(b'pending edit\n')
+        yield step(*command.split(), *names)
+    assert not (r.root/'omit.delayed').exists()
+    for name in ('good.delayed', 'one', 'two'):
+        assert (r.root/name).read_bytes() == name.encode() + b'\n'
+    protocol = (r.root/'protocol').read_bytes()
+    assert protocol.count(b'pathname=good.delayed\n') == 2
+    assert protocol.count(b'pathname=omit.delayed\n') == 1
+    assert not list((r.root/'.git').glob('.fori-stage-*'))
+    yield step('diff-files', '--name-only', '-z')
+
+
 def checkout_partial(r):
     r.setup('config', 'checkout.workers', '2')
     r.setup('config', 'checkout.thresholdForParallelism', '0')
@@ -10681,6 +10708,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
             for command in ('checkout --no-overlay HEAD', 'restore -SW')
             for shape in ('module', 'file', 'directory', 'link')},
          'checkout.partial': checkout_partial,
+         **{f'{command.split()[0]}.omitted-{kind}-{shape}': partial(omitted_checkout, command=command,
+                                                                    missing=shape == 'missing')
+            for kind, command in (('count', 'checkout'), ('explicit', 'checkout --'),
+                                  ('index', 'restore --'), ('source', 'restore -s HEAD --'))
+            for shape in ('missing', 'edited')},
          'restore.missing-side': restore_missing_side, 'restore.replaced-blob': restore_replaced_blob,
          'add.missing-conflict': add_missing_conflict, 'reset.missing-literal': reset_missing_literal,
          'reset.inside-git': reset_inside_git, 'checkout.cancel-pick': checkout_cancel_pick,
