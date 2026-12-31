@@ -1,4 +1,5 @@
 pub(super) mod seek;
+use self::seek::block::Reference;
 use super::Snapshot;
 use crate::{Peel, RefName, Target};
 use fori_core::{Error, HashKind, Id, Result};
@@ -27,18 +28,10 @@ impl<'a> Input<'a> {
         Ok(value)
     }
     fn var(&mut self) -> Result<u64> {
-        let mut value = 0u64;
-        loop {
-            let byte = self.byte()?;
-            value = value.checked_mul(128).ok_or_else(bad)? | u64::from(byte & 127);
-            if byte < 128 {
-                return Ok(value);
-            }
-            value = value.checked_add(1).ok_or_else(bad)?;
-        }
+        seek::block::var(&mut self.0).ok_or_else(bad)
     }
     fn len(&mut self) -> Result<usize> {
-        usize::try_from(self.var()?).map_err(|_| bad())
+        seek::block::len(&mut self.0).ok_or_else(bad)
     }
     fn string(&mut self) -> Result<&'a [u8]> {
         let n = self.len()?;
@@ -88,14 +81,47 @@ pub(super) fn check_range(previous: Option<u64>, min: u64, max: u64) -> Result<(
     Ok(())
 }
 
-// Both keys share the retained prefix. Compare the tails before rebuilding
-// in place, so a duplicate cannot silently replace an earlier map entry.
-fn next_key(key: &mut Vec<u8>, prefix: usize, suffix: &[u8]) -> Result<()> {
-    if key.get(prefix..).ok_or_else(bad)? >= suffix {
-        return Err(Error::corrupt("duplicate or out-of-order reftable key"));
-    }
-    if !seek::block::rebuild(key, prefix, suffix) {
-        return Err(bad());
+fn next_key(key: &mut Vec<u8>, prefix: usize, input: &mut Input<'_>) -> Result<usize> {
+    let (suffix, tag) = seek::block::suffix(&mut input.0).ok_or_else(bad)?;
+    seek::block::ordered(key, prefix, suffix, |a, b| a < b).map_err(|error| match error {
+        seek::block::KeyError::Invalid => bad(),
+        seek::block::KeyError::Order => Error::corrupt("duplicate or out-of-order reftable key"),
+    })?;
+    Ok(tag)
+}
+
+#[test]
+fn compressed_tombstone_removes_only_the_extended_key_at_the_last_update() -> Result<()> {
+    use fori_core::Sha1;
+    let mut first = b"refs/heads/".to_vec();
+    first.resize(128, b'a');
+    let mut second = first.clone();
+    second.push(b'b');
+    let layout = Layout { blocks: Default::default(), object_len: 0, min: 7 };
+    // A 128-byte direct key followed by a deletion retaining all 128 bytes.
+    let mut body = vec![0, 0x87, 1];
+    body.extend_from_slice(&first);
+    body.push(0);
+    body.extend_from_slice(&[1; 20]);
+    for (record, accepted) in [
+        (&[0x80, 0, 8, b'b', 0x80, 0][..], true),
+        (&[0x80, 0, 8, b'b', 0x80, 1], false), // above max
+        (&[0x80, 0, 12, b'b', 0], false),      // reserved tag
+        (&[0x80, 0, 0, 0], false),             // duplicate key
+        (&[0x80, 0, 16, b'b'], false),         // truncated suffix
+        (&[0x80, 0, 8, b'b', 0x80], false),    // truncated delta
+    ] {
+        let mut snapshot = Snapshot::<Sha1> { max: 135, tombstones: Some(Default::default()), ..Default::default() };
+        snapshot.refs.insert(second.clone(), (5, Target::Symbolic(first.clone())));
+        let mut payload = body.clone();
+        payload.extend_from_slice(record);
+        payload.extend_from_slice(&[0, 0, 28, 0, 1]);
+        let result = snapshot.block(b'r', &payload, 28, &layout, &mut Vec::new());
+        assert_eq!(result.is_ok(), accepted);
+        assert!(matches!(snapshot.refs.get(&first), Some((7, Target::Direct(..)))));
+        assert_eq!(snapshot.refs.contains_key(&second), !accepted);
+        let dead = snapshot.tombstones.ok_or_else(bad)?;
+        assert_eq!(dead.refs.get(&second), accepted.then_some(&(135, None)));
     }
     Ok(())
 }
@@ -118,22 +144,18 @@ impl<H: HashKind> Snapshot<H> {
         match kind {
             b'r' => {
                 RefName::stored(key)?;
-                let index = layout.min.checked_add(data.var()?).ok_or_else(bad)?;
-                if index > self.max {
-                    return Err(bad());
-                }
-                let target = match tag {
-                    0 => {
+                let index = seek::block::update(layout.min, self.max, data.var()?).ok_or_else(bad)?;
+                let target = match seek::block::reference(tag).ok_or_else(bad)? {
+                    Reference::Delete => {
                         self.refs.remove(key);
                         if let Some(dead) = &mut self.tombstones {
                             dead.refs.insert(key.to_vec(), (index, None));
                         }
                         return Ok(());
                     }
-                    1 => Target::Direct(data.id()?, Peel::Unknown),
-                    2 => Target::Direct(data.id()?, Peel::Peeled(data.id()?)),
-                    3 => Target::Symbolic(RefName::stored(data.string()?)?.to_vec()),
-                    _ => return Err(bad()),
+                    Reference::Direct => Target::Direct(data.id()?, Peel::Unknown),
+                    Reference::Peeled => Target::Direct(data.id()?, Peel::Peeled(data.id()?)),
+                    Reference::Symbolic => Target::Symbolic(RefName::stored(data.string()?)?.to_vec()),
                 };
                 self.refs.insert(key.to_vec(), (index, target));
             }
@@ -200,9 +222,8 @@ impl<H: HashKind> Snapshot<H> {
             let offset = base.checked_add(end.checked_sub(input.0.len()).ok_or_else(bad)?).ok_or_else(bad)?;
             let prefix = input.len()?;
             (next, restarts) = seek::block::advance(next, restarts, offset, prefix).ok_or_else(bad)?;
-            let value = input.len()?;
-            next_key(key, prefix, input.take(value >> 3)?)?;
-            self.record(kind, value & 7, key, &mut input, layout)?;
+            let tag = next_key(key, prefix, &mut input)?;
+            self.record(kind, tag, key, &mut input, layout)?;
         }
         if next.is_some() {
             return Err(bad());

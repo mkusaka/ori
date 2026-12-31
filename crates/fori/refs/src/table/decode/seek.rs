@@ -96,11 +96,14 @@ const WINDOW: usize = 4096;
 // Only spilled reference records can be windowed. Keep decoding and validation in record().
 fn framed<H: HashKind>(bytes: &[u8]) -> bool {
     let mut input = Input(bytes);
-    let Ok(value) = input.len().and_then(|_| input.len()) else { return false };
-    if input.take(value >> 3).is_err() || input.var().is_err() {
+    if input.len().is_err() {
         return false;
     }
-    match value & 7 {
+    let Some((_, tag)) = block::suffix(&mut input.0) else { return false };
+    if input.var().is_err() {
+        return false;
+    }
+    match tag {
         1 => input.0.len() >= H::LEN,
         2 => input.0.len() >= 2 * H::LEN,
         3 => input.string().is_ok(),
@@ -200,10 +203,7 @@ impl<H: HashKind> Cursor<H> {
         };
         let mut input = Input(bytes);
         let prefix = input.len()?;
-        let value = input.len()?;
-        let suffix = input.take(value >> 3)?;
-        super::next_key(&mut self.key, prefix, suffix)?;
-        let tag = value & 7;
+        let tag = super::next_key(&mut self.key, prefix, &mut input)?;
         let delta = input.var()?;
         if matches!(kind, Record::Index) {
             if tag != 0 {
@@ -211,21 +211,18 @@ impl<H: HashKind> Cursor<H> {
             }
         } else {
             RefName::stored(&self.key)?;
-            if t.min.checked_add(delta).ok_or_else(bad)? > t.max {
-                return Err(bad());
-            }
-            self.target = match tag {
-                0 => None,
-                1 => Some(Target::Direct(input.id()?, Peel::Unknown)),
-                2 => Some(Target::Direct(input.id()?, Peel::Peeled(input.id()?))),
+            block::update(t.min, t.max, delta).ok_or_else(bad)?;
+            self.target = match block::reference(tag).ok_or_else(bad)? {
+                block::Reference::Delete => None,
+                block::Reference::Direct => Some(Target::Direct(input.id()?, Peel::Unknown)),
+                block::Reference::Peeled => Some(Target::Direct(input.id()?, Peel::Peeled(input.id()?))),
                 // A broken main HEAD must not mask another worktree's branch.
                 // Consume its framing but never expose the unrequested target.
-                3 if matches!(kind, Record::DisplayOtherThanHead) && self.key == b"HEAD" => {
+                block::Reference::Symbolic if matches!(kind, Record::DisplayOtherThanHead) && self.key == b"HEAD" => {
                     input.string()?;
                     None
                 }
-                3 => Some(Target::Symbolic(RefName::stored(input.string()?)?.to_vec())),
-                _ => return Err(bad()),
+                block::Reference::Symbolic => Some(Target::Symbolic(RefName::stored(input.string()?)?.to_vec())),
             };
         }
         self.at = self.at.checked_add(bytes.len().checked_sub(input.0.len()).ok_or_else(bad)?).ok_or_else(bad)?;

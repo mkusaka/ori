@@ -3509,6 +3509,39 @@ the suffix from varints, check key ordering or prove how a tombstone changes
 the reference map. Three controls alter the count weight, forget the previous
 restart or accept a one-byte prefix at a restart.
 
+### F139–F141 — reftable record headers and deletion decisions (F11 root)
+
+`compat/verify/reference_header.rs` checks the production functions in
+`refs/src/table/decode/seek/block.rs` used by both `Snapshot::block` and
+`Cursor::record` through `Input` and `next_key` in `decode.rs`.
+
+* F139: `var` reads the most significant seven-bit group first and adds
+  one after each continued group. The result and remaining cursor match
+  mathematical accumulation with checked 64-bit bounds, including truncation,
+  multiplication overflow and overflow of the continuation bias. `len` also
+  checks host-size conversion. A successful zero consumes exactly one zero
+  byte; a successful nonzero cannot start with zero.
+* F140: `suffix` borrows exactly the byte count above the low three tag bits
+  and leaves the value unread. On a short suffix the length has been consumed
+  but no suffix bytes have. `ordered` compares only the tails. The proof
+  shows this is equivalent to comparing the whole reconstructed key with
+  the old key. A bad prefix, a duplicate or descending key, or a result over
+  65,536 bytes leaves the old key unchanged. The native slice comparison is
+  specified by bytewise lexicographic order; a checked witness implements it.
+* F141: `update` requires the mathematical sum of minimum and delta to fit
+  within the maximum. `reference` maps only tags 0–3 to deletion, direct,
+  peeled and symbolic respectively. On the reference path, the checked
+  composition returns a deletion only for tag zero and the exact reconstructed
+  key, with the cursor immediately after the update delta. If a later check
+  fails, an already reconstructed key is not rolled back.
+
+The adapter assumes the record start and a name that passes stored-name
+validation. It checks the header, not the enclosing restart walk, native
+comparison implementation, target bytes, display filtering or map updates.
+A snapshot regression exercises the map with a compressed tombstone sharing
+128 bytes with a live key, and malformed variants. Controls drop the bias,
+invert the order check or treat a direct reference as a deletion.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

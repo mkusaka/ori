@@ -462,6 +462,10 @@ PROOFS = [
          "prev = Some(restart(records, records.len(), None, base, offset)?);", "invariant not satisfied at end of loop body"),
         ("advance", SEEK_BLOCK, "if prefix != 0 {\n        return None;", "if prefix > 1 {\n        return None;",
          "postcondition not satisfied"),
+        ("var", SEEK_BLOCK, "value = value.checked_add(1)?;", "value = value.checked_add(0)?;",
+         "invariant not satisfied at end of loop body"),
+        ("ordered", SEEK_BLOCK, "if !before(tail, suffix)", "if before(tail, suffix)", "postcondition not satisfied"),
+        ("reference", SEEK_BLOCK, "1 => Reference::Direct,", "1 => Reference::Delete,", "postcondition not satisfied"),
     ]),
     ("F12", "verus", "compat/verify/fori_cache.rs", set(), [
         ("invalidate", CACHE_DECISION, "    *valid = None;", "    let _ = valid;", "postcondition not satisfied"),

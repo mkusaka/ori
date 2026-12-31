@@ -152,6 +152,163 @@ pub(crate) fn advance(
     Some((Some(value), rest))
 }
 
+#[cfg(verus_only)]
+verus! {
+    // Accumulate in mathematical integers, including the continuation bias.
+    pub(crate) open spec fn number(s: Seq<u8>, acc: int) -> (Option<u64>, Seq<u8>)
+        decreases s.len(),
+    {
+        if s.len() == 0 { (None, s) } else {
+            let n = acc * 128 + s[0] as int % 128;
+            let rest = s.skip(1);
+            if n > u64::MAX || (s[0] >= 128 && n == u64::MAX) { (None, rest) }
+            else if s[0] < 128 { (Some(n as u64), rest) }
+            else { number(rest, n + 1) }
+        }
+    }
+
+    pub(crate) open spec fn length(s: Seq<u8>) -> (Option<usize>, Seq<u8>) {
+        let (v, rest) = number(s, 0);
+        match v {
+            Some(n) if n <= usize::MAX => (Some(n as usize), rest),
+            _ => (None, rest),
+        }
+    }
+
+    pub(crate) open spec fn field(s: Seq<u8>) -> (Option<(Seq<u8>, usize)>, Seq<u8>) {
+        let (value, rest) = length(s);
+        match value {
+            Some(n) if n / 8 <= rest.len() =>
+                (Some((rest.take(n as int / 8), n % 8)), rest.skip(n as int / 8)),
+            _ => (None, rest),
+        }
+    }
+
+    pub(crate) open spec fn less(a: Seq<u8>, b: Seq<u8>) -> bool {
+        exists|i: int| 0 <= i <= a.len() && i < b.len() && #[trigger] a.take(i) == b.take(i) &&
+            (i == a.len() || a[i] < b[i])
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures (ret, (*final(data))@) == number((*old(data))@, 0),
+))]
+#[inline]
+pub(crate) fn var(data: &mut &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant number((*old(data))@, 0) == number((*data)@, value as int),
+        decreases (*data)@.len(),
+    ))]
+    loop {
+        let (&byte, rest) = data.split_first()?;
+        #[cfg(verus_only)]
+        proof! {
+            reveal_with_fuel(number, 2);
+            assert((byte & 127u8) == byte % 128u8) by (bit_vector);
+        }
+        *data = rest;
+        value = value.checked_mul(128)?.checked_add(u64::from(byte & 127))?;
+        if byte < 128 {
+            return Some(value);
+        }
+        value = value.checked_add(1)?;
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures (ret, (*final(data))@) == length((*old(data))@),
+))]
+#[inline]
+pub(crate) fn len(data: &mut &[u8]) -> Option<usize> {
+    usize::try_from(var(data)?).ok()
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures field((*old(data))@) == (match ret {
+        Some((suffix, tag)) => Some((suffix@, tag)), None => None,
+    }, (*final(data))@),
+))]
+#[inline]
+pub(crate) fn suffix<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8], usize)> {
+    let value = len(data)?;
+    let (bytes, rest) = data.split_at_checked(value / 8)?;
+    *data = rest;
+    Some((bytes, value % 8))
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) enum KeyError {
+    Invalid,
+    Order,
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires forall|a: &[u8], b: &[u8]| #[trigger] before.requires((a, b)),
+        forall|a: &[u8], b: &[u8], v: bool| #[trigger] before.ensures((a, b), v) ==> v == less(a@, b@),
+    ensures ret is Err ==> final(key)@ == old(key)@,
+        ret is Ok ==> final(key)@ == old(key)@.take(prefix as int) + suffix@,
+        ret == if prefix > old(key)@.len() { Err(KeyError::Invalid) }
+            else if !less(old(key)@.skip(prefix as int), suffix@) { Err(KeyError::Order) }
+            else if prefix + suffix@.len() > 65536 { Err(KeyError::Invalid) }
+            else { Ok(()) },
+))]
+#[inline]
+pub(crate) fn ordered(
+    key: &mut Vec<u8>,
+    prefix: usize,
+    suffix: &[u8],
+    before: impl FnOnce(&[u8], &[u8]) -> bool,
+) -> Result<(), KeyError> {
+    let (_, tail) = key.split_at_checked(prefix).ok_or(KeyError::Invalid)?;
+    // Compare the tails before mutating the key: a duplicate could replace a live entry.
+    if !before(tail, suffix) {
+        return Err(KeyError::Order);
+    }
+    if !rebuild(key, prefix, suffix) {
+        return Err(KeyError::Invalid);
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) enum Reference {
+    Delete,
+    Direct,
+    Peeled,
+    Symbolic,
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret is Some <==> min + delta <= max,
+        ret is Some ==> ret->Some_0 == min + delta,
+))]
+#[inline]
+pub(crate) fn update(min: u64, max: u64, delta: u64) -> Option<u64> {
+    let index = min.checked_add(delta)?;
+    (index <= max).then_some(index)
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret is Some <==> tag <= 3,
+        ret is Some ==> match ret->Some_0 {
+            Reference::Delete => tag == 0,
+            Reference::Direct => tag == 1,
+            Reference::Peeled => tag == 2,
+            Reference::Symbolic => tag == 3,
+        },
+))]
+#[inline]
+pub(crate) fn reference(tag: usize) -> Option<Reference> {
+    Some(match tag {
+        0 => Reference::Delete,
+        1 => Reference::Direct,
+        2 => Reference::Peeled,
+        3 => Reference::Symbolic,
+        _ => return None,
+    })
+}
+
 #[cfg_attr(verus_only, verus_spec(ret =>
     requires child < *old(pos) ==> compare.requires(()),
     ensures
@@ -171,6 +328,24 @@ pub(super) fn descend<F: FnOnce() -> Ordering>(pos: &mut u64, child: u64, compar
         *pos = child;
     }
     Some(selected)
+}
+
+#[test]
+fn reference_delta_preserves_the_next_field_at_the_u64_limit() {
+    let mut bytes = [128, 254, 254, 254, 254, 254, 254, 254, 254, 127, 42];
+    let mut input = bytes.as_slice();
+    assert_eq!(var(&mut input), Some(u64::MAX));
+    assert_eq!(input, &[42]);
+    assert_eq!(update(0, u64::MAX, u64::MAX), Some(u64::MAX));
+    assert!(update(1, u64::MAX, u64::MAX).is_none());
+    bytes[9] = 255;
+    let mut input = bytes.as_slice();
+    assert_eq!(var(&mut input), None);
+    assert_eq!(input, &[42]);
+    bytes[0] = 129;
+    let mut input = bytes.as_slice();
+    assert_eq!(var(&mut input), None);
+    assert_eq!(input, &[42]);
 }
 
 #[test]

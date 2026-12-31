@@ -3,6 +3,7 @@
 #[path = "../../crates/fori/refs/src/table/decode/seek/block.rs"]
 mod block;
 mod restart_trailer;
+mod reference_header;
 use std::cmp::Ordering;
 use vstd::prelude::*;
 
