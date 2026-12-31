@@ -49,7 +49,11 @@ impl Strategy {
     }
 
     pub(super) fn specified(&self) -> bool {
-        self.name.is_some() || !self.options.is_empty()
+        self.name.is_some() || self.has_options()
+    }
+
+    pub(super) fn has_options(&self) -> bool {
+        !self.options.is_empty()
     }
 
     pub(super) fn configure(&self, mut settings: Options<'static>) -> Options<'static> {

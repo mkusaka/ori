@@ -1,4 +1,4 @@
-use super::{Journal, Ready, Replay, advance_head, message, record};
+use super::{Journal, Ready, Replay, advance_commit, message, record};
 use crate::{
     Context,
     commit::{self, Cleanup},
@@ -264,7 +264,7 @@ impl<H: HashKind> Resolution<H> {
         position: Position<'_, H>,
         head: Id<H>,
         tree: Id<H>,
-        squash: Option<(super::fold::Mode, &[u8])>,
+        squash: Option<(super::fold::Mode, &[u8], Id<H>)>,
     ) -> Result<Option<Id<H>>> {
         let mut raw = Vec::new();
         check_todo(ctx)?;
@@ -274,6 +274,8 @@ impl<H: HashKind> Resolution<H> {
             base.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec();
         let parent = base.parents().next();
         use super::fold::Mode;
+        let source = squash.map(|(_, _, id)| id);
+        let squash = squash.map(|(mode, text, _)| (mode, text));
         let (template, purpose) = if let Some((Mode::CombinedSquash, text)) = squash {
             (text.to_vec(), Purpose::Squash)
         } else if let Some((Mode::CombinedFixup, text)) = squash {
@@ -309,7 +311,7 @@ impl<H: HashKind> Resolution<H> {
         };
         let second = base.parents().nth(1);
         let edit = Self { tree, author, template, purpose, parent, second };
-        edit.commit(ctx, machine, Ready { tip: head, tree: base.tree }, position)
+        edit.commit(ctx, machine, Ready { tip: head, tree: base.tree }, position, source)
     }
     fn describe(
         self,
@@ -383,6 +385,7 @@ impl<H: HashKind> Resolution<H> {
         machine: &Replay<'_, H>,
         before: Ready<H>,
         position: Position<'_, H>,
+        fold_source: Option<Id<H>>,
     ) -> Result<Option<Id<H>>> {
         let old = if self.second.is_some() {
             Some(self.tree)
@@ -469,7 +472,7 @@ impl<H: HashKind> Resolution<H> {
             (Some(first), Some(other)) => &[first, other],
             _ => self.parent.as_slice(),
         };
-        let id = super::write_commit(ctx, machine, self.tree, parents, &self.author, &text)?;
+        let id = super::write_commit(ctx, machine, self.tree, parents, &self.author, &text, fold_source)?;
         let verb: &[u8] = match self.purpose {
             Purpose::Continue
             | Purpose::ContinueEdit
@@ -482,7 +485,7 @@ impl<H: HashKind> Resolution<H> {
             Purpose::Fixup => b" (fixup): ",
         };
         let log = [super::reflog_action().as_ref(), verb, title].concat();
-        advance_head(ctx, machine.refs, before.tip, id, &log)?;
+        advance_commit(ctx, machine, before.tip, id, &log)?;
         state::finish_resolution(ctx, machine.refs)?;
         if matches!(self.purpose, Purpose::ContinueFold | Purpose::CleanFold | Purpose::EditFold) {
             state::discard(ctx, "SQUASH_MSG")?;

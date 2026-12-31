@@ -19,8 +19,8 @@
 --reapply-cherry-picks --no-reapply-cherry-picks|control duplicate patch filtering
 --ignore-whitespace --whitespace=<mode>|set whitespace handling
 -C<n>|require matching context lines
---committer-date-is-author-date|copy the author timestamp
---ignore-date --reset-author-date|renew the author timestamp
+--committer-date-is-author-date --no-committer-date-is-author-date|copy the author timestamp
+--ignore-date --reset-author-date --no-ignore-date --no-reset-author-date|renew the author timestamp
 --signoff --no-signoff|control the sign-off trailer
 --trailer <text> --no-trailer|add or clear trailers
 --verify --no-verify|control the pre-rebase hook

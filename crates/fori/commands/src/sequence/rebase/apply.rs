@@ -431,7 +431,7 @@ fn publish<H: HashKind>(
     author: &[u8],
     text: &[u8],
 ) -> Result<Id<H>> {
-    let id = super::write_commit(ctx, machine, tree, &[parent], author, text)?;
+    let id = super::write_commit(ctx, machine, tree, &[parent], author, text, None)?;
     let log = pick_log(action, text);
     super::advance_head(ctx, machine.refs, parent, id, &log)?;
     Ok(id)

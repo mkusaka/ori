@@ -305,6 +305,7 @@ def check_retry(base, trace, kind):
         check_instruction_format(base/'instructions', kind)
         check_graph_exec(base/'graph-exec', kind)
         check_graph_updates(base/'graph-updates', kind)
+        check_graph_dates(base/'graph-dates', kind)
         check_signer_headers(base/'signer-headers', kind)
         check_verifier_peer(base/'verifier-peer', kind)
         check_verifier_paths(base/'verifier-paths', kind)
@@ -1444,6 +1445,58 @@ def check_signer_headers(base, kind):
             assert r.call(tool, [command, *valid])[0] == 0
             assert calls.read_bytes() == b'ok\n'*len(valid)
             calls.unlink()
+
+
+def check_graph_dates(base, kind):
+    import time
+    from scenarios.sequence import merge_spine
+    # A renewed date is wall-clock time. Check each producer independently, not same-second IDs.
+    for index, tool in enumerate(TOOLS):
+        for event in ('reset', 'both', 'continue'):
+            r = Repo(base/str(index)/event, TOOLS[0], kind)
+            r.env.update(GIT_AUTHOR_DATE='1600000000 -0730', GIT_COMMITTER_DATE='1600000200 +0130',
+                         GIT_AUTHOR_NAME='Original')
+            merge_spine(r)
+            r.env.update(GIT_SEQUENCE_EDITOR=':', GIT_COMMITTER_DATE='1700001000 +0200')
+            args = ['rebase', '-ir', '--reset-author-date', 'start']
+            if event != 'reset':
+                args.append('--committer-date-is-author-date')
+            if event == 'continue':
+                r.env['GIT_SEQUENCE_EDITOR'] = 'echo break >new && cat "$1" >>new && mv new "$1"; :'
+                assert r.call(TOOLS[0], args)[0] == 0
+                args = ['rebase', '--continue']
+            start = int(time.time())
+            code, _, err = r.call(tool, args)
+            end = int(time.time())
+            assert code == 0 and not (r.root/'.git/rebase-merge').exists(), err
+            for rev in ('HEAD', 'HEAD^', 'HEAD^2', 'HEAD^^2'):
+                author, committer, name = r.setup('log', '-1', '--format=%at %ct %an', rev).split()
+                assert start <= int(author) <= end and name == b'Original', (event, rev, author, name)
+                if event == 'reset':
+                    assert committer == b'1700001000', (event, rev, committer)
+                else:
+                    assert start <= int(committer) <= end and committer == author, (event, rev, author, committer)
+            r.setup('fsck', '--full', '--strict')
+
+    # Redirect the detached checkout at the first dated merge, not an earlier reset or pick.
+    r = Repo(base/'redirect', TOOLS[0], kind)
+    merge_spine(r)
+    old = r.setup('rev-parse', 'main')
+    editor = '''awk '/^merge/ && ++n==1 {print "break"} {print}' "$1" >new && mv new "$1"; :'''
+    r.env.update(GIT_SEQUENCE_EDITOR=editor, GIT_COMMITTER_DATE='1700001000 +0200', TEST_GIT=str(r.git))
+    assert r.call(TOOLS[0], ['rebase', '-ir', '--committer-date-is-author-date', 'start'])[0] == 0
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+test "$1" = preparing && grep -q ' HEAD$' || exit 0
+tail -1 .git/rebase-merge/done 2>/dev/null | grep -q '^merge -C ' || exit 0
+mkdir .git/fired 2>/dev/null || exit 0
+"$TEST_GIT" update-ref refs/heads/peer HEAD && "$TEST_GIT" symbolic-ref HEAD refs/heads/peer
+''').chmod(0o755)
+    code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+    assert code == 128 and (r.root/'.git/fired').exists(), err
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n' and r.setup('rev-parse', 'main') == old
+    assert r.setup('rev-parse', 'peer') == r.setup('rev-parse', 'start')
+    assert (r.root/'.git/rebase-merge/done').read_bytes().splitlines()[-1].startswith(b'merge -C ')
+    r.setup('fsck', '--full', '--strict')
 
 
 def check_graph_updates(base, kind):

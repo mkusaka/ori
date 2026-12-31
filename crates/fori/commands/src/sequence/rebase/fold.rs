@@ -1,6 +1,6 @@
 //! Autosquash changes replay order, not the graph being traversed. Keep
 //! the destination and all its amendments together in original order.
-use super::{Outcome, Pick, record};
+use super::{Outcome, Pick};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
@@ -367,5 +367,5 @@ pub(super) fn amend<H: HashKind>(
     }
     let parents: Vec<_> = base.parents().collect();
     let body = super::direct_text(ctx, &machine.opts, text)?;
-    Ok(record::encode(tree, &parents, author, actor, &body))
+    super::encode_commit(&machine.opts, tree, &parents, author, actor, &body, None)
 }

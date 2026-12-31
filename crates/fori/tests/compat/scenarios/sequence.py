@@ -4881,6 +4881,103 @@ def rebase_patch_threeway(r):
     assert (r.root / 'file').read_bytes() == b'A\nb\nc\nD\n'
 
 
+def dated_rebase(mode):
+    def run(r):
+        r.env.update(GIT_AUTHOR_DATE='1600000000 -0730', GIT_COMMITTER_DATE='1600000200 +0130',
+                     GIT_AUTHOR_NAME='Original')
+        linear = mode.startswith(('linear', 'fold', 'break'))
+        if linear:
+            divergence(r, False)
+            args = ['rebase', '-i', 'HEAD^' if mode.startswith('break') else 'topic']
+        else:
+            merge_spine(r)
+            args = ['rebase', '-i', '-r', 'start']
+        r.env.update(GIT_AUTHOR_DATE='1700000000 +0000', GIT_COMMITTER_DATE='1700001000 +0200',
+                     GIT_AUTHOR_NAME='New', GIT_SEQUENCE_EDITOR=':', GIT_EDITOR=':')
+        if mode not in ('sign', 'sign-env', 'break-sign', 'reset', 'ignore', 'trailer'):
+            args.append('--committer-date-is-author-date')
+        if mode in ('sign', 'sign-env', 'both', 'root', 'update', 'hook', 'last', 'strategy', 'fail', 'break-sign',
+                    'break-both', 'pause', 'stop', 'before', 'after'):
+            args.append('--signoff')
+        if mode in ('cancel', 'linear-no', 'again'):
+            args.append('--no-committer-date-is-author-date')
+        if mode == 'again':
+            args.append('--committer-date-is-author-date')
+        if mode in ('reset', 'linear-reset'):
+            args += ['--reset-author-date', '--no-ignore-date']
+        if mode == 'ignore':
+            args += ['--ignore-date', '--no-reset-author-date']
+        if mode == 'root':
+            r.setup('mktree', data=b'')
+            args[3] = '--root'
+        if mode == 'non':
+            args.remove('-i')
+        if mode == 'strategy':
+            args += ['-s', 'ort']
+        if mode == 'short':
+            r.setup('config', 'rebase.abbreviateCommands', 'true')
+        if mode == 'update':
+            args.append('--update-refs')
+        if mode == 'trailer':
+            args += ['--trailer', 'Test: value']
+        if mode == 'hook':
+            r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\necho edited >>"$1"\n').chmod(0o755)
+        if mode == 'last':
+            r.env.update(GIT_SEQUENCE_EDITOR='sed "/second/s/merge -C/merge -c/" "$1" >new && mv new "$1"; :',
+                         GIT_EDITOR='echo edited >>"$1"; :')
+        if mode == 'fail':
+            args += ['-x', 'test -f .git/called || { touch .git/called; exit 1; }']
+        if mode.startswith('fold'):
+            r.env['GIT_AUTHOR_DATE'] = '1650000000 +0330'
+            r.write('side', b'fold\n')
+            r.setup('add', 'side')
+            r.setup('commit', '-qm', 'fixup! main')
+            args.append('--autosquash')
+            verb = {'fold-edit': 'squash', 'fold-replace': 'fixup -C', 'fold-reword': 'fixup -c'}.get(mode)
+            if verb:
+                r.env['GIT_SEQUENCE_EDITOR'] = f'sed "s/^fixup /{verb} /" "$1" >new && mv new "$1"; :'
+        if mode.endswith('-env'):
+            for hook in ('prepare-commit-msg', 'post-commit'):
+                r.write('.git/hooks/'+hook, b'''#!/bin/sh
+echo "${0##*/} $GIT_AUTHOR_NAME $GIT_AUTHOR_DATE $GIT_COMMITTER_DATE" >>.git/calls
+''').chmod(0o755)
+        pauses = {'stop': 1, 'pause': 3, 'before': 9, 'after': 10, 'fold-pause': 1}
+        if mode in pauses:
+            n = pauses[mode]
+            r.env['GIT_SEQUENCE_EDITOR'] = f'''awk '{{print}} /^[a-z]/ && ++n=={n} {{print "break"}}' "$1" >new && mv new "$1"; :'''
+        if mode.startswith('break'):
+            r.env['GIT_SEQUENCE_EDITOR'] = 'echo break >new && cat "$1" >>new && mv new "$1"; :'
+        yield step(*args)
+        journal = r.root/'.git/rebase-merge'
+        if mode in pauses or mode.startswith('break') or mode == 'fail':
+            assert (journal/'cdate_is_adate').exists() == ('--committer-date-is-author-date' in args)
+            assert (journal/'signoff').exists() == ('--signoff' in args)
+            yield step('rebase', '--continue')
+        assert not journal.exists()
+        raw = r.setup('cat-file', 'commit', 'HEAD')
+        assert b'author Original <test@example.org> 1600000000 -0730\n' in raw
+        if mode.endswith('-env'):
+            calls = (r.root/'.git/calls').read_bytes().splitlines()
+            assert len(calls) == (2 if linear else 8)
+            assert calls[0] == b'prepare-commit-msg New 1700000000 +0000 1700001000 +0200'
+            if not linear:
+                assert calls[-1].startswith(b'post-commit Original @1600000000 -0730 ')
+        if mode not in ('sign', 'sign-env', 'break-sign', 'reset', 'ignore', 'trailer', 'cancel', 'linear-no'):
+            date = b'1650000000 +0330' if mode in ('fold-edit', 'fold-reword') else b'1600000000 -0730'
+            assert b'committer Test <test@example.org> '+date+b'\n' in raw
+        if '--signoff' in args:
+            trailer = b'Signed-off-by: Test <test@example.org>'
+            if linear:
+                assert trailer in raw
+            else:
+                assert trailer not in raw and trailer not in r.setup('cat-file', 'commit', 'HEAD^')
+                for side in ('HEAD^2', 'HEAD^^2'):
+                    assert r.setup('cat-file', 'commit', side).count(trailer) == 1
+        if mode == 'update':
+            assert r.setup('rev-parse', 'topic', 'other') == r.setup('rev-parse', 'HEAD^^2', 'HEAD^2')
+    return run
+
+
 def rebase_reset_dates(r):
     divergence(r, True)
     yield step('rebase', '--ignore-date', '--committer-date-is-author-date', 'topic')
@@ -7757,6 +7854,11 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-patch-threeway': rebase_patch_threeway,
          'sequence.rebase-patch-fix': rebase_patch_fix,
          'sequence.rebase-patch-context': rebase_patch_context,
+         **{'sequence.rebase-dated-'+m: dated_rebase(m) for m in (
+             'date', 'sign', 'both', 'root', 'update', 'non', 'short', 'hook', 'last', 'strategy', 'fail',
+             'pause', 'stop', 'before', 'after', 'trailer', 'cancel', 'again', 'reset', 'ignore', 'linear',
+             'linear-no', 'linear-reset', 'break', 'break-sign', 'break-both', 'fold', 'fold-pause',
+             'fold-edit', 'fold-replace', 'fold-reword', 'linear-env', 'sign-env')},
          'sequence.rebase-reset-dates': rebase_reset_dates,
          'sequence.rebase-empty-graph': rebase_empty_graph,
          **{'sequence.rebase-empty-graph-'+k: empty_graph_editor(k) for k in (

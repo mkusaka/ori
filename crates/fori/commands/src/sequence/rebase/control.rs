@@ -808,9 +808,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         );
         return Ok(ExitStatus::Failure);
     }
-    // Only a pending resolution replaces the tip used during planning.
-    // After an exec failure unchanged descendants still fast-forward.
-    request.force = tree != base || !request.trailers.is_empty();
+    // A clean stop permits fast-forwarding only when no saved option rewrites the commit.
+    request.force |= tree != base || !request.trailers.is_empty();
     let final_fixup = matches!(ids.as_slice(), [step] if step.mode == super::fold::Mode::Fixup);
     let edit_resolution =
         ids.first().is_some_and(|s| s.mode.edits_fold()) && !ids.iter().any(|s| s.mode == super::fold::Mode::Merge);
@@ -911,7 +910,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             return Ok(ExitStatus::Failure);
         };
         let position = super::continue_pick::Position { branch, onto, journal: &journal, completed };
-        let Some(new_tip) = resolution.commit(ctx, &machine, Ready { tip, tree }, position)? else {
+        let Some(new_tip) = resolution.commit(ctx, &machine, Ready { tip, tree }, position, None)? else {
             eprintln!("error: could not commit staged changes.");
             return Ok(ExitStatus::Failure);
         };

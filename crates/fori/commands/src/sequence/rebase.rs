@@ -209,7 +209,9 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
             b"--no-signoff" => signoff = false,
             b"--ignore-whitespace" => ignore_whitespace = true,
             b"--committer-date-is-author-date" => author_date = true,
+            b"--no-committer-date-is-author-date" => author_date = false,
             b"--reset-author-date" | b"--ignore-date" => ignore_date = true,
+            b"--no-reset-author-date" | b"--no-ignore-date" => ignore_date = false,
             b"--reapply-cherry-picks" => reapply = Some(true),
             b"--no-reapply-cherry-picks" => reapply = Some(false),
             b"--keep-empty" | b"--no-keep-empty" => {
@@ -550,6 +552,18 @@ fn identity(raw: &[u8]) -> Result<(&[u8], &[u8])> {
     let end = raw.iter().rposition(|b| *b == b'>').ok_or_else(|| Error::corrupt("invalid rebase identity"))?;
     raw.split_at_checked(end.saturating_add(1)).ok_or_else(|| Error::corrupt("invalid identity length"))
 }
+fn merge_hook<H: HashKind>(ctx: &mut Context<'_>, draft: Option<&Message>, body: &[u8]) -> Result<HookOutcome> {
+    let commit = Commit::<H>::parse(body)?;
+    let author = commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?;
+    let old = ctx.author_env.replace(crate::commit::author_environment(author)?);
+    let outcome = match draft {
+        Some(draft) => draft.prepare(ctx),
+        None => ctx.hook(Hook::PostCommit),
+    };
+    ctx.author_env = old;
+    outcome
+}
+
 fn reset_date(author: &[u8]) -> Result<Vec<u8>> {
     Ok([identity(author)?.0, b" ", fori_repo::parse_date("")?.as_bytes()].concat())
 }
@@ -561,21 +575,45 @@ fn write_commit<H: HashKind>(
     parents: &[Id<H>],
     author: &[u8],
     text: &[u8],
+    fold_source: Option<Id<H>>,
 ) -> Result<Id<H>> {
+    // An edited fold keeps the base author but Git dates its committer from the final row's author script.
+    let mut raw = Vec::new();
+    let date = if let Some(source) = fold_source.filter(|_| machine.opts.author_date && !machine.opts.ignore_date) {
+        machine.objects.read(&source, &mut raw)?;
+        let commit = Commit::<H>::parse(&raw)?;
+        Some(commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing fold author"))?)
+    } else {
+        None
+    };
+    let body = encode_commit(&machine.opts, tree, parents, author, &ctx.repo.config.committer()?, text, date)?;
+    machine.objects.write(ObjectKind::Commit, &body)
+}
+
+fn encode_commit<H: HashKind>(
+    opts: &Options,
+    tree: Id<H>,
+    parents: &[Id<H>],
+    author: &[u8],
+    committer: &[u8],
+    text: &[u8],
+    date_source: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let reset;
-    let author = if machine.opts.ignore_date {
+    let author = if opts.ignore_date {
         reset = reset_date(author)?;
         &reset
     } else {
         author
     };
-    if !machine.opts.author_date {
-        return record::write(ctx, machine.objects, tree, parents, author, text);
-    }
-    let committer = ctx.repo.config.committer()?;
-    let dated = [identity(&committer)?.0, identity(author)?.1].concat();
-    let body = record::encode(tree, parents, author, &dated, text);
-    machine.objects.write(ObjectKind::Commit, &body)
+    let dated;
+    let actor = if opts.author_date {
+        dated = [identity(committer)?.0, identity(date_source.unwrap_or(author))?.1].concat();
+        dated.as_slice()
+    } else {
+        committer
+    };
+    Ok(record::encode(tree, parents, author, actor, text))
 }
 
 // Hooks and conflict journals consume the raw draft. Only the commit body is cleaned.
@@ -730,7 +768,7 @@ fn prepare<H: HashKind>(
                 picks.push(Pick { source, mode, plan: step, commit: Outcome::FastForward });
                 continue;
             }
-            let body = record::encode(tree, &[tip, parent], author, committer()?, &step.text);
+            let body = encode_commit(&machine.opts, tree, &[tip, parent], author, committer()?, &step.text, None)?;
             tip = hash_object(ObjectKind::Commit, &body)?;
             picks.push(Pick { source, mode, plan: step, commit: Outcome::Commit(tip, body) });
             continue;
@@ -786,24 +824,10 @@ fn prepare<H: HashKind>(
             }
             Outcome::Drop
         } else {
-            let dated;
-            let reset;
-            let author = if request.ignore_date {
-                reset = reset_date(author)?;
-                &reset
-            } else {
-                author
-            };
-            let actor = if request.author_date {
-                dated = [identity(committer()?)?.0, identity(author)?.1].concat();
-                &dated
-            } else {
-                committer()?
-            };
             tree = step.merged.root;
             let parent = (!new_root).then_some(tip);
             let text = direct_text(ctx, &machine.opts, &step.text)?;
-            let body = record::encode(tree, parent.as_slice(), author, actor, &text);
+            let body = encode_commit(&machine.opts, tree, parent.as_slice(), author, committer()?, &text, None)?;
             tip = hash_object(ObjectKind::Commit, &body)?;
             Outcome::Commit(tip, body)
         };
@@ -1346,7 +1370,7 @@ fn start<H: HashKind>(
         }
     }
     drop(walk);
-    if request.merges && (request.autosquash || request.signoff || request.author_date) {
+    if request.merges && request.autosquash {
         return Err(Error::unsupported("combined rebase graph options"));
     }
     // An unchanged merge graph must not move a cousin's fork onto the upstream.
@@ -1957,6 +1981,18 @@ fn move_checkout<H: HashKind>(
     next: Id<H>,
     message: &[u8],
 ) -> Result<()> {
+    move_as(ctx, refs, (name, old), branch, next, message, None)
+}
+
+fn move_as<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    (name, old): (&[u8], Id<H>),
+    branch: Option<RefName<'_>>,
+    next: Id<H>,
+    message: &[u8],
+    dated: Option<(&fori_odb::ObjectStore<H>, &[u8])>,
+) -> Result<()> {
     let change = branch.map_or(Change::Set(next), Change::Symbolic);
     let target = branch.map_or(b"HEAD".as_slice(), RefName::as_bytes);
     let expected = if name == b"HEAD" {
@@ -1978,10 +2014,33 @@ fn move_checkout<H: HashKind>(
         Ok(())
     };
     check()?;
-    refs::publish_with(ctx, refs, &[edit], false, check)?;
+    if let Some((objects, actor)) = dated {
+        refs::publish_as_in(ctx, objects, refs, &[edit], actor, check)?;
+    } else {
+        refs::publish_with(ctx, refs, &[edit], false, check)?;
+    }
     check_checkout(refs, target, next).inspect_err(|_| {
         eprintln!("hint: Rebase updated HEAD to {next} (previously {old}); verify the checkout before continuing. Do not replay the commits.");
     })
+}
+
+// Git's commit subprocess dates both the commit and its HEAD log; direct picks only date the object.
+fn advance_commit<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    old: Id<H>,
+    next: Id<H>,
+    log: &[u8],
+) -> Result<()> {
+    if !machine.opts.author_date {
+        return advance_head(ctx, machine.refs, old, next, log);
+    }
+    let mut raw = Vec::new();
+    machine.objects.read(&next, &mut raw)?;
+    let commit = Commit::<H>::parse(&raw)?;
+    let actor =
+        commit.headers().find_map(|h| h.value(b"committer")).ok_or_else(|| Error::corrupt("missing committer"))?;
+    move_as(ctx, machine.refs, (b"HEAD", old), None, next, log, Some((machine.objects, actor)))
 }
 
 fn advance_head<H: HashKind>(
@@ -2035,7 +2094,7 @@ impl<H: HashKind> Chain<H> {
         let writes = self.picks.iter().any(|pick| match pick.commit {
             Outcome::Empty(_) => true,
             Outcome::Commit(..) => {
-                (pick.mode == fold::Mode::Merge && !request.strategy.specified())
+                (pick.mode == fold::Mode::Merge && !request.strategy.has_options())
                     || (prepare && !pick.mode.edits_fold())
             }
             _ => false,
@@ -2599,14 +2658,12 @@ impl<H: HashKind> Chain<H> {
                     if has_hook(ctx, "prepare-commit-msg")? {
                         let draft = Message::replay_checked(ctx, &pick.plan.text, prior)?;
                         wrote_draft = true;
-                        let commit = Commit::<H>::parse(body)?;
-                        let author = commit
-                            .headers()
-                            .find_map(|h| h.value(b"author"))
-                            .ok_or_else(|| Error::corrupt("missing author"))?;
-                        ctx.author_env = Some(crate::commit::author_environment(author)?);
-                        let outcome = draft.prepare(ctx)?;
-                        ctx.author_env = None;
+                        let outcome = if pick.mode == fold::Mode::Merge {
+                            merge_hook::<H>(ctx, Some(&draft), body)?
+                        } else {
+                            // Direct sequencer picks run hooks in the inherited environment.
+                            draft.prepare(ctx)?
+                        };
                         if outcome == HookOutcome::Veto {
                             eprintln!("error: 'prepare-commit-msg' hook failed");
                             if !matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
@@ -2629,6 +2686,7 @@ impl<H: HashKind> Chain<H> {
                         } else {
                             direct_text(ctx, &machine.opts, &raw)?
                         };
+                        let commit = Commit::<H>::parse(body)?;
                         if text != commit.message() {
                             body.truncate(body.len().saturating_sub(commit.message().len()));
                             body.extend_from_slice(&text);
@@ -2672,7 +2730,7 @@ impl<H: HashKind> Chain<H> {
                     at,
                     head,
                     visible,
-                    squash.map(|text| (pick.mode, text)),
+                    squash.map(|text| (pick.mode, text, pick.source)),
                 )?;
                 if let Some(new) = edited {
                     refresh_draft = true;
@@ -2813,7 +2871,7 @@ impl<H: HashKind> Chain<H> {
                 }
                 return Ok(ExitStatus::Failure);
             }
-            let strategy_merge = pick.mode == fold::Mode::Merge && request.strategy.specified();
+            let strategy_merge = pick.mode == fold::Mode::Merge && request.strategy.has_options();
             if strategy_merge {
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
                 state::operation_head(ctx, refs, b"ORIG_HEAD", Some(head))?;
@@ -2862,7 +2920,7 @@ impl<H: HashKind> Chain<H> {
                 message::subject(&pick.plan.text)
             };
             if pick.mode == fold::Mode::Merge
-                && let Outcome::Commit(id, _) = pick.commit
+                && let Outcome::Commit(id, ref body) = pick.commit
             {
                 let log = if strategy_merge {
                     let mut output = Vec::new();
@@ -2889,9 +2947,9 @@ impl<H: HashKind> Chain<H> {
                     }
                     [request.action, b" (merge): ", title].concat()
                 };
-                advance_head(ctx, refs, head, id, &log)?;
+                advance_commit(ctx, machine, head, id, &log)?;
                 if request.commit_hook {
-                    ctx.hook(Hook::PostCommit)?;
+                    merge_hook::<H>(ctx, None, body)?;
                     check_checkout(refs, b"HEAD", id)?;
                 }
                 state::finish_merge(ctx, refs)?;
