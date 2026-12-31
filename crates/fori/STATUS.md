@@ -80,6 +80,8 @@ The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet
 
 ## Command safety checks
 
+The [SHA-256 reftable Git self-comparison at `dae8bdba`](https://github.com/mkusaka/ori/actions/runs/52868991712/job/163669351224) differed in one of 8,258 scenarios. In `ordinary.advice-color-default-config`, `mv` left the cached change time current on only one side. Git 2.98.0 locally kept the old value within a second and refreshed it across the boundary. This was a fixture timing difference, not a native result.
+
 The [Linux ARM overlap job at `dae8bdba`](https://github.com/mkusaka/ori/actions/runs/52868991712/job/163679887748) passed 387 pairs, 248 path checkpoints, 113 transport interruptions and 1,360 reference orders. Its 38 checkpoint logs included 80 Git and 92 native pairs for implicit helper selection, 46 and 56 for one exact mapping, and 30 and 36 for explicit selection from a set. The five folded-name checks were skipped because the names were distinct. Separately, 13,140 read commands on 2,190 damaged repositories produced no crashes or hangs and 356 exit-class differences.
 
 The [Linux ARM overlap job at `3620bcea`](https://github.com/mkusaka/ori/actions/runs/52858892703/job/163645735439) passed 387 writer pairs, 248 path checkpoints and 24 failed push previews. The five helper clone selection logs covered 154 Git and 176 native pairs. These checks did not exercise the later exact-mapping schedules.

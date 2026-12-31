@@ -279,7 +279,7 @@ agree. Use the embedded job name, never the archive member number. Example:
 python3 crates/fori/ci/arm_handoffs.py transfer DIRECTORY --require-hosted
 ```
 
-For ordinary `hour`, `hour-macos` and `transfer` panels, `--require-hosted`
+For ordinary and supplemental hour panels and `transfer`, `--require-hosted`
 requires the producer and each measured job to have a runner assignment in
 GitHub Actions group 0 and exactly the expected label (`ubuntu-24.04-arm`
 or `macos-26`). A queued job's requested label alone does not establish
@@ -299,7 +299,26 @@ cross-platform join. Do not use a pilot as a release timing result.
 `transfer` checks the three transfer profiles. `hour` checks ten Linux ARM
 hour samples. Run `hour-macos` separately on the same directory for the ten
 Mac samples. Each panel requires its own producer, client path, digest and
-restore logs. A missing panel cannot inherit the other's result. `upkeep` expects the shared hosted build
+restore logs. A missing panel cannot inherit the other's result.
+
+For a `fori-ci/bench-groups-hour-*` supplement, run both checks on that
+run's directory, not the ordinary hour directory:
+
+```sh
+python3 crates/fori/ci/arm_handoffs.py groups-hour DIRECTORY --require-hosted
+python3 crates/fori/ci/arm_handoffs.py groups-hour-macos DIRECTORY --require-hosted
+```
+
+Each OS needs five replicas of both `hour-worktrees` and `hour-upkeep`
+with the small fixture and 20 pairs. Check the job prefix through fixture
+size; the runner may truncate the operation list. An extra sample job on
+that OS is an error even if it uploaded nothing. All hour panels require
+successful packaging before publication and download, restore, binding and
+publication in order. Expect `receipts=10/10` and `handoffs=10/10` for
+each OS. This does not check trial validity or speed. Use the [benchmark
+summary](../bench/README.md) for those; never pool the two schedules.
+
+`upkeep` expects the shared hosted build
 with both Linux variables unset: two uploads from `bench-tools`, ten timing
 samples, four random and four storage archives on ARM, and the independent
 Mac random job on the default label. Do not apply that inventory to configured

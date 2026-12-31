@@ -1,6 +1,7 @@
 """Advice colours belong to stderr, not the main diagnostic or the pager."""
 import os
 
+from state import index
 from . import step
 
 
@@ -71,6 +72,8 @@ def default_config(r):
     r.setup('commit', '-qm', 'base')
     yield step('-c', 'color.ui=bad', 'mv', 'file', 'dest')
     assert (r.root / 'dest').read_bytes() == b'base\n'
+    cached = index((r.root / '.git/index').read_bytes(), r.root, r.algo)
+    assert cached[0]['path'] == b'dest' and cached[0]['stat'][:2] == ('match', 'match'), cached[0]
     yield step('-c', 'color.ui=bad', 'rm', '-f', 'dest')
     assert not (r.root / 'dest').exists() and not r.setup('ls-files')
 

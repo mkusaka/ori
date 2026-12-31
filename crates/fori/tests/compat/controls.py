@@ -52,6 +52,12 @@ elif change == 'table-log':
 elif change == 'reflog':
     log = Path('.git/logs/HEAD')
     log.write_bytes(b''.join(log.read_bytes().splitlines(True)[:-1]))
+elif change in ('rename-ctime', 'rename-mtime') and 'mv' in args:
+    index = Path('.git/index')
+    body = bytearray(index.read_bytes()[:-20])
+    # Change only one nanosecond in the first entry, with a valid checksum.
+    body[19 if change == 'rename-ctime' else 27] ^= 1
+    index.write_bytes(body + hashlib.sha1(body).digest())
 elif change == 'stat':
     index = Path('.git/index')
     body = index.read_bytes()[:-20]
@@ -218,8 +224,21 @@ def result_controls(git):
     import json
     import zipfile
     from results import load, review
-    from run import Repo, files_only_gap
+    from run import Repo, files_only_gap, rename_command, wait_for_rename
     from scenarios import step
+
+    assert rename_command(('mv', 'a', 'b'))
+    assert rename_command(('-C', 'dir', '-c', 'color.ui=bad', 'mv', 'a', 'b'))
+    assert not rename_command(('commit', '-m', 'mv'))
+    assert not rename_command(('-C', 'mv', 'status'))
+    # The second side alone can still be in the source entry's ctime second.
+    old = dict(cached=(6, 9, 5), disk=(6, 9, 5))
+    fresh = dict(cached=(7, 1, 5), disk=(7, 1, 5))
+    with patch('run.time.time_ns', return_value=7_750_000_000), patch('run.time.sleep') as sleep:
+        wait_for_rename([old, dict(fresh, disk=(7, 1, 4))])
+        sleep.assert_not_called()
+        wait_for_rename([old, fresh])
+        sleep.assert_called_once_with(0.26)
 
     def broken(repo):
         yield step('version')
@@ -326,9 +345,14 @@ def main():
     git = parser.parse_args().upstream
     harness_controls(git)
     result_controls(git)
+    return mutation_controls(git)
+
+
+def mutation_controls(git):
     failed = False
     for change, wanted in [('stdout','stdout'),('exit','exit'),('reflog','logs/HEAD'),
                            ('table-log','reftable/'),('stat','stat'),('hook','events'),('lock','index.lock'),
+                           ('rename-ctime',"'stat'[0]"), ('rename-mtime',"'stat'[1]"),
                            ('zero-size','metadata'),
                            ('missing-smudge','metadata'),
                            ('object','objects'),('mode','repo/a'),('unsupported-dirty','index.lock'),
@@ -347,6 +371,8 @@ def main():
             wrapper.chmod(0o755)
             scenario = {'mode':'status.empty','hook':'hook.pre-commit','hook-env':'hook.pre-commit',
                         'object':'add.seed','stat':'add.seed','child':'hook.pre-commit',
+                        'rename-ctime':'ordinary.advice-color-default-config',
+                        'rename-mtime':'ordinary.advice-color-default-config',
                         'zero-size':'ordinary.batch-options',
                         'missing-smudge':'nested.move-parent',
                         'diagnostic':'cat-file.unknown','quiet':'cat-file.unknown',

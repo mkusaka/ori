@@ -3,7 +3,10 @@ from contextlib import redirect_stdout
 import hashlib
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 import warnings
@@ -32,7 +35,7 @@ class Handoffs(unittest.TestCase):
         bundles = {client: self.artifact(client)}
         if panel == 'upkeep':
             bundles['upkeep-release-ARM64'] = self.artifact('upkeep-release-ARM64')
-        self.line = LINE.replace('unknown-linux-gnu', 'apple-darwin') if panel == 'hour-macos' else LINE
+        self.line = LINE.replace('unknown-linux-gnu', 'apple-darwin') if panel.endswith('-macos') else LINE
         client_digest = hashlib.sha256((self.line + '\n').encode()).hexdigest()
         self.record(producer, [self.line] + [line for _, _, lines in bundles.values() for line in lines])
         for name, (source, result) in trials.items():
@@ -43,7 +46,7 @@ class Handoffs(unittest.TestCase):
                           'SHA256 digest of downloaded artifact is ' + digest]
                 if source == client:
                     events.extend(['  FORI_CLIENT_DIGEST: ' + client_digest, self.line])
-            if panel in ('hour', 'hour-macos'):
+            if panel not in ('upkeep', 'transfer'):
                 name += ' more arguments...'
             timing = panel != 'transfer' and source == client
             self.record(name, events + self.artifact(result, timing, change)[2])
@@ -74,6 +77,12 @@ class Handoffs(unittest.TestCase):
     def record(self, name, events):
         number = len(self.jobs) + 1
         self.jobs.append(job(number, name))
+        if self.panel not in ('transfer', 'upkeep'):
+            phases = (['Run bash crates/fori/ci/compat_clients.sh pack-bench'] if number == 1 else
+                      ['Run actions/download-artifact@v8', 'Run bash crates/fori/ci/compat_clients.sh restore-bench',
+                       'Bind returned samples to the restored client'])
+            self.jobs[-1]['steps'] = [dict(name=phase, conclusion='success')
+                                      for phase in [*phases, 'Run actions/upload-artifact@v7']]
         text = log(name, 1, 5, source='\n2026-01-01T10:00:02.1234567Z '.join(events))
         (self.root / f'{number}.log').write_text(text)
 
@@ -85,9 +94,9 @@ class Handoffs(unittest.TestCase):
         return status, output.getvalue()
 
     def test_placement_checks_only_the_selected_producer_and_consumers(self):
-        for panel in ('hour', 'hour-macos', 'transfer'):
+        for panel in ('hour', 'hour-macos', 'groups-hour', 'groups-hour-macos', 'transfer'):
             self.build(panel)
-            label = 'macos-26' if panel == 'hour-macos' else 'ubuntu-24.04-arm'
+            label = 'macos-26' if panel.endswith('-macos') else 'ubuntu-24.04-arm'
             for row in self.jobs:
                 row.update(labels=[label], runner_group_name='GitHub Actions', runner_group_id=0)
             self.jobs.append(job(99, 'plan') | dict(labels=['pool'], runner_group_name='Default', runner_group_id=1))
@@ -105,6 +114,95 @@ class Handoffs(unittest.TestCase):
                         self.assertEqual(status, 1, text)
                         self.assertIn(f"job={original['id']} required label={label} hosted=False", text)
                 self.jobs[index] = original
+
+    def test_hour_reader_matches_the_branch_matrix_before_job_name_truncation(self):
+        planner = Path(__file__).resolve().parents[1] / 'bench/shards.py'
+        for panel in ('hour', 'groups-hour'):
+            env = dict(os.environ, GITHUB_REF_NAME=f'fori-ci/bench-{panel}-1')
+            output = subprocess.check_output([sys.executable, '-B', planner, 'bench', '--runners'],
+                                             env=env, text=True)
+            rows = dict(line.split('=', 1) for line in output.splitlines())
+            for system, suffix, sample in [('linux', '', 'sample'), ('macos', '-macos', 'sample-macos')]:
+                expected = {}
+                for replica in json.loads(rows[system]):
+                    for shard in json.loads(rows['shards']):
+                        self.assertEqual((shard['hour'], shard['algo'], shard['refs']), (True, 'sha1', 'files'))
+                        args = [*replica.values(), *shard.values()]
+                        prefix = ', '.join(map(str, args[:5]))
+                        key = f'{sample} ({prefix},'
+                        self.assertLess(len(key), 90)
+                        expected[key] = f"raw-{replica['os']}-{replica['job']}-{shard['id']}"
+                _, _, trials = plan(panel + suffix)
+                self.assertEqual(expected, {key: result for key, (_, result) in trials.items()})
+
+    def test_supplement_checks_both_small_shards_without_borrowing_ordinary_samples(self):
+        for panel, os, sample, producer, client in [
+                ('groups-hour', 'ubuntu-24.04-arm', 'sample', 'linux-tools', 'bench-client-Linux-ARM64'),
+                ('groups-hour-macos', 'macos-26', 'sample-macos', 'macos-tools', 'bench-client-macOS-ARM64')]:
+            self.build(panel)
+            expected = {(f'{sample} ({os}, {replica}, 20, hour-{shard}, small, more arguments...',
+                         f'raw-{os}-{replica}-hour-{shard}')
+                        for replica in range(1, 6) for shard in ('worktrees', 'upkeep')}
+            actual = [(j['name'], a['name']) for j, a in zip(self.jobs, self.items, strict=True)]
+            self.assertEqual(actual[0], (producer, client))
+            self.assertEqual(set(actual[1:]), expected)
+            status, text = self.run_check()
+            self.assertEqual(status, 0, text)
+            self.assertIn('receipts=10/10', text)
+            self.assertIn('logged=10/10 archives=10/10 handoffs=10/10', text)
+            self.panel = panel.removeprefix('groups-')
+            with self.assertRaisesRegex(ValueError, 'unplanned results'):
+                self.run_check()
+            self.panel = panel
+            self.artifact(f'raw-{os}-1-hour-go')
+            with self.assertRaisesRegex(ValueError, 'unplanned results'):
+                self.run_check()
+            self.items.pop()
+            self.items.pop()
+            status, text = self.run_check()
+            self.assertEqual(status, 1)
+            self.assertIn('archives=9/10 handoffs=9/10', text)
+
+    def test_supplement_rejects_an_unpublished_extra_job_and_wrong_fixture(self):
+        self.build('groups-hour')
+        name = self.jobs[1]['name']
+        for old, new in [('small', 'go'), ('20,', '10,'), ('1,', '6,'), ('worktrees', 'linux')]:
+            with self.subTest(field=old):
+                self.jobs.append(job(100, name.replace(old, new)))
+                with self.assertRaisesRegex(ValueError, 'unexpected sample job'):
+                    self.run_check()
+                self.jobs.pop()
+        self.jobs.append(job(100, 'sample-macos (macos-26, 1, 20, hour-worktrees, small, ...'))
+        self.assertEqual(self.run_check()[0], 0)
+
+    def test_supplement_requires_real_runner_ids_even_with_complete_receipts(self):
+        self.build('groups-hour-macos')
+        for row, expected in [(self.jobs[0], 0), (self.jobs[1], 9), (self.jobs[-1], 9)]:
+            original = row['runner_id']
+            for value in (True, -1, '9', 0, None):
+                row['runner_id'] = value
+                status, text = self.run_check()
+                self.assertEqual(status, 1)
+                self.assertIn(f'logged=10/10 archives=10/10 handoffs={expected}/10', text)
+            row['runner_id'] = original
+
+    def test_hour_publication_cannot_replace_restore_or_binding(self):
+        for panel in ('hour', 'groups-hour-macos'):
+            self.build(panel)
+            for row, count in [(self.jobs[0], 0), (self.jobs[-1], 9)]:
+                original = row['steps']
+                changes = [original[::-1], original * 2]
+                for i, phase in enumerate(original):
+                    changes.append(original[:i] + original[i+1:])
+                    for result in ('failure', 'skipped'):
+                        changes.append(original[:i] + [phase | dict(conclusion=result)] + original[i+1:])
+                for changed in changes:
+                    row['steps'] = changed
+                    status, text = self.run_check()
+                    self.assertEqual(status, 1)
+                    self.assertIn('incomplete hour handoff steps', text)
+                    self.assertIn(f'logged=10/10 archives=10/10 handoffs={count}/10', text)
+                row['steps'] = original
 
     def test_pool_receipts_prove_handoffs_not_hosted_placement(self):
         self.build('hour')

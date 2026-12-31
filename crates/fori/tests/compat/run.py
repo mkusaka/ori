@@ -85,6 +85,10 @@ class Repo:
         return child.returncode,out,err
 
     def setup(self, *args, data=b''):
+        if rename_command(args):
+            entries = []
+            self.state(timestamps=entries)
+            wait_for_rename(entries)
         code, out, err = self.call(self.git, args, data)
         if code:
             raise RuntimeError((args, code, out, err))
@@ -96,10 +100,11 @@ class Repo:
         path.write_bytes(data)
         return path
 
-    def state(self, raw=False, *, table_sizes=None):
+    def state(self, raw=False, *, table_sizes=None, timestamps=None):
         # Trace requests concern the client, not the Git subprocesses observing it.
         env = {k: v for k, v in self.env.items() if not k.startswith('GIT_TRACE')}
-        return snapshot(self.git, self.base, env, self.algo, raw, self.held, table_sizes=table_sizes)
+        return snapshot(self.git, self.base, env, self.algo, raw, self.held, table_sizes=table_sizes,
+                        timestamps=timestamps)
 
     def normalize(self, value):
         return tuple(v.replace(os.fsencode(self.base), b'<ROOT>') if isinstance(v,bytes) else v for v in value)
@@ -195,8 +200,10 @@ def compare(base, git, candidate, kind, scenario, row=None):
     return result,detail
 
 
-def paired_states(repos, row, number, phase):
+def paired_states(repos, row, number, phase, *, timestamps=None):
     if number != 1 or row.get('scenario') != 'submodule.recursive-names' or not row['kind'].endswith('-reftable'):
+        if timestamps is not None:
+            return [r.state(timestamps=timestamps) for r in repos]
         return [r.state() for r in repos]
     # Capture the same bytes the comparison used, before fixture cleanup.
     states = []
@@ -235,6 +242,24 @@ def progress_refusal(name, number, repos, args, a, b, before, candidate):
             and repos[1].state(raw=True) == before)
 
 
+def rename_command(args):
+    # Include global options (-C, -c, --no-advice), not a commit message or path named mv.
+    if 'mv' not in args:
+        return False
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        i += 2 if args[i] in ('-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env') else 1
+    return i < len(args) and args[i] == 'mv'
+
+
+def wait_for_rename(entries):
+    # Git can reuse a clean entry if rename stays in its cached ctime second.
+    # Let both clients leave that second without changing the fixture or the comparison.
+    second, fraction = divmod(time.time_ns(), 10**9)
+    if any(e['cached'][0] == second and e['cached'][2] == e['disk'][2] for e in entries):
+        time.sleep(1.01 - fraction / 10**9)
+
+
 def run_steps(base, repos, candidate, scenario, row):
     left,right = repos
     git = left.git
@@ -243,7 +268,8 @@ def run_steps(base, repos, candidate, scenario, row):
     allowed = {}
     for number in range(1,10000):
         steps = [next(stream,None) for stream in streams]
-        initial = paired_states(repos, row, number, 'before')
+        timestamps = [] if steps[0] and rename_command(steps[0][0]) else None
+        initial = paired_states(repos, row, number, 'before', timestamps=timestamps)
         allow_error_temps(*initial,allowed)
         before = difference(*initial,'fixture')
         if before:
@@ -262,6 +288,8 @@ def run_steps(base, repos, candidate, scenario, row):
         args,data = steps[0]
         label = f'{number} {args}'
         original = right.state(raw=True)
+        if timestamps:
+            wait_for_rename(timestamps)
         outputs = [r.call(t, s[0], data) for r,t,s in zip(repos,(git,candidate),steps)]
         row['steps'] = number
         for side, output in zip(('upstream','candidate'),outputs):

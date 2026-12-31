@@ -275,7 +275,7 @@ def references(git, root, env):
     return refs
 
 
-def snapshot(git, base, env, algo, raw=False, held=None, *, table_sizes=None):
+def snapshot(git, base, env, algo, raw=False, held=None, *, table_sizes=None, timestamps=None):
     root = base / 'repo'
     storage = object_path(algo)
     suffix = hashlib.new(algo).digest_size*2-2
@@ -360,7 +360,7 @@ def snapshot(git, base, env, algo, raw=False, held=None, *, table_sizes=None):
                     tree = path.parent.parent
                 elif path.parent.parent.name == 'modules':
                     tree = root / path.parent.name
-                data = index(data, tree, algo)
+                data = index(data, tree, algo, timestamps=timestamps)
             elif not rel.endswith('.ref'):
                 data = data.replace(os.fsencode(base), b'<ROOT>')
         result[rel] = mode, data

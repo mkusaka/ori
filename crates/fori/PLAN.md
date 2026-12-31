@@ -2,6 +2,8 @@
 
 [DESIGN.md](DESIGN.md#goal-fixed) sets the goal. [STATUS.md](STATUS.md) separates measurements from later changes.
 
+Recheck `ordinary.advice-color-default-config` in both SHA-256 reftable comparisons. Require both steps, matching cached change and modification times after `mv`, and clean final checks. The `rename-ctime` and `rename-mtime` controls must detect a one-nanosecond error even within a single second.
+
 Recheck `submodule.status-index-flags` against Git and against the candidate on both reftable hashes. Require all eight steps and both strict fscks, not just a matching checkout. Check the other registered child scenarios for changed URLs or physical table layouts.
 
 Compare `restore.patch-zero-exec` against Git itself with a fixed original modification time. Require the empty executable and refreshed index timestamps. Recheck `revision.empty-head-log` after expiry and `sequence.guard-checkout-auto-directory` after the checkout refusal. Require exit 128, the same recovery refs and objects, staged deletion, worktree and cached tree. Report wording separately.

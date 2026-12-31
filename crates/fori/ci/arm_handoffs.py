@@ -16,6 +16,10 @@ from client_receipt import check_candidates, client_digest, read_receipt
 CLI = 'target/aarch64-unknown-linux-gnu/release/fori'
 MAC_CLI = 'target/aarch64-apple-darwin/release/fori'
 RELEASE = 'upkeep-release-ARM64'
+# (shard suffix, fixture size) precede the potentially truncated operation list.
+HOUR = (('go', 'go'), ('linux', 'linux'))
+GROUPS = (('worktrees', 'small'), ('upkeep', 'small'))
+PANELS = {'hour': HOUR, 'hour-macos': HOUR, 'groups-hour': GROUPS, 'groups-hour-macos': GROUPS}
 UPKEEP_PAIRS = {
     f'storage and random (ubuntu-24.04-arm, {kind}, {start})':
         (f'storage ({kind})', f'random (ubuntu-24.04-arm, {start})')
@@ -29,15 +33,15 @@ def plan(panel):
         return 'profile-tools', client, {
             f'transfer ({size})': (client, f'transfer-profile-{size}')
             for size in ('small', 'go-200', 'go')}
-    if panel in ('hour', 'hour-macos'):
-        mac = panel == 'hour-macos'
+    if panel in PANELS:
+        mac = panel.endswith('-macos')
         system = 'macos-26' if mac else 'ubuntu-24.04-arm'
         client = 'bench-client-macOS-ARM64' if mac else 'bench-client-Linux-ARM64'
         sample = 'sample-macos' if mac else 'sample'
         return ('macos-tools' if mac else 'linux-tools'), client, {
-            f'{sample} ({system}, {i}, 20, hour-{fixture},':
-                (client, f'raw-{system}-{i}-hour-{fixture}')
-            for fixture in ('go', 'linux') for i in range(1, 6)}
+            f'{sample} ({system}, {i}, 20, hour-{shard}, {size},':
+                (client, f'raw-{system}-{i}-hour-{shard}')
+            for shard, size in PANELS[panel] for i in range(1, 6)}
     if panel != 'upkeep':
         raise ValueError('unknown panel')
     client = 'upkeep-client-Linux-ARM64'
@@ -86,6 +90,22 @@ def evidence(stream, run, head):
     return name, events, bool(end and bound and not errors)
 
 
+def hour_steps(job):
+    # Upload and binding can run even after the measurement failed.
+    pack = 'Run bash crates/fori/ci/compat_clients.sh pack-bench'
+    restore = 'Run bash crates/fori/ci/compat_clients.sh restore-bench'
+    bind = 'Bind returned samples to the restored client'
+    download, upload = 'Run actions/download-artifact', 'Run actions/upload-artifact'
+    expected = ([pack, upload] if job['name'] in ('linux-tools', 'macos-tools') else
+                [download, restore, bind, upload])
+    phases = []
+    for step in job['steps']:
+        name = step['name'].split('@', 1)[0] if step['name'].startswith('Run actions/') else step['name']
+        if name in (pack, restore, bind, download, upload):
+            phases.append((name, step['conclusion']))
+    return phases == [(name, 'success') for name in expected]
+
+
 def job_logs(root, run, head, jobs, panel, selected, *, require_hosted=False):
     # A newer log archive can contain jobs missing from an earlier API snapshot.
     saved = {}
@@ -100,8 +120,11 @@ def job_logs(root, run, head, jobs, panel, selected, *, require_hosted=False):
     logs = {}
     for name in jobs.keys() | saved.keys():
         key = name
-        if panel in ('hour', 'hour-macos') and name.startswith(('sample (', 'sample-macos (')):
-            key = ','.join(name.split(',', 4)[:4]) + ','
+        if panel in PANELS and name.startswith('sample-macos (' if panel.endswith('-macos') else 'sample ('):
+            fields = name.split(',', 5)
+            key = ','.join(fields[:5]) + ','
+            if len(fields) != 6 or key not in selected:
+                raise ValueError(f'unexpected sample job: {name}')
         if key not in selected:
             if panel == 'upkeep' and name.startswith(('storage and random (', 'storage (', 'random (')):
                 raise ValueError(f'unexpected functional job: {name}')
@@ -125,9 +148,13 @@ def job_logs(root, run, head, jobs, panel, selected, *, require_hosted=False):
                 raise ValueError(f'conflicting log evidence: {name}')
         if events is None:
             raise ValueError(f'excess handoff markers: {name}')
-        assigned = job and job['status'] == 'completed' and job['conclusion'] == 'success' and job.get('runner_id')
+        assigned = (job and job['status'] == 'completed' and job['conclusion'] == 'success'
+                    and type(job.get('runner_id')) is int and job['runner_id'] > 0)
+        if assigned and panel in PANELS and not hour_steps(job):
+            print(f'{key} job={number} incomplete hour handoff steps')
+            assigned = False
         if require_hosted and assigned:
-            label = 'macos-26' if panel == 'hour-macos' else 'ubuntu-24.04-arm'
+            label = 'macos-26' if panel.endswith('-macos') else 'ubuntu-24.04-arm'
             hosted = (job.get('labels') == [label] and job.get('runner_group_name') == 'GitHub Actions'
                       and type(job.get('runner_group_id')) is int and job['runner_group_id'] == 0)
             print(f'{key} job={number} required label={label} hosted={hosted}')
@@ -164,10 +191,12 @@ def check(root, panel, *, require_hosted=False):
     run, head, jobs = original_jobs(root)
     items = manifest(root / 'artifacts.json', run, head)
     producer, client, trials = plan(panel)
-    cli = MAC_CLI if panel == 'hour-macos' else CLI
-    prefixes = {'hour': ('raw-ubuntu-24.04-arm-',), 'hour-macos': ('raw-macos-26-',), 'transfer': ('transfer-profile-',),
-                'upkeep': ('sample-', 'random-', 'storage-')}
-    extra = {x for x in items if x.startswith(prefixes[panel])} - {target for _, target in trials.values()}
+    cli = MAC_CLI if panel.endswith('-macos') else CLI
+    if panel in PANELS:
+        prefixes = ('raw-macos-26-' if panel.endswith('-macos') else 'raw-ubuntu-24.04-arm-',)
+    else:
+        prefixes = ('transfer-profile-',) if panel == 'transfer' else ('sample-', 'random-', 'storage-')
+    extra = {x for x in items if x.startswith(prefixes)} - {target for _, target in trials.values()}
     if extra:
         raise ValueError(f'unplanned results: {sorted(extra)}')
     print(f'run={run} head={head} panel={panel}')
@@ -244,7 +273,7 @@ def check(root, panel, *, require_hosted=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('panel', choices=['hour', 'hour-macos', 'transfer', 'upkeep'])
+    parser.add_argument('panel', choices=[*PANELS, 'transfer', 'upkeep'])
     parser.add_argument('directory', type=Path)
     parser.add_argument('--require-hosted', action='store_true',
                         help='require hosted placement for the hour or transfer producer and all consumers')
