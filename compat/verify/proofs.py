@@ -2233,6 +2233,9 @@ PROOFS = [
         ("next_level", GRAPH_DATES, "parent.saturating_add(1).min(MAX_LEVEL)", "parent.min(MAX_LEVEL)", "postcondition not satisfied"),
         ("resume", GRAPH_DATES, "*remaining = next..edges.end;", "*remaining = edges.start..edges.end;", "postcondition not satisfied"),
         ("generations", "compat/verify/graph_path.rs", "while root < rows.len()", "while root < rows.len() && root != 1", "postcondition not satisfied"),
+        ("merge", GRAPH_DATES, "saved.level.max(parent.level)", "parent.level", "postcondition not satisfied"),
+        ("next_date", GRAPH_DATES, "Some(stamp.max(parent.checked_add(1)?))", "parent.checked_add(1)", "postcondition not satisfied"),
+        ("traverse", "compat/verify/graph_path.rs", "dates::next_date(stamps[current],maximum.date)", "dates::next_date(stamps[root],maximum.date)", "precondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

@@ -3934,10 +3934,33 @@ suspend, completion and resume operations imported by `fori_graph_dates.rs`.
 
 This assumes matching row, timestamp and range counts, in-bounds ranges,
 readable dense base generations and initial levels of zero or completed
-30-bit values. There is no acyclicity premise. The proof does not verify
-`Plan::generations` itself, its partial state on error, allocation, I/O,
-or the exact final date recurrence across an entire graph. Controls omit
-level advancement, replay a merge prefix and stop the root loop early.
+30-bit values. There is no acyclicity premise. Controls omit level
+advancement, replay a merge prefix and stop the root loop early.
+
+### F184–F186 — final generations from raw parent slots (F163 root)
+
+With the same inputs, `graph_path::generations` now also checks each
+initially unseen row against the **final** parent values on success:
+
+* F184: `join` combines the two parts of a scanned prefix. The largest
+  level and date need not belong to the same parent. `stable` preserves
+  both witnesses because an already consumed local parent is complete.
+* F185: `saved_prefixes` records exactly the slots before each suspended
+  edge. `returned` relates its projected local index to the raw global
+  position and adds the completed parent to that prefix. A linear return
+  has an empty prefix, even if its exhausted cursor came from another row.
+* F186: `completed` and `preserve` carry each new equation through later
+  row updates and disconnected walks. For maxima L and D over all parent
+  slots (zero for no parents), the final level is `min(L + 1, 2^30 - 1)`
+  and the date is `max(row timestamp, D + 1)` in mathematical integers.
+  Success therefore excludes increment overflow for these rows.
+
+The adapter uses production `dates::merge`, `resume`, `next_level` and
+`next_date`. Controls discard the saved depth, ignore the timestamp floor
+and substitute the root timestamp for the current row's. Initially complete
+rows are preserved, not revalidated. The proof does not verify the enclosing
+`Plan::generations` implementation, partial state on error, allocation, I/O
+or the mapping from commit IDs to supplied edge positions.
 
 ## Properties
 

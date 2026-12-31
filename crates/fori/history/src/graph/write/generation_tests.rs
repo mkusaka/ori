@@ -206,6 +206,33 @@ fn disconnected_walks_finish_each_unseen_row_once() -> Result<()> {
 }
 
 #[test]
+fn completed_rows_match_their_final_parents_across_nested_returns() -> Result<()> {
+    // The outer depth comes from a saved prefix, the date from the inner
+    // linear descent. A later tip reuses both merges in reverse order.
+    let parents = [vec![1, 2, 3], vec![], vec![4, 5, 6], vec![6], vec![], vec![7], vec![], vec![], vec![2, 0]];
+    let mut graph = plan(&parents);
+    graph.rows[1].generation = Generation { level: MAX_LEVEL - 1, date: 10 };
+    graph.rows[4].time = 500;
+    graph.rows[7].time = 900;
+    graph.rows[8].time = 1_000;
+    graph.generations()?;
+    for (i, slots) in parents.iter().enumerate() {
+        let row = &graph.rows[i];
+        let g = row.generation;
+        if i == 1 {
+            assert_eq!((g.level, g.date), (MAX_LEVEL - 1, 10));
+            continue;
+        }
+        let values = slots.iter().map(|&p| graph.rows[p as usize].generation);
+        let depth = values.clone().map(|p| p.level).max().unwrap_or(0);
+        let date = values.map(|p| p.date).max().unwrap_or(0);
+        assert_eq!(g.level, (depth + 1).min(MAX_LEVEL), "row {i}");
+        assert_eq!(g.date, row.time.max(date + 1), "row {i}");
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_parent_cycles_and_date_overflow_still_fail() {
     for parents in [vec![vec![0]], vec![vec![1, 2], vec![], vec![3], vec![1, 0]]] {
         assert_eq!(plan(&parents).generations().unwrap_err().to_string(), "corrupt data: cycle in commit ancestry");
