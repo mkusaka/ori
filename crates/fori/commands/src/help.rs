@@ -3,16 +3,12 @@ mod catalog;
 pub(super) mod listing;
 mod options;
 mod synopsis;
-use crate::{COMMANDS, Context, ExitStatus, Standalone, output_error};
+mod topic;
+use crate::{Context, ExitStatus, Standalone, output_error};
 use catalog::{BUILTINS, DEVELOPER, GUIDES, INTERFACES, SECTIONS};
 use fori_core::{Error, Result};
 use fori_repo::Config;
-use std::{
-    ffi::{OsStr, OsString},
-    io::Write,
-    os::unix::ffi::OsStrExt,
-    path::Path,
-};
+use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt, path::Path};
 
 // Headings and group order from Git help.c and command-list.txt.
 const GROUPS: &[(&str, &str, &str)] = &[
@@ -252,10 +248,10 @@ pub(super) fn overview(out: &mut dyn Write) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.repo.config, &ctx.cwd, ctx.out, args)
+    execute(&ctx.repo.config, &ctx.cwd, ctx.repo.layout.config_base(&ctx.cwd), ctx.out, args)
 }
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.config, &ctx.cwd, ctx.out, args)
+    execute(&ctx.config, &ctx.cwd, &ctx.cwd, ctx.out, args)
 }
 
 fn negatable() -> &'static [&'static [u8]] {
@@ -398,7 +394,7 @@ fn verbose_list(config: &Config, cwd: &Path, out: &mut dyn Write, external: bool
     Ok(())
 }
 
-fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+fn execute(config: &Config, cwd: &Path, base: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
     if let [arg] = args
         && matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")
     {
@@ -413,11 +409,10 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     let mut external = true;
     let mut verbose = true;
     let mut operands = false;
-    let mut extra = false;
     for arg in args {
         let word = arg.as_bytes();
         if operands || !word.starts_with(b"-") || word == b"-" {
-            extra |= topic.replace(word).is_some();
+            topic.get_or_insert(word);
             continue;
         }
         if matches!(word, b"--" | b"--end-of-options") {
@@ -550,38 +545,6 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
         }
         return Ok(ExitStatus::Success);
     }
-    if extra {
-        return Ok(ExitStatus::Usage);
-    }
     let Some(topic) = topic else { return overview(out) };
-    let builtin = COMMANDS.iter().any(|(name, _)| *name == topic);
-    if !builtin
-        && (exclude
-            || !GUIDES
-                .split_ascii_whitespace()
-                .chain(INTERFACES.split_ascii_whitespace())
-                .chain(DEVELOPER.split_ascii_whitespace())
-                .any(|s| s.as_bytes() == topic))
-    {
-        return Ok(ExitStatus::Failure);
-    }
-    let page = [if builtin { b"git-".as_slice() } else { b"git" }, topic].concat();
-    match format.or_else(|| config.get("help.format")).unwrap_or(b"man") {
-        b"web" | b"html" => {
-            let root = config
-                .get("help.htmlpath")
-                .ok_or_else(|| Error::refused("help --web: help.htmlPath is not configured"))?;
-            let file = [root, b"/", &page, b".html"].concat();
-            let path = OsStr::from_bytes(&file);
-            if !root.windows(3).any(|w| w == b"://") && !cwd.join(path).is_file() {
-                return Err(Error::invalid("missing HTML manual"));
-            }
-            let browser = config
-                .get("help.browser")
-                .or_else(|| config.get("web.browser"))
-                .ok_or_else(|| Error::refused("help --web: set help.browser or web.browser"))?;
-            crate::web_browse::launch(config, cwd, browser, &[path.to_owned()])
-        }
-        _ => Err(Error::refused("help --man, --info or help.format: manual viewer")),
-    }
+    topic::show(config, base, out, topic, exclude, format)
 }

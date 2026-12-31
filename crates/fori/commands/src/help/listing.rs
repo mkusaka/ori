@@ -5,15 +5,6 @@ use fori_core::{Error, Reason, Result};
 use fori_repo::{Config, DiscoverOptions, Repository};
 use std::{collections::BTreeSet, env, ffi::OsString, io::Write, os::unix::ffi::OsStrExt, path::Path};
 
-fn alias_name(key: &[u8]) -> Option<&[u8]> {
-    let raw = key.strip_prefix(b"alias.")?;
-    Some(
-        raw.strip_suffix(b".command")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| raw.strip_prefix(b".").filter(|s| !s.contains(&b'.')).unwrap_or(raw)),
-    )
-}
-
 fn invalid(token: &[u8]) -> Error {
     if token.contains(&b'=') {
         return Error::refused("--list-cmds category");
@@ -43,18 +34,7 @@ pub(super) fn aliases<'a, T>(
     item: impl Fn(&'a [u8], &'a [u8]) -> T,
 ) -> Result<Vec<T>> {
     let mut names = Vec::new();
-    for (i, (source, key, value)) in config.entries().enumerate() {
-        let Some(name) = alias_name(key) else { continue };
-        let Some(value) = value else {
-            eprintln!("error: missing value for '{}'", String::from_utf8_lossy(key));
-            if let (Some(path), Some(line)) = (&source.file, config.entry_line(i)) {
-                let file = path.strip_prefix(base).unwrap_or(path);
-                return Err(Error::invalid(format!("bad config line {line} in file {}", file.display())));
-            }
-            return Err(Error::invalid("unable to parse command-line config"));
-        };
-        names.push(item(name, value));
-    }
+    crate::alias::visit(config, base, None, |name, value| names.push(item(name, value)))?;
     Ok(names)
 }
 

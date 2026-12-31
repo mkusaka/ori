@@ -20,26 +20,50 @@ pub(super) enum Resolution {
     Done(ExitStatus),
 }
 
-fn lookup<'a>(config: &'a Config, name: &[u8]) -> Result<Option<&'a [u8]>> {
-    for (source, key, value) in config.entries().rev() {
-        let Some(alias) = key.strip_prefix(b"alias.") else { continue };
-        let matches = match alias.strip_suffix(b".command") {
-            Some(sub) if !sub.is_empty() => sub == name,
-            _ => alias.strip_prefix(b".").unwrap_or(alias).eq_ignore_ascii_case(name),
+pub(super) fn visit<'a>(
+    config: &'a Config,
+    base: &Path,
+    wanted: Option<&[u8]>,
+    mut item: impl FnMut(&'a [u8], &'a [u8]),
+) -> Result<()> {
+    for (index, (source, key, value)) in config.entries().enumerate() {
+        let Some(raw) = key.strip_prefix(b"alias.") else { continue };
+        let (name, exact) = match raw.strip_suffix(b".command") {
+            Some(sub) if !sub.is_empty() => (sub, true),
+            _ => (raw.strip_prefix(b".").filter(|s| !s.contains(&b'.')).unwrap_or(raw), false),
         };
-        if matches {
-            return value.map(Some).ok_or_else(|| {
-                let missing = format!("missing value for '{}'", String::from_utf8_lossy(key));
-                if let (Some(path), Some(line)) = (&source.file, config.line(key)) {
-                    eprintln!("error: {missing}");
-                    Error::invalid(format!("bad config line {line} in file {}", path.display()))
-                } else {
-                    Error::invalid(missing)
-                }
-            });
+        if let Some(query) = wanted {
+            let matches = if exact { name == query } else { name.eq_ignore_ascii_case(query) };
+            if !matches {
+                continue;
+            }
         }
+        let Some(value) = value else {
+            eprintln!("error: missing value for '{}'", String::from_utf8_lossy(key));
+            if let (Some(path), Some(line)) = (&source.file, config.entry_line(index)) {
+                let file = path.strip_prefix(base).unwrap_or(path);
+                return Err(Error::invalid(format!("bad config line {line} in file {}", file.display())));
+            }
+            return Err(Error::invalid("unable to parse command-line config"));
+        };
+        item(name, value);
     }
-    Ok(None)
+    Ok(())
+}
+
+pub(super) fn lookup<'a>(config: &'a Config, base: &Path, name: &[u8]) -> Result<Option<&'a [u8]>> {
+    // Validate every matching definition even though the last one wins.
+    let mut found = None;
+    visit(config, base, Some(name), |_, value| found = Some(value))?;
+    Ok(found)
+}
+
+pub(super) fn words(name: &OsStr, value: &[u8]) -> Result<Vec<OsString>> {
+    split(value).map_err(|err| Error::invalid(format!("bad alias.{} string: {err}", name.to_string_lossy())))
+}
+
+pub(super) fn suggest_help(name: &OsStr, config: &Config, cwd: &Path) -> Result<Resolution> {
+    correct::suggest(name, &[], config, cwd, None)
 }
 
 pub(super) fn split(value: &[u8]) -> Result<Vec<OsString>> {
@@ -258,7 +282,7 @@ fn resolve_config(
         standalone = Config::standalone(cwd, options.overrides)?;
         &standalone
     };
-    let Some(value) = lookup(config, key)? else {
+    let Some(value) = lookup(config, cwd, key)? else {
         if suggest && seen.is_empty() {
             seen.push(name.to_owned());
             return correct::suggest(name, args, config, cwd, exec.exec).map(Some);
@@ -290,8 +314,7 @@ fn resolve_config(
         crate::trace::alias(name, cmd.get_args().skip(2), true);
         return run(&mut cmd, "shell_alias")?.map(Some).ok_or_else(|| Error::invalid("cannot run shell alias"));
     }
-    let mut expanded =
-        split(value).map_err(|err| Error::invalid(format!("bad alias.{} string: {err}", name.to_string_lossy())))?;
+    let mut expanded = words(name, value)?;
     let mut words = expanded.iter();
     loop {
         match words.next().map(|arg| arg.as_bytes()) {

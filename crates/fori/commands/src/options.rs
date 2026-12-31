@@ -295,6 +295,15 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 None => (),
             }
         }
+        // Resolve help before an unknown command can run a dashed helper or shell alias.
+        if !name.starts_with(b"-") && args.as_slice().first().is_some_and(|arg| arg == "--help") {
+            let mut help =
+                vec![OsString::from("help"), OsString::from("--exclude-guides"), OsStr::from_bytes(name).to_owned()];
+            help.extend(args.skip(1).cloned());
+            expanded = help;
+            args = expanded.iter();
+            continue;
+        }
         match name {
             value if value.starts_with(b"--list-cmds=") => {
                 let spec = value.strip_prefix(b"--list-cmds=").unwrap_or_default();
@@ -502,12 +511,6 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                     || COMMANDS.iter().any(|(key, _)| *key == name)) =>
             {
                 return crate::help::usage(out, name);
-            }
-            name if matches!(args.as_slice(),[arg] if arg=="--help")
-                && COMMANDS.iter().any(|(key, _)| *key == name) =>
-            {
-                expanded = vec![OsString::from("help"), OsString::from("--exclude-guides"), arg.clone()];
-                args = expanded.iter();
             }
             name => match COMMANDS.iter().find(|(key, _)| *key == name) {
                 Some((_, driver)) => break (name, *driver),
