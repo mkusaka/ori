@@ -8848,6 +8848,98 @@ def check_limited_bitmap(repo, tool):
     assert not code and out.startswith(b'PACK') and b'requires --name-hash' not in err, err
 
 
+def check_collection_limit(repo, tool, case):
+    mode = case.removeprefix('collection-limit-')
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    unit = 1 << 20
+    args = ['gc', '--no-detach']
+    if mode.startswith('maintenance'):
+        args = ['maintenance', 'run', '--task=gc']
+    elif mode.startswith('geometry'):
+        args = ['maintenance', 'run', '--task=geometric-repack']
+    elif mode == 'classic':
+        args += ['--no-cruft']
+    elif mode == 'immediate':
+        args += ['--prune=now']
+    if mode.endswith('invalid'):
+        seed(repo)
+        git('repack', '-adn')
+        git('commit', '--allow-empty', '-qm', 'before planning')
+        for value in ('-1', '1z'):
+            before = verification_image(repo)
+            code, out, err = repo.call(tool, ['-c', 'pack.packSizeLimit=' + value, *args])
+            assert code == 128 and not out and err, (case, code, out, err)
+            # Git may already have packed refs. Native collection must validate
+            # the layout before expiry or publication, even with an existing pack.
+            after = verification_image(repo)
+            if tool != repo.git:
+                assert before == after, case
+            assert all(after.get(p) == stamp for p, stamp in before.items() if p.parent == directory)
+            git('fsck', '--full', '--strict')
+        return
+    held = {}
+    if mode in ('kept', 'copy'):
+        seed(repo)
+        git('repack', '-adn')
+        base, = directory.glob('*.idx')
+        base.with_suffix('.keep').write_bytes(b'preserve\n')
+        held = {p: stamp for p, stamp in verification_image(repo).items() if p.parent == directory}
+        git('config', 'repack.packKeptObjects', 'true' if mode == 'copy' else 'false')
+    small = mode in ('fit', 'maintenance-fit', 'disabled-small')
+    for name in ('left', 'right'):
+        size = 128 if small else unit // 2
+        if name == 'left' and mode == 'singleton':
+            size = unit + 32
+        repo.write(name, hashlib.shake_256(name.encode()).digest(size))
+    git('add', '.')
+    git('commit', '-qm', 'limited collection')
+    if mode in ('packed', 'bitmap', 'classic', 'maintenance', 'repeat'):
+        git('repack', '-adnb' if mode == 'bitmap' else '-adn')
+        donor, = directory.glob('*.idx')
+        git('commit', '--allow-empty', '-qm', 'later tip')
+    if mode in ('fit', 'bitmap', 'copy', 'maintenance-fit'):
+        git('config', 'repack.writeBitmaps', 'true')
+    limit = {'disabled': '0', 'disabled-small': '0', 'clamp': '1', 'larger': '2m'}.get(mode, '1m')
+    git('config', 'pack.packSizeLimit', limit)
+    expected = objects(repo)
+    tip = git('rev-parse', 'HEAD')
+    split = not small and limit not in ('0', '2m')
+    for _ in range(2 if mode == 'repeat' else 1):
+        candidate(repo, tool, *args)
+        assert git('rev-parse', 'HEAD') == tip and objects(repo) == expected
+        after = verification_image(repo)
+        assert all(after.get(p) == stamp for p, stamp in held.items()), case
+        assert set(directory.glob('*.keep')) == {p for p in held if p.suffix == '.keep'}
+        assert not any(p.name.startswith(('.', 'tmp')) or p.suffix == '.lock' for p in directory.iterdir())
+        if mode in ('packed', 'bitmap', 'classic', 'maintenance', 'repeat'):
+            assert not donor.exists() and not donor.with_suffix('.pack').exists(), case
+        indexes = set(directory.glob('*.idx'))
+        assert set(directory.glob('*.pack')) == {idx.with_suffix('.pack') for idx in indexes}
+        new = indexes - set(held)
+        assert (len(new) > 1) == split, (case, new)
+        seen = set()
+        for idx in new:
+            git('verify-pack', str(idx))
+            rows = git('show-index', data=idx.read_bytes()).splitlines()
+            ids = {row.split()[1] for row in rows}
+            assert ids and not ids.intersection(seen) and len(ids) == len(rows)
+            seen.update(ids)
+            if split and idx.with_suffix('.pack').stat().st_size > unit:
+                assert mode == 'singleton' and len(ids) == 1, (case, rows)
+        wanted = expected
+        if mode == 'kept':
+            wanted = expected - {row.split()[1] for row in git('show-index', data=base.read_bytes()).splitlines()}
+        assert seen == wanted, (case, seen, wanted)
+        assert len(list(directory.glob('*.bitmap'))) == int(mode in ('fit', 'maintenance-fit'))
+        if mode in ('fit', 'maintenance-fit'):
+            git('rev-list', '--test-bitmap', 'HEAD')
+        if mode == 'geometry':
+            assert (directory / 'multi-pack-index').is_file()
+            git('multi-pack-index', 'verify')
+        git('fsck', '--full', '--strict')
+
+
 def check_repack_limit(repo, tool, case):
     git = repo.setup
     mode = case.removeprefix('repack-limit-')
@@ -9557,7 +9649,22 @@ def check_cruft_limit(repo, tool, case):
         os.utime(root / oid[:2] / oid[2:], (ages[oid], ages[oid]))
     args = ['repack', '--cruft', '-dn']
     primary = secondary = unit
-    if mode in ('config', 'config-override', 'config-zero'):
+    if mode.startswith('gc-'):
+        args = ['gc', '--no-detach']
+        git('config', 'gc.pruneExpire', '2010-01-01T00:00:00Z')
+        git('config', 'pack.packSizeLimit', '2m' if mode == 'gc-smaller' else '1m')
+        if mode == 'gc-smaller':
+            primary = 2 * unit
+            git('config', 'gc.maxCruftSize', '1m')
+        elif mode == 'gc-larger':
+            secondary = 2 * unit
+            git('config', 'gc.maxCruftSize', '2m')
+        elif mode == 'gc-zero':
+            git('config', 'gc.maxCruftSize', '2m')
+            args.append('--max-cruft-size=0')
+        elif mode == 'gc-maintenance':
+            args = ['maintenance', 'run', '--task=gc']
+    elif mode in ('config', 'config-override', 'config-zero'):
         git('config', 'pack.packSizeLimit', '1m')
         if mode == 'config-override':
             args.append('--max-pack-size=2m')
@@ -11132,6 +11239,10 @@ def main():
                   'cruft-limit-live',
                   'cruft-limit-packed',
                   'cruft-limit-config',
+                  *(f'collection-limit-{mode}' for mode in ('loose', 'packed', 'repeat', 'bitmap', 'classic',
+                    'immediate', 'maintenance', 'geometry', 'kept', 'copy', 'fit', 'maintenance-fit', 'disabled',
+                    'disabled-small', 'clamp', 'larger', 'singleton', 'invalid', 'maintenance-invalid', 'geometry-invalid')),
+                  *(f'cruft-limit-gc-{mode}' for mode in ('both', 'smaller', 'larger', 'zero', 'maintenance')),
                   'cruft-limit-config-override',
                   'cruft-limit-config-zero',
                   'cruft-limit-smaller',
@@ -11489,6 +11600,8 @@ def main():
                 check_compact(repo, args.fori.resolve(), case)
             elif case == 'incremental-midx':
                 check_incremental_midx(repo, args.fori.resolve())
+            elif case.startswith('collection-limit-'):
+                check_collection_limit(repo, args.fori.resolve(), case)
             elif case.startswith('repack-limit-'):
                 check_repack_limit(repo, args.fori.resolve(), case)
             elif case == 'split-bitmap':

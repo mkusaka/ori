@@ -98,7 +98,7 @@ struct Options {
     pack: PackOptions,
     filter: Option<Vec<u8>>,
     pack_kept: bool,
-    pack_limit: Option<u64>,
+    pack_limit: u64,
     filter_to: Option<PathBuf>,
     cruft_limit: u64,
     combine_below: u64,
@@ -113,6 +113,19 @@ struct Options {
 }
 
 impl Options {
+    fn configure_limits(&mut self, ctx: &Context<'_>) -> Result<()> {
+        if let Some(value) = ctx.repo.config.raw("pack.packsizelimit") {
+            let configured = pack_size(value).ok_or_else(|| Error::invalid("invalid pack.packSizeLimit"))?;
+            if self.pack_limit == 0 {
+                self.pack_limit = pack_limit(configured);
+            }
+        }
+        if self.cruft_limit == 0 {
+            self.cruft_limit = self.pack_limit;
+        }
+        Ok(())
+    }
+
     fn defaults(ctx: &Context<'_>) -> Result<Self> {
         let cfg = &ctx.repo.config;
         let storage = ctx.storage()?;
@@ -212,7 +225,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--path-walk" | b"--no-path-walk" => path_walk = Some(arg == "--path-walk"),
             raw if let Some(value) = raw.strip_prefix(b"--max-pack-size=") => {
                 let Some(size) = pack_size(Some(value)) else { return Ok(ExitStatus::Usage) };
-                opts.pack_limit = Some(pack_limit(size));
+                opts.pack_limit = pack_limit(size);
             }
             raw if let Some(value) = raw.strip_prefix(b"--window=") => opts.pack.window = revision::number(value)?,
             raw if let Some(value) = raw.strip_prefix(b"--window-memory=") => {
@@ -303,20 +316,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("repack option")),
         }
     }
-    if let Some(value) = cfg.raw("pack.packsizelimit") {
-        let configured = pack_size(value).ok_or_else(|| Error::invalid("invalid pack.packSizeLimit"))?;
-        if opts.pack_limit.unwrap_or_default() == 0 {
-            opts.pack_limit = Some(pack_limit(configured));
-        }
-    }
-    if cruft && opts.cruft_limit == 0 {
-        opts.cruft_limit = opts.pack_limit.unwrap_or_default();
-    }
-    if opts.pack_limit.unwrap_or_default() != 0
-        && !dropping
-        && external.is_none()
-        && geometry.is_none()
-        && crate::fsck::has_promisor(ctx)?
+    opts.configure_limits(ctx)?;
+    if opts.pack_limit != 0 && !dropping && external.is_none() && geometry.is_none() && crate::fsck::has_promisor(ctx)?
     {
         return Err(Error::unsupported("pack size limit with special repack layout"));
     }
@@ -691,7 +692,7 @@ pub(super) fn gc<H: HashKind>(
             opts.pack.depth = depth;
         }
     }
-    prepare(ctx, opts)
+    prepare_collection(ctx, opts)
 }
 
 pub(super) fn geometric_task<H: HashKind>(
@@ -733,7 +734,32 @@ pub(super) fn geometric_task<H: HashKind>(
     }
     // The maintenance threshold ignores kept packs; the selected repack reads the policy.
     opts.pack_kept = config.pack_kept.unwrap_or(false);
-    prepare(ctx, opts).map(Some)
+    prepare_collection(ctx, opts).map(Some)
+}
+
+fn prepare_collection<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared<H>> {
+    opts.configure_limits(ctx)?;
+    if opts.pack_limit != 0 && opts.filter.is_some() {
+        return Err(Error::unsupported("pack size limit with filtered gc"));
+    }
+    let mut prepared = prepare(ctx, opts)?;
+    let plan = &mut prepared.plan;
+    let opts = &prepared.options;
+    // GC can update refs and expire logs before running the repack. Check
+    // the output pin budget now, not after those changes have committed.
+    if opts.pack_limit != 0 && !plan.ids.is_empty() {
+        let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
+        let mut start = 0;
+        for ids in prepared.store.indexed_parts(&plan.ids, &opts.pack, (&sources, None), opts.pack_limit)? {
+            let end = start + ids.len();
+            plan.parts.push(start..end);
+            start = end;
+        }
+        if start != plan.ids.len() {
+            return Err(Error::invalid("incomplete repack partition"));
+        }
+    }
+    Ok(prepared)
 }
 
 pub(super) fn geometric_due<H: HashKind>(ctx: &Context<'_>, auto: bool) -> Result<Option<(usize, bool)>> {
@@ -809,9 +835,6 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     if storage.shared_repository != 0 && (opts.selection != Selection::Incremental || opts.delete || opts.midx) {
         return Err(Error::unsupported("shared repack layout"));
     }
-    if opts.pack_limit.is_none() && cfg.get("pack.packsizelimit").is_some() {
-        return Err(Error::unsupported("repack layout settings"));
-    }
     let partial = crate::fsck::has_promisor(ctx)?;
     let marked_geometry = partial
         && matches!(opts.selection, Selection::Geometric(_))
@@ -827,7 +850,7 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     }
     // An overlapping repack can replace the inventory during verification.
     // Retry once, only while planning is read-only, with no stale handles.
-    let plan = match plan(ctx, &store, &opts) {
+    let mut plan = match plan(ctx, &store, &opts) {
         Err(err) if matches!(err.reason(), Reason::Io { source, .. } if matches!(source.kind(), io::ErrorKind::Interrupted | io::ErrorKind::NotFound)) =>
         {
             store = ctx.objects::<H>()?;
@@ -835,6 +858,9 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
         }
         result => result?,
     };
+    if let Some(batch) = &mut plan.promisor {
+        batch.partition(&store, &opts.pack, opts.pack_limit)?;
+    }
     Ok(Prepared { store, options: opts, plan })
 }
 
@@ -855,10 +881,11 @@ pub(super) struct Old<H: HashKind> {
 #[derive(Default)]
 struct Plan<H: HashKind> {
     ids: Vec<Id<H>>,
+    parts: Vec<std::ops::Range<usize>>,
     filtered: Option<Vec<Id<H>>>,
     loose: HashMap<Id<H>, Option<u32>>,
     old: Vec<Old<H>>,
-    cruft: Option<cruft::Cruft<H>>,
+    cruft: Vec<cruft::Cruft<H>>,
     blobs: Option<fori_odb::RepackBlobs<H>>,
     midx: Option<Writer>,
     midx_ids: Option<(Vec<Id<H>>, bool)>,
@@ -1269,11 +1296,31 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             writer.bitmap = bitmap.take();
         }
     }
+    let mut pending = Vec::new();
+    if let Some(cruft) = cruft.filter(|c| !c.ids.is_empty()) {
+        if opts.pack_limit == 0 {
+            // Standalone --max-cruft-size retains its streaming splitter.
+            pending.push(cruft);
+        } else {
+            let sources = old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
+            let tuning = opts.cruft_pack.as_ref().unwrap_or(&opts.pack);
+            let parts = store.indexed_parts(&cruft.ids, tuning, (&sources, ages.blobs.as_ref()), opts.cruft_limit)?;
+            let mut start = 0;
+            for ids in parts {
+                let mut part = cruft.part(start, ids.len())?;
+                part.ids.extend_from_slice(ids);
+                pending.push(part);
+                start += ids.len();
+            }
+            pending.reverse();
+        }
+    }
     Ok(Plan {
         ids,
+        parts: Vec::new(),
         loose,
         old,
-        cruft,
+        cruft: pending,
         blobs: ages.blobs,
         filtered,
         midx,
@@ -1631,29 +1678,9 @@ fn apply<H: HashKind>(
     }
     let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
     let options = receive_options(ctx)?;
-    let limit = opts.pack_limit.unwrap_or_default();
-    if let Some(batch) = &mut plan.promisor {
-        batch.partition(store, &opts.pack, limit)?;
-    }
+    let limit = opts.pack_limit;
     let tuning = opts.cruft_pack.as_ref().unwrap_or(&opts.pack);
-    let mut pending = Vec::new();
-    if let Some(cruft) = plan.cruft.filter(|c| !c.ids.is_empty()) {
-        // Bound both groups before linking the primary. Keep the existing
-        // streaming splitter for standalone --max-cruft-size and GC.
-        if limit == 0 {
-            pending.push(cruft);
-        } else {
-            let parts = store.indexed_parts(&cruft.ids, tuning, (&sources, plan.blobs.as_ref()), opts.cruft_limit)?;
-            let mut start = 0;
-            for ids in parts {
-                let mut part = cruft.part(start, ids.len())?;
-                part.ids.extend_from_slice(ids);
-                pending.push(part);
-                start += ids.len();
-            }
-            pending.reverse();
-        }
-    }
+    let mut pending = plan.cruft;
     // The complement is computed against the entire primary selection, not
     // against each split part. Check its pin budget before the first link.
     let mut filtered_parts = match (&plan.filtered, &opts.filter_to) {
@@ -1665,15 +1692,24 @@ fn apply<H: HashKind>(
     let mut installed = Vec::new();
     if plan.ids.is_empty() {
         nothing_new(ctx, opts.quiet)?;
-    } else if let Some(receipt) = install(&plan.ids)? {
+    } else if plan.parts.is_empty()
+        && let Some(receipt) = install(&plan.ids)?
+    {
         installed.push((receipt, plan.ids.as_slice()));
     } else {
-        let parts = store.split_repack(&plan.ids, &opts.pack, &sources, limit)?;
+        let parts = if plan.parts.is_empty() {
+            store.split_repack(&plan.ids, &opts.pack, &sources, limit)?
+        } else {
+            plan.parts
+                .into_iter()
+                .map(|range| plan.ids.get(range).ok_or_else(|| Error::invalid("invalid repack partition")))
+                .collect::<Result<Vec<_>>>()?
+        };
         if let (Some(ids), Some(_)) = (&plan.filtered, &opts.filter_to) {
             filtered_parts = Some(store.filtered_parts(ids, &opts.pack, None, limit)?);
         }
         // Only a MIDX bitmap can cover more than one new pack.
-        if plan.bitmap.take().is_some() {
+        if parts.len() > 1 && plan.bitmap.take().is_some() {
             let _ = writeln!(
                 io::stderr().lock(),
                 "warning: disabling bitmap writing, packs are split due to pack.packSizeLimit"

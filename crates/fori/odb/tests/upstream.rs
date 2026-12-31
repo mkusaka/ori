@@ -386,6 +386,13 @@ fn repack_split_counts_trailers_and_bounds_live_pins_before_install() -> Test {
         assert_eq!(parts.len(), 16);
         assert_eq!(parts.concat(), ids[..16]);
         assert!(matches!(split(17, 1), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
+        // Collection plans the whole primary before ref packing or log expiry,
+        // without first trying an install or creating a receipt.
+        let primary = |count, limit| store.indexed_parts(&ids[..count], &tuning, (&[], None), limit);
+        assert_eq!(primary(2, size)?, [&ids[..2]]);
+        assert_eq!(primary(2, size - 1)?, [&ids[..1], &ids[1..2]]);
+        assert_eq!(primary(16, 1)?, parts);
+        assert!(matches!(primary(17, 1), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
         let leaves = store.repack_blobs(ids.iter().copied())?;
         assert_eq!(leaves.ids().count(), ids.len());
         let cruft = |count, limit| store.indexed_parts(&ids[..count], &tuning, (&[], Some(&leaves)), limit);
