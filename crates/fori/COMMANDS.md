@@ -65,6 +65,17 @@ Worktree-only creation leaves the conflict unresolved. Index-only patches
 patches without a tree. Interactive tree comparisons still refuse nonregular
 stages on unresolved paths.
 
+Path checkout and restore pin the source ref and tree-ish for process filters
+when resolving the source, before reading a path list. The initial request
+and any delayed retry use the same metadata.
+
+For ordinary path checkout and restore with saved local files, recovery can
+compare up to 8 MiB of filter output in batches of up to 128 files, including
+delayed responses. This does not limit successful checkouts. Recovery does not
+rerun filters. If an output cannot be verified, inspect the reported paths
+and saved originals before retrying. The checkout path count follows index
+publication, so a rolled-back replacement is not reported as an update.
+
 ### Optional path lists
 
 `checkout` and `restore` resolve tree sources before opening a path list.

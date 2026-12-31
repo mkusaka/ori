@@ -375,6 +375,100 @@ def path_inputs(base, trace, kind):
         r.git('fsck --strict')
 
 
+def streamed_filter_inputs(base, trace, table, delayed):
+    from scenarios.switch import DELAY_DRIVER
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    names = ('one', 'two')
+    (seed.dot/'info/attributes').write_bytes(b'one filter=test\ntwo filter=test\n')
+    if delayed:
+        (seed.dot/'delay.py').write_bytes(DELAY_DRIVER)
+        seed.git(['config', 'filter.test.process', 'python3 .git/delay.py'])
+        seed.git('config filter.test.required true')
+    else:
+        seed.git(['config', 'filter.test.smudge', 'echo %f >>.git/calls; sed s/^/view:/'])
+    for name in names:
+        (seed.root/name).write_bytes(b'unsaved ' + name.encode() + b'\n')
+    before = (seed.dot/'index').read_bytes()
+    cmd = 'checkout HEAD one two' if table else 'checkout one two'
+    args = argv(FORI, cmd)
+
+    def calls(r, count):
+        if delayed:
+            protocol = (r.root/'protocol').read_bytes()
+            for name in names:
+                check(protocol.count(b'pathname=' + name.encode() + b'\n') == 2 * count, protocol)
+        else:
+            check((r.dot/'calls').read_bytes() == b'one\ntwo\n' * count, cmd)
+
+    control = Repo(base/'control', FORI, trace, table, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'restore')
+    check(not p.returncode and p.stderr.startswith(b'Updated 2 paths from '), p)
+    calls(control, 1)
+    for n, (op, leaf) in enumerate((('write', 'two'), ('close', 'two'), ('write', '.git/index.lock'),
+                                    ('close', '.git/index.lock'), ('rename', '.git/index'))):
+        site = next(s for s in sites if s[0] == op and s[2] == leaf)
+        r = Repo(base/str(n), FORI, trace, table, seed=seed)
+        originals = [(path, path.stat(), path.read_bytes()) for path in (r.root/'one', r.root/'two')]
+        full = op == 'write'
+        failure = (*site, errno.ENOSPC if full else errno.EIO)
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', failure, 'restore', full=full)
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p))
+        check(b'Updated ' not in p.stderr and b'checkout left' not in p.stderr, p.stderr)
+        for path, stat, data in originals:
+            check(os.path.samestat(stat, path.stat()) and path.read_bytes() == data, (site, p.stderr))
+        check(not list(r.dot.glob('.fori-stage-*')), site)
+        calls(r, 1)
+        writers.check_locks(r)
+        retry = r.run(cmd, exe=FORI)
+        check(not retry.returncode and retry.stderr.startswith(b'Updated 2 paths from '), retry)
+        calls(r, 2)
+        for name in names:
+            check((r.root/name).read_bytes() == (control.root/name).read_bytes(), site)
+        check(r.git('ls-files -s') == control.git('ls-files -s'), site)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+        print('streamed filter retry', table, delayed, op, leaf, 'PASS')
+
+    for case in ('editor', 'index'):
+        r = Repo(base/case, FORI, trace, table, seed=seed)
+        index, one, two = r.dot/'index', r.root/'one', r.root/'two'
+        old = one.stat(), two.stat()
+        log, hit = r.base/'events', r.base/'injected'
+        log.touch()
+        r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='rename',
+                       OV_IO_NTH='1', OV_IO_LEAF=str(index), OV_IO_ERR=str(errno.EIO))
+        peer_stat = None
+
+        def edit():
+            nonlocal peer_stat
+            check(one.read_bytes() == (control.root/'one').read_bytes() and not two.exists(), case)
+            if case == 'editor':
+                one.write_bytes(b'peer edit\n')
+            else:
+                peer = r.dot/'peer'
+                peer.write_bytes(before)
+                peer_stat = peer.stat()
+                peer.replace(index)
+
+        status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True,
+                           held=['index.lock'], receipt=edit, success=(False, True))
+        check_index_stop(r, status, hit, peer_stat)
+        check(index.read_bytes() == before and b'Updated ' not in r.gated_stderr, case)
+        saved = sorted(r.dot.glob('.fori-stage-*/*'))
+        check(len(saved) == (1 if case == 'editor' else 2), r.gated_stderr)
+        for i, path in enumerate(saved):
+            check(os.fsencode(path) in r.gated_stderr and os.path.samestat(old[i], path.stat()), case)
+            check(path.read_bytes() == (seed.root/names[i]).read_bytes(), case)
+        if case == 'editor':
+            check(one.read_bytes() == b'peer edit\n' and os.path.samestat(old[1], two.stat()), case)
+        else:
+            check(all((r.root/name).read_bytes() == (control.root/name).read_bytes() for name in names), case)
+        calls(r, 1)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+        print('streamed filter peer', table, delayed, case, 'PASS')
+
+
 def check_index_stop(r, status, hit, peer_stat):
     check(status == (128, 0) and not r.errors, (status, r.errors))
     if peer_stat is None:
@@ -4126,6 +4220,8 @@ if __name__ == '__main__':
             patch_mode_smudge_peers(root/f'mode-smudge-{table}', trace, table)
             patch_mode_smudge_stats(root/f'mode-smudge-stats-{table}', trace, table)
             patch_mode_stats(root/f'mode-stats-{table}', trace, table)
+            for delayed in (False, True):
+                streamed_filter_inputs(root/f'streamed-{table}-{delayed}', trace, table, delayed)
             structural_resolution_inputs(root/f'structural-resolution-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)
             resolution_mode_preflight(root/f'resolution-mode-{table}', trace, table)

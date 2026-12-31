@@ -592,7 +592,7 @@ fn parse<'a, H: HashKind>(
         }
     }
     if let Some(name) = source {
-        tree = Some(crate::switch::source_tree(ctx, &ctx.objects::<H>()?, name, kind)?);
+        tree = Some(crate::switch::source_tree(ctx, &ctx.objects::<H>()?, name, kind)?.tree);
     }
     if selection.conflicts.detach
         && let Some(path) = paths.first()

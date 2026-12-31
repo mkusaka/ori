@@ -5712,6 +5712,38 @@ def fallback_rules(r):
         yield step('read-tree', '--reset', '-u', 'HEAD')
 
 
+def path_filter_outputs(r, command, driver):
+    names = ['one', 'two']
+    for name in names:
+        os.utime(r.write(name, name.encode() + b'\n'), (1577880000,) * 2)
+    r.setup('add', *names)
+    r.setup('commit', '-qm', 'original')
+    r.write('.git/info/attributes', b'one filter=test\ntwo filter=test\n')
+    if driver == 'delay':
+        delay_driver(r)
+    else:
+        r.setup('config', 'filter.test.smudge', 'echo %f >>.git/calls; sed s/^/view:/')
+        r.setup('config', 'filter.test.clean', 'sed s/^view://')
+    hook = r.write('.git/hooks/post-checkout', b'#!/bin/sh\necho post-checkout >&2\n')
+    hook.chmod(0o755)
+    with ExitStack() as held:
+        for name in names:
+            path = r.write(name, b'unsaved local edit\n')
+            held.enter_context(path.open('rb'))
+        yield step(*command.split(), *names, data=b'')
+        for name in names:
+            original = name.encode() + b'\n'
+            assert (r.root/name).read_bytes() == (original if driver == 'delay' else b'view:' + original)
+            assert r.setup('show', ':' + name) == original
+        if driver == 'delay':
+            protocol = (r.root/'protocol').read_bytes()
+            assert protocol.count(b'command=smudge\n') == 4
+        else:
+            assert (r.root/'.git/calls').read_bytes() == b'one\ntwo\n'
+        assert not list((r.root/'.git').glob('.fori-stage-*'))
+        yield step('diff-files', '--name-only', '-z')
+
+
 def checkout_partial(r):
     r.setup('config', 'checkout.workers', '2')
     r.setup('config', 'checkout.thresholdForParallelism', '0')
@@ -5761,8 +5793,7 @@ def delayed_alias(r):
     assert not (r.root / 'target/z').exists()
 
 
-def delay_driver(r):
-    r.write('.git/delay.py', br'''import sys
+DELAY_DRIVER = br'''import sys
 src, dst = sys.stdin.buffer, sys.stdout.buffer
 
 def receive():
@@ -5811,7 +5842,11 @@ while True:
     send(b'status=success\n')
     send(body)
     send()
-''')
+'''
+
+
+def delay_driver(r):
+    r.write('.git/delay.py', DELAY_DRIVER)
     r.setup('config', 'filter.test.process', 'python3 .git/delay.py')
     r.setup('config', 'filter.test.required', 'true')
 
@@ -10395,6 +10430,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.autostash-interrupt': lambda r: checkout_autostash(r, True),
          'checkout.recreate': checkout_recreate, 'checkout.incomplete': checkout_incomplete,
          'checkout.other-worktree': checkout_other_worktree, 'worktree.expire': worktree_expire,
+         **{f'{command.split()[0]}.path-output-{kind}-{driver}': partial(path_filter_outputs, command=command, driver=driver)
+            for kind, command in [('index', 'checkout'), ('source', 'checkout HEAD'), ('quiet', 'checkout -q HEAD'),
+                                  ('paths', 'checkout HEAD --'), ('work', 'restore --'), ('both', 'restore -SWs HEAD --')]
+            for driver in ('smudge', 'delay')},
          'checkout.partial': checkout_partial,
          'restore.missing-side': restore_missing_side, 'restore.replaced-blob': restore_replaced_blob,
          'add.missing-conflict': add_missing_conflict, 'reset.missing-literal': reset_missing_literal,

@@ -667,12 +667,19 @@ pub(super) fn recipe(attrs: &fori_repo::Resolved<'_>, config: &fori_repo::Conver
     Ok((builtin, driver))
 }
 
+const FILTER_FILES: usize = 128;
+const FILTER_BYTES: usize = 8 * 1024 * 1024;
+
+// Unlike preconverted bodies, streamed filter results arrive after cleanup is armed.
+type FilterOutputs = std::rc::Rc<[std::cell::OnceCell<Box<[u8]>>]>;
+
 pub(super) struct Prepared<H: HashKind> {
     pub(super) source: Option<fori_core::Id<H>>,
     pub(super) reference: Option<Vec<u8>>,
     delay: bool,
     recipes: Vec<Recipe>,
     filtered: Option<std::rc::Rc<[Box<[u8]>]>>,
+    outputs: Option<FilterOutputs>,
     refreshed: Option<ObjectStore<H>>,
 }
 
@@ -732,6 +739,12 @@ pub(super) fn index_guard<H: HashKind>(snapshot: &Snapshot<H>) -> impl Fn(&Conte
 }
 
 impl<H: HashKind> Prepared<H> {
+    pub(super) fn remember_outputs(&mut self) {
+        if self.recipes.len() <= FILTER_FILES && self.has_filters() {
+            self.outputs = Some(self.recipes.iter().map(|_| std::cell::OnceCell::new()).collect());
+        }
+    }
+
     // The plan borrows the old index, which publication consumes. Keep only
     // the output names and recipes; reopen blobs only on publication failure.
     pub(super) fn cleanup_for_unpack(
@@ -772,6 +785,7 @@ impl<H: HashKind> Prepared<H> {
                 .collect::<Vec<_>>()
         });
         let filtered = self.filtered.clone();
+        let outputs = self.outputs.clone();
         let original = base.metadata.as_ref().map(StatData::from);
         let image = local.then(|| index_identity(base));
         let mut names = Vec::new();
@@ -808,7 +822,10 @@ impl<H: HashKind> Prepared<H> {
                 if reset.is_some() && !matches!(entry, Some(Ok(Some(_)))) {
                     continue;
                 }
-                if unchanged && let Some(data) = filtered.as_ref().and_then(|batch| batch.get(i)) {
+                if unchanged
+                    && let Some(data) =
+                        filtered.as_ref().and_then(|batch| batch.get(i)).or_else(|| outputs.as_ref()?.get(i)?.get())
+                {
                     discard_filtered(work, path, stat, data);
                     continue;
                 }
@@ -899,7 +916,7 @@ impl<H: HashKind> Prepared<H> {
         mut load: impl FnMut(Id<H>, &mut Vec<u8>) -> Result<()>,
     ) -> Result<Vec<Box<[u8]>>> {
         let config = &ctx.repo.policies()?.conversion;
-        if plan.files.len() > 128
+        if plan.files.len() > FILTER_FILES
             || self
                 .recipes
                 .iter()
@@ -910,7 +927,7 @@ impl<H: HashKind> Prepared<H> {
         let mut bodies = Vec::with_capacity(plan.files.len());
         let mut scratch = Vec::new();
         let mut filters = fori_work::SmudgeFilters::default();
-        let mut remaining = 8 * 1024 * 1024usize;
+        let mut remaining = FILTER_BYTES;
         for ((path, item), (recipe, driver)) in plan.files.iter().zip(&self.recipes) {
             let mut data = Vec::new();
             load(item.id, &mut data)?;
@@ -1113,7 +1130,7 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
         };
         recipes.push(recipe);
     }
-    Ok(Prepared { source, recipes, reference: None, delay: true, refreshed: None, filtered: None })
+    Ok(Prepared { source, recipes, reference: None, delay: true, refreshed: None, filtered: None, outputs: None })
 }
 
 pub(super) fn materialize<H: HashKind>(
@@ -1123,7 +1140,7 @@ pub(super) fn materialize<H: HashKind>(
     tree: &Worktree,
     plan: &Plan<'_, H>,
 ) -> Result<Vec<StatData>> {
-    let (stats, status) = materialize_paths(ctx, store, prepared, tree, plan, None, None)?;
+    let (stats, status, _) = materialize_paths(ctx, store, prepared, tree, plan, None)?;
     if status != ExitStatus::Success {
         return Err(Error::invalid("filter did not return all delayed blobs"));
     }
@@ -1196,19 +1213,22 @@ pub(super) fn materialize_paths<H: HashKind>(
     prepared: Prepared<H>,
     tree: &Worktree,
     plan: &Plan<'_, H>,
-    summary: Option<&str>,
     mut session: Option<&mut fori_work::SmudgeFilters>,
-) -> Result<(Vec<StatData>, ExitStatus)> {
+) -> Result<(Vec<StatData>, ExitStatus, usize)> {
     let mut failed = 0usize;
-    let Prepared { source, recipes, reference, delay, refreshed, filtered } = prepared;
+    let Prepared { source, recipes, reference, delay, refreshed, filtered, outputs } = prepared;
     if let Some(bodies) = filtered {
-        return Ok((write_bodies(tree, plan, &bodies)?, ExitStatus::Success));
+        return Ok((write_bodies(tree, plan, &bodies)?, ExitStatus::Success, plan.files.len()));
     }
     let store = refreshed.as_ref().unwrap_or(store);
     // The writer has not returned to its caller to publish an index yet.
     let failed_write = |stats: &[StatData]| {
-        for (((path, item), (recipe, driver)), &stat) in plan.files.iter().zip(&recipes).zip(stats) {
-            discard(tree, driver.is_none().then_some(store), path.as_bytes(), *item, *recipe, stat, None);
+        for (i, (((path, item), (recipe, driver)), &stat)) in plan.files.iter().zip(&recipes).zip(stats).enumerate() {
+            if let Some(data) = outputs.as_ref().and_then(|batch| batch.get(i)?.get()) {
+                discard_filtered(tree, path.as_bytes(), stat, data);
+            } else {
+                discard(tree, driver.is_none().then_some(store), path.as_bytes(), *item, *recipe, stat, None);
+            }
         }
     };
     if session.is_none()
@@ -1218,8 +1238,18 @@ pub(super) fn materialize_paths<H: HashKind>(
         && let Some(result) =
             tree.populate_plain(plan, failed_write, |files, writer| populate_range(store, files, writer))
     {
-        return result.map(|stats| (stats, ExitStatus::Success));
+        return result.map(|stats| (stats, ExitStatus::Success, plan.files.len()));
     }
+    // Keep only actual responses. Never replay a helper to identify a file on rollback.
+    let mut remaining = FILTER_BYTES;
+    let mut remember = |slot: usize, data: &[u8]| {
+        if let Some(cell) = outputs.as_ref().and_then(|batch| batch.get(slot))
+            && data.len() <= remaining
+        {
+            remaining -= data.len();
+            cell.get_or_init(|| data.into());
+        }
+    };
     let mut reader = store.reader();
     let mut filters = fori_work::SmudgeFilters::default();
     let mut pending =
@@ -1283,12 +1313,13 @@ pub(super) fn materialize_paths<H: HashKind>(
                     treeish: treeish.as_ref().map(|id| id.as_bytes()),
                     blob: Some(blob.as_bytes()),
                 };
-                if delay {
-                    if pending.submit(&ctx.repo, driver, path.as_bytes(), meta, data.to_mut(), slot)? {
-                        delayed.push(bodies.len());
-                    }
+                if delay && pending.submit(&ctx.repo, driver, path.as_bytes(), meta, data.to_mut(), slot)? {
+                    delayed.push(bodies.len());
                 } else {
-                    filters.apply(&ctx.repo, driver, path.as_bytes(), meta, data.to_mut())?;
+                    if !delay {
+                        filters.apply(&ctx.repo, driver, path.as_bytes(), meta, data.to_mut())?;
+                    }
+                    remember(slot, &data);
                 }
             }
             slot += 1;
@@ -1304,29 +1335,32 @@ pub(super) fn materialize_paths<H: HashKind>(
         }
         writer.write_ready(&bodies, &delayed)
     })?;
-    let (omitted, resumed) = pending.finish_reusing(|filters, slot| {
-        let invalid = || Error::invalid("invalid delayed filter slot");
-        let &(path, item) = plan.files.get(slot).ok_or_else(invalid)?;
-        let driver = recipes.get(slot).and_then(|r| r.1.as_deref()).ok_or_else(invalid)?;
-        let blob = item.id.hex();
-        let meta = fori_work::FilterMeta {
-            reference: reference.as_deref(),
-            treeish: treeish.as_ref().map(|id| id.as_bytes()),
-            blob: Some(blob.as_bytes()),
-        };
-        let mut data = Vec::new();
-        filters.apply(&ctx.repo, driver, path.as_bytes(), meta, &mut data)?;
-        *stats.get_mut(slot).ok_or_else(invalid)? = tree.write_delayed(plan, slot, &stats, &data)?;
-        Ok(())
-    })?;
+    let (omitted, resumed) = pending
+        .finish_reusing(|filters, slot| {
+            let invalid = || Error::invalid("invalid delayed filter slot");
+            let &(path, item) = plan.files.get(slot).ok_or_else(invalid)?;
+            let driver = recipes.get(slot).and_then(|r| r.1.as_deref()).ok_or_else(invalid)?;
+            let blob = item.id.hex();
+            let meta = fori_work::FilterMeta {
+                reference: reference.as_deref(),
+                treeish: treeish.as_ref().map(|id| id.as_bytes()),
+                blob: Some(blob.as_bytes()),
+            };
+            let mut data = Vec::new();
+            filters.apply(&ctx.repo, driver, path.as_bytes(), meta, &mut data)?;
+            remember(slot, &data);
+            *stats.get_mut(slot).ok_or_else(invalid)? = tree.write_delayed(plan, slot, &stats, &data)?;
+            Ok(())
+        })
+        .inspect_err(|_| {
+            if outputs.is_some() {
+                failed_write(&stats);
+            }
+        })?;
     if let Some(session) = session {
         *session = resumed;
     }
     let failures = failed.saturating_add(omitted);
-    if let Some(source) = summary {
-        let n = plan.files.len().saturating_sub(failures);
-        eprintln!("Updated {n} path{} from {source}", if n == 1 { "" } else { "s" });
-    }
     let status = if failed != 0 {
         ExitStatus::Negative
     } else if omitted != 0 {
@@ -1334,5 +1368,5 @@ pub(super) fn materialize_paths<H: HashKind>(
     } else {
         ExitStatus::Success
     };
-    Ok((stats, status))
+    Ok((stats, status, plan.files.len().saturating_sub(failures)))
 }

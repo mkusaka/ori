@@ -7,7 +7,7 @@ use crate::{
     effects::index::{Action, LockedIndex, Updates},
     read_tree, revision,
     stage::Store,
-    switch::Source,
+    switch::{PathSource, Source},
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
 use fori_diff::Item;
@@ -19,7 +19,7 @@ use std::{ffi::OsString, ops::Range, os::unix::ffi::OsStrExt};
 #[derive(Default)]
 struct Options<'a> {
     source_kind: Source,
-    pinned_tree: Option<fori_core::Hex>,
+    pinned: Option<PathSource<fori_core::Hex>>,
     source: Option<&'a [u8]>,
     staged: bool,
     work: bool,
@@ -315,15 +315,18 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         opts.source = Some(b"HEAD");
     }
     // A list reader can block while a peer moves the source or stages files.
-    // Pin only the tree now; open the index and a fresh object store afterwards.
+    // Pin the tree and filter metadata together; open the index and a fresh object store afterwards.
     if input.specified
         && let Some(name) = opts.tree_source()
     {
         let implicit = checkout && !args_has_separator;
         let kind = if implicit { Source::BeforeList { detach: choice.detach } } else { opts.source_kind };
-        opts.pinned_tree = Some(match ctx.repo.layout.format {
-            Format::Sha1 => crate::switch::source_tree(ctx, &ctx.objects::<Sha1>()?, name, kind)?.hex(),
-            Format::Sha256 => crate::switch::source_tree(ctx, &ctx.objects::<Sha256>()?, name, kind)?.hex(),
+        fn pin<H: HashKind>(source: PathSource<Id<H>>) -> PathSource<fori_core::Hex> {
+            PathSource { tree: source.tree.hex(), treeish: source.treeish.hex(), reference: source.reference }
+        }
+        opts.pinned = Some(match ctx.repo.layout.format {
+            Format::Sha1 => pin(crate::switch::source_tree(ctx, &ctx.objects::<Sha1>()?, name, kind)?),
+            Format::Sha256 => pin(crate::switch::source_tree(ctx, &ctx.objects::<Sha256>()?, name, kind)?),
         });
         if implicit && !opts.paths.is_empty() {
             crate::switch::verify_non_filename(ctx, name)?;
@@ -665,10 +668,20 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let head = revision::head::<H>(&ctx.repo.layout)?.id;
     let objects = ctx.objects::<H>()?;
     let from = opts.tree_source();
-    let root = match opts.pinned_tree {
-        Some(hex) => Some(Id::from_hex(hex.as_bytes()).ok_or_else(|| Error::invalid("invalid checkout tree"))?),
+    let path_source = match &opts.pinned {
+        Some(pinned) => {
+            let decode = |hex: &fori_core::Hex| {
+                Id::from_hex(hex.as_bytes()).ok_or_else(|| Error::invalid("invalid checkout tree"))
+            };
+            Some(PathSource {
+                tree: decode(&pinned.tree)?,
+                treeish: decode(&pinned.treeish)?,
+                reference: pinned.reference.clone(),
+            })
+        }
         None => from.map(|name| crate::switch::source_tree(ctx, &objects, name, opts.source_kind)).transpose()?,
     };
+    let root = path_source.as_ref().map(|s| s.tree);
     let objects = checkout_index::promised(ctx, &objects, || Ok(root.into_iter().collect()))?.unwrap_or(objects);
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if opts.merge {
@@ -990,9 +1003,21 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     } else {
         None
     };
+    let report = |n: usize| -> Result<()> {
+        use std::io::Write;
+        if let Some(source) = &summary {
+            writeln!(std::io::stderr().lock(), "Updated {n} path{} from {source}", if n == 1 { "" } else { "s" })
+                .map_err(crate::output_error)?;
+        }
+        Ok(())
+    };
     let mut cleanup = None;
-    let (lock, stats, status) = if let Some(tree) = &mut tree {
-        let prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
+    let (lock, stats, status, updated) = if let Some(tree) = &mut tree {
+        let mut prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
+        if let Some(source) = path_source {
+            prepared.source = Some(source.treeish);
+            prepared.reference = source.reference;
+        }
         updates.filter_ran |= prepared.has_filters();
         if nested.is_some() {
             if prepared.has_filters() {
@@ -1013,25 +1038,20 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let local = nested.is_none() && !opts.reverse_stash && can_save_inputs(&plan);
         if local {
             save_inputs(ctx, tree, &plan)?;
+            prepared.remember_outputs();
         }
         if opts.staged || root.is_none() || local || plan.removals.is_empty() {
             cleanup = Some(prepared.cleanup_paths(base, &plan, false, None, local));
         }
-        let (stats, status) = checkout_index::materialize_paths(
-            ctx,
-            &objects,
-            prepared,
-            tree,
-            &plan,
-            summary.as_deref(),
-            Some(&mut filters),
-        )
-        .inspect_err(|_| {
-            tree.restore_unopened();
-            if let Err(error) = tree.release_inputs(false) {
-                eprintln!("error: {error}");
-            }
-        })?;
+        let (stats, status, updated) =
+            checkout_index::materialize_paths(ctx, &objects, prepared, tree, &plan, Some(&mut filters)).inspect_err(
+                |_| {
+                    tree.restore_unopened();
+                    if let Err(error) = tree.release_inputs(false) {
+                        eprintln!("error: {error}");
+                    }
+                },
+            )?;
         if status != ExitStatus::Success {
             // A missing blob or omitted response has no output to discard.
             tree.restore_unopened();
@@ -1039,13 +1059,14 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 if let Err(error) = tree.release_inputs(false) {
                     eprintln!("error: {error}");
                 }
+                report(updated)?;
                 return Ok(status);
             }
         }
         if let Some(batch) = &mut nested {
             batch.apply(ctx, true)?;
         }
-        (lock, stats, status)
+        (lock, stats, status, updated)
     } else {
         let lock = LockedIndex::reserve(ctx, base)?;
         if ctx.repo.config.raw("core.fsmonitor").is_some() {
@@ -1061,7 +1082,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 return Err(Error::invalid(crate::effects::index::STALE_PLAN));
             }
         }
-        (lock, Vec::new(), ExitStatus::Success)
+        (lock, Vec::new(), ExitStatus::Success, 0)
     };
     let publish = opts.staged || root.is_none();
     let union = opts.overlay && !directories.is_empty();
@@ -1150,6 +1171,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     } else {
         result?;
     }
+    // A failed index publication can roll back every output.
+    report(updated)?;
     let hook = crate::switch::post_checkout(ctx, head, head.unwrap_or_else(Id::null), false)?;
     Ok(if status == ExitStatus::Success { hook } else { status })
 }

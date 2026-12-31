@@ -55,6 +55,44 @@ def previous_list(base, trace, algorithm, table):
     print('previous checkout list', algorithm, 'PASS pinned source')
 
 
+def filter_source_lists(base, trace, algorithm, table):
+    from scenarios.switch import DELAY_DRIVER
+    for case in ('branch', 'tag', 'head', 'tree'):
+        r = Repo(base/case, FORI, trace, table, algorithm=algorithm)
+        r.git('switch -qc prior')
+        (r.root/'one').write_bytes(b'prior version\n')
+        r.git('commit -qam prior')
+        r.git('switch -q main')
+        r.git('tag -m marked marked prior')
+        r.git('tag tree prior^{tree}')
+        cmd, ref = {'branch': ('checkout prior', 'refs/heads/prior'),
+                    'tag': ('checkout marked', 'refs/tags/marked'),
+                    'head': ('restore -SWs HEAD', 'refs/heads/main'),
+                    'tree': ('restore -s tree', 'refs/tags/tree')}[case]
+        old = r.oid(ref)
+        new = r.oid('prior') if case == 'head' else r.oid('HEAD')
+        treeish = r.oid(ref + '^{}')
+        blob = r.oid(ref + ':one')
+        (r.dot/'info/attributes').write_bytes(b'one filter=test\n')
+        (r.dot/'delay.py').write_bytes(DELAY_DRIVER)
+        r.git(['config', 'filter.test.process', 'python3 .git/delay.py'])
+        r.git('config filter.test.required true')
+        (r.root/'one').write_bytes(b'pending\n')
+
+        def move():
+            r.git(['update-ref', ref, new, old])
+            check(old != new and r.oid(ref) == new, cmd)
+
+        paused_list(r, cmd, move)
+        protocol = (r.root/'protocol').read_bytes()
+        expected = f'pathname=one\nref={ref}\ntreeish={treeish}\nblob={blob}\n'.encode()
+        check(protocol.count(expected) == 2 and protocol.count(b'command=smudge\n') == 2, (cmd, protocol))
+        check(r.oid(ref) == new and (r.root/'one').read_bytes() == r.git('cat-file blob ' + blob) + b'\n', cmd)
+        check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), cmd)
+        r.git('fsck --strict')
+        print('filter source list', algorithm, case, 'PASS')
+
+
 def source_lists(base, trace, algorithm, table):
     seed = Repo(base/'seed', FORI, trace, table, algorithm=algorithm)
     seed.git('switch -qc prior')
@@ -1632,6 +1670,7 @@ def main():
         for algorithm, table in [('sha1', False), ('sha256', True)]:
             previous_list(root/f'previous-list-{algorithm}', trace, algorithm, table)
             source_lists(root/f'source-lists-{algorithm}', trace, algorithm, table)
+            filter_source_lists(root/f'filter-source-{algorithm}', trace, algorithm, table)
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
         blocked_autostash(root/'blocked-autostash', trace)

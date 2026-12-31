@@ -737,12 +737,18 @@ pub(super) enum Source {
     },
 }
 
+pub(super) struct PathSource<I> {
+    pub tree: I,
+    pub treeish: I,
+    pub reference: Option<Vec<u8>>,
+}
+
 pub(super) fn source_tree<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     name: &[u8],
     source: Source,
-) -> Result<Id<H>> {
+) -> Result<PathSource<Id<H>>> {
     let missing = || {
         let label = String::from_utf8_lossy(name);
         match source {
@@ -757,10 +763,11 @@ pub(super) fn source_tree<H: HashKind>(
     let explain = |e| if revision::is_missing(&e) { missing() } else { e };
     if matches!(name, b"HEAD" | b"@") {
         let head = revision::strict_in(ctx, b"HEAD", objects).map_err(explain)?;
-        return revision::tree(objects, head.id, &mut Vec::new());
+        let tree = revision::tree(objects, head.id, &mut Vec::new())?;
+        return Ok(PathSource { tree, treeish: head.id, reference: head.name });
     }
-    let id = if !name.contains(&b':') && name.windows(3).any(|w| w == b"...") {
-        checkout_base(ctx, objects, name)
+    let (id, reference) = if !name.contains(&b':') && name.windows(3).any(|w| w == b"...") {
+        checkout_base(ctx, objects, name).map(|id| (id, None))
     } else {
         let prior;
         let start = if let Some(index) = crate::branch::previous_index(name) {
@@ -769,16 +776,17 @@ pub(super) fn source_tree<H: HashKind>(
         } else {
             name
         };
-        named_source(ctx, objects, start, name, false).map(|rev| rev.id)
+        named_source(ctx, objects, start, name, false).map(|rev| (rev.id, rev.name))
     }
     .map_err(explain)?;
     let mut scratch = Vec::new();
     let (peeled, kind) = fori_history::peel(objects, id, fori_history::Peel::Tags, &mut scratch)?;
-    match kind {
-        ObjectKind::Tree => Ok(peeled),
-        ObjectKind::Commit => revision::tree(objects, peeled, &mut scratch),
-        _ => Err(Error::invalid(format!("unable to read tree ({id})"))),
-    }
+    let (tree, treeish) = match kind {
+        ObjectKind::Tree => (peeled, id),
+        ObjectKind::Commit => (revision::tree(objects, peeled, &mut scratch)?, peeled),
+        _ => return Err(Error::invalid(format!("unable to read tree ({id})"))),
+    };
+    Ok(PathSource { tree, treeish, reference })
 }
 
 fn checkout_base<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, name: &[u8]) -> Result<Id<H>> {
