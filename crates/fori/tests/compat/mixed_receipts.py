@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import zipfile
 
-from mixed_cuts import dropped
+from mixed_cuts import dropped, published
 from run import KINDS
 
 
@@ -168,7 +168,7 @@ def reconcile(lines, log, kind, seed):
             require(previous is None or previous == frozen, 'fetch does not match previous commit')
             previous = frozen
         if op == 'stash push':
-            if not code or row['out'] == f'Saved working directory and index state On shelf: {epoch}\n':
+            if not code or published(row['out'], row.get('err', ''), epoch, row['expected'][2]):
                 saved = row['expected'][2]
                 if code:
                     partial.append(f'epoch {epoch} stash acknowledged before failure {saved}')

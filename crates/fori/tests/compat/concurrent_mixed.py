@@ -333,7 +333,7 @@ def exercise(opts, base, log, shared, peer):
                 # A stash can acknowledge publication, then fail its reset.
                 # Require the exact new commit and all prior reflog entries;
                 # do not credit the failed command as a successful execution.
-                if label != 'stash push' or result['out'] != f'Saved working directory and index state On shelf: {token}\n':
+                if label != 'stash push' or not mixed_cuts.published(result['out'], result['err'], token, tip.decode()):
                     continue
                 print('epoch', epoch, 'stash acknowledged before failure', tip.decode(), flush=True)
             else:

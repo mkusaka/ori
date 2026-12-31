@@ -19,6 +19,13 @@ def dropped(output):
     return matches[0]
 
 
+def published(output, error, epoch, tip):
+    """Whether a failed push still published its stash, before its reset or before a peer cut it."""
+    return (output == f'Saved working directory and index state On shelf: {epoch}\n'
+            or f'fatal: stash reflog no longer records saved commit {tip}' in error
+            or f'({tip}). Inspect with ' in error and 'fatal: refs/stash changed after publication' in error)
+
+
 def log_result(before, appended, deleted, actual, order=None):
     # Delete @{1}, never the tip. The selector can resolve before or after
     # the append, but a cut must never roll back the acknowledged new tip.

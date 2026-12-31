@@ -268,6 +268,11 @@ class Receipts(unittest.TestCase):
         self.check(self.rows, 'epoch 1 stash acknowledged before failure ' + '1'*40 + '\n' + log)
         with self.assertRaisesRegex(ValueError, 'failed stash acknowledgments'):
             self.check(self.rows, log)
+        push.update(out='', err='fatal: stash reflog no longer records saved commit ' + '1'*40 + '\n')
+        self.check(self.rows, 'epoch 1 stash acknowledged before failure ' + '1'*40 + '\n' + log)
+        push['err'] = push['err'].replace('1'*40, '2'*40)
+        with self.assertRaisesRegex(ValueError, 'wrong prior stash tip'):
+            self.check(self.rows, 'epoch 1 stash acknowledged before failure ' + '1'*40 + '\n' + log)
 
     def test_disjoint_calls(self):
         for row in self.rows:
