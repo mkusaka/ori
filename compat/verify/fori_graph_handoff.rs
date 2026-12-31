@@ -7,6 +7,9 @@ mod parents;
 #[path = "../../crates/fori/history/src/graph/dates.rs"]
 mod dates;
 mod graph_path;
+mod graph_words;
+mod graph_overflow;
+use graph_overflow::{Row, valid as encodable};
 mod graph_admission;
 mod graph_ordinals;
 use dates::Generation;
@@ -286,6 +289,20 @@ fn validate(base: &[Generation], rows: &[Generation], order: &[usize], k: usize,
     ensures prefix(base@,rows@,raw@,r.start as int,r.end as int,zero(),m),
         recurrence(rows@[order@[k as int] as int],stamp,m),
 {
+    let out = arrange(rows,order);
+    verify_view(base,rows,order,k,raw,r,stamp,cursor,tail,corrected,&out)
+}
+
+fn verify_view(base: &[Generation], rows: &[Generation], order: &[usize], k: usize,
+    raw: &[u32], r: Range<usize>, stamp: u64, cursor: usize, tail: &[[u8; 4]], corrected: bool,
+    out: &[Generation]) -> (m: Generation)
+    requires idle(base@), permutation(order@,rows@.len()), k < order@.len(), sorted(rows@,order@,out@),
+        base@.len()+rows@.len() <= 0x7000_0000, r.start <= r.end <= raw@.len(),
+        exact(base@,rows@,raw@,r,stamp,order@[k as int] as int),
+        fits(cursor+extra(r.end-r.start)+tail@.len()),
+    ensures prefix(base@,rows@,raw@,r.start as int,r.end as int,zero(),m),
+        recurrence(rows@[order@[k as int] as int],stamp,m),
+{
     let ghost i = order@[k as int] as int;
     let (_,rest) = raw.split_at(r.start);
     let (edges,_) = rest.split_at(r.end-r.start);
@@ -299,14 +316,13 @@ fn validate(base: &[Generation], rows: &[Generation], order: &[usize], k: usize,
     }
     let (_,decoded,_,accepted) = round_trip(base.len(),rows.len(),order,k,edges,cursor,tail);
     assert(accepted);
-    let out = arrange(rows,order);
     proof {
         assert forall|j: int| 0 <= j < decoded@.len() implies
             #[trigger] same(base@.len() as usize,order@,raw@[r.start+j],decoded@[j]) by {
             assert(same(base@.len() as usize,order@,edges@[j],decoded@[j]));
         }
     }
-    let m = maxima(base,&out,&decoded,Ghost(rows@),Ghost(order@),Ghost(raw@),Ghost(r),Ghost(stamp),Ghost(i));
+    let m = maxima(base,out,&decoded,Ghost(rows@),Ghost(order@),Ghost(raw@),Ghost(r),Ghost(stamp),Ghost(i));
     let child = out[k];
     let packed = dates::pack(child.level,stamp);
     let level = dates::level(packed);
@@ -314,5 +330,114 @@ fn validate(base: &[Generation], rows: &[Generation], order: &[usize], k: usize,
     let invalid = dates::invalid(corrected,maximum,value);
     assert(value > 0 && !invalid);
     m
+}
+
+// F205: remove a discovery index, not a date. Distinct rows can have
+// identical timestamps, dates and even identical overflow payloads.
+spec fn aligned(src: Seq<Row>, order: Seq<usize>, dst: Seq<Row>) -> bool {
+    &&& dst.len() == order.len()
+    &&& forall|k: int| 0 <= k < dst.len() ==> #[trigger] dst[k] == src[order[k] as int]
+}
+
+proof fn multiplicity(src: Seq<Row>, order: Seq<usize>, dst: Seq<Row>)
+    requires permutation(order,src.len()), src.len() <= usize::MAX, aligned(src,order,dst),
+    ensures src.to_multiset() == dst.to_multiset(),
+    decreases src.len(),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+    if src.len() == 0 { assert(src =~= dst); return; }
+    let k = graph_ordinals::remove_last(order);
+    assert(dst[k] == src.last());
+    assert forall|j: int| 0 <= j < dst.remove(k).len() implies
+        #[trigger] dst.remove(k)[j] == src.drop_last()[order.remove(k)[j] as int] by {
+        let p = if j < k { j } else { j+1 };
+        assert(dst.remove(k)[j] == dst[p]);
+        assert(order.remove(k)[j] == order[p]);
+    }
+    multiplicity(src.drop_last(),order.remove(k),dst.remove(k));
+    assert(src.drop_last() =~= src.remove(src.len()-1));
+    assert(src.contains(src.last()));
+    assert(dst.contains(dst[k]));
+    assert(src.to_multiset().count(src.last()) > 0);
+    assert(dst.to_multiset().count(dst[k]) > 0);
+    assert(src.to_multiset() =~= src.drop_last().to_multiset().insert(src.last()));
+    assert(dst.to_multiset() =~= dst.remove(k).to_multiset().insert(dst[k]));
+}
+
+spec fn pairs(rows: Seq<Generation>, stamps: Seq<u64>, src: Seq<Row>) -> bool {
+    &&& src.len() == rows.len()
+    &&& forall|i: int| 0 <= i < src.len() ==> #[trigger] src[i] == (stamps[i],rows[i].date)
+}
+
+fn project(rows: &[Generation], stamps: &[u64], order: &[usize]) -> (p: (Vec<Row>,Vec<Row>))
+    requires permutation(order@,rows@.len()), stamps@.len() == rows@.len(),
+        forall|i: int| 0 <= i < rows@.len() ==> (#[trigger] rows@[i]).date >= stamps@[i] % 0x4_0000_0000,
+    ensures pairs(rows@,stamps@,p.0@), aligned(p.0@,order@,p.1@), encodable(p.0@), encodable(p.1@),
+        p.0@.to_multiset() == p.1@.to_multiset(),
+{
+    let mut src = Vec::new();
+    let mut dst = Vec::new();
+    while src.len() < rows.len()
+        invariant permutation(order@,rows@.len()), stamps@.len() == rows@.len(),
+            src@.len() == dst@.len() <= rows@.len(),
+            forall|i: int| 0 <= i < src@.len() ==> #[trigger] src@[i] == (stamps@[i],rows@[i].date),
+            forall|k: int| 0 <= k < dst@.len() ==> #[trigger] dst@[k] ==
+                (stamps@[order@[k] as int],rows@[order@[k] as int].date),
+        decreases rows@.len()-src@.len(),
+    {
+        let i = src.len();
+        let j = order[i];
+        src.push((stamps[i],rows[i].date));
+        dst.push((stamps[j],rows[j].date));
+    }
+    proof { multiplicity(src@,order@,dst@); }
+    (src,dst)
+}
+
+// F206: one shared overflow image serves all reads, including rows that
+// precede later appends. Use the packed time, never the untruncated stamp.
+fn decode(rows: &[Generation], order: &[usize], src: &[Row], dst: &[Row]) -> (out: Vec<Generation>)
+    requires permutation(order@,rows@.len()), idle(rows@), src@.len() == rows@.len() < 0x8000_0000,
+        aligned(src@,order@,dst@), encodable(src@), encodable(dst@),
+        src@.to_multiset() == dst@.to_multiset(), graph_overflow::count(dst@)*8 <= usize::MAX,
+        forall|i: int| 0 <= i < rows@.len() ==> (#[trigger] src@[i]).1 == rows@[i].date,
+    ensures sorted(rows@,order@,out@),
+{
+    let (words,wide) = graph_overflow::encode(src,dst);
+    let mut out = Vec::new();
+    while out.len() < order.len()
+        invariant permutation(order@,rows@.len()), idle(rows@), aligned(src@,order@,dst@),
+            encodable(dst@), graph_overflow::history(dst@,words@,wide@), wide@.len()*8 <= usize::MAX,
+            out@.len() <= words@.len() == order@.len(),
+            forall|i: int| 0 <= i < rows@.len() ==> (#[trigger] src@[i]).1 == rows@[i].date,
+            forall|k: int| 0 <= k < out@.len() ==> #[trigger] out@[k] == rows@[order@[k] as int],
+        decreases order@.len()-out@.len(),
+    {
+        let k = out.len();
+        let i = order[k];
+        let (stamp,level) = graph_words::fields(rows[i].level,dst[k].0);
+        let date = graph_overflow::lookup(dst,&words,&wide,k,stamp).unwrap();
+        assert(date == rows@[i as int].date);
+        out.push(Generation { level: level as u32, date });
+    }
+    out
+}
+
+// F207: the child and every local parent now come from the readback.
+fn readback(base: &[Generation], rows: &[Generation], order: &[usize], k: usize,
+    raw: &[u32], r: Range<usize>, stamps: &[u64], cursor: usize, tail: &[[u8; 4]]) -> (m: Generation)
+    requires idle(base@), idle(rows@), permutation(order@,rows@.len()), k < order@.len(),
+        base@.len()+rows@.len() <= 0x7000_0000, r.start <= r.end <= raw@.len(),
+        stamps@.len() == rows@.len(), 8*rows@.len() <= usize::MAX,
+        forall|i: int| 0 <= i < rows@.len() ==> (#[trigger] rows@[i]).date >= stamps@[i] % 0x4_0000_0000,
+        exact(base@,rows@,raw@,r,stamps@[order@[k as int] as int],order@[k as int] as int),
+        fits(cursor+extra(r.end-r.start)+tail@.len()),
+    ensures prefix(base@,rows@,raw@,r.start as int,r.end as int,zero(),m),
+        recurrence(rows@[order@[k as int] as int],stamps@[order@[k as int] as int],m),
+{
+    let (src,dst) = project(rows,stamps,order);
+    proof { graph_overflow::bound(dst@); }
+    let out = decode(rows,order,&src,&dst);
+    verify_view(base,rows,order,k,raw,r,stamps[order[k]],cursor,tail,true,&out)
 }
 }

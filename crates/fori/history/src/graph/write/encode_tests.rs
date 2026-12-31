@@ -206,6 +206,39 @@ fn equal_dates_own_distinct_overflow_words_in_output_order() -> Test {
 }
 
 #[test]
+fn computed_dates_follow_sorted_parents_across_repeated_high_timestamps() -> Test {
+    let mut plan = plan::<Sha1>();
+    plan.rows.truncate(5);
+    plan.order.clear();
+    plan.edges = vec![1, 2, 3, 4];
+    let wrap = 1u64 << 34;
+    // Two identical roots, a direct date between them and a later root.
+    // The child sorts before the parent that sets its corrected date.
+    let inputs = [(2, 5), (5, wrap + 17), (3, 7), (1, wrap + 17), (4, wrap + 31)];
+    for (row, (key, stamp)) in plan.rows.iter_mut().zip(inputs) {
+        row.id = id(key);
+        row.time = stamp;
+        row.parents = if key == 2 { 0..4 } else { 4..4 };
+        row.generation = Generation::default();
+    }
+    plan.generations()?;
+    plan.sort_positions()?;
+    assert_eq!(plan.order, [3, 0, 2, 4, 1]);
+    let graph = Graph::<Sha1>::parse(plan.encode(true, None)?.bytes).ok_or("layer")?;
+    let layer = graph.layers.first().ok_or("layer")?;
+    let wide = layer.chunk(&layer.chunks.overflow).ok_or("GDO2")?;
+    assert_eq!(wide, [wrap, wrap + 27, wrap, wrap].map(u64::to_be_bytes).as_flattened());
+    let child = graph.find(id(2))?.ok_or("child")?;
+    assert_eq!(child.parents().collect::<Vec<_>>(), [4, 2, 0, 3]);
+    assert_eq!((child.time, child.generation), (5, wrap + 32));
+    for (key, stamp) in inputs.into_iter().skip(1) {
+        let parent = graph.find(id(key))?.ok_or("root")?;
+        assert_eq!((parent.time, parent.generation), (stamp % wrap, stamp));
+    }
+    Ok(())
+}
+
+#[test]
 fn optional_chunks_must_fill_their_own_ranges_exactly() {
     // Keep the row count fixed while substituting a row with more or
     // fewer extra parents or corrected-date overflow words.

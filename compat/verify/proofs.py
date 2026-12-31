@@ -2256,6 +2256,9 @@ PROOFS = [
         ("resolve", "compat/verify/fori_graph_handoff.rs", "Some(k) => out[k],", "Some(k) => out[0],", "postcondition not satisfied"),
         ("merge", GRAPH_DATES, "date: saved.date.max(parent.date)", "date: saved.date.min(parent.date)", "postcondition not satisfied"),
         ("invalid", GRAPH_DATES, "value != 0 && !saturated && value <= maximum", "value != 0 && value <= maximum", "postcondition not satisfied"),
+        ("offset", GRAPH_DATES, "date.checked_sub(time(stamp))", "date.checked_sub(stamp)", "postcondition not satisfied"),
+        ("corrected", GRAPH_DATES, "stamp.checked_add(delta)", "stamp.checked_add(0)", "postcondition not satisfied"),
+        ("decode", "compat/verify/fori_graph_handoff.rs", "fields(rows[i].level,dst[k].0)", "fields(rows[k].level,dst[k].0)", "invariant not satisfied at end of loop body"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

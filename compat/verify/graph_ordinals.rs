@@ -431,12 +431,11 @@ proof fn erase(rows: Rows, order: Seq<usize>, k: int)
 
 pub(super) closed spec fn discovery(n: nat) -> Seq<usize> { Seq::new(n,|i: int| i as usize) }
 
-proof fn reorder(rows: Rows, order: Seq<usize>)
-    requires permutation(order,order.len()), order.len() <= rows.len() <= usize::MAX,
-    ensures sum(rows,order) == sum(rows,discovery(order.len())),
-    decreases order.len(),
+pub(super) proof fn remove_last(order: Seq<usize>) -> (k: int)
+    requires permutation(order,order.len()), 0 < order.len() <= usize::MAX,
+    ensures 0 <= k < order.len(), order[k]+1 == order.len(),
+        permutation(order.remove(k),order.remove(k).len()),
 {
-    if order.len() == 0 { reveal(sum); return; }
     let last = (order.len()-1) as usize;
     assert(order.contains(last));
     let k = choose|k: int| 0 <= k < order.len() && order[k] == last;
@@ -456,6 +455,18 @@ proof fn reorder(rows: Rows, order: Seq<usize>)
         let b = if j < k { j } else { j+1 };
         assert(order[a] != order[b]);
     }
+    k
+}
+
+proof fn reorder(rows: Rows, order: Seq<usize>)
+    requires permutation(order,order.len()), order.len() <= rows.len() <= usize::MAX,
+    ensures sum(rows,order) == sum(rows,discovery(order.len())),
+    decreases order.len(),
+{
+    if order.len() == 0 { reveal(sum); return; }
+    let last = (order.len()-1) as usize;
+    let k = remove_last(order);
+    let rest = order.remove(k);
     reorder(rows,rest);
     erase(rows,order,k);
     let d = discovery(order.len());

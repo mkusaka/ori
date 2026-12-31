@@ -1,19 +1,28 @@
 //! Size in discovery order, assign GDO2 ordinals in output order.
-use super::{dates, diagnose, emit, read};
+use super::dates;
+use super::graph_words::{diagnose, emit, read};
 use vstd::prelude::*;
 
 verus! {
-type Row = (u64,u64); // original timestamp, corrected date
+pub(super) type Row = (u64,u64); // original timestamp, corrected date
 
-spec fn delta(r: Row) -> int { r.1 - r.0 % 0x4_0000_0000 }
+pub(super) open spec fn delta(r: Row) -> int { r.1 - r.0 % 0x4_0000_0000 }
 
 spec fn weight(r: Row) -> int { if delta(r) >= 0x8000_0000 { 1 } else { 0 } }
 
 #[verifier::opaque]
-spec fn count(s: Seq<Row>) -> int
+pub(super) closed spec fn count(s: Seq<Row>) -> int
     decreases s.len(),
 {
     if s.len() == 0 { 0 } else { count(s.drop_last()) + weight(s.last()) }
+}
+
+pub(super) proof fn bound(s: Seq<Row>)
+    ensures count(s) <= s.len(),
+    decreases s.len(),
+{
+    reveal(count);
+    if s.len() > 0 { bound(s.drop_last()); }
 }
 
 proof fn remove(s: Seq<Row>, i: int)
@@ -93,7 +102,7 @@ proof fn owner(s: Seq<Row>, n: int, k: int) -> (i: int)
     i
 }
 
-spec fn valid(s: Seq<Row>) -> bool {
+pub(super) open spec fn valid(s: Seq<Row>) -> bool {
     forall|i: int| 0 <= i < s.len() ==> delta(#[trigger] s[i]) >= 0
 }
 
@@ -130,7 +139,7 @@ spec fn stored(s: Seq<Row>, words: Seq<u32>, wide: Seq<u64>, i: int) -> bool {
     }
 }
 
-spec fn history(s: Seq<Row>, words: Seq<u32>, wide: Seq<u64>) -> bool {
+pub(super) closed spec fn history(s: Seq<Row>, words: Seq<u32>, wide: Seq<u64>) -> bool {
     &&& words.len() <= s.len()
     &&& wide.len() == rank(s,words.len() as int)
     &&& forall|i: int| 0 <= i < words.len() ==> #[trigger] stored(s,words,wide,i)
@@ -155,7 +164,7 @@ fn append(rows: &[Row], total: usize, words: &mut Vec<u32>, wide: &mut Vec<u64>)
     }
 }
 
-spec fn covered(s: Seq<Row>, words: Seq<u32>, wide: Seq<u64>, k: int) -> bool {
+pub(super) closed spec fn covered(s: Seq<Row>, words: Seq<u32>, wide: Seq<u64>, k: int) -> bool {
     exists|i: int| 0 <= i < words.len() && #[trigger] words[i] == 0x8000_0000+k &&
         wide[k] == delta(s[i]) &&
         forall|j: int| 0 <= j < words.len() && #[trigger] words[j] == 0x8000_0000+k ==> j == i
@@ -175,7 +184,7 @@ proof fn coverage(s: Seq<Row>, words: Seq<u32>, wide: Seq<u64>)
     }
 }
 
-fn encode(discovery: &[Row], rows: &[Row]) -> (out: (Vec<u32>,Vec<u64>))
+pub(super) fn encode(discovery: &[Row], rows: &[Row]) -> (out: (Vec<u32>,Vec<u64>))
     requires valid(discovery@), valid(rows@), discovery@.len() == rows@.len(),
         discovery@.to_multiset() == rows@.to_multiset(), rows@.len() < 0x8000_0000,
         count(rows@)*8 <= usize::MAX,
@@ -200,6 +209,19 @@ fn encode(discovery: &[Row], rows: &[Row]) -> (out: (Vec<u32>,Vec<u64>))
     (words,wide)
 }
 
+pub(super) fn lookup(rows: &[Row], words: &[u32], wide: &[u64], q: usize, stamp: u64)
+    -> (result: Option<u64>)
+    requires valid(rows@), history(rows@,words@,wide@), q < words@.len(),
+        wide@.len()*8 <= usize::MAX, stamp == rows@[q as int].0 % 0x4_0000_0000,
+    ensures result == Some(rows@[q as int].1),
+{
+    assert(stored(rows@,words@,wide@,q as int));
+    let word = words[q];
+    let bad = diagnose(0,wide.len()*8,word);
+    assert(!bad);
+    read(stamp,word,wide)
+}
+
 fn check(discovery: &[Row], rows: &[Row], q: usize) -> (result: Option<u64>)
     requires valid(discovery@), valid(rows@), discovery@.len() == rows@.len(),
         discovery@.to_multiset() == rows@.to_multiset(), q < rows@.len() < 0x8000_0000,
@@ -207,11 +229,7 @@ fn check(discovery: &[Row], rows: &[Row], q: usize) -> (result: Option<u64>)
     ensures result == Some(rows@[q as int].1),
 {
     let (words,wide) = encode(discovery,rows);
-    assert(stored(rows@,words@,wide@,q as int));
-    let word = words[q];
-    let bad = diagnose(0,wide.len()*8,word);
-    assert(!bad);
     let stamp = dates::time(rows[q].0);
-    read(stamp,word,&wide)
+    lookup(rows,&words,&wide,q,stamp)
 }
 }

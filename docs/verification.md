@@ -4115,6 +4115,31 @@ This does not check the enclosing graph verifier, storage reads or ID sort.
 Controls substitute local row zero, minimize dates and drop the saturation
 exception.
 
+### F205–F207 — sorted generation checks after corrected-date readback (F199 root)
+
+`fori_graph_handoff::readback` uses the F204 parent checks with a view
+reconstructed from one complete set of CDAT, GDA2 and GDO2 values. F163
+and F199 share `graph_words.rs` and `graph_overflow.rs`; both import the
+same production `graph/dates.rs` and `graph/bounds.rs`.
+
+* F205: `project` derives discovery and output timestamp/date pairs from
+  one permutation. `multiplicity` removes one index at a time, proving
+  the multiset premise of F169 even when entire pairs repeat.
+* F206: `decode` uses the discovery size and sorted overflow assignments
+  from F171. Every output row takes its level and low 34 time bits from
+  the packed fields. `lookup` checks and reads the selected offset from
+  the completed image, recovering the full date, not just the low bits.
+* F207: `verify_view` now also runs on this decoded view. For a row with
+  the F186 recurrence, the child and all local parents selected through
+  direct and EDGE positions still satisfy the corrected generation check.
+
+The additional premises are encodable dates (at least the stored time),
+30-bit levels throughout the new layer, and room in `usize` for eight
+bytes per row. Base generations remain supplied. The proof works at word
+boundaries, not byte conversion, I/O or the entire file writer. Controls
+subtract the unmasked timestamp, drop the offset on read and confuse
+sorted rank with discovery index for the packed level.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
