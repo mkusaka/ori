@@ -595,6 +595,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let (journal, ids, completed) = Journal::parse(done.unwrap_or_default(), &todo, |name| {
         Id::parse(name).or_else(|_| crate::ranges::commit(ctx, &objects, name))
     })?;
+    let updates = super::updates::Updates::resume(ctx, &journal, &objects, &labels, onto)?;
     if dropped {
         journal.begin(ctx)?;
         let expanded = super::edit::render(ctx, &objects, &todo, None)?;
@@ -603,7 +604,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         }
         state::discard(ctx, "rebase-merge/dropped")?;
     }
-    let updates = super::updates::Updates::resume(ctx, &journal)?;
     let checkpoint = super::Receipt::<H>::load(&dir, "squash-onto")?;
     let sentinel = checkpoint.map(|r| r.id);
     // Never drop a real parent on the authority of a displaced root marker.

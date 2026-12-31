@@ -8,6 +8,8 @@ use fori_odb::ObjectStore;
 use fori_refs::{Change, Expected, RefName, RefStore};
 use std::collections::{BTreeMap, BTreeSet};
 
+type RewriteChecks<H> = BTreeMap<Id<H>, (Id<H>, Option<Id<H>>)>;
+
 fn name(label: &[u8]) -> Result<Vec<u8>> {
     let full = [b"refs/rewritten/".as_slice(), label].concat();
     RefName::new(&full)?;
@@ -371,6 +373,9 @@ impl<H: HashKind> Labels<H> {
         if !pending.is_empty() {
             return Err(Error::invalid("rebase cleanup ref has no completed label; inspect done and refs-to-delete"));
         }
+        Self::check_mappings(ctx, mapped, "rebase label")
+    }
+    fn check_mappings(ctx: &Context<'_>, mut mapped: RewriteChecks<H>, action: &str) -> Result<()> {
         // Ignore ambiguous mappings when a source was deliberately replayed more than once.
         if !mapped.is_empty() {
             let dir = ctx.repo.layout.git_dir.join("rebase-merge");
@@ -388,12 +393,73 @@ impl<H: HashKind> Labels<H> {
                 }
             }
             if mapped.values().any(|(tip, seen)| seen.is_some_and(|id| id != *tip)) {
-                return Err(Error::invalid(
-                    "rebase label disagrees with rewritten-list; inspect the journal before recovering",
-                ));
+                return Err(Error::invalid(format!(
+                    "{action} disagrees with rewritten-list; inspect the journal before recovering"
+                )));
             }
         }
         Ok(())
+    }
+    // An update-ref records HEAD without moving it. Only the last completed row for a
+    // given ref survives in update-refs, even if another update is still pending.
+    pub(super) fn check_updates(
+        &self,
+        ctx: &Context<'_>,
+        journal: &Journal,
+        onto: Id<H>,
+        checkpoints: &BTreeMap<usize, Id<H>>,
+    ) -> Result<()> {
+        if checkpoints.is_empty() {
+            return Ok(());
+        }
+        let tips: BTreeMap<_, _> = self.list.iter().map(|(full, tip)| (full.as_slice(), *tip)).collect();
+        let mut labels = BTreeMap::new();
+        let mut expected = Some(onto);
+        let mut source = None;
+        let mut mapped = BTreeMap::new();
+        for i in 0..journal.completed {
+            let line = journal.line(i)?;
+            let (verb, arg) = super::edit::word(line);
+            let tip = match super::edit::command(verb) {
+                Some(b"" | b"noop") => continue,
+                Some(b"update-ref") => {
+                    let Some(&tip) = checkpoints.get(&i) else { continue };
+                    if let Some(old) = source.take() {
+                        mapped.insert(old, (tip, None));
+                    }
+                    tip
+                }
+                Some(b"label") => {
+                    let tip = *tips.get(name(arg)?.as_slice()).ok_or_else(|| Error::invalid("missing rebase label"))?;
+                    labels.insert(arg, tip);
+                    tip
+                }
+                Some(b"reset") => {
+                    let key = reset_key(arg);
+                    if !matches!(key, b"HEAD" | b"@") {
+                        expected = labels.get(key).copied();
+                        source = None;
+                    }
+                    continue;
+                }
+                op => {
+                    // Exec and edit can replace HEAD; a source ID alone is not a result.
+                    source = match op {
+                        Some(b"pick" | b"reword" | b"merge") => super::missing::entry::<H>(line).map(|(id, _)| id),
+                        _ => None,
+                    };
+                    expected = None;
+                    continue;
+                }
+            };
+            if expected.is_some_and(|prior| prior != tip) {
+                return Err(Error::invalid(
+                    "update-ref checkpoint disagrees with rebase history; inspect done and update-refs",
+                ));
+            }
+            expected = Some(tip);
+        }
+        Self::check_mappings(ctx, mapped, "update-ref checkpoint")
     }
     pub(super) fn check_removal(&self, ctx: &Context<'_>) -> Result<()> {
         if !self.list.is_empty() {

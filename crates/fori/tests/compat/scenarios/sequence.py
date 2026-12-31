@@ -4184,6 +4184,55 @@ def graph_updates(mode):
     return run
 
 
+def saved_checkpoint(r, mode, producer):
+    divergence(r, False)
+    r.setup('branch', 'mid')
+    r.setup('branch', 'tail')
+    mid = 'update-ref refs/heads/mid'
+    tail = 'update-ref refs/heads/tail'
+    amend = 'exec git commit -q --amend -m revised'
+    rows = {
+        'initial': [mid],
+        'pick': ['pick main', mid],
+        'reword': ['reword main', mid],
+        'siblings': ['pick main', mid, tail],
+        'before': ['pick main', mid, 'label home'],
+        'after': ['pick main', 'label home', mid],
+        'reset': ['label home', 'pick main', 'reset home', mid],
+        'fork': ['pick main', 'label home', 'reset topic', 'reset home', mid],
+        'repeat': [mid, 'pick main', mid],
+        'pending': [mid, 'break', 'pick main', mid],
+        'exec': ['pick main', amend, mid],
+        'exec-pair': ['pick main', amend, mid, tail],
+        'before-exec': ['pick main', mid, amend],
+        'new': ['pick main', 'update-ref refs/heads/new'],
+    }[mode]
+    if mode != 'pending':
+        rows += ['break', 'noop']
+    r.env.update(GIT_SEQUENCE_EDITOR='printf "%s\\n" "$PROGRAM" >"$1"; :', PROGRAM='\n'.join(rows),
+                 GIT_EDITOR='echo revised >"$1"; :')
+    code, _, err = r.call(producer, ['rebase', '-ir', '--update-refs', 'topic'])
+    assert code == 0, (mode, code, err)
+    path = r.root/'.git/rebase-merge/update-refs'
+    branch = 'new' if mode == 'new' else 'mid'
+    lines = path.read_bytes().splitlines(keepends=True)
+    row = lines.index(('refs/heads/'+branch+'\n').encode())+2
+    assert lines[row].strip() != b'0'*len(lines[row].strip())
+    return path, branch, lines, row
+
+
+def resume_checkpoint(mode):
+    def run(r):
+        path, branch, lines, row = saved_checkpoint(r, mode, r.git)
+        yield step('rebase', '--continue')
+        assert not path.parent.exists()
+        expected = r.setup('rev-parse', 'HEAD') if mode == 'pending' else lines[row]
+        assert r.setup('rev-parse', branch) == expected
+        if mode in ('siblings', 'exec-pair'):
+            assert r.setup('rev-parse', 'tail') == expected
+    return run
+
+
 def update_checkpoints(mode):
     def run(r):
         divergence(r, False)
@@ -7867,6 +7916,9 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.short-exec': short_exec(False), 'sequence.attached-exec': short_exec(True),
          'sequence.rebase-exec-fast-forward': rebase_exec_fast_forward,
          **{'sequence.checkpoints-' + m: update_checkpoints(m) for m in ('fold', 'edit')},
+         **{'sequence.resume-checkpoint-'+m: resume_checkpoint(m) for m in (
+             'initial', 'pick', 'reword', 'siblings', 'before', 'after', 'reset', 'fork', 'repeat', 'pending',
+             'exec', 'exec-pair', 'before-exec', 'new')},
          **{'sequence.invalid-todo-' + m: invalid_todo(m) for m in ('merge', 'names', 'fixup', 'oid')},
          'sequence.todo-comment': todo_comments('!'), 'sequence.todo-comment-auto': todo_comments('auto'),
          'sequence.rebase-exec-staged': rebase_exec_staged,

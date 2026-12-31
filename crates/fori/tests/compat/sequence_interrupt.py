@@ -305,6 +305,7 @@ def check_retry(base, trace, kind):
         check_graph_ownership(base/'graph-ownership', kind)
         check_rebase_publication(base/'published-refs', kind)
         check_label_history(base/'label-history', kind)
+        check_update_history(base/'update-history', kind)
         check_root_checkpoint(base/'root-checkpoint', kind)
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
@@ -1711,6 +1712,61 @@ def check_root_checkpoint(base, kind):
             if stage != 'continue':
                 assert r.setup('rev-parse', 'HEAD') == original
             r.setup('fsck', '--strict')
+
+
+def check_update_history(base, kind):
+    from scenarios.sequence import merge_spine, saved_checkpoint
+
+    def check(r, path, branch, rows, row, reason, substitute='main^'):
+        old = r.setup('rev-parse', 'main')
+        original = path.read_bytes()
+        expected = rows[row]
+        rows[row] = r.setup('rev-parse', substitute)
+        assert rows[row] != expected
+        path.write_bytes(b''.join(rows))
+        before = r.state(raw=True)
+        for action in ('--continue', '--skip'):
+            code, out, err = r.call(TOOLS[1], ['rebase', action])
+            assert code == 128 and not out and reason in err, (action, code, err)
+            assert b'Successfully rebased' not in err and b'Updated the following refs' not in err
+            assert r.state(raw=True) == before and r.setup('rev-parse', 'main') == old
+        # Only put back the exact reservation written by the fixture's producer.
+        path.write_bytes(original)
+        code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+        assert code == 0 and not path.parent.exists(), err
+        assert r.setup('rev-parse', branch) == expected and not r.setup('status', '--short')
+        assert r.setup('reflog', '-1', '--format=%H', branch) == expected
+        r.setup('fsck', '--full', '--strict')
+
+    mapping = b'update-ref checkpoint disagrees with rewritten-list'
+    history = b'update-ref checkpoint disagrees with rebase history'
+    for mode in ('initial', 'pick', 'reword', 'siblings', 'before', 'after', 'reset', 'fork', 'repeat',
+                 'exec-pair', 'before-exec', 'new'):
+        r = Repo(base/mode, TOOLS[0], kind)
+        path, branch, rows, row = saved_checkpoint(r, mode, r.git)
+        reason = mapping if mode in ('pick', 'reword', 'repeat', 'before-exec', 'new') else history
+        check(r, path, branch, rows, row, reason)
+
+    # An exec can legitimately replace HEAD. Still reject non-commit targets before publication.
+    for obj in ('main^{tree}', 'main:file'):
+        r = Repo(base/obj, TOOLS[0], kind)
+        path, branch, rows, row = saved_checkpoint(r, 'exec', r.git)
+        check(r, path, branch, rows, row, b'update-ref checkpoint is not a commit', obj)
+
+    for mode, producer in (('git', TOOLS[0]), ('native', TOOLS[1])):
+        r = Repo(base/mode, TOOLS[0], kind)
+        merge_spine(r)
+        r.setup('branch', 'mid', 'main^')
+        r.env.update(GIT_SEQUENCE_EDITOR='awk \'{print} /^update-ref refs\\/heads\\/mid$/{print "break"}\' "$1" >tmp && mv tmp "$1"; :',
+                     GIT_COMMITTER_DATE='1700001000 +0000')
+        code, _, err = r.call(producer, ['rebase', '-fir', '--update-refs', 'start'])
+        assert code == 0, err
+        path = r.root/'.git/rebase-merge/update-refs'
+        rows = path.read_bytes().splitlines(keepends=True)
+        row = rows.index(b'refs/heads/mid\n')+2
+        assert rows[row] == r.setup('rev-parse', 'HEAD') != r.setup('rev-parse', 'mid')
+        check(r, path, 'mid', rows, row, mapping, 'other')
+        assert r.setup('rev-parse', 'main^') == r.setup('rev-parse', 'mid')
 
 
 def check_label_history(base, kind):

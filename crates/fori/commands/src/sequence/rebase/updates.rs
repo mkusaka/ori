@@ -120,10 +120,16 @@ impl<H: HashKind> Updates<H> {
         }
         Ok(())
     }
-    pub(super) fn resume(ctx: &Context<'_>, journal: &Journal) -> Result<Self> {
+    pub(super) fn resume(
+        ctx: &Context<'_>,
+        journal: &Journal,
+        objects: &fori_odb::ObjectStore<H>,
+        labels: &super::topology::Labels<H>,
+        onto: Id<H>,
+    ) -> Result<Self> {
         let updates = Self::load(ctx)?;
         // Continuing a torn journal must not adopt a peer's current tip as the old value.
-        let mut marked = BTreeSet::new();
+        let mut marked = BTreeMap::new();
         let mut pending = BTreeSet::new();
         for i in 0..journal.count() {
             let (verb, key) = super::edit::word(journal.line(i)?);
@@ -134,7 +140,7 @@ impl<H: HashKind> Updates<H> {
                     if after.is_null() {
                         return Err(Error::corrupt("incomplete update-ref checkpoint"));
                     }
-                    marked.insert(key);
+                    marked.insert(key, (i, *after));
                 } else {
                     pending.insert(key);
                 }
@@ -144,8 +150,16 @@ impl<H: HashKind> Updates<H> {
         if updates.entries.iter().any(|(key, (_, after))| after.is_null() && !pending.contains(key.as_slice())) {
             return Err(Error::corrupt("missing pending update-ref command"));
         }
-        if updates.entries.iter().any(|(key, (_, after))| !after.is_null() && !marked.contains(key.as_slice())) {
+        if updates.entries.iter().any(|(key, (_, after))| !after.is_null() && !marked.contains_key(key.as_slice())) {
             return Err(Error::corrupt("unexpected update-ref checkpoint"));
+        }
+        let checkpoints: BTreeMap<_, _> = marked.into_values().collect();
+        labels.check_updates(ctx, journal, onto, &checkpoints)?;
+        let mut checked = BTreeSet::new();
+        for tip in checkpoints.values() {
+            if checked.insert(*tip) && objects.header(tip)?.0 != fori_core::ObjectKind::Commit {
+                return Err(Error::invalid("update-ref checkpoint is not a commit"));
+            }
         }
         Ok(updates)
     }
