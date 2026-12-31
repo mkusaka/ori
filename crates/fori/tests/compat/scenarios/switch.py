@@ -728,9 +728,9 @@ def patch_seed(r):
     assert b'mtime: 1577880000:0' in r.setup('ls-files', '--debug', 'a')
 
 
-def check_patch_stat(r):
-    current = (r.root / 'a').stat()
-    debug = r.setup('ls-files', '--debug', 'a')
+def check_patch_stat(r, name='a'):
+    current = (r.root / name).stat()
+    debug = r.setup('ls-files', '--debug', name)
     assert b'ctime: %d:%d' % divmod(current.st_ctime_ns, 10**9) in debug
     assert b'mtime: %d:%d' % divmod(current.st_mtime_ns, 10**9) in debug
 
@@ -799,15 +799,14 @@ def empty_change(command, case):
         kind = case.removeprefix('manual-')
         added = kind in ('add', 'intent', 'keep', 'source-delete')
         source = kind.startswith('source-')
+        # A same-second recreation of an empty file must still refresh the index.
+        os.utime(r.write(name, b''), (1577880000,) * 2)
         if not added:
-            r.write(name, b'')
             if kind == 'exec':
                 path.chmod(0o755)
             r.setup('add', '--', name)
             r.setup('commit', '-qm', 'empty')
             path.unlink()
-        else:
-            os.utime(r.write(name, b''), (1577880000,) * 2)
         if kind == 'intent':
             r.setup('add', '-N', '--', name)
         elif staged or added or source:
@@ -831,6 +830,8 @@ def empty_change(command, case):
             assert os.path.samestat(original, path.stat()) and path.read_bytes() == b''
         elif not added and not staged and selected:
             assert path.read_bytes() == b'' and bool(path.stat().st_mode & 0o111) == (kind == 'exec')
+            if not source:
+                check_patch_stat(r, name)
         else:
             assert not path.exists()
         in_index = added or not (staged or source)

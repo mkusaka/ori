@@ -423,6 +423,34 @@ def export_branches(lines):
     return helper_pairs(lines, pairs, guards, retry=0)
 
 
+def export_shared(lines):
+    pairs = ["plain ['main', 'alias', 'tip']", "partial ['main', 'alias', 'tip']",
+             "reverse ['base', 'main', 'alias']", "fallback ['main', 'tip', 'other']",
+             "plain ['base', 'main', 'old']", "partial ['main', 'other', 'alias']",
+             'rejected sibling kept previous tracking value', 'middle independent tracking', 'ends independent tracking']
+    guards = ['six invalid reports with full streams but no tracking or replay',
+              'five invalid exchanges left previous tracking intact',
+              'four denied shared batches and preview without export',
+              'one repeated source exported to three targets', 'clean shared retry passed']
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def helper_push_options(lines):
+    pairs = ['plain 4', 'fallback 1', 'plain 3', 'plain 1', 'plain 1', 'plain 2', 'plain 1', 'plain 1',
+             'reject 1', 'plain 1']
+    guards = ['twelve pre-hook refusals and no options on a no-op',
+              'hook veto after negotiation prevented both updates', 'fallback 4 paired']
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def export_options(lines):
+    pairs = ['plain 4', 'fallback 1', 'plain 1', 'plain 1', 'reject 1', 'fallback 4', 'partial 2', 'reverse 1']
+    guards = ['eleven ineligible exports withheld options and stream',
+              'four option failures before hooks and one hook veto before export',
+              'four failed reports without tracking or replay']
+    return helper_pairs(lines, pairs, guards, retry=0)
+
+
 def import_selected(lines):
     pairs = ["plain b'topic/base' ()", "reverse b'main' ()", "plain b'also' ()",
              "fallback b'topic/base' ('--no-tags',)", "wide b'topic/base' ('--no-checkout',)",
@@ -553,6 +581,82 @@ def import_unresolved_head(lines):
     return helper_pairs(lines, pairs, guards, retry=None)
 
 
+def import_guess(lines):
+    def selection(mode, default, branch, *flags):
+        return f"{mode} {default} b'refs/heads/{branch}' {flags}"
+
+    pairs = []
+    for flags in ((), ('--single-branch',)):
+        pairs.extend([selection('plain', 'main', 'main', *flags), selection('master', 'other', 'master', *flags),
+                      selection('master', 'main', 'main', *flags), selection('plain', 'other', 'alias', *flags),
+                      selection('reverse', 'other', 'main', *flags), selection('reverse', 'alias', 'alias', *flags, '--no-tags'),
+                      selection('old', 'main', 'topic', *flags, '--no-tags'), selection('upper', 'main', 'main', *flags, '--bare'),
+                      selection('fallback', 'alias', 'alias', *flags, '--ref-format=reftable')])
+    # A full clone can resolve an unknown main from the stream; single-branch must pick before import.
+    pairs.extend([selection('mixed', 'main', 'alias', '--single-branch'), selection('plain', 'main', 'main', '--mirror'),
+                  selection('plain', 'main', 'main', '-b', 'topic'), selection('mixed', 'main', 'main'),
+                  selection('resolve-shift', 'main', 'alias'), selection('resolve-shift-old', 'main', 'main'),
+                  selection('resolve-shift-old', 'topic', 'topic'), selection('unknown', 'main', 'main'),
+                  selection('resolve-plain', 'main', 'main'), selection('resolve-plain', 'other', 'alias'),
+                  selection('resolve-reverse', 'other', 'main'), selection('resolve-reverse', 'alias', 'alias', '--no-tags'),
+                  selection('resolve-upper', 'main', 'main', '--bare'), selection('resolve-old', 'main', 'topic', '--ref-format=reftable'),
+                  selection('resolve-old', 'main', 'topic', '--no-tags'), selection('resolve-master', 'other', 'master'),
+                  selection('resolve-master', 'main', 'main'), selection('resolve-unknown-master', 'other', 'master'),
+                  selection('resolve-mixed-known', 'main', 'main'), selection('resolve-other', 'topic', 'alias'),
+                  selection('resolve-fallback', 'alias', 'alias', '--mirror'),
+                  selection('resolve-fallback', 'main', 'main', '-b', 'topic')])
+    guards = ['fourteen failed imports without publication or replay',
+              selection('plain', 'main', 'main', '--single-branch') + ' paired',
+              'eleven unresolved imports refused without publication or replay',
+              selection('resolve-plain', 'main', 'main') + ' paired',
+              'four failures before ref preparation and witnessed successful retry']
+    for backend in ('files', 'reftable'):
+        for mode, label in (('plain', 'private'), ('resolve-plain', 'deferred private')):
+            guards.extend([f'{backend} {label} peer retained before checkout',
+                           selection(mode, 'main', 'main', '--ref-format=' + backend) + ' paired'])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def import_exact(lines):
+    pairs = [f"head-{mode} ('--revision=HEAD',)" for mode in ('plain', 'only', 'fallback', 'mandatory', 'unknown')]
+    pairs.extend(["head-plain ('--revision=HEAD', '--bare')", "head-plain ('--revision=HEAD', '--ref-format=reftable')",
+                  "main-symbolic ('--revision=HEAD',)", "base-collision ('--revision=base',)",
+                  "topic-plain ('--single-branch', '-b', 'topic')", "main-plain ('--single-branch', '-b', 'main')"])
+    for key, namespace in [('main', 'heads'), ('topic', 'heads'), ('base', 'tags')]:
+        pairs.extend([f"{key}-plain ('--revision={key}',)", f"{key}-unknown ('--revision=refs/{namespace}/{key}',)",
+                      f"{key}-plain ('--single-branch', '-b', '{key}', '--no-tags')",
+                      f"{key}-fallback ('--single-branch', '-b', '{key}', '--bare', '--no-tags')"])
+    guards = []
+    for key, revision in [('head', 'HEAD'), ('main', 'main'), ('base', 'base')]:
+        guards.extend([f'{key} eight failed imports without publication or replay',
+                       f"{key}-plain ('--revision={revision}',) paired"])
+    guards.extend(['eleven ineligible mappings stopped at capabilities', 'eleven unsupported selections refused before import'])
+    for backend in ('files', 'reftable'):
+        guards.extend([f'{backend} exact private peer retained before checkout',
+                       f"head-plain ('--revision=HEAD', '--ref-format={backend}') paired"])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def import_exact_set(lines):
+    main = "b'refs/heads/main'"
+    pairs = [f"plain {main} ('--revision=main',)", "two b'HEAD' ('--revision=HEAD',)",
+             f"symbolic {main} ('--revision=HEAD',)", "reverse b'HEAD' ('--revision=HEAD', '--bare')",
+             "mandatory b'refs/heads/alias' ('--revision=refs/heads/alias',)", "many b'refs/tags/base' ('--revision=base',)",
+             f"limit {main} ('--revision=main',)", f"fallback {main} ('--single-branch', '-b', 'main')",
+             "plain b'refs/heads/topic' ('--single-branch', '-b', 'topic', '--ref-format=reftable')",
+             "reverse b'refs/tags/base' ('--single-branch', '-b', 'base', '--no-tags')",
+             "plain b'refs/heads/alias' ('--single-branch', '-b', 'alias', '--bare')"]
+    for ref, name in [('HEAD', 'HEAD'), ('refs/heads/main', 'main'), ('refs/heads/topic', 'topic'), ('refs/tags/base', 'base')]:
+        pairs.append(f"unknown b'{ref}' ('--revision={name}',)")
+    guards = ['twelve invalid mapping sets rejected at capabilities',
+              'twelve rejected selections or streams without publication or replay',
+              f"reverse {main} ('--revision=main',) paired"]
+    for backend in ('files', 'reftable'):
+        guards.extend([f'{backend} selected private peer retained before checkout',
+                       f"reverse {main} ('--revision=main', '--ref-format={backend}') paired"])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
 def import_private(lines):
     pairs = ['plain ()', 'one ()', 'flat ()', "reverse ('--ref-format=reftable',)", "fallback ('--no-tags',)",
              "plain ('-b', 'topic/base')", "plain ('--single-branch',)",
@@ -638,7 +742,10 @@ def audit(path, runner_os='Linux', *, require_folded=False):
                         'import-tag-checkout.txt': import_tag_checkout, 'import-bare.txt': import_bare,
                         'import-unknown.txt': import_unknown, 'import-revision.txt': import_revision,
                         'import-local-revision.txt': import_local_revision, 'import-direct-head.txt': import_direct_head,
-                        'import-unresolved-head.txt': import_unresolved_head})
+                        'import-unresolved-head.txt': import_unresolved_head, 'import-guess.txt': import_guess,
+                        'import-exact.txt': import_exact, 'import-exact-set.txt': import_exact_set,
+                        'export-shared.txt': export_shared, 'helper-push-options.txt': helper_push_options,
+                        'export-options.txt': export_options})
     failures = []
     with (nullcontext(None) if isinstance(path, Path) and path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():

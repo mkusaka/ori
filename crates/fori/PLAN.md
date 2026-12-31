@@ -4,6 +4,10 @@
 
 Recheck `submodule.status-index-flags` against Git and against the candidate on both reftable hashes. Require all eight steps and both strict fscks, not just a matching checkout. Check the other registered child scenarios for changed URLs or physical table layouts.
 
+Compare `restore.patch-zero-exec` against Git itself with a fixed original modification time. Require the empty executable and refreshed index timestamps. Recheck `revision.empty-head-log` after expiry and `sequence.guard-checkout-auto-directory` after the checkout refusal. Require exit 128, the same recovery refs and objects, staged deletion, worktree and cached tree. Report wording separately.
+
+Check implicit helper clones with unknown tips and explicit selections with one or several exact mappings. Check option negotiation on both direct pushes and exports. A rejected sibling must retain its previous tracking value when another target shares its source.
+
 Check explicit helper clone selections on Linux with unknown, direct and dangling `HEAD`. Verify each [helper log](tests/compat/README.md) against Git and the candidate. Distinguish refusals before import from failed snapshots, and require the competing ref to survive before crediting the retry.
 
 Verify recursive push signing and capability exits in all four formats with `--require-child-push`. Check Linux overlap separately for eight signing receipts and 24 failed previews. A parent hook repairing the receiver must not authorize a send in the same invocation.

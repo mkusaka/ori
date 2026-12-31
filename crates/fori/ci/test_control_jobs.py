@@ -302,9 +302,12 @@ class RestoredChecks(unittest.TestCase):
         suites = ('helper_options', 'helper_ref_bytes', 'export_branches', 'import_selected',
                   'import_default', 'import_branches', 'import_duplex', 'import_tags', 'import_private',
                   'import_namespaces', 'import_tag_checkout', 'import_bare', 'import_unknown', 'import_revision',
-                  'import_local_revision', 'import_direct_head', 'import_unresolved_head')
+                  'import_local_revision', 'import_direct_head', 'import_unresolved_head', 'import_guess',
+                  'import_exact', 'import_exact_set', 'export_shared', 'helper_push_options', 'export_options')
         for failed, client in [('helper_options', 'oracle'), ('helper_options', 'candidate'),
-                               ('import_revision', 'oracle'), ('import_unresolved_head', 'candidate'), ('', None)]:
+                               ('import_revision', 'oracle'), ('import_unresolved_head', 'candidate'),
+                               ('import_guess', 'oracle'), ('import_exact_set', 'candidate'),
+                               ('export_options', 'candidate'), ('', None)]:
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 prefix = 'cd "$WORK"\n' + stub
                 self.assertEqual(self.shell(prefix + script, WORK=tmp, RUNNER_OS='macOS').returncode, 0)

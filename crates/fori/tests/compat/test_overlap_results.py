@@ -8,7 +8,9 @@ import zipfile
 
 from overlap import Repo, compare
 from names_pairs import PAIRS
-from overlap_results import (CASES, audit, export_branches, folded, helper_archive, helper_exports, helper_imports,
+from overlap_results import (CASES, audit, export_branches, export_options, export_shared, folded,
+                             helper_archive, helper_exports, helper_imports, helper_push_options, import_exact,
+                             import_exact_set, import_guess,
                              helper_options, helper_ref_bytes, import_bare, import_branches, import_default, import_duplex,
                              import_direct_head, import_local_revision, import_namespaces, import_private, import_revision,
                              import_selected, import_tag_checkout, import_tags, import_unknown, import_unresolved_head,
@@ -173,6 +175,143 @@ def selection_log(pairs, controls):
             if native:
                 rows.extend(f'{fmt} {line}' for line in controls)
     return rows
+
+
+def shared_rows():
+    return selection_log([
+        "plain ['main', 'alias', 'tip']", "partial ['main', 'alias', 'tip']", "reverse ['base', 'main', 'alias']",
+        "fallback ['main', 'tip', 'other']", "plain ['base', 'main', 'old']", "partial ['main', 'other', 'alias']",
+        'rejected sibling kept previous tracking value', 'middle independent tracking', 'ends independent tracking'],
+        ['six invalid reports with full streams but no tracking or replay',
+         'five invalid exchanges left previous tracking intact', 'four denied shared batches and preview without export',
+         'one repeated source exported to three targets', 'clean shared retry passed'])
+
+
+def push_option_rows(export=False):
+    if export:
+        return selection_log(['plain 4', 'fallback 1', 'plain 1', 'plain 1', 'reject 1', 'fallback 4', 'partial 2', 'reverse 1'],
+                             ['eleven ineligible exports withheld options and stream',
+                              'four option failures before hooks and one hook veto before export',
+                              'four failed reports without tracking or replay', 'plain 4 paired'])
+    return selection_log(['plain 4', 'fallback 1', 'plain 3', 'plain 1', 'plain 1', 'plain 2', 'plain 1', 'plain 1',
+                          'reject 1', 'plain 1'], ['twelve pre-hook refusals and no options on a no-op',
+                                                 'hook veto after negotiation prevented both updates', 'fallback 4 paired'])
+
+
+def exact_rows():
+    pairs = """head-plain ('--revision=HEAD',)
+head-only ('--revision=HEAD',)
+head-fallback ('--revision=HEAD',)
+head-mandatory ('--revision=HEAD',)
+head-unknown ('--revision=HEAD',)
+head-plain ('--revision=HEAD', '--bare')
+head-plain ('--revision=HEAD', '--ref-format=reftable')
+main-symbolic ('--revision=HEAD',)
+base-collision ('--revision=base',)
+topic-plain ('--single-branch', '-b', 'topic')
+main-plain ('--single-branch', '-b', 'main')
+main-plain ('--revision=main',)
+main-unknown ('--revision=refs/heads/main',)
+main-plain ('--single-branch', '-b', 'main', '--no-tags')
+main-fallback ('--single-branch', '-b', 'main', '--bare', '--no-tags')
+topic-plain ('--revision=topic',)
+topic-unknown ('--revision=refs/heads/topic',)
+topic-plain ('--single-branch', '-b', 'topic', '--no-tags')
+topic-fallback ('--single-branch', '-b', 'topic', '--bare', '--no-tags')
+base-plain ('--revision=base',)
+base-unknown ('--revision=refs/tags/base',)
+base-plain ('--single-branch', '-b', 'base', '--no-tags')
+base-fallback ('--single-branch', '-b', 'base', '--bare', '--no-tags')""".splitlines()
+    return selection_log(pairs, [
+        'head eight failed imports without publication or replay', pairs[0] + ' paired',
+        'main eight failed imports without publication or replay', pairs[11] + ' paired',
+        'base eight failed imports without publication or replay', pairs[19] + ' paired',
+        'eleven ineligible mappings stopped at capabilities', 'eleven unsupported selections refused before import',
+        'files exact private peer retained before checkout', "head-plain ('--revision=HEAD', '--ref-format=files') paired",
+        'reftable exact private peer retained before checkout', pairs[6] + ' paired'])
+
+
+def exact_set_rows():
+    pairs = """plain b'refs/heads/main' ('--revision=main',)
+two b'HEAD' ('--revision=HEAD',)
+symbolic b'refs/heads/main' ('--revision=HEAD',)
+reverse b'HEAD' ('--revision=HEAD', '--bare')
+mandatory b'refs/heads/alias' ('--revision=refs/heads/alias',)
+many b'refs/tags/base' ('--revision=base',)
+limit b'refs/heads/main' ('--revision=main',)
+fallback b'refs/heads/main' ('--single-branch', '-b', 'main')
+plain b'refs/heads/topic' ('--single-branch', '-b', 'topic', '--ref-format=reftable')
+reverse b'refs/tags/base' ('--single-branch', '-b', 'base', '--no-tags')
+plain b'refs/heads/alias' ('--single-branch', '-b', 'alias', '--bare')
+unknown b'HEAD' ('--revision=HEAD',)
+unknown b'refs/heads/main' ('--revision=main',)
+unknown b'refs/heads/topic' ('--revision=topic',)
+unknown b'refs/tags/base' ('--revision=base',)""".splitlines()
+    return selection_log(pairs, [
+        'twelve invalid mapping sets rejected at capabilities',
+        'twelve rejected selections or streams without publication or replay',
+        "reverse b'refs/heads/main' ('--revision=main',) paired",
+        'files selected private peer retained before checkout',
+        "reverse b'refs/heads/main' ('--revision=main', '--ref-format=files') paired",
+        'reftable selected private peer retained before checkout',
+        "reverse b'refs/heads/main' ('--revision=main', '--ref-format=reftable') paired"])
+
+
+def guess_rows():
+    pairs = """plain main b'refs/heads/main' ()
+master other b'refs/heads/master' ()
+master main b'refs/heads/main' ()
+plain other b'refs/heads/alias' ()
+reverse other b'refs/heads/main' ()
+reverse alias b'refs/heads/alias' ('--no-tags',)
+old main b'refs/heads/topic' ('--no-tags',)
+upper main b'refs/heads/main' ('--bare',)
+fallback alias b'refs/heads/alias' ('--ref-format=reftable',)
+plain main b'refs/heads/main' ('--single-branch',)
+master other b'refs/heads/master' ('--single-branch',)
+master main b'refs/heads/main' ('--single-branch',)
+plain other b'refs/heads/alias' ('--single-branch',)
+reverse other b'refs/heads/main' ('--single-branch',)
+reverse alias b'refs/heads/alias' ('--single-branch', '--no-tags')
+old main b'refs/heads/topic' ('--single-branch', '--no-tags')
+upper main b'refs/heads/main' ('--single-branch', '--bare')
+fallback alias b'refs/heads/alias' ('--single-branch', '--ref-format=reftable')
+mixed main b'refs/heads/alias' ('--single-branch',)
+plain main b'refs/heads/main' ('--mirror',)
+plain main b'refs/heads/main' ('-b', 'topic')
+mixed main b'refs/heads/main' ()
+resolve-shift main b'refs/heads/alias' ()
+resolve-shift-old main b'refs/heads/main' ()
+resolve-shift-old topic b'refs/heads/topic' ()
+unknown main b'refs/heads/main' ()
+resolve-plain main b'refs/heads/main' ()
+resolve-plain other b'refs/heads/alias' ()
+resolve-reverse other b'refs/heads/main' ()
+resolve-reverse alias b'refs/heads/alias' ('--no-tags',)
+resolve-upper main b'refs/heads/main' ('--bare',)
+resolve-old main b'refs/heads/topic' ('--ref-format=reftable',)
+resolve-old main b'refs/heads/topic' ('--no-tags',)
+resolve-master other b'refs/heads/master' ()
+resolve-master main b'refs/heads/main' ()
+resolve-unknown-master other b'refs/heads/master' ()
+resolve-mixed-known main b'refs/heads/main' ()
+resolve-other topic b'refs/heads/alias' ()
+resolve-fallback alias b'refs/heads/alias' ('--mirror',)
+resolve-fallback main b'refs/heads/main' ('-b', 'topic')"""
+    controls = """fourteen failed imports without publication or replay
+plain main b'refs/heads/main' ('--single-branch',) paired
+eleven unresolved imports refused without publication or replay
+resolve-plain main b'refs/heads/main' () paired
+four failures before ref preparation and witnessed successful retry
+files private peer retained before checkout
+plain main b'refs/heads/main' ('--ref-format=files',) paired
+files deferred private peer retained before checkout
+resolve-plain main b'refs/heads/main' ('--ref-format=files',) paired
+reftable private peer retained before checkout
+plain main b'refs/heads/main' ('--ref-format=reftable',) paired
+reftable deferred private peer retained before checkout
+resolve-plain main b'refs/heads/main' ('--ref-format=reftable',) paired"""
+    return selection_log(pairs.splitlines(), controls.splitlines())
 
 
 def unknown_rows():
@@ -543,6 +682,29 @@ class Evidence(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         review(rows[:i] + replacement + rows[i+1:])
 
+    def test_selection_and_export_logs_require_every_control_and_pair(self):
+        for review, rows, counts in [(import_guess, guess_rows(), (80, 92)), (export_shared, shared_rows(), (18, 18)),
+                                     (import_exact, exact_rows(), (46, 56)), (import_exact_set, exact_set_rows(), (30, 36)),
+                                     (helper_push_options, push_option_rows(), (20, 22)),
+                                     (export_options, push_option_rows(export=True), (16, 18))]:
+            self.assertIn(f'{counts[0]} Git and {counts[1]} native pairs', review(rows))
+            for i, row in enumerate(rows):
+                for replacement in ([], [row, row], [row.replace('sha', 'other')]):
+                    with self.subTest(row=row, i=i), self.assertRaises(AssertionError):
+                        review(rows[:i] + replacement + rows[i+1:])
+
+    def test_implicit_selection_distinguishes_full_and_single_and_deferred_publication(self):
+        for old, new in [("mixed main b'refs/heads/alias'", "mixed main b'refs/heads/main'"),
+                         ("mixed main b'refs/heads/main'", "mixed main b'refs/heads/alias'"),
+                         ('resolve-shift main', 'resolve-shift-old main'), ('deferred private', 'private'),
+                         ('witnessed successful retry', 'clean retry')]:
+            with self.subTest(old=old), self.assertRaises(AssertionError):
+                import_guess([row.replace(old, new) for row in guess_rows()])
+        with self.assertRaises(AssertionError):
+            helper_push_options(push_option_rows(export=True))
+        with self.assertRaises(AssertionError):
+            export_options(push_option_rows())
+
     def test_unresolved_head_keeps_refusals_peers_and_retries_with_their_selection(self):
         rows = unresolved_rows()
         for first, second in [('unknown fourteen', 'dangling fourteen'),
@@ -789,10 +951,12 @@ class Evidence(unittest.TestCase):
 
     @patch('path_overlap.Repo')
     @patch('path_overlap.retained_peer')
-    def test_retained_submodule_receipts_follow_both_live_schedules(self, peer, repo):
+    @patch('path_overlap.retained_pool_peer')
+    def test_retained_submodule_receipts_follow_both_live_schedules(self, pool, peer, repo):
         repo.return_value.git.return_value = b'tip'
         for table in (False, True):
             retained_peers(Path('unused'), {}, table)
+        self.assertEqual(len({(c.args[2], *c.args[4:]) for c in pool.call_args_list}), 62)
         actual = [f'PASS retained submodule peer {call.args[2]} {call.args[4]}' for call in peer.call_args_list]
         self.assertEqual(len(set(actual)), 46)
         self.assertEqual([line for line in controls() if line.startswith('PASS retained submodule peer')], actual)
@@ -907,7 +1071,10 @@ class Evidence(unittest.TestCase):
                     'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING, 'push-capabilities.txt': preview_rows(),
                     'import-unknown.txt': unknown_rows(), 'import-revision.txt': revision_rows(),
                     'import-local-revision.txt': revision_rows(local=True), 'import-direct-head.txt': direct_rows(),
-                    'import-unresolved-head.txt': unresolved_rows()}
+                    'import-unresolved-head.txt': unresolved_rows(), 'import-guess.txt': guess_rows(),
+                    'import-exact.txt': exact_rows(), 'import-exact-set.txt': exact_set_rows(),
+                    'export-shared.txt': shared_rows(), 'helper-push-options.txt': push_option_rows(),
+                    'export-options.txt': push_option_rows(export=True)}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
@@ -920,7 +1087,9 @@ class Evidence(unittest.TestCase):
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
                          'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt',
                          'import-unknown.txt', 'import-revision.txt', 'import-local-revision.txt', 'import-direct-head.txt',
-                         'import-unresolved-head.txt'):
+                         'import-unresolved-head.txt', 'import-guess.txt', 'import-exact.txt', 'import-exact-set.txt',
+                         'export-shared.txt',
+                         'helper-push-options.txt', 'export-options.txt'):
                 (root/name).unlink()
                 with self.assertRaisesRegex(AssertionError, name + ':'):
                     audit(root)
