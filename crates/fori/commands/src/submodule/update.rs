@@ -73,7 +73,7 @@ struct Move<H: HashKind, T = Destination<H>> {
     repo: Repository,
     dir: PathBuf,
     head: Option<Id<H>>,
-    checkout: batch::Checkout,
+    checkout: batch::Checkout<H>,
     target: T,
     display: Vec<u8>,
 }
@@ -942,34 +942,22 @@ impl<H: HashKind> Plan<H> {
                 }
                 self.strategy = Some(strategy);
             }
+            if !self.opts.remote && !self.opts.recursive && !self.opts.force && head == Some(entry.id) {
+                continue;
+            }
+            let mut checkout = batch::Checkout::capture(&repo, resolved.name)?;
             let target = if self.opts.remote {
-                let branch_key = format!("{key}.branch");
-                let branch = config.get(&branch_key).or_else(|| cfg.get(&branch_key)).unwrap_or(b"HEAD");
-                let inherited;
-                let branch = if branch == b"." {
-                    inherited = revision::head::<H>(&ctx.repo.layout)?.name;
-                    inherited.strip_prefix(b"refs/heads/").ok_or_else(||Error::invalid(format!("Submodule ({name}) branch configured to inherit branch from superproject, but the superproject is not on any branch")))?
-                } else {
-                    branch
-                };
+                let branch = super::remote::branch(ctx, &cfg, name, false)?;
                 let remote = super::remote::name(ctx, &repo, module.url)?;
                 if !self.opts.no_fetch {
                     if self.opts.recursive {
                         return Err(Error::unsupported("multiple or recursive submodule transitions"));
                     }
-                    let request = UpdateTarget::Remote { remote: remote.to_vec(), branch: branch.to_vec() };
-                    let checkout = batch::Checkout::capture(&repo, resolved.name)?;
+                    let request = UpdateTarget::Remote { remote: remote.to_vec(), branch };
                     self.schedule(Move { repo, dir, head, checkout, target: Destination::Fetch(request), display })?;
                     continue;
                 }
-                let full = [b"refs/remotes/".as_slice(), remote, b"/", branch].concat();
-                revision::refs::<H>(&repo.layout)?.resolve(fori_refs::RefName::new(&full)?)?.id.ok_or_else(|| {
-                    Error::invalid(format!(
-                        "Unable to find {} revision in submodule path '{}'",
-                        String::from_utf8_lossy(&full),
-                        String::from_utf8_lossy(entry.path)
-                    ))
-                })?
+                checkout.cached_target(&repo, remote, &branch, entry.path)?
             } else {
                 entry.id
             };
@@ -977,8 +965,8 @@ impl<H: HashKind> Plan<H> {
                 if self.opts.recursive && !self.changes.is_empty() && self.strategy.is_some() {
                     return Err(Error::unsupported("multiple populated submodule transitions"));
                 }
-                if self.opts.recursive && (self.opts.remote || self.opts.force) {
-                    return Err(Error::unsupported("recursive remote or forced checkout"));
+                if self.opts.recursive && self.opts.force {
+                    return Err(Error::unsupported("recursive forced checkout"));
                 }
                 let mut sink = io::sink();
                 let child = super::children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
@@ -993,7 +981,6 @@ impl<H: HashKind> Plan<H> {
                     }
                     Err(e) => return Err(e),
                 };
-                let checkout = batch::Checkout::capture(&child.repo, resolved.name)?;
                 if self.opts.recursive && self.strategy.is_some() {
                     // Inspect descendants before running a configured command. A
                     // second transition invalidates this plan even if disjoint.
@@ -1039,7 +1026,6 @@ impl<H: HashKind> Plan<H> {
                 let mut sink = io::sink();
                 let child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, &mut sink);
                 let first = self.changes.len();
-                let checkout = batch::Checkout::capture(&child.repo, resolved.name)?;
                 let manifest = crate::prune_packed::Stamp::get(&child.root()?.join(".gitmodules"))?;
                 let mut pending = Initial::default();
                 if !self.visit(&child, &[], depth + 1, &mut pending)? {

@@ -8387,6 +8387,54 @@ def module_recursive_groups(r, moving, blocked, init=False):
         r.setup(*leaf, 'fsck', '--strict')
 
 
+def module_cached_remote(r, mode):
+    registered_child(r)
+    tip = r.setup('rev-parse', ':sub')
+    r.setup('-C', 'sub', 'checkout', '-q', 'HEAD^')
+    if mode in ('manifest', 'override'):
+        r.setup('config', '-f', '.gitmodules', 'submodule.sub.branch', 'topic')
+    r.setup('commit', '-qam', 'earlier leaf')
+    old = r.setup('rev-parse', ':sub')
+    r.setup('commit', '--allow-empty', '-qm', 'new parent')
+    target = r.setup('rev-parse', 'HEAD')
+    permit = ('-c', 'protocol.file.allow=always')
+    outer = ('-C', '../outer')
+    middle = (*outer, '-C', 'middle')
+    leaf = (*middle, '-C', 'sub')
+    r.setup('init', '-q', '../outer')
+    r.setup(*outer, *permit, 'submodule', 'add', '--name', 'parent', '../repo', 'middle')
+    r.setup(*middle, 'checkout', '-q', 'HEAD^')
+    r.setup(*outer, 'commit', '-qam', 'older parent')
+    r.setup(*outer, *permit, 'submodule', 'update', '--init', '--recursive')
+    assert r.setup(*leaf, 'rev-parse', 'HEAD') == old != tip
+    if mode in ('manifest', 'override'):
+        topic = tip if mode == 'manifest' else old
+        r.setup(*leaf, 'update-ref', 'refs/remotes/origin/topic', topic.strip().decode())
+        r.setup(*leaf, 'update-ref', 'refs/remotes/origin/back', old.strip().decode())
+        r.setup(*leaf, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/back')
+    if mode == 'override':
+        r.setup(*middle, 'config', 'submodule.sub.branch', 'other')
+        r.setup(*leaf, 'update-ref', 'refs/remotes/origin/other', tip.strip().decode())
+    if mode == 'inherit':
+        r.setup(*outer, 'switch', '-qc', 'follow')
+        r.setup(*outer, 'config', 'submodule.parent.branch', '.')
+        r.setup(*middle, 'update-ref', 'refs/remotes/origin/follow', target.strip().decode())
+        r.setup(*middle, 'update-ref', 'refs/remotes/origin/back', 'HEAD')
+        r.setup(*middle, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/back')
+    if mode == 'blocked':
+        r.write('../outer/middle/sub/a', b'local')
+    if mode == 'helper':
+        yield step(*outer, 'submodule--helper', 'update', '--remote', '--no-fetch', '--recursive', '--super-prefix=top//')
+    else:
+        yield step(*outer, 'submodule', 'update', '--recursive', '--remote', '--no-fetch')
+    assert r.setup(*middle, 'rev-parse', 'HEAD') == target != r.setup(*outer, 'rev-parse', ':middle')
+    assert r.setup(*middle, 'rev-parse', ':sub') == old
+    assert r.setup(*leaf, 'rev-parse', 'HEAD') == (old if mode == 'blocked' else tip)
+    assert (r.base/'outer/middle/sub/a').read_bytes() == (b'local' if mode == 'blocked' else b'two')
+    for args in (outer, middle, leaf):
+        r.setup(*args, 'fsck', '--strict')
+
+
 def module_recursive_chain(r, blocked=None, helper=False, stable=False):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -9722,6 +9770,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
          'submodule.recursive-ancestors': module_recursive_ancestors,
+         **{'submodule.cached-remote-' + mode: lambda r, m=mode: module_cached_remote(r, m)
+            for mode in ('default', 'manifest', 'override', 'inherit', 'helper', 'blocked')},
          'submodule.recursive-chain': module_recursive_chain,
          'submodule.recursive-chain-parent': lambda r: module_recursive_chain(r, 1),
          'submodule.recursive-chain-stable': lambda r: module_recursive_chain(r, stable=True),

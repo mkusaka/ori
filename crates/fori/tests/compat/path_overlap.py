@@ -2537,6 +2537,69 @@ def chain_peers(base, trace, table):
             r.git('-C ' + path + ' fsck --strict')
 
 
+def cached_peer(base, trace, table, seed, mode, case):
+    r = Repo(base/(mode + '-' + case), FORI, trace, table, seed=seed)
+    command = 'submodule update --remote --no-fetch'
+    if mode != 'direct':
+        command += ' --recursive'
+    middle = '-C middle '
+    leaf = '-C middle/deep/sub '
+    tracking = 'refs/remotes/origin/HEAD'
+    parent = r.git(middle + 'rev-parse ' + tracking)
+    target = r.git(leaf + 'rev-parse ' + tracking)
+    old = r.git(leaf + 'rev-parse HEAD')
+    check(parent == r.git('rev-parse :middle') and target != old, case)
+    if mode == 'stable':
+        r.git(middle + 'switch -q --detach ' + parent.decode())
+    admin = r.dot/'modules/parent'
+    child = admin/'modules/child'
+
+    def state():
+        files = (admin/'index', child/'index', admin/'config', r.root/'middle/.gitmodules', r.root/'middle/deep/sub/one')
+        return ([(p.stat().st_ino, p.read_bytes()) for p in files], (r.root/'middle/deep/sub/two').exists(),
+                [(r.git(args + 'rev-parse HEAD'), r.git(args + 'symbolic-ref ' + tracking),
+                  r.git(args + 'rev-parse ' + tracking)) for args in (middle, leaf)])
+
+    if case in ('missing', 'inherit', 'changed-url', 'tree'):
+        if case == 'tree':
+            r.git(leaf + 'update-ref refs/remotes/origin/not-commit HEAD^{tree}')
+            r.git(middle + 'config submodule.child.branch not-commit')
+        elif case == 'changed-url':
+            r.git(middle + 'config -f .gitmodules submodule.child.url ../other')
+        else:
+            r.git(middle + 'config submodule.child.branch ' + ('.' if case == 'inherit' else 'missing'))
+        before = state()
+        result = r.run(command, exe=FORI)
+        check(result.returncode == 128 and state() == before, (case, result.stderr))
+    else:
+        saved = []
+
+        def edit():
+            args = middle if case.startswith('parent') else leaf
+            if case.endswith('-tip'):
+                r.git(args + 'update-ref ' + tracking + ' ' + old.decode())
+            elif case.endswith('-redirect'):
+                r.git(args + 'update-ref refs/remotes/origin/peer ' + tracking)
+                r.git(args + 'symbolic-ref ' + tracking + ' refs/remotes/origin/peer')
+            elif case == 'unrelated':
+                r.git(args + 'update-ref refs/remotes/origin/other HEAD')
+            saved.append(state())
+
+        lock = 'modules/parent/index.lock' if mode == 'direct' else 'modules/parent/modules/child/index.lock'
+        ok = case in ('clean', 'unrelated')
+        result = r.overlap(command, 'after-create ' + lock, 'rev-parse HEAD', receipt=edit, pause_candidate=True,
+                           held=[lock], success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (mode, case, result, r.errors))
+        if ok:
+            check(r.git(middle + 'rev-parse HEAD') == parent, case)
+            check(r.git(leaf + 'rev-parse HEAD') == (old if mode == 'direct' else target), case)
+        else:
+            check(saved == [state()] and not state()[1], (case, 'checkout after tracking ref changed'))
+    check(not list(r.dot.rglob('*.lock')), case)
+    for args in ('', middle, leaf):
+        r.git(args + 'fsck --strict')
+
+
 def ancestor_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     backend = 'reftable' if table else 'files'
@@ -2560,6 +2623,14 @@ def ancestor_peers(base, trace, table):
                 ancestor_peer(base/'hooks', trace, table, seed, moving, case)
         for case in ('pin', 'config', 'manifest', 'attach', 'pointer', 'alternate', 'directory', 'unrelated', 'unchanged'):
             ancestor_peer(base/str(moving), trace, table, seed, moving, case)
+    for mode in ('direct', 'stable', 'moving'):
+        cases = ['parent-tip', 'parent-redirect', 'clean', 'unrelated']
+        if mode != 'direct':
+            cases.extend(('leaf-tip', 'leaf-redirect', 'missing', 'inherit'))
+        if mode == 'moving':
+            cases.extend(('changed-url', 'tree'))
+        for case in cases:
+            cached_peer(base/'cached', trace, table, seed, mode, case)
     seed.git('-c protocol.file.allow=always submodule add -q --name second ../middle other')
     seed.git('commit -qm second')
     seed.git('-c protocol.file.allow=always submodule update --init --recursive -q other')

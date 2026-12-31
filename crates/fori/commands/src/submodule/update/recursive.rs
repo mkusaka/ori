@@ -1,14 +1,18 @@
 //! Inspect incoming gitlinks before a parent checkout. New registrations
 //! require --init and a fully preflighted set of fresh destinations.
 use super::{Context, Error, Fresh, HashKind, Id, Request, Result, Selection, foreach, mapping, revision, switch};
-use crate::{prune_packed::Stamp, stage, submodule::children};
+use crate::{
+    prune_packed::Stamp,
+    stage,
+    submodule::{children, remote, url},
+};
 use fori_repo::Repository;
 use std::ffi::OsString;
 
 // A leaf's pin belongs to its immediate parent, not the outer repository.
 pub(super) struct Ancestor<H: HashKind> {
     pub(super) repo: Repository,
-    pub(super) checkout: super::batch::Checkout,
+    pub(super) checkout: super::batch::Checkout<H>,
     pub(super) head: Id<H>,
     pub(super) manifest: Option<Stamp>,
 }
@@ -103,13 +107,19 @@ pub(super) fn plan<H: HashKind>(
         }
         Ok(())
     })?;
+    if options.remote && !links.is_empty() && from != to {
+        let actual = mapping::read(ctx.root()?)?.ok_or_else(|| Error::unsupported("missing nested manifest"))?;
+        if changed || !super::same_config(&actual, &cfg) {
+            return Err(Error::unsupported("changing nested remote configuration"));
+        }
+    }
     let mut requests = Vec::new();
     let mut populated = Vec::new();
     let mut branches = std::collections::BTreeMap::new();
     let mut pins = Vec::new();
     // The incoming tree is not authoritative for existing gitfiles.
     let mut current = children::WorktreeNames::default();
-    for (path, target) in &links {
+    for (path, pin) in &links {
         let module = modules.get(path.as_slice()).ok_or_else(|| Error::unsupported("unmapped nested gitlink"))?;
         let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
         let key = format!("submodule.{name}");
@@ -125,6 +135,9 @@ pub(super) fn plan<H: HashKind>(
             return Err(Error::unsupported("recursive checkout of configured grandchild"));
         }
         let Some(dir) = foreach::populated(&ctx.repo, ctx.root()?, path, module.name)? else {
+            if options.remote {
+                return Err(Error::unsupported("nested remote initial checkout"));
+            }
             let source = match known {
                 Some(source) => std::borrow::Cow::Borrowed(source),
                 None if registering => crate::submodule::url::resolve(
@@ -133,7 +146,7 @@ pub(super) fn plan<H: HashKind>(
                 )?,
                 None => return Err(Error::unsupported("nested submodule registration")),
             };
-            requests.push((path, module.name, source, *target));
+            requests.push((path, module.name, source, *pin));
             continue;
         };
         if changed || registering {
@@ -149,11 +162,32 @@ pub(super) fn plan<H: HashKind>(
         }
         let mut sink = std::io::sink();
         let leaf = children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
+        let resolved = revision::head::<H>(&leaf.repo.layout)?;
+        let head = resolved.id.ok_or_else(|| Error::unsupported("unborn submodule leaf"))?;
+        let mut checkout = super::batch::Checkout::capture(&leaf.repo, resolved.name)?;
+        // The parent index keeps its gitlink even when --remote selects another commit.
+        let target = if options.remote {
+            let branch = remote::branch(ctx, &cfg, name, from != to)?;
+            if from != to
+                && module.url.is_some_and(|u| u.starts_with(b"../") || u.starts_with(b"./"))
+                && url::default_remote(&ctx.repo)? != url::remote_for_branch(&ctx.repo, b"HEAD")?
+            {
+                return Err(Error::unsupported("relative submodule URL with changing default remote"));
+            }
+            let remote = remote::name(ctx, &leaf.repo, module.url)?;
+            checkout.cached_target(&leaf.repo, remote, &branch, path)?
+        } else {
+            *pin
+        };
         let store = leaf.objects::<H>()?;
-        if !store.contains(target)? {
+        if !store.contains(&target)? {
             return Err(Error::unsupported("recursive submodule leaf requires fetch"));
         }
-        let tree = revision::tree(&store, *target, &mut buf)?;
+        let kind = store.read(&target, &mut buf)?;
+        if kind != super::ObjectKind::Commit {
+            return Err(Error::invalid("submodule target is not a commit"));
+        }
+        let tree = revision::tree_id(kind, target, &buf)?;
         let mut nested = false;
         fori_diff::staged(
             &stage::Store(&store),
@@ -167,22 +201,19 @@ pub(super) fn plan<H: HashKind>(
                 Ok(())
             },
         )?;
-        let resolved = revision::head::<H>(&leaf.repo.layout)?;
-        let head = resolved.id.ok_or_else(|| Error::unsupported("unborn submodule leaf"))?;
-        if head == *target && !nested {
+        if head == target && !nested {
             continue;
         }
         let position = start + 1 + populated.len();
         if position >= 32 {
             return Err(Error::unsupported("large submodule update group"));
         }
-        let checkout = super::batch::Checkout::capture(&leaf.repo, resolved.name)?;
         let display = super::display_path(&options.super_prefix, top, &dir);
         let mut children = Vec::new();
         let ready = if nested {
             drop(store);
-            if let Some(tree) = plan(&leaf, head, *target, options, top, depth + 1, position)? {
-                if head == *target && tree.populated.is_empty() {
+            if let Some(tree) = plan(&leaf, head, target, options, top, depth + 1, position)? {
+                if head == target && tree.populated.is_empty() {
                     continue;
                 }
                 if tree.populated.iter().any(|m| matches!(m.target, super::Destination::Blocked)) {
@@ -195,15 +226,15 @@ pub(super) fn plan<H: HashKind>(
                 false
             }
         } else {
-            switch::probe_submodule_update(&leaf, &store, head, *target, false)?
+            switch::probe_submodule_update(&leaf, &store, head, target, false)?
         };
         let destination = if ready {
-            super::Destination::Local(*target)
+            super::Destination::Local(target)
         } else {
-            super::checkout_failure(*target, &display)?;
+            super::checkout_failure(target, &display)?;
             super::Destination::Blocked
         };
-        pins.push((path.clone(), *target));
+        pins.push((path.clone(), *pin));
         populated.push(super::Move { checkout, repo: leaf.repo, display, dir, head: Some(head), target: destination });
         populated.extend(children);
     }

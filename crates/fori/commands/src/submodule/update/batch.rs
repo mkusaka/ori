@@ -7,8 +7,9 @@ use std::{ffi::OsString, io, os::unix::fs::MetadataExt, path::Path};
 
 // Force applies to the inspected index, not a peer's new staging while
 // a fetch or an earlier sibling's checkout was running.
-pub(super) struct Checkout {
+pub(super) struct Checkout<H: HashKind> {
     name: Vec<u8>,
+    tracking: Option<(Vec<u8>, fori_refs::Resolved<H>)>,
     index: Option<Stamp>,
     gitfile: Option<Stamp>,
     alternates: Option<Stamp>,
@@ -40,12 +41,13 @@ fn gitfile(root: &Path, admin: &Path) -> Result<Option<Stamp>> {
     if dot == admin { Ok(None) } else { Stamp::get(&dot) }
 }
 
-impl Checkout {
+impl<H: HashKind> Checkout<H> {
     pub(super) fn capture(repo: &Repository, name: Vec<u8>) -> Result<Self> {
         let layout = &repo.layout;
         let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         Ok(Self {
             name,
+            tracking: None,
             index: Stamp::get(&layout.index_file)?,
             gitfile: gitfile(root, &layout.git_dir)?,
             alternates: alternates(&layout.objects_dir)?,
@@ -54,14 +56,31 @@ impl Checkout {
         })
     }
 
+    // Keep both the selected tracking ref and its terminal name: remote HEAD
+    // can be redirected to a different branch at the same commit.
+    pub(super) fn cached_target(
+        &mut self,
+        repo: &Repository,
+        remote: &[u8],
+        branch: &[u8],
+        path: &[u8],
+    ) -> Result<Id<H>> {
+        let full = [b"refs/remotes/".as_slice(), remote, b"/", branch].concat();
+        let resolved = revision::refs::<H>(&repo.layout)?.resolve(fori_refs::RefName::new(&full)?)?;
+        let id = resolved.id.ok_or_else(|| {
+            Error::invalid(format!(
+                "Unable to find {} revision in submodule path '{}'",
+                String::from_utf8_lossy(&full),
+                String::from_utf8_lossy(path)
+            ))
+        })?;
+        self.tracking = Some((full, resolved));
+        Ok(id)
+    }
+
     // The parent just detached. Accept the new index only if its scheduled
     // gitlinks survived checkout hooks; retain every other preflight identity.
-    pub(super) fn detached<H: HashKind>(
-        mut self,
-        child: &Context<'_>,
-        target: Id<H>,
-        pins: &[(Vec<u8>, Id<H>)],
-    ) -> Result<Self> {
+    pub(super) fn detached(mut self, child: &Context<'_>, target: Id<H>, pins: &[(Vec<u8>, Id<H>)]) -> Result<Self> {
         let path = &child.repo.layout.index_file;
         self.name = b"HEAD".to_vec();
         self.index = Stamp::get(path)?;
@@ -76,12 +95,7 @@ impl Checkout {
         Ok(self)
     }
 
-    pub(super) fn check<H: HashKind>(
-        &self,
-        repo: &Repository,
-        overrides: &[OsString],
-        head: Option<Id<H>>,
-    ) -> Result<()> {
+    pub(super) fn check(&self, repo: &Repository, overrides: &[OsString], head: Option<Id<H>>) -> Result<()> {
         let layout = &repo.layout;
         let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         if directory(root)? != self.root
@@ -105,6 +119,11 @@ impl Checkout {
         }
         if alternates(&layout.objects_dir)? != self.alternates {
             return Err(Error::invalid("submodule alternates changed during update"));
+        }
+        if let Some((name, expected)) = &self.tracking
+            && revision::refs::<H>(&current.layout)?.resolve(fori_refs::RefName::new(name)?)? != *expected
+        {
+            return Err(Error::invalid("submodule tracking branch changed during update"));
         }
         let resolved = revision::head::<H>(&current.layout)?;
         if resolved.id != head || resolved.name != self.name || Stamp::get(&layout.index_file)? != self.index {

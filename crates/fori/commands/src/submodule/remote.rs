@@ -60,6 +60,21 @@ fn lookup(ctx: &Context<'_>, parent: &Repository, path: &[u8], depth: u8) -> Res
     Ok(None)
 }
 
+pub(super) fn branch(ctx: &Context<'_>, manifest: &fori_repo::Config, name: &str, detaching: bool) -> Result<Vec<u8>> {
+    let key = format!("submodule.{name}.branch");
+    let branch = ctx.repo.config.get(&key).or_else(|| manifest.get(&key)).unwrap_or(b"HEAD");
+    if branch != b"." {
+        return Ok(branch.to_vec());
+    }
+    // Recursive selection runs after the enclosing checkout has detached.
+    if !detaching && let Some(branch) = url::branch(&ctx.repo.layout)?.strip_prefix(b"refs/heads/") {
+        return Ok(branch.to_vec());
+    }
+    Err(Error::invalid(format!(
+        "Submodule ({name}) branch configured to inherit branch from superproject, but the superproject is not on any branch"
+    )))
+}
+
 pub(super) fn name<'a>(ctx: &Context<'_>, child: &'a Repository, raw_url: Option<&[u8]>) -> Result<&'a [u8]> {
     let mut remote = None;
     if let Some(raw) = raw_url {
