@@ -1506,6 +1506,93 @@ def promisor_without_default(r):
     return client, ids, r.base/'client/.git'
 
 
+def fetch_only_service(r, algo):
+    # Advertise fetch but not ls-refs. Let the real upload-pack serve the request.
+    capabilities = ('version 2\n', 'fetch=shallow wait-for-done filter\n', 'object-format='+algo+'\n')
+    greeting = ''.join(f'{len(line)+4:04x}'+line for line in capabilities)+'0000'
+    r.write('../greeting', greeting.encode())
+    r.write('../fetch-only', b'''#!/bin/sh
+set -e
+echo contact >>../contacts
+cat ../greeting
+exec git upload-pack --stateless-rpc "$@"
+''').chmod(0o755)
+
+
+def lazy_direct(r, mode):
+    client, ids, dot = promisor_without_default(r)
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    legacy = mode in ('v0', 'v1')
+    if legacy:
+        r.setup(*client, 'config', 'protocol.version', mode[-1])
+    else:
+        fetch_only_service(r, r.algo)
+        r.setup(*client, 'config', 'remote.origin.uploadpack', '../fetch-only')
+    before = (dot/'config').read_bytes()
+    yield step(*client, '--no-lazy-fetch', 'cat-file', '-e', ids[0])
+    assert not (r.base/'contacts').exists() and (dot/'config').read_bytes() == before
+    args = ['cat-file', '-p', ids[0]]
+    if mode == 'checkout':
+        args = ['checkout', '-q', 'main']
+    elif mode == 'backfill':
+        args = ['backfill', 'origin/main']
+    elif mode == 'staged':
+        (dot/'modules').mkdir()
+        args = ['fetch', '-q', '--no-tags', '--no-write-fetch-head', '--filter=blob:none', 'origin', ids[0]]
+    trace = yield from fetch_packets(r, *client, *args)
+    assert b'command=ls-refs' not in trace
+    if legacy:
+        assert b'command=fetch' not in trace and b'refs/heads/main' in trace
+    else:
+        assert (r.base/'contacts').read_bytes() == b'contact\n'
+        assert trace.count(b'upload-pack< command=fetch') == 1
+    wanted = ids if mode in ('checkout', 'backfill') else ids[:1]
+    for oid in wanted:
+        assert b'want '+oid.encode() in trace
+        r.setup(*client, '--no-lazy-fetch', 'cat-file', '-e', oid)
+    if len(wanted) == 1:
+        assert r.call(r.git, [*client, '--no-lazy-fetch', 'cat-file', '-e', ids[1]])[0] == 1
+    if mode == 'checkout':
+        assert (r.base/'client/a').read_bytes() == b'first\n'
+        assert (r.base/'client/second').read_bytes() == b'another blob\n'
+    assert r.setup(*client, 'config', '--get-all', 'remote.origin.partialclonefilter') == b'blob:none\n'
+    assert (dot/'FETCH_HEAD').read_bytes() == receipt
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
+def lazy_http(r, mode):
+    from .smart_http import backend
+    client, ids, dot = promisor_without_default(r)
+    r.setup('clone', '-q', '--bare', '.', '../peer/.git')
+    for key in ('uploadpack.allowFilter', 'uploadpack.allowAnySHA1InWant'):
+        r.setup('-C', '../peer/.git', 'config', key, 'true')
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    r.requests = []
+    with backend(r) as url:
+        r.setup(*client, 'remote', 'set-url', 'origin', url)
+        args = ['cat-file', '-p', ids[0]]
+        if mode == 'checkout':
+            args = ['checkout', '-q', 'main']
+        elif mode.startswith('staged'):
+            (dot/'modules').mkdir()
+            args = ['fetch', '-q', '--no-write-fetch-head', '--filter=blob:none']
+            if mode != 'staged-tags':
+                args.append('--no-tags')
+            args.extend(['origin', ids[0]])
+        yield step(*client, '-c', 'protocol.version=2', *args)
+        if mode == 'staged-tags':
+            assert len(r.requests) == 2 and b'command=ls-refs' in r.requests[0]
+        else:
+            assert len(r.requests) == 1
+        request = r.requests[-1]
+        assert b'command=fetch' in request and b'filter blob:none' in request
+        for oid in ids if mode == 'checkout' else ids[:1]:
+            assert b'want '+oid.encode() in request
+            r.setup(*client, '--no-lazy-fetch', 'cat-file', '-e', oid)
+        assert (dot/'FETCH_HEAD').read_bytes() == receipt
+        r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def lazy_default(r):
     client, ids, dot = promisor_without_default(r)
     key = 'remote.origin.partialclonefilter'
@@ -4960,6 +5047,7 @@ def named_lazy(r):
                                        'cat-file', '-p', ids[0])
     assert calls.read_text().splitlines() == ["-o SendEnv=GIT_PROTOCOL fixture custom 'src'"]
     assert b'want '+ids[0].encode() in packets and b'server-option=ordinary' not in packets
+    assert b'command=ls-refs' not in packets and b'command=fetch' in packets
     assert r.setup(*client, '--no-lazy-fetch', 'cat-file', '-p', ids[0]) == b'first\n'
     assert (dot/'FETCH_HEAD').read_bytes() == receipt
     r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
@@ -5819,7 +5907,7 @@ def family_multiple(r, staged):
             assert f' --ipv{family} '.encode() in subject, subject
 
 
-def family_recursive(r, by_id):
+def family_recursive(r, by_id, *, staged=False, no_tags=False):
     parent, child = recursive_options_repo(r)
     compact_child(r, child)
     calls = family_ssh(r)
@@ -5831,7 +5919,17 @@ def family_recursive(r, by_id):
     if by_id:
         r.setup('-C', 'sub', 'config', 'uploadpack.allowAnySHA1InWant', 'true')
         r.setup('-C', 'sub', 'reset', '--hard', 'HEAD^')
-    yield step(*parent, 'fetch', '-q64', '--recurse-submodules=on-demand', 'origin')
+    if staged:
+        (r.base/'client/.git/modules/sub/modules').mkdir(exist_ok=True)
+    flags = ['--no-tags'] if no_tags else []
+    trace = yield from fetch_packets(r, *parent, 'fetch', '-q64', '--recurse-submodules=on-demand', *flags, 'origin')
+    if by_id:
+        # Both initial fetches need names; only the last contact is for the missing gitlink.
+        commands = [line.split(b'upload-pack< command=')[1] for line in trace.splitlines()
+                    if b'upload-pack< command=' in line]
+        retry = [b'fetch'] if no_tags else [b'ls-refs', b'fetch']
+        assert commands == [b'ls-refs', b'fetch', b'ls-refs']+retry, commands
+        assert b'upload-pack< want '+target in trace
     assert calls.read_text().splitlines() == ["-o SendEnv=GIT_PROTOCOL -4 fixture git-upload-pack '"+src+"'"
                                               for src in ['src', 'sub']+['sub']*by_id]
     assert r.setup(*parent, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
@@ -18034,6 +18132,9 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.family-staged': lambda r: family_multiple(r, True),
          'fetch.family-child': lambda r: family_recursive(r, False),
          'fetch.family-by-id': lambda r: family_recursive(r, True),
+         'fetch.family-by-id-direct': lambda r: family_recursive(r, True, no_tags=True),
+         'fetch.family-by-id-staged': lambda r: family_recursive(r, True, staged=True),
+         'fetch.family-by-id-staged-direct': lambda r: family_recursive(r, True, staged=True, no_tags=True),
          'fetch.ancestry-probe': lambda r: negotiation_ancestry(r, 'probe'),
          'fetch.ancestry-probe-graft': lambda r: negotiation_ancestry(r, 'probe', graft=True),
          'fetch.ancestry-middle': lambda r: negotiation_ancestry(r, 'middle', '0'),
@@ -18403,6 +18504,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.register-ignored': lambda r: register_filter(r, 'ignored'),
          'fetch.register-tag': lambda r: register_filter(r, 'tag'),
          'fetch.register-direct': lambda r: register_filter(r, 'first', staged=False),
+         'fetch.lazy-direct-cat': lambda r: lazy_direct(r, 'cat'),
+         'fetch.lazy-direct-checkout': lambda r: lazy_direct(r, 'checkout'),
+         'fetch.lazy-direct-backfill': lambda r: lazy_direct(r, 'backfill'),
+         'fetch.lazy-direct-staged': lambda r: lazy_direct(r, 'staged'),
+         'fetch.lazy-direct-v0': lambda r: lazy_direct(r, 'v0'),
+         'fetch.lazy-direct-v1': lambda r: lazy_direct(r, 'v1'),
+         'http.fetch-lazy-cat': lambda r: lazy_http(r, 'cat'),
+         'http.fetch-lazy-checkout': lambda r: lazy_http(r, 'checkout'),
+         'http.fetch-lazy-staged': lambda r: lazy_http(r, 'staged'),
+         'http.fetch-lazy-staged-tags': lambda r: lazy_http(r, 'staged-tags'),
          'fetch.lazy-default': lazy_default,
          'fetch.lazy-filter-race': lazy_filter_race,
          'fetch.lazy-filter-lock': lazy_filter_lock,

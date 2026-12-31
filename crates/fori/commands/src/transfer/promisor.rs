@@ -309,7 +309,7 @@ pub(crate) fn download_from<H: HashKind>(
         let upload = remote.service(config, b".uploadpack")?;
         let connect = || {
             let peer = open_named(config, super::setup_dir(layout, &ctx.cwd), &remote, upload, None, Some(depth))?;
-            peer.list::<H>(|_| Ok(())).map_err(transport_error)
+            peer.download_ids::<H>().map_err(transport_error)
         };
         let session = fori_core::trace::with_packet_identity("fetch", connect);
         // A primary named by extensions.partialClone can itself be a URL.

@@ -885,6 +885,57 @@ def filtered_round_retry(r, cli, upload):
     print('nested filters: ready and final pack validation, no publication, clean retries PASS', flush=True)
 
 
+def direct_promisor_gates(base, cli, table):
+    from run import Repo
+    from scenarios.transfer import fetch_only_service, promisor_without_default
+    kind = 'sha256-reftable' if table else 'sha1-files'
+    r = Repo(base, overlap.GIT, kind)
+    client, ids, dot = promisor_without_default(r)
+    r.setup(*client, 'config', 'remote.origin.uploadpack', '../fetch-only')
+    fetch_only_service(r, r.algo)
+    config = (dot/'config').read_bytes()
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    packs = set((dot/'objects/pack').iterdir())
+    contacts = base/'contacts'
+    args = ['cat-file', '-p', ids[0]]
+
+    def refused(message, *options, contacted=False):
+        status, _, err = r.call(cli, [*client, *options, *args])
+        assert status and message in err, (status, err)
+        assert contacts.exists() == contacted
+        if contacted:
+            assert contacts.read_bytes() == b'contact\n'
+            contacts.unlink()
+        assert (dot/'config').read_bytes() == config and (dot/'FETCH_HEAD').read_bytes() == receipt
+        assert set((dot/'objects/pack').iterdir()) == packs
+        assert r.call(r.git, [*client, '--no-lazy-fetch', 'cat-file', '-e', ids[0]])[0] == 1
+
+    refused(b"transport 'file' not allowed", '-c', 'protocol.file.allow=never')
+    r.env['GIT_INTERNAL_LAZY_FETCH_DEPTH'] = '5'
+    refused(b'too many nested lazy fetches')
+    del r.env['GIT_INTERNAL_LAZY_FETCH_DEPTH']
+    r.env['GIT_QUARANTINE_PATH'] = str(dot/'objects')
+    refused(b'is missing')
+    del r.env['GIT_QUARANTINE_PATH']
+    # A mismatched greeting must fail before registering a default filter.
+    fetch_only_service(r, 'sha1' if table else 'sha256')
+    refused(b'different object format', contacted=True)
+    fetch_only_service(r, r.algo)
+    lock = dot/'config.lock'
+    lock.write_bytes(b'peer\n')
+    refused(b'config.lock', contacted=True)
+    assert lock.read_bytes() == b'peer\n'
+    lock.unlink()
+    status, out, err = r.call(cli, [*client, *args])
+    assert not status and out == b'first\n', err
+    assert contacts.read_bytes() == b'contact\n'
+    assert r.setup(*client, 'config', '--get-all', 'remote.origin.partialclonefilter') == b'blob:none\n'
+    assert (dot/'FETCH_HEAD').read_bytes() == receipt and not list(dot.rglob('*.lock'))
+    assert not list((dot/'objects/pack').glob('*.keep'))
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+    print(kind, 'direct promisor policy, depth, quarantine, format, lock and retry PASS', flush=True)
+
+
 def promisor_receipts(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -2568,6 +2619,7 @@ def check(base, cli):
     for table in (False, True):
         competing_head(base/('head'+str(table)), cli, trace, table)
         pack_receipts(base/('pack-receipts'+str(table)), cli, trace, table)
+        direct_promisor_gates(base/('direct-promisor'+str(table)), cli, table)
         repo = promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
         blocked_parent_marker(repo, cli)
         filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)

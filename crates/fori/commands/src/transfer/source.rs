@@ -34,6 +34,15 @@ impl Peer {
             Self::Helper(batch) => batch.format,
         }
     }
+
+    /// V2 can start with fetch. Legacy peers still have an advertisement to drain.
+    pub(crate) fn download_ids<H: HashKind>(self) -> io::Result<Download<H>> {
+        match self {
+            Self::Wire(peer) if peer.is_v2() && peer.format() == H::FORMAT => peer.by_id().map(Download::Wire),
+            peer => peer.list(|_| Ok(())),
+        }
+    }
+
     pub(crate) fn list<H: HashKind>(
         self,
         mut emit: impl FnMut(Reference<'_, H>) -> io::Result<()>,

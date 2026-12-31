@@ -221,6 +221,17 @@ fn check_writes<H: HashKind>(
     Ok(())
 }
 
+// Legacy peers need their advertisement for unadvertised-want checks, even on a gitlink retry.
+fn listing<H: HashKind>(
+    peer: transfer::source::Peer,
+    ids_only: bool,
+) -> Result<(Option<Listing<H>>, transfer::source::Download<H>)> {
+    if ids_only && matches!(&peer, transfer::source::Peer::Wire(wire) if wire.is_v2()) {
+        return Ok((None, peer.download_ids().map_err(transfer::transport_error)?));
+    }
+    Listing::read(peer).map(|(list, session)| (Some(list), session))
+}
+
 pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     request: Request<'_, H>,
@@ -276,9 +287,9 @@ pub(super) fn prepare<H: HashKind>(
         )
         .map_err(transfer::transport_error)?;
     }
-    // By-ID validation may list more names than the actual fetch needs.
-    let by_id = matches!(&peer, transfer::source::Peer::Wire(wire) if wire.is_v2()) && opts.by_id::<H>(&specs);
-    let (list, mut session) = Listing::<H>::read(peer)?;
+    let (advertised, mut session) = listing::<H>(peer, opts.by_id::<H>(&specs))?;
+    let by_id = advertised.is_none();
+    let list = advertised.unwrap_or_default();
     if (local_shallow || deepen)
         && (!matches!(&session, transfer::source::Download::Wire(_))
             || !session.supports_depth()
@@ -466,8 +477,9 @@ pub(super) fn prepare<H: HashKind>(
         args.extend(required.iter().map(|id| OsString::from(id.to_string())));
         fori_core::trace::builtin("fetch", &args);
         let peer = opts.open_fetch(ctx, &remote)?;
-        let (extra, session) = Listing::<H>::read(peer)?;
-        if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised())
+        let (extra, session) = listing::<H>(peer, opts.tags == Tags::None)?;
+        if let Some(extra) = extra
+            && matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised())
             && crate::fetch::refused_ids(&extra, &store, required.iter().copied(), false)?
         {
             session.finish().map_err(transfer::transport_error)?;

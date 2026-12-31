@@ -231,6 +231,7 @@ impl<H: HashKind> Child<H> {
         if !opts.quiet {
             eprintln!("Fetching submodule {}", String::from_utf8_lossy(&self.label));
         }
+        let tags = self.pending.as_ref().map_or(opts.tags, |plan| plan.opts.tags);
         match self.pending.and_then(|plan| plan.publish(&ctx, out)) {
             Ok(ExitStatus::Success) => (),
             Err(error) if opts.strict_children => return Err(error),
@@ -247,7 +248,7 @@ impl<H: HashKind> Child<H> {
         }
         if !self.wants.is_empty()
             && let Some(name) = self.remote
-            && let Err(error) = fetch_gitlinks(&ctx, &name, self.wants, opts, out)
+            && let Err(error) = fetch_gitlinks(&ctx, &name, self.wants, opts, tags, out)
         {
             child_error(&error);
             failed.push(self.label);
@@ -261,6 +262,7 @@ fn fetch_gitlinks<H: HashKind>(
     name: &[u8],
     ids: Vec<Id<H>>,
     parent: &Options,
+    tags: super::Tags,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     use std::os::unix::ffi::OsStringExt;
@@ -275,7 +277,8 @@ fn fetch_gitlinks<H: HashKind>(
         no_recurse: true,
         prune: Some(false),
         prune_tags: Some(false),
-        tags: super::Tags::None,
+        // Only --no-tags skips discovery. A destinationless retry must not install extra tags.
+        tags: if tags == super::Tags::None { super::Tags::None } else { super::Tags::Auto },
         keep: parent.keep,
         family: parent.family,
         quiet: parent.quiet,
