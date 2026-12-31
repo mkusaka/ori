@@ -133,9 +133,29 @@ impl Options {
     }
 }
 
-fn write_bitmaps(ctx: &Context<'_>) -> Result<bool> {
-    let cfg = &ctx.repo.config;
-    cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)
+#[derive(Default)]
+struct BitmapConfig {
+    write: Option<bool>,
+    pack_kept: Option<bool>,
+}
+
+impl BitmapConfig {
+    fn read(ctx: &Context<'_>) -> Result<Self> {
+        let mut config = Self::default();
+        // Both bitmap spellings set the same option, in configuration order.
+        for (_, key, value) in ctx.repo.config.entries() {
+            match key {
+                b"repack.writebitmaps" | b"pack.writebitmaps" => config.write = Some(fori_repo::config_boolean(value)?),
+                b"repack.packkeptobjects" => config.pack_kept = Some(fori_repo::config_boolean(value)?),
+                _ => (),
+            }
+        }
+        Ok(config)
+    }
+
+    fn enabled(&self, ctx: &Context<'_>) -> bool {
+        self.write.unwrap_or(ctx.repo.layout.worktree.is_none())
+    }
 }
 
 pub(super) fn pack_size(value: Option<&[u8]>) -> Option<u64> {
@@ -157,8 +177,9 @@ pub(super) fn pack_limit(size: u64) -> u64 {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
     let mut opts = Options::defaults(ctx)?;
-    let mut bitmap = write_bitmaps(ctx)?;
-    let mut pack_kept = cfg.raw("repack.packkeptobjects").map(fori_repo::config_boolean).transpose()?;
+    let config = BitmapConfig::read(ctx)?;
+    let mut bitmap = config.enabled(ctx);
+    let mut pack_kept = config.pack_kept;
     let mut cruft = false;
     let mut explicit_expiration = false;
     let mut keep = false;
@@ -300,7 +321,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("pack size limit with special repack layout"));
     }
     let kept_geometry = geometry.is_some() && !incremental && !cruft && !opts.local;
-    let ordinary = !incremental && !cruft && !keep && geometry.is_none();
+    let ordinary = !incremental && geometry.is_none();
     if pack_kept == Some(true) && (dropping || (filters.is_empty() && !kept_geometry && !ordinary)) {
         return Err(Error::unsupported("pack-kept-objects with special repack layout"));
     }
@@ -467,12 +488,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha256 => append_midx::<Sha256>(ctx, opts, bitmap),
         };
     }
-    let automatic =
-        !explicit_bitmap && cfg.get("repack.writebitmaps").is_none() && cfg.get("pack.writebitmaps").is_none();
+    let automatic = !explicit_bitmap && config.write.is_none();
     if bitmap && !opts.midx {
-        if automatic && matches!(opts.selection, Selection::Incremental | Selection::Geometric(_)) {
-            bitmap = false;
-        } else if pack_kept.is_none() && !automatic && matches!(opts.selection, Selection::All | Selection::Loosen) {
+        if matches!(opts.selection, Selection::Incremental | Selection::Geometric(_)) {
+            if automatic {
+                bitmap = false;
+            }
+        } else if pack_kept.is_none() && !automatic {
             opts.pack_kept = true;
         }
     }
@@ -630,9 +652,7 @@ pub(super) fn gc<H: HashKind>(
 ) -> Result<Prepared<H>> {
     let mut opts = Options::defaults(ctx)?;
     let cfg = &ctx.repo.config;
-    if cfg.get("repack.packkeptobjects").is_some() {
-        return Err(Error::unsupported("repack layout settings"));
-    }
+    let config = BitmapConfig::read(ctx)?;
     opts.quiet = true;
     opts.delete = true;
     opts.local = true;
@@ -652,10 +672,15 @@ pub(super) fn gc<H: HashKind>(
         } else {
             Selection::Loosen
         };
-        opts.bitmap = write_bitmaps(ctx)?;
+        opts.bitmap = config.enabled(ctx);
+        // Automatic bare-repository bitmaps do not imply copying kept members.
+        opts.pack_kept = config.pack_kept.unwrap_or(config.write == Some(true));
     }
     if opts.filter.is_some() && opts.bitmap {
         return Err(Error::unsupported("filtered gc repack with bitmaps"));
+    }
+    if opts.filter.is_some() && opts.pack_kept {
+        return Err(Error::unsupported("filtered gc repack with kept objects"));
     }
     if aggressive {
         opts.pack.reuse_deltas = false;
@@ -702,9 +727,12 @@ pub(super) fn geometric_task<H: HashKind>(
             Selection::Loosen
         }
     };
-    if write_bitmaps(ctx)? || cfg.get("gc.maxcruftsize").is_some() || cfg.get("repack.packkeptobjects").is_some() {
+    let config = BitmapConfig::read(ctx)?;
+    if config.enabled(ctx) || cfg.get("gc.maxcruftsize").is_some() {
         return Err(Error::unsupported("geometric maintenance pack layout"));
     }
+    // The maintenance threshold ignores kept packs; the selected repack reads the policy.
+    opts.pack_kept = config.pack_kept.unwrap_or(false);
     prepare(ctx, opts).map(Some)
 }
 

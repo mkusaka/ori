@@ -3452,6 +3452,184 @@ def check_local_kept(repo, tool, case):
     git('fsck', '--full', '--strict')
 
 
+def check_collect_kept(repo, tool, case):
+    operation, policy = case.removeprefix('collect-kept-').split('-', 1)
+    seed(repo)
+    git = repo.setup
+    root = repo.root / '.git/objects'
+    directory = root / 'pack'
+    live = git('rev-list', '--objects', '--all', '--no-object-names').splitlines()
+    private = git('hash-object', '-w', '--stdin', data=b'only in the kept pack').strip()
+    git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join([*live, private]) + b'\n')
+    git('prune-packed')
+    base, = directory.glob('*.idx')
+    marker = base.with_suffix('.keep')
+    marker.write_bytes(b'held by another process\n')
+    held = {path: stamp for path, stamp in verification_image(repo).items() if path.parent == directory}
+    git('commit', '--allow-empty', '-qm', 'ordinary donor')
+    git('repack', '-dn')
+    donor, = set(directory.glob('*.idx')) - {base}
+    git('commit', '--allow-empty', '-qm', 'loose tip')
+    spare = git('hash-object', '-w', '--stdin', data=b'recent loose object').strip()
+    loose = root / spare[:2].decode() / spare[2:].decode()
+    os.utime(loose, (1700000000, 1700000000))
+    # Use a fixed horizon for cruft. Exercise both sides of native loose
+    # duplicate protection separately from the kept pack's own members.
+    cutoff = '2015-01-01T00:00:00Z'
+    if operation == 'keep':
+        cutoff = 'never' if policy == 'young' else 'now'
+    git('config', 'gc.pruneExpire', cutoff)
+    git('config', 'gc.writeCommitGraph', 'false')
+    if operation == 'classic':
+        git('config', 'gc.cruftPacks', 'false')
+    if policy in ('on', 'bitmap-on', 'disable', 'young'):
+        git('config', 'repack.packKeptObjects', 'true')
+    elif policy in ('off', 'bitmap-off', 'enable'):
+        git('config', 'repack.packKeptObjects', 'false')
+    if policy.startswith('bitmap'):
+        git('config', 'repack.writeBitmaps', 'true')
+    args = {
+        'gc': ['gc', '--no-detach'],
+        'classic': ['gc', '--no-detach'],
+        'largest': ['gc', '--no-detach', '--keep-largest-pack'],
+        'maintenance': ['maintenance', 'run', '--task=gc'],
+        'cruft': ['repack', '--cruft', '-dn'],
+        'keep': ['repack', '-adnk'],
+    }[operation]
+    if policy == 'enable':
+        args.extend(['--pack-kept-objects', '-b'])
+    elif policy == 'disable':
+        args.extend(['--no-pack-kept-objects', '-b'])
+    before = objects(repo)
+    candidate(repo, tool, *args)
+    after = verification_image(repo)
+    assert all(after.get(path) == stamp for path, stamp in held.items()), case
+    assert not donor.exists() and not donor.with_suffix('.pack').exists(), case
+    assert objects(repo) == before and not list(directory.glob('*.lock')), case
+    assert set(directory.glob('*.keep')) == {marker}
+    # The kept pack has an unreachable member. Duplicating its live objects
+    # must not copy that member into either the ordinary or the cruft output.
+    copied = policy in ('on', 'bitmap', 'bitmap-on', 'enable', 'young') and operation != 'largest'
+    wanted = set(git('rev-list', '--objects', '--all', '--no-object-names').splitlines())
+    if not copied:
+        wanted.difference_update(live)
+    if operation == 'keep':
+        wanted.add(spare)
+    ordinary, = [p for p in directory.glob('*.idx') if p != base and not p.with_suffix('.mtimes').exists()]
+    actual = {line.split()[1] for line in git('show-index', data=ordinary.read_bytes()).splitlines()}
+    assert actual == wanted and private not in actual, (case, actual, wanted)
+    git('verify-pack', str(ordinary))
+    if operation in ('classic', 'keep'):
+        assert not list(directory.glob('*.mtimes'))
+        retain = operation == 'classic' or (policy == 'young' and tool != repo.git)
+        assert loose.exists() == retain, case
+        if retain:
+            assert loose.stat().st_mtime_ns == 1700000000 * 10**9
+    else:
+        assert cruft_members(repo) == [[(spare.decode(), 1700000000)]], case
+    bitmaps = set(directory.glob('*.bitmap'))
+    if copied and policy in ('bitmap', 'bitmap-on', 'enable'):
+        assert bitmaps == {ordinary.with_suffix('.bitmap')}, case
+        git('rev-list', '--test-bitmap', 'HEAD')
+    else:
+        assert not bitmaps, case
+    git('fsck', '--full', '--strict')
+
+
+def check_kept_maintenance(repo, tool, case):
+    layout, option = case.removeprefix('maintain-kept-').split('-')
+    seed(repo)
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    git('repack', '-adn')
+    kept, = directory.glob('*.idx')
+    kept.with_suffix('.keep').write_bytes(b'protected\n')
+    held = {path: stamp for path, stamp in verification_image(repo).items() if path.parent == directory}
+    if layout == 'partial':
+        # One ordinary pack selects geometric maintenance. Including the equally
+        # sized kept pack then triggers a rollup, but never its retirement.
+        repo.write('a', b'second\n')
+        git('commit', '-qam', 'ordinary')
+        git('repack', '-dn')
+        donor, = set(directory.glob('*.idx')) - {kept}
+    git('commit', '--allow-empty', '-qm', 'new tip')
+    setting = 'repack.packKeptObjects' + {'key': '', 'on': '=true', 'off': '=false'}[option]
+    candidate(repo, tool, '-c', setting, 'maintenance', 'run', '--task=geometric-repack')
+    after = verification_image(repo)
+    assert all(after.get(path) == stamp for path, stamp in held.items()), case
+    others = set(directory.glob('*.idx')) - {kept}
+    if layout == 'partial' and option == 'off':
+        others.remove(donor)
+    added, = others
+    expected = {git('rev-parse', 'HEAD').strip()}
+    if option != 'off':
+        expected.update(git('rev-list', '--objects', '--all', '--no-object-names').splitlines())
+    actual = {line.split()[1] for line in git('show-index', data=added.read_bytes()).splitlines()}
+    assert actual == expected, (case, actual, expected)
+    assert (directory / 'multi-pack-index').is_file()
+    git('multi-pack-index', 'verify')
+    git('verify-pack', str(added))
+    git('fsck', '--full', '--strict')
+
+
+def check_kept_config(repo, tool, case):
+    operation, mode = case.removeprefix('kept-config-').split('-', 1)
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    base, = directory.glob('*.idx')
+    base.with_suffix('.keep').write_bytes(b'preserve\n')
+    original = {path: stamp for path, stamp in verification_image(repo).items() if path.parent == directory}
+    git('commit', '--allow-empty', '-qm', 'new tip')
+    bare = mode.startswith('repo-')
+    if bare:
+        git('config', 'core.bare', 'true')
+    settings = {
+        'repo-auto': [],
+        'repo-explicit': ['repack.writeBitmaps=true'],
+        'repo-kept': ['repack.packKeptObjects=true'],
+        'bad-kept': ['repack.packKeptObjects=invalid', 'repack.packKeptObjects=true'],
+        'bad-write': ['repack.writeBitmaps=invalid', 'repack.writeBitmaps=true'],
+        'bad-alias': ['pack.writeBitmaps=invalid', 'pack.writeBitmaps=true'],
+        'later-on': ['repack.writeBitmaps=false', 'pack.writeBitmaps=true'],
+        'later-off': ['repack.writeBitmaps=true', 'pack.writeBitmaps=false'],
+        'reverse': ['pack.writeBitmaps=false', 'repack.writeBitmaps=true'],
+        'bare-key': ['repack.writeBitmaps'],
+        'kept-key': ['repack.packKeptObjects'],
+        'opt-out': ['pack.writeBitmaps=true', 'repack.packKeptObjects=false'],
+    }[mode]
+    args = ['-C', '.git'] if bare else []
+    args.extend(arg for setting in settings for arg in ('-c', setting))
+    args += ['gc', '--no-detach'] if operation == 'gc' else ['repack', '-adn']
+    if mode.startswith('bad-'):
+        before = verification_image(repo)
+        code, out, err = repo.call(tool, args)
+        assert code == 128 and not out and err, (case, code, out, err)
+        # Git GC can pack refs before invoking repack. Native planning checks
+        # these settings before any worktree or reference update.
+        after = verification_image(repo)
+        if operation != 'gc' or tool != repo.git:
+            assert after == before, case
+        assert all(after.get(path) == stamp for path, stamp in original.items())
+        git('fsck', '--full', '--strict')
+        return
+    candidate(repo, tool, *args)
+    after = verification_image(repo)
+    assert all(after.get(path) == stamp for path, stamp in original.items()), case
+    index, = set(directory.glob('*.idx')) - {base}
+    wanted = {git('rev-parse', 'HEAD').strip()}
+    copied = mode not in ('later-off', 'opt-out', 'repo-auto')
+    if copied:
+        wanted.update(git('rev-list', '--objects', '--all', '--no-object-names').splitlines())
+    assert {line.split()[1] for line in git('show-index', data=index.read_bytes()).splitlines()} == wanted, case
+    bitmap = copied and mode != 'kept-key'
+    assert index.with_suffix('.bitmap').exists() == bitmap, case
+    if bitmap:
+        git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--full', '--strict')
+
+
 def check_repack_kept(repo, tool, case):
     mode = case.removeprefix('repack-kept-')
     seed(repo)
@@ -10609,6 +10787,14 @@ def main():
                   'tree-checkout',
                   'cruft-input',
                   'partial-bitmap',
+                  *(f'maintain-kept-{layout}-{option}' for layout in ('full', 'partial') for option in ('on', 'off', 'key')),
+                  'collect-kept-keep-young',
+                  *(f'collect-kept-{op}-{policy}' for op in ('gc', 'classic', 'largest', 'maintenance', 'cruft', 'keep')
+                    for policy in ('implicit', 'on', 'off', 'bitmap', 'bitmap-on', 'bitmap-off')),
+                  *(f'collect-kept-{op}-{policy}' for op in ('cruft', 'keep') for policy in ('enable', 'disable')),
+                  *(f'kept-config-{op}-{mode}' for op in ('gc', 'repack')
+                    for mode in ('later-on', 'later-off', 'reverse', 'bare-key', 'kept-key', 'opt-out',
+                                 'repo-auto', 'repo-explicit', 'repo-kept', 'bad-kept', 'bad-write', 'bad-alias')),
                   'unrelated-kept-named', 'unrelated-kept-marker',
                   *(f'local-kept-{location}-{mode}' for location in ('loose', 'packed', 'duplicate', 'empty')
                     for mode in ('bitmap', 'on', 'both', 'off', 'config')),
@@ -11129,6 +11315,12 @@ def main():
                 check_borrowed_geometry(repo, args.fori.resolve())
             elif case == 'fsck-type':
                 check_fsck_type(repo, args.fori.resolve())
+            elif case.startswith('collect-kept-'):
+                check_collect_kept(repo, args.fori.resolve(), case)
+            elif case.startswith('maintain-kept-'):
+                check_kept_maintenance(repo, args.fori.resolve(), case)
+            elif case.startswith('kept-config-'):
+                check_kept_config(repo, args.fori.resolve(), case)
             elif case.startswith('unrelated-kept-'):
                 check_unrelated_kept(repo, args.fori.resolve(), case)
             elif case.startswith('local-kept-'):
