@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::{self, Write},
+    io::{self, Seek, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt},
@@ -23,6 +23,18 @@ type Inventory = BTreeMap<PathBuf, Entry>;
 struct Entry {
     identity: (u64, u64, u32),
     data: Option<Vec<u8>>,
+    private: bool,
+}
+
+impl Entry {
+    fn new(meta: &fs::Metadata, data: Option<Vec<u8>>) -> Self {
+        Self { identity: identity(meta), data, private: meta.is_file() && meta.nlink() == 1 }
+    }
+
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        // Old loose refs can already share an inode. Removing one can change the other's link count.
+        identity(meta) == self.identity && (!self.private || meta.nlink() == 1)
+    }
 }
 
 fn identity(meta: &fs::Metadata) -> (u64, u64, u32) {
@@ -194,7 +206,7 @@ fn inspect(path: &Path) -> io::Result<fs::Metadata> {
     }
 }
 fn same(path: &Path, entry: &Entry) -> bool {
-    inspect(path).is_ok_and(|meta| identity(&meta) == entry.identity)
+    inspect(path).is_ok_and(|meta| entry.matches(&meta))
 }
 fn rename(src: &Path, dst: &Path, shared: bool) -> Result<()> {
     if shared { renameat_with(CWD, src, CWD, dst, RenameFlags::EXCHANGE) } else { super::claim::move_new(src, dst) }
@@ -238,7 +250,7 @@ fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<Inven
                 {
                     return Err(Error::invalid("unexpected directory in reference store"));
                 }
-                result.insert(rel.to_owned(), Entry { identity: identity(&meta), data: None });
+                result.insert(rel.to_owned(), Entry::new(&meta, None));
                 dirs.push((base, path));
                 continue;
             }
@@ -246,7 +258,7 @@ fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<Inven
                 return Err(Error::invalid("non-regular file in reference store"));
             }
             let (data, opened) = crate::bounded::Budget::new(meta.len() as usize).regular_file(&path)?;
-            if identity(&opened) != identity(&meta) {
+            if identity(&opened) != identity(&meta) || opened.nlink() != meta.nlink() {
                 return Err(Error::invalid("reference replaced while reading migration input"));
             }
             if tables {
@@ -263,7 +275,7 @@ fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<Inven
                     return Err(Error::invalid("unexpected file in reference store"));
                 }
             }
-            result.insert(rel.to_owned(), Entry { identity: identity(&meta), data: Some(data) });
+            result.insert(rel.to_owned(), Entry::new(&meta, Some(data)));
         }
     }
     if tables {
@@ -345,12 +357,22 @@ impl Stage {
             if !meta.is_dir() {
                 return Err(Error::invalid("replaced migration directory"));
             }
-            self.entries.insert(parent.clone(), Entry { identity: identity(&meta), data: None });
+            self.entries.insert(parent.clone(), Entry::new(&meta, None));
         }
         Ok(())
     }
 
-    fn write(&mut self, rel: PathBuf, data: Vec<u8>) -> Result<()> {
+    fn check_parents(&self, rel: &Path) -> Result<()> {
+        self.check_root()?;
+        for parent in rel.ancestors().skip(1).take_while(|p| !p.as_os_str().is_empty()) {
+            if !self.matches(parent, parent) {
+                return Err(Error::invalid("migration stage parent changed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, rel: PathBuf, mut data: Vec<u8>) -> Result<()> {
         self.check_root()?;
         if let Some(parent) = rel.parent() {
             self.mkdir(parent)?;
@@ -358,33 +380,54 @@ impl Stage {
         let path = self.dir.join(&rel);
         let io = |e| Error::io("create migrated reference", &path, e);
         let mut file = fs::File::create_new(&path).map_err(io)?;
-        let meta = file.metadata().map_err(|error| {
-            if let Ok(meta) = file.metadata() {
-                self.entries.insert(rel.clone(), Entry { identity: identity(&meta), data: Some(Vec::new()) });
+        let result = (|| {
+            self.check_parents(&rel)?;
+            // A second observation after a failed stat may authorize cleanup, never a write.
+            let (meta, error) = match file.metadata() {
+                Ok(meta) => (meta, None),
+                Err(err) => (file.metadata().map_err(io)?, Some(err)),
+            };
+            let named = inspect(&path).map_err(io)?;
+            if meta.len() != 0
+                || meta.nlink() != 1
+                || named.len() != 0
+                || named.nlink() != 1
+                || identity(&meta) != identity(&named)
+            {
+                return Err(Error::invalid("new migration draft changed"));
             }
-            io(error)
-        })?;
-        let result = file.write_all(&data);
-        let written = if result.is_ok() { data } else { Vec::new() };
-        self.entries.insert(rel, Entry { identity: identity(&meta), data: Some(written) });
-        result.map_err(|e| Error::io("write migrated reference", &path, e))?;
-        fori_core::close(file).map_err(|e| Error::io("close migrated reference", &path, e))
+            if let Some(err) = error {
+                self.entries.insert(rel, Entry::new(&meta, Some(Vec::new())));
+                return Err(io(err));
+            }
+            let write = file.write_all(&data).map_err(|e| Error::io("write migrated reference", &path, e));
+            if write.is_err() {
+                // Cleanup owns at most the prefix advanced by this descriptor.
+                let Ok(written) = file.stream_position() else { return write };
+                data.truncate(written as usize);
+            }
+            self.entries.insert(rel, Entry::new(&meta, Some(data)));
+            write
+        })();
+        let closed = fori_core::close(file).map_err(|e| Error::io("close migrated reference", &path, e));
+        if let Err(err) = result {
+            if let Err(close) = closed {
+                eprintln!("warning: {close}");
+            }
+            return Err(err);
+        }
+        closed
     }
 
     fn cleanup(&mut self) -> Result<()> {
         // Reverse path order removes children first. Never recurse into an unrecorded entry.
         for (rel, entry) in self.entries.iter().rev() {
-            self.check_root()?;
-            for parent in rel.ancestors().skip(1).take_while(|p| !p.as_os_str().is_empty()) {
-                if !self.matches(parent, parent) {
-                    return Err(Error::invalid("migration stage parent changed"));
-                }
-            }
+            self.check_parents(rel)?;
             let path = self.dir.join(rel);
             let io = |e| Error::io("remove migration stage", &path, e);
             if let Some(expected) = &entry.data {
                 let (data, meta) = crate::bounded::Budget::new(expected.len()).regular_file(&path)?;
-                if data != *expected || identity(&meta) != entry.identity || !same(&path, entry) {
+                if data != *expected || !entry.matches(&meta) || !same(&path, entry) {
                     return Err(Error::invalid("migration stage file changed"));
                 }
                 fs::remove_file(&path).map_err(io)?;
