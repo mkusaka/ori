@@ -12,6 +12,36 @@ pub(super) enum Action {
     Edit,
 }
 
+impl Action {
+    pub(super) fn subcommand(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"get" => Self::Get,
+            b"edit" => Self::Edit,
+            b"set" => Self::Set,
+            b"unset" => Self::Unset,
+            b"list" => Self::List,
+            b"rename-section" => Self::Rename,
+            b"remove-section" => Self::Remove,
+            _ => return None,
+        })
+    }
+
+    // Location options are common. All other options belong to specific action tables.
+    fn accepts(self, key: &[u8]) -> bool {
+        use Action::*;
+        match key {
+            b"--type" | b"--no-type" | b"-t" | b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str"
+            | b"--path" | b"--expiry-date" => matches!(self, Get | List | Set),
+            b"--includes" | b"--no-includes" | b"--show-origin" | b"--show-scope" | b"--show-names"
+            | b"--name-only" | b"--null" | b"-z" => matches!(self, Get | List),
+            b"--value" | b"--fixed-value" | b"--no-fixed-value" | b"--all" => matches!(self, Get | Set | Unset),
+            b"--append" | b"--comment" => self == Set,
+            b"--regexp" | b"--url" | b"--default" => self == Get,
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Bool,
@@ -87,17 +117,9 @@ impl<'a> Args<'a> {
     pub(super) fn parse(args: &'a [OsString]) -> Result<Option<(Action, Self)>> {
         use Action::*;
         let mut args = args.iter().map(|s| s.as_bytes()).peekable();
-        let mut action = match args.peek().copied() {
-            Some(b"get") => Some(Get),
-            Some(b"edit") => Some(Edit),
-            Some(b"set") => Some(Set),
-            Some(b"unset") => Some(Unset),
-            Some(b"list") => Some(List),
-            Some(b"rename-section") => Some(Rename),
-            Some(b"remove-section") => Some(Remove),
-            _ => None,
-        };
-        let modern = action.is_some();
+        let subcommand = args.peek().copied().and_then(Action::subcommand);
+        let mut action = subcommand;
+        let modern = subcommand.is_some();
         if modern {
             args.next();
         }
@@ -115,9 +137,17 @@ impl<'a> Args<'a> {
                 opts.operands.extend(args);
                 break;
             }
-            let mut parts = arg.splitn(2, |&c| c == b'=');
-            let key = parts.next().unwrap_or_default();
-            let value = parts.next();
+            // Short options consume the whole suffix: -f=cfg names the file "=cfg".
+            let (key, value) = if matches!(arg, [b'-', b'f' | b't', ..]) {
+                (&arg[..2], arg.get(2..).filter(|s| !s.is_empty()))
+            } else {
+                let mut parts = arg.splitn(2, |&c| c == b'=');
+                (parts.next().unwrap_or_default(), parts.next())
+            };
+            if subcommand.is_some_and(|mode| !mode.accepts(key)) || !modern && key == b"--value" {
+                super::usage::unknown(subcommand, arg)?;
+                return Ok(None);
+            }
             if !modern && value.is_none() {
                 if let Some(mode) = key.strip_prefix(b"--no-")
                     && legacy_action(mode)
@@ -138,15 +168,30 @@ impl<'a> Args<'a> {
                     return Ok(None);
                 }
             }
-            let mut required =
-                || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing config option argument"));
-            let location = match key {
-                b"-f" | b"--file" => Some(Location::File(required()?)),
-                b"--blob" => Some(Location::Blob(required()?)),
-                b"--local" if value.is_none() => Some(Location::Local),
-                b"--global" if value.is_none() => Some(Location::Global),
-                b"--system" if value.is_none() => Some(Location::System),
-                b"--worktree" if value.is_none() => Some(Location::Worktree),
+            let value = if matches!(
+                key,
+                b"-f" | b"--file" | b"--blob" | b"-t" | b"--type" | b"--default" | b"--comment" | b"--value"
+            ) || modern && key == b"--url"
+            {
+                let Some(raw) = value.or_else(|| args.next()) else {
+                    if let Some(name) = key.strip_prefix(b"--") {
+                        eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(name));
+                    } else {
+                        eprintln!("error: switch `{}' requires a value", char::from(key[1]));
+                    }
+                    return Ok(None);
+                };
+                Some(raw)
+            } else {
+                value
+            };
+            let location = match (key, value) {
+                (b"-f" | b"--file", Some(raw)) => Some(Location::File(raw)),
+                (b"--blob", Some(raw)) => Some(Location::Blob(raw)),
+                (b"--local", None) => Some(Location::Local),
+                (b"--global", None) => Some(Location::Global),
+                (b"--system", None) => Some(Location::System),
+                (b"--worktree", None) => Some(Location::Worktree),
                 _ => None,
             };
             if let Some(location) = location {
@@ -158,15 +203,17 @@ impl<'a> Args<'a> {
                 continue;
             }
             match key {
-                b"--type" | b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path"
+                b"--default" => opts.default = value,
+                b"--comment" => opts.comment = value,
+                b"--value" => opts.pattern = value,
+                b"--url" if modern => opts.url = value,
+                b"-t" | b"--type" | b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path"
                 | b"--expiry-date" => {
-                    let name = if key == b"--type" {
-                        required()?
-                    } else if value.is_none() {
-                        key.strip_prefix(b"--").unwrap_or_default()
-                    } else {
-                        return Err(Error::unsupported("config option value"));
-                    };
+                    if !matches!(key, b"-t" | b"--type") && value.is_some() {
+                        crate::options::no_value(&key[2..], true)?;
+                        return Ok(None);
+                    }
+                    let name = value.unwrap_or(&key[2..]);
                     if selected.replace(name).is_some_and(|old| old != name) {
                         eprintln!("error: only one type at a time");
                         return Ok(None);
@@ -176,10 +223,6 @@ impl<'a> Args<'a> {
                         opts.kind = Some(Kind::parse(name)?);
                     }
                 }
-                b"--default" => opts.default = Some(required()?),
-                b"--comment" => opts.comment = Some(required()?),
-                b"--url" if modern => opts.url = Some(required()?),
-                b"--value" => opts.pattern = Some(required()?),
                 _ if value.is_some() => return Err(Error::unsupported("config option value")),
                 b"--includes" | b"--no-includes" => opts.includes = Some(key == b"--includes"),
                 b"--no-type" => {
@@ -241,7 +284,7 @@ impl<'a> Args<'a> {
                 }
             }
         }
-        if action.is_none() && opts.operands.is_empty() {
+        if action.is_none() && !(1..=3).contains(&opts.operands.len()) {
             eprintln!("error: no action specified");
             return Ok(None);
         }
@@ -252,7 +295,34 @@ impl<'a> Args<'a> {
             eprintln!("error: --get-color and variable type are incoherent");
             return Ok(None);
         }
-        if opts.includes.is_some() && modern && !matches!(action, Get | List) {
+        let count = match action {
+            Set | Rename => 2,
+            List | Edit => 0,
+            _ => 1,
+        };
+        let positional_pattern = !modern
+            && !urlmatch
+            && opts.color_query.is_none()
+            && (matches!(action, Get | Unset) || action == Set && !opts.append);
+        let min = if urlmatch { 2 } else { count };
+        let max = min + usize::from(positional_pattern || opts.color_query.is_some());
+        if (modern || implicit_set)
+            && action == Set
+            && let [key] = opts.operands.as_slice()
+        {
+            missing_value(key);
+            return Ok(None);
+        }
+        if !modern && opts.only_names && action != List && !opts.regexp {
+            eprintln!("error: --name-only is only applicable to --list or --get-regexp");
+            return Ok(None);
+        }
+        if !modern && opts.origin && (!matches!(action, Get | List) || urlmatch || opts.color_query.is_some()) {
+            eprintln!("error: --show-origin is only applicable to --get, --get-all, --get-regexp, and --list");
+            return Ok(None);
+        }
+        if !modern && opts.default.is_some() && (action != Get || opts.all || urlmatch || opts.color_query.is_some()) {
+            eprintln!("error: --default is only applicable to --get");
             return Ok(None);
         }
         if let Some(comment) = opts.comment {
@@ -267,41 +337,37 @@ impl<'a> Args<'a> {
                 )));
             }
         }
-        if !modern && opts.only_names && action != List && !opts.regexp {
-            eprintln!("error: --name-only is only applicable to --list or --get-regexp");
-            return Ok(None);
-        }
-        if urlmatch || opts.color_query.is_some() {
-            if opts.origin {
-                eprintln!("error: --show-origin is only applicable to --get, --get-all, --get-regexp, and --list");
-                return Ok(None);
-            }
-            if urlmatch {
-                if opts.operands.len() != 2 {
-                    return Ok(None);
-                }
-                opts.url = opts.operands.pop();
-            }
-        }
-        if modern && opts.url.is_some() && opts.fixed && opts.pattern.is_none() {
-            return Err(Error::invalid("--fixed-value only applies with 'value-pattern'"));
-        }
-        if opts.default.is_some() && (action != Get || opts.all || opts.url.is_some() || opts.color_query.is_some()) {
-            if modern {
-                return Err(Error::invalid("--default= cannot be used with --all or --url="));
-            }
-            eprintln!("error: --default is only applicable to --get");
-            return Ok(None);
-        }
-        if (opts.color_query.is_some() || urlmatch) && opts.fixed {
+        if !modern && opts.fixed && !(positional_pattern && opts.operands.len() > count) {
             eprintln!("error: --fixed-value only applies with 'value-pattern'");
             return Ok(None);
         }
-        if let Some(query) = opts.color_query {
-            if !(1..=2).contains(&opts.operands.len()) {
-                eprintln!("error: wrong number of arguments, should be from 1 to 2");
-                return Ok(None);
+        if !(min..=max).contains(&opts.operands.len()) {
+            if min == max {
+                eprintln!("error: wrong number of arguments, should be {min}");
+            } else {
+                eprintln!("error: wrong number of arguments, should be from {min} to {max}");
             }
+            return Ok(None);
+        }
+        if urlmatch {
+            opts.url = opts.operands.pop();
+        } else if positional_pattern && opts.operands.len() > count {
+            opts.pattern = opts.operands.pop();
+        }
+        if modern && opts.fixed && opts.pattern.is_none() {
+            return Err(Error::invalid(if action == Set {
+                "--fixed-value only applies with --value=<pattern>"
+            } else {
+                "--fixed-value only applies with 'value-pattern'"
+            }));
+        }
+        if opts.append && opts.pattern.is_some() {
+            return Err(Error::invalid("--append cannot be used with --value=<pattern>"));
+        }
+        if modern && opts.default.is_some() && (opts.all || opts.url.is_some()) {
+            return Err(Error::invalid("--default= cannot be used with --all or --url="));
+        }
+        if let Some(query) = opts.color_query {
             if opts.operands.len() == 2 {
                 let extra = opts.operands.pop();
                 match query {
@@ -316,41 +382,14 @@ impl<'a> Args<'a> {
             opts.color_query = Some(ColorQuery::Value);
         }
         if opts.url.is_some() {
-            if action != Get {
-                return Ok(None);
-            }
-            if modern && (opts.regexp || opts.all || opts.pattern.is_some()) {
+            if opts.regexp || opts.all || opts.pattern.is_some() {
                 return Err(Error::invalid("--url= cannot be used with --all, --regexp or --value"));
-            }
-            if opts.pattern.is_some() {
-                return Ok(None);
             }
             opts.names = opts.operands.first().is_some_and(|key| !key.contains(&b'.'));
         }
-        let count = match action {
-            Set | Rename => 2,
-            List | Edit => 0,
-            _ => 1,
-        };
-        if !modern && matches!(action, Set | Get | Unset) && opts.operands.len() == count + 1 && opts.pattern.is_none()
-        {
-            opts.pattern = opts.operands.pop();
-        }
-        if (modern || implicit_set)
-            && action == Set
-            && let [key] = opts.operands.as_slice()
-        {
-            missing_value(key);
-            return Ok(None);
-        }
-        if opts.operands.len() != count
-            || opts.fixed && opts.pattern.is_none()
-            || opts.append && (action != Set || opts.all || opts.pattern.is_some())
-            || opts.regexp && action != Get
-            || matches!(action, Set | Unset | Rename | Remove | Edit)
-                && (opts.origin || opts.scope || opts.null || opts.names || opts.only_names)
+        if matches!(action, Set | Unset | Rename | Remove | Edit)
+            && (opts.origin || opts.scope || opts.null || opts.names || opts.only_names)
             || action == Edit && (opts.color || opts.kind.is_some())
-            || matches!(action, Rename | Remove | List | Edit) && (opts.pattern.is_some() || opts.all)
         {
             return Err(Error::invalid("invalid config arguments"));
         }

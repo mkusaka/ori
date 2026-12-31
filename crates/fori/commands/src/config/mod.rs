@@ -4,6 +4,8 @@ pub(crate) mod edit;
 pub(crate) mod editor;
 mod expiry;
 mod query;
+mod usage;
+pub(crate) use usage::help;
 
 use crate::{Context, ExitStatus};
 use args::{Action, Args, Location};
