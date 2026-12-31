@@ -1490,8 +1490,12 @@ fn download<'a, H: HashKind>(
             transfer::Controls::default(),
         )?
         .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
-        let peer = transfer::server::Options::select(config, remote.name, &opts.server)?.apply(peer)?;
-        peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)
+        // Lazy fetches request known IDs, not another clone listing or its server options.
+        match peer {
+            Peer::Wire(wire) if wire.is_v2() => wire.by_id::<H>().map(transfer::source::Download::Wire),
+            peer => peer.list::<H>(|_| Ok(())),
+        }
+        .map_err(transfer::transport_error)
     };
     let mut edits = Vec::new();
     for row in &plan.rows {
