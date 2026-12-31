@@ -452,6 +452,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
         Ok(id)
     }
 
+    /// Use the walk's snapshot for object reads outside the traversal, including diffs.
+    pub fn overrides(&self) -> &crate::Overrides<H> {
+        &self.history.overrides
+    }
+
     /// Graft and shallow parents apply before path simplification, including for diffs.
     pub fn graft_parents(&self, id: Id<H>) -> Option<&[Id<H>]> {
         self.history.overrides.parents(id)

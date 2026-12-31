@@ -31,7 +31,7 @@ impl<H: HashKind> Trace<H> {
     pub(super) fn start(
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
-        tip: Id<H>,
+        (tip, tree): (Id<H>, Id<H>),
         specs: Vec<Vec<u8>>,
         minimum: usize,
         diff: super::LogDiff,
@@ -48,7 +48,6 @@ impl<H: HashKind> Trace<H> {
             grouped.entry(path).or_default().push(range.to_vec());
         }
         let mut scratch = Vec::new();
-        let tree = revision::tree(store, tip, &mut scratch)?;
         let mut files = Files::new();
         for (path, ranges) in grouped {
             let item = blame::lookup(&mut store.reader(), tree, &path, &mut scratch)?.ok_or_else(|| {
@@ -81,9 +80,9 @@ impl<H: HashKind> Trace<H> {
             if !self.pending.contains_key(&id) {
                 continue;
             }
-            store.read(&id, &mut raw)?;
+            store.read(&walk.overrides().resolve(id)?, &mut raw)?;
             patch.clear();
-            let shown = self.step(store, id, &Commit::parse(&raw)?, walk.graft_parents(id), first, &mut patch)?;
+            let shown = self.step(store, id, &Commit::parse(&raw)?, walk.overrides(), first, &mut patch)?;
             edges.push((id, shown, std::mem::take(&mut self.followed)));
         }
         self.pending = initial;
@@ -108,12 +107,13 @@ impl<H: HashKind> Trace<H> {
         store: &ObjectStore<H>,
         id: Id<H>,
         commit: &Commit<'_, H>,
-        graft: Option<&[Id<H>]>,
+        overrides: &fori_history::Overrides<H>,
         first: bool,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         self.followed.clear();
         let Some(files) = self.pending.remove(&id) else { return Ok(false) };
+        let graft = overrides.parents(id);
         let mut parents: Vec<_> =
             super::parents(commit, graft).take(if first { 1 } else { usize::MAX }).map(Some).collect();
         if parents.is_empty() {
@@ -124,7 +124,7 @@ impl<H: HashKind> Trace<H> {
         let mut scratch = Vec::new();
         let mut reader = store.reader();
         for parent in parents {
-            let base = parent.map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
+            let base = parent.map(|p| revision::tree(store, overrides.resolve(p)?, &mut scratch)).transpose()?;
             let mut prior = Files::new();
             let mut patch = Vec::new();
             let mut touched = false;

@@ -1779,6 +1779,156 @@ def reflog_graft(r):
     yield step('reflog', 'show', '--pretty=short', '--parents', '-1', 'HEAD')
 
 
+def comparison_merge(r):
+    from scenarios.patches import resolve_merge
+    checkout_marks(r)
+    resolve_merge(r)
+
+
+def comparison_formats():
+    for command in (('log',), ('show',), ('log', '-g'), ('reflog', 'show')):
+        for option in (('--cc',), ('-c',), ('--cc', '--stat'), ('--first-parent', '--raw')):
+            yield step(*command, '-1', *option, 'HEAD')
+
+
+def comparison_graft(r):
+    comparison_merge(r)
+    r.setup('config', 'advice.graftFileDeprecated', 'false')
+    ids = r.setup('rev-parse', 'HEAD', 'HEAD^', 'HEAD^^').splitlines()
+    r.write('.git/info/grafts', b' '.join(ids) + b'\n')
+    yield from comparison_formats()
+    yield step('log', '-g', '-1', '--format=%H:%P', 'HEAD')
+
+
+def comparison_shallow(r):
+    comparison_merge(r)
+    # An initially combined comparison becomes a root diff at the shallow edge.
+    r.write('.git/shallow', r.setup('rev-parse', 'HEAD'))
+    yield from comparison_formats()
+    yield step('log', '-g', '--parents', '--boundary', '--format=%m%h:%p', '-1', 'HEAD')
+
+
+def comparison_parent(r):
+    comparison_merge(r)
+    r.setup('replace', 'HEAD^', 'topic')
+    yield from comparison_formats()
+    # The heading names the original parent, the comparison uses its replacement tree.
+    yield step('show', '-m', '--oneline', 'HEAD')
+    yield step('log', '-1', '-m', '-p', 'HEAD')
+    yield step('log', '-1', '--first-parent', '-p', '--format=%h:%p', 'HEAD', '--', 'a')
+    yield step('log', '-g', '-1', '--boundary', '--format=%m%h:%s', 'HEAD')
+    yield step('log', '-1', '--boundary', '--pretty=raw', 'HEAD')
+
+
+def comparison_chain(r):
+    comparison_merge(r)
+    r.setup('replace', 'HEAD', 'HEAD^')
+    r.setup('replace', 'HEAD^', 'topic')
+    for command in (('log', '-g'), ('reflog', 'show'), ('rev-list', '-g')):
+        for flags in ((), ('--no-replace-objects',), ('-c', 'core.useReplaceRefs=false')):
+            yield step(*flags, *command, '--format=%H|%T|%P|%s|%gd', 'HEAD')
+        yield step(*command, '--no-merges', '--grep=topic', '--format=%h:%p:%s', 'HEAD')
+        yield step(*command, '--parents', '--format=%h:%p', 'HEAD', '--', 'a')
+    yield step('log', '-g', '-1', '--pretty=raw', 'HEAD')
+    yield step('rev-list', '-g', '--timestamp', '--parents', 'HEAD')
+
+
+def comparison_replace_graft(r):
+    comparison_merge(r)
+    r.setup('replace', '--graft', 'HEAD', 'HEAD^', 'HEAD^^')
+    yield from comparison_formats()
+    yield step('log', '-L1,1:a', '--parents', 'HEAD')
+    yield step('rev-list', '-g', '--format=%H:%P', 'HEAD')
+
+
+def comparison_replace_root(r):
+    comparison_merge(r)
+    r.setup('replace', '--graft', 'HEAD')
+    yield step('log', '-g', '-1', '--format=%H:%P', '--stat', 'HEAD')
+    yield step('reflog', 'show', '--no-merges', '--parents', 'HEAD')
+    yield step('rev-list', '-g', '--max-parents=0', '--parents', 'HEAD')
+    yield step('log', '-L1,1:a', '--parents', 'HEAD')
+    yield step('--no-replace-objects', 'log', '-g', '-1', '--format=%H:%P', 'HEAD')
+
+
+def comparison_lines(r):
+    comparison_merge(r)
+    r.setup('replace', 'HEAD^^', 'topic')
+    for args in ((), ('--parents',), ('--first-parent',)):
+        yield step('log', '-L1,1:a', *args, 'HEAD')
+    yield step('log', '--first-parent', '-p', 'HEAD', '--', 'a')
+
+
+def comparison_paths(r):
+    comparison_merge(r)
+    for path in ('a', 'g', 'z', 'absent'):
+        yield step('show', '--parents', '--format=%h:%p', 'HEAD', '--', path)
+        yield step('show', '-s', '--parents', '--format=%h:%p', 'HEAD', '--', path)
+        yield step('show', '--format=%h:%p', 'HEAD', '--', path)
+        yield step('show', '-1', '--parents', '--oneline', 'HEAD', '--', path)
+        yield step('log', '-1', '--parents', '--format=%h:%p', '--cc', 'HEAD', '--', path)
+        yield step('log', '-g', '-1', '--parents', '--format=%h:%p', '--cc', 'HEAD', '--', path)
+        yield step('log', '-1', '--parents', '--full-diff', '--cc', 'HEAD', '--', path)
+
+
+def comparison_side_paths(r):
+    from scenarios.patches import detection_commit
+    seed(r)
+    base = detection_commit(r, dict(a=b'one\n', b=b'one\n'))
+    left = detection_commit(r, dict(a=b'one\n', b=b'left\n'), base)
+    right = detection_commit(r, dict(a=b'right\n', b=b'one\n'), base)
+    tip = detection_commit(r, dict(a=b'right\n', b=b'left\n'), left, right)
+    r.setup('reset', '--hard', tip)
+    # The merge matches a different parent for each path.
+    for path in ('a', 'b', 'absent'):
+        for args in ((), ('-m',), ('-m', '--parents'), ('--diff-merges=first-parent',),
+                     ('--full-history', '--parents'), ('--first-parent',), ('-s',)):
+            yield step('show', *args, 'HEAD', '--', path)
+    yield step('show', '-m', '--parents', '--oneline', 'HEAD', '--', 'a')
+
+
+def comparison_first_edges(r):
+    comparison_merge(r)
+    for path in ('a', 'g', 'z'):
+        for cmd in ('log', 'show', 'rev-list'):
+            yield step(cmd, '-1', '--first-parent', '--parents', '--format=%h:%p', 'HEAD', '--', path)
+    yield step('log', '-1', '--parents', '-m', '-p', '--format=%h:%p', 'HEAD', '--', 'absent')
+    yield step('log', '-1', '--parents', '--diff-merges=separate', '--format=%h:%p', 'HEAD', '--', 'absent')
+
+
+def comparison_follow(r):
+    comparison_merge(r)
+    for args in ((), ('--first-parent',), ('--first-parent', '--stat'), ('--first-parent', '-p'),
+                 ('--first-parent', '--no-diff-merges'), ('--diff-merges=first-parent',)):
+        yield step('log', '--follow', '--format=%h', *args, 'HEAD', '--', 'a')
+    yield step('log', '--follow=merges', '--first-parent', '--format=%h', 'HEAD', '--', 'a')
+
+
+def comparison_follow_each(r):
+    comparison_merge(r)
+    r.setup('replace', 'HEAD^', 'topic')
+    for args in (('-m', '--oneline'), ('-m', '-p'), ('--diff-merges=separate',),
+                 ('-m', '--no-patch', '--oneline'), ('--follow=merges', '-m', '--format=%h')):
+        yield step('log', '--follow', '-1', *args, 'HEAD', '--', 'a')
+
+
+def comparison_follow_skip(r):
+    checkout_marks(r)
+    # The first skipped commit changes nothing; the earlier addition is still visible.
+    for flag in ('--follow', '--follow=merges'):
+        yield step('log', flag, '--skip=1', '-1', '--format=%h:%s', 'HEAD', '--', 'a')
+    from scenarios.patches import detection_commit
+    text = b'one\ntwo\nthree\n'
+    base = detection_commit(r, dict(old=text))
+    left = detection_commit(r, dict(old=text, other=b'left\n'), base)
+    right = detection_commit(r, dict(new=text), base)
+    merge = detection_commit(r, dict(new=text, other=b'left\n'), left, right)
+    r.setup('reset', '--hard', merge)
+    for args in (('--first-parent',), ('--first-parent', '--skip=1'), ('-m', '--skip=1'),
+                 ('--follow=merges', '--first-parent', '--skip=1')):
+        yield step('log', '--follow', '-p', '--format=%h', *args, 'HEAD', '--', 'new')
+
+
 def reflog_tag_order(r):
     seed(r)
     # A hidden tag between commits must not delay its older, later-dated neighbor.
@@ -4730,6 +4880,19 @@ cases = {
     'revision.reflog-rev-nul': reflog_rev_nul,
     'revision.reflog-shallow': reflog_shallow,
     'revision.reflog-graft': reflog_graft,
+    'revision.comparison-graft': comparison_graft,
+    'revision.comparison-shallow': comparison_shallow,
+    'revision.comparison-parent': comparison_parent,
+    'revision.comparison-chain': comparison_chain,
+    'revision.comparison-replace-graft': comparison_replace_graft,
+    'revision.comparison-replace-root': comparison_replace_root,
+    'revision.comparison-lines': comparison_lines,
+    'revision.comparison-paths': comparison_paths,
+    'revision.comparison-side-paths': comparison_side_paths,
+    'revision.comparison-first-edges': comparison_first_edges,
+    'revision.comparison-follow': comparison_follow,
+    'revision.comparison-follow-each': comparison_follow_each,
+    'revision.comparison-follow-skip': comparison_follow_skip,
     'revision.reflog-tag-missing': reflog_tag_missing,
     'revision.signature-pgp-capture': signature_pgp_capture,
     'revision.signature-x509-capture': signature_x509_capture,

@@ -1863,6 +1863,18 @@ impl LogDiff {
     ) -> Result<()> {
         self.combined(store, minimum, commit.tree, || commit.parents(), Request::Direct, out)
     }
+
+    pub(crate) fn merge_parents<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        tree: Id<H>,
+        parents: &[Id<H>],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.combined(store, minimum, tree, || parents.iter().copied(), Request::Direct, out)
+    }
+
     fn combined_stats(&self) -> Options {
         Options {
             patch: false,

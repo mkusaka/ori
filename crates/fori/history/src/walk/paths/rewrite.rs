@@ -238,10 +238,15 @@ impl<H: HashKind> Paths<H> {
             }
             let row = history.walk_row(pos)?;
             let mut choice = self.choose(history, options, row)?;
-            let selected = row
-                .parents(history)?
-                .get(choice.follow.clone())
-                .ok_or_else(|| Error::corrupt("invalid parent range"))?;
+            // First-parent limits traversal, not the displayed edges of a visible merge.
+            // Keep untouched side parents without walking their ancestry.
+            let all = row.parents(history)?;
+            let selected = if choice.show && options.first_parent && !options.simplify_merges && !options.ancestry_path
+            {
+                all
+            } else {
+                all.get(choice.follow.clone()).ok_or_else(|| Error::corrupt("invalid parent range"))?
+            };
             unique_parents(
                 &mut parents,
                 selected.iter().filter(|p| !empty.contains(*p)).map(|&p| representatives.get(&p).copied().unwrap_or(p)),

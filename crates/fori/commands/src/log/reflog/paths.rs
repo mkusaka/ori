@@ -1,4 +1,4 @@
-//! Reflog entries are not ancestry ordered. Project each displayed edge on demand.
+//! Reflogs and explicit show objects are not ancestry ordered. Project edges on demand.
 use crate::{pretty::display_parents, revision};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::{Commit, Overrides};
@@ -6,17 +6,18 @@ use fori_odb::ObjectStore;
 use fori_repo::Pathspec;
 use std::collections::{HashMap, HashSet};
 
-pub(super) struct View<'a, H: HashKind> {
-    pub(super) store: &'a ObjectStore<H>,
-    pub(super) spec: &'a Pathspec,
-    pub(super) first_parent: bool,
-    pub(super) ancestry: &'a Overrides<H>,
-    pub(super) parsed: Option<&'a mut HashSet<Id<H>>>,
+pub(in crate::log) struct View<'a, H: HashKind> {
+    pub(in crate::log) store: &'a ObjectStore<H>,
+    pub(in crate::log) spec: &'a Pathspec,
+    pub(in crate::log) first_parent: bool,
+    pub(in crate::log) full_history: bool,
+    pub(in crate::log) ancestry: &'a Overrides<H>,
+    pub(in crate::log) parsed: Option<&'a mut HashSet<Id<H>>>,
 }
 
 #[derive(Default)]
-pub(super) struct Projection<H: HashKind> {
-    pub(super) parents: Vec<Id<H>>,
+pub(in crate::log) struct Projection<H: HashKind> {
+    pub(in crate::log) parents: Vec<Id<H>>,
     nearest: HashMap<Id<H>, Option<Id<H>>>,
     chain: Vec<Id<H>>,
     seen: HashSet<Id<H>>,
@@ -32,6 +33,7 @@ impl<H: HashKind> View<'_, H> {
         commit: &Commit<'_, H>,
         rewritten: Option<&[Id<H>]>,
         tree: &mut Vec<u8>,
+        rewrite: bool,
     ) -> Result<Option<Id<H>>> {
         let changed = |old| {
             let mut hit = false;
@@ -45,30 +47,40 @@ impl<H: HashKind> View<'_, H> {
         if parents.peek().is_none() {
             return Ok((!changed(None)?).then(Id::null));
         }
+        // Full history keeps branch points when rewriting, otherwise a change
+        // against any parent suffices instead of requiring every comparison.
+        let full_merge = self.full_history && !self.first_parent && display_parents(commit, rewritten).nth(1).is_some();
+        if full_merge && rewrite {
+            return Ok(None);
+        }
         for parent in parents {
             if let Some(parsed) = &mut self.parsed {
                 parsed.insert(parent);
             }
-            if !changed(Some(revision::tree(self.store, parent, tree)?))? {
+            let hit = changed(Some(revision::tree(self.store, self.ancestry.resolve(parent)?, tree)?))?;
+            if full_merge && hit {
+                return Ok(None);
+            }
+            if !full_merge && !hit {
                 return Ok(Some(parent));
             }
             if self.first_parent {
                 break;
             }
         }
-        Ok(None)
+        Ok(full_merge.then(Id::null))
     }
 }
 
 impl<H: HashKind> Projection<H> {
-    pub(super) fn select(
+    pub(in crate::log) fn select(
         &mut self,
         view: &mut View<'_, H>,
         commit: &Commit<'_, H>,
         rewritten: Option<&[Id<H>]>,
         rewrite: bool,
     ) -> Result<bool> {
-        if view.bypass(commit, rewritten, &mut self.tree)?.is_some() {
+        if view.bypass(commit, rewritten, &mut self.tree, rewrite)?.is_some() {
             return Ok(false);
         }
         if !rewrite {
@@ -79,7 +91,7 @@ impl<H: HashKind> Projection<H> {
         self.parents.clear();
         debug_assert!(self.seen.is_empty());
         for (i, mut id) in display_parents(commit, rewritten).enumerate() {
-            if i == 0 || !view.first_parent {
+            if i == 0 || !view.first_parent || self.nearest.contains_key(&id) {
                 let next = loop {
                     if let Some(&cached) = self.nearest.get(&id) {
                         break cached;
@@ -88,9 +100,9 @@ impl<H: HashKind> Projection<H> {
                         return Err(Error::invalid("cycle in rewritten ancestry"));
                     }
                     self.chain.push(id);
-                    view.store.read(&id, &mut self.raw)?;
+                    view.store.read(&view.ancestry.resolve(id)?, &mut self.raw)?;
                     let row = Commit::parse(&self.raw)?;
-                    let Some(parent) = view.bypass(&row, view.ancestry.parents(id), &mut self.tree)? else {
+                    let Some(parent) = view.bypass(&row, view.ancestry.parents(id), &mut self.tree, true)? else {
                         break Some(id);
                     };
                     if parent.is_null() {

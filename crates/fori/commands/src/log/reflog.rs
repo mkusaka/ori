@@ -1,5 +1,5 @@
 //! Render the whole record in one pretty-format pass. Reflog values are data, not format strings.
-mod paths;
+pub(super) mod paths;
 mod tags;
 
 use super::MergeDiff;
@@ -774,11 +774,10 @@ fn display<H: HashKind>(
             }
             walk.into_overrides()
         }
+        None if stash_list => fori_history::Overrides::default(),
         None => {
-            let mut overrides = fori_history::Overrides::default();
-            if !stash_list {
-                ranges::read_ancestry(ctx, &mut overrides)?;
-            }
+            let mut overrides = ranges::display_replacements(ctx, refs)?;
+            ranges::read_ancestry(ctx, &mut overrides)?;
             overrides
         }
     };
@@ -787,6 +786,7 @@ fn display<H: HashKind>(
     }
     // Git reflog-walk.c shortens the displayed selector, not its resolved target.
     let mut short_names = vec![None; logs.len()];
+    let mut diff_ids = Vec::new();
     let minimum = match abbrev {
         Some(n) => n,
         None => revision::minimum(&ctx.repo.config, &store)?,
@@ -816,7 +816,7 @@ fn display<H: HashKind>(
             let (_, cursor) = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
             while let Some((_, record)) = cursor.peek() {
                 if !record.new.is_null() {
-                    match store.header(&record.new) {
+                    match store.header(&ancestry.resolve(record.new)?) {
                         Ok((ObjectKind::Commit, _)) => {
                             if boundary {
                                 parsed.insert(record.new);
@@ -864,7 +864,7 @@ fn display<H: HashKind>(
                         if let Some(ids) = ancestry.parents(id) {
                             out.extend_from_slice(ids);
                         } else {
-                            store.read(&id, &mut raw)?;
+                            store.read(&ancestry.resolve(id)?, &mut raw)?;
                             out.extend(fori_history::Commit::<H>::parse(&raw)?.parents());
                         }
                     }
@@ -898,7 +898,7 @@ fn display<H: HashKind>(
             continue;
         }
         // Git reflog-walk.c:next_reflog_commit checks the new object itself, not its peel.
-        match store.read(&id, &mut raw) {
+        match store.read(&ancestry.resolve(id)?, &mut raw) {
             Ok(ObjectKind::Commit) => (),
             Ok(_) => continue,
             Err(e) if !at_edge && matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
@@ -930,6 +930,7 @@ fn display<H: HashKind>(
                 store: &store,
                 spec,
                 first_parent,
+                full_history: false,
                 ancestry: &ancestry,
                 parsed: boundary.then_some(&mut parsed),
             };
@@ -1108,12 +1109,17 @@ fn display<H: HashKind>(
         let mut separator = b"".as_slice();
         if let Some(diff) = &diff {
             // Stash list implies --first-parent. Never compare adjacent reflog entries.
-            let mut parents = pretty::display_parents(&entry.commit, ancestry.parents(id));
+            let bases = super::diff_parents(&entry.commit, rewritten, Some(&ancestry), &mut diff_ids)?;
+            let mut parents = pretty::display_parents(&entry.commit, bases);
             let parent = parents.next();
             let merge = parents.next().is_some();
             let single = if merge { merge_diff == MergeDiff::First } else { !merges_only };
             if merge && matches!(merge_diff, MergeDiff::Combined { .. }) {
-                diff.merge(&store, minimum, &entry.commit, &mut changes)?;
+                if let Some(ids) = bases {
+                    diff.merge_parents(&store, minimum, entry.commit.tree, ids, &mut changes)?;
+                } else {
+                    diff.merge(&store, minimum, &entry.commit, &mut changes)?;
+                }
                 if has_heading {
                     separator = end;
                 }

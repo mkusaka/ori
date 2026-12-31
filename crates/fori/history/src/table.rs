@@ -97,6 +97,10 @@ impl<H: HashKind> Overrides<H> {
         !self.shallow_file && self.single_shallow.is_none() && self.replacements.is_empty() && self.grafts.is_empty()
     }
 
+    pub fn has_replacements(&self) -> bool {
+        !self.replacements.is_empty()
+    }
+
     /// Resolve a replacement chain, preserving the caller's logical name separately.
     pub fn resolve(&self, mut id: Id<H>) -> Result<Id<H>> {
         for _ in 0..5 {
