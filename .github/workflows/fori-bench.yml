@@ -116,7 +116,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.macos != '' && needs.plan.outputs.pilot == ''
     runs-on: macos-26
-    timeout-minutes: 45
+    # One optimized crate has taken 36 minutes on a slow hosted Mac.
+    timeout-minutes: 90
     outputs: *client-outputs
     steps: *build
   sample:
