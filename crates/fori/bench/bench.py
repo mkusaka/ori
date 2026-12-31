@@ -279,7 +279,7 @@ def watcher(root):
                             os.link(s, d) if '/objects/pack/' in s else shutil.copy2(s, d))
         return restore
 
-    return reset(root / 'watched'), reset(root / 'plain/index')
+    return reset(root / 'watched'), reset(root / 'settled/index')
 
 
 def workloads(repo, root, selected):
@@ -807,11 +807,15 @@ def main():
                 ):
                     commands = [command(p) for p in (A, B)]
                     if ref == 'untrackedCache':
+                        # Priming gives Git an index newer than every file. Give the other client one too.
+                        time.sleep(1.05)
+                        git('update-index', '--force-write-index')
+                        settled = save('settled')
                         status = ['status', '--porcelain=v2', '-z']
                         expected = git('--no-optional-locks', *status)
                         git('config', 'core.untrackedCache', 'true')
                         cache_probe, restore = prime_cache(root, A, status, expected, save)
-                        restores = (restore, plain)
+                        restores = (restore, settled)
                     elif ref == 'watcher':
                         restores = watcher(root)
                         commands[0][1:1] = ['-c', 'core.fsmonitor=true']
