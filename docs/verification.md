@@ -4183,6 +4183,30 @@ conditional on directory acceptance; it does not prove the native sort,
 OIDL emission, filesystem reads or lookup across several layers. Controls
 cover losing the predecessor, dropping a hit and reversing the wrong vector.
 
+### F214–F216 — fanout and object IDs from discovery rows (F199 root)
+
+`fori_graph_handoff::written` takes the F210 inputs, discovery IDs and a
+query, not a fanout table, OIDL image or expected rank. It assumes fixed
+20- or 32-byte IDs, a permutation in strictly increasing adjacent ID order,
+and a representable total ID byte length.
+
+* F214: `graph_directory::histogram` counts in discovery order. Each bin
+  is the difference between two cumulative counts. `cumulative` recovers
+  all 256 endpoints without overflow, including empty and final buckets.
+* F215: `cut` removes one discovery index at a time to relate each endpoint
+  to the sorted ranks. `directory` appends IDs in permutation order and
+  proves every OIDL slice and bucket membership, including repeated first
+  bytes. Production `search::valid` and `search::accept` accept the result
+  through the shared F157 validation adapter.
+* F216: after successful generation, this directory cannot be rejected.
+  Production bucket and midpoint search return a miss exactly for absent
+  IDs, or select the matching generation and checked parent maxima.
+
+Histogram and byte emission are verification adapters for `Plan::encode`,
+not verification of that whole Rust function, native sorting, fanout byte
+conversion, I/O or cross-layer selection. Controls reject an empty bucket,
+lose a histogram increment and emit IDs in discovery order.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

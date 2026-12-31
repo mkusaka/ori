@@ -310,6 +310,40 @@ fn lookup_selects_the_computed_generation_in_a_nonzero_bucket() -> Test {
 }
 
 #[test]
+fn directory_counts_discovery_ids_but_emits_sorted_bytes() -> Test {
+    let mut plan = plan::<Sha1>();
+    plan.order.clear();
+    plan.rows.truncate(5);
+    plan.edges.clear();
+    let keys = [(254, 8), (2, 4), (254, 1), (2, 9), (2, 3)];
+    for (row, (first, last)) in plan.rows.iter_mut().zip(keys) {
+        let mut bytes = [0; 20];
+        bytes[0] = first;
+        bytes[19] = last;
+        row.id = Id::from_bytes(&bytes).expect("SHA-1 width");
+        row.parents = 0..0;
+        row.generation = Generation::default();
+    }
+    plan.generations()?;
+    plan.sort_positions()?;
+    let graph = Graph::<Sha1>::parse(plan.encode(true, None)?.bytes).ok_or("layer")?;
+    let layer = graph.layers.first().ok_or("layer")?;
+    let fan = layer.chunk(&layer.chunks.fanout).ok_or("OIDF")?;
+    let names = layer.chunk(&layer.chunks.ids).ok_or("OIDL")?;
+    assert_eq!((fan.len(), names.len()), (1024, 100));
+    for (b, word) in fan.as_chunks::<4>().0.iter().enumerate() {
+        let expected = keys.iter().filter(|(first, _)| usize::from(*first) <= b).count();
+        assert_eq!(*word, u32::try_from(expected)?.to_be_bytes());
+    }
+    for (bytes, i) in names.as_chunks::<20>().0.iter().zip([4, 1, 3, 2, 0]) {
+        let row = plan.rows.get(i).ok_or("discovery row")?;
+        assert_eq!(bytes, row.id.as_bytes());
+        assert_eq!(graph.find(row.id)?.ok_or("hit")?.generation, row.time);
+    }
+    Ok(())
+}
+
+#[test]
 fn optional_chunks_must_fill_their_own_ranges_exactly() {
     // Keep the row count fixed while substituting a row with more or
     // fewer extra parents or corrected-date overflow words.

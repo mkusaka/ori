@@ -26,6 +26,7 @@ pub(super) fn accept(ids: &[u8], w: usize, i: usize, prev: Option<&[u8]>, id: &[
     requires prior(ids@,w as int,i as int,prev), adjacent(ids@,w as int,i as int),
         id@ == row(ids@,w as int,i as int), id@.len() == w,
     ensures ok ==> id@.len() > 0 && id@[0] == b && adjacent(ids@,w as int,i+1),
+        id@.len() > 0 && id@[0] == b && (i == 0 || lex(row(ids@,w as int,i-1),id@,0) == Ordering::Less) ==> ok,
 {
     let ok = search::accept(prev,id,b,compare);
     if ok { assert(increasing(ids@,w as int,i as int)); }

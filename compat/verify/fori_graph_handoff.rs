@@ -12,6 +12,8 @@ use search::row;
 mod graph_order;
 mod graph_views;
 mod graph_lookup;
+mod graph_directory;
+use graph_directory::names;
 mod graph_path;
 mod graph_words;
 mod graph_overflow;
@@ -565,10 +567,6 @@ fn complete(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
 
 // F212: the OIDL image and the generation image use the same permutation.
 // No assumption about the order of discovery IDs or the queried rank.
-spec fn names(ids: Seq<Vec<u8>>, order: Seq<usize>, bytes: Seq<u8>, w: int) -> bool {
-    forall|k: usize| k < order.len() ==> #[trigger] row(bytes,w,k as int) == ids[order[k as int] as int]@
-}
-
 proof fn identify(ids: Seq<Vec<u8>>, order: Seq<usize>, bytes: Seq<u8>, key: Seq<u8>, hit: Option<usize>)
     requires permutation(order,ids.len()), order.len() <= usize::MAX, names(ids,order,bytes,key.len() as int),
         forall|k: usize| k < order.len() && #[trigger] row(bytes,key.len() as int,k as int) == key ==> hit == Some(k),
@@ -602,7 +600,8 @@ fn lookup(f: &[u32], file: &[u8], origin: usize, bytes: &[u8], key: &[u8], paged
         f@.len() == 256, f@[255] == order@.len(), key@.len() == 20 || key@.len() == 32,
         graph_views::image(file@,origin,bytes@), bytes@.len() == f@[255]*key@.len(),
         names(ids,order@,bytes@,key@.len() as int),
-    ensures result is Miss ==> forall|i: usize| i < ids.len() ==> (#[trigger] ids[i as int])@ != key@,
+    ensures graph_lookup::well_formed(f@,bytes@,key@.len() as int) ==> !(result is Rejected),
+        result is Miss ==> forall|i: usize| i < ids.len() ==> (#[trigger] ids[i as int])@ != key@,
         result is Hit ==> {
             let k = result->Hit_0;
             &&& k < order@.len()
@@ -632,7 +631,7 @@ fn find(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64], ranges:
             #[trigger] graph_path::projected(raw@,base@.len() as int,local) &&
             graph_path::evidence(result->Err_0,base@.len() as int,ranges@,raw@,local),
         result is Ok ==> match result->Ok_0 {
-            Lookup::Rejected => true,
+            Lookup::Rejected => !graph_lookup::well_formed(f@,bytes@,key@.len() as int),
             Lookup::Miss => forall|i: usize| i < ids.len() ==> (#[trigger] ids[i as int])@ != key@,
             Lookup::Hit(k,g,m) => {
                 &&& k < order@.len()
@@ -644,5 +643,32 @@ fn find(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64], ranges:
 {
     let (out,values,_) = complete(base,rows,stamps,ranges,raw,order)?;
     Ok(lookup(f,file,origin,bytes,key,paged,order,&out,&values,Ghost(ids)))
+}
+
+fn written(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64], ranges: &[Range<usize>],
+    raw: &[u32], order: &[usize], ids: &[Vec<u8>], key: &[u8], paged: bool)
+    -> (result: Result<Lookup,graph_path::Failure>)
+    requires idle(base@), fresh(old(rows)@), permutation(order@,old(rows)@.len()),
+        old(rows)@.len() == stamps@.len() == ranges@.len() == ids@.len(), valid(ranges@,raw@.len()),
+        base@.len()+order@.len() <= 0x7000_0000, 8*order@.len() <= usize::MAX,
+        fits(remaining(ranges@,order@,0) as int), key@.len() == 20 || key@.len() == 32,
+        graph_directory::input(ids@,order@,key@.len() as int), ids@.len()*key@.len() <= usize::MAX,
+    ensures result is Err ==> exists|local: Seq<usize>|
+            #[trigger] graph_path::projected(raw@,base@.len() as int,local) &&
+            graph_path::evidence(result->Err_0,base@.len() as int,ranges@,raw@,local),
+        result is Ok ==> match result->Ok_0 {
+            Lookup::Rejected => false,
+            Lookup::Miss => forall|i: usize| i < ids@.len() ==> (#[trigger] ids@[i as int])@ != key@,
+            Lookup::Hit(k,g,m) => {
+                &&& k < order@.len()
+                &&& g == final(rows)@[order@[k as int] as int]
+                &&& checked(base@,final(rows)@,raw@,ranges@,stamps@,order@,k as int,m)
+                &&& forall|i: usize| i < ids@.len() ==> ((#[trigger] ids@[i as int])@ == key@ <==> order@[k as int] == i)
+            },
+        },
+{
+    let (f,bytes) = graph_directory::directory(ids,order,key.len());
+    assert(bytes@.subrange(0,bytes@.len() as int) =~= bytes@);
+    find(base,rows,stamps,ranges,raw,order,&f,&bytes,0,&bytes,key,paged,Ghost(ids@))
 }
 }

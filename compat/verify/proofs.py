@@ -2264,6 +2264,9 @@ PROOFS = [
         ("suffix", "compat/verify/fori_graph_handoff.rs", "values.push(m);", "values.push(out[k]);", "assertion failed"),
         ("locate", GRAPH_SEARCH, "Ordering::Equal => return Some(mid)", "Ordering::Equal => return None", "postcondition not satisfied"),
         ("lookup", "compat/verify/fori_graph_handoff.rs", "values[values.len()-1-k]", "values[k]", "postcondition not satisfied"),
+        ("valid", GRAPH_SEARCH, "cursor <= end && end <= count", "cursor < end && end <= count", "postcondition not satisfied"),
+        ("histogram", "compat/verify/graph_directory.rs", "fan[b] = fan[b] + 1;", "fan[b] = fan[b] + 0;", "assertion failed"),
+        ("directory", "compat/verify/graph_directory.rs", "let id = &ids[order[k]];", "let id = &ids[k];", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
