@@ -4239,6 +4239,55 @@ def ref_option_errors(r):
     yield step('show-ref', '--verify', name)
 
 
+def symbolic_log_order(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    for data in (
+        b'create refs/heads/one HEAD\nsymref-update refs/heads/first refs/heads/one\n',
+        b'symref-create refs/heads/reverse refs/heads/later\ncreate refs/heads/later HEAD~\n',
+        b'symref-create refs/heads/bridge refs/heads/one\nsymref-create refs/heads/outer refs/heads/bridge\n',
+        b'update refs/heads/one HEAD~\nsymref-create refs/heads/through refs/heads/bridge\n',
+        b'symref-create refs/heads/early refs/heads/one\nupdate refs/heads/one HEAD\n',
+        b'option no-deref\nsymref-update refs/heads/bridge refs/heads/later\n'
+        b'symref-create refs/heads/redirect refs/heads/bridge\n',
+    ):
+        yield step('update-ref', '--stdin', '-m', 'ordered', data=data)
+    for name in ('first', 'reverse', 'outer', 'through', 'early', 'redirect'):
+        yield step('symbolic-ref', '--no-recurse', 'refs/heads/' + name)
+        yield step('reflog', 'exists', 'refs/heads/' + name)
+    yield step('for-each-ref', '--format=%(refname) %(symref) %(objectname)')
+
+
+def symbolic_log_relocation(r):
+    seed(r)
+    r.setup('remote', 'add', 'old', '.')
+    r.setup('update-ref', 'refs/remotes/old/a', 'HEAD')
+    r.setup('symbolic-ref', 'refs/remotes/old/z', 'refs/remotes/old/a')
+    yield step('remote', 'rename', 'old', 'new')
+    yield step('symbolic-ref', 'refs/remotes/new/z')
+    yield step('reflog', 'show', '--format=%H:%gs', 'refs/remotes/new/z')
+
+
+def symbolic_log_hops(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'target', 'HEAD~')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/target')
+    r.setup('pack-refs', '--all')
+    yield step('update-ref', '--stdin', '-m', 'via alias', data=(
+        b'update refs/heads/alias HEAD\nsymref-create refs/heads/before refs/heads/target\n'))
+    yield step('update-ref', '--stdin', '-m', 'direct', data=(
+        b'update refs/heads/target HEAD~\nsymref-create refs/heads/after refs/heads/alias\n'))
+    yield step('update-ref', '--stdin', '--create-reflog', '-m', 'tag', data=(
+        b'create refs/tags/point HEAD\nsymref-create refs/tags/link refs/tags/point\n'))
+    yield step('update-ref', '--stdin', data=(
+        b'start\ncreate refs/heads/discard HEAD\nsymref-create refs/heads/dropped refs/heads/discard\n'
+        b'prepare\nabort\n'))
+    for name in ('heads/before', 'heads/after', 'tags/link', 'heads/dropped'):
+        yield step('reflog', 'exists', 'refs/' + name)
+    yield step('show-ref')
+
+
 def symref_conflicts(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'next')
@@ -4685,6 +4734,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-uri-linked': ref_uri_linked,
          'names.broken-tag-links': broken_tag_links,
          'names.broken-main-head': broken_main_head,
+         'names.symbolic-log-order': symbolic_log_order,
+         'names.symbolic-log-hops': symbolic_log_hops,
+         'names.symbolic-log-relocation': symbolic_log_relocation,
          'names.symref-conflicts': symref_conflicts,
          'names.symbolic-options': symbolic_options,
          'names.update-options': update_options,

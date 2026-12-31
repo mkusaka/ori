@@ -1720,6 +1720,50 @@ def stream_revision_peer(base, table, algorithm):
         r.git('fsck --full --strict')
 
 
+def symbolic_log_peer(base, algorithm):
+    from select import select
+    import subprocess as sp
+    from overlap import TIMEOUT
+
+    for case in ('move', 'redirect', 'delete', 'create', 'abort'):
+        r = Repo(base / case, FORI, {}, False, algorithm=algorithm)
+        if case != 'create':
+            r.git('branch peer HEAD~')
+        r.git('branch original HEAD~')
+        r.git('symbolic-ref refs/heads/link refs/heads/original')
+        r.git('pack-refs --all')
+        log = r.dot / 'logs/refs/heads/link'
+        before = log.read_bytes()
+        with sp.Popen([FORI, 'update-ref', '--stdin', '-m', 'observed'], cwd=r.root, env=r.env,
+                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
+            try:
+                p.stdin.write(b'option no-deref\nsymref-update refs/heads/link refs/heads/peer\nprepare\n')
+                check(select([p.stdout], [], [], TIMEOUT)[0] and p.stdout.readline() == b'prepare: ok\n', case)
+                check(log.read_bytes() == before and r.oid('link') == r.a, case)
+                if case == 'delete':
+                    r.git('update-ref -d refs/heads/peer')
+                elif case == 'redirect':
+                    r.git('symbolic-ref refs/heads/peer refs/heads/main')
+                else:
+                    r.git('update-ref refs/heads/peer HEAD')
+                    r.git('pack-refs --all')
+                close = b'abort' if case == 'abort' else b'commit'
+                out, err = p.communicate(close + b'\n', timeout=TIMEOUT)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        check((p.returncode, out, err) == (0, close + b': ok\n', b''), (case, out, err))
+        dest = b'original' if case == 'abort' else b'peer'
+        check(r.git('symbolic-ref --no-recurse refs/heads/link') == b'refs/heads/' + dest, case)
+        if case not in ('abort', 'delete'):
+            before += f'{r.a} {r.b} Overlap <test@example.org> 1750000000 +0000\tobserved\n'.encode()
+        check(log.read_bytes() == before and not list(r.dot.rglob('*.lock')), case)
+        if case == 'delete':
+            r.git('branch peer')
+        check(r.oid('peer') == r.b, case)
+        r.git('fsck --full --strict')
+
+
 def symbolic_delete_peer(base, table, algorithm):
     for case, command in [('clean', 'rev-parse --verify HEAD >/dev/null'),
                           ('direct', 'update-ref --no-deref refs/heads/alias HEAD'),
@@ -3274,6 +3318,8 @@ if __name__ == '__main__':
                 stream_rejection_phase(root / f'stream-rejection-{tables}' / algo, tables, algo)
                 stream_revision_peer(root / f'stream-revision-{tables}' / algo, tables, algo)
                 description_peer(root / f'description-{tables}' / algo, tables, algo)
+                if not tables:
+                    symbolic_log_peer(root / 'symbolic-log' / algo, algo)
                 symbolic_delete_peer(root / f'symbolic-delete-{tables}' / algo, tables, algo)
                 exclude_during_input(root / f'exclude-{tables}' / algo, tables, algo)
                 filter_during_input(root / f'filter-{tables}' / algo, tables, algo)

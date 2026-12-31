@@ -342,8 +342,81 @@ impl Drop for NewParents {
     }
 }
 
+// Git resolves a symbolic log's new ID at finish, after preceding loose writes.
+// Model that order before the first publication so a read error cannot split a batch.
+struct LogStep<'a, H: HashKind> {
+    index: usize,
+    depth: usize,
+    name: Vec<u8>,
+    edit: &'a Edit<'a, H>,
+    old: Option<Id<H>>,
+    implicit_head: bool,
+}
+
+type LogPlan<'a> = Box<dyn FnOnce(&mut [Update]) -> Result<()> + 'a>;
+
+fn symbolic_logs<'a, H: HashKind>(
+    files: Files<H>,
+    mut steps: Vec<LogStep<'a, H>>,
+    policy: LogPolicy,
+    committer: &'a [u8],
+) -> LogPlan<'a> {
+    Box::new(move |updates| {
+        // The files backend appends each dereferenced hop to the end of its work queue.
+        steps.sort_by_key(|step| step.depth);
+        let mut written = BTreeMap::<&[u8], Target<H>>::new();
+        let store = files.for_display();
+        for step in &steps {
+            let item = &mut updates[step.index];
+            let publish = matches!(item.action, Action::Publish | Action::Symlink(..));
+            let value = match step.edit.change {
+                Change::Set(id) if publish => Target::Direct(id, crate::Peel::Unknown),
+                Change::Symbolic(target) => {
+                    let read = |name: RefName<'_>| match written.get(name.as_bytes()) {
+                        Some(value) => Ok(Some(value.clone())),
+                        None => store.read(name),
+                    };
+                    let resolved = read(target).and_then(|first| crate::Resolved::follow(target, first, read));
+                    item.record = symbolic_log_id(resolved)?.map(|id| {
+                        let line = log_record(step.old.unwrap_or_else(Id::null), id, committer, step.edit.message);
+                        (creates(policy, &step.name), line)
+                    });
+                    if step.implicit_head {
+                        // The implicit HEAD record shares the branch observation, even across a peer move.
+                        updates[step.index + 1].record =
+                            item.record.as_ref().map(|(_, line)| (creates(policy, b"HEAD"), line.clone()));
+                    }
+                    if !publish {
+                        continue;
+                    }
+                    Target::Symbolic(target.as_bytes().to_vec())
+                }
+                // Deletions follow all loose writes, and rejected edits never become visible.
+                _ => continue,
+            };
+            written.insert(&step.name, value);
+        }
+        Ok(())
+    })
+}
+
+// A broken or cyclic target supplies no log ID. Propagate actual storage failures.
+fn symbolic_log_id<H: HashKind>(resolved: Result<crate::Resolved<H>>) -> Result<Option<Id<H>>> {
+    match resolved {
+        Ok(resolved) => Ok(resolved.id),
+        Err(e)
+            if matches!(e.reason(), fori_core::Reason::Corrupt(msg)
+            if matches!(msg.as_ref(), "broken loose reference" | "too many symbolic reference levels")) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[must_use = "dropping a prepared transaction aborts it"]
 pub struct Prepared<'a> {
+    symbolic_logs: Option<LogPlan<'a>>,
     shared: i32,
     updates: Vec<Update>,
     packed: Option<Box<PackedDelete>>,
@@ -789,7 +862,14 @@ impl Prepared<'_> {
     pub fn abort(self) {
         drop(self);
     }
+    fn resolve_symbolic_logs(&mut self) -> Result<()> {
+        if let Some(resolve) = self.symbolic_logs.take() {
+            resolve(&mut self.updates)?;
+        }
+        Ok(())
+    }
     pub fn commit(mut self) -> Result<()> {
+        self.resolve_symbolic_logs()?;
         if let Some(dest) = &self.destination {
             if let Some((draft, _)) = &dest.restore {
                 check_draft(draft.file.path(), &draft.stamp)?;
@@ -1001,6 +1081,8 @@ impl<H: HashKind> Files<H> {
         if mode == crate::Relocation::Transaction {
             let mut prepared = self.prepare(tx)?;
             prepared.created = created;
+            // Relocations replace ordinary destination records with the transferred logs below.
+            prepared.resolve_symbolic_logs()?;
             let mut destinations = BTreeSet::new();
             for [source, dest] in pairs {
                 let src = self.path(source.name, true)?;
@@ -1245,6 +1327,7 @@ impl<H: HashKind> Files<H> {
 
     fn empty_prepared<'a>(&self) -> Prepared<'a> {
         Prepared {
+            symbolic_logs: None,
             shared: self.shared,
             updates: Vec::new(),
             packed: None,
@@ -1349,6 +1432,8 @@ impl<H: HashKind> Files<H> {
         let head_target = self.read(head)?;
         let mut redirected = Vec::new();
         let mut pending_sets = Vec::new();
+        let symbolic = tx.edits.iter().any(|edit| matches!(edit.change, Change::Symbolic(_)));
+        let mut steps = Vec::new();
         'edits: for (slot, edit) in tx.edits.iter().enumerate() {
             let mut current = edit.name.as_bytes().to_vec();
             let mut chain = Vec::new();
@@ -1464,7 +1549,7 @@ impl<H: HashKind> Files<H> {
                 Some(Target::Symbolic(_))
                     if matches!(edit.change, Change::Symbolic(_)) && edit.expected == Expected::Any =>
                 {
-                    self.symbolic_log_id(name)?
+                    symbolic_log_id(self.resolve(name))?
                 }
                 Some(Target::Symbolic(_)) => self.resolve(name)?.id,
                 None => None,
@@ -1504,7 +1589,7 @@ impl<H: HashKind> Files<H> {
                         Some(notice) => Action::Symlink(crate::files::os(target.as_bytes())?.into(), notice),
                         None => Action::Publish,
                     };
-                    (action, self.symbolic_log_id(target)?)
+                    (action, None)
                 }
             };
             if let Some(id) = write_id {
@@ -1550,7 +1635,9 @@ impl<H: HashKind> Files<H> {
                 hook_line(if chain.is_empty() { &mut prepared.lines } else { &mut redirected }, edit, &current);
             }
             let via_head = chain.iter().any(|(n, ..)| n == b"HEAD");
-            for (n, owner, held) in chain {
+            let hops = chain.len();
+            let is_link = matches!(edit.change, Change::Symbolic(_));
+            for (hop, (n, owner, held)) in chain.into_iter().enumerate() {
                 let alias = RefName::for_deletion(&n)?;
                 prepared.updates.push(Update {
                     path: self.path(alias, false)?,
@@ -1561,6 +1648,16 @@ impl<H: HashKind> Files<H> {
                     action: Action::Alias,
                     record: record(&n),
                 });
+                if is_link {
+                    steps.push(LogStep {
+                        index: prepared.updates.len() - 1,
+                        depth: hop,
+                        name: n,
+                        edit,
+                        old,
+                        implicit_head: false,
+                    });
+                }
             }
             let index = prepared.updates.len();
             let publish = matches!(action, Action::Publish | Action::Symlink(..));
@@ -1573,7 +1670,8 @@ impl<H: HashKind> Files<H> {
                 record: if publish { record(&current) } else { None },
                 action,
             });
-            if !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current) {
+            let implicit_head = !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current);
+            if implicit_head {
                 crate::transaction::check_implicit_head(tx.edits, &current)?;
                 let path = self.path(head, false)?;
                 check_path(&self.path(head, true)?, head, true)?;
@@ -1591,6 +1689,9 @@ impl<H: HashKind> Files<H> {
                     record: record(b"HEAD"),
                 });
             }
+            if symbolic && publish {
+                steps.push(LogStep { index, depth: hops, name: current, edit, old, implicit_head });
+            }
             if tx.edits.len() > 1
                 && edit.follow == Follow::NoDeref
                 && matches!(edit.change, Change::Set(_))
@@ -1598,6 +1699,9 @@ impl<H: HashKind> Files<H> {
             {
                 pending_sets.push((index..prepared.updates.len(), edit.name));
             }
+        }
+        if symbolic {
+            prepared.symbolic_logs = Some(symbolic_logs(self.clone(), steps, tx.logs, tx.committer));
         }
         spellings.check()?;
         // A later child lock can turn an earlier destination into a directory
@@ -1629,21 +1733,6 @@ impl<H: HashKind> Files<H> {
         prepared.hook = tx.hook;
         notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
         Ok(prepared)
-    }
-
-    // A symbolic write does not require its referent to resolve. Broken or
-    // cyclic targets supply no log ID, but I/O and storage errors still fail.
-    fn symbolic_log_id(&self, name: RefName<'_>) -> Result<Option<Id<H>>> {
-        match self.resolve(name) {
-            Ok(resolved) => Ok(resolved.id),
-            Err(e)
-                if matches!(e.reason(), fori_core::Reason::Corrupt(msg)
-                if matches!(msg.as_ref(), "broken loose reference" | "too many symbolic reference levels")) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
     }
 
     fn ancestor_error(&self, requested: RefName<'_>, name: RefName<'_>, error: Error) -> Error {

@@ -451,6 +451,49 @@ fn log_creation<H: HashKind>(algo: &str, tables: bool) -> Test {
     Ok(())
 }
 #[test]
+fn symbolic_log_read_failure_precedes_every_loose_publication() -> Test {
+    let repo = fixture("sha1", false, "symbolic-log-error")?;
+    let store = open::<Sha1>(&repo, false);
+    let id = Id::parse(repo.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    let direct = Edit {
+        name: RefName::new(b"refs/heads/first")?,
+        expected: Expected::Missing,
+        change: Change::Set(id),
+        follow: Follow::NoDeref,
+        message: b"first",
+    };
+    let link = Edit {
+        name: RefName::new(b"refs/heads/link")?,
+        change: Change::Symbolic(RefName::new(b"refs/heads/peer")?),
+        ..direct
+    };
+    let edits = [direct, link];
+    let mut hook = Recorder::default();
+    let prepared = store.prepare(Transaction {
+        edits: &edits,
+        committer: IDENT,
+        logs: LogPolicy::Normal,
+        hook: Some(&mut hook),
+    })?;
+    let git = repo.0.join(".git");
+    let packed = git.join("packed-refs");
+    if packed.try_exists()? {
+        fs::rename(&packed, git.join("saved-packed"))?;
+    }
+    fs::create_dir(&packed)?;
+    assert!(prepared.commit().is_err());
+    assert!(packed.is_dir());
+    assert!(hook.0.split(|&c| c == b'\n').any(|line| line == b"aborted"));
+    for name in ["first", "link"] {
+        for prefix in ["refs/heads", "logs/refs/heads"] {
+            let path = git.join(prefix).join(name);
+            assert!(!path.try_exists()? && !path.with_extension("lock").try_exists()?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn core_log_all_ref_updates_creation_policy_against_git() -> Test {
     for tables in [false, true] {
         log_creation::<Sha1>("sha1", tables)?;

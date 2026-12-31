@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone)]
 pub struct Files<H: HashKind> {
     git: PathBuf,
     pub(crate) common: PathBuf,
