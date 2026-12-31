@@ -351,7 +351,40 @@ def child_push(rows):
     print('Recursive child pushes: 18 signing and 23 capability cases, 6 successes, 4 parent vetoes, 31 exit 128')
 
 
-def compare_self(native, control, kind, *, require_usage):
+# A shell can reject a reader at lookup (1) or find it and fail to invoke it (126).
+READER_PLAN = {
+    'tools.web-paths': (0, 0, 0, 0),
+    'tools.web-status': (1, 17, 127),
+    'tools.web-unavailable': (1, (1, 126)),
+    'tools.web-reader-lookup': (1, (1, 126), (1, 126), 1, (126, 127), 17),
+    'tools.web-reader-search': ((1, 126), 17),
+    'tools.web-reader-later': (17,),
+}
+
+
+def reader_exits(rows):
+    by_name = {row['scenario']: row for row in rows}
+    for name, plan in READER_PLAN.items():
+        # reader_lookup runs web--browse and help --web for each configured path.
+        width = 2 if name.startswith('tools.web-reader-') else 1
+        count = width * len(plan)
+        pairs = matching_commands(by_name, name, count).get('reader_exits')
+        if not isinstance(pairs, list) or len(pairs) != count:
+            raise ValueError(f'{name}: expected {count} reader receipts')
+        for index, pair in enumerate(pairs):
+            status = plan[index // width]
+            allowed = status if isinstance(status, tuple) else (status,)
+            if (not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int for n in pair)
+                    or pair[0] != pair[1] or pair[0] not in allowed
+                    or (index % width and pair != pairs[index-1])):
+                raise ValueError(f'{name} step {index+1}: wrong paired reader exit')
+    denied = by_name['tools.web-unavailable']['reader_exits'][1][0]
+    if by_name['tools.web-reader-lookup']['reader_exits'][2][0] != denied:
+        raise ValueError('tools.web-reader-lookup: inconsistent denied reader exit')
+    print(f'Web readers: 6 scenarios, 27 paired commands, denied path exit {denied}')
+
+
+def compare_self(native, control, kind, *, require_usage, require_readers=False):
     # Refusals observed in both Linux checks 31 and 32, not equivalences.
     unsupported = {'nested.partial-mapping': (1, 1), 'official-ci.fetch-helper': (1, 1)}
     if kind.endswith('-reftable'):
@@ -378,6 +411,8 @@ def compare_self(native, control, kind, *, require_usage):
         for side in ('upstream', 'candidate'):
             if row['fsck'][side]['exit'] != reference['fsck']['upstream']['exit']:
                 raise ValueError(f'{name}: {side} fsck exit differs from Git control')
+        if require_readers and name in READER_PLAN and row['reader_exits'] != reference['reader_exits']:
+            raise ValueError(f'{name}: reader exits differ from Git control')
         if require_usage and name in USAGE_PLAN:
             for step, (a, b) in enumerate(zip(row['diff_usage'], reference['diff_usage']), 1):
                 if a['upstream'] != b['upstream']:
@@ -388,7 +423,12 @@ def compare_self(native, control, kind, *, require_usage):
 def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False,
           against_self=False, require_child_push=False, require_flush_exits=False, require_group_push=False,
           require_lease_exits=False, require_includes=False, require_publication=None, require_atomic=False,
-          require_destinations=False, main=False, require_helper_times=False):
+          require_destinations=False, main=False, require_helper_times=False, require_readers=False,
+          require_replacement=False):
+    if require_replacement and kind:
+        raise ValueError('table replacement coverage requires an overlap job')
+    if require_readers and not kind:
+        raise ValueError('web reader exits require a comparison job')
     if require_helper_times and (kind or not platform.startswith('ubuntu-')):
         raise ValueError('helper durations require a Linux overlap job')
     if main and (against_self or platform == 'self'):
@@ -431,14 +471,16 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
                                              require_group_push=require_group_push, require_lease_exits=require_lease_exits,
                                              require_includes=require_includes, require_publication=require_publication,
                                              require_atomic=require_atomic, require_destinations=require_destinations,
-                                             require_helper_times=require_helper_times)
+                                             require_helper_times=require_helper_times, require_readers=require_readers,
+                                             require_replacement=require_replacement)
             except REVIEW_ERRORS as exc:
                 if kind != 'all':
                     raise
                 errors.append(f'{target} {panel}: {exc}')
         if against_self and len(reports) == 2:
             try:
-                compare_self(reports[platform], reports['self'], panel, require_usage=require_usage)
+                compare_self(reports[platform], reports['self'], panel, require_usage=require_usage,
+                             require_readers=require_readers)
             except ValueError as exc:
                 if kind != 'all':
                     raise
@@ -450,7 +492,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
 def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False,
                require_child_push=False, require_flush_exits=False, require_group_push=False, require_lease_exits=False,
                require_includes=False, require_publication=None, require_atomic=False, require_destinations=False,
-               require_helper_times=False):
+               require_helper_times=False, require_readers=False, require_replacement=False):
     name, owner, phases = assignment(platform, kind)
     if jobs and jobs[0]['workflow_name'] == 'fori':
         owner = owner.removeprefix('ci / ')
@@ -492,12 +534,15 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                 atomic_push(rows)
             if require_destinations:
                 destination_exits(rows)
+            if require_readers:
+                reader_exits(rows)
         else:
             # A failed writer control does not invalidate the independent damaged-repository reads.
             errors = []
             try:
                 overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux',
-                                      require_folded=require_folded, require_publication=require_publication)
+                                      require_folded=require_folded, require_publication=require_publication,
+                                      require_replacement=require_replacement)
             except REVIEW_ERRORS as exc:
                 errors.append(str(exc))
             try:
@@ -530,6 +575,10 @@ if __name__ == '__main__':
                         help='verify paired exit statuses for recursive signing and capability checks')
     parser.add_argument('--require-publication-drafts', choices=('recovery', 'locks'),
                         help='require recovery and packed drafts, or those plus direct lock commits')
+    parser.add_argument('--require-table-replacement', action='store_true',
+                        help='require early replacement refusal and both second-link rollback controls')
+    parser.add_argument('--require-reader-exits', action='store_true',
+                        help='verify configured web reader lookup and exit propagation')
     parser.add_argument('--require-push-destinations', action='store_true',
                         help='check paired atomic URL and tracking hook exits')
     parser.add_argument('--require-atomic-push', action='store_true',
@@ -548,7 +597,8 @@ if __name__ == '__main__':
     try:
         audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
               require_folded=args.require_folded, against_self=args.against_self, main=args.main,
-              require_helper_times=args.require_helper_times,
+              require_helper_times=args.require_helper_times, require_readers=args.require_reader_exits,
+              require_replacement=args.require_table_replacement,
               require_child_push=args.require_child_push, require_flush_exits=args.require_flush_exits,
               require_group_push=args.require_group_push, require_lease_exits=args.require_lease_exits,
               require_includes=args.require_includes_exits, require_publication=args.require_publication_drafts,

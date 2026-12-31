@@ -54,6 +54,8 @@ For [split Linux ARM comparisons](../../ci/README.md#join-native-linux-arm-compa
 
 The first two commands check `upstream-self-sha1-files.zip` and `compat-ubuntu-24.04-arm-sha1-files.zip`. Replace the format with `all` to check all four formats from one pair of metadata snapshots. Without a format the last two check `overlap-ubuntu-24.04.zip` and `overlap-macos-26.zip`. The matrix assignment selects the expected log set. The platform name is not evidence of the CPU model or case folding.
 
+After the stopped branch test separates early table replacement from second-link failure, add `--require-table-replacement` to `check_results.py` for an overlap job or to `overlap_results.py` for its ZIP. The third line of `names-stopped.txt` must confirm the early refusal, the manifest check and two actual second-link errors: one with a peer replacement and one with clean rollback. An early refusal cannot demonstrate rollback. Without this flag the reader can still review the older seven-line log, but does not report the new control.
+
 For a claim about folded names, add `--require-folded` to the overlap command. The same option works with `overlap_results.py` for a directory or ZIP, without verifying the job. Require all three logs from one job:
 
 - `names-stopped.txt`: `files folding protected` for SHA-1 and SHA-256. The reftable controls must still treat the names as distinct.
@@ -69,6 +71,8 @@ A failed comparison or overlap verification can supply diagnostics only if setup
 `all` continues after a missing, corrupt or failed panel and returns an error listing the affected formats. With `--against-self` it reviews all eight assignments independently. Only two successful reviews for the same format can establish a paired result. This does not cover overlap jobs or the whole workflow.
 
 For comparisons the reader checks the full registry, worker intervals and the five `patches.am-hg-dates` errors followed by the final `show` and both strict fscks. Add `--require-gnu-hg` only for a native GNU Linux comparison that should emit `error: invalid Date line` on both sides at every step. It also requires two exit statuses of 128 and unchanged raw candidate state per refusal. Missing observations cannot establish that result. This optional diagnostic check does not change ordinary wording classification or the paired repository checks. Do not apply it to macOS or Git self-comparisons.
+
+For reports with `reader_exits`, add `--require-reader-exits` to check 27 paired commands across six configured browser scenarios. These include a missing path, a non-executable file, a broken interpreter, a later executable in the search path and a reader returning 17. `web--browse` and `help --web` must agree for each lookup. Some shells reject a non-executable file at lookup (1); others find it and fail to run it (126). Both clients must report the same exit at each step. With `--against-self`, both reports must also agree on the whole sequence. Do not infer these exits from an old summary that only reported equality.
 
 For a Linux native comparison, `--against-self` also verifies the same run's independent Git self-comparison for that format. Keep both ZIPs in the numbered run directory. Each must match a different successful job and upload in the same two metadata snapshots. Use the tested registry. For example:
 

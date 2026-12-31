@@ -84,6 +84,8 @@ The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet
 
 ## Command safety checks
 
+In the [scheduled Linux ARM comparisons at `db738f20`](https://github.com/mkusaka/ori/actions/runs/52887954442), each of the three complete native reports had one difference among 9,453 scenarios. At step 2 of `tools.web-unavailable`, Git returned 126 for the non-executable reader and fori returned 1. Both repository checks passed. The SHA-1 files job reached the 60-minute limit without publishing a report.
+
 The [Linux ARM overlap job at `db738f20`](https://github.com/mkusaka/ori/actions/runs/52887954442/job/163743418582) stopped in the branch rollback test. Replacing the first linked table now stops publication before the test can inject an error on the second link. The job did not verify that rollback or the remaining branch controls. The separate damage report covered 2,288 repositories and 13,728 commands.
 
 At [`868d9299`](https://github.com/mkusaka/ori/actions/runs/52882300307), the [Linux ARM SHA-1 files job](https://github.com/mkusaka/ori/actions/runs/52882300307/job/163723246246) reached the 60-minute limit without a native report. Each of the other three native formats had one difference among 9,068 scenarios: `tools.web-unavailable` step 2 returned 126 in Git and 1 in fori. Their eight worker slots were occupied for more than 99.9% of the measured pool intervals (3,143–3,196 seconds). This measures scheduled work, not CPU use.

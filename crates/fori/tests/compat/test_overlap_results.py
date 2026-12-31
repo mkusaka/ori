@@ -1241,6 +1241,30 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'unknown location'):
             stopped_branches(trace[:1] + trace[-2:])
 
+    def test_table_replacement_requires_one_complete_third_receipt(self):
+        marker = 'table replacement: early refusal, manifest guard, second-link EIO with peer and clean rollback'
+        for folded in (False, True):
+            old = stopped()
+            if folded:
+                old = [line.replace('files distinct names', 'files folding protected') for line in old]
+            self.assertNotIn(marker, stopped_branches(old, require_folded=folded))
+            with self.assertRaisesRegex(AssertionError, 'missing table replacement'):
+                stopped_branches(old, require_folded=folded, require_replacement=True)
+            rows = old[:2] + [marker] + old[2:]
+            for strict in (False, True):
+                self.assertIn(marker, stopped_branches(rows, require_folded=folded, require_replacement=strict))
+                for i in range(len(rows)):
+                    if i != 2:
+                        with self.assertRaises(AssertionError):
+                            stopped_branches(old[:i] + [marker] + old[i:], require_replacement=strict)
+                for invalid in ([marker, marker], [marker.replace('EIO', 'ENOSPC')],
+                                [marker.removesuffix(' and clean rollback')], [marker.replace('with peer', '')]):
+                    with self.assertRaises(AssertionError):
+                        stopped_branches(old[:2] + invalid + old[2:], require_replacement=strict)
+            if not folded:
+                with self.assertRaisesRegex(AssertionError, 'did not exercise folded aliases'):
+                    stopped_branches(rows, require_folded=True, require_replacement=True)
+
     def test_stopped_branch_controls(self):
         rows = stopped()
         self.assertIn('sha1 files distinct names', stopped_branches(rows))

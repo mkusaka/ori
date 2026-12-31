@@ -478,6 +478,77 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'require a comparison job'):
             checks.audit(self.directory, HEAD, ARM, require_includes=True)
 
+    def reader_rows(self, denied=126):
+        exits = {
+            'paths': [0, 0, 0, 0], 'status': [1, 17, 127], 'unavailable': [1, denied],
+            'reader-lookup': [1, 1, denied, denied, 126, 126, 1, 1, 127, 127, 17, 17],
+            'reader-search': [1, 1, 17, 17], 'reader-later': [17, 17],
+        }
+        return [self.row | dict(scenario='tools.web-' + suffix, steps=len(codes),
+                                reader_exits=[[n, n] for n in codes],
+                                timing=dict(workers=1, start_ns=i, elapsed_ns=1))
+                for i, (suffix, codes) in enumerate(exits.items(), 1)]
+
+    def test_web_readers_check_each_exit_not_just_the_final_result(self):
+        rows = self.reader_rows()
+        self.assertEqual(set(checks.READER_PLAN), {row['scenario'] for row in rows})
+        self.assertTrue(set(checks.READER_PLAN) <= set(run.cases))
+        checks.reader_exits(rows)
+        self.assertIn('27 paired commands, denied path exit 126', self.output.getvalue())
+        for i, row in enumerate(rows):
+            with self.assertRaisesRegex(ValueError, row['scenario']):
+                checks.reader_exits(rows[:i] + rows[i+1:])
+            for j, pair in enumerate(row['reader_exits']):
+                for replacement in ([17, 1], [128, 128], [False, False], [pair[0]], None):
+                    bad = deepcopy(rows)
+                    bad[i]['reader_exits'][j] = replacement
+                    with self.subTest(scenario=row['scenario'], step=j+1, replacement=replacement), \
+                            self.assertRaisesRegex(ValueError, row['scenario']):
+                        checks.reader_exits(bad)
+        rows[2]['reader_exits'][1] = [1, 1]
+        with self.assertRaisesRegex(ValueError, 'inconsistent denied'):
+            checks.reader_exits(rows)
+
+    def test_shell_lookup_variants_must_match_their_help_and_git_controls(self):
+        rows = self.reader_rows(1)
+        checks.reader_exits(rows)
+        lookup = rows[3]['reader_exits']
+        for step, alternate in ((3, 126), (5, 1), (9, 126)):
+            old = lookup[step]
+            lookup[step] = [alternate, alternate]
+            with self.assertRaisesRegex(ValueError, f'step {step+1}'):
+                checks.reader_exits(rows)
+            lookup[step] = old
+        with patch.dict(checks.results.cases, dict.fromkeys(checks.READER_PLAN)):
+            self.save_pair(rows, rows)
+            self.audit(require_readers=True, against_self=True)
+            self.save_pair(rows, self.reader_rows(126))
+            self.audit(against_self=True)
+            with self.assertRaisesRegex(ValueError, 'reader exits differ from Git control'):
+                self.audit(require_readers=True, against_self=True)
+            old = deepcopy(rows)
+            del old[0]['reader_exits']
+            for native, control in ((old, rows), (rows, old)):
+                self.save_pair(native, control)
+                with self.assertRaisesRegex(ValueError, 'expected 4 reader receipts'):
+                    self.audit(require_readers=True, against_self=True)
+        with self.assertRaisesRegex(ValueError, 'require a comparison job'):
+            checks.audit(self.directory, HEAD, ARM, require_readers=True)
+
+    def test_denied_reader_difference_keeps_both_raw_steps(self):
+        repos = [Mock(git='git'), Mock(git='git')]
+        for repo, status in zip(repos, (126, 1)):
+            repo.call.side_effect = [(1, b'', b''), (status, b'', b'')]
+            repo.normalize.side_effect = tuple
+        row = dict(scenario='tools.web-unavailable')
+        steps = [(('-c', 'browser.lynx.path=' + path, 'web--browse', '-t', 'lynx', 'a'), b'')
+                 for path in ('./missing', './denied')]
+        with patch.object(run, 'paired_states', return_value=({}, {})):
+            result, detail = run.run_steps(self.directory.parent, repos, 'fori', lambda r: steps, row)
+        self.assertEqual(result, 'different')
+        self.assertIn('126 != 1', detail)
+        self.assertEqual(row['reader_exits'], [[1, 1], [126, 1]])
+
     def destination_rows(self):
         prefixes = ('push.atomic-last-', 'push.atomic-urls-', 'push.tracking-hook-', 'send-pack.tracking-hook-')
         names = [name for name in run.cases if name.startswith(prefixes)]
@@ -958,10 +1029,15 @@ class SavedCheck(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checks.audit(self.directory, HEAD, ARM)
             review.assert_called_once()
-            self.assertEqual(review.call_args.kwargs, {'require_folded': False, 'require_publication': None})
+            self.assertEqual(review.call_args.kwargs, {'require_folded': False, 'require_publication': None,
+                                                       'require_replacement': False})
             for level in ('recovery', 'locks'):
-                checks.audit(self.directory, HEAD, 'macos-26', require_folded=True, require_publication=level)
-                self.assertEqual(review.call_args.kwargs, {'require_folded': True, 'require_publication': level})
+                checks.audit(self.directory, HEAD, 'macos-26', require_folded=True, require_publication=level,
+                             require_replacement=True)
+                self.assertEqual(review.call_args.kwargs, {'require_folded': True, 'require_publication': level,
+                                                           'require_replacement': True})
+            with self.assertRaisesRegex(ValueError, 'requires an overlap job'):
+                checks.audit(self.directory, HEAD, 'macos-26', 'sha1-files', require_replacement=True)
             with self.assertRaisesRegex(ValueError, 'requires an overlap job'):
                 checks.audit(self.directory, HEAD, 'macos-26', 'sha1-files', require_publication='locks')
             with self.assertRaisesRegex(ValueError, 'requires an overlap job'):

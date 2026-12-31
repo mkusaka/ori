@@ -26,6 +26,8 @@ Verify recursive push signing and capability exits in all four formats with `--r
 
 Before adding Linux helper scenarios, check the two step durations separately with `check_results.py --require-helper-times`. Use successful overlap jobs with complete logs. A combined duration from the older single step cannot show how much time each group needs.
 
+Check the configured browser regressions with `--require-reader-exits --against-self` on Linux. Compare the missing and denied paths separately and require the later executable to return 17. Only require `--require-table-replacement` once the stopped branch test prints the separate rollback receipt. The seven-line log cannot distinguish a refusal after the first link from an injected failure on the second.
+
 Check both native Linux ARM parts and their joined totals per format. Require every registered scenario exactly once, including 4,000 configuration steps on SHA-1 files. Measure the two worker pools separately before adjusting the split.
 
 Check the [five diff usage scenarios](tests/compat/README.md#verify-a-saved-branch-check) against Git itself and the native client in all formats. Require all 58 exit-129 diagnostics to match byte for byte, including the short option errors. For Linux ARM archives, use `ubuntu-24.04-arm all --against-self --require-diff-usage` to check all eight assignments. A failed Git control leaves that format unverified even if the native job passed. Verify malformed Hg dates separately on native GNU Linux; Git self-comparisons cannot establish unchanged candidate state.

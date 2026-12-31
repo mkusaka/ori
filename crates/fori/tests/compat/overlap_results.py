@@ -46,7 +46,10 @@ def reference_pairs(lines):
     return f'{len(PAIRS)} reference pairs, {4 * len(PAIRS)} orders'
 
 
-def stopped_branches(lines, *, require_folded=False):
+TABLE_REPLACEMENT = 'table replacement: early refusal, manifest guard, second-link EIO with peer and clean rollback'
+
+
+def stopped_branches(lines, *, require_folded=False, require_replacement=False):
     expected = [f'linked draft controls {algorithm} damage 16 replacement 8 obstruction 3'
                 for algorithm in ('sha1', 'sha256')]
     # Preserve the failing function and line, not absolute paths or exception payloads.
@@ -59,6 +62,11 @@ def stopped_branches(lines, *, require_folded=False):
                 frames.append(f'{module}.py:{number} {function}')
         location = ' -> '.join(frames[-3:]) or 'unknown location'
         raise AssertionError(f'stopped branch traceback: {location}')
+    replacement = lines[2:3] == [TABLE_REPLACEMENT]
+    if require_replacement:
+        check(replacement, 'missing table replacement and second-link rollback controls')
+    if replacement:
+        lines = lines[:2] + lines[3:]
     check(len(lines) == 7 and lines[:2] == expected, 'missing or unexpected stopped branch controls')
     aliases = []
     for i, algorithm in enumerate(('sha1', 'sha256')):
@@ -71,6 +79,8 @@ def stopped_branches(lines, *, require_folded=False):
             check(files == prefix + 'files folding protected', f'{algorithm} files did not exercise folded aliases')
         aliases.append(files.removeprefix('occupied aliases '))
     check(lines[-1] == 'Stopped branch changes passed in all four formats', 'missing stopped branch verdict')
+    if replacement:
+        aliases.append(TABLE_REPLACEMENT)
     return 'linked draft controls for both hashes, stopped branches in four formats; ' + '; '.join(aliases)
 
 
@@ -933,9 +943,10 @@ def read_log(path, archive, name):
     return data.decode().splitlines()
 
 
-def audit(path, runner_os='Linux', *, require_folded=False, require_publication=None):
+def audit(path, runner_os='Linux', *, require_folded=False, require_publication=None, require_replacement=False):
     reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
-               'names-stopped.txt': lambda lines: stopped_branches(lines, require_folded=require_folded),
+               'names-stopped.txt': lambda lines: stopped_branches(lines, require_folded=require_folded,
+                                                                require_replacement=require_replacement),
                'names-pairs.txt': reference_pairs,
                'trace-gates.txt': lambda lines: trace_controls(lines, require_publication=require_publication),
                'storage-closes.txt': storage_controls,
@@ -982,5 +993,8 @@ if __name__ == '__main__':
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
     parser.add_argument('--require-publication-drafts', choices=('recovery', 'locks'),
                         help='require recovery and packed drafts, or those plus direct lock commits')
+    parser.add_argument('--require-table-replacement', action='store_true',
+                        help='require early replacement refusal and both second-link rollback controls')
     args = parser.parse_args()
-    audit(args.path, args.runner_os, require_folded=args.require_folded, require_publication=args.require_publication_drafts)
+    audit(args.path, args.runner_os, require_folded=args.require_folded, require_publication=args.require_publication_drafts,
+          require_replacement=args.require_table_replacement)
