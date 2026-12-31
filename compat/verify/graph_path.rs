@@ -212,18 +212,18 @@ fn source(start: usize, n: usize, pos: usize) -> (r: Source)
     }
 }
 
-spec fn ready(base: Seq<Generation>, rows: Seq<Generation>, pos: u32) -> bool {
+pub(super) open spec fn ready(base: Seq<Generation>, rows: Seq<Generation>, pos: u32) -> bool {
     if pos < base.len() { true } else {
         &&& pos < base.len()+rows.len()
         &&& 0 < rows[pos-base.len()].level <= 0x3fff_ffff
     }
 }
 
-spec fn parent(base: Seq<Generation>, rows: Seq<Generation>, pos: u32) -> Generation {
+pub(super) open spec fn parent(base: Seq<Generation>, rows: Seq<Generation>, pos: u32) -> Generation {
     if pos < base.len() { base[pos as int] } else { rows[pos-base.len()] }
 }
 
-spec fn prefix(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, lo: int, hi: int,
+pub(super) open spec fn prefix(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, lo: int, hi: int,
     saved: Generation, g: Generation) -> bool {
     &&& saved.level <= g.level && saved.date <= g.date
     &&& forall|i: int| lo <= i < hi ==> {
@@ -235,7 +235,7 @@ spec fn prefix(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, lo: 
     &&& g.date == saved.date || exists|i: int| lo <= i < hi && parent(base,rows,#[trigger] raw[i]).date == g.date
 }
 
-proof fn grow(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, lo: int, i: int,
+pub(super) proof fn grow(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, lo: int, i: int,
     saved: Generation, g: Generation, p: Generation, next: Generation)
     requires 0 <= lo <= i < raw.len(), prefix(base,rows,raw,lo,i,saved,g),
         ready(base,rows,raw[i]), p == parent(base,rows,raw[i]),
@@ -485,7 +485,7 @@ proof fn cycle(start: int, ranges: Seq<Range<usize>>, raw: Seq<u32>, local: Seq<
 {
 }
 
-spec fn zero() -> Generation { Generation { level: 0, date: 0 } }
+pub(super) open spec fn zero() -> Generation { Generation { level: 0, date: 0 } }
 
 // The two maxima can come from different slots. Join their witnesses
 // separately; neither part needs to have a single greatest parent.
@@ -589,7 +589,7 @@ proof fn returned(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, l
     grow(base,rows,raw,r.start as int,i,zero(),f.1,rows[current as int],g);
 }
 
-spec fn recurrence(g: Generation, stamp: u64, m: Generation) -> bool {
+pub(super) open spec fn recurrence(g: Generation, stamp: u64, m: Generation) -> bool {
     &&& g.level == if m.level < 0x3fff_ffff { m.level+1 } else { 0x3fff_ffffint }
     &&& g.date == if stamp > m.date { stamp as int } else { m.date+1 }
 }
@@ -601,12 +601,42 @@ pub(super) closed spec fn exact(base: Seq<Generation>, rows: Seq<Generation>, ra
         recurrence(rows[i],stamp,m)
 }
 
+// A second scan can attain its maxima at different occurrences. Compare
+// the two fields independently, including the zero seed of an empty list.
+proof fn dominated(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>,
+    lo: int, hi: int, a: Generation, b: Generation)
+    requires prefix(base,rows,raw,lo,hi,zero(),a), prefix(base,rows,raw,lo,hi,zero(),b),
+    ensures a.level <= b.level, a.date <= b.date,
+{
+    if a.level != 0 {
+        let j = choose|j: int| lo <= j < hi && parent(base,rows,#[trigger] raw[j]).level == a.level;
+        assert(parent(base,rows,raw[j]).level <= b.level);
+    }
+    if a.date != 0 {
+        let j = choose|j: int| lo <= j < hi && parent(base,rows,#[trigger] raw[j]).date == a.date;
+        assert(parent(base,rows,raw[j]).date <= b.date);
+    }
+}
+
+pub(super) proof fn replay(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, r: Range<usize>,
+    stamp: u64, i: int, read: Generation)
+    requires 0 <= i < rows.len(), exact(base,rows,raw,r,stamp,i),
+        prefix(base,rows,raw,r.start as int,r.end as int,zero(),read),
+    ensures recurrence(rows[i],stamp,read),
+{
+    reveal(exact);
+    let m = choose|m: Generation| #[trigger] prefix(base,rows,raw,r.start as int,r.end as int,zero(),m) &&
+        recurrence(rows[i],stamp,m);
+    dominated(base,rows,raw,r.start as int,r.end as int,m,read);
+    dominated(base,rows,raw,r.start as int,r.end as int,read,m);
+}
+
 // Even when levels saturate, a successful corrected date strictly
 // exceeds every consumed parent date. This also rules out a self edge.
 pub(super) proof fn earlier(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>,
     r: Range<usize>, stamp: u64, i: int, j: int)
     requires 0 <= i < rows.len(), r.start <= j < r.end <= raw.len(), exact(base,rows,raw,r,stamp,i),
-    ensures raw[j] < base.len()+rows.len(), raw[j] != base.len()+i,
+    ensures ready(base,rows,raw[j]), raw[j] < base.len()+rows.len(), raw[j] != base.len()+i,
         raw[j] < base.len() ==> base[raw[j] as int].date < rows[i].date,
         raw[j] >= base.len() ==> rows[raw[j]-base.len()].date < rows[i].date,
 {

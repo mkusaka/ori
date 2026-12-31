@@ -4089,6 +4089,32 @@ bound makes no claim about edges leaving precompleted rows. Controls omit
 the date increment, compare against the layer start instead of the child
 and turn an admission rejection into success.
 
+### F202–F204 — generation checks at sorted parent positions (F199 root)
+
+For any initially unseen row after successful generation, `validate` in
+`fori_graph_handoff.rs` takes the F186 equation at the discovery index
+selected by a sorted rank. It uses the original flat parent range, an
+arbitrary fitting EDGE cursor and following words.
+
+* F202: `arrange` puts generation pairs in output order. `resolve` uses
+  production `parents::local` on each position from the F192 round trip.
+  A base position selects the original base pair. A local one selects
+  the same discovery row as the raw slot, even for forward references.
+* F203: `maxima` folds these pairs with `dates::merge`. `graph_path::replay`
+  proves agreement with the original recurrence by comparing independent
+  witnesses for level and date in both directions. The witnesses may
+  occur at different parents or at repeated slots.
+* F204: the child passes parent admission and `dates::invalid` in either
+  mode. Its corrected date strictly exceeds the maximum. Its packed CDAT
+  level advances unless already capped, where equality is allowed.
+
+This requires base levels within the 30-bit limit. Generation pairs are
+at the decoded value boundary; the child level goes through `dates::pack`
+and `dates::level`. Date offset encoding is proved separately in F163–171.
+This does not check the enclosing graph verifier, storage reads or ID sort.
+Controls substitute local row zero, minimize dates and drop the saturation
+exception.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

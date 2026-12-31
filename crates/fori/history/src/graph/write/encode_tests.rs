@@ -86,6 +86,39 @@ fn all_commit_chunks_share_one_sorted_pass() -> Test {
 }
 
 #[test]
+fn sorted_octopus_keeps_distinct_level_and_date_maxima() -> Test {
+    // Parent 1 supplies the depth; parent 2 supplies the date twice via EDGE.
+    let mut plan = plan::<Sha256>();
+    plan.rows.truncate(4);
+    plan.order.clear();
+    plan.edges = vec![1, 2, 3, 2, 3];
+    let late = u64::from(HIGH) + 17;
+    let inputs = [(2, 0..4, 1), (4, 4..5, 2), (1, 5..5, late), (3, 5..5, 3)];
+    for (row, (key, parents, time)) in plan.rows.iter_mut().zip(inputs) {
+        row.id = id(key);
+        row.parents = parents;
+        row.time = time;
+        row.generation = Generation::default();
+    }
+    plan.generations()?;
+    plan.sort_positions()?;
+    assert_eq!(plan.order, [2, 0, 3, 1]);
+    for (corrected, expected, maximum) in [(false, 3, 2), (true, late + 1, late)] {
+        let graph = Graph::<Sha256>::parse(plan.encode(corrected, None)?.bytes).ok_or("layer")?;
+        let child = graph.find(id(2))?.ok_or("child")?;
+        assert_eq!(child.parents().collect::<Vec<_>>(), [3, 0, 2, 0]);
+        let mut read = 0;
+        for rank in child.parents() {
+            let parent = graph.find(id(u32::try_from(rank)? + 1))?.ok_or("parent")?;
+            read = read.max(parent.generation);
+        }
+        assert_eq!((read, child.generation), (maximum, expected));
+        assert!(!super::dates::invalid(corrected, read, child.generation));
+    }
+    Ok(())
+}
+
+#[test]
 fn edge_pointers_count_words_and_only_the_last_parent_is_tagged() -> Test {
     let image = plan::<Sha256>().encode(false, None)?;
     let graph = Graph::<Sha256>::parse(image.bytes).ok_or("graph")?;

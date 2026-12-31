@@ -63,7 +63,7 @@ fn assign(start: usize, order: &[usize], positions: &mut Vec<u32>)
 
 // Decoding the new position in the output order selects exactly the old
 // discovery row. This preserves every field of that row, including its ID.
-spec fn same(start: usize, order: Seq<usize>, pos: u32, out: u32) -> bool {
+pub(super) open spec fn same(start: usize, order: Seq<usize>, pos: u32, out: u32) -> bool {
     &&& out < 0x7000_0000
     &&& if pos < start { out == pos } else {
         start <= out < start+order.len() && order[out-start] == pos-start
@@ -138,7 +138,7 @@ fn check(start: usize, n: usize, order: &[usize], edges: &[u32]) -> (out: Option
     Some(result)
 }
 
-spec fn extra(n: int) -> int { if n > 2 { n-1 } else { 0 } }
+pub(super) open spec fn extra(n: int) -> int { if n > 2 { n-1 } else { 0 } }
 
 // The byte witness is confined to verification; production uses the
 // native big-endian conversions in the writer and reader.
@@ -160,7 +160,7 @@ fn word(w: [u8; 4]) -> (x: u32)
     u32::from(w[0])*16777216 + u32::from(w[1])*65536 + u32::from(w[2])*256 + u32::from(w[3])
 }
 
-spec fn emitted(p: Seq<u32>, words: Seq<[u8; 4]>, i: int) -> bool {
+pub(super) closed spec fn emitted(p: Seq<u32>, words: Seq<[u8; 4]>, i: int) -> bool {
     &&& value(words[i]) == p[i+1] + if i+2 == p.len() { 0x8000_0000int } else { 0int }
     &&& (parents::marked(words,i) <==> i+2 == p.len())
 }
@@ -326,7 +326,7 @@ proof fn acceptance(start: usize, order: Seq<usize>, k: int, src: Seq<u32>, p: S
     }
 }
 
-fn round_trip(start: usize, n: usize, order: &[usize], k: usize, edges: &[u32], cursor: usize,
+pub(super) fn round_trip(start: usize, n: usize, order: &[usize], k: usize, edges: &[u32], cursor: usize,
     suffix: &[[u8; 4]]) -> (r: (usize,Vec<u32>,Vec<[u8; 4]>,bool))
     requires permutation(order@,n as nat), k < n, start+n <= 0x7000_0000,
         forall|i: int| 0 <= i < edges@.len() ==> #[trigger] edges@[i] < start+n,

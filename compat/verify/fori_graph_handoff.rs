@@ -10,7 +10,8 @@ mod graph_path;
 mod graph_admission;
 mod graph_ordinals;
 use dates::Generation;
-use graph_path::{earlier, exact, generations, idle, valid};
+use graph_path::{earlier, exact, generations, grow, idle, parent, prefix, recurrence, replay, valid, zero};
+use graph_ordinals::{extra, fits, round_trip, same};
 use graph_ordinals::{layer, permutation, valid_edges, Rows};
 use std::ops::Range;
 use vstd::prelude::*;
@@ -197,5 +198,121 @@ fn check(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
         return Verdict::Rejected(k);
     }
     Verdict::Accepted
+}
+
+// F202: materialize the reader's sorted view, not an inverse map supplied
+// by the caller. A base position never indexes this layer.
+spec fn sorted(rows: Seq<Generation>, order: Seq<usize>, out: Seq<Generation>) -> bool {
+    &&& out.len() == order.len()
+    &&& forall|k: int| 0 <= k < out.len() ==> #[trigger] out[k] == rows[order[k] as int]
+}
+
+fn arrange(rows: &[Generation], order: &[usize]) -> (out: Vec<Generation>)
+    requires permutation(order@,rows@.len()),
+    ensures sorted(rows@,order@,out@),
+{
+    let mut out = Vec::new();
+    while out.len() < order.len()
+        invariant permutation(order@,rows@.len()), out@.len() <= order@.len(),
+            forall|k: int| 0 <= k < out@.len() ==> #[trigger] out@[k] == rows@[order@[k] as int],
+        decreases order@.len()-out@.len(),
+    {
+        let i = order[out.len()];
+        out.push(rows[i]);
+    }
+    out
+}
+
+fn resolve(base: &[Generation], out: &[Generation], position: u32,
+    Ghost(rows): Ghost<Seq<Generation>>, Ghost(order): Ghost<Seq<usize>>, Ghost(src): Ghost<u32>)
+    -> (g: Generation)
+    requires sorted(rows,order,out@), same(base@.len() as usize,order,src,position),
+    ensures g == parent(base@,rows,src),
+{
+    match parents::local(base.len(),position as usize) {
+        Some(k) => out[k],
+        None => base[position as usize],
+    }
+}
+
+// F203: replay the decoded vector, but keep both maximum witnesses in
+// the original absolute slot coordinates used by the generation walk.
+fn maxima(base: &[Generation], out: &[Generation], decoded: &[u32],
+    Ghost(rows): Ghost<Seq<Generation>>, Ghost(order): Ghost<Seq<usize>>,
+    Ghost(raw): Ghost<Seq<u32>>, Ghost(r): Ghost<Range<usize>>,
+    Ghost(stamp): Ghost<u64>, Ghost(i): Ghost<int>) -> (m: Generation)
+    requires idle(base@), sorted(rows,order,out@), 0 <= i < rows.len(),
+        r.start <= r.end <= raw.len(), exact(base@,rows,raw,r,stamp,i),
+        decoded@.len() == r.end-r.start,
+        forall|j: int| 0 <= j < decoded@.len() ==>
+            #[trigger] same(base@.len() as usize,order,raw[r.start+j],decoded@[j]),
+    ensures prefix(base@,rows,raw,r.start as int,r.end as int,zero(),m),
+        m.level <= 0x3fff_ffff, recurrence(rows[i],stamp,m),
+{
+    let mut m = Generation { level: 0, date: 0 };
+    let mut j = 0;
+    while j < decoded.len()
+        invariant j <= decoded@.len() == r.end-r.start, r.start <= r.end <= raw.len(),
+            m.level <= 0x3fff_ffff, prefix(base@,rows,raw,r.start as int,r.start+j,zero(),m),
+            idle(base@), sorted(rows,order,out@), 0 <= i < rows.len(), exact(base@,rows,raw,r,stamp,i),
+            forall|t: int| 0 <= t < decoded@.len() ==>
+                #[trigger] same(base@.len() as usize,order,raw[r.start+t],decoded@[t]),
+        decreases decoded@.len()-j,
+    {
+        let ghost slot = r.start+j;
+        let ghost src = raw[slot];
+        let g = resolve(base,out,decoded[j],Ghost(rows),Ghost(order),Ghost(src));
+        let next = dates::merge(m,g);
+        proof {
+            earlier(base@,rows,raw,r,stamp,i,slot);
+            grow(base@,rows,raw,r.start as int,slot,zero(),m,g,next);
+        }
+        m = next;
+        j += 1;
+    }
+    proof { replay(base@,rows,raw,r,stamp,i,m); }
+    m
+}
+
+// F204: check either generation mode for any newly computed sorted row.
+// The range's neighbors need not be computed and may use other ranges.
+fn validate(base: &[Generation], rows: &[Generation], order: &[usize], k: usize,
+    raw: &[u32], r: Range<usize>, stamp: u64, cursor: usize, tail: &[[u8; 4]], corrected: bool)
+    -> (m: Generation)
+    requires idle(base@), permutation(order@,rows@.len()), k < order@.len(),
+        base@.len()+rows@.len() <= 0x7000_0000, r.start <= r.end <= raw@.len(),
+        exact(base@,rows@,raw@,r,stamp,order@[k as int] as int),
+        fits(cursor+extra(r.end-r.start)+tail@.len()),
+    ensures prefix(base@,rows@,raw@,r.start as int,r.end as int,zero(),m),
+        recurrence(rows@[order@[k as int] as int],stamp,m),
+{
+    let ghost i = order@[k as int] as int;
+    let (_,rest) = raw.split_at(r.start);
+    let (edges,_) = rest.split_at(r.end-r.start);
+    proof {
+        assert forall|j: int| 0 <= j < edges@.len() implies
+            #[trigger] edges@[j] < base@.len()+rows@.len() && edges@[j] != base@.len()+i by {
+            earlier(base@,rows@,raw@,r,stamp,i,r.start+j);
+            assert(edges@[j] == raw@[r.start+j]);
+        }
+        assert(graph_ordinals::clean(base@.len() as usize,i as usize,edges@));
+    }
+    let (_,decoded,_,accepted) = round_trip(base.len(),rows.len(),order,k,edges,cursor,tail);
+    assert(accepted);
+    let out = arrange(rows,order);
+    proof {
+        assert forall|j: int| 0 <= j < decoded@.len() implies
+            #[trigger] same(base@.len() as usize,order@,raw@[r.start+j],decoded@[j]) by {
+            assert(same(base@.len() as usize,order@,edges@[j],decoded@[j]));
+        }
+    }
+    let m = maxima(base,&out,&decoded,Ghost(rows@),Ghost(order@),Ghost(raw@),Ghost(r),Ghost(stamp),Ghost(i));
+    let child = out[k];
+    let packed = dates::pack(child.level,stamp);
+    let level = dates::level(packed);
+    let (maximum,value) = if corrected { (m.date,child.date) } else { (m.level as u64,level) };
+    let invalid = dates::invalid(corrected,maximum,value);
+    assert(value > 0 && !invalid);
+    m
 }
 }
