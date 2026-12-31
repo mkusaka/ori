@@ -2116,6 +2116,111 @@ def short_exec(attached):
     return run
 
 
+REBASE_SWITCHES = {
+    'graph': ('-fir', 'topic'), 'after': ('topic', '-qfi'), 'quiet': ('-fiq', 'topic'),
+    'last-quiet': ('-vq', 'topic'), 'last-verbose': ('-qv', 'topic'), 'stat': ('-fnv', 'topic'),
+    'no-quiet': ('-iq', '--no-quiet', 'topic'), 'no-verbose': ('-iv', '--no-verbose', 'topic'),
+    'keep': ('--no-keep-empty', '-ik', 'topic'), 'discard': ('-ik', '--no-keep-empty', 'topic'),
+    'merge': ('-fmsort', 'topic'), 'strategy': ('-ims', 'recursive', 'topic'),
+    'ours': ('-fmXours', 'topic'), 'theirs': ('-miXours', '-X', 'theirs', 'topic'),
+    'ours-keep': ('-imXours', 'topic'),
+    'clear-strategy': ('-isbad', '--no-strategy', 'topic'),
+    'clear-option': ('-iXbad', '--no-strategy-option', '-Xours', 'topic'),
+    'context': ('-qC1', 'topic'), 'separate-context': ('-qC', '1', 'topic'),
+    'disable-graph': ('-fir', '--no-rebase-merges', 'topic'), 'empty-mode': ('--rebase-merges=', 'topic'),
+    'optional': ('-ir', 'rebase-cousins'), 'cousins': ('-firrebase-cousins', 'start'),
+    'no-cousins': ('-firno-rebase-cousins', 'start'), 'previous': ('-fi', '-'),
+    'end': ('-qf', '--', 'topic'), 'end-previous': ('-qi', '--', '-'), 'end-branch': ('-f', '--', 'topic', 'main'),
+    'exec': ('-fixecho first >>calls', '-x', 'echo second >>calls', 'topic'),
+    'clear-exec': ('-ixfalse', '--no-exec', '-xtrue', 'topic'),
+    'exec-value': ('topic', '-fix', 'echo first >>calls'),
+    'shell': ('-fix', 'printf "%s\\n" "$0" >calls', 'topic'),
+    'force': ('-if', 'HEAD^'), 'clear-force': ('-if', '--no-force-rebase', 'HEAD^'),
+    'ff': ('-if', '--ff', 'HEAD^'),
+}
+
+
+def rebase_switches(mode):
+    def run(r):
+        if mode in ('cousins', 'no-cousins'):
+            merge_spine(r)
+        else:
+            divergence(r, mode in ('ours', 'ours-keep', 'theirs', 'clear-option'))
+        if mode == 'ours-keep':
+            r.write('keep', b'keep\n')
+            r.setup('add', 'keep')
+            r.setup('commit', '--amend', '-qm', 'main')
+        if mode == 'optional':
+            r.setup('branch', 'rebase-cousins', 'topic')
+        if mode in ('keep', 'discard'):
+            r.setup('commit', '--allow-empty', '-qm', 'empty')
+        r.env.update(GIT_SEQUENCE_EDITOR='cp "$1" seen; :', GIT_COMMITTER_DATE='1700001000 +0000')
+        original = r.setup('rev-parse', 'HEAD')
+        yield step('rebase', *REBASE_SWITCHES[mode])
+        if mode == 'clear-option':
+            assert (r.root/'.git/rebase-merge/done').read_bytes().startswith(b'pick ')
+            yield step('rebase', '--skip')
+        assert not (r.root/'.git/rebase-merge').exists() and not (r.root/'.git/rebase-apply').exists()
+        if mode in ('force', 'clear-force', 'ff'):
+            assert (original == r.setup('rev-parse', 'HEAD')) == (mode != 'force')
+        elif mode in ('cousins', 'no-cousins'):
+            assert r.setup('rev-list', '--count', '--merges', 'HEAD') == b'2\n'
+        elif mode in ('ours', 'clear-option'):
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'topic')
+        else:
+            assert r.setup('rev-parse', 'HEAD^^' if mode == 'keep' else 'HEAD^') == r.setup('rev-parse', 'topic')
+        if mode == 'ours-keep':
+            assert r.setup('show', 'HEAD:keep') == b'keep\n'
+        if mode in ('ours', 'ours-keep', 'clear-option', 'theirs'):
+            assert r.setup('show', 'HEAD:file') == (b'main\n' if mode == 'theirs' else b'topic\n')
+        if mode in ('exec', 'exec-value', 'shell'):
+            expected = {'exec': b'first\nsecond\n', 'exec-value': b'first\n',
+                        'shell': REBASE_SWITCHES['shell'][1].encode()+b'\n'}
+            assert (r.root/'calls').read_bytes() == expected[mode]
+    return run
+
+
+def rebase_switch_errors(r):
+    divergence(r, False)
+    r.env['GIT_SEQUENCE_EDITOR'] = 'touch seen; :'
+    for flag in ('-fx', '-fs', '-fX', '-qC', '--strategy', '--strategy-option', '-iz', '-ip', '-qC3x',
+                 '-ri', '-irq', '-r=rebase-cousins', '-firbad', '--rebase-merges=unknown'):
+        before = r.state(raw=True)
+        yield step('rebase', 'topic', flag)
+        assert not (r.root/'seen').exists() and r.state(raw=True) == before, flag
+    for args in (('-ir', 'rebase-cousins'), ('-qi', '--', '--not-a-branch')):
+        before = r.state(raw=True)
+        yield step('rebase', *args)
+        assert not (r.root/'seen').exists() and r.state(raw=True) == before, args
+    yield step('rebase', '-fir', 'topic')
+    assert (r.root/'seen').read_bytes() == b''
+
+
+def rebase_exec_launch(mode):
+    def run(r):
+        divergence(r, False)
+        r.env['GIT_SEQUENCE_EDITOR'] = ':'
+        command = {'builtin': ':', 'missing': './absent', 'option': '--no-verify', 'retry': 'exit', 'denied': './blocked'}[mode]
+        if mode == 'denied':
+            r.write('blocked', b'#!/bin/sh\ntouch ran\n')
+        args = ['-fix', command, '-x', 'echo tail >calls', 'topic']
+        if mode == 'retry':
+            args.insert(0, '--reschedule-failed-exec')
+        yield step('rebase', *args)
+        directory = r.root/'.git/rebase-merge'
+        pending = (directory/'git-rebase-todo').read_bytes().splitlines()
+        assert pending[-1] == b'exec echo tail >calls' and len(pending) == 1+(mode == 'retry'), pending
+        assert not (r.root/'calls').exists() and not (r.root/'ran').exists()
+        if mode == 'retry':
+            assert pending[0] == b'exec exit'
+            yield step('rebase', '--abort')
+        else:
+            yield step('rebase', '--continue')
+            assert (r.root/'calls').read_bytes() == b'tail\n'
+        assert not directory.exists()
+    return run
+
+
 def rebase_usage(r):
     divergence(r, True)
     for args in [('-i', '--exec'), ('-x',), ('--onto', 'topic', '--root', 'main', 'main'),
@@ -7336,6 +7441,9 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.todo-next-lock': lock_next_todo('cherry-pick'),
          'sequence.rebase-todo-next-lock': lock_next_todo('rebase'),
          'sequence.rebase-invalid-exec': invalid_exec, 'sequence.rebase-usage': rebase_usage,
+         **{'sequence.rebase-switch-'+k: rebase_switches(k) for k in REBASE_SWITCHES},
+         'sequence.rebase-switch-errors': rebase_switch_errors,
+         **{'sequence.rebase-launch-'+k: rebase_exec_launch(k) for k in ('builtin', 'missing', 'option', 'retry', 'denied')},
          'sequence.short-exec': short_exec(False), 'sequence.attached-exec': short_exec(True),
          'sequence.rebase-exec-fast-forward': rebase_exec_fast_forward,
          **{'sequence.checkpoints-' + m: update_checkpoints(m) for m in ('fold', 'edit')},

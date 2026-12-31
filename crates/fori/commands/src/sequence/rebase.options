@@ -4,16 +4,18 @@
 --onto <base> --keep-base --root|select the replay base or include roots
 --fork-point --no-fork-point|use reflogs to find the fork point
 --apply -m --merge|select a replay backend
--s --strategy <name>|choose the merge strategy
+-s --strategy <name> --no-strategy|choose or clear the merge strategy
+-X --strategy-option <option> --no-strategy-option|add or clear strategy options
 -i --interactive|edit the replay plan
--r --rebase-merges --no-rebase-merges|control merge preservation
--x --exec <command>|run a command after each pick
+-r --rebase-merges[=<mode>] --no-rebase-merges|control merge preservation
+-p --preserve-merges|removed; use --rebase-merges instead
+-x --exec <command> --no-exec|add or clear commands to run after each pick
 --reschedule-failed-exec --no-reschedule-failed-exec|retry failed commands
 --autosquash --no-autosquash|arrange fixup and squash commits
 --autostash --no-autostash|save and reapply local edits
 --update-refs --no-update-refs|move branches pointing into the series
--f --force-rebase --no-ff|replay even when already based on target
---empty=<mode> --keep-empty --no-keep-empty|handle empty commits
+-f --force-rebase --no-ff --no-force-rebase --ff|control replay when already based on target
+--empty=<mode> -k --keep-empty --no-keep-empty|handle empty commits
 --reapply-cherry-picks --no-reapply-cherry-picks|control duplicate patch filtering
 --ignore-whitespace --whitespace=<mode>|set whitespace handling
 -C<n>|require matching context lines
@@ -24,4 +26,4 @@
 --verify --no-verify|control the pre-rebase hook
 --rerere-autoupdate --no-rerere-autoupdate|stage reused conflict resolutions
 -n --stat --no-stat|control the diffstat
--q --quiet -v --verbose|adjust reporting detail
+-q --quiet --no-quiet -v --verbose --no-verbose|adjust reporting detail

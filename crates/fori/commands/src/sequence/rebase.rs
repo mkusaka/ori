@@ -103,6 +103,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     let mut patch = Vec::new();
     let mut merge_only = false;
     let mut strategy_name = None;
+    let mut strategy_options = Vec::new();
     let mut ignore_whitespace = false;
     let mut rerere_auto = None;
     let mut keep_base = false;
@@ -112,7 +113,76 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     let mut exec = Vec::new();
     let mut reschedule = None;
     let mut trailers = Vec::new();
-    while let Some(arg) = args.next() {
+    let mut options = true;
+    let mut cluster: &[u8] = b"";
+    loop {
+        let mut attached = None;
+        let mut long = None;
+        if cluster.is_empty() {
+            let Some(raw) = args.next() else { break };
+            if options && raw == b"--" {
+                options = false;
+                continue;
+            }
+            if !options || !raw.starts_with(b"-") || raw == b"-" {
+                if upstream.is_none() {
+                    upstream = Some(raw);
+                } else if other.replace(raw).is_some() {
+                    return Ok(usage::invalid(warn));
+                }
+                continue;
+            }
+            if raw.starts_with(b"--") {
+                long = Some(raw);
+            } else {
+                cluster = raw.strip_prefix(b"-").unwrap_or_default();
+            }
+        }
+        let arg: &[u8] = if let Some(raw) = long {
+            raw
+        } else {
+            let Some((&flag, rest)) = cluster.split_first() else { return Ok(usage::invalid(warn)) };
+            cluster = rest;
+            match flag {
+                b'f' => b"--force-rebase",
+                b'q' => b"--quiet",
+                b'v' => b"--verbose",
+                b'n' => b"--no-stat",
+                b'm' => b"--merge",
+                b'i' => b"--interactive",
+                b'k' => b"--keep-empty",
+                b'p' => b"--preserve-merges",
+                // An optional mode consumes the rest of this word, never the next one.
+                b'r' => {
+                    attached = (!rest.is_empty()).then_some(rest);
+                    cluster = b"";
+                    b"--rebase-merges"
+                }
+                b'x' | b's' | b'X' | b'C' => {
+                    attached = if rest.is_empty() { args.next() } else { Some(rest) };
+                    if attached.is_none() {
+                        if warn {
+                            eprintln!("error: switch `{}' requires a value", char::from(flag));
+                        }
+                        return Ok(None);
+                    }
+                    cluster = b"";
+                    match flag {
+                        b'x' => b"--exec",
+                        b's' => b"--strategy",
+                        b'X' => b"--strategy-option",
+                        _ => b"-C",
+                    }
+                }
+                b'S' | b'h' => return Err(Error::unsupported("rebase option")),
+                _ => {
+                    if warn {
+                        eprintln!("error: unknown switch `{}'", char::from(flag));
+                    }
+                    return Ok(usage::invalid(warn));
+                }
+            }
+        };
         match arg {
             b"--onto" => onto = Some(args.next().ok_or_else(|| Error::invalid("missing --onto argument"))?),
             b"--reschedule-failed-exec" => reschedule = Some(true),
@@ -169,23 +239,24 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
                     )));
                 });
             }
-            b"-f" | b"--force-rebase" | b"--no-ff" => force = true,
-            b"-q" | b"--quiet" => {
+            b"--force-rebase" | b"--no-ff" => force = true,
+            b"--no-force-rebase" | b"--ff" => force = false,
+            b"--quiet" | b"--no-verbose" => {
                 quiet = true;
                 verbose = false;
                 stat = false;
             }
-            b"-v" | b"--verbose" => {
+            b"--verbose" | b"--no-quiet" => {
                 quiet = false;
                 verbose = true;
                 stat = true;
             }
             b"--stat" => stat = true,
-            b"-n" | b"--no-stat" => stat = false,
-            b"--merge" | b"-m" => merge_only = true,
+            b"--no-stat" => stat = false,
+            b"--merge" => merge_only = true,
             b"--apply" => apply = true,
-            _ if let Some(value) = arg.strip_prefix(b"-C") => {
-                let value = if value.is_empty() { args.next().unwrap_or_default() } else { value };
+            b"-C" => {
+                let value = attached.unwrap_or_default();
                 if !value.iter().all(u8::is_ascii_digit) {
                     return Err(Error::invalid("switch `C' expects a numerical value"));
                 }
@@ -201,29 +272,34 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
                 }
                 patch.push(OsString::from(std::ffi::OsStr::from_bytes(&[b"--whitespace=".as_slice(), value].concat())));
             }
-            b"--interactive" | b"-i" => interactive = true,
-            b"-ir" | b"-ri" => {
-                interactive = true;
-                merges = Some(true);
-                cousins = false;
+            b"--interactive" => interactive = true,
+            b"--preserve-merges" => {
+                return Err(Error::invalid(
+                    "--preserve-merges was replaced by --rebase-merges\nNote: Your `pull.rebase` configuration may also be set to 'preserve',\nwhich is no longer supported; use 'merges' instead",
+                ));
             }
-            b"-x" | b"-ix" | b"--exec" => {
-                interactive |= arg == b"-ix";
-                let Some(command) = args.next() else {
+            b"--no-exec" => exec.clear(),
+            b"--no-strategy" => strategy_name = None,
+            b"--no-strategy-option" => strategy_options.clear(),
+            b"--exec" | b"--strategy" | b"--strategy-option" => {
+                let Some(value) = attached.or_else(|| args.next()) else {
                     if warn {
-                        let flag = if arg == b"--exec" { "option `exec'" } else { "switch `x'" };
-                        eprintln!("error: {flag} requires a value");
+                        eprintln!(
+                            "error: option `{}' requires a value",
+                            String::from_utf8_lossy(arg).trim_start_matches('-')
+                        );
                     }
                     return Ok(None);
                 };
-                exec.push(command);
+                match arg {
+                    b"--exec" => exec.push(value),
+                    b"--strategy" => strategy_name = Some(value),
+                    _ => strategy_options.push(value),
+                }
             }
-            _ if arg.starts_with(b"--exec=") => exec.push(arg.strip_prefix(b"--exec=").unwrap_or_default()),
-            _ if let Some(command) = arg.strip_prefix(b"-ix") => {
-                interactive = true;
-                exec.push(command);
-            }
-            _ if let Some(command) = arg.strip_prefix(b"-x") => exec.push(command),
+            _ if let Some(value) = arg.strip_prefix(b"--exec=") => exec.push(value),
+            _ if let Some(value) = arg.strip_prefix(b"--strategy=") => strategy_name = Some(value),
+            _ if let Some(value) = arg.strip_prefix(b"--strategy-option=") => strategy_options.push(value),
             b"--root" => root = true,
             b"--keep-base" => keep_base = true,
             b"--fork-point" => fork_point = Some(true),
@@ -231,13 +307,30 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
             b"--no-autostash" => autostash = false,
             b"--autostash" => autostash = true,
             b"--update-refs" => update_refs = Some(true),
-            b"--rebase-merges=rebase-cousins" => {
-                merges = Some(true);
-                cousins = true;
-            }
-            b"-r" | b"--rebase-merges" | b"--rebase-merges=no-rebase-cousins" | b"--no-rebase-merges" => {
-                merges = Some(arg != b"--no-rebase-merges");
+            b"--no-rebase-merges" => {
+                merges = Some(false);
                 cousins = false;
+            }
+            _ if arg == b"--rebase-merges" || arg.starts_with(b"--rebase-merges=") => {
+                merges = Some(true);
+                cousins = match attached.or_else(|| arg.strip_prefix(b"--rebase-merges=")) {
+                    None | Some(b"no-rebase-cousins") => false,
+                    Some(b"rebase-cousins") => true,
+                    Some(b"") => {
+                        if warn {
+                            eprintln!(
+                                "warning: --rebase-merges with an empty string argument is deprecated and will stop working in a future version of Git. Use --rebase-merges without an argument instead, which does the same thing."
+                            );
+                        }
+                        false
+                    }
+                    Some(value) => {
+                        return Err(Error::invalid(format!(
+                            "Unknown rebase-merges mode: {}",
+                            String::from_utf8_lossy(value)
+                        )));
+                    }
+                };
             }
             b"--no-update-refs" => update_refs = Some(false),
             b"--autosquash" => autosquash = Some(true),
@@ -247,23 +340,18 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
             b"--no-verify" => no_verify = true,
             b"--verify" => no_verify = false,
             _ if arg.starts_with(b"--onto=") => onto = arg.strip_prefix(b"--onto="),
-            b"-s" | b"--strategy" => {
-                strategy_name = Some(args.next().ok_or_else(|| Error::invalid("missing strategy"))?)
-            }
-            _ if arg.starts_with(b"--strategy=") => strategy_name = arg.strip_prefix(b"--strategy="),
             // Standalone control actions were dispatched before parsing.
             b"--continue" | b"--skip" | b"--abort" | b"--quit" | b"--edit-todo" | b"--show-current-patch" => {
                 return Ok(usage::invalid(warn));
             }
-            _ if strategy.parse(arg, &mut args)? => {}
-            _ if arg.starts_with(b"-") => return Err(Error::unsupported("rebase option")),
-            _ if other.is_some() => return Ok(usage::invalid(warn)),
-            _ if upstream.is_some() => other = Some(arg),
-            _ => upstream = Some(arg),
+            _ => return Err(Error::unsupported("rebase option")),
         }
     }
     // Validate backend combinations before handing off unsupported patch policies.
     let configured_updates = ctx.repo.config.boolean("rebase.updaterefs", false)?;
+    for option in strategy_options {
+        strategy.push(option)?;
+    }
     let has_strategy = strategy_name.is_some() || strategy.specified();
     let requires_merge = merge_only
         || interactive
@@ -360,7 +448,10 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     if upstream == Some(b"") {
         return Err(Error::invalid("invalid upstream ''"));
     }
-    let upstream = upstream.unwrap_or_default();
+    let upstream = match upstream {
+        Some(b"-") => b"@{-1}".as_slice(),
+        _ => upstream.unwrap_or_default(),
+    };
     Ok(Some(Request {
         strategy,
         checkout_hook: has_hook(ctx, "post-checkout")?,
@@ -1101,7 +1192,7 @@ fn start<H: HashKind>(
         }
     };
     let upstream = (!request.root).then(|| resolve(request.upstream)).transpose().map_err(|e| {
-        if implicit && matches!(e.reason(), fori_core::Reason::Invalid(_)) {
+        if revision::is_missing(&e) || (implicit && matches!(e.reason(), fori_core::Reason::Invalid(_))) {
             Error::invalid(format!("invalid upstream '{}'", String::from_utf8_lossy(request.upstream)))
         } else {
             e

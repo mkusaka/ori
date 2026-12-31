@@ -31,10 +31,26 @@ pub(super) fn observe<H: HashKind>(
     if !quiet {
         eprintln!("Executing: {text}");
     }
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg("-c").arg(OsStr::from_bytes(command)).current_dir(ctx.root()?);
+    let program = OsStr::from_bytes(command);
+    let mut cmd = fori_core::child::shell(program, false);
     ctx.repo.child_env(&mut cmd);
-    let result = fori_core::child::status(&mut cmd, "exec").map_err(|e| Error::io("exec", "/bin/sh", e))?;
+    let success = match fori_core::child::status(cmd.current_dir(ctx.root()?), "exec") {
+        Ok(status) => {
+            fori_core::child::report_signal(program, status);
+            status.success()
+        }
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => {
+            let message = e.to_string();
+            let reason = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+            if command.contains(&b'/') {
+                eprintln!("fatal: cannot exec '{text}': {reason}");
+            } else {
+                eprintln!("error: cannot run {text}: {reason}");
+            }
+            false
+        }
+        Err(e) => return Err(Error::io("exec", cmd.get_program(), e)),
+    };
     let current = machine
         .refs
         .resolve(fori_refs::RefName::new(b"HEAD")?)?
@@ -47,7 +63,7 @@ pub(super) fn observe<H: HashKind>(
         _ => err,
     })?;
     // Git sequencer.c:do_exec. A successful command can still stop replay.
-    if !result.success() {
+    if !success {
         let detail = if dirty { "and made changes to the index and/or the working tree.\n" } else { "" };
         eprintln!(
             "warning: execution failed: {text}\n{detail}You can fix the problem, and then run\n\n  git rebase --continue\n\n"
