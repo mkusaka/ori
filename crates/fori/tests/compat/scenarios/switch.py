@@ -8156,7 +8156,8 @@ def module_summary_encoding(r):
     child = ('-C', 'sub')
     for encoding, message in [('ISO-8859-1', b'\n caf\xe9  \n suite\t\n\nbody\n'),
                               ('UTF-8', b'\xc3\xa9t\xc3\xa9\n\n\xe2\x82\xac\n'),
-                              ('ISO-8859-2', b'\xb3\xf3d\xbc\n')]:
+                              # Apple's iconv replaces the other letters by similar ones, but not this caron.
+                              ('ISO-8859-2', b'\xb3\xf3d\xbc\xb7\n')]:
         r.setup(*child, '-c', 'i18n.commitEncoding=' + encoding, 'commit', '--allow-empty',
                 '--cleanup=verbatim', '-q', '-F', '-', data=message)
     r.setup('config', 'i18n.logOutputEncoding', 'ASCII')

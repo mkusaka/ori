@@ -252,6 +252,9 @@ check other command effects separately.
   byte order and Latin-1. Input also handles ASCII and a strict Shift-JIS
   subset. Unsupported codecs are refused. Log and blame recoding does not
   imply support for encoded patch mail, replay or rebase.
+- Log output that the requested encoding cannot represent stays unconverted
+  on every platform. Git linked with Apple's iconv instead replaces some
+  letters by similar ones, such as `l` for `ł` in ISO-8859-1.
 
 ### Notes and history output limits
 
