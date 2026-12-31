@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -157,6 +158,9 @@ def zip_evidence(name, files, artifact):
             digest.update(chunk)
         if artifact['digest'] != 'sha256:' + digest.hexdigest():
             raise ValueError(f'{name}: digest mismatch')
+        size = artifact.get('size_in_bytes')
+        if type(size) is not int or size <= 0 or os.fstat(stream.fileno()).st_size != size:
+            raise ValueError(f'{name}: wrong ZIP size')
         # A concurrent cache refresh can replace the path after verification.
         stream.seek(0)
         yield 'verified-zip', stream

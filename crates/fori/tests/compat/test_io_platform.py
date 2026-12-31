@@ -6,12 +6,15 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from io_assignments import LINUX_MATRIX, MAC_MATRIX, assignments, zip_evidence
-from io_platform import RETIREMENTS, audit, schedule
+from io_platform import KINDS, RETIREMENTS, audit, schedule, writer_evidence
 from replay_io import receipts
 from test_durability_results import sample
+from test_io_delta import receipts as ordinary
+from test_retirement_results import migration_log, migration_trace
 
 
 HEAD = 'a' * 40
@@ -59,14 +62,14 @@ class Platform(unittest.TestCase):
                     if change:
                         change(kind, writers, lines)
                     archive.writestr(kind + '.log', '\n'.join(lines) + '\n')
-            self.artifacts.append(dict(id=100 + len(self.artifacts), name=name,
+            self.artifacts.append(dict(id=100 + len(self.artifacts), name=name, size_in_bytes=path.stat().st_size,
                 workflow_run=dict(id=9, head_sha=HEAD), digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
 
-    def report(self, platform=ARM, head=HEAD):
+    def report(self, platform=ARM, head=HEAD, *, strict=False):
         for key, rows in [('jobs', list(self.jobs.values())), ('artifacts', self.artifacts)]:
             (self.root / (key + '.json')).write_text(json.dumps({'total_count': len(rows), key: rows[::-1]}))
         with redirect_stdout(StringIO()) as output:
-            status = audit(self.root, platform, head)
+            status = audit(self.root, platform, head, require_writer_evidence=strict)
         return status, output.getvalue()
 
     def cancelled_matrix(self):
@@ -75,6 +78,113 @@ class Platform(unittest.TestCase):
             head_sha=HEAD, runner_id=None, labels=[], status='completed', conclusion='cancelled',
             steps=[], created_at=stamp, started_at=stamp, completed_at=stamp)
         return self.jobs[MAC_MATRIX]
+
+    def test_inventory_is_not_evidence_of_ordinary_sites(self):
+        for platform, shards in ((ARM, 6), (MAC, 24)):
+            self.build(platform)
+            self.assertEqual(self.report(platform)[0], 0)
+            status, text = self.report(platform, strict=True)
+            self.assertEqual(status, 1)
+            self.assertIn('incomplete writer target inventory', text)
+            self.assertIn(f'successful-handoffs=0/{shards}', text)
+            self.assertIn('retirement-markers=36/36', text)
+            self.assertIn(f'writer-evidence=0/{shards} ordered-retirements=0/36', text)
+            self.assertIn('durability=284/284 assigned=284/284', text)
+
+    def small_plan(self, change=None):
+        # Keep real assignment and durability checks, with just one retirement writer.
+        rows = [dict(os=ARM, shard=i, writers=kind + ' refs-migrate') for i, kind in enumerate(KINDS)]
+        rows.extend(dict(os=ARM, shard=i, writers='sha1-files add') for i in (4, 5))
+        self.enterContext(patch('io_platform.io_jobs', return_value=rows))
+        self.enterContext(patch.dict(RETIREMENTS, {'refs-migrate': (32, 32)}, clear=True))
+
+        def populate(kind, writers, lines):
+            if writers == ['add']:
+                lines[:] = ordinary()
+            else:
+                lines[:] = migration_log(kind, list(migration_trace(kind)))
+            if change:
+                change(kind, writers, lines)
+
+        self.build(ARM, populate)
+
+    def test_strict_evidence_accepts_complete_sites_and_migration_reservations(self):
+        self.small_plan()
+        status, text = self.report(strict=True)
+        self.assertEqual(status, 0, text)
+        self.assertIn('successful-handoffs=6/6', text)
+        self.assertIn('writer-evidence=6/6 ordered-retirements=4/4', text)
+
+    def test_order_and_peer_identity_matter_even_when_every_count_balances(self):
+        def swap(kind, writers, lines):
+            if writers == ['add']:
+                return
+            if kind == 'sha1-files':
+                lines[0], lines[1] = lines[1], lines[0]
+            if kind == 'sha256-reftable':
+                lines[lines.index('verified migration peer config')] = 'verified migration peer draft'
+
+        self.small_plan(swap)
+        self.assertEqual(self.report()[0], 0)
+        status, text = self.report(strict=True)
+        self.assertEqual(status, 1)
+        self.assertIn('sha1-files refs-migrate: 32 receipts; missing or out of order', text)
+        self.assertIn('sha256-reftable refs-migrate: 32 receipts; incomplete migration reservation', text)
+        self.assertIn('retirement-markers=4/4', text)
+        self.assertIn('writer-evidence=4/6 ordered-retirements=2/4', text)
+        self.assertIn('durability=284/284 assigned=284/284', text)
+
+    def test_changed_site_in_non_retirement_writer_cannot_borrow_clean_retirements(self):
+        def shift(kind, writers, lines):
+            if writers == ['add']:
+                lines[3] = lines[3].replace('.git/index.lock', '.git/other.lock')
+
+        self.small_plan(shift)
+        self.assertEqual(self.report()[0], 0)
+        status, text = self.report(strict=True)
+        self.assertEqual(status, 1)
+        self.assertIn('site does not match planned target', text)
+        self.assertIn('successful-handoffs=4/6', text)
+        self.assertIn('writer-evidence=4/6 ordered-retirements=4/4', text)
+
+    def test_failed_baseline_cannot_count_as_reconciled_even_with_balanced_totals(self):
+        def refuse(kind, writers, lines):
+            if writers == ['add']:
+                lines[:] = ['FAIL add baseline error', 'I/O writers 1 planned 1 passed 0 failures 1']
+
+        self.small_plan(refuse)
+        status, text = self.report(strict=True)
+        self.assertEqual(status, 1)
+        self.assertEqual(text.count('failed writer baselines=1'), 2)
+        self.assertIn('writer-evidence=4/6 ordered-retirements=4/4', text)
+        self.assertIn('successful-handoffs=4/6', text)
+        self.assertIn('durability=284/284 assigned=284/284', text)
+
+    def test_bad_sites_do_not_hide_the_other_format_in_the_same_archive(self):
+        kind = 'sha256-files'
+        row = dict(os=ARM, shard=7, writers='sha1-files add\n' + kind + ' refs-migrate')
+        path = self.root / 'paired.zip'
+        with ZipFile(path, 'w') as archive:
+            archive.writestr('sha1-files.log', '\n'.join([ordinary()[0], ordinary()[-1]]))
+            archive.writestr(kind + '.log', '\n'.join(migration_log(kind, list(migration_trace(kind)))))
+        with path.open('rb') as stream, redirect_stdout(StringIO()) as output:
+            self.assertEqual(receipts(path, row, stream=stream)['writers'], 2)
+            self.assertEqual(writer_evidence(stream, row), (False, 1))
+        self.assertIn('sha1-files invalid writer evidence', output.getvalue())
+
+    def test_same_verified_stream_supplies_ordered_labels_after_cache_replacement(self):
+        self.small_plan()
+        item = self.artifacts[0]
+        name = item['name']
+        path = self.root / (name + '.zip')
+        row, _, _ = schedule(ARM)[name]
+        with zip_evidence(name, {name: path}, item) as (_, stream):
+            receipts(path, row, stream=stream)
+            newer = self.root / 'refresh'
+            newer.write_bytes(b'not the verified archive')
+            newer.replace(path)
+            self.assertEqual(writer_evidence(stream, row), (True, 1))
+        self.assertTrue(stream.closed)
 
     def test_complete_writer_totals_cannot_replace_failed_commit_publication(self):
         self.build(ARM, durability=lambda i: sample(i) if i else b'Traceback\nRuntimeError: unexpected publication\n')
@@ -266,6 +376,19 @@ class Platform(unittest.TestCase):
             self.assertGreater(receipts(path, row, stream=stream)['passed'], 0)
         self.assertTrue(stream.closed)
         self.assertEqual(path.read_bytes(), b'not the verified archive')
+
+    def test_verified_zip_requires_the_reported_integer_byte_length(self):
+        self.build(ARM)
+        item = self.artifacts[0]
+        size = item.pop('size_in_bytes')
+        with self.assertRaisesRegex(ValueError, 'wrong ZIP size'):
+            self.report()
+        for wrong in (size - 1, size + 1, float(size), str(size), None, True):
+            item['size_in_bytes'] = wrong
+            with self.subTest(size=wrong), self.assertRaisesRegex(ValueError, 'wrong ZIP size'):
+                self.report()
+        item['size_in_bytes'] = size
+        self.assertEqual(self.report()[0], 0)
 
     def test_digest_head_attempt_and_platform_guards(self):
         self.build(ARM)

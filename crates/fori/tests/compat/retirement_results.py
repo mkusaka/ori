@@ -178,7 +178,7 @@ def migration_evidence(kind):
     yield f"refs-migrate retry counts {{'unmatched': {8 if files else 4}}}"
 
 
-def review(lines, kind, *, platform=None, require_migration=False):
+def review(lines, kind, *, platform=None, require_migration=False, require_targets=False):
     receipts = defaultdict(list)
     migration = migration_evidence(kind)
     seen = migration_error = False
@@ -209,7 +209,7 @@ def review(lines, kind, *, platform=None, require_migration=False):
                 receipts['import-checkpoint'].append(line)
             yield line
 
-    baselines, _, failures = read_log(collect(), kind, platform=platform)
+    baselines, _, failures = read_log(collect(), kind, platform=platform, require_targets=require_targets)
     if seen and 'refs-migrate' not in baselines:
         raise ValueError('migration evidence without baseline')
     failed = set()

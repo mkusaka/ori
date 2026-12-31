@@ -354,6 +354,17 @@ def run_steps(base, repos, candidate, scenario, row):
     return ('equal, other wording','; '.join(wording)) if wording else ('equal','')
 
 
+def comparison_part(kind, name):
+    from zlib import crc32
+    # Keep the two long campaigns apart. Only SHA-1 files runs 500 configuration seeds.
+    if name == 'patches.algorithms':
+        return 1
+    if name == 'names.config-edits':
+        return 2
+    cutoff = 50 if kind == 'sha1-files' else 48
+    return 1 if crc32(name.encode()) % 100 < cutoff else 2
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream',required=True,type=binary)
@@ -361,6 +372,7 @@ def main():
     parser.add_argument('--kinds',default=','.join(KINDS))
     parser.add_argument('--jobs',type=int,default=2)
     parser.add_argument('--filter',default='')
+    parser.add_argument('--part', type=int, choices=(0, 1, 2), default=0)
     parser.add_argument('--json',type=Path)
     parser.add_argument('--timings', action='store_true', help='record worker intervals for one JSON panel')
     parser.add_argument('--keep',action='store_true')
@@ -369,6 +381,11 @@ def main():
     if opts.timings and (not opts.json or len(kinds) != 1 or opts.keep):
         parser.error('--timings requires one kind, --json and normal fixture cleanup')
     tasks = [(k,name) for k in kinds for name in cases if re.search(opts.filter,name)]
+    if opts.part:
+        if opts.filter or not opts.timings:
+            parser.error('--part requires an unfiltered timed panel')
+        tasks = [task for task in tasks if comparison_part(*task) == opts.part]
+        tasks.sort(key=lambda task: task[1] not in ('patches.algorithms', 'names.config-edits'))
     if not tasks or any(k not in KINDS for k,_ in tasks):
         parser.error('check --filter and --kinds: '+','.join(KINDS))
 
@@ -380,6 +397,8 @@ def main():
         kind,name = task
         base = keep/kind/name if keep else Path(tempfile.mkdtemp(prefix='compat-')).resolve()
         row = dict(kind=kind, scenario=name)
+        if opts.part:
+            row['part'] = opts.part
         try:
             result,detail = compare(base,opts.upstream,opts.fori,kind,cases[name],row)
         except Exception:

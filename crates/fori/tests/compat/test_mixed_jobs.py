@@ -519,6 +519,7 @@ class WriterAssignments(unittest.TestCase):
                     archive.writestr('report.log', name)
                 self.artifacts.insert(0, dict(id=100 + len(self.rows), name=name,
                     workflow_run=dict(id=2, head_sha=job['head_sha']),
+                    size_in_bytes=path.stat().st_size,
                     digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
 
     def report(self):

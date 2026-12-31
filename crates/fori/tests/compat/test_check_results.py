@@ -90,6 +90,47 @@ class SavedCheck(unittest.TestCase):
         for key, rows in [('jobs', jobs), ('artifacts', artifacts)]:
             (self.directory / (key + '.json')).write_text(json.dumps({'total_count': len(rows), key: rows}))
 
+    def test_arm_join_requires_both_assigned_archives_and_independent_clocks(self):
+        names = [HG, 'patches.algorithms', 'names.config-edits']
+        checks.results.cases.update(dict.fromkeys(names))
+        rows = [self.row | dict(scenario=name, part=run.comparison_part(KIND, name),
+                                steps=4000 if name == 'names.config-edits' else 6,
+                                timing=dict(workers=1, start_ns=i, elapsed_ns=1))
+                for i, name in enumerate(names)]
+        rows.sort(key=lambda row: row['part'])
+        jobs, artifacts = [], []
+        for part in (1, 2, 0):
+            steps = (['Refuse compatibility-format writers before touching state or stdin', self.steps[1]] if part
+                     else ['Download comparison part 1', 'Download comparison part 2', 'Join native comparison parts'])
+            jobs.append(self.job | dict(id=12+part, name=self.job['name'] + (f' part {part}' if part else ''),
+                                        steps=[dict(name=s, conclusion='success') for s in (*steps, UPLOAD)]))
+            name = self.artifact['name'] + (f'-part-{part}' if part else '')
+            path = self.directory / (name + '.zip')
+            with ZipFile(path, 'w') as archive:
+                batch = [row for row in rows if not part or row['part'] == part]
+                archive.writestr('run.json', json.dumps(batch))
+            artifacts.append(self.artifact | dict(id=34+part, name=name, size_in_bytes=path.stat().st_size,
+                                                  digest='sha256:' + sha256(path.read_bytes()).hexdigest()))
+        for key, items in [('jobs', jobs), ('artifacts', artifacts)]:
+            (self.directory / (key + '.json')).write_text(json.dumps({'total_count': 3, key: items}))
+        self.audit()
+        self.assertEqual(self.output.getvalue().count('Worker pool:'), 2)
+        for part in (1, 2):
+            item = artifacts[part-1]
+            path = self.directory / (item['name'] + '.zip')
+            data = path.read_bytes()
+            path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                self.audit()
+            path.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, 'joined report differs'):
+            checks.check_parts(self.directory, jobs, artifacts, self.artifact['name'], self.job['name'],
+                               KIND, rows[::-1], successful=True)
+        jobs[1]['conclusion'] = jobs[1]['steps'][1]['conclusion'] = 'failure'
+        with self.assertRaisesRegex(ValueError, 'failed part'):
+            checks.check_parts(self.directory, jobs, artifacts, self.artifact['name'], self.job['name'],
+                               KIND, rows, successful=True)
+
     def test_review_every_assignment_from_one_snapshot(self):
         self.save_matrix()
         with patch.object(checks, 'snapshots', wraps=checks.snapshots) as load:

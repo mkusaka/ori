@@ -46,6 +46,8 @@ python3 -B check_results.py "$run" ubuntu-24.04 --head "$head"
 python3 -B check_results.py "$run" macos-26 --head "$head"
 ```
 
+For [split Linux ARM comparisons](../../ci/README.md#join-native-linux-arm-comparisons), also save both `compat-ubuntu-24.04-arm-KIND-part-1.zip` and `compat-ubuntu-24.04-arm-KIND-part-2.zip`. The reader checks both assignments and requires the complete report to match the two archives in order. Neither part is a complete comparison. Use `--part 1` or `--part 2` with `run.py` or `results.py` only for a single unfiltered timed part.
+
 The first two commands check `upstream-self-sha1-files.zip` and `compat-ubuntu-24.04-arm-sha1-files.zip`. Replace the format with `all` to check all four formats from one pair of metadata snapshots. Without a format the last two check `overlap-ubuntu-24.04.zip` and `overlap-macos-26.zip`. The matrix assignment selects the expected log set. The platform name is not evidence of the CPU model or case folding.
 
 For a claim about folded names, add `--require-folded` to the overlap command. The same option works with `overlap_results.py` for a directory or ZIP, without verifying the job. Require all three logs from one job:
@@ -810,8 +812,8 @@ the writer receipts, durability or recovery verdicts.
 For the expanded retirement suite, check each numbered matrix separately:
 
 ```sh
-python3 io_platform.py DIRECTORY ubuntu-24.04-arm FULL_HEAD_SHA
-python3 io_platform.py DIRECTORY macos-26 FULL_HEAD_SHA
+python3 io_platform.py DIRECTORY ubuntu-24.04-arm FULL_HEAD_SHA --require-writer-evidence
+python3 io_platform.py DIRECTORY macos-26 FULL_HEAD_SHA --require-writer-evidence
 ```
 
 Use `ubuntu-24.04` instead of ARM for a numbered x64 matrix. Use the tested
@@ -819,7 +821,10 @@ revision's `mixed_jobs.py` and `writers.py`: the head argument checks the
 saved metadata, not your local source tree. The native matrix may finish
 before the other platform has any assigned jobs. This check requires its
 own named trial and publish steps, the planned Mac pairings, matching ZIP
-digests, exact per-format baseline order and trial totals. It excludes the
+digests and byte lengths, exact per-format baseline order and trial totals.
+Use the original artifact manifest with integer `size_in_bytes`. The reader
+checks size and digest on the open file used to read the ZIP, even when a
+cache refresh replaces its path. It excludes the
 standalone x64 volume and the other platform. Run the full assignment check
 as well once all metadata is available.
 
@@ -838,10 +843,23 @@ successes. Older layouts without the additional commit and stash probes
 will remain incomplete. In addition to eight merge-driver retirement labels,
 require four separate `verified merge cleanup without replay` lines, one
 per stage suffix and error combination.
-Review actual labels, phase order, traced close/unlink ordinals, peer bytes,
-linked damage and compensation separately. Exit 0 checks inventory and
-reported outcomes only; exit 1 requests review of missing or red evidence;
-exit 2 indicates invalid or mismatched inputs.
+`--require-writer-evidence` adds two checks on the same verified archive:
+
+- `writer-evidence` counts shards whose ordinary site receipts match the
+  recorded targets in order and whose retirement checks are complete. Require
+  6/6 on Linux or 24/24 on macOS. Matching summary totals are not enough.
+- `ordered-retirements` requires 36/36 exact selections, including the
+  [migration reservation](#review-retirement-probes). An older log with all
+  32 retirement markers but no post-switch close cannot pass that selection.
+
+A rejected shard cannot count as a successful handoff. Its independently
+assigned durability partition can still count. A reconciled log can contain
+failed or classified trials; neither is a pass. Check the other recovery
+reports separately for peer contents, linked damage and compensation.
+
+Omit the flag only for an inventory and reported-outcome check, including
+older runs. Exit 0 covers the requested checks, exit 1 indicates missing,
+failed or incomplete evidence, and exit 2 indicates invalid inputs.
 
 Run `python3 replay_io.py DIRECTORY` here on the tested revision with the
 24 Mac ZIP files from one attempt. It checks log names, baseline order and

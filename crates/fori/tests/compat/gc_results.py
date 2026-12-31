@@ -2,7 +2,6 @@
 import argparse
 from collections import Counter
 import json
-import os
 from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
@@ -166,8 +165,8 @@ def saved_log(inputs, name, kind, owner):
             or steps != [(restore, 'success'), (trial, status), (publish, 'success')]):
         raise ValueError('need completed GC trial after restore and successful publication')
     with io_assignments.zip_evidence(name, files, artifact) as (state, stream):
-        if stream is None or os.fstat(stream.fileno()).st_size != artifact['size_in_bytes']:
-            raise ValueError(f'{state}: missing or wrong size GC archive')
+        if stream is None:
+            raise ValueError(f'{state}: missing GC archive')
         print(f"run={run} attempt={attempt} head={head} job={job['id']} artifact={artifact['id']} "
               f"trial={status} job result={job['conclusion']}")
         with ZipFile(stream) as archive:

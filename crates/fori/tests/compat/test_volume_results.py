@@ -148,6 +148,7 @@ class RunEvidence(unittest.TestCase):
             z.writestr('volume.log', '\n'.join(rows))
             z.writestr('blobs.log', '\n'.join(log(4)))
         self.artifact = dict(id=7, name=VOLUME, workflow_run=dict(id=42, head_sha=self.head),
+                             size_in_bytes=self.path.stat().st_size,
                              digest='sha256:' + hashlib.sha256(self.path.read_bytes()).hexdigest())
 
     def check_run(self):

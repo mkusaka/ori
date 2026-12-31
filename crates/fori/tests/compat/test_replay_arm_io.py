@@ -82,6 +82,7 @@ class SplitQueues(unittest.TestCase):
                     stamp = start + timedelta(seconds=offset)
                     archive.writestr(ZipInfo(member, stamp.timetuple()[:6]), text)
             artifacts.append(dict(name=name, id=200+shard, workflow_run=dict(id=42, head_sha=HEAD),
+                                  size_in_bytes=path.stat().st_size,
                                   digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
         self.manifest = self.root / 'artifacts.json'
         self.manifest.write_text(json.dumps(dict(total_count=6, artifacts=artifacts[::-1])))

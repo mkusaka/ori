@@ -47,10 +47,10 @@ class CompatibilityJobs(unittest.TestCase):
         self.assertIn('id: clients\n        run: bash crates/fori/ci/compat_clients.sh restore', self.shared)
         self.assertLess(self.shared.index('id: clients'), self.shared.index('&compat-writers'))
         self.assertIn('revision_writers.py', self.shared.split('Test HTTPS')[0])
-        self.assertIn("if: ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.kind == 'sha1-files' }}",
+        self.assertIn("if: ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.kind == 'sha1-files' && matrix.part != 2 }}",
                       self.tls)
         # Keep implicit success for live network access after local checks.
-        self.assertIn("if: matrix.kind == 'sha1-files' && runner.os == 'Linux'", self.public)
+        self.assertIn("if: matrix.kind == 'sha1-files' && runner.os == 'Linux' && matrix.part != 2", self.public)
         self.assertEqual(self.shared.count('timeout-minutes: 5\n'), 3)
         compare, publish = self.shared.split('      - &compat-compare')[1].split('      - &compat-log')
         self.assertIn("if: ${{ !cancelled() && steps.clients.outcome == 'success' }}", compare)
@@ -60,6 +60,23 @@ class CompatibilityJobs(unittest.TestCase):
         self.assertIn('path: ${{ steps.compare.outputs.report }}', publish)
         self.assertIn('if-no-files-found: error', publish)
         self.assertNotIn('continue-on-error', self.shared + jobs)
+
+    def test_native_arm_has_two_distinct_artifacts_and_a_complete_format_gate(self):
+        primary, rest = WORKFLOW.split('\n  compat:\n')[1].split('\n  compat-macos:\n')
+        mac, rest = rest.split('\n  compat-arm:\n')
+        arm, join = rest.split('\n  compat-join:\n')
+        join = join.split('\n  overlap-tools:')[0]
+        self.assertIn("vars.FORI_LINUX_X64 && '[0]' || '[1,2]'", primary)
+        self.assertIn('part: [0]', mac)
+        self.assertIn('part: [1, 2]', arm)
+        self.assertIn('FORI_PART: ${{ matrix.part }}', primary)
+        self.assertIn("format('-part-{0}', matrix.part)", primary)
+        self.assertIn('needs: [compat, compat-arm]', join)
+        self.assertIn('!cancelled()', join)
+        for part in (1, 2):
+            self.assertIn('name: compat-${{ matrix.os }}-${{ matrix.kind }}-part-' + str(part), join)
+        self.assertIn('--join "$RUNNER_TEMP/part-1/run.json" "$RUNNER_TEMP/part-2/run.json"', join)
+        self.assertIn('if-no-files-found: error', join)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='compat controls ')
@@ -146,10 +163,11 @@ KINDS = ['sha1-files']
 PROGRESS_STEPS = {}
 PROGRESS_ERROR = b''
 files_only_gap = None
+comparison_part = None
 if __name__ == '__main__':
     args = sys.argv[1:]
     assert args[:4] == ['--upstream', str(Path.cwd() / 'oracle'), '--fori', os.environ['FORI']]
-    assert args[6:12] == ['--kinds', 'sha1-files', '--filter', '', '--timings', '--json']
+    assert args[6:14] == ['--kinds', 'sha1-files', '--filter', '', '--part', '0', '--timings', '--json']
     if os.environ['STATE'] != 'empty':
         check = dict(exit=0, stdout='', stderr='')
         row = dict(kind='sha1-files', scenario='case', result=os.environ['STATE'], steps=1,

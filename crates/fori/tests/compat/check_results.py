@@ -1,6 +1,5 @@
 """Verify a completed fori-ci/check job and optionally its independent Git control."""
 import argparse
-import os
 from pathlib import Path
 import re
 from zipfile import BadZipFile
@@ -79,6 +78,25 @@ def evidence(jobs, manifest, name, owner, required):
             or any(j['head_branch'] != source['head_branch'] for j in jobs)):
         raise ValueError(f'{name}: wrong artifact run, branch or head')
     return job, artifact
+
+
+def check_parts(directory, jobs, manifest, name, owner, kind, rows, *, successful):
+    offset = 0
+    for part in (1, 2):
+        shard = f'{name}-part-{part}'
+        job, artifact = evidence(jobs, manifest, shard, f'{owner} part {part}', [
+            'Refuse compatibility-format writers before touching state or stdin',
+            f"Run bash crates/fori/ci/compare.sh run '{kind}'"])
+        if successful and job['conclusion'] != 'success':
+            raise ValueError(f'{shard}: failed part despite successful join')
+        with zip_evidence(shard, {shard: directory / (shard + '.zip')}, artifact) as (_, stream):
+            batch = results.load_zip(stream)
+        if (not isinstance(batch, list) or not batch or any(row.get('part') != part for row in batch)
+                or rows[offset:offset + len(batch)] != batch):
+            raise ValueError(f'{shard}: joined report differs from part')
+        offset += len(batch)
+    if offset != len(rows):
+        raise ValueError(f'{name}: extra joined rows')
 
 
 def hg_dates(rows, require_match, *, self_test=False):
@@ -397,15 +415,18 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                require_child_push=False, require_flush_exits=False, require_group_push=False, require_lease_exits=False,
                require_includes=False, require_publication=None, require_atomic=False, require_destinations=False):
     name, owner, phases = assignment(platform, kind)
+    split = platform == 'ubuntu-24.04-arm' and kind and any(j['name'].startswith(owner + ' part ') for j in jobs)
+    if split:
+        phases = ['Download comparison part 1', 'Download comparison part 2', 'Join native comparison parts']
     job, artifact = evidence(jobs, manifest, name, owner, phases)
     rows = None
     with zip_evidence(name, {name: directory / (name + '.zip')}, artifact) as (_, stream):
-        if type(artifact['size_in_bytes']) is not int or os.fstat(stream.fileno()).st_size != artifact['size_in_bytes']:
-            raise ValueError(f'{name}: wrong ZIP size')
         print(f"run={directory.name} head={job['head_sha']} job={job['id']} artifact={artifact['id']} "
               f"{name} job conclusion={job['conclusion']}")
         if kind:
             rows = results.load_zip(stream)
+            if split:
+                check_parts(directory, jobs, manifest, name, owner, kind, rows, successful=job['conclusion'] == 'success')
             if results.review(rows, kind, self_test=platform == 'self'):
                 for row in rows:
                     if row['result'] in ('failed', 'different'):

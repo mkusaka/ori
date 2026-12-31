@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import zipfile
 
-from run import cases, files_only_gap, KINDS, PROGRESS_ERROR, PROGRESS_STEPS
+from run import cases, comparison_part, files_only_gap, KINDS, PROGRESS_ERROR, PROGRESS_STEPS
 from tables import geometric_weight
 
 
@@ -69,14 +69,28 @@ def parent_summary(row):
             latest = end
 
 
-def review(rows, kind, pattern='', *, self_test=False):
-    pending = {name for name in cases if re.search(pattern, name)}
+def join(paths):
+    rows = []
+    for part, path in enumerate(paths, 1):
+        batch = load(path)
+        if not isinstance(batch, list) or not batch or any(row.get('part') != part for row in batch):
+            raise ValueError(f'expected comparison part {part}')
+        rows.extend(batch)
+    return rows
+
+
+def review(rows, kind, pattern='', *, self_test=False, part=0):
+    pending = {name for name in cases if re.search(pattern, name)
+               and (not part or comparison_part(kind, name) == part)}
     if not pending or not isinstance(rows, list):
         raise ValueError('expected a nonempty scenario selection and a result list')
     counts = Counter()
     steps = 0
+    split = part or any('part' in row for row in rows)
     for row in rows:
         name = row['scenario']
+        if split and (type(row.get('part')) is not int or row['part'] != comparison_part(kind, name)):
+            raise ValueError(f'{name}: wrong comparison part')
         if row['kind'] != kind or name not in pending:
             raise ValueError(f'{name}: wrong kind, duplicate or unplanned scenario')
         pending.remove(name)
@@ -91,6 +105,8 @@ def review(rows, kind, pattern='', *, self_test=False):
         counts[result] += 1
         if result in ('failed', 'different'):
             continue  # A failed fixture may not have reached both checks.
+        if split and name == 'names.config-edits' and n != (4000 if kind == 'sha1-files' else 8):
+            raise ValueError('wrong configuration stress count')
         if result == 'not exercised':
             if not files_only_gap(kind, name):
                 raise ValueError(f'{name}: unexpected empty scenario')
@@ -119,7 +135,8 @@ def review(rows, kind, pattern='', *, self_test=False):
             raise ValueError(f'{name}: fsck findings differ')
     if pending:
         raise ValueError(f'{len(pending)} missing scenarios; first: {min(pending)}')
-    print(f'### {kind}: {len(rows)} scenarios, {steps} paired commands')
+    label = f'{kind} part {part}/2 (partial)' if part else kind
+    print(f'### {label}: {len(rows)} scenarios, {steps} paired commands')
     print(dict(counts))
     if kind.endswith('-reftable'):
         for row in rows:
@@ -144,6 +161,12 @@ def pool_span(durations, workers):
 
 def timings(rows):
     # Called after review has checked the exact registry selection and verdicts.
+    if {row.get('part') for row in rows} == {1, 2}:
+        # Each runner has its own clock origin and worker pool.
+        for part in (1, 2):
+            print(f'Part {part} timings:')
+            timings([row for row in rows if row['part'] == part])
+        return
     intervals = []
     costs = {}
     workers = None
@@ -192,10 +215,19 @@ if __name__ == '__main__':
     parser.add_argument('kind', choices=KINDS)
     parser.add_argument('--filter', default='')
     parser.add_argument('--self-test', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--part', type=int, choices=(0, 1, 2), default=0)
+    mode.add_argument('--join', nargs=2, type=Path, help='check both native parts and write the complete panel')
     parser.add_argument('--timings', action='store_true', help='require and summarize scenario worker intervals')
     args = parser.parse_args()
-    rows = load(args.path)
-    status = review(rows, args.kind, args.filter, self_test=args.self_test)
+    if (args.part or args.join) and (args.filter or args.self_test or not args.timings):
+        parser.error('parts require an unfiltered timed native panel')
+    rows = join(args.join) if args.join else load(args.path)
+    status = review(rows, args.kind, args.filter, self_test=args.self_test, part=args.part)
     if args.timings:
         timings(rows)
+    if args.join:
+        # Publish a complete red comparison for diagnosis, never a partial inventory.
+        with args.path.open('x') as report:
+            json.dump(rows, report)
     raise SystemExit(status)

@@ -84,6 +84,8 @@ The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet
 
 ## Command safety checks
 
+At [`868d9299`](https://github.com/mkusaka/ori/actions/runs/52882300307), the [Linux ARM SHA-1 files job](https://github.com/mkusaka/ori/actions/runs/52882300307/job/163723246246) reached the 60-minute limit without a native report. Each of the other three native formats had one difference among 9,068 scenarios: `tools.web-unavailable` step 2 returned 126 in Git and 1 in fori. Their eight worker slots were occupied for more than 99.9% of the measured pool intervals (3,143–3,196 seconds). This measures scheduled work, not CPU use.
+
 The four [Linux ARM Git self-comparisons at `868d9299`](https://github.com/mkusaka/ori/actions/runs/52882300307) each reported 9,068 scenarios without a failed or different row. Each reftable run left two scenarios unexercised. After the rename fixture change, both steps of `ordinary.advice-color-default-config` matched in all four formats, with clean integrity checks. This confirms the Git control, not native parity.
 
 The [Linux ARM overlap job at `868d9299`](https://github.com/mkusaka/ori/actions/runs/52882300307/job/163723425648) verified 45 checkpoint logs, including 387 writer pairs, 248 path checkpoints, 113 transport interruptions, 1,360 reference orders and 48 later push lease checks. The filesystem distinguished the case variants, so five folding checks did not run. The separate damage campaign recorded 344 exit-class differences across 12,918 commands on 2,153 repositories: 284 Git-only successes and 60 native-only successes.

@@ -3,12 +3,14 @@ import argparse
 from collections import Counter
 from pathlib import Path
 import re
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 
 from durability_results import TOTAL as DURABILITY_ROWS
 from io_assignments import inputs, zip_evidence
+from io_delta import member
 from mixed_jobs import KINDS, SYSTEMS, io_jobs, mac_io_pairs
 from replay_io import receipts
+from retirement_results import review as review_retirements
 
 
 # Explicit retirement lines (files, reftable). Merge cleanup has its own markers.
@@ -49,7 +51,33 @@ def schedule(platform):
     return plan
 
 
-def audit(directory, platform, expected_head):
+def writer_evidence(stream, row):
+    """Reconcile ordinary sites and retirement labels on the verified open file."""
+    valid = True
+    verified = 0
+    with ZipFile(stream) as archive:
+        for group in row['writers'].splitlines():
+            kind, *writers = group.split()
+            try:
+                results = review_retirements(member(archive, kind + '.log'), kind, platform=row['os'],
+                                             require_targets=True, require_migration=True)
+            except ValueError as error:
+                print(f'  {kind} invalid writer evidence: {str(error)[:256]}')
+                valid = False
+                continue
+            for writer in writers:
+                if writer not in RETIREMENTS:
+                    continue
+                result = results.get(writer, 'missing retirement baseline')
+                if isinstance(result, int):
+                    verified += 1
+                else:
+                    print(f'  {kind} {writer}: {result}')
+                    valid = False
+    return valid, verified
+
+
+def audit(directory, platform, expected_head, *, require_writer_evidence=False):
     run, attempt, head, owners, artifacts, files = inputs(directory)
     if head != expected_head or not re.fullmatch('[0-9a-f]{40}', head):
         raise ValueError('wrong or abbreviated checkout')
@@ -66,6 +94,7 @@ def audit(directory, platform, expected_head):
     print(f'run={run} attempt={attempt} head={head} platform={platform}')
     totals = Counter()
     archived = successful = covered = assigned_rows = 0
+    reconciled = exact = 0
     for name, (row, owner, selections) in plan.items():
         job, phases = owners.get(name, ({}, None))
         if job and job['name'] != owner:
@@ -89,14 +118,21 @@ def audit(directory, platform, expected_head):
                 raise ValueError(f'{name}: unassigned retirement markers {sorted(unexpected)}')
             totals.update(counts)
             archived += 1
+            valid = True
+            if require_writer_evidence:
+                valid, verified = writer_evidence(stream, row)
+                if counts['baseline_failures']:
+                    print(f"  failed writer baselines={counts['baseline_failures']}")
+                    valid = False
+                exact += verified
+                reconciled += valid
             if (not errors and type(job.get('runner_id')) is int and job['runner_id'] > 0
                     and job['status'] == 'completed' and publish == 'success'):
                 # A failed writer can publish a complete, independently verified durability log.
-                if state == trial == 'success':
+                if state == trial == 'success' or (state == 'failure' and trial in ('success', 'failure')):
+                    assigned_rows += counts['durability']
+                if valid and state == trial == 'success':
                     successful += 1
-                    assigned_rows += counts['durability']
-                elif state == 'failure' and trial in ('success', 'failure'):
-                    assigned_rows += counts['durability']
         for kind, writer in selections:
             verified = markers[kind, writer, 'verified']
             failed = markers[kind, writer, 'FAIL']
@@ -112,7 +148,10 @@ def audit(directory, platform, expected_head):
           f"writers={totals['writers']} trials={totals['passed']}/{totals['planned']} "
           f"failures={totals['failures']} retirement-markers={covered}/{required} classified={totals['classified']}")
     print(f"durability={totals['durability']}/{DURABILITY_ROWS} assigned={assigned_rows}/{DURABILITY_ROWS}")
-    return int(assigned_rows != DURABILITY_ROWS or successful != len(plan) or covered != required or bool(totals['failures'])
+    if require_writer_evidence:
+        print(f'writer-evidence={reconciled}/{len(plan)} ordered-retirements={exact}/{required}')
+    return int((require_writer_evidence and exact != required) or assigned_rows != DURABILITY_ROWS
+               or successful != len(plan) or covered != required or bool(totals['failures'])
                or totals['passed'] != totals['planned'])
 
 
@@ -121,8 +160,11 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('platform', choices=SYSTEMS)
     parser.add_argument('head', help='full expected commit for this writer plan')
+    parser.add_argument('--require-writer-evidence', action='store_true',
+                        help='verify ordered site targets, retirement labels and migration reservations')
     args = parser.parse_args()
     try:
-        raise SystemExit(audit(args.directory, args.platform, args.head))
+        raise SystemExit(audit(args.directory, args.platform, args.head,
+                               require_writer_evidence=args.require_writer_evidence))
     except (BadZipFile, KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))

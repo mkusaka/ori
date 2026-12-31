@@ -20,6 +20,58 @@ def sample(name, start, duration):
                 timing=dict(start_ns=start * SECOND, elapsed_ns=duration * SECOND, workers=2))
 
 
+class Parts(unittest.TestCase):
+    def test_partition_is_stable_and_keeps_the_two_long_campaigns_apart(self):
+        for kind in run.KINDS:
+            self.assertEqual(run.comparison_part(kind, 'patches.algorithms'), 1)
+            self.assertEqual(run.comparison_part(kind, 'names.config-edits'), 2)
+            parts = [{n for n in run.cases if run.comparison_part(kind, n) == p} for p in (1, 2)]
+            self.assertFalse(parts[0] & parts[1])
+            self.assertEqual(parts[0] | parts[1], set(run.cases))
+
+    def test_workers_run_each_selected_name_once_and_start_long_campaigns_first(self):
+        names = ['first', 'cat-file.tree', 'patches.algorithms', 'names.config-edits']
+        seen = []
+        with TemporaryDirectory() as tmp, patch.object(run, 'cases', dict.fromkeys(names)), \
+                patch.object(run, 'compare', return_value=('equal', '')), redirect_stdout(StringIO()):
+            for part, first in enumerate(names[2:], 1):
+                report = Path(tmp) / f'{part}.json'
+                args = ['run.py', '--upstream', sys.executable, '--fori', sys.executable, '--jobs', '1',
+                        '--kinds', 'sha1-files', '--json', str(report), '--timings', '--part', str(part)]
+                with patch.object(sys, 'argv', args):
+                    self.assertEqual(run.main(), 0)
+                rows = json.loads(report.read_bytes())
+                self.assertEqual(rows[0]['scenario'], first)
+                self.assertEqual({row['part'] for row in rows}, {part})
+                seen.extend(row['scenario'] for row in rows)
+        self.assertCountEqual(seen, names)
+
+    def test_join_rejects_partial_duplicate_swapped_and_shortened_panels(self):
+        kind = 'sha1-files'
+        names = ['patches.algorithms', 'names.config-edits']
+        check = dict(exit=0, stdout='', stderr='')
+        rows = [sample(name, 0, 10) | dict(part=i, steps=4000 if i == 2 else 128,
+                                           fsck=dict(upstream=check, candidate=check))
+                for i, name in enumerate(names, 1)]
+        with TemporaryDirectory() as tmp, patch.object(results, 'cases', names), redirect_stdout(StringIO()):
+            paths = [Path(tmp)/f'{i}.json' for i in (1, 2)]
+            for i, path in enumerate(paths):
+                path.write_text(json.dumps([rows[i]]))
+                self.assertEqual(results.review([rows[i]], kind, part=i+1), 0)
+                with self.assertRaisesRegex(ValueError, 'missing scenarios'):
+                    results.review([rows[i]], kind)
+            self.assertEqual(results.review(results.join(paths), kind), 0)
+            for bad in (paths[::-1], paths[:1] * 2):
+                with self.assertRaisesRegex(ValueError, 'expected comparison part'):
+                    results.join(bad)
+            for bad in (rows + rows[:1], [rows[0], rows[1] | dict(part=1)],
+                        [rows[0] | dict(part=True), rows[1]], [rows[0], rows[1] | dict(steps=8)],
+                        [rows[0], rows[1] | dict(kind='sha256-files')]):
+                with self.assertRaises(ValueError):
+                    results.review(bad, kind)
+            self.assertEqual(results.review([rows[0] | dict(result='different'), rows[1]], kind), 1)
+
+
 class PoolReplay(unittest.TestCase):
     def setUp(self):
         self.rows = [sample('first', 0, 2), sample('second', 0, 2), sample('long', 2, 5)]

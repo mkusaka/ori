@@ -210,6 +210,29 @@ a matching report cannot clear an earlier failure, even if the upload was
 successful. Cancellation, runner loss and a job timeout may prevent publication.
 Keep upstream self-comparisons separate; those do not depend on native clients.
 
+### Join native Linux ARM comparisons
+
+Each format runs in two jobs on the same machine type. The single ARM
+sample when x64 is primary also splits. Git controls, macOS and native x64
+keep their existing inventories. The first part starts `patches.algorithms`;
+the second starts `names.config-edits`. This keeps the two longest SHA-1
+files campaigns apart. That format assigns the other names evenly by a
+stable checksum. The others give the first part 48 of 100 buckets because
+their configuration test runs one seed rather than 500.
+
+A part is not a format verdict. The join downloads both `-part-1` and
+`-part-2` artifacts for the format. To repeat it with the tested checkout:
+
+```sh
+python3 -B crates/fori/tests/compat/results.py run.json sha1-files --timings \
+  --join part-1/run.json part-2/run.json
+```
+
+Use a new output path. A missing, repeated or misplaced scenario prevents
+publication. A complete comparison with differences publishes diagnostics
+and fails. The joined artifact keeps the original format name. Check each
+part's clock separately; start times on different runners cannot be compared.
+
 ### Diagnose long comparison steps
 
 `compare.sh run` records the worker pool in the existing `run.json` for
@@ -233,7 +256,7 @@ Older archives still support ordinary review but not timing replay.
   with empty slots and use fixed observed durations, ignoring idle gaps and
   changes in contention. The lower bound is the larger of the longest task
   and total work divided by available slots. These are estimates, not a
-  second measurement. No change to scenario order is made.
+  second measurement. The replay does not change scenario order.
 - Check the slowest rows for early failures or refusals before planning
   work. Keep the extended Linux configuration-edit trial separate from its
   ordinary counterpart. A command count excludes setup and strict checks;

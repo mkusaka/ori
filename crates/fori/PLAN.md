@@ -24,6 +24,8 @@ Check `--require-lease-exits` against both assigned comparisons in each format. 
 
 Verify recursive push signing and capability exits in all four formats with `--require-child-push`. Check Linux overlap separately for eight signing receipts and 24 failed previews. A parent hook repairing the receiver must not authorize a send in the same invocation.
 
+Check both native Linux ARM parts and their joined totals per format. Require every registered scenario exactly once, including 4,000 configuration steps on SHA-1 files. Measure the two worker pools separately before adjusting the split.
+
 Check the [five diff usage scenarios](tests/compat/README.md#verify-a-saved-branch-check) against Git itself and the native client in all formats. Require all 58 exit-129 diagnostics to match byte for byte, including the short option errors. For Linux ARM archives, use `ubuntu-24.04-arm all --against-self --require-diff-usage` to check all eight assignments. A failed Git control leaves that format unverified even if the native job passed. Verify malformed Hg dates separately on native GNU Linux; Git self-comparisons cannot establish unchanged candidate state.
 
 Compare new interruption runs by exact action key with [the inverse-tree checks at `6caa20f1`](https://github.com/mkusaka/ori/actions/runs/52748669921). Require separate ambiguous replay refusals and check that an unrelated edit with the same attribution cannot advance a revert. Track the 162 lost `revert --continue` successes separately from matching refusals. Verify the earlier reset and repeated manual resolution controls in each native detach trial. Keep the four `done.lock` write errors (18 with files, 19 with reftable) separate: retaining the original total does not prove that a retry cannot skip a pick.
@@ -47,6 +49,8 @@ Reconcile the [damage campaign](tests/compat/README.md#check-damaged-repositorie
 Check path writers against each live baseline. A contiguous prefix of checkpoints is not enough: removing the last stop must invalidate the archive. Require both stash reservation failures and the individual peer outcomes before crediting the path checks.
 
 For commands that consume standard input before writing a named file, hold the pipe open after the first read. Edit, replace or create the destination before EOF and check that the peer's bytes survive. Test both option orders and implicit standard input.
+
+Verify the assigned archives with `io_platform.py --require-writer-evidence` on revisions with the migration reservation. Compare each recorded target with its ordered site receipts and check all 36 retirement selections. Track incomplete shards separately from failed trials.
 
 Check all six durability partitions on each platform. Require the exact policy and method sequence, not just a nonempty log. Recheck the [failed commit trace](https://github.com/mkusaka/ori/actions/runs/52869671843/job/163682160855): the native client must finish and install the message draft after the index and before the commit object. Keep Git's publication sequence separate. Inspect the live trace on a mismatch: a flush must follow the final write and precede publication. Keep these results separate from interrupted writes and failed retries.
 
