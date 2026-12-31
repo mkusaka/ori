@@ -389,7 +389,7 @@ mod tests {
             ("seven minutes eight seconds nine hours", 32828),
         ] {
             assert_eq!(date(raw.as_bytes(), now, None)?, now - age);
-            assert_eq!(prune::fixed_age(raw.as_bytes(), None)?, age);
+            assert_eq!(prune::fixed_age(raw.as_bytes(), None, false)?, age);
             assert!(prune::expiry(raw.as_bytes()).is_err());
             assert!(prune::cutoff(raw.as_bytes()).is_err());
         }
@@ -419,10 +419,58 @@ mod tests {
     }
 
     #[test]
+    fn compound_clocks_reject_competing_calendar_fields() -> Result<()> {
+        use crate::prune;
+        for (prefix, seconds) in [
+            ("1 day 1 hour", 90_000),
+            ("one.week.2.days.ago", 777_600),
+            ("one week 2 days 3 hours", 788_400),
+            ("one second two minutes THREE hours last day", 97_321),
+        ] {
+            assert_eq!(prune::fixed_age(prefix.as_bytes(), None, true)?, seconds);
+            let raw = format!("{prefix} 3:08:20 pm");
+            assert!(prune::expiry(raw.as_bytes()).is_err());
+            assert!(prune::cutoff(raw.as_bytes()).is_err());
+        }
+        for raw in [
+            "1 day 2 hours 03 minutes 15:08:20",
+            "2020 seconds 1 hour 2 minutes 12:00",
+            "1.day.2.hours.3.minutes.ago.noon",
+            "0 hours one minute midnight",
+            "1 day 0 hours noon",
+            "1 week 100000 seconds noon",
+            "20250615 seconds 1 day 12:00",
+            "1 day 0002 hours noon",
+            "1 day ago 1 hour noon",
+            "1 day 2 months noon",
+            "1 day 2 hours 1pm 2pm",
+            "1 day 2 hours 12:00 UTC",
+            "15:08:20 1 day 2 hours 03 minutes",
+            "noon 1 hour ago 1 day",
+            "3 PM last month",
+            "12:00 0 hours",
+            "12:00 1 day noon",
+        ] {
+            let now = || panic!("sampled clock before rejecting {raw}");
+            assert!(prune::collection_cutoff_at(raw.as_bytes(), now).is_err(), "{raw}");
+        }
+        assert!(date(b"one hour two minutes noon", 3719, None).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn calendar_clocks_stay_in_collection_grammar() {
         use crate::prune;
         // Do not broaden the shared index and worktree cleanup parsers.
-        for raw in ["last Friday noon", "1.month.ago.00:01", "two years 3 PM", "1.week.AGO.tea"] {
+        for raw in [
+            "last Friday noon",
+            "1.month.ago.00:01",
+            "two years 3 PM",
+            "1.week.AGO.tea",
+            "noon one day",
+            "3 PM last week 1 hour",
+            "11:59:59 1.day.ago",
+        ] {
             assert!(prune::expiry(raw.as_bytes()).is_err(), "{raw}");
             assert!(prune::cutoff(raw.as_bytes()).is_err(), "{raw}");
         }

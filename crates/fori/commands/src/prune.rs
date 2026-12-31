@@ -433,7 +433,7 @@ pub(super) fn relative_now() -> Result<u64> {
 
 // Git tries an absolute date before approxidate. A compact clock can combine
 // with a compact date or with three separate calendar fields across units.
-pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
+pub(super) fn fixed_age(raw: &[u8], option: Option<&str>, with_clock: bool) -> Result<u64> {
     if raw.eq_ignore_ascii_case(b"yesterday") {
         return Ok(86400);
     }
@@ -443,6 +443,7 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
     let mut fields = 0usize;
     let mut clock = false;
     let mut calendar = false;
+    let mut numbers = 0;
     while let Some(word) = words.next() {
         if word.eq_ignore_ascii_case(b"ago") {
             if words.next().is_some() {
@@ -463,6 +464,14 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
             )));
         }
         let n = age_quantity(word)?;
+        // With a trailing clock Git can parse three numeric quantities as
+        // day, month and year, ignoring the intervening unit names.
+        if with_clock {
+            numbers += usize::from(word[0].is_ascii_digit());
+            if n == 0 || word.len() > 5 || numbers > 2 {
+                return Err(unsupported());
+            }
+        }
         let scale = words.next().and_then(scale).ok_or_else(unsupported)?;
         age = age.checked_add(n * scale).ok_or_else(unsupported)?;
         fields += 1;
@@ -548,20 +557,34 @@ fn wall_clock(raw: &[u8], bare: bool) -> Option<Calendar> {
     Some(Calendar::Clock { time: Time::new(hour, minute, second, 0).ok()?, recent: false })
 }
 
-fn age_clock(raw: &[u8]) -> Option<jiff::civil::Time> {
-    let mut fields = raw.splitn(3, age_separator);
-    let amount = fields.next()?;
-    // Six or eight digits can be an absolute clock or date.
-    if amount.is_empty() || amount.len() > 5 || fields.next()?.is_empty() {
+fn age_clock(raw: &[u8]) -> Option<(&[u8], jiff::civil::Time)> {
+    // A separated AM/PM belongs to the clock, not to the age.
+    let mut split = raw.iter().rposition(age_separator)?;
+    let suffix = &raw[split + 1..];
+    if suffix.eq_ignore_ascii_case(b"am") || suffix.eq_ignore_ascii_case(b"pm") {
+        split = raw[..split].iter().rposition(age_separator)?;
+    }
+    let Calendar::Clock { time, .. } = wall_clock(&raw[split + 1..], false)? else { return None };
+    let age = &raw[..split];
+    if age.split(age_separator).any(|field| field.is_empty()) {
         return None;
     }
-    let tail = fields.next()?;
-    let tail = match tail.split_at_checked(4) {
-        Some((prefix, rest)) if prefix[..3].eq_ignore_ascii_case(b"ago") && age_separator(&prefix[3]) => rest,
-        _ => tail,
-    };
-    let Calendar::Clock { time, .. } = wall_clock(tail, false)? else { return None };
-    Some(time)
+    Some((age, time))
+}
+
+fn clock_age(raw: &[u8]) -> Option<(Calendar, &[u8])> {
+    // Require a space here: a dot after a clock can introduce fractional seconds.
+    let mut split = raw.iter().position(|&c| c == b' ')?;
+    let rest = &raw[split + 1..];
+    if rest.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(b"am ") || s.eq_ignore_ascii_case(b"pm ")) {
+        split += 3;
+    }
+    let clock = wall_clock(&raw[..split], false)?;
+    let duration = &raw[split + 1..];
+    if duration.split(age_separator).any(|field| field.is_empty()) || duration.eq_ignore_ascii_case(b"yesterday") {
+        return None;
+    }
+    Some((clock, duration))
 }
 
 fn weekday(unit: &[u8]) -> Option<i8> {
@@ -640,23 +663,27 @@ pub(super) fn relative_cutoff(
     let mut words = age_words(raw);
     let amount = words.next().unwrap_or_default();
     let unit = words.next().unwrap_or_default();
-    let time = age_clock(raw);
-    let seconds = scale(unit);
-    if let (Some(seconds), Some(time)) = (seconds, time) {
-        let age = age_quantity(amount)? * seconds;
-        let anchor =
-            now()?.checked_sub(age).filter(|_| age != 0).ok_or_else(|| Error::unsupported("relative expiry clock"))?;
-        return calendar_cutoff(anchor, Calendar::Clock { time, recent: false }).map(Some);
-    }
-    if raw.eq_ignore_ascii_case(b"yesterday") || seconds.is_some() {
-        let age = fixed_age(raw, option)?;
-        return now()?.checked_sub(age).map(Some).ok_or_else(|| Error::unsupported("relative expiry date"));
+    if raw.eq_ignore_ascii_case(b"yesterday") || scale(unit).is_some() {
+        let (duration, time) = age_clock(raw).unzip();
+        let age = fixed_age(duration.unwrap_or(raw), option, time.is_some())?;
+        let anchor = now()?.checked_sub(age).ok_or_else(|| Error::unsupported("relative expiry date"))?;
+        return match time {
+            Some(time) => calendar_cutoff(anchor, Calendar::Clock { time, recent: false }).map(Some),
+            None => Ok(Some(anchor)),
+        };
     }
     if let Some(date) = date_only(raw)? {
         return calendar_cutoff(now()?, date).map(Some);
     }
     if let Some(clock) = wall_clock(raw, true) {
         return calendar_cutoff(now()?, clock).map(Some);
+    }
+    if let Some((clock, duration)) = clock_age(raw) {
+        // Git resolves a leading clock on the reference day before it
+        // subtracts elapsed seconds, even when noon or tea is still ahead.
+        let age = fixed_age(duration, option, true)?;
+        let anchor = calendar_cutoff(now()?, clock)?;
+        return anchor.checked_sub(age).map(Some).ok_or_else(|| Error::unsupported("relative expiry date"));
     }
     if (amount.eq_ignore_ascii_case(b"today") || amount.eq_ignore_ascii_case(b"yesterday"))
         && let Some(rest) = raw.strip_prefix(amount).and_then(|tail| tail.strip_prefix(b" "))
@@ -677,11 +704,12 @@ pub(super) fn relative_cutoff(
         return Ok(None);
     }
     let count = age_quantity(amount)?;
-    if time.is_some() {
-        if count == 0 {
-            return Err(Error::unsupported("zero calendar age with clock"));
-        }
-    } else if words.next().is_some_and(|word| !word.eq_ignore_ascii_case(b"ago")) || words.next().is_some() {
+    let (duration, time) = age_clock(raw).unzip();
+    if time.is_some() && (count == 0 || amount.len() > 5) {
+        return Err(Error::unsupported("calendar age with clock"));
+    }
+    let mut tail = age_words(duration.unwrap_or(raw)).skip(2);
+    if tail.next().is_some_and(|word| !word.eq_ignore_ascii_case(b"ago")) || tail.next().is_some() {
         return Err(Error::unsupported("compound calendar expiry"));
     }
     if let Some(day) = day {
