@@ -184,6 +184,7 @@ pub(super) fn plan<H: HashKind>(
         }
     }
     let mut requests = Vec::new();
+    let gitdirs = mapping::Gitdirs::new(&ctx.repo)?;
     let mut register = false;
     let mut populated = Vec::new();
     let mut incoming = std::collections::BTreeMap::new();
@@ -221,8 +222,11 @@ pub(super) fn plan<H: HashKind>(
                 )?,
                 None => return Err(Error::unsupported("nested submodule registration")),
             };
+            if registering && ctx.repo.layout.submodule_paths {
+                return Err(Error::unsupported("nested submodule registration with configured gitdirs"));
+            }
             register |= registering;
-            requests.push((path, module.name, source, *pin));
+            requests.push((path, module.name, gitdirs.existing(module.name)?, source, *pin));
             continue;
         };
         if changed || registering {
@@ -309,8 +313,16 @@ pub(super) fn plan<H: HashKind>(
     if !requests.is_empty() && !populated.is_empty() {
         return Err(Error::unsupported("mixed nested checkout order"));
     }
-    let requests =
-        requests.iter().map(|&(path, name, ref source, target)| Request { path, name, source, target }).collect();
+    let requests = requests
+        .iter()
+        .map(|&(path, name, ref storage, ref source, target)| Request {
+            path,
+            name,
+            storage: storage.clone(),
+            source,
+            target,
+        })
+        .collect();
     let mut fresh =
         Fresh::batch(ctx, requests, true, options.no_fetch, 1, None, (!options.ignore_shallow).then_some(&cfg))?;
     options.bind_pools(ctx, &mut fresh)?;

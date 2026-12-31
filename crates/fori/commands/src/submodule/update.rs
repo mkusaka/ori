@@ -801,9 +801,11 @@ impl<H: HashKind> Initial<H> {
         mut guard: super::InitGuard<'_>,
     ) -> Result<bool> {
         let mut listing = opts.listing();
-        if self.register && !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0, Some(&mut guard))?
-        {
-            return Ok(false);
+        if self.register {
+            if !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0, Some(&mut guard))? {
+                return Ok(false);
+            }
+            super::reload(ctx)?;
         }
         let top = ctx.cwd.clone();
         Fresh::install_all(self.clones, ctx, &mut listing, &top, opts.clone, &opts.references, &guard)?;
@@ -837,6 +839,7 @@ impl<H: HashKind> Plan<H> {
         let cfg = mapping::load(ctx, &image)?;
         let modules = mapping::by_path(&cfg)?;
         let mut selection = Selection::new(ctx, paths)?;
+        let mut gitdirs = mapping::Gitdirs::new(&ctx.repo)?;
         let mut pending = Vec::new();
         let mut missing_refs = Vec::new();
         let mut last_conflict = None;
@@ -871,20 +874,25 @@ impl<H: HashKind> Plan<H> {
             let mut active = selection.active(ctx, module.name, entry.path)?;
             let known = config.get(&format!("{key}.url"));
             let update = config.get(&format!("{key}.update"));
-            if self.opts.init
-                && (active || !paths.is_empty() || selection.active_paths.is_none())
+            // Plan gitdirs in the order in which init will record them.
+            let planned = (self.opts.init && (active || !paths.is_empty() || selection.active_paths.is_none()))
+                .then(|| gitdirs.plan(module.name))
+                .transpose()?;
+            if let Some(gitdir) = &planned
                 && config.get("submodule.alternatelocation").is_some()
                 && foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_none()
-                && !mapping::directory(&mapping::directory(&ctx.repo.layout.git_dir, b"modules")?, module.name)?
+                && !mapping::directory(&mapping::directory(&ctx.repo.layout.git_dir, b"modules")?, &gitdir.storage)?
                     .exists()
                 && let Some(reference) = crate::clone::modules::missing_reference(&ctx.repo, module.name)?
             {
                 missing_refs.push((name, entry.path.to_vec(), reference));
                 continue;
             }
-            if self.opts.init
-                && (!paths.is_empty() || selection.active_paths.is_none() || active)
-                && (!active || known.is_none() || (module.update.is_some() && update.is_none()))
+            if let Some(gitdir) = &planned
+                && (!active
+                    || known.is_none()
+                    || (module.update.is_some() && update.is_none())
+                    || gitdir.value.is_some())
             {
                 if depth > 1 {
                     return Err(Error::unsupported("nested submodule registration"));
@@ -956,7 +964,11 @@ impl<H: HashKind> Plan<H> {
                         super::url::resolve(ctx, module.url.ok_or_else(|| Error::invalid("missing submodule URL"))?)?
                     }
                 };
-                pending.push((entry.path, module.name, source, entry.id));
+                let storage = match planned {
+                    Some(gitdir) => gitdir.storage,
+                    None => gitdirs.existing(module.name)?,
+                };
+                pending.push((entry.path, module.name, storage, source, entry.id));
                 continue;
             }
             let repo = Repository::discover_child(&dir, &ctx.overrides)?;
@@ -1130,7 +1142,13 @@ impl<H: HashKind> Plan<H> {
             let width = if limit == 0 { std::thread::available_parallelism().map_or(1, usize::from) } else { limit };
             let requests = pending
                 .iter()
-                .map(|&(path, name, ref source, target)| Request { path, name, source, target })
+                .map(|&(path, name, ref storage, ref source, target)| Request {
+                    path,
+                    name,
+                    storage: storage.clone(),
+                    source,
+                    target,
+                })
                 .collect();
             if self.opts.clone.depth.is_some() && !self.changes.is_empty() {
                 return Err(Error::unsupported("populated shallow submodule update"));

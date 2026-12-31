@@ -2,14 +2,14 @@
 //! update commands or feed its keys to the repository config loader.
 use crate::{Context, index_pack, stage::Snapshot};
 use fori_core::{Error, HashKind, ObjectKind, RepoPath, Result};
-use fori_repo::{Config, Scope, Source};
+use fori_repo::{Config, Repository, Scope, Source};
 use rustix::fs::{Mode, OFlags, open};
 use std::{
     collections::HashMap,
     ffi::OsStr,
     fs,
     io::Read,
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
 
@@ -150,68 +150,195 @@ pub(super) fn status_path(root: &Path, raw: &[u8]) -> Result<(PathBuf, bool)> {
     Ok((path, false))
 }
 
-// A configured directory is a hint, not authority to open another repository.
-pub(super) fn configured<H: HashKind>(ctx: &Context<'_>, name: &str) -> Result<PathBuf> {
-    use super::children::{Check, Child};
-    let root = ctx.root()?;
-    let layout = &ctx.repo.layout;
-    let config = &ctx.repo.config;
-    let invalid = || Error::invalid("unverified configured submodule gitdir");
-    if layout.git_dir != root.join(".git")
-        || layout.common_dir != layout.git_dir
-        || !config.boolean("extensions.submodulepathconfig", false)?
-    {
-        return Err(Error::unsupported("configured submodule storage layout"));
+// With the path extension, only `submodule.<name>.gitdir` locates a repository.
+// Follow it only to a flat directory in this superproject's own modules.
+fn configured(repo: &Repository, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    let layout = &repo.layout;
+    if layout.git_dir != layout.common_dir {
+        return Err(Error::unsupported("configured submodule gitdir in a linked worktree"));
     }
-    let key = format!("submodule.{name}.gitdir");
-    let raw = config.get(&key).ok_or_else(invalid)?;
-    let modules = directory(&layout.git_dir, b"modules")?;
-    let prefix = [modules.as_os_str().as_bytes(), b"/"].concat();
-    let leaf = raw
-        .strip_prefix(b".git/modules/")
-        .or_else(|| raw.strip_prefix(prefix.as_slice()))
-        .filter(|s| !s.contains(&b'/'))
-        .ok_or_else(invalid)?;
-    let admin = directory(&modules, leaf)?;
-    if config.all(&key).count() != 1
-        || config.entries().any(|(source, k, value)| {
-            if k == key.as_bytes() {
-                source.file.as_ref() != Some(&layout.git_dir.join("config"))
-            } else {
-                k.starts_with(b"submodule.")
-                    && k.ends_with(b".gitdir")
-                    && value.is_some_and(|v| {
-                        root.join(OsStr::from_bytes(v))
-                            .as_os_str()
-                            .as_bytes()
-                            .eq_ignore_ascii_case(admin.as_os_str().as_bytes())
-                    })
+    let name = std::str::from_utf8(name).map_err(|_| Error::unsupported("non-UTF-8 module name"))?;
+    let mut values = repo.config.all(&format!("submodule.{name}.gitdir"));
+    let Some(value) = values.next() else { return Ok(None) };
+    if values.next().is_some() {
+        return Err(Error::unsupported("multiple gitdirs for one submodule"));
+    }
+    let path = resolve(repo, value.ok_or_else(|| Error::invalid("missing submodule gitdir"))?);
+    let modules = layout.git_dir.join("modules");
+    let leaf = path
+        .strip_prefix(&modules)
+        .ok()
+        .filter(|leaf| leaf.components().count() == 1)
+        .ok_or_else(|| Error::unsupported("submodule gitdir outside the modules directory"))?;
+    directory(&modules, leaf.as_os_str().as_bytes())?;
+    Ok(Some(leaf.as_os_str().as_bytes().to_vec()))
+}
+
+// Git resolves a relative gitdir against the top of the worktree.
+fn resolve(repo: &Repository, value: &[u8]) -> PathBuf {
+    let base = repo.layout.worktree.as_deref().unwrap_or(&repo.layout.git_dir);
+    base.join(OsStr::from_bytes(value))
+}
+
+fn missing(name: &[u8]) -> Error {
+    let name = String::from_utf8_lossy(name);
+    Error::invalid(format!("the 'submodule.{name}.gitdir' config does not exist for module '{name}'"))
+}
+
+/// The directory of a module's repository, whether or not it exists.
+pub(crate) fn admin(repo: &Repository, name: &[u8]) -> Result<PathBuf> {
+    let storage = Gitdirs::new(repo)?.existing(name)?;
+    directory(&directory(&repo.layout.git_dir, b"modules")?, &storage)
+}
+
+/// Where the gitfile of a populated checkout must point. As in Git, a checkout
+/// from before the extension stays readable until its gitdir is recorded.
+pub(super) fn attached(repo: &Repository, name: &[u8]) -> Result<PathBuf> {
+    let storage = if repo.layout.submodule_paths { configured(repo, name)? } else { None };
+    directory(&directory(&repo.layout.git_dir, b"modules")?, storage.as_deref().unwrap_or(name))
+}
+
+pub(crate) struct Gitdir {
+    /// Relative to the modules directory: the module name without the extension.
+    pub storage: Vec<u8>,
+    /// The setting that registration still has to record.
+    pub value: Option<Vec<u8>>,
+}
+
+/// Git's choice of gitdirs for new modules (submodule--helper.c), including
+/// those planned by the same command. Two modules never share a directory.
+pub(crate) struct Gitdirs<'a> {
+    repo: &'a Repository,
+    fold: bool,
+    owners: HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    // Read only when a new module needs a directory.
+    present: Option<Vec<Vec<u8>>>,
+}
+
+impl<'a> Gitdirs<'a> {
+    pub(crate) fn new(repo: &'a Repository) -> Result<Self> {
+        let mut gitdirs = Self { repo, fold: false, owners: HashMap::new(), present: None };
+        if !repo.layout.submodule_paths {
+            return Ok(gitdirs);
+        }
+        gitdirs.fold = repo.config.boolean("core.ignorecase", false)?;
+        for (_, key, value) in repo.config.entries() {
+            if let Some(name) = key.strip_prefix(b"submodule.").and_then(|k| k.strip_suffix(b".gitdir"))
+                && let Some(value) = value
+            {
+                gitdirs.own(&resolve(repo, value), name);
             }
-        })
-    {
-        return Err(invalid());
+        }
+        Ok(gitdirs)
     }
-    let image = Snapshot::<H>::read(&layout.index_file)?;
-    let manifest = load_from(None, &image, || ctx.objects::<H>())?;
-    let (path, _) = by_path(&manifest)?.into_iter().find(|(_, m)| m.name == name.as_bytes()).ok_or_else(invalid)?;
-    if !image.index.cursor().get(path, 0)?.is_some_and(|e| e.mode == 0o160000) {
-        return Err(invalid());
+
+    // Other spellings of one directory must not hide that it is shared.
+    fn key(&self, path: &Path) -> Vec<u8> {
+        let mut plain = PathBuf::new();
+        for part in path.components() {
+            if part == std::path::Component::ParentDir {
+                plain.pop();
+            } else {
+                plain.push(part);
+            }
+        }
+        let raw = plain.into_os_string().into_vec();
+        if self.fold { raw.to_ascii_lowercase() } else { raw }
     }
-    let dir = directory(root, path)?;
-    if !dir.join(".git").symlink_metadata().is_ok_and(|m| m.is_file())
-        || fori_repo::Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&admin)
-        || !admin.join("config").symlink_metadata().is_ok_and(|m| m.is_file())
-        || ["commondir", "worktrees"]
-            .iter()
-            .any(|key| !admin.join(key).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
-    {
-        return Err(invalid());
+
+    fn own(&mut self, path: &Path, name: &[u8]) {
+        self.owners.entry(self.key(path)).or_default().push(name.to_vec());
     }
-    let child = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?;
-    if child.repo.layout.git_dir != admin || child.repo.config.all("core.worktree").count() != 1 {
-        return Err(invalid());
+
+    fn shared(&self, path: &Path, name: &[u8]) -> bool {
+        self.owners.get(&self.key(path)).is_some_and(|owners| owners.iter().any(|owner| owner != name))
     }
-    Ok(PathBuf::from(OsStr::from_bytes(raw)))
+
+    fn path(&self, storage: &[u8]) -> PathBuf {
+        self.repo.layout.git_dir.join("modules").join(OsStr::from_bytes(storage))
+    }
+
+    /// Fails for a module without a recorded gitdir, as Git does outside init and add.
+    pub(crate) fn existing(&self, name: &[u8]) -> Result<Vec<u8>> {
+        if !self.repo.layout.submodule_paths {
+            return Ok(name.to_vec());
+        }
+        let storage = configured(self.repo, name)?.ok_or_else(|| missing(name))?;
+        self.exclusive(&storage, name)?;
+        Ok(storage)
+    }
+
+    fn exclusive(&self, storage: &[u8], name: &[u8]) -> Result<()> {
+        if self.shared(&self.path(storage), name) {
+            return Err(Error::invalid(format!(
+                "refusing to use '{}' in another submodule's git dir",
+                self.path(storage).display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plan(&mut self, name: &[u8]) -> Result<Gitdir> {
+        let layout = &self.repo.layout;
+        if !layout.submodule_paths || configured(self.repo, name)?.is_some() {
+            return Ok(Gitdir { storage: self.existing(name)?, value: None });
+        }
+        if self.fold && self.present.is_none() {
+            self.present = Some(entries(&directory(&layout.git_dir, b"modules")?)?);
+        }
+        // Git picks another directory but then refuses to use it, too.
+        if self.present.iter().flatten().any(|entry| entry != name && entry.eq_ignore_ascii_case(name)) {
+            return Err(Error::invalid(format!(
+                "submodule name '{}' differs only in case from an existing git dir",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        let mut storage = initial_storage(name)?;
+        let path = self.path(&storage);
+        if storage == name && path.join("HEAD").symlink_metadata().is_ok() && self.shared(&path, name) {
+            storage = encode(name);
+        }
+        // Git records a directory twice if neither module has been cloned yet.
+        self.exclusive(&storage, name)?;
+        let path = directory(&layout.git_dir.join("modules"), &storage)?;
+        self.own(&path, name);
+        let embedded = layout.worktree.as_ref().is_some_and(|root| root.join(".git") == layout.git_dir);
+        let value = if embedded {
+            [b".git/modules/".as_slice(), &storage].concat()
+        } else {
+            path.as_os_str().as_bytes().to_vec()
+        };
+        Ok(Gitdir { storage, value: Some(value) })
+    }
+}
+
+fn entries(dir: &Path) -> Result<Vec<Vec<u8>>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(|e| Error::io("read", dir, e))?,
+    };
+    entries.map(|e| e.map(|e| e.file_name().into_vec()).map_err(|e| Error::io("read", dir, e))).collect()
+}
+
+fn encode(name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len());
+    for &byte in name {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(byte);
+        } else {
+            out.extend_from_slice(format!("%{byte:02x}").as_bytes());
+        }
+    }
+    out
+}
+
+/// The first choice of init, and the only one in a clone that does not exist yet.
+pub(super) fn initial_storage(name: &[u8]) -> Result<Vec<u8>> {
+    // Git looks for the last such component and would accept a nested directory.
+    if memchr::memmem::find(&[b"/", name].concat(), b"/modules/").is_some() {
+        return Err(Error::unsupported("submodule name containing a modules directory"));
+    }
+    Ok(if name.contains(&b'/') { encode(name) } else { name.to_vec() })
 }
 
 #[derive(Default)]

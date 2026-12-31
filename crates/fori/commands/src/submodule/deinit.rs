@@ -108,6 +108,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
             Request::Pair { key: b"core.worktree", value: None, matcher: Matcher::Any, all: true, append: false };
         let action = if foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_some() {
             use super::children::{Check, Child};
+            // A checkout from before the path extension needs its gitdir recorded first.
+            mapping::admin(&ctx.repo, module.name)?;
             let repo = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?.repo;
             let migration = if repo.layout.git_dir == dir.join(".git") {
                 if paths.len() != 1 || paths[0].as_bytes() != entry.path {
@@ -149,8 +151,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
             if dir.read_dir().map_err(|e| Error::io("inspect", &dir, e))?.next().is_some() {
                 return Err(Error::unsupported("deinit nonempty unpopulated directory"));
             }
-            let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
-            let admin = mapping::directory(&modules, module.name)?;
+            let admin = mapping::admin(&ctx.repo, module.name)?;
             let file = admin.join("config");
             if !file.try_exists().map_err(|e| Error::io("inspect", &file, e))? {
                 return Err(Error::unsupported("deinit missing submodule config"));

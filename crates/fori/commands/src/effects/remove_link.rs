@@ -212,7 +212,7 @@ fn directory<H: HashKind>(
         && fs::statat(&fd, ".git", AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|st| fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory)
     {
-        let destination = ctx.repo.layout.git_dir.join("modules").join(OsStr::from_bytes(module));
+        let destination = submodule::admin(&ctx.repo, module)?;
         if destination.join("HEAD").is_file() {
             let source = root.join(OsStr::from_bytes(name)).join(".git");
             return Err(Error::invalid(format!(
@@ -236,10 +236,7 @@ fn directory<H: HashKind>(
             if entry.stage != 0 || ctx.repo.config.pathspec_defaults.icase()? {
                 return Err(Error::unsupported("rm ambiguous embedded gitlink"));
             }
-            (
-                Some(children::absorb(ctx, name)?),
-                ctx.repo.layout.git_dir.join("modules").join(OsStr::from_bytes(module)),
-            )
+            (Some(children::absorb(ctx, name)?), submodule::admin(&ctx.repo, module)?)
         } else {
             (None, repo.layout.git_dir.clone())
         };

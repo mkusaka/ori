@@ -258,6 +258,8 @@ fn layouts() {
         (1, "objectStorage=unknown", "error"),
         (0, "relativeWorktrees=false", "error"),
         (0, "submodulePathConfig=false", "error"),
+        (1, "submodulePathConfig=true", "ok"),
+        (1, "submodulePathConfig=wrong", "error"),
         (0, "compatObjectFormat=sha256", "error"),
         (0, "unknown=test", "ok"),
         (1, "unknown=test", "error"),

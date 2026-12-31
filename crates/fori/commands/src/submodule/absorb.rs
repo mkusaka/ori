@@ -110,6 +110,7 @@ fn retained<H: HashKind>(ctx: &Context<'_>, source: &Path, depth: u8, connected:
             || child.config.raw("core.worktree").is_some() && Some(dir.as_path()) != connected
             || child.config.raw("extensions.worktreeconfig").is_some()
             || !child.layout.alternates.is_empty()
+            || child.layout.submodule_paths && dir.join("modules").symlink_metadata().is_ok()
             || ["worktrees", "objects/info/alternates", "config.lock", "index.lock", "HEAD.lock"]
                 .iter()
                 .any(|p| dir.join(p).symlink_metadata().is_ok())
@@ -133,9 +134,6 @@ fn visit<H: HashKind>(
     }
     let root = ctx.root()?;
     let layout = &ctx.repo.layout;
-    if ctx.repo.config.raw("extensions.submodulepathconfig").is_some() {
-        return Err(Error::unsupported("configured submodule layout"));
-    }
     if layout.git_dir != layout.common_dir {
         let admin = &layout.git_dir;
         let dot = root.join(".git");
@@ -183,6 +181,8 @@ fn visit<H: HashKind>(
         if source != repo.layout.git_dir
             || source.join("objects/info/alternates").exists()
             || source.join("commondir").exists()
+            // Recorded gitdirs of its own submodules would still name the old location.
+            || repo.layout.submodule_paths && source.join("modules").symlink_metadata().is_ok()
         {
             return Err(Error::unsupported("relocating nested or shared repository storage"));
         }
@@ -196,7 +196,7 @@ fn visit<H: HashKind>(
         let mut sink = io::sink();
         let parent = super::children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
         let base = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
-        let target = mapping::directory(&base, module.name)?;
+        let target = mapping::admin(&ctx.repo, module.name)?;
         let mut nested = None;
         let mut connected = None;
         for slot in child.index.slots() {
@@ -207,7 +207,7 @@ fn visit<H: HashKind>(
             if link.mode != 0o160000 {
                 continue;
             }
-            if nested.is_some() || parent.repo.config.raw("extensions.submodulepathconfig").is_some() {
+            if nested.is_some() || parent.repo.layout.submodule_paths {
                 return Err(Error::unsupported("multiple or configured nested repositories"));
             }
             let manifest = mapping::load_from(None, &child, || parent.objects::<H>())?;
@@ -234,10 +234,6 @@ fn visit<H: HashKind>(
             || plan.iter().any(|m| m.target.starts_with(&target) || target.starts_with(&m.target))
         {
             return Err(Error::invalid("overlapping submodule repository storage"));
-        }
-        let key = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
-        if ctx.repo.config.raw(&format!("submodule.{key}.gitdir")).is_some() {
-            return Err(Error::unsupported("configured submodule gitdir"));
         }
         let file = source.join("config");
         let (config, _) = sync::read(&file)?;

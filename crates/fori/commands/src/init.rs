@@ -291,7 +291,7 @@ pub(crate) mod linked;
 use effects::bootstrap::probe_composition;
 use effects::bootstrap::{PendingClone, copy_template, directory, separate_existing, write_new};
 pub(crate) use effects::bootstrap::{adjust, adjusted};
-fn existing_config(git: &Path) -> Result<Config> {
+pub(crate) fn existing_config(git: &Path) -> Result<Config> {
     let file = git.join("config");
     let mut config = Config::default();
     if file.is_symlink() {
@@ -434,13 +434,14 @@ impl Options<'_> {
         let head = RefName::qualified(&full)
             .map_err(|_| Error::invalid(format!("invalid branch name: {}", String::from_utf8_lossy(branch))))?;
         let old = existing_config(&git)?;
-        // A true default requires both format v1 and the new gitdir mapping;
-        // do not create a legacy repository or partially reinitialize one.
-        if config.boolean("init.defaultsubmodulepathconfig", false)?
-            || old.boolean("init.defaultsubmodulepathconfig", false)?
-            || old.boolean("extensions.submodulepathconfig", false)?
+        const PATHS: &str = "init.defaultsubmodulepathconfig";
+        let mut gitdirs = old.boolean(PATHS, config.boolean(PATHS, false)?)?;
+        // Recorded gitdirs would still name the old location.
+        if moving.is_some()
+            && (gitdirs || old.boolean("extensions.submodulepathconfig", false)?)
+            && git.join("modules").symlink_metadata().is_ok()
         {
-            return Err(Error::unsupported("submodule path configuration extension"));
+            return Err(Error::unsupported("moving a repository with configured submodule gitdirs"));
         }
         let configured = |cfg: &Config| cfg.raw("core.sharedrepository").map(|v| shared(v.unwrap_or(b"group")));
         let explicit = self.shared.map(shared).transpose()?;
@@ -525,11 +526,11 @@ impl Options<'_> {
             // The template's own config takes effect only after copying, never over a local config.
             if !git.join("config").exists() && source.join("config").is_file() {
                 let template = existing_config(&source)?;
-                if template.boolean("init.defaultsubmodulepathconfig", false)?
-                    || template.boolean("extensions.submodulepathconfig", false)?
-                {
-                    return Err(Error::unsupported("submodule path configuration extension"));
+                // Git would leave a repository of format 0 that nothing can open.
+                if template.boolean("extensions.submodulepathconfig", false)? {
+                    return Err(Error::unsupported("template with the submodule path extension"));
                 }
+                gitdirs = template.boolean(PATHS, gitdirs)?;
                 if explicit.is_none() {
                     shared = configured(&template).transpose()?.unwrap_or(inherited);
                 }
@@ -741,6 +742,10 @@ impl Options<'_> {
             {
                 set(b"core.repositoryformatversion", b"0")?;
             }
+            if gitdirs {
+                set(b"extensions.submodulepathconfig", b"true")?;
+                set(b"core.repositoryformatversion", b"1")?;
+            }
         } else {
             if format == Format::Sha256 && self.origin.is_none() {
                 set(b"extensions.objectformat", b"sha256")?;
@@ -753,9 +758,13 @@ impl Options<'_> {
             if let Some(format) = objects.filter(|_| payload.is_some()) {
                 set(b"extensions.objectstorage", format)?;
             }
+            if gitdirs {
+                set(b"extensions.submodulepathconfig", b"true")?;
+            }
             set(
                 b"core.repositoryformatversion",
-                if format == Format::Sha1 && refs == RefStorage::Files && payload.is_none() && uri.is_none() {
+                if format == Format::Sha1 && refs == RefStorage::Files && payload.is_none() && uri.is_none() && !gitdirs
+                {
                     b"0"
                 } else {
                     b"1"

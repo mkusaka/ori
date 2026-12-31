@@ -446,7 +446,7 @@ def reader_exits(rows):
 
 def compare_self(native, control, kind, *, require_usage, require_readers=False):
     # Refusals observed in both Linux checks 31 and 32, not equivalences.
-    unsupported = {'nested.partial-mapping': (1, 1), 'official-ci.fetch-helper': (1, 1)}
+    unsupported = {'official-ci.fetch-helper': (1, 1)}
     if kind.endswith('-reftable'):
         unsupported['update-ref.linked'] = (5, 11)
     oracle = {r['scenario']: r for r in control}

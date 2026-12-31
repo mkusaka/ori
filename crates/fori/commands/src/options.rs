@@ -721,19 +721,6 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     };
     let discover = || match discover() {
         Err(e)
-            if matches!(e.reason(), fori_core::Reason::Unsupported(what) if what == "submodule path configuration extension")
-                && match (name, args.as_slice()) {
-                    (b"submodule--helper", [op, _]) => op == "gitdir",
-                    (b"rev-parse", [op]) => op == "--git-common-dir",
-                    (b"config", [key]) => {
-                        key.as_bytes().starts_with(b"submodule.") && key.as_bytes().ends_with(b".gitdir")
-                    }
-                    _ => false,
-                } =>
-        {
-            Repository::discover_submodule_reader(&cwd, &options)
-        }
-        Err(e)
             if matches!(e.reason(), fori_core::Reason::Unsupported(what) if what == "reference storage URI or backend")
                 && (ref_writer || supports_ref_dirs()) =>
         {

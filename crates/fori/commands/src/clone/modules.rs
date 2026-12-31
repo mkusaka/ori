@@ -51,6 +51,9 @@ fn child_reference(objects: &Path, name: &[u8]) -> Result<PathBuf> {
         .parent()
         .filter(|_| objects.ends_with("objects"))
         .ok_or_else(|| Error::unsupported("nonstandard alternate object root"))?;
+    if super::init::existing_config(git)?.boolean("extensions.submodulepathconfig", false)? {
+        return Err(Error::unsupported("alternate repository with configured submodule gitdirs"));
+    }
     destination(&destination(git, b"modules")?, name)
 }
 
@@ -131,6 +134,8 @@ pub(super) fn populate<H: HashKind>(
     depth: usize,
     policy: Policy,
     public: &Path,
+    // The private root of the whole clone and the name it will be published under.
+    top: (&Path, &Path),
 ) -> Result<ExitStatus> {
     if depth >= 32 {
         return Err(Error::invalid("submodule recursion too deep"));
@@ -166,6 +171,7 @@ pub(super) fn populate<H: HashKind>(
     let mut destinations = std::collections::BTreeSet::new();
     // Reuse init's persisted selector at the root. Selected children recurse independently.
     let active = if depth == 0 { crate::submodule::selection::Selection::new(ctx, &[])?.active_paths } else { None };
+    let mut gitdirs = crate::submodule::Gitdirs::new(&ctx.repo)?;
     for link in links {
         if let Some(spec) = &active
             && !spec.matches(link.path, None)?
@@ -216,7 +222,8 @@ pub(super) fn populate<H: HashKind>(
         if modules.is_symlink() {
             return Err(Error::invalid("symbolic submodule directory"));
         }
-        let admin = destination(&modules, name)?;
+        let gitdir = gitdirs.plan(name)?;
+        let admin = destination(&modules, &gitdir.storage)?;
         // Check the complete namespace before any worker can initialize
         // a repository inside another child's hooks or object hierarchy.
         if !admins.insert(admin.clone()) || !destinations.insert(dest.clone()) {
@@ -288,6 +295,12 @@ pub(super) fn populate<H: HashKind>(
             }
         }
         tasks.push(Job {
+            // Unlike init, a recursive clone records absolute locations.
+            gitdir: gitdir
+                .value
+                .map(|_| admin.strip_prefix(top.0).map(|path| top.1.join(path)))
+                .transpose()
+                .map_err(|_| Error::unsupported("recursive clone with separate gitdir"))?,
             shallow: recommends_shallow(&cfg, name)?,
             config,
             key,
@@ -323,7 +336,12 @@ pub(super) fn populate<H: HashKind>(
     }
     for task in &tasks {
         config::set_local(ctx, &task.key, Some(&task.url))?;
-        if !quiet && let Some(name) = task.key.strip_prefix(b"submodule.").and_then(|k| k.strip_suffix(b".url")) {
+        let Some(name) = task.key.strip_prefix(b"submodule.").and_then(|k| k.strip_suffix(b".url")) else { continue };
+        if let Some(path) = &task.gitdir {
+            let key = [b"submodule.".as_slice(), name, b".gitdir"].concat();
+            config::set_local(ctx, &key, Some(path.as_os_str().as_bytes()))?;
+        }
+        if !quiet {
             let safe = task.url.split(|b| matches!(b, b'?' | b'#')).next().unwrap_or_default();
             eprintln!(
                 "Submodule '{}' ({}) registered for path '{}'",
@@ -383,7 +401,7 @@ pub(super) fn populate<H: HashKind>(
                 config::set_local(&child, b"submodule.alternateErrorStrategy", Some(mode))?;
                 child.repo = Repository::discover_child(&child.cwd, &child.overrides)?;
             }
-            let status = populate::<H>(&mut child, &url, quiet, depth + 1, policy, &display)?;
+            let status = populate::<H>(&mut child, &url, quiet, depth + 1, policy, &display, top)?;
             if status != ExitStatus::Success {
                 return Ok(status);
             }
@@ -393,6 +411,7 @@ pub(super) fn populate<H: HashKind>(
 }
 
 struct Job<'a, H: HashKind> {
+    gitdir: Option<PathBuf>,
     shallow: bool,
     config: Config,
     key: Vec<u8>,

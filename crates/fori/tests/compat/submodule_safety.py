@@ -151,6 +151,7 @@ def check(kind, git, fori):
             count += 1
         count += sibling_rejection(root, setup, flags, env, kind, fori)
         count += clone_rejections(root, other, setup, flags, env, kind, fori)
+        count += gitdir_rejections(base, setup, flags, env, kind, fori)
         print(kind, count, 'rejections without publication', flush=True)
 
 
@@ -253,6 +254,65 @@ def clone_rejections(root, outside, setup, flags, env, kind, fori):
         f.write(f'[submodule "first"]\n path = another\n url = {source}\n')
     rejected(*permit, *update, '--jobs=2')
     assert not (parent / 'another').exists() and not (parent / '.git/modules/first').exists()
+    return count
+
+
+def gitdir_rejections(base, setup, flags, env, kind, fori):
+    """Never replace an unusable configured gitdir by the one named after the module."""
+    permit = ['-c', 'protocol.file.allow=always']
+    source, parent = base / 'leaf', base / 'configured'
+    setup('init', *flags, str(source))
+    setup('-C', str(source), '-c', 'maintenance.auto=false', 'commit', '-qm', 'leaf', '--allow-empty')
+    setup('-c', 'init.defaultSubmodulePathConfig=true', 'init', *flags, str(parent))
+    for name in ('one', 'two'):
+        setup('-C', str(parent), *permit, 'submodule', 'add', '-q', str(source), name)
+    setup('-C', str(parent), '-c', 'maintenance.auto=false', 'commit', '-qm', 'parent')
+    setup('-C', str(parent), 'worktree', 'add', '-q', '--detach', str(base / 'linked'))
+    setup('-C', str(parent), 'submodule', 'deinit', '-f', 'two')
+    config = parent / '.git/config'
+    original = config.read_bytes()
+    count = 0
+
+    def snapshot():
+        return {p: p.read_bytes() for d in (parent, base / 'linked') for p in d.rglob('*') if p.is_file()}
+
+    def rejected(cwd, *args):
+        nonlocal count
+        before = snapshot()
+        p = subprocess.run([fori, *permit, *args], cwd=cwd, env=env, capture_output=True, timeout=30)
+        assert p.returncode == 128 and not p.stdout and b'panic' not in p.stderr, (kind, args, p)
+        assert snapshot() == before, (kind, args, p)
+        count += 1
+
+    commands = [('submodule', 'update', '--init', 'two'), ('submodule', 'deinit', '-f', 'two'),
+                ('submodule--helper', 'gitdir', 'two')]
+    for values in (['.git/modules/one'], [base / 'outside/modules/two'], ['../modules/two'],
+                   ['.git/modules/../two'], ['.git/modules/one/modules/two'],
+                   ['.git/modules/two', '.git/modules/two']):
+        lines = ''.join(f' gitdir = {value}\n' for value in values)
+        config.write_bytes(original + f'[submodule "two"]\n url = {source}\n active = true\n{lines}'.encode())
+        for args in commands:
+            rejected(parent, *args)
+        config.write_bytes(original + f'[submodule "new"]\n{lines}'.encode())
+        rejected(parent, 'submodule', 'add', source, 'new')
+    # Neither module may use a directory that both name, however it is spelled.
+    for value in ('.git//modules/./one/', '.git/modules/two/../one'):
+        config.write_bytes(original + f'[submodule "two"]\n gitdir = {value}\n'.encode())
+        rejected(parent, 'submodule', 'deinit', '-f', 'one')
+    config.write_bytes(original)
+    # The shared config names repositories attached to the main worktree.
+    for name in ('one', 'two'):
+        rejected(base / 'linked', 'submodule', 'update', '--init', name)
+    # A checkout that lost its record can be read but not cleared.
+    setup('-C', str(parent), 'config', '--unset', 'submodule.one.gitdir')
+    rejected(parent, 'submodule', 'deinit', '-f', 'one')
+    # Two new modules must not get the same directory.
+    oid = setup('-C', str(source), 'rev-parse', 'HEAD').decode()
+    with (parent / '.gitmodules').open('a') as f:
+        for name, path in (('a/b', 'c'), ('a%2fb', 'd')):
+            f.write(f'[submodule "{name}"]\n path = {path}\n url = {source}\n')
+            setup('-C', str(parent), 'update-index', '--add', '--cacheinfo', '160000', oid, path)
+    rejected(parent, 'submodule', 'init', 'c', 'd')
     return count
 
 

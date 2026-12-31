@@ -452,6 +452,7 @@ class SavedCheck(unittest.TestCase):
         seed = self.row | dict(scenario='names.config-edits', steps=8)
         linked = self.row | dict(scenario='update-ref.linked', steps=11)
         refused = linked | dict(steps=5, result='not supported')
+        mapping = self.row | dict(scenario='nested.partial-mapping', steps=1)
         checks.compare_self([seed | dict(steps=4000)], [seed], KIND, require_usage=False)
         checks.compare_self([refused, seed], [seed, linked], 'sha1-reftable', require_usage=False)
         self.assertIn('update-ref.linked at 5/11', self.output.getvalue())
@@ -462,6 +463,7 @@ class SavedCheck(unittest.TestCase):
             checks.compare_self([damaged], [linked], 'sha1-reftable', require_usage=False)
         for a, b, kind in [(seed, seed, KIND), (seed, seed | dict(steps=1), KIND),
                            (seed | dict(steps=4000), seed, 'sha256-files'), (refused, linked, KIND),
+                           (mapping | dict(result='not supported'), mapping, KIND),
                            (refused | dict(steps=4), linked, 'sha1-reftable'),
                            (refused, linked | dict(steps=10), 'sha1-reftable')]:
             with self.subTest(kind=kind), self.assertRaises(ValueError):

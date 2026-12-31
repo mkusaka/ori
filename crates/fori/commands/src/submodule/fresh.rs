@@ -27,6 +27,7 @@ enum Source<H: HashKind> {
 pub(super) struct Fresh<H: HashKind> {
     path: Vec<u8>,
     name: Vec<u8>,
+    storage: Vec<u8>,
     source: Source<H>,
     dir: PathBuf,
     admin: PathBuf,
@@ -236,21 +237,21 @@ fn local_source(src: &Path, overrides: &[OsString]) -> Result<Repository> {
     Ok(repo)
 }
 
-fn destination(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(PathBuf, PathBuf)> {
-    let (dir, admin) = locations(root, common, path, name)?;
+fn destination(root: &Path, common: &Path, path: &[u8], storage: &[u8]) -> Result<(PathBuf, PathBuf)> {
+    let (dir, admin) = locations(root, common, path, storage)?;
     if admin.exists() {
         return Err(Error::unsupported("existing submodule repository for clone"));
     }
     Ok((dir, admin))
 }
 
-fn locations(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(PathBuf, PathBuf)> {
+fn locations(root: &Path, common: &Path, path: &[u8], storage: &[u8]) -> Result<(PathBuf, PathBuf)> {
     let dir = mapping::directory(root, path)?;
     if dir.exists() && fs::read_dir(&dir).map_err(|e| Error::io("inspect", &dir, e))?.next().is_some() {
         return Err(Error::unsupported("nonempty submodule destination"));
     }
     let modules = mapping::directory(common, b"modules")?;
-    let admin = mapping::directory(&modules, name)?;
+    let admin = mapping::directory(&modules, storage)?;
     for part in admin.ancestors().skip(1).take_while(|p| *p != modules) {
         if part.join("HEAD").symlink_metadata().is_ok() {
             return Err(Error::invalid("overlapping submodule repositories"));
@@ -272,6 +273,7 @@ struct Inputs<'a> {
 pub(super) struct Request<'a, H: HashKind> {
     pub(super) path: &'a [u8],
     pub(super) name: &'a [u8],
+    pub(super) storage: Vec<u8>,
     pub(super) source: &'a [u8],
     pub(super) target: Id<H>,
 }
@@ -280,7 +282,7 @@ impl<H: HashKind> Fresh<H> {
     pub(super) fn for_add(
         ctx: &Context<'_>,
         path: &[u8],
-        name: &[u8],
+        (name, storage): (&[u8], &[u8]),
         source: &[u8],
         branch: Option<&[u8]>,
         reuse: bool,
@@ -300,7 +302,7 @@ impl<H: HashKind> Fresh<H> {
             source
         };
         Self::check_config(ctx, name)?;
-        let (_, admin) = locations(ctx.root()?, &ctx.repo.layout.git_dir, path, name)?;
+        let (_, admin) = locations(ctx.root()?, &ctx.repo.layout.git_dir, path, storage)?;
         if admin.is_dir() {
             if !reuse || branch.is_some() {
                 return Err(Error::invalid(
@@ -316,7 +318,7 @@ impl<H: HashKind> Fresh<H> {
             }
             let target =
                 revision::head::<H>(&retained.layout)?.id.ok_or_else(|| Error::invalid("missing child HEAD"))?;
-            let request = Request { path, name, source, target };
+            let request = Request { path, name, storage: storage.to_vec(), source, target };
             let plan = Self::batch(ctx, vec![request], false, true, 1, None, None)?
                 .pop()
                 .filter(Self::retained)
@@ -349,7 +351,7 @@ impl<H: HashKind> Fresh<H> {
         } else {
             revision::head::<H>(&repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn submodule source"))?
         };
-        let request = Request { path, name, source, target };
+        let request = Request { path, name, storage: storage.to_vec(), source, target };
         let plan = Self::prepare(ctx, request, true)?;
         if branch.is_some() && plan.config.get("clone.defaultremotename").is_some_and(|n| n != b"origin") {
             return Err(Error::unsupported("submodule branch with nonstandard remote"));
@@ -371,7 +373,7 @@ impl<H: HashKind> Fresh<H> {
         references: &clone::modules::References,
     ) -> Result<super::children::Attachment<H>> {
         let locate = if self.retained() { locations } else { destination };
-        if locate(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
+        if locate(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.storage)?
             != (self.dir.clone(), self.admin.clone())
         {
             return Err(Error::invalid("submodule destination changed"));
@@ -427,7 +429,7 @@ impl<H: HashKind> Fresh<H> {
                 visible |= hooks.find(event).is_some() || hooks.configured(event)?.next().is_some();
             }
             if visible {
-                child.cwd = stage.publish(ctx, &self.path, &self.name, &child.repo)?;
+                child.cwd = stage.publish(ctx, &self.path, &self.storage, &child.repo)?;
                 child.repo = Repository::discover_child(&child.cwd, &ctx.overrides)?;
             } else {
                 staged = Some(stage);
@@ -455,7 +457,7 @@ impl<H: HashKind> Fresh<H> {
         }
         let attached = checkout.attached(&child.repo, self.target, branch)?;
         if let Some(stage) = staged {
-            stage.publish(ctx, &self.path, &self.name, &child.repo)?;
+            stage.publish(ctx, &self.path, &self.storage, &child.repo)?;
         }
         Ok(attached)
     }
@@ -471,16 +473,11 @@ impl<H: HashKind> Fresh<H> {
                 || foreach && k == b"GIT_DIR")
                 && std::env::var_os(OsStr::from_bytes(k)).is_some()
         }) || Repository::object_payload(storage.as_deref().map_or(b"files", OsStrExt::as_bytes))?.is_some()
-            || ctx.repo.config.raw("extensions.submodulepathconfig").is_some()
             || ctx.repo.config.raw("submodule.alternatelocation").is_some()
         {
             return Err(Error::unsupported("submodule clone configuration"));
         }
-        let name = std::str::from_utf8(name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
-        if ctx.repo.config.raw(&format!("submodule.{name}.gitdir")).is_some() {
-            return Err(Error::unsupported("configured submodule gitdir"));
-        }
-        Ok(())
+        std::str::from_utf8(name).map(drop).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))
     }
 
     fn prepare(ctx: &Context<'_>, request: Request<'_, H>, adding: bool) -> Result<Self> {
@@ -513,7 +510,7 @@ impl<H: HashKind> Fresh<H> {
         let root = ctx.root()?;
         let common = &ctx.repo.layout.git_dir;
         let inspect = |request: Request<'_, H>| {
-            let (dir, admin) = locations(root, common, request.path, request.name)?;
+            let (dir, admin) = locations(root, common, request.path, &request.storage)?;
             if admin.try_exists().map_err(|e| Error::io("inspect", &admin, e))? {
                 if shallow.is_some() {
                     return Err(Error::unsupported("shallow retained submodule fetch"));
@@ -530,6 +527,7 @@ impl<H: HashKind> Fresh<H> {
                 return Ok(Self {
                     path: request.path.to_vec(),
                     name: request.name.to_vec(),
+                    storage: request.storage,
                     source: Source::Retained(retained),
                     dir,
                     admin,
@@ -582,11 +580,11 @@ impl<H: HashKind> Fresh<H> {
         depth: Option<u8>,
         budget: &mut usize,
     ) -> Result<Self> {
-        let Request { path, name, source, target } = request;
+        let Request { path, name, storage, source, target } = request;
         if depth.is_some_and(|n| n >= 32) {
             return Err(Error::invalid("submodule recursion too deep"));
         }
-        let (dir, admin) = destination(root, common, path, name)?;
+        let (dir, admin) = destination(root, common, path, &storage)?;
         let config = Config::standalone(ctx.cwd, ctx.overrides)?;
         let src = local_path(&config, ctx.cwd, source)?;
         let repo = local_source(&src, ctx.overrides)?;
@@ -603,7 +601,6 @@ impl<H: HashKind> Fresh<H> {
                 !ctx.adding || !dir.is_absolute() || dir.join("config").exists() || dir.join("HEAD").exists()
             })
             || config.raw("init.defaultobjectstorageformat").is_some()
-            || config.boolean("init.defaultsubmodulepathconfig", false)?
             || repo.config.entries().any(|(_, k, _)| {
                 k.starts_with(b"uploadpack.") && k != b"uploadpack.allowreachablesha1inwant"
                     || k == b"transfer.hiderefs"
@@ -687,6 +684,8 @@ impl<H: HashKind> Fresh<H> {
         )?;
         let modules = mapping::by_path(&manifest)?;
         let mut nested = Vec::new();
+        // The child will be cloned under the same configuration.
+        let configured = config.boolean("init.defaultsubmodulepathconfig", false)?;
         if let Some(depth) = depth {
             for (path, id) in links {
                 let module =
@@ -700,11 +699,12 @@ impl<H: HashKind> Fresh<H> {
                 } else {
                     raw.to_vec()
                 };
+                let storage = if configured { mapping::initial_storage(module.name)? } else { module.name.to_vec() };
                 let plan = Self::inspect(
                     Inputs { recommendations: ctx.recommendations.map(|_| &manifest), ..ctx },
                     &dir,
                     &admin,
-                    Request { path: &path, name: module.name, source: &source, target: id },
+                    Request { path: &path, name: module.name, storage, source: &source, target: id },
                     Some(depth + 1),
                     budget,
                 )?;
@@ -715,6 +715,7 @@ impl<H: HashKind> Fresh<H> {
         Ok(Self {
             path: path.to_vec(),
             name: name.to_vec(),
+            storage,
             source: Source::Clone(source.to_vec()),
             dir,
             admin,
@@ -734,7 +735,7 @@ impl<H: HashKind> Fresh<H> {
             long.get(..short.len()).is_some_and(|p| p.eq_ignore_ascii_case(short))
                 && matches!(long.get(short.len()), None | Some(b'/'))
         }
-        if others.iter().any(|o| overlaps(&self.name, &o.name) || overlaps(&self.path, &o.path)) {
+        if others.iter().any(|o| overlaps(&self.storage, &o.storage) || overlaps(&self.path, &o.path)) {
             return Err(Error::invalid("overlapping submodule destinations"));
         }
         Ok(())
@@ -744,7 +745,7 @@ impl<H: HashKind> Fresh<H> {
         let Source::Retained(plan) = &self.source else {
             return Err(Error::unsupported("custom update requiring a new clone"));
         };
-        if locations(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
+        if locations(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.storage)?
             != (self.dir.clone(), self.admin.clone())
         {
             return Err(Error::invalid("retained submodule destination changed"));
@@ -943,6 +944,7 @@ impl<H: HashKind> Fresh<H> {
             if !registered? {
                 return Err(Error::invalid("recursive submodule registration failed"));
             }
+            super::reload(ctx)?;
         }
         Self::install_all(plans, ctx, listing, top, policy, references, &guard)
     }
@@ -966,14 +968,14 @@ impl<H: HashKind> Fresh<H> {
     pub(super) fn check_destination(&self, repo: &Repository) -> Result<()> {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing superproject root"))?;
         let locate = if self.retained() { locations } else { destination };
-        let (dir, admin) = locate(root, &repo.layout.git_dir, &self.path, &self.name).map_err(|e| {
+        let (dir, admin) = locate(root, &repo.layout.git_dir, &self.path, &self.storage).map_err(|e| {
             if matches!(e.reason(), fori_core::Reason::Unsupported(_)) {
                 Error::invalid("submodule destination changed after preflight")
             } else {
                 e
             }
         })?;
-        if dir != self.dir || admin != self.admin {
+        if dir != self.dir || admin != self.admin || mapping::admin(repo, &self.name)? != admin {
             return Err(Error::invalid("submodule destination changed"));
         }
         if let Some(pools) = &self.pools {
@@ -1133,7 +1135,8 @@ pub(super) fn helper_clone<H: HashKind>(
         .filter(|e| e.mode == 0o160000)
         .ok_or_else(|| Error::invalid("missing gitlink"))?;
     references.check(ctx, policy)?;
-    let plan = Fresh::prepare(ctx, Request { path, name, source: raw, target: entry.id }, false)?;
+    let storage = mapping::Gitdirs::new(&ctx.repo)?.existing(name)?;
+    let plan = Fresh::prepare(ctx, Request { path, name, storage, source: raw, target: entry.id }, false)?;
     plan.install(
         ctx,
         &mut super::status::Listing { quiet, ..Default::default() },

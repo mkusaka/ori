@@ -59,10 +59,10 @@ impl Add {
         Ok(Some(Self { dir: mirror(dir)?, admin: mirror(admin)?, stage }))
     }
 
-    pub(super) fn publish(self, ctx: &Context<'_>, path: &[u8], name: &[u8], child: &Repository) -> Result<PathBuf> {
+    pub(super) fn publish(self, ctx: &Context<'_>, path: &[u8], storage: &[u8], child: &Repository) -> Result<PathBuf> {
         let root = ctx.root()?;
         let git = &ctx.repo.layout.git_dir;
-        let (dir, admin) = destination(root, git, path, name)?;
+        let (dir, admin) = destination(root, git, path, storage)?;
         absent(&dir)?;
         let pointer = gitlink::Backlink::capture(child)?;
         let tree = Parent::open(&dir)?;
@@ -72,7 +72,7 @@ impl Add {
             modules.check(&admin)?;
             self.stage.directory_handle()
         };
-        destination(root, git, path, name)?;
+        destination(root, git, path, storage)?;
         absent(&dir)?;
         pointer.verify(child)?;
         let pin = Parent::pin(&self.admin)?;

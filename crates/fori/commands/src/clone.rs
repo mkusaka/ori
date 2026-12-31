@@ -223,9 +223,6 @@ fn prepare<'a>(
     public: Option<&Path>,
     child: bool,
 ) -> Result<Option<(Format, Request<'a>, Source)>> {
-    if config.boolean("init.defaultsubmodulepathconfig", false)? {
-        return Err(Error::unsupported("submodule path configuration extension"));
-    }
     let mut opts = Options::default();
     let mut reject_shallow = None;
     let mut single = None;
@@ -1145,7 +1142,15 @@ fn create<H: HashKind>(
     if code != 0 {
         return Ok(ExitStatus::Code(code));
     }
-    if recursive { modules::populate::<H>(&mut ctx, &url, quiet, 0, policy, public) } else { Ok(ExitStatus::Success) }
+    if !recursive {
+        return Ok(ExitStatus::Success);
+    }
+    let root = ctx.root()?.to_owned();
+    let real = match (public.parent().map(Path::canonicalize), public.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => return Err(Error::invalid("clone destination changed")),
+    };
+    modules::populate::<H>(&mut ctx, &url, quiet, 0, policy, public, (&root, &real))
 }
 
 fn download<'a, H: HashKind>(

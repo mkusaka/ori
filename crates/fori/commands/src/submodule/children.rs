@@ -185,7 +185,7 @@ pub(crate) fn retained<H: HashKind>(
     })?;
     let mappings = mapping::by_path(&config)?;
     let Some(module) = mappings.get(path) else { return Ok(None) };
-    let dir = mapping::directory(&modules, module.name)?;
+    let dir = mapping::admin(repo, module.name)?;
     if !dir.try_exists().map_err(|e| Error::io("inspect", &dir, e))? {
         return Ok(None);
     }
@@ -277,8 +277,7 @@ impl WorktreeNames {
         }
         if layout.git_dir != dot {
             let name = self.name(root, path)?;
-            let modules = mapping::directory(&parent.layout.git_dir, b"modules")?;
-            if layout.git_dir != mapping::directory(&modules, name)? {
+            if layout.git_dir != mapping::attached(parent, name)? {
                 return Err(Error::unsupported("external submodule refresh"));
             }
         }
@@ -376,8 +375,7 @@ impl FetchLink {
                 return Err(Error::invalid("invalid submodule repository"));
             }
         }
-        let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
-        let dir = mapping::directory(&modules, &self.name)?;
+        let dir = mapping::admin(&ctx.repo, &self.name)?;
         if !dir.try_exists().map_err(|e| Error::io("inspect", &dir, e))? {
             return Ok(None);
         }
@@ -468,7 +466,7 @@ impl Children {
     pub(crate) fn reconnect(&self, ctx: &Context<'_>, path: &[u8]) -> Result<Repository> {
         let name = self.0.get(path).ok_or_else(|| Error::invalid("unknown submodule"))?;
         let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
-        let dir = mapping::directory(&modules, name)?;
+        let dir = mapping::admin(&ctx.repo, name)?;
         if dir.ancestors().take_while(|p| *p != modules).skip(1).any(|p| p.join("HEAD").exists()) {
             return Err(Error::invalid(format!("'{}' is inside git dir of another submodule", dir.display())));
         }

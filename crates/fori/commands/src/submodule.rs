@@ -11,7 +11,7 @@ mod helper_clone;
 pub(crate) use fresh::Checkout as InitialCheckout;
 mod mapping;
 mod options;
-pub(crate) use mapping::contents as manifest_contents;
+pub(crate) use mapping::{Gitdirs, admin, contents as manifest_contents};
 mod remote;
 pub(crate) mod selection;
 mod status;
@@ -140,18 +140,14 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         mapping::validate(name.as_bytes())?;
         let layout = &ctx.repo.layout;
         let Some(name) = name.to_str() else { return Err(Error::unsupported("non-UTF-8 module name")) };
-        let key = format!("submodule.{name}.gitdir");
-        let path = if ctx.repo.config.raw(&key).is_some() {
-            match layout.format {
-                Format::Sha1 => mapping::configured::<Sha1>(ctx, name)?,
-                Format::Sha256 => mapping::configured::<Sha256>(ctx, name)?,
-            }
-        } else if ctx.repo.config.boolean("extensions.submodulepathconfig", false)? {
-            return Err(Error::unsupported("missing configured submodule gitdir"));
+        if layout.submodule_paths {
+            mapping::admin(&ctx.repo, name.as_bytes())?;
+            let value = ctx.repo.config.get(&format!("submodule.{name}.gitdir")).unwrap_or_default();
+            ctx.out.write_all(value).map_err(output_error)?;
         } else {
-            layout.git_dir.strip_prefix(ctx.root()?).unwrap_or(&layout.git_dir).join("modules").join(name)
-        };
-        ctx.out.write_all(path.as_os_str().as_bytes()).map_err(output_error)?;
+            let path = layout.git_dir.strip_prefix(ctx.root()?).unwrap_or(&layout.git_dir).join("modules").join(name);
+            ctx.out.write_all(path.as_os_str().as_bytes()).map_err(output_error)?;
+        }
         ctx.out.write_all(b"\n").map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }
@@ -193,6 +189,18 @@ impl InitGuard<'_> {
     }
 }
 
+// Clones that follow a registration resolve the gitdirs it has just recorded.
+fn reload(ctx: &mut Context<'_>) -> Result<()> {
+    if ctx.repo.layout.submodule_paths {
+        let current = fori_repo::Repository::discover_child(ctx.root()?, &ctx.overrides)?;
+        if current.layout.git_dir != ctx.repo.layout.git_dir || !current.layout.submodule_paths {
+            return Err(Error::invalid("superproject changed during submodule registration"));
+        }
+        ctx.repo.config = current.config;
+    }
+    Ok(())
+}
+
 fn execute<H: HashKind>(
     ctx: &Context<'_>,
     op: Operation,
@@ -209,6 +217,7 @@ fn execute<H: HashKind>(
         if inputs.is_some() { plan.snapshot::<H>(ctx)? } else { crate::sparse_checkout::read_expanded::<H>(ctx)?.0 };
     let cfg = mapping::load(ctx, &image)?;
     let mappings = mapping::by_path(&cfg)?;
+    let mut gitdirs = mapping::Gitdirs::new(&ctx.repo)?;
     let mut edits = sync::Edits::new();
     let mut last_conflict = None;
     let Some(slots) = selection.gitlinks(&image.index, paths)? else { return Ok(false) };
@@ -297,6 +306,9 @@ fn execute<H: HashKind>(
             && ctx.repo.config.raw(&update).is_none()
         {
             edits.push((update.into_bytes(), value.to_vec()));
+        }
+        if let Some(value) = gitdirs.plan(module.name)?.value {
+            edits.push((format!("{key}.gitdir").into_bytes(), value));
         }
     }
     if !edits.is_empty() {

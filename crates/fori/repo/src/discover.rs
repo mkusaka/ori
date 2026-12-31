@@ -28,6 +28,8 @@ pub struct Layout {
     pub ref_payload: Option<PathBuf>,
     ref_dirs: Option<(PathBuf, PathBuf)>,
     pub precious_objects: bool,
+    /// Only `submodule.<name>.gitdir` locates a submodule repository, never its name.
+    pub submodule_paths: bool,
     pub partial_clone: Option<Vec<u8>>,
     pub alternates: Vec<PathBuf>,
 }
@@ -684,7 +686,6 @@ enum Extensions {
     RefDirs,
     Bootstrap,
     CompatReader,
-    SubmoduleReader,
 }
 
 impl Repository {
@@ -788,10 +789,6 @@ impl Repository {
     pub fn discover_compat_reader(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
         Self::open(cwd, options, false, Selection::default(), Extensions::CompatReader)
     }
-    /// Only for read-only submodule path queries. Writers must use standard discovery.
-    pub fn discover_submodule_reader(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
-        Self::open(cwd, options, false, Selection::default(), Extensions::SubmoduleReader)
-    }
     /// All reference accesses must use Layout::ref_dirs; writers must also pass Layout::check_ref_writer.
     pub fn discover_with_ref_dirs(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
         Self::open(cwd, options, false, Selection::default(), Extensions::RefDirs)
@@ -882,6 +879,7 @@ impl Repository {
         let mut ref_storage = RefStorage::Files;
         let mut ref_payload = None;
         let mut payload = None;
+        let mut submodule_paths = false;
         if local.extensions {
             for (_, key, v) in local.entries() {
                 if let Some(ext) = key.strip_prefix(b"extensions.") {
@@ -915,9 +913,7 @@ impl Repository {
                             crate::config::boolean(v)?;
                         }
                         b"submodulepathconfig" if version == 1 => {
-                            if crate::config::boolean(v)? && extensions != Extensions::SubmoduleReader {
-                                return Err(Error::unsupported("submodule path configuration extension"));
-                            }
+                            submodule_paths = crate::config::boolean(v)?;
                         }
                         b"objectstorage" if version == 1 => {
                             payload = Self::object_payload(v.unwrap_or_default())?.map(Path::to_owned);
@@ -1070,7 +1066,7 @@ impl Repository {
             return Err(Error::invalid("inconsistent compatibility object format"));
         }
         Ok(Self {
-            optional_locks: !absorbed && !compat_reader && extensions != Extensions::SubmoduleReader,
+            optional_locks: !absorbed && !compat_reader,
             no_replace_objects: false,
             dot_git_here,
             discovered_head: head,
@@ -1092,6 +1088,7 @@ impl Repository {
                 ref_payload,
                 ref_dirs,
                 precious_objects,
+                submodule_paths,
                 partial_clone,
                 alternates,
             },

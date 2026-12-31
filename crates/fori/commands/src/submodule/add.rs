@@ -474,6 +474,7 @@ impl Add<'_> {
             name
         };
         let module_name = name.as_bytes();
+        let gitdir = mapping::Gitdirs::new(&ctx.repo)?.plan(module_name)?;
         let resolved = url::resolve(ctx, self.url)?;
         // Add tests raw wildmatch patterns, unlike init's pathspec selection.
         let mut covered = false;
@@ -548,7 +549,7 @@ impl Add<'_> {
             let (plan, head) = super::fresh::Fresh::<H>::for_add(
                 ctx,
                 self.path,
-                module_name,
+                (module_name, &gitdir.storage),
                 &resolved,
                 self.branch,
                 self.force && module_name == self.name && self.clone.refs.is_none() && self.clone.depth.is_none(),
@@ -616,6 +617,9 @@ impl Add<'_> {
         let config = ctx.repo.layout.common_dir.join("config");
         let saved = sync::read(&config)?;
         let mut local = saved.0.clone();
+        if let Some(value) = &gitdir.value {
+            pair(&mut local, name, "gitdir", value)?;
+        }
         pair(&mut local, name, "url", &resolved)?;
         if !covered {
             pair(&mut local, name, "active", b"true")?;
@@ -656,7 +660,7 @@ impl Add<'_> {
                     let attached = plan.attach(ctx, self.quiet, self.branch, self.clone, &self.references)?;
                     let dir = mapping::directory(root, self.path)?;
                     let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
-                    let admin = mapping::directory(&modules, module_name)?;
+                    let admin = mapping::directory(&modules, &gitdir.storage)?;
                     if Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&admin) {
                         return Err(Error::invalid("submodule gitdir changed during registration"));
                     }

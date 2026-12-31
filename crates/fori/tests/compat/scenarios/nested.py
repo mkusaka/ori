@@ -408,10 +408,82 @@ def file_add(r):
 
 
 def partial_mapping(r):
+    template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
+    r.env['GIT_TEMPLATE_DIR'] = str(template)
     # An interrupted init can leave config but no HEAD for discovery.
     r.write('unfinished/.git/config', b'[core]\n repositoryformatversion = 1\n'
             b'[extensions]\n submodulePathConfig = true\n')
     yield step('init', 'unfinished')
+
+
+def gitdir_sources(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    for key, value in (('protocol.file.allow', 'always'), ('init.defaultSubmodulePathConfig', 'true')):
+        index = int(r.env.get('GIT_CONFIG_COUNT', 0))
+        r.env.update({'GIT_CONFIG_COUNT': str(index + 1), f'GIT_CONFIG_KEY_{index}': key,
+                      f'GIT_CONFIG_VALUE_{index}': value})
+    r.setup('init', '-q', '-b', 'main', '../leaf')
+    r.write('../leaf/file', b'leaf\n')
+    r.setup('-C', '../leaf', 'add', 'file')
+    r.setup('-C', '../leaf', 'commit', '-qm', 'leaf')
+
+
+def gitdirs(r):
+    gitdir_sources(r)
+    # A repository from before the extension, then a new one.
+    yield step('init')
+    yield step('init', '-q', '-b', 'main', '../top')
+    yield step('-C', '../top', 'submodule', 'add', '-q', '--name', 'deep', '../leaf', 'one')
+    yield step('-C', '../top', 'submodule', 'add', '-q', '--name', 'deep/hooks', '../leaf', 'two')
+    # The plain name is taken by the encoded name of the previous module.
+    yield step('-C', '../top', 'submodule', 'add', '-q', '--name', 'deep%2fhooks', '../leaf', 'three')
+    for name in ('deep', 'deep/hooks', 'deep%2fhooks'):
+        yield step('-C', '../top', 'submodule--helper', 'gitdir', name)
+    r.setup('clone', '-q', '../leaf', '../top/four')
+    yield step('-C', '../top', 'submodule', 'add', './four', 'four')
+    yield step('-C', '../top', 'submodule', 'absorbgitdirs', 'four')
+    yield step('-C', '../top', 'commit', '-qm', 'modules')
+    yield step('-C', '../top', 'submodule', 'status')
+    yield step('-C', '../top', 'submodule', 'deinit', '-f', 'two')
+    yield step('-C', '../top', 'config', 'submodule.deep/hooks.gitdir')
+    yield step('-C', '../top', 'submodule', 'update', '--init', 'two')
+    yield step('-C', '../top', 'mv', 'two', 'moved')
+    yield step('-C', '../top', 'commit', '-qm', 'move')
+    yield step('-C', '../top', 'switch', '-q', '--detach', '--recurse-submodules', 'HEAD^')
+    yield step('-C', '../top', 'submodule', 'status')
+    yield step('-C', '../top', 'rm', '-q', 'two')
+    yield step('-C', '../top', 'worktree', 'add', '-q', '--detach', '../linked')
+    yield step('-C', '../linked', 'status', '--short')
+    yield step('-C', '../top', 'worktree', 'remove', '../linked')
+    yield step('-C', '../top', 'submodule--helper', 'gitdir', 'absent')
+
+
+def gitdir_clones(r):
+    gitdir_sources(r)
+    r.setup('init', '-q', '-b', 'main', '../middle')
+    r.setup('-C', '../middle', 'submodule', 'add', '-q', '../leaf', 'deep/leaf')
+    r.setup('-C', '../middle', 'commit', '-qm', 'middle')
+    r.setup('init', '-q', '-b', 'main', '../top')
+    for name in ('middle', 'middle/objects'):
+        r.setup('-C', '../top', 'submodule', 'add', '-q', '--name', name, '../middle', name.replace('/', '-'))
+    r.setup('-C', '../top', 'commit', '-qm', 'top')
+    yield step('clone', '-q', '../top', '../plain')
+    yield step('-C', '../plain', 'submodule', 'init', 'middle')
+    yield step('-C', '../plain', 'submodule', 'update')
+    yield step('-C', '../plain', 'submodule', 'update', '--init', '--recursive', 'middle-objects')
+    yield step('-C', '../plain', 'submodule', 'status', '--recursive')
+    # Existing checkouts stay usable before their gitdirs are recorded.
+    r.setup('-C', '../plain', 'config', '--unset', 'submodule.middle.gitdir')
+    yield step('-C', '../plain', 'status', '--short')
+    yield step('-C', '../plain', 'submodule', 'init', 'middle')
+    yield step('-C', '../plain', 'config', 'submodule.middle.gitdir')
+    yield step('clone', '-q', '--recurse-submodules', '../middle', '../whole')
+    recorded = r.setup('-C', '../whole', 'config', 'submodule.deep/leaf.gitdir').strip()
+    assert recorded == bytes(r.base / 'whole/.git/modules/deep%2fleaf')
+    yield step('-C', '../whole', 'submodule', 'status')
+    yield step('-C', '../whole/deep/leaf', 'rev-parse', 'HEAD')
 
 
 def reconnect(r):
@@ -617,7 +689,8 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,
          'nested.tracked-add': tracked_add, 'nested.mixed-storage': mixed_storage,
          'nested.relative-add': relative_add, 'nested.file-add': file_add,
-         'nested.partial-mapping': partial_mapping, 'nested.reconnect': reconnect,
+         'nested.partial-mapping': partial_mapping,
+         'nested.gitdirs': gitdirs, 'nested.gitdir-clones': gitdir_clones, 'nested.reconnect': reconnect,
          'push.partial-child': lambda r: recursive_push(r, True),
          'nested.recursive-autostash': recursive_autostash,
          'nested.configured-autostash': lambda r: recursive_autostash(r, True),

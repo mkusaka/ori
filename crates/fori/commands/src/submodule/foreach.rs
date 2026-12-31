@@ -63,8 +63,7 @@ pub(super) fn populated(repo: &Repository, root: &Path, path: &[u8], name: &[u8]
     let dot = dir.join(".git");
     match dot.symlink_metadata() {
         Ok(m) if m.is_file() => {
-            let modules = mapping::directory(&repo.layout.git_dir, b"modules")?;
-            let expected = mapping::directory(&modules, name)?;
+            let expected = mapping::attached(repo, name)?;
             // Resolve the pointer without loading configuration from an
             // untrusted location outside this superproject.
             let actual =
@@ -73,7 +72,8 @@ pub(super) fn populated(repo: &Repository, root: &Path, path: &[u8], name: &[u8]
                 // Renaming the manifest section doesn't move an existing
                 // path-named gitdir. Still require a checked modules child
                 // and verify the old repository points back to this tree.
-                if name == path || actual != mapping::directory(&modules, path)? {
+                let modules = mapping::directory(&repo.layout.git_dir, b"modules")?;
+                if repo.layout.submodule_paths || name == path || actual != mapping::directory(&modules, path)? {
                     return Err(Error::invalid("unexpected submodule gitdir"));
                 }
                 let old = Repository::discover_child(&dir, &[])?;
