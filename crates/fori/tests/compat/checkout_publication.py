@@ -1261,6 +1261,108 @@ def patch_filter_refresh(base, trace, table):
         print('patch filter refresh', table, matches, 'PASS')
 
 
+def patch_indexed_rules(base, trace, table):
+    for case in ('matching', 'driver', 'eol'):
+        r = Repo(base/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        folder = r.root/'gone'
+        folder.mkdir()
+        file, attrs = folder/'a', folder/'.gitattributes'
+        file.write_bytes(b'base\n')
+        os.utime(file, (1577880000,) * 2)
+        rule = {'matching': b'text eol=crlf', 'driver': b'filter=hidden', 'eol': b'text eol=lf'}[case]
+        attrs.write_bytes(b'a ' + rule + b'\n')
+        r.git('add gone')
+        r.git('commit -qm nested')
+        attrs.unlink()
+        file.unlink()
+        folder.rmdir()
+        (r.root/'.gitattributes').write_bytes(b'gone/a text eol=crlf\n')
+        r.git(['config', 'filter.hidden.clean', 'printf C >>.git/events; cat'])
+        r.git(['config', 'filter.hidden.smudge', 'printf S >>.git/events; cat'])
+        staged = r.git('ls-files -s gone')
+        p = r.run('checkout -p -- gone/a', b'y\n', exe=FORI)
+        check(not p.returncode and file.read_bytes() == b'base\r\n' and not attrs.exists(), (case, p))
+        check(not (r.dot/'events').exists() and r.git('ls-files -s gone') == staged, case)
+        stamp = file.stat().st_mtime_ns if case == 'matching' else 1577880000 * 10**9
+        check(b'mtime: %d:%d' % divmod(stamp, 10**9) in r.git('ls-files --debug gone/a'), case)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+        print('patch indexed rules', table, case, 'PASS')
+
+
+def patch_plain_rules(base, trace, table):
+    for case in ('activate', 'late', 'lf', 'late-lf', 'auto', 'global', 'mode', 'missing', 'remove',
+                 'equivalent', 'other', 'inactive', 'override', 'index'):
+        r = Repo(base/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        r.git('config core.filemode true')
+        one, two = r.root/'one', r.root/'two'
+        attrs, config = r.dot/'info/attributes', r.dot/'config'
+        late = case.startswith('late')
+        initial = b'one -diff\n' if case in ('missing', 'remove') else b''
+        if late:
+            initial += b'two filter=other\n'
+        attrs.write_bytes(initial)
+        if case == 'remove':
+            r.git('rm -q one')
+            r.git('commit -qm absent')
+        if case == 'missing':
+            one.unlink()
+        else:
+            one.write_bytes(b'unsaved\r\n')
+        if case == 'mode':
+            one.chmod(0o755)
+        two.write_bytes(b'unsaved sibling\n')
+        if case in ('remove', 'index'):
+            r.git('add one two')
+        rule = b'one filter=view\n'
+        extra = b'\n[filter "view"]\n smudge = touch .git/unexpected\n'
+        if case in ('lf', 'late-lf'):
+            rule, extra = b'one text eol=lf\n', b''
+        elif case in ('auto', 'override'):
+            rule, extra = b'', b'\n[core]\n autocrlf = input\n'
+        elif case == 'global':
+            rule, extra = b'', b'\n[core]\n attributesfile = custom\n'
+            (r.root/'custom').write_bytes(b'one text eol=lf\n')
+        elif case == 'other':
+            rule = b'unselected filter=view\n'
+        elif case == 'equivalent':
+            rule, extra = b'# unchanged\n', b'\n# note\n'
+        elif case == 'inactive':
+            extra = b''
+        (r.dot/'rules').write_bytes(initial + rule)
+        swap = '; mv .git/changed .git/config; mv .git/rules .git/info/attributes'
+        display = 'printf D >>.git/events; cat' + ('' if late else swap)
+        smudge = 'printf S >>.git/events; cat' + (swap if late else '')
+        r.git(['config', 'filter.other.smudge', smudge])
+        changed = config.read_bytes() + extra
+        (r.dot/'changed').write_bytes(changed)
+        index = (r.dot/'index').read_bytes()
+        originals = [(p, p.stat(), p.read_bytes()) for p in (one, two) if p.exists()]
+        cmd = {'remove': ['restore', '-SWps', 'HEAD^0'], 'index': ['reset', '-p']}.get(case, ['checkout', '-p'])
+        override = ['-c', 'core.autocrlf=false'] if case == 'override' else []
+        p = r.run([*override, '-c', 'core.abbrev=no', '-c', 'color.ui=always', '-c', 'interactive.diffFilter=' + display,
+                   *cmd, '--', 'one', 'two'], b'y\n' * 5, exe=FORI)
+        check((r.dot/'events').read_bytes() == (b'DS' if late else b'D'), (case, p))
+        check(config.read_bytes() == changed and attrs.read_bytes() == initial + rule, case)
+        check(not (r.dot/'unexpected').exists(), case)
+        if case in ('equivalent', 'other', 'inactive', 'override'):
+            check(not p.returncode and one.read_bytes() == b'one\n' and two.read_bytes() == b'two\n', p)
+        else:
+            if case == 'index':
+                check(not p.returncode and r.git('show :one') == b'one' and r.git('show :two') == b'two', p)
+            else:
+                message = b'attributes changed' if case in ('lf', 'late-lf') else b'filter settings changed'
+                check(p.returncode == 128 and message in p.stderr, (case, p))
+                check((r.dot/'index').read_bytes() == index and one.exists() == (case != 'missing'), case)
+            for path, stat, data in originals:
+                check(os.path.samestat(stat, path.stat()) and path.stat().st_mode == stat.st_mode, case)
+                check(path.read_bytes() == data, case)
+        writers.check_locks(r)
+        check(not list(r.dot.glob('.fori-stage-*')), case)
+        r.git('fsck --strict')
+        print('patch plain rules', table, case, 'PASS')
+
+
 def patch_inactive_filter(base, trace, table):
     for case in ('display', 'late', 'both', 'mode', 'missing', 'remove', 'empty', 'unrelated', 'unchanged'):
         r = Repo(base/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -3902,6 +4004,8 @@ if __name__ == '__main__':
             restore_selection_preflight(root/f'restore-selection-{table}', trace, table)
             patch_mode_retry(root/f'mode-retry-{table}', trace, table)
             patch_mode_preflight(root/f'mode-{table}', trace, table)
+            patch_indexed_rules(root/f'indexed-rules-{table}', trace, table)
+            patch_plain_rules(root/f'plain-rules-{table}', trace, table)
             patch_inactive_filter(root/f'inactive-{table}', trace, table)
             patch_filter_refresh(root/f'filter-refresh-{table}', trace, table)
             patch_mode_rules(root/f'mode-rules-{table}', trace, table)

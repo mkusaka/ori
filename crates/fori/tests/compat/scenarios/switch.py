@@ -887,6 +887,48 @@ def split_patch_mode(command, down, case):
     return scenario
 
 
+def patch_text_refresh(route, rule, nested):
+    import shutil
+    name = 'dir/deep/a' if nested else 'a'
+
+    def scenario(r):
+        raw = rule.startswith('raw-')
+        original = b'base $Id$' + (b'\r\n' if raw else b'\n')
+        os.utime(r.write(name, original), (1577880000,) * 2)
+        r.setup('add', name)
+        r.setup('commit', '-qm', 'original')
+        r.setup('tag', 'prior')
+        attr = {'wide': 'working-tree-encoding=UTF-16LE', 'ident': 'ident'}.get(
+            rule, 'text eol=' + rule.removeprefix('raw-'))
+        r.write('.git/info/attributes', f'{name} {attr}\n'.encode())
+        if nested:
+            shutil.rmtree(r.root/'dir')
+            if route == 'apply':
+                r.setup('add', '-u')
+        else:
+            edit = 'edited $Id$' + ('\r\n' if rule.endswith('crlf') else '\n')
+            os.utime(r.write(name, edit.encode('utf-16le' if rule == 'wide' else 'utf-8')), (1577880010,) * 2)
+            if route == 'apply':
+                r.setup('add', name)
+        yield step(*PATCH_MODES[route], '--', name, data=b'y\n')
+        expected = original
+        if rule == 'ident':
+            expected = b'base $Id: ' + r.setup('rev-parse', ':' + name).strip() + b' $\n'
+        elif rule == 'wide':
+            expected = original.decode().encode('utf-16le')
+        elif rule == 'crlf':
+            expected = original.replace(b'\n', b'\r\n')
+        assert (r.root/name).read_bytes() == expected and r.setup('show', ':' + name) == original
+        if raw:
+            if route == 'apply':
+                assert b'size: 0\t' in r.setup('ls-files', '--debug', name)
+        else:
+            check_patch_stat(r, name)
+        yield step('diff-files', '--name-only', '-z')
+        yield step('status', '--porcelain=v2', '-z')
+    return pin_replaced(scenario, name=name)
+
+
 def inactive_patch_filter(route, driver, case):
     def scenario(r):
         r.setup('config', 'core.filemode', 'true')
@@ -10216,6 +10258,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{args[0]}.patch-mode-{route}-{case}': patch_mode(route, case)
             for route, args in PATCH_MODES.items()
             for case in ('up', 'down', 'binary', 'empty', 'reject', 'mode', 'text', 'all', 'skip', 'filter')},
+         **{f'{PATCH_MODES[route][0]}.patch-refresh-{route}-{rule}-{location}':
+            patch_text_refresh(route, rule, location == 'nested')
+            for route in ('work', 'apply') for rule in ('lf', 'crlf', 'wide', 'ident', 'raw-lf', 'raw-crlf')
+            for location in ('present', 'nested')},
          **{f'{PATCH_MODES[route][0]}.patch-inactive-{route}-{driver}-{case}': inactive_patch_filter(route, driver, case)
             for route in ('work', 'apply') for driver in ('unset', 'empty', 'clean', 'optional', 'smudge', 'wide')
             for case in ('mode', 'mixed', 'binary', 'plain', 'restore' if route == 'work' else 'remove')},

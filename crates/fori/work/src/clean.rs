@@ -329,6 +329,21 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         self.find_parent(name)?;
         self.convert(name, out)
     }
+    /// Check the rules for a prospective checkout, including indexed rules below missing
+    /// directories. Do not reopen parents between approving the rules and converting.
+    pub fn convert_indexed_if(
+        &mut self,
+        name: &[u8],
+        out: &mut Vec<u8>,
+        accept: impl FnOnce(&fori_repo::Resolved<'_>) -> Result<bool>,
+    ) -> Result<bool> {
+        self.indexed_parents(name)?;
+        if !accept(&self.attrs.query(name, false))? {
+            return Ok(false);
+        }
+        self.convert(name, out)?;
+        Ok(true)
+    }
     fn convert(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<bool> {
         let attrs = self.attrs.query(name, false);
         let encoding = crate::encoding::Encoding::select(&attrs)?;

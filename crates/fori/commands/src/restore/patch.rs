@@ -22,10 +22,8 @@ struct Replacement<H: HashKind> {
     name: Vec<u8>,
     before: Option<(FileStat, Item<H>)>,
     recipe: Recipe,
-    input_eol: &'static str,
-    unconfigured_filter: bool,
+    input_eol: Option<&'static str>,
     mode: u32,
-    mode_patch: bool,
     data: Vec<u8>,
     saved: Option<Vec<u8>>,
     work_only: bool,
@@ -47,11 +45,8 @@ fn verify_drivers<H: HashKind>(
     snapshot: &Snapshot<H>,
     choices: &[Replacement<H>],
 ) -> Result<()> {
-    let mut names = choices.iter().filter_map(|choice| choice.recipe.1.as_deref()).peekable();
-    let mut inactive = choices.iter().filter(|c| c.unconfigured_filter).peekable();
-    if names.peek().is_none() && inactive.peek().is_none() && !choices.iter().any(|c| c.mode_patch) {
-        return Ok(());
-    }
+    let names = choices.iter().filter_map(|choice| choice.recipe.1.as_deref());
+    let mut inactive = choices.iter().filter(|c| c.recipe.1.is_none()).peekable();
     let fresh = crate::sparse_checkout::current_repo(ctx)?;
     let old = &ctx.repo.policies()?.conversion;
     let new = &fresh.policies()?.conversion;
@@ -104,7 +99,10 @@ fn install<H: HashKind>(
     }
     let staged = !matches!(destination, Destination::Work | Destination::ApplyWork | Destination::Stash);
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
-    verify_drivers(ctx, objects, &snapshot, &choices)?;
+    let checkout = work.is_some() && destination != Destination::Stash;
+    if checkout {
+        verify_drivers(ctx, objects, &snapshot, &choices)?;
+    }
     let mut states = Vec::new();
     let mut bodies = Vec::new();
     let mut updates = Updates::for_image(&snapshot);
@@ -222,8 +220,7 @@ fn install<H: HashKind>(
                             && !choice.work_only
                             && choice.index_mode == choice.mode
                             && choice.index_data.is_none()
-                            && choice.recipe.1.is_none()
-                            && !((choice.mode_patch || choice.unconfigured_filter) && choice.recipe.0.is_some()),
+                            && choice.recipe == (None, None),
                 );
             }
         }
@@ -235,10 +232,10 @@ fn install<H: HashKind>(
     // Hunks, object IDs and staged data use canonical bytes. Only the worktree
     // copy is converted, after confirming the rules shown during selection.
     let converted;
-    if work.is_some() && destination != Destination::Stash && !plan.files.is_empty() {
+    if checkout && !plan.files.is_empty() {
         let prepared = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
         let selected = choices.iter().filter(|c| c.mode != 0).map(|c| &c.recipe);
-        if !prepared.recipes().iter().eq(selected.clone()) {
+        if !prepared.recipes().iter().eq(selected) {
             return Err(Error::invalid("attributes changed during patch selection"));
         }
         if prepared.recipes().iter().any(|r| *r != (None, None)) {
@@ -249,97 +246,60 @@ fn install<H: HashKind>(
             })?;
             if prepared.has_filters() {
                 verify_drivers(ctx, objects, &snapshot, &choices)?;
-                let current = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
-                if !current.recipes().iter().eq(selected) {
-                    return Err(Error::invalid("attributes changed during patch conversion"));
-                }
-            }
-            let needs_proof = |c: &Replacement<H>| {
-                c.recipe != (None, None)
-                    && (c.before.is_none() || c.mode_patch || c.unconfigured_filter || c.recipe.1.is_some())
-            };
-            if choices.iter().any(needs_proof) {
-                let config = &ctx.repo.policies()?.conversion;
-                let mut cleaner = local_rules()?;
-                let mut index = snapshot.index.cursor();
-                let outputs = choices.iter().filter(|c| c.mode != 0);
-                for ((choice, bytes), same) in outputs.zip(&converted).zip(&mut refresh) {
-                    if *same
-                        || !needs_proof(choice)
-                        || choice.recipe.1.as_deref().is_some_and(|name| !optional_output_filter(config, name))
-                    {
-                        continue;
-                    }
-                    // The actual output must clean back to the staged bytes and mode.
-                    // Require a loaded parent so the proof cannot discover a new filter on a second lookup.
-                    if let Some(end) = choice.name.iter().rposition(|&b| b == b'/')
-                        && cleaner.stat_cached(&choice.name[..end])?.is_none()
-                    {
-                        continue;
-                    }
-                    let attrs = cleaner.attributes(&choice.name, false)?;
-                    if checkout_index::recipe(&attrs, config)? != choice.recipe {
-                        return Err(Error::invalid("attributes changed before patch refresh"));
-                    }
-                    let mut canonical = bytes.to_vec();
-                    cleaner.convert_input(&choice.name, &mut canonical)?;
-                    if staged && !choice.work_only {
-                        *same = choice.index_mode == choice.mode
-                            && canonical == choice.index_data.as_ref().unwrap_or(&choice.data).as_slice();
-                    } else if let Some(entry) = index.get(&choice.name, 0)?
-                        && !entry.flags.intent_to_add
-                        && !entry.flags.skip_worktree
-                        && entry.mode == choice.mode
-                        && hash_object::<H>(ObjectKind::Blob, &canonical)? == entry.id
-                    {
-                        if preimage_stat(choice, entry).is_none() {
-                            updates.push(
-                                &choice.name,
-                                Action::Stage(0, entry.id, entry.mode, Default::default(), entry.flags),
-                            );
-                        }
-                        *same = true;
-                    }
-                }
             }
             bodies = converted.iter().map(AsRef::as_ref).collect();
         }
     }
-    // A mode-only decision still rewrites bytes. Check clean rules after prompts and sibling filters.
-    if work.is_some() && destination != Destination::Stash && choices.iter().any(|c| c.mode == 0 || c.mode_patch) {
+    if checkout {
         let mut cleaner = local_rules()?;
         let config = &ctx.repo.policies()?.conversion;
-        let mut stats = refresh.iter_mut();
+        let mut index = snapshot.index.cursor();
+        let mut outputs = bodies.iter().zip(&mut refresh);
         for choice in &choices {
-            let same = if choice.mode != 0 { stats.next() } else { None };
-            if choice.mode != 0 && !choice.mode_patch {
-                continue;
-            }
-            // Pin the existing parent before convert_input can look up a driver again.
-            let attrs = if choice.mode_patch {
-                cleaner.attributes(&choice.name, false)?
-            } else {
-                cleaner.checkout_attributes(&choice.name)?
-            };
-            // A clean-only rule such as text eol=lf need not change the checkout recipe.
-            if fori_work::eol_attr(&attrs) != choice.input_eol
+            let attrs = cleaner.checkout_attributes(&choice.name)?;
+            // Clean-only rules such as text eol=lf need not change the checkout recipe.
+            if choice.input_eol.is_some_and(|eol| fori_work::eol_attr(&attrs) != eol)
                 || checkout_index::recipe(&attrs, config)? != choice.recipe
             {
                 return Err(Error::invalid(if choice.mode == 0 {
                     "attributes changed before patch removal"
                 } else {
-                    "attributes changed before patch mode change"
+                    "attributes changed during patch selection"
                 }));
             }
-            // A blob committed before text normalization may contain literal CRLF.
-            if let Some(same) = same
-                && *same
-                && choice.recipe == (None, None)
-                && choice.data.contains(&b'\r')
+            if choice.mode == 0 {
+                continue;
+            }
+            let (bytes, same) = outputs.next().ok_or_else(|| Error::invalid("patch body count"))?;
+            if choice.recipe == (None, None) && (!*same || !bytes.contains(&b'\r'))
+                || choice.recipe.1.as_deref().is_some_and(|name| !optional_output_filter(config, name))
             {
-                let mut canonical = choice.data.clone();
-                cleaner.convert_input(&choice.name, &mut canonical)?;
-                *same = canonical == choice.data;
+                continue;
+            }
+            let mut canonical = bytes.to_vec();
+            // Missing directories can expose indexed rules that were not used for checkout.
+            if !cleaner.convert_indexed_if(&choice.name, &mut canonical, |attrs| {
+                Ok(choice.input_eol.is_none_or(|eol| fori_work::eol_attr(attrs) == eol)
+                    && checkout_index::recipe(attrs, config)? == choice.recipe)
+            })? {
+                *same = false;
+                continue;
+            }
+            if staged && !choice.work_only {
+                *same = choice.index_mode == choice.mode
+                    && canonical == choice.index_data.as_ref().unwrap_or(&choice.data).as_slice();
+            } else if let Some(entry) = index.get(&choice.name, 0)?
+                && !entry.flags.intent_to_add
+                && !entry.flags.skip_worktree
+                && entry.mode == choice.mode
+                && hash_object::<H>(ObjectKind::Blob, &canonical)? == entry.id
+            {
+                if !*same && preimage_stat(choice, entry).is_none() {
+                    updates.push(&choice.name, Action::Stage(0, entry.id, entry.mode, Default::default(), entry.flags));
+                }
+                *same = true;
+            } else {
+                *same = false;
             }
         }
     }
@@ -727,8 +687,7 @@ struct File<H: HashKind> {
     new: Option<Item<H>>,
     stat: Option<FileStat>,
     recipe: Recipe,
-    input_eol: &'static str,
-    unconfigured_filter: bool,
+    input_eol: Option<&'static str>,
     index: IndexCheck,
     binary: bool,
     whitespace: Option<Style>,
@@ -1104,8 +1063,7 @@ fn collect<H: HashKind>(
         let mut after = Vec::new();
         let mut stat = None;
         let mut recipe = (None, None);
-        let mut input_eol = "";
-        let mut unconfigured_filter = false;
+        let mut input_eol = None;
         let skipped = e.is_some_and(|entry| entry.flags.skip_worktree);
         if let Some(work) = &work
             && !skipped
@@ -1142,9 +1100,7 @@ fn collect<H: HashKind>(
                 let config = &ctx.repo.policies()?.conversion;
                 let attrs = cleaner.checkout_attributes(name)?;
                 recipe = checkout_index::recipe(&attrs, config)?;
-                input_eol = fori_work::eol_attr(&attrs);
-                unconfigured_filter =
-                    recipe.1.is_none() && matches!(attrs.get(b"filter"), fori_repo::Attribute::Value(_));
+                input_eol = Some(fori_work::eol_attr(&attrs));
                 if conflicted_rules && recipe.1.is_some() {
                     return Err(Error::unsupported("interactive filter with conflicted attributes"));
                 }
@@ -1274,7 +1230,6 @@ fn collect<H: HashKind>(
             stat,
             recipe,
             input_eol,
-            unconfigured_filter,
             index,
             binary,
             whitespace,
@@ -1830,7 +1785,6 @@ fn interact<H: HashKind>(
     let mut pending = pending.into_iter().flatten();
     for slot in files {
         let Slot::Selectable(file) = slot else { continue };
-        let mode_patch = file.stat.is_some() && file.old.zip(file.new).is_some_and(|(a, b)| a.mode != b.mode);
         let path = &file.name;
         let (header, mut pieces, body) = match pending.next() {
             Some(prepared) => prepared,
@@ -1884,9 +1838,7 @@ fn interact<H: HashKind>(
                     before: file.stat.zip(current),
                     recipe: file.recipe,
                     input_eol: file.input_eol,
-                    unconfigured_filter: file.unconfigured_filter,
                     mode,
-                    mode_patch,
                     index_mode: mode,
                     data,
                     saved: None,
@@ -1988,9 +1940,8 @@ fn interact<H: HashKind>(
                 } else {
                     index_failure(path, applied.err())?;
                     fallback = true;
-                    // For converted mode patches only the actual output can prove a stat refresh.
-                    work_only =
-                        mode == 0 || data != index || mode != staged_mode || mode_patch && file.recipe != (None, None);
+                    // Only the actual converted output can prove a stat refresh.
+                    work_only = mode == 0 || data != index || mode != staged_mode || file.recipe != (None, None);
                 }
             } else if matches!(file.index, IndexCheck::Unmerged) {
                 let mut err = io::stderr().lock();
@@ -2023,9 +1974,7 @@ fn interact<H: HashKind>(
                 before,
                 recipe: file.recipe,
                 input_eol: file.input_eol,
-                unconfigured_filter: file.unconfigured_filter,
                 mode,
-                mode_patch,
                 data,
                 saved,
                 work_only,
