@@ -112,7 +112,7 @@ pub(super) fn plan<H: HashKind>(
     let old = revision::tree(&objects, from, &mut buf)?;
     let new = revision::tree(&objects, to, &mut buf)?;
     // A local obstruction skips this entire subtree, not independent siblings.
-    if from != to && !switch::probe_submodule_update(ctx, &objects, from, to, false)? {
+    if (options.force || from != to) && !switch::probe_submodule_update(ctx, &objects, from, to, options.force)? {
         return Ok(None);
     }
     let store = stage::Store(&objects);
@@ -120,7 +120,7 @@ pub(super) fn plan<H: HashKind>(
     fori_diff::tree_to_tree(&store, Some(old), Some(new), |change| {
         let link = |item: fori_diff::Item<H>| item.mode == 0o160000;
         if change.path == b".gitmodules" || change.before.is_some_and(link) != change.after.is_some_and(link) {
-            if !init || change.before.is_some_and(link) || change.after.is_none() {
+            if options.force || !init || change.before.is_some_and(link) || change.after.is_none() {
                 return Err(Error::unsupported("recursive update removing or replacing nested layout"));
             }
             changed = true;
@@ -128,7 +128,7 @@ pub(super) fn plan<H: HashKind>(
         Ok(())
     })?;
     let manifest = Stamp::get(&ctx.root()?.join(".gitmodules"))?;
-    if from == to {
+    if from == to && !options.force {
         // Git uses this intermediate's index. Only use its tree when the
         // gitlinks and both copies of the manifest agree with that tree.
         Fresh::<H>::check_checkout(ctx, to)?;
@@ -143,6 +143,9 @@ pub(super) fn plan<H: HashKind>(
         }
         Ok(())
     })?;
+    if options.force && !links.is_empty() {
+        Fresh::<H>::check_checkout(ctx, from)?;
+    }
     if options.remote && !links.is_empty() && from != to {
         let actual = mapping::read(ctx.root()?)?.ok_or_else(|| Error::unsupported("missing nested manifest"))?;
         if changed || !super::same_config(&actual, &cfg) {
@@ -171,8 +174,8 @@ pub(super) fn plan<H: HashKind>(
             return Err(Error::unsupported("recursive checkout of configured grandchild"));
         }
         let Some(dir) = foreach::populated(&ctx.repo, ctx.root()?, path, module.name)? else {
-            if options.remote {
-                return Err(Error::unsupported("nested remote initial checkout"));
+            if options.remote || options.force {
+                return Err(Error::unsupported("nested remote or forced initial checkout"));
             }
             let source = match known {
                 Some(source) => std::borrow::Cow::Borrowed(source),
@@ -217,16 +220,19 @@ pub(super) fn plan<H: HashKind>(
         };
         let store = leaf.objects::<H>()?;
         let missing = !store.contains(&target)?;
-        if missing && (options.no_fetch || options.remote) {
+        if missing && (options.no_fetch || options.remote || options.force) {
             return Err(Error::unsupported("recursive submodule leaf requires fetch"));
         }
         let nested = !missing && has_links(&store, target, &mut buf)?;
-        if !missing && head == target && !nested {
+        if !options.force && !missing && head == target && !nested {
             continue;
         }
         let position = start + 1 + populated.len();
         if position >= 32 {
             return Err(Error::unsupported("large submodule update group"));
+        }
+        if options.force {
+            checkout.inspect_discard(&leaf, target)?;
         }
         let display = super::display_path(&options.super_prefix, top, &dir);
         let mut children = Vec::new();
@@ -236,7 +242,7 @@ pub(super) fn plan<H: HashKind>(
         } else if nested {
             drop(store);
             if let Some(tree) = plan(&leaf, head, target, options, top, depth + 1, position)? {
-                if head == target && tree.populated.is_empty() {
+                if !options.force && head == target && tree.populated.is_empty() {
                     continue;
                 }
                 if tree.populated.iter().any(|m| matches!(m.target, super::Destination::Blocked)) {
@@ -248,7 +254,7 @@ pub(super) fn plan<H: HashKind>(
             } else {
                 super::Destination::Blocked
             }
-        } else if switch::probe_submodule_update(&leaf, &store, head, target, false)? {
+        } else if switch::probe_submodule_update(&leaf, &store, head, target, options.force)? {
             super::Destination::Local(target)
         } else {
             super::Destination::Blocked

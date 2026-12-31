@@ -8512,6 +8512,59 @@ def module_recursive_groups(r, moving, blocked, init=False):
         r.setup(*leaf, 'fsck', '--strict')
 
 
+def module_recursive_force(r, mode):
+    registered_child(r)
+    r.write('note', b'original')
+    r.setup('add', 'note')
+    r.setup('commit', '-qm', 'note')
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    outer = ('-C', '../outer')
+    middle = (*outer, '-C', 'middle')
+    leaf = (*middle, '-C', 'sub')
+    r.setup(*outer, *permit, 'submodule', 'add', '--name', 'parent', '../repo', 'middle')
+    r.setup(*outer, 'commit', '-qm', 'register')
+    r.setup(*outer, *permit, 'submodule', 'update', '--init', '--recursive')
+    parent = r.setup(*outer, 'rev-parse', ':middle')
+    target = r.setup('rev-parse', ':sub')
+    if mode in ('moving', 'leaf'):
+        r.setup(*leaf, 'checkout', '-q', 'HEAD^')
+    if mode == 'moving':
+        r.setup(*middle, 'commit', '-qam', 'previous pin')
+    r.setup(*leaf, 'switch', '-qc', 'attached')
+    r.write('../outer/middle/note', b'parent edit')
+    r.write('../outer/middle/sub/a', b'leaf edit')
+    if mode == 'staged':
+        r.setup(*middle, 'add', 'note')
+        r.setup(*leaf, 'add', 'a')
+        r.write('../outer/middle/sub/added', b'staged')
+        r.setup(*leaf, 'add', 'added')
+    r.write('../outer/middle/sub/other', b'keep')
+    for admin in ('parent', 'parent/modules/sub'):
+        hook = r.write('../outer/.git/modules/' + admin + '/hooks/post-checkout', b'#!/bin/sh\necho "$@" >>called\n')
+        hook.chmod(0o755)
+    old = [r.setup(*args, 'rev-parse', 'HEAD') for args in (middle, leaf)]
+    cached = r.setup(*middle, 'ls-files', '--debug', 'sub')
+    if mode == 'helper':
+        yield step(*outer, 'submodule--helper', 'update', '--recursive', '-f', '--super-prefix=prefix//')
+    else:
+        yield step(*outer, 'submodule', 'update', '--recursive', '--force', '--checkout')
+    root = r.base/'outer/middle'
+    current = r.setup(*middle, 'ls-files', '--debug', 'sub')
+    if mode == 'moving':
+        assert current != cached and b'ctime: 0:0' in current
+    else:
+        assert current == cached
+    for args, path, before, after in zip((middle, leaf), (root, root/'sub'), old, (parent, target)):
+        assert r.setup(*args, 'rev-parse', 'HEAD') == after
+        assert r.setup(*args, 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD\n'
+        assert (path/'called').read_bytes() == before.strip() + b' ' + after.strip() + b' 1\n'
+        r.setup(*args, 'diff', '--cached', '--exit-code')
+        r.setup(*args, 'fsck', '--strict')
+    assert (root/'note').read_bytes() == b'original' and (root/'sub/a').read_bytes() == b'two'
+    assert not (root/'sub/added').exists() and (root/'sub/other').read_bytes() == b'keep'
+
+
 def module_recursive_fetch(r, mode):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always', '-c', 'maintenance.auto=false')
@@ -9948,6 +10001,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
          'submodule.recursive-ancestors': module_recursive_ancestors,
+         **{'submodule.recursive-force-' + mode: lambda r, m=mode: module_recursive_force(r, m)
+            for mode in ('current', 'moving', 'leaf', 'staged', 'helper')},
          **{'submodule.recursive-fetch-' + mode: lambda r, m=mode: module_recursive_fetch(r, m)
             for mode in ('pinned', 'remote', 'moving', 'stable', 'siblings', 'helper')},
          **{'submodule.cached-remote-' + mode: lambda r, m=mode: module_cached_remote(r, m)

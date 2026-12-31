@@ -2473,6 +2473,18 @@ fn install_checked<H: HashKind>(
                     fori_diff::quote_path(out, path, high);
                     out.push(b'\n');
                 }
+                // A guarded forced checkout leaves an unchanged populated gitlink
+                // in place. Recreating its directory would clear the cached stat.
+                if operation == Operation::Discard
+                    && recursion.is_none()
+                    && verify.is_some()
+                    && branch.is_some()
+                    && sparse_rules.is_none()
+                    && index == next
+                    && entry.is_some_and(|e| e.stage == 0 && e.flags == fori_index::Flags::default())
+                {
+                    continue;
+                }
                 Disk::Missing
             } else if file.mode & 0o170000 == 0o040000 && entry.is_some_and(|e| e.mode == 0o160000) {
                 if let Some(batch) = nested.as_ref().filter(|batch| batch.removes(path)) {

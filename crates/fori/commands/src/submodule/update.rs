@@ -634,6 +634,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 continue;
             }
             if let Some(parent) = &branch
+                && !plan.opts.force
                 && head == Some(target)
             {
                 // A stationary intermediate contributes its original guards,
@@ -945,8 +946,8 @@ impl<H: HashKind> Plan<H> {
             if !self.opts.remote && !self.opts.recursive && !self.opts.force && head == Some(entry.id) {
                 continue;
             }
-            if self.opts.recursive && self.opts.force {
-                return Err(Error::unsupported("recursive forced checkout"));
+            if self.opts.recursive && self.opts.force && (self.opts.remote || self.strategy.is_some()) {
+                return Err(Error::unsupported("recursive forced remote or strategy checkout"));
             }
             let mut checkout = batch::Checkout::capture(&repo, resolved.name)?;
             let target = if self.opts.remote {
@@ -971,7 +972,7 @@ impl<H: HashKind> Plan<H> {
                     Ok((ObjectKind::Commit, _)) => Destination::Local(target),
                     Ok(_) => return Err(Error::invalid("submodule target is not a commit")),
                     Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
-                        if self.opts.no_fetch || self.strategy.is_some() {
+                        if self.opts.no_fetch || self.strategy.is_some() || self.opts.recursive && self.opts.force {
                             return Err(Error::unsupported("submodule update requires fetch"));
                         }
                         Destination::Fetch(UpdateTarget::Pinned(target))
@@ -997,6 +998,9 @@ impl<H: HashKind> Plan<H> {
                     && let Destination::Local(to) = &target
                 {
                     let before = head.ok_or_else(|| Error::unsupported("recursive update on unborn branch"))?;
+                    if self.opts.force {
+                        checkout.inspect_discard(&child, *to)?;
+                    }
                     let Some(nested) = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd, depth, 0)? else {
                         checkout_failure(*to, &display)?;
                         self.last_blocked = Some(self.changes.len());

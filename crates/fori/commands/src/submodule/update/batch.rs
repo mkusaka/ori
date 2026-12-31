@@ -10,6 +10,7 @@ use std::{ffi::OsString, io, os::unix::fs::MetadataExt, path::Path};
 pub(super) struct Checkout<H: HashKind> {
     name: Vec<u8>,
     tracking: Option<(Vec<u8>, fori_refs::Resolved<H>)>,
+    discard: Vec<(Vec<u8>, Option<Stamp>)>,
     index: Option<Stamp>,
     gitfile: Option<Stamp>,
     alternates: Option<Stamp>,
@@ -48,11 +49,69 @@ impl<H: HashKind> Checkout<H> {
         Ok(Self {
             name,
             tracking: None,
+            discard: Vec::new(),
             index: Stamp::get(&layout.index_file)?,
             gitfile: gitfile(root, &layout.git_dir)?,
             alternates: alternates(&layout.objects_dir)?,
             root: directory(root)?,
             admin: directory(&layout.git_dir)?,
+        })
+    }
+
+    // Force covers the inspected edits, not subsequent peer or hook writes.
+    // Watch indexed paths and additions from the incoming tree.
+    pub(super) fn inspect_discard(&mut self, ctx: &Context<'_>, target: Id<H>) -> Result<()> {
+        let root = ctx.root()?;
+        let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let mut watch = |path: &[u8]| -> Result<()> {
+            if self.discard.len() >= 65_536 {
+                return Err(Error::unsupported("large recursive forced checkout"));
+            }
+            let (file, _) = super::mapping::status_path(root, path)?;
+            self.discard.push((path.to_owned(), Stamp::get(&file)?));
+            Ok(())
+        };
+        for slot in image.index.slots() {
+            let entry = image.index.entry(slot)?;
+            if entry.stage != 0 || entry.flags != fori_index::Flags::default() {
+                return Err(Error::unsupported("special recursive forced index entry"));
+            }
+            match entry.mode {
+                0o160000 => (),
+                0o100644 | 0o100755 => {
+                    watch(entry.path)?;
+                    if entry.path == b".gitmodules" {
+                        // A rewritten manifest would invalidate the descendant plan.
+                        let (bytes, mode) = super::mapping::contents(root)?
+                            .ok_or_else(|| Error::unsupported("missing recursive forced manifest"))?;
+                        if fori_core::hash_object::<H>(super::ObjectKind::Blob, &bytes)? != entry.id
+                            || (std::os::unix::fs::PermissionsExt::mode(&mode) & 0o100 != 0) != (entry.mode == 0o100755)
+                        {
+                            return Err(Error::unsupported("modified recursive forced manifest"));
+                        }
+                    }
+                }
+                _ => return Err(Error::unsupported("special recursive forced path")),
+            }
+        }
+        let objects = ctx.objects::<H>()?;
+        let tree = revision::tree(&objects, target, &mut Vec::new())?;
+        fori_diff::staged(&crate::stage::Store(&objects), Some(tree), &image.index, fori_diff::Intent::Show, |change| {
+            let link = |item: fori_diff::Item<H>| item.mode == 0o160000;
+            if change.before.is_some_and(link) != change.after.is_some_and(link) {
+                return Err(Error::unsupported("changing recursive forced gitlink layout"));
+            }
+            if let Some(item) = change.before
+                && !link(item)
+            {
+                if !matches!(item.mode, 0o100644 | 0o100755) {
+                    return Err(Error::unsupported("special recursive forced target"));
+                }
+                if change.after.is_none() {
+                    watch(change.path)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -82,6 +141,7 @@ impl<H: HashKind> Checkout<H> {
     // gitlinks survived checkout hooks; retain every other preflight identity.
     pub(super) fn detached(mut self, child: &Context<'_>, target: Id<H>, pins: &[(Vec<u8>, Id<H>)]) -> Result<Self> {
         let path = &child.repo.layout.index_file;
+        self.discard = Vec::new();
         self.name = b"HEAD".to_vec();
         self.index = Stamp::get(path)?;
         self.check(&child.repo, &child.overrides, Some(target))?;
@@ -119,6 +179,12 @@ impl<H: HashKind> Checkout<H> {
         }
         if alternates(&layout.objects_dir)? != self.alternates {
             return Err(Error::invalid("submodule alternates changed during update"));
+        }
+        for (path, expected) in &self.discard {
+            let (file, _) = super::mapping::status_path(root, path)?;
+            if Stamp::get(&file)? != *expected {
+                return Err(Error::invalid("submodule file changed before forced checkout"));
+            }
         }
         if let Some((name, expected)) = &self.tracking
             && revision::refs::<H>(&current.layout)?.resolve(fori_refs::RefName::new(name)?)? != *expected

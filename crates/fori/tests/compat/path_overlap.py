@@ -2600,6 +2600,88 @@ def cached_peer(base, trace, table, seed, mode, case):
         r.git(args + 'fsck --strict')
 
 
+def forced_peer(base, trace, table, seed, case):
+    r = Repo(base/case, FORI, trace, table, seed=seed)
+    root = r.root/'middle'
+    leaf = root/'deep/sub'
+    admin = r.dot/'modules/parent'
+    child = admin/'modules/child'
+    command = 'submodule update --force --recursive'
+    parent = r.git('rev-parse :middle')
+    target = r.git('-C middle rev-parse ' + parent.decode() + ':deep/sub')
+    r.git('-C middle/deep/sub switch -qc attached')
+    (root/'one').write_bytes(b'parent edit')
+    (leaf/'one').write_bytes(b'previous edit')
+    (leaf/'added').write_bytes(b'previous addition')
+    r.git('-C middle/deep/sub add one added')
+    check(not (leaf/'two').exists(), case)
+
+    def image(path):
+        if path.is_symlink():
+            return os.readlink(path)
+        if path.exists():
+            return path.stat().st_ino, path.read_bytes()
+        return None
+
+    def state():
+        files = (admin/'index', child/'index', root/'.gitmodules', root/'one', leaf/'one', leaf/'two', leaf/'added')
+        return ([image(f) for f in files], r.git('-C middle rev-parse HEAD'),
+                r.git('-C middle/deep/sub rev-parse HEAD'), r.run('-C middle/deep/sub symbolic-ref -q HEAD').stdout)
+
+    if case in ('symlink', 'layout', 'policy'):
+        if case == 'symlink':
+            (leaf/'two').symlink_to('one')
+        elif case == 'layout':
+            r.git('-C middle/deep/sub update-index --add --cacheinfo 160000,' + r.a + ',nested')
+        else:
+            r.git('-C middle config -f .gitmodules submodule.child.update none')
+        before = state()
+        result = r.run(command, exe=FORI)
+        check(result.returncode == 128 and state() == before, (case, result.stderr))
+    else:
+        saved = []
+
+        def edit():
+            if case == 'parent':
+                (root/'one').write_bytes(b'new parent edit')
+            elif case in ('early', 'leaf'):
+                (leaf/'one').write_bytes(b'new leaf edit')
+            elif case == 'replace':
+                (leaf/'copy').write_bytes((leaf/'one').read_bytes())
+                (leaf/'copy').replace(leaf/'one')
+            elif case == 'incoming':
+                (leaf/'two').write_bytes(b'new untracked file')
+            elif case == 'addition':
+                (leaf/'added').write_bytes(b'new addition')
+            elif case == 'remove':
+                (leaf/'one').unlink()
+            elif case == 'pin':
+                r.git('-C middle update-index --cacheinfo 160000,' + r.a + ',deep/sub')
+            elif case == 'unrelated':
+                (leaf/'other').write_bytes(b'keep')
+            saved.append(state())
+
+        lock = 'modules/parent/' + ('index.lock' if case in ('parent', 'early') else 'modules/child/index.lock')
+        ok = case in ('clean', 'unrelated')
+        result = r.overlap(command, 'after-create ' + lock, 'rev-parse HEAD', receipt=edit, pause_candidate=True,
+                           held=[lock], success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
+        if case == 'early':
+            check(state()[0][4:] == saved[0][0][4:] and state()[0][1] == saved[0][0][1] and
+                  state()[2:] == saved[0][2:], case)
+        elif not ok:
+            check(saved == [state()], (case, 'changed disputed checkout'))
+        else:
+            check(state()[1:] == (parent, target, b''), case)
+            check((root/'one').read_bytes() == (leaf/'one').read_bytes() == b'one\n', case)
+            check(not (leaf/'added').exists() and (leaf/'two').read_bytes() == b'two\n', case)
+            if case == 'unrelated':
+                check((leaf/'other').read_bytes() == b'keep', case)
+    check(not list(r.dot.rglob('*.lock')), case)
+    for args in ('', '-C middle ', '-C middle/deep/sub '):
+        r.git(args + 'fsck --strict')
+
+
 def ancestor_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     backend = 'reftable' if table else 'files'
@@ -2623,6 +2705,9 @@ def ancestor_peers(base, trace, table):
                 ancestor_peer(base/'hooks', trace, table, seed, moving, case)
         for case in ('pin', 'config', 'manifest', 'attach', 'pointer', 'alternate', 'directory', 'unrelated', 'unchanged'):
             ancestor_peer(base/str(moving), trace, table, seed, moving, case)
+        for case in ('parent', 'early', 'leaf', 'replace', 'incoming', 'addition', 'remove', 'pin',
+                     'symlink', 'layout', 'policy', 'unrelated', 'clean'):
+            forced_peer(base/'forced'/str(moving), trace, table, seed, case)
     for mode in ('direct', 'stable', 'moving'):
         cases = ['parent-tip', 'parent-redirect', 'clean', 'unrelated']
         if mode != 'direct':
