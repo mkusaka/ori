@@ -369,7 +369,7 @@ impl<H: HashKind> Fresh<H> {
         branch: Option<&[u8]>,
         policy: clone::modules::Policy,
         references: &clone::modules::References,
-    ) -> Result<()> {
+    ) -> Result<(super::children::Location, fori_refs::Resolved<H>)> {
         let locate = if self.retained() { locations } else { destination };
         if locate(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
@@ -450,15 +450,14 @@ impl<H: HashKind> Fresh<H> {
         if actual != Some(self.target) {
             return Err(Error::invalid("submodule source changed during clone"));
         }
-        if switch::checkout_reconnected(&mut child, target, &verify)? != ExitStatus::Success
-            || revision::head::<H>(&child.repo.layout)?.id != Some(self.target)
-        {
+        if switch::checkout_reconnected(&mut child, target, &verify)? != ExitStatus::Success {
             return Err(Error::invalid("submodule checkout failed"));
         }
+        let attached = checkout.attached(&child.repo, self.target, branch)?;
         if let Some(stage) = staged {
             stage.publish(ctx, &self.path, &self.name, &child.repo)?;
         }
-        Ok(())
+        Ok(attached)
     }
 
     fn check_config(ctx: &Context<'_>, name: &[u8]) -> Result<()> {

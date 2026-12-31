@@ -47,15 +47,30 @@ impl Location {
         Ok(())
     }
 
-    // Checkout intentionally changes HEAD and the index. A successful hook
-    // can still move HEAD again or reconnect the path to a different child.
-    pub(super) fn check_result<H: HashKind>(&self, repo: &Repository, target: fori_core::Id<H>) -> Result<()> {
-        self.check(repo)?;
-        let head = crate::revision::head::<H>(&repo.layout)?;
-        if head.name != b"HEAD" || head.id != Some(target) {
-            return Err(Error::invalid("submodule HEAD changed during checkout"));
+    // A failed first checkout can leave HEAD and partial files but no index.
+    // Allow independent staging: it is the existence, not the generation, that matters.
+    pub(super) fn check_index(&self, repo: &Repository) -> Result<()> {
+        if self.gitfile.is_some() && Stamp::get(&repo.layout.index_file)?.is_none() {
+            return Err(Error::invalid("submodule index changed: incomplete submodule checkout"));
         }
         Ok(())
+    }
+
+    // Checkout intentionally changes HEAD and the index. A successful hook
+    // can still move HEAD again or reconnect the path to a different child.
+    pub(super) fn check_result<H: HashKind>(
+        &self,
+        repo: &Repository,
+        target: fori_core::Id<H>,
+        name: &[u8],
+    ) -> Result<fori_refs::Resolved<H>> {
+        self.check(repo)?;
+        self.check_index(repo)?;
+        let head = crate::revision::head::<H>(&repo.layout)?;
+        if head.name != name || head.id != Some(target) {
+            return Err(Error::invalid("submodule HEAD changed during checkout"));
+        }
+        Ok(head)
     }
 }
 

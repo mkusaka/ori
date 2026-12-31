@@ -514,16 +514,14 @@ impl Add<'_> {
             {
                 return Err(Error::unsupported("submodule add layout"));
             }
-            // A failed initial checkout can leave HEAD and partial files but no index.
-            if child.layout.git_dir != dir.join(".git") && !child.layout.index_file.is_file() {
-                return Err(Error::invalid("incomplete submodule checkout; inspect the child index before adding"));
-            }
+            let location = super::children::Location::capture(&child)?;
+            location.check_index(&child)?;
             let current = revision::head::<H>(&child.layout)?;
             let head = current.id.ok_or_else(|| {
                 Error::invalid(format!("'{}' does not have a commit checked out", String::from_utf8_lossy(self.path)))
             })?;
             let inputs = super::fresh::Parent::configuration(&child.layout)?;
-            (Some((child, current, inputs)), None, head)
+            (Some((child, location, current, inputs)), None, head)
         } else {
             if retry || reconfigure {
                 return Err(Error::unsupported("re-registering an unpopulated submodule"));
@@ -651,12 +649,13 @@ impl Add<'_> {
             .publish_add(ctx, |check_index| {
                 let registration = Registration::prepare(root, &config, saved, original, &local, &manifest)?;
                 let mut stats = Vec::with_capacity(2);
-                let (repo, expected, inputs) = if let Some(plan) = fresh {
+                let (repo, location, expected, inputs) = if let Some(plan) = fresh {
                     parent.check(&ctx.repo)?;
                     registration.check()?;
                     check_parent()?;
                     check_index()?;
-                    plan.attach(ctx, self.quiet, self.branch, self.clone, &self.references)?;
+                    let (location, expected) =
+                        plan.attach(ctx, self.quiet, self.branch, self.clone, &self.references)?;
                     let dir = mapping::directory(root, self.path)?;
                     let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
                     let admin = mapping::directory(&modules, module_name)?;
@@ -670,8 +669,7 @@ impl Add<'_> {
                         super::children::Check::Exclusive,
                     )?
                     .repo;
-                    let current = revision::head::<H>(&repo.layout)?;
-                    if repo.layout.git_dir != admin || current.id != Some(head) {
+                    if repo.layout.git_dir != admin {
                         return Err(Error::invalid("submodule changed during attachment"));
                     }
                     let actual = tree
@@ -679,13 +677,15 @@ impl Add<'_> {
                         .ok_or_else(|| Error::invalid("missing fresh submodule"))?;
                     stats.push((self.path.to_vec(), actual.stat));
                     let inputs = super::fresh::Parent::configuration(&repo.layout)?;
-                    (repo, current, inputs)
+                    (repo, location, expected, inputs)
                 } else {
                     child.ok_or_else(|| Error::invalid("missing submodule checkout"))?
                 };
                 let check = move || {
                     check_parent()?;
                     mapping::directory(root, self.path)?;
+                    location.check(&repo)?;
+                    location.check_index(&repo)?;
                     inputs.check(&repo)?;
                     if revision::head::<H>(&repo.layout)? != expected {
                         return Err(Error::invalid("submodule changed during registration"));

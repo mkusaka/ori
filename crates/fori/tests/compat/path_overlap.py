@@ -1778,8 +1778,127 @@ def attached_peer(base, trace, table, seed, mode, case):
     r.git('-C sub fsck --full --strict')
 
 
+def attachment_result_peer(base, trace, table, seed, mode, change):
+    r = Repo(base/mode/change, FORI, trace, table, seed=seed)
+    r.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    r.git('clone -q . ../source')
+    r.git('-C ../source branch side HEAD^')
+    root = r.root/'sub'
+    admin = r.dot/'modules/lib'
+    command = '-c protocol.file.allow=always submodule add --name lib '
+    branch = 'side' if mode in ('branch', 'staged') else 'main'
+    if branch == 'side':
+        command += '-b side '
+    if mode == 'reuse':
+        r.git(command + '../source sub')
+        r.git('commit -qm register')
+        shutil.rmtree(root)
+        r.git('rm -qf sub')
+        r.git('commit -qm remove')
+        command += '-f '
+    if mode == 'existing':
+        admin.parent.mkdir()
+        r.git('clone -q --separate-git-dir=.git/modules/lib ../source sub')
+    hook = mode in ('branch', 'default', 'reuse')
+    if hook and mode != 'reuse':
+        # Make this a visible checkout. Install the actual peer action under the index lock.
+        template = base/mode/change/'template/hooks/post-checkout'
+        template.parent.mkdir(parents=True)
+        template.write_text('#!/bin/sh\nexit 0\n')
+        template.chmod(0o755)
+        r.env['GIT_TEMPLATE_DIR'] = str(template.parent.parent)
+    point = {'staged': 'after-exclusive sub', 'existing': 'after-create /.gitmodules.lock',
+             'config': 'after-rename /.git/config', 'manifest': 'after-exclusive /.gitmodules'}
+    gate = 'after-create modules/lib/index.lock' if hook else point[mode]
+    held = ['index.lock'] + (['modules/lib/index.lock'] if hook else [])
+    target = r.git('-C ../source rev-parse ' + branch)
+    ok = change in ('clean', 'unrelated', 'staging')
+    saved = []
+
+    def image():
+        return [(p.stat().st_ino, p.read_bytes()) if p.is_file() else None
+                for p in (r.dot/'config', r.root/'.gitmodules', r.dot/'index')]
+
+    def peer():
+        saved.append(image())
+        if hook:
+            script = {'attach': 'git branch peer HEAD && git symbolic-ref HEAD refs/heads/peer',
+                      'detach': 'git update-ref --no-deref HEAD "$2"',
+                      'pointer': 'cp .git replacement && mv replacement .git && ln .git saved',
+                      'index': 'mv "$(git rev-parse --git-path index)" saved',
+                      'unrelated': 'git branch peer HEAD && echo kept >note',
+                      'staging': 'echo staged >note && git add note', 'clean': ':'}[change]
+            path = admin/'hooks/post-checkout'
+            path.parent.mkdir(exist_ok=True)
+            path.write_text('#!/bin/sh\nset -e\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR\n'
+                            + script + '\necho "$2" >called\n')
+            path.chmod(0o755)
+        elif change == 'attach':
+            r.git('-C sub branch peer HEAD')
+            r.git('-C sub symbolic-ref HEAD refs/heads/peer')
+        elif change == 'pointer':
+            shutil.copyfile(root/'.git', root/'saved')
+            (root/'.git').unlink()
+            os.link(root/'saved', root/'.git')
+        elif change == 'index':
+            (admin/'index').rename(root/'saved')
+        elif change in ('root', 'admin'):
+            path = root if change == 'root' else admin
+            old = path.with_name('previous')
+            path.rename(old)
+            path.mkdir()
+            for entry in old.iterdir():
+                entry.rename(path/entry.name)
+        elif change == 'staging':
+            (root/'note').write_bytes(b'staged\n')
+            r.git('-C sub add note')
+        else:
+            check(change == 'clean', change)
+
+    result = r.overlap(command + '../source sub', gate, 'rev-parse HEAD', pause_candidate=True,
+                       receipt=peer, held=held, success=(ok, True))
+    check(len(saved) == 1, (mode, change, result, r.gated_stderr))
+    if hook:
+        check((root/'called').read_bytes().strip() == target, (mode, change, r.gated_stderr))
+    check(r.git('-C sub rev-parse HEAD') == target, (mode, change))
+    if change == 'detach':
+        check(r.run('-C sub symbolic-ref -q HEAD').returncode == 1, mode)
+    else:
+        expected = 'peer' if change == 'attach' else branch
+        check(r.git('-C sub symbolic-ref HEAD') == ('refs/heads/' + expected).encode(), (mode, change))
+    if change == 'pointer':
+        check((root/'.git').samefile(root/'saved'), mode)
+    elif change == 'index':
+        check(not (admin/'index').exists() and (root/'saved').read_bytes().startswith(b'DIRC'), mode)
+    elif change == 'staging':
+        check(r.git('-C sub show :note') == b'staged', mode)
+    elif change == 'unrelated':
+        check((root/'note').read_bytes() == b'kept\n' and r.git('-C sub rev-parse peer') == target, mode)
+    if ok:
+        check(r.git('rev-parse :sub') == target, mode)
+        check(r.git('show :.gitmodules') == (r.root/'.gitmodules').read_bytes().strip(), mode)
+    else:
+        check(saved == [image()], ('published disputed attachment', mode, change, result, r.gated_stderr))
+    check(result == (0 if ok else 128, 0) and not r.errors, (mode, change, result, r.errors))
+    check(b'not supported by fori yet' not in r.gated_stderr and not list(r.root.rglob('*.lock')), mode)
+    r.git('fsck --strict')
+    r.git('-C sub fsck --strict')
+
+
+def attachment_result_peers(base, trace, table, seed):
+    for mode in ('default', 'branch', 'reuse', 'staged', 'existing', 'config', 'manifest'):
+        changes = ['attach', 'pointer', 'index', 'staging', 'clean']
+        if mode in ('default', 'branch', 'reuse'):
+            changes += ['detach', 'unrelated']
+        else:
+            changes += ['root', 'admin']
+        for change in changes:
+            attachment_result_peer(base, trace, table, seed, mode, change)
+
+
 def attached_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
+    attachment_result_peers(base/'result', trace, table, seed)
     for mode in ('reuse', 'clone', 'branch'):
         for phase in ('visible', 'locked'):
             changes = ['file', 'stage' if phase == 'visible' else 'index', 'attach', 'config', 'unchanged']
@@ -3254,6 +3373,8 @@ def checkout_result_peer(base, trace, table, seed, mode, case):
         'quiet': 'git update-ref --no-deref HEAD ' + r.a,
         'attach': 'git branch peer HEAD && git symbolic-ref HEAD refs/heads/peer',
         'pointer': 'cp .git replacement && mv replacement .git && ln .git saved',
+        'index': 'mv "$(git rev-parse --git-path index)" saved',
+        'staging': 'echo staged >note && git add note',
         'pin': 'git -C .. update-index --cacheinfo 160000,' + r.a + ',sub',
         'outer': 'git -C ../.. update-index --cacheinfo 160000,' + r.a + ',middle',
         'unrelated': 'git branch peer HEAD && git config peer.extra yes && echo keep >extra',
@@ -3268,7 +3389,7 @@ def checkout_result_peer(base, trace, table, seed, mode, case):
                         'echo "$2" >called\n' + actions[case] + '\necho done >>called\n')
         hook.chmod(0o755)
 
-    ok = case in ('unrelated', 'clean')
+    ok = case in ('unrelated', 'clean', 'staging')
     lock = str(admin.relative_to(r.dot)/'index.lock')
     message = f"Submodule path '{path}': checked out '{target}'\n".encode()
     result = r.overlap(command, 'after-create ' + lock, 'rev-parse HEAD', pause_candidate=True, held=[lock],
@@ -3281,6 +3402,10 @@ def checkout_result_peer(base, trace, table, seed, mode, case):
         check(r.git(args + 'rev-parse origin/main').decode() == target, mode)
     if case == 'pointer':
         check((root/'.git').samefile(root/'saved'), mode)
+    if case == 'index':
+        check(not (admin/'index').exists() and (root/'saved').read_bytes().startswith(b'DIRC'), mode)
+    if case == 'staging':
+        check(r.git(args + 'show :note') == b'staged', mode)
     if case == 'attach':
         check(r.git(args + 'symbolic-ref HEAD') == b'refs/heads/peer', mode)
     else:
@@ -3314,7 +3439,7 @@ def checkout_result_peers(base, trace, table, populated):
     outer.git('-C middle/sub switch -q --detach HEAD^')
     for mode, seed in (('local', populated), ('force', populated), ('nested', outer), ('retained', retained),
                        ('direct', fresh), ('staged', fresh)):
-        cases = ['head', 'attach', 'pointer', 'pin', 'unrelated', 'clean']
+        cases = ['head', 'attach', 'pointer', 'index', 'staging', 'pin', 'unrelated', 'clean']
         if mode == 'nested':
             cases.append('outer')
         if mode in ('local', 'direct'):
@@ -3338,7 +3463,7 @@ def populated_peers(base, trace, table):
             seed.git('-C ../origin commit --allow-empty -qm incoming')
             tip = seed.git('-C ../origin rev-parse HEAD').decode()
             seed.git('update-index --cacheinfo 160000,' + tip + ',sub')
-            for case in ('head', 'pin', 'unrelated', 'clean'):
+            for case in ('head', 'index', 'staging', 'pin', 'unrelated', 'clean'):
                 checkout_result_peer(base/'result', trace, table, seed, mode, case)
         for case in ('parent', 'manifest', 'policy', 'attach', 'config', 'pointer', 'index', 'staged',
                      'introduce', 'rewrite', 'replace', 'directory', 'unrelated', 'borrow', 'unchanged'):

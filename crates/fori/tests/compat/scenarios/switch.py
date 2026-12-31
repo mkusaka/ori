@@ -8616,6 +8616,27 @@ def module_missing_reference(r):
             assert not (r.base / 'required/sub/a').exists()
 
 
+def module_add_checkout(r):
+    seed(r)
+    module_source(r)
+    r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'empty')
+    r.setup('-C', '../child', 'branch', 'topic/empty')
+    r.write('../child/main', b'main')
+    r.setup('-C', '../child', 'add', 'main')
+    r.setup('-C', '../child', 'commit', '-qm', 'main')
+    permit = ('-c', 'protocol.file.allow=always')
+    for path in ('plain', 'hook'):
+        if path == 'hook':
+            hook = r.write('../templates/hooks/post-checkout', b'#!/bin/sh\necho staged >note && git add note\n')
+            hook.chmod(0o755)
+        yield step(*permit, 'submodule', 'add', '-b', 'topic/empty', '../child', path)
+        assert r.setup('-C', path, 'symbolic-ref', 'HEAD') == b'refs/heads/topic/empty\n'
+        assert r.setup('rev-parse', ':' + path) == r.setup('-C', '../child', 'rev-parse', 'topic/empty')
+        assert not (r.root/path/'main').exists()
+        assert r.setup('-C', path, 'ls-files') == (b'note\n' if path == 'hook' else b'')
+        r.setup('-C', path, 'fsck', '--strict')
+
+
 def module_readd(r):
     import shutil
     seed(r)
@@ -10827,6 +10848,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.recursive-hook': module_recursive_hook,
          'submodule.missing-reference': module_missing_reference,
          'submodule.relocated-child': module_relocated,
+         'submodule.add-checkout': module_add_checkout,
          'submodule.forced-readd': module_readd,
          'submodule.retained-command': module_retained_command,
          'submodule.readd-pool': module_readd_pool,

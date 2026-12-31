@@ -692,7 +692,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                     let ancestor = &scope.ancestor;
                     ancestor.checkout.check_identity(&ancestor.repo, Some(ancestor.head))?;
                 }
-                checkout.location.check_result(&child.repo, target)?;
+                checkout.location.check_result(&child.repo, target, b"HEAD")?;
                 if !plan.opts.quiet {
                     child
                         .out
