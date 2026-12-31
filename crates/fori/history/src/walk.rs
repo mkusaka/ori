@@ -462,6 +462,12 @@ impl<H: HashKind> Walk<'_, '_, H> {
         self.history.overrides.parents(id)
     }
 
+    /// A first-parent walk can name an untouched side parent. Its prefix has
+    /// no timestamp or parents, even when pretty fields later read its body.
+    pub fn unparsed_boundary(&self, id: Id<H>) -> bool {
+        self.options.first_parent && self.history.known_position(id).is_none_or(|pos| !self.history.loaded(pos))
+    }
+
     /// Read a boundary's effective ancestry and sort key from the same walk.
     pub fn boundary_row(&mut self, id: Id<H>, out: &mut Vec<Id<H>>) -> Result<u64> {
         let pos = self.history.position(id)?;
@@ -476,10 +482,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
         }
         // A first-parent walk names untouched side parents without parsing
         // their ancestry. Reading an author date must not add dependencies.
-        if self.options.first_parent
-            && !self.history.loaded(pos)
-            && !(self.crossed_promise && boundary == WalkBoundary::Packed)
-        {
+        if self.unparsed_boundary(id) && !(self.crossed_promise && boundary == WalkBoundary::Packed) {
             out.clear();
             return if self.options.order == Order::AuthorDate { self.history.read_author(id) } else { Ok(0) };
         }
@@ -855,6 +858,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 // whose other parents are also reached from explicit tips.
                 let range =
                     if self.options.first_parent && self.options.paths.is_empty() && self.history.tree_filter.is_none()
+                        || choice.keep_sides(&self.options) && self.paths.rewritten.contains_key(&pos)
                     {
                         0..count
                     } else {

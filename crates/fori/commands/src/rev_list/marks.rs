@@ -1,18 +1,26 @@
-use super::{Context, ExitStatus, Listing, output_error, ranges, revision};
+use super::{Context, Listing, output_error, ranges, revision};
 use crate::patch_id::Upstream;
+use crate::pretty::display_parents;
 use fori_core::{HashKind, Id, Result};
-use fori_history::{Commit, History};
+use fori_history::{Commit, History, Walk};
 use fori_odb::ObjectStore;
 use std::collections::HashSet;
 
-pub(super) fn show<H: HashKind>(
+#[derive(Default)]
+pub(super) struct Marks {
+    pub prefixes: Vec<u8>,
+    pub deferred: Option<fori_core::Error>,
+}
+
+pub(super) fn select<'h, 's, H: HashKind>(
     ctx: &mut Context<'_>,
     store: &ObjectStore<H>,
-    history: &mut History<'_, H>,
-    mut list: Listing<'_>,
+    history: &'h mut History<'s, H>,
+    list: &mut Listing<'_>,
     range: &ranges::Range<H>,
     left: &HashSet<Id<H>>,
-) -> Result<ExitStatus> {
+    marks: &mut Marks,
+) -> Result<Option<Walk<'h, 's, H>>> {
     let mut skip = std::mem::take(&mut list.walk.skip);
     let mut remaining = list.walk.max_count.take().unwrap_or(usize::MAX);
     let reverse = std::mem::take(&mut list.walk.reverse);
@@ -46,7 +54,9 @@ pub(super) fn show<H: HashKind>(
     let mut scratch = Vec::new();
     let use_walk_boundary = !list.has_paths() || list.exclude_promisor;
     let order = list.walk.order;
-    let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
+    let mut walk = history.excluding(&range.tips, &range.negative, std::mem::take(&mut list.walk))?;
+    let search = list.search.take();
+    let plain = crate::pretty::Format::default();
     if list.children && !list.count {
         walk.prepare_children()?;
     }
@@ -66,12 +76,24 @@ pub(super) fn show<H: HashKind>(
             continue;
         }
         let mut same = false;
-        if let Some((a, b)) = &mut comparison {
-            store.read(&id, &mut raw)?;
+        if comparison.is_some() || search.is_some() {
+            store.read(&walk.overrides().resolve(id)?, &mut raw)?;
             let commit = Commit::<H>::parse(&raw)?;
-            if commit.parents().nth(1).is_none() {
-                let base = commit.parents().next().map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
-                same = if side { b } else { a }.contains(store, base, commit.tree)?;
+            if let Some((a, b)) = &mut comparison {
+                let mut effective = display_parents(&commit, walk.graft_parents(id));
+                let parent = effective.next();
+                if effective.next().is_none() {
+                    let base = parent
+                        .map(|p| revision::tree(store, walk.overrides().resolve(p)?, &mut scratch))
+                        .transpose()?;
+                    same = if side { b } else { a }.contains(store, base, commit.tree)?;
+                }
+            }
+            if !(same && list.cherry_pick)
+                && let Some(filter) = &search
+                && !filter.matches(&raw, commit.message(), &plain, &mut scratch)?
+            {
+                continue;
             }
         }
         if same && list.cherry_pick {
@@ -106,24 +128,29 @@ pub(super) fn show<H: HashKind>(
             0
         };
         if !list.count {
-            rows.push((id, mark));
+            rows.push(id);
+            marks.prefixes.push(mark);
         }
         if list.boundary {
             shown.insert(id);
             if walk.rewritten_parents(id, &mut parents)? {
                 edges.extend_from_slice(&parents);
             } else {
-                store.read(&id, &mut raw)?;
-                edges.extend(Commit::<H>::parse(&raw)?.parents());
+                store.read(&walk.overrides().resolve(id)?, &mut raw)?;
+                edges.extend(display_parents(&Commit::<H>::parse(&raw)?, walk.graft_parents(id)));
             }
         }
     }
     if list.boundary && deferred.is_none() {
-        let sorted = if use_walk_boundary {
-            crate::log::boundaries::sort_with(&mut edges, &shown, order, |id, out| walk.boundary_row(id, out))
-        } else {
-            crate::log::boundaries::sort(store, &mut edges, &shown, false)
-        };
+        let sorted = crate::log::boundaries::sort_with(&mut edges, &shown, order, |id, out| {
+            if use_walk_boundary || walk.unparsed_boundary(id) {
+                return walk.boundary_row(id, out);
+            }
+            store.read(&walk.overrides().resolve(id)?, &mut raw)?;
+            let commit = Commit::<H>::parse(&raw)?;
+            out.extend(display_parents(&commit, walk.graft_parents(id)));
+            Ok(if order == fori_history::Order::AuthorDate { commit.author_time() } else { commit.time })
+        });
         // Forward output precedes loading the boundary author dates.
         if let Err(err) = sorted {
             if reverse || list.count {
@@ -136,7 +163,8 @@ pub(super) fn show<H: HashKind>(
                 lhs += edges.iter().filter(|id| left.contains(id)).count();
             }
         } else {
-            rows.extend(edges.into_iter().rev().map(|id| (id, b'-')));
+            rows.extend(edges.into_iter().rev());
+            marks.prefixes.resize(rows.len(), b'-');
         }
     }
     if list.count {
@@ -148,32 +176,13 @@ pub(super) fn show<H: HashKind>(
             write!(ctx.out, "\t{equal}").map_err(output_error)?;
         }
         writeln!(ctx.out).map_err(output_error)?;
-    } else {
-        if reverse {
-            rows.reverse();
-        }
-        for (id, mark) in rows {
-            if mark != 0 && !list.nul {
-                ctx.out.write_all(&[mark]).map_err(output_error)?;
-            }
-            ctx.out.write_all(id.hex().as_bytes()).map_err(output_error)?;
-            if list.nul && mark == b'-' {
-                ctx.out.write_all(b"\0boundary=yes").map_err(output_error)?;
-            }
-            if list.parents || list.children {
-                if list.children {
-                    walk.child_ids(id, &mut parents)?;
-                } else if mark == b'-' && use_walk_boundary {
-                    walk.boundary_row(id, &mut parents)?;
-                } else {
-                    walk.rewritten_parents(id, &mut parents)?;
-                }
-                for related in &parents {
-                    write!(ctx.out, " {related}").map_err(output_error)?;
-                }
-            }
-            ctx.out.write_all(if list.nul { b"\0" } else { b"\n" }).map_err(output_error)?;
-        }
+        return deferred.map_or(Ok(None), Err);
     }
-    deferred.map_or(Ok(ExitStatus::Success), Err)
+    if !reverse {
+        rows.reverse();
+        marks.prefixes.reverse();
+    }
+    marks.deferred = deferred;
+    walk.output_selected(rows);
+    Ok(Some(walk))
 }

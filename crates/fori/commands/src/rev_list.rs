@@ -870,13 +870,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("rev-list formatting without pretty"));
     }
     if (list.search.is_some() || list.pretty.is_some())
-        && (list.verify
-            || list.boundary
-            || list.cherry_mark
-            || list.cherry_pick
-            || list.only_left.is_some()
-            || test_bitmap
-            || bitmap && list.search.is_some())
+        && (list.verify || test_bitmap || bitmap && list.search.is_some())
     {
         return Err(Error::unsupported("modified message or pretty walk"));
     }
@@ -896,12 +890,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if list.marked()
         && (list.objects
             || list.unpacked
-            || header
-            || quiet && !list.count
-            || abbrev_commit
             || disk_usage
             || test_bitmap
-            || list.no_walk.is_some())
+            || list.no_walk.is_some()
+            || physical
+                && (list.search.is_some()
+                    || list.pretty.is_some()
+                    || header
+                    || quiet && !list.count
+                    || abbrev_commit
+                    || timestamp))
     {
         return Err(Error::unsupported("marked revision output with modified walk"));
     }
@@ -937,6 +935,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && !list.revs.contains(&b"--indexed-objects".as_slice())
         && !disk_usage
         && !list.sides
+        && !list.marked()
         && !list.has_paths()
         && list.walk == Options::default()
         && !list.in_order
@@ -976,7 +975,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.children = children;
     list.walk.rewrite_parents = parents || children && list.has_paths();
     list.parents = parents;
-    if timestamp && (list.cherry_mark || list.cherry_pick || list.boundary || test_bitmap || disk_usage) {
+    if timestamp && (test_bitmap || disk_usage) {
         return Err(Error::unsupported("timestamp with alternate revision output"));
     }
     list.timestamp = timestamp;
@@ -1294,7 +1293,9 @@ fn render<'s, H: HashKind>(
     }
     let mut left = HashSet::new();
     let marked = list.marked();
-    if (marked || list.sides) && !range.left.is_empty() {
+    let custom_mark =
+        !list.count && !list.quiet && list.pretty.as_ref().is_some_and(|fmt| fmt.requests(|s| s.starts_with(b"m")));
+    if (marked || list.sides || custom_mark) && !range.left.is_empty() {
         let boundary_sides = list.boundary && list.count && list.sides;
         let mut walk = history.excluding(
             &range.left,
@@ -1327,9 +1328,7 @@ fn render<'s, H: HashKind>(
     } else if !list.objects {
         list.filter(&mut history, store);
     }
-    if marked {
-        return marks::show(ctx, store, &mut history, list, &range, &left);
-    }
+    let mut marks = marks::Marks::default();
     let minimum = if list.abbrev_commit {
         match list.abbrev {
             Some(width) => width,
@@ -1338,7 +1337,7 @@ fn render<'s, H: HashKind>(
     } else {
         usize::MAX
     };
-    let search = list.search.is_some();
+    let search = !marked && list.search.is_some();
     let (mut skip, mut remaining) = if search {
         (std::mem::take(&mut list.walk.skip), list.walk.max_count.take().unwrap_or(usize::MAX))
     } else {
@@ -1353,7 +1352,12 @@ fn render<'s, H: HashKind>(
     let prewalk = ordered || collect_gaps && list.children;
     let mut reverse_missing = !prewalk && list.walk.reverse && list.missing == objects::Missing::Promisor;
     let rewrite = list.walk.rewrite_parents;
-    let mut walk = if ordered {
+    let mut walk = if marked {
+        let Some(walk) = marks::select(ctx, store, &mut history, &mut list, &range, &left, &mut marks)? else {
+            return Ok(ExitStatus::Success);
+        };
+        walk
+    } else if ordered {
         if !graph_rows && history.graph().is_some() {
             return Err(Error::unsupported("ordered missing walk with physical graph checks"));
         }
@@ -1366,7 +1370,7 @@ fn render<'s, H: HashKind>(
     if collect_gaps && !ordered {
         walk.collect_missing_parents(graph_rows)?;
     }
-    if list.children && (collect_gaps || !list.count && !list.quiet) {
+    if !marked && list.children && (collect_gaps || !list.count && !list.quiet) {
         walk.prepare_children()?;
     }
     // Git transfers the pre-sort missing set to the report before showing commits.
@@ -1550,6 +1554,13 @@ fn render<'s, H: HashKind>(
             abbreviations.widths(commits, minimum, &mut widths)?;
         }
         for (index, id) in commits.iter().enumerate() {
+            let mark = if marked {
+                marks.prefixes.pop().ok_or_else(|| Error::corrupt("missing revision mark"))?
+            } else if list.sides {
+                if left.contains(id) { b'<' } else { b'>' }
+            } else {
+                0
+            };
             let body = if verbose {
                 // Object filters can discard rows in the middle of a page.
                 let (_, raw) =
@@ -1559,8 +1570,10 @@ fn render<'s, H: HashKind>(
             } else {
                 None
             };
+            let untouched = mark == b'-' && walk.unparsed_boundary(*id);
             if list.timestamp {
                 let time = match &body {
+                    _ if untouched => 0,
                     Some((_, commit)) => commit.time,
                     None if gap => 0,
                     None => walk.commit_row(*id)?.time,
@@ -1572,17 +1585,22 @@ fn render<'s, H: HashKind>(
                 if list.pretty.is_some() && !oneline {
                     bytes.extend_from_slice(b"commit ");
                 }
-                if list.sides {
-                    bytes.push(if left.contains(id) { b'<' } else { b'>' });
+                if mark != 0 && !list.nul {
+                    bytes.push(mark);
                 }
                 let hex = id.hex();
                 let raw = hex.as_bytes();
                 let width = widths.get(index).copied().unwrap_or(raw.len());
                 bytes.extend_from_slice(raw.get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?);
             }
+            if list.nul && mark == b'-' {
+                bytes.extend_from_slice(b"\0boundary=yes");
+            }
             if list.children || !gap && list.parents {
                 if list.children {
                     walk.child_ids(*id, &mut rewritten)?;
+                } else if mark == b'-' {
+                    walk.boundary_row(*id, &mut rewritten)?;
                 } else {
                     walk.rewritten_parents(*id, &mut rewritten)?;
                 }
@@ -1602,6 +1620,14 @@ fn render<'s, H: HashKind>(
             }
             let Some((raw, commit)) = body else { continue };
             if let Some(codec) = &list.header {
+                // pretty.c uses the side even without a --left-right prefix.
+                if custom_mark && let Some(fmt) = &mut list.pretty {
+                    fmt.mark = Some(match mark {
+                        b'=' | b'-' => mark,
+                        _ if left.contains(id) => b'<',
+                        _ => b'>',
+                    });
+                }
                 let fmt = list.pretty.as_ref().unwrap_or(&plain);
                 let encoding = commit.encoding();
                 let mut fields = crate::log::signatures::Fields::new(ctx, raw);
@@ -1621,13 +1647,13 @@ fn render<'s, H: HashKind>(
                 formatted.clear();
                 // --children shows direct edges in the prefix, but %P still
                 // describes parents after path simplification.
-                if list.children && rewrite {
+                if list.children && rewrite && !untouched {
                     walk.rewritten_parents(*id, &mut rewritten)?;
                 }
                 if let Err(error) = entry.render_fields(
                     fmt,
                     &mut formatted,
-                    rewrite.then_some(rewritten.as_slice()),
+                    if rewrite && !untouched { Some(rewritten.as_slice()) } else { walk.graft_parents(*id) },
                     Some(&mut fields),
                     None,
                 ) {
@@ -1647,6 +1673,9 @@ fn render<'s, H: HashKind>(
         {
             o.finish(store, ctx)?;
         }
+    }
+    if let Some(error) = marks.deferred {
+        return Err(error);
     }
     if list.count && index.is_some() {
         total = ids.len();

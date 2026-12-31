@@ -15,6 +15,13 @@ pub(super) struct Choice {
     simplified: bool,
 }
 
+impl Choice {
+    // First-parent limits traversal, not the displayed edges of a visible merge.
+    pub(super) fn keep_sides(&self, options: &Options) -> bool {
+        self.show && options.first_parent && !options.simplify_merges && !options.ancestry_path
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Paths<H: HashKind> {
     irrelevant: HashSet<Position>,

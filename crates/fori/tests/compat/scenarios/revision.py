@@ -3320,7 +3320,7 @@ def lines(r):
     yield step('log', '-L/return/,+1:a', '--format=')
 
 
-def cherry(r):
+def cherry_fork(r):
     seed(r)
     r.setup('checkout', '-qb', 'side')
     r.write('a', b'common\n')
@@ -3330,6 +3330,10 @@ def cherry(r):
     r.setup('commit', '-qam', 'main')
     r.write('a', b'extra\n')
     r.setup('commit', '-qam', 'extra')
+
+
+def cherry(r):
+    cherry_fork(r)
     for arg in ('--cherry-mark', '--cherry-pick', '--left-only', '--right-only'):
         yield step('rev-list', '--left-right', arg, 'main...side')
     yield step('rev-list', '--cherry-mark', '--left-right', '--count', 'main...side')
@@ -3344,6 +3348,116 @@ def cherry(r):
     r.setup('merge', '-q', '-s', 'ours', '--no-edit', 'side')
     yield step('rev-list', '--count', '--boundary', '--left-right', '--first-parent', 'main...side')
     yield step('log', '--format=%P %s', '--parents', '--ancestry-path', 'main^..main', '--', 'a')
+
+
+def marked_tips(r):
+    from scenarios.patches import detection_commit
+    seed(r)
+    base = detection_commit(r, dict(f=b'a\n'))
+    mid = detection_commit(r, dict(f=b'b\n'), base)
+    up = detection_commit(r, dict(f=b'c\n'), mid)
+    other = detection_commit(r, dict(f=b'c\n'), base)
+    r.setup('branch', 'up', up)
+    r.setup('branch', 'other', other)
+    return base, mid, up, other
+
+
+def marked_matches():
+    # Exercise the matched side in both orientations, independently of the patch index.
+    for side, span in (('--left-only', 'up...other'), ('--right-only', 'other...up')):
+        for options in (('--cherry-mark', '--left-right'), ('--cherry-pick',),
+                        ('--cherry-mark', '--count'), ('--cherry-mark', '--oneline', '--parents'),
+                        ('--cherry-mark', '--format=%m%h:%p', '--no-commit-header')):
+            yield step('rev-list', side, *options, span)
+
+
+def marked_graft(r):
+    base, _, up, _ = marked_tips(r)
+    r.setup('config', 'advice.graftFileDeprecated', 'false')
+    r.write('.git/info/grafts', f'{up} {base}\n'.encode())
+    yield from marked_matches()
+    yield step('rev-list', '--format=%m%h:%p', 'up...other')
+    yield step('rev-list', '--boundary', '-1', 'up', '--', 'f')
+    yield step('rev-list', '--boundary', '--parents', '--timestamp', 'up', '--', 'f')
+
+
+def marked_replace(r):
+    _, _, up, other = marked_tips(r)
+    r.setup('replace', up, other)
+    yield from marked_matches()
+    for opts in ((), ('--no-replace-objects',), ('-c', 'core.useReplaceRefs=false')):
+        yield step(*opts, 'rev-list', '--boundary', '--format=%m%H:%P', '-1', 'up', '--', 'f')
+        yield step(*opts, 'rev-list', '--cherry-mark', '--left-right', '--count', 'up...other')
+
+
+def marked_parent(r):
+    base, mid, _, _ = marked_tips(r)
+    r.setup('replace', mid, base)
+    yield from marked_matches()
+    yield step('--no-replace-objects', 'rev-list', '--left-only', '--cherry-mark', 'up...other')
+
+
+def marked_merge(r):
+    from scenarios.patches import detection_commit
+    base, mid, up, _ = marked_tips(r)
+    merge = detection_commit(r, dict(f=b'c\n'), mid, base)
+    r.setup('config', 'advice.graftFileDeprecated', 'false')
+    # Only commits with zero or one effective parent have patch IDs.
+    r.setup('branch', '-f', 'up', merge)
+    r.write('.git/info/grafts', f'{merge} {base}\n'.encode())
+    yield from marked_matches()
+    r.setup('branch', '-f', 'up', up)
+    r.write('.git/info/grafts', f'{up} {base} {mid}\n'.encode())
+    yield from marked_matches()
+
+
+def marked_shallow(r):
+    from scenarios.patches import detection_commit
+    _, _, up, _ = marked_tips(r)
+    root = detection_commit(r, dict(f=b'c\n'))
+    r.setup('branch', '-f', 'other', root)
+    r.write('.git/shallow', up.encode() + b'\n')
+    yield from marked_matches()
+    yield step('rev-list', '--format=%h:%p', 'up')
+    for mode in ((), ('--parents',), ('--children',), ('--timestamp', '--oneline')):
+        yield step('rev-list', '--boundary', *mode, 'up', '--', 'f')
+
+
+def marked_sides(r):
+    cherry_fork(r)
+    for args in ((), ('--left-right',), ('--left-only',), ('--right-only',), ('--cherry',),
+                 ('--cherry-mark',), ('--cherry-mark', '--left-right'), ('--cherry-pick', '--boundary')):
+        yield step('rev-list', *args, '--format=%m%h:%p:%s', 'main...side')
+        yield step('rev-list', *args, '--no-commit-header', '--format=%m%H:%P', 'main...side')
+
+
+def marked_headers(r):
+    cherry_fork(r)
+    for mode in (('--cherry-mark', '--left-right'), ('--cherry-pick', '--boundary'), ('--right-only',)):
+        for args in (('--timestamp',), ('--abbrev-commit', '--parents'), ('--oneline', '--abbrev=9'),
+                     ('--header',), ('--pretty=raw',), ('--pretty=medium', '--reverse'),
+                     ('--children', '--format=%m%h:%p'), ('--quiet',)):
+            yield step('rev-list', *mode, *args, 'main...side')
+
+
+def marked_messages(r):
+    cherry_fork(r)
+    # Compare patches before filtering the subject, then skip and limit matching rows.
+    for args in (('--grep=main',), ('--grep=side', '--count'), ('--grep=extra', '--boundary'),
+                 ('--grep=extra', '--invert-grep', '--skip=1', '-1', '--reverse', '--oneline')):
+        for mode in (('--cherry-mark', '--left-right'), ('--cherry-pick',), ('--left-only',)):
+            yield step('rev-list', *mode, *args, 'main...side')
+
+
+def marked_first_parent(r):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    # The untouched side parent has no parsed prefix edges, but %p still reads its body.
+    for paths in ((), ('--', 'a')):
+        for args in (('--timestamp', '--oneline'), ('--parents', '--format=%m%h:%p'),
+                     ('--children', '--format=%m%h:%p'), ('-z', '--parents'),
+                     ('--parents', '--author-date-order', '--reverse')):
+            yield step('rev-list', '--boundary', '--first-parent', '-1', *args, 'HEAD', *paths)
 
 
 def missing_fields(r):
@@ -5062,6 +5176,15 @@ cases = {
     'revision.child-limits': child_limits,
     'revision.lines': lines,
     'revision.cherry': cherry,
+    'revision.marked-graft': marked_graft,
+    'revision.marked-replace': marked_replace,
+    'revision.marked-parent': marked_parent,
+    'revision.marked-shallow': marked_shallow,
+    'revision.marked-merge': marked_merge,
+    'revision.marked-sides': marked_sides,
+    'revision.marked-headers': marked_headers,
+    'revision.marked-messages': marked_messages,
+    'revision.marked-first-parent': marked_first_parent,
     'revision.object-modes': object_modes,
     'revision.missing-fields': missing_fields,
     'revision.alternate': alternate,

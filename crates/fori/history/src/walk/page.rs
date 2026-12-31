@@ -58,9 +58,15 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 }
             }
         }
+        self.output_selected(selected);
+        Ok(())
+    }
+
+    /// Stream already selected rows (last ID first) through the usual page
+    /// reader, keeping the walk's ancestry, replacement and child tables.
+    pub fn output_selected(&mut self, selected: Vec<Id<H>>) {
         self.finished = true;
         self.backwards = selected;
-        Ok(())
     }
 
     /// No lookahead beyond `limit`. A failure following a valid prefix belongs

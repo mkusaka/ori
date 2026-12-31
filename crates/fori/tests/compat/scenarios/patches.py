@@ -1883,9 +1883,9 @@ def graft_patch_ids(r):
     tip = commit(b'd', upstream)
     r.setup('reset', '--hard', tip)
     r.write('.git/info/grafts', requests(f'{upstream} {base}'))
-    for left, right, side in ((upstream, other, '--right-only'), (other, upstream, '--left-only')):
+    for left, right in ((upstream, other), (other, upstream)):
         yield step('log', '--oneline', '--cherry-mark', '--left-right', f'{left}...{right}')
-        yield step('rev-list', side, '--cherry-mark', '--left-right', f'{left}...{right}')
+        yield step('rev-list', '--cherry-mark', '--left-right', f'{left}...{right}')
         yield step('cherry', left, right)
         yield step('cherry', '-v', left, right)
         yield step('format-patch', '--stdout', '--ignore-if-in-upstream', f'{left}..{right}')
