@@ -759,7 +759,7 @@ def combined_options(repo, client):
 def decorated_options(repo, client):
     from scenarios.patches import requests, width_merge
     from scenarios.revision import sign_tip
-    _, left, _ = width_merge(repo)
+    merge, left, _ = width_merge(repo)
     repo.setup('reset', '--hard', left)
     signed = sign_tip(repo, b'PGP SIGNATURE')
     repo.setup('reset', '--hard', signed)
@@ -768,12 +768,16 @@ def decorated_options(repo, client):
     calls = repo.root / 'calls'
     before = repo.state(raw=True)
     for flags in (['--format=%d', '--output=saved'], ['--format=%D', '--output', 'new'],
-                  ['--format=%d%G?'], ['--format=%D', '--textconv'], ['--pretty=short', '--ext-diff']):
+                  ['--format=%d%G?', '--output=saved'], ['--format=%d%G?', '--textconv'],
+                  ['--format=%D', '--textconv'], ['--pretty=short', '--ext-diff']):
         code, out, err = repo.call(client, ['diff-tree', '--stdin', *flags, '-p'], requests(signed))
         assert code == 128 and not out and err and not calls.exists() and repo.state(raw=True) == before
     for args, data in ((['--format=%d', 'HEAD'], b''), (['--stdin', '--format=%D'], requests(signed)),
                        (['--format=%G?', '--diff-filter=D', 'HEAD'], b''),
-                       (['--stdin', '--format=%G?', '--no-commit-id'], requests(signed))):
+                       (['--stdin', '--format=%G?', '--no-commit-id'], requests(signed)),
+                       (['--stdin', '--format=%G?', '--diff-filter=D'], requests(signed, signed)),
+                       (['--stdin', '--format=%%G?'], requests(signed)),
+                       (['--stdin', '--format=%G?'], requests(signed + ' ' + left, signed))):
         command = ['diff-tree', '-s', *args]
         expected = repo.call(repo.git, command, data)
         assert expected[0] == 0 and not expected[2] and repo.call(client, command, data) == expected
@@ -781,6 +785,26 @@ def decorated_options(repo, client):
     for tool in (repo.git, client):
         assert repo.call(tool, ['diff-tree', '-s', '--format=%G?%G?', 'HEAD']) == (0, b'GG\n', b'')
         assert calls.read_bytes() == b'check\n'
+        calls.unlink()
+    for args, data, count in ((['--format=%d%G?', '-p'], requests(signed), 1),
+                              (['--format=%G?%GS%GK', '-s'], requests(signed, left, signed), 2),
+                              (['--format=%G?', '--always', '--diff-filter=D'], requests(signed), 1)):
+        command = ['diff-tree', '--stdin', *args]
+        expected = repo.call(repo.git, command, data)
+        assert expected[0] == 0 and not expected[2] and calls.read_bytes() == b'check\n' * count
+        calls.unlink()
+        assert repo.call(client, command, data) == expected and calls.read_bytes() == b'check\n' * count
+        calls.unlink()
+    # Replacing display parents must not replace the signed payload sent to the verifier.
+    verifier = repo.root / 'verify'
+    verifier.write_bytes(verifier.read_bytes().replace(b'cat >/dev/null', b'cat >payload'))
+    original = repo.setup('cat-file', 'commit', left)
+    for tool in (repo.git, client):
+        result = repo.call(tool, ['diff-tree', '--stdin', '-s', '--format=%G? %P'], requests(signed + ' ' + merge))
+        assert result == (0, b'G ' + merge.encode() + b'\n', b'') and calls.read_bytes() == b'check\n'
+        payload = repo.root / 'payload'
+        assert payload.read_bytes() == original
+        payload.unlink()
         calls.unlink()
     assert (repo.root / 'saved').read_bytes() == b'peer\n' and not (repo.root / 'new').exists()
 

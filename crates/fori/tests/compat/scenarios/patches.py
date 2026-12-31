@@ -2612,6 +2612,75 @@ def tree_heading_verifier(r):
     yield step('hash-object', 'calls')
 
 
+def signed_history(r, armor=b'PGP SIGNATURE'):
+    from scenarios.revision import sign_tip
+    merge, left, right = width_merge(r)
+    signed = sign_tip(r, armor)
+    r.setup('reset', '--hard', left)
+    side = sign_tip(r, armor)
+    r.setup('reset', '--hard', signed)
+    r.setup('tag', '-m', 'tag', 'named', signed)
+    r.setup('config', 'log.showSignature', 'true')
+    r.write('calls', b'')
+    return signed, side, merge, left, right
+
+
+def signed_fields(r):
+    signed, side, _, left, _ = signed_history(r)
+    r.setup('config', 'pretty.signer', 'format:%h%d %GS%GG')
+    for fmt in ('%G?', '%GG%GS%GF%GP%GT%GK', '%%G?', '%+G?', '% G?', '%Gx', '%G', '%G?%x00%GG', '%<(12)%GS'):
+        yield step('diff-tree', '--stdin', '-s', '--format=' + fmt, data=requests(side, 'literal', left, side))
+        yield step('hash-object', 'calls')
+    yield step('diff-tree', '--stdin', '-m', '--pretty=signer', '-z', data=requests(signed, side))
+    yield step('hash-object', 'calls')
+
+
+def signed_direct(r):
+    signed, side, _, left, _ = signed_history(r)
+    r.setup('config', 'log.decorate', 'full')
+    r.setup('config', 'log.excludeDecoration', 'refs/tags/named')
+    for rev in ('named', signed, side, left, 'named^!', left + '..named'):
+        for mode in ('-m', '--dd'):
+            yield step('diff-tree', mode, '--format=%h%d:%G?%G? %GS', '--name-status', '-z', rev)
+            yield step('hash-object', 'calls')
+
+
+def signed_selection(r):
+    signed, side, _, left, _ = signed_history(r)
+    for flags in (('-Sleft',), ('-Smerge',), ('--diff-filter=D',), ('--no-commit-id',), ('--quiet',),
+                  ('--no-commit-id', '--always'), ('--always', '--diff-filter=D'), ('--exit-code', '-p'),
+                  ('--check',), ('--stat', '-p'), ('-Gabsent',)):
+        yield step('diff-tree', '--stdin', '-m', '--format=%G?%d %GS', *flags, data=requests(signed, left, side))
+        yield step('hash-object', 'calls')
+
+
+def signed_parents(r):
+    signed, side, merge, left, right = signed_history(r)
+    for mode in ('-m', '--dd', '--cc', '--remerge-diff'):
+        for parents in ((left,), (right, left), (left, right, merge)):
+            data = requests(side, ' '.join((signed, *parents)), signed)
+            yield step('diff-tree', '--stdin', mode, '--pretty=format:%G?%d%P', '-s', data=data)
+            yield step('hash-object', 'calls')
+
+
+def signed_merges(r):
+    signed, side, _, _, _ = signed_history(r)
+    for mode in ('--cc', '--remerge-diff'):
+        for flags in (('-p',), ('--diff-filter=U', '-p'), ('--diff-filter=D',), ('--quiet',),
+                      ('--no-commit-id',), ('--no-commit-id', '--always')):
+            yield step('diff-tree', '--stdin', mode, '--format=%G?%GS', *flags, data=requests(signed, side, signed))
+            yield step('hash-object', 'calls')
+
+
+def signed_initial(r):
+    signed, side, _, left, _ = signed_history(r, b'SIGNED MESSAGE')
+    for revs in (('named',), (left, side), (side,), ('named^!',)):
+        for fmt in ('--format=%G?%n%GS%GG', '--pretty=format:%G?%d%P'):
+            yield step('diff-tree', '-m', '--stdin', '--line-prefix=|', '-p', fmt, *revs,
+                       data=requests('literal', signed, side))
+            yield step('hash-object', 'calls')
+
+
 def tree_heading_styles(r):
     _, left, _ = decorated_history(r)
     for fmt in ('short', 'full', 'fuller', 'raw', 'reference', 'email', 'mboxrd'):
@@ -7624,6 +7693,12 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.tree-decoration-selection': tree_decoration_selection,
          'patches.tree-decoration-arguments': tree_decoration_arguments,
          'patches.tree-heading-verifier': tree_heading_verifier,
+         'patches.signed-fields': signed_fields,
+         'patches.signed-direct': signed_direct,
+         'patches.signed-selection': signed_selection,
+         'patches.signed-parents': signed_parents,
+         'patches.signed-merges': signed_merges,
+         'patches.signed-initial': signed_initial,
          'patches.tree-heading-styles': tree_heading_styles,
          'patches.tree-heading-ranges': tree_heading_ranges,
          'patches.tree-heading-options': tree_heading_options,

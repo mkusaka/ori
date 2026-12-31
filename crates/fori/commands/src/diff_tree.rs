@@ -575,6 +575,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
 }
 
 enum Header<H: HashKind> {
+    Deferred,
     Id(Id<H>, bool),
     Pretty { bytes: Vec<u8>, separator: bool, gap: &'static [u8], term: Option<u8> },
 }
@@ -720,6 +721,8 @@ impl<H: HashKind> Output<'_, '_, H> {
         let Some(header) = self.header.take() else { return Ok(()) };
         let opts = self.opts;
         match header {
+            // Consuming the marker selects a signed heading without starting a verifier yet.
+            Header::Deferred => (),
             Header::Id(id, excluded) => {
                 self.out.write_all(&opts.line_prefix).map_err(output_error)?;
                 if excluded {

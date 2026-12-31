@@ -272,13 +272,7 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
         }
         Some(Encoding::parse(charset)?)
     };
-    // The direct renderer verifies signed commits only after the comparison selects them.
-    let verifier = (!invocation.stdin
-        && !invocation.always
-        && matches!(mode, Mode::Off | Mode::Combined { .. })
-        && fmt.requests(|field| field.starts_with(b"G")))
-    .then_some(original);
-    let display = Display { fmt, notes, encoding, verifier };
+    let display = Display { fmt, notes, encoding };
     match ctx.repo.layout.format {
         Format::Sha1 => render::<Sha1>(ctx, &flags, invocation, display, all_paths),
         Format::Sha256 => render::<Sha256>(ctx, &flags, invocation, display, all_paths),
@@ -310,18 +304,17 @@ struct Invocation {
     first: bool,
 }
 
-struct Display<'a> {
+struct Display {
     fmt: pretty::Format,
     notes: crate::log::notes::Selection,
     encoding: Option<Encoding>,
-    verifier: Option<&'a [OsString]>,
 }
 
 fn render<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
     Invocation { stdin, always, first: first_parent }: Invocation,
-    Display { mut fmt, notes, encoding, verifier }: Display<'_>,
+    Display { mut fmt, notes, encoding }: Display,
     all_paths: bool,
 ) -> Result<ExitStatus> {
     let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Tree)?;
@@ -370,12 +363,6 @@ fn render<H: HashKind>(
         let (id, kind) = peel(&store, *id, Peel::Tags, &mut parent_data)?;
         if kind == ObjectKind::Commit {
             initial_commit = Some(id);
-            store.read(&id, &mut raw)?;
-            if let Some(args) = verifier
-                && Commit::<H>::parse(&raw)?.signatures().next().is_some()
-            {
-                return super::direct(ctx, args);
-            }
         } else {
             eprintln!("error: object {id} is a {}, not a commit", kind.name());
         }
@@ -388,6 +375,7 @@ fn render<H: HashKind>(
     } else {
         HashMap::new()
     };
+    let signature_fields = fmt.requests(|field| field.starts_with(b"G"));
     let mut output = diff.output(&store, opts.width(), ctx.out);
     output.links = Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree));
     let mut compare = |output: &mut Output<'_, '_, H>, before, after| -> Result<()> {
@@ -467,14 +455,10 @@ fn render<H: HashKind>(
             let Some(rest) = rest.strip_suffix(b"\n") else { continue };
             (id, rest)
         };
-        let kind = if positional.is_some() {
-            ObjectKind::Commit
-        } else {
-            match store.read(&id, &mut raw) {
-                Ok(kind) => kind,
-                Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
-                Err(err) => return Err(err),
-            }
+        let kind = match store.read(&id, &mut raw) {
+            Ok(kind) => kind,
+            Err(err) if positional.is_none() && matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
+            Err(err) => return Err(err),
         };
         match kind {
             ObjectKind::Commit => {
@@ -519,9 +503,12 @@ fn render<H: HashKind>(
                     let actual = supplied.is_none().then(|| commit.parents());
                     actual.into_iter().flatten().chain(supplied.unwrap_or_default().iter().copied())
                 };
-                let header = |parent| {
+                let signed = signature_fields && commit.signatures().next().is_some();
+                let header = |parent, context: Option<&Context<'_>>| {
                     if let Some(entry) = &entry {
-                        heading(&fmt, entry, parent, supplied, opts)
+                        // Verify original commit bytes, not the display encoding or grafted parent list.
+                        let mut fields = context.map(|ctx| crate::log::signatures::Fields::new(ctx, &raw));
+                        heading(&fmt, entry, parent, supplied, opts, fields.as_mut())
                     } else if fmt.abbrev || fmt.show_parents {
                         let mut bytes = Vec::new();
                         if marked {
@@ -548,36 +535,10 @@ fn render<H: HashKind>(
                 let first = list.next();
                 let merge = list.peek().is_some();
                 let mut shown = false;
-                if merge && opts.remerge {
-                    if let (Some(a), Some(b), None) = (first, list.next(), list.next()) {
-                        // Release stdout while the private merge borrows the whole context.
-                        let Output { store, opts, paths, batches, links, queue, render, changed, .. } = output;
-                        let plan = diff.reconstruct(ctx, store, [a, b])?;
-                        output = Output {
-                            store,
-                            opts,
-                            paths,
-                            batches,
-                            links,
-                            queue,
-                            render,
-                            changed,
-                            out: ctx.out,
-                            header: Some(header(None)?),
-                        };
-                        output.queue_remerge(plan, commit.tree)?;
-                        output.flush_request()?;
-                        shown = output.header.is_none();
-                    } else {
-                        output.header = Some(header(None)?);
-                        output.heading(false)?;
-                        output
-                            .out
-                            .write_all(b"diff: warning: Skipping remerge-diff for octopus merges.\n")
-                            .map_err(output_error)?;
-                        shown = true;
-                    }
-                } else if merge && opts.combined_tree {
+                let pair = first.zip(list.peek().copied()).filter(|_| opts.remerge);
+                let octopus = pair.is_some() && parents().nth(2).is_some();
+                let combined_merge = merge && opts.combined_tree && pair.is_none();
+                if combined_merge {
                     combined.clear();
                     let late_error = super::merge::defer_rotation(diff.combined(
                         &store,
@@ -589,7 +550,9 @@ fn render<H: HashKind>(
                     ))?;
                     // Combined headings precede even an empty path intersection.
                     if !opts.no_id {
-                        output.header = Some(header(None)?);
+                        let mut detached = output.redirect(&mut combined);
+                        detached.header = Some(header(None, signed.then_some(ctx))?);
+                        output = detached.redirect(ctx.out);
                         output.heading(false)?;
                         if !fmt.style.is_empty() && fmt.custom() != Some(b"") && !opts.quiet {
                             output
@@ -604,22 +567,57 @@ fn render<H: HashKind>(
                     if let Some(error) = late_error {
                         return Err(error);
                     }
-                } else if (!merge || opts.separate) && (first.is_some() || opts.root) {
+                } else if !octopus && (pair.is_some() || !merge || opts.separate) && (first.is_some() || opts.root) {
                     // A root has one comparison against an empty tree.
                     for parent in std::iter::once(first).chain(list.map(Some)) {
-                        let base = parent.map(|p| parent_tree(&store, p, &mut parent_data)).transpose()?;
-                        output.header =
-                            if opts.no_id { None } else { Some(header(parent.filter(|_| merge && !first_parent))?) };
-                        compare(&mut output, base, commit.tree)?;
+                        let from = parent.filter(|_| merge && !first_parent && pair.is_none());
+                        combined.clear();
+                        let mut detached = output.redirect(&mut combined);
+                        let plan = pair.map(|(a, b)| diff.reconstruct(ctx, &store, [a, b])).transpose()?;
+                        let run = |out: &mut Output<'_, '_, H>| {
+                            if let Some(plan) = plan {
+                                out.queue_remerge(plan, commit.tree)?;
+                                out.flush_request()
+                            } else {
+                                let base = parent.map(|p| parent_tree(&store, p, &mut parent_data)).transpose()?;
+                                compare(out, base, commit.tree)
+                            }
+                        };
+                        if signed && !opts.no_id {
+                            // Keep only this comparison's body until we know whether to run the verifier.
+                            detached.header = Some(Header::Deferred);
+                            run(&mut detached)?;
+                            let selected = detached.header.is_none();
+                            if selected {
+                                detached.header = Some(header(from, Some(ctx))?);
+                            }
+                            output = detached.redirect(ctx.out);
+                            if selected {
+                                output.heading(true)?;
+                            }
+                            output.out.write_all(&combined).map_err(output_error)?;
+                        } else {
+                            output = detached.redirect(ctx.out);
+                            output.header = if opts.no_id { None } else { Some(header(from, None)?) };
+                            run(&mut output)?;
+                        }
                         shown |= !opts.no_id && output.header.is_none();
-                        if first_parent {
+                        if first_parent || pair.is_some() {
                             break;
                         }
                     }
                 }
-                if always && !shown {
-                    output.header = Some(header(None)?);
+                if octopus || always && !shown {
+                    let mut detached = output.redirect(&mut combined);
+                    detached.header = Some(header(None, signed.then_some(ctx))?);
+                    output = detached.redirect(ctx.out);
                     output.heading(false)?;
+                }
+                if octopus {
+                    output
+                        .out
+                        .write_all(b"diff: warning: Skipping remerge-diff for octopus merges.\n")
+                        .map_err(output_error)?;
                 }
             }
             ObjectKind::Tree => {
@@ -662,12 +660,19 @@ fn render<H: HashKind>(
     Ok(output.receipt().result_code(opts.exit))
 }
 
+impl<'a, H: HashKind> Output<'a, '_, H> {
+    fn redirect(self, out: &mut dyn io::Write) -> Output<'a, '_, H> {
+        Output { out, ..self }
+    }
+}
+
 fn heading<H: HashKind>(
     fmt: &pretty::Format,
     entry: &pretty::Entry<'_, H>,
     parent: Option<Id<H>>,
     supplied: Option<&[Id<H>]>,
     opts: &Options,
+    fields: Option<&mut crate::log::signatures::Fields<'_, '_>>,
 ) -> Result<Header<H>> {
     let mut gap: &[u8] = if opts.patch && opts.stat { b"---\n" } else { b"\n" };
     if let Some(charset) = &fmt.mail_charset {
@@ -679,7 +684,7 @@ fn heading<H: HashKind>(
         return Ok(Header::Pretty { bytes, separator: true, gap, term: None });
     }
     let mut bytes = Vec::new();
-    entry.render_with_parents(fmt, &mut bytes, supplied)?;
+    entry.render_fields(fmt, &mut bytes, supplied, fields, None)?;
     if matches!(fmt.style.as_slice(), b"raw" | b"oneline") {
         bytes.extend_from_slice(entry.notes);
     }
