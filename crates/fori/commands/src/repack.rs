@@ -330,7 +330,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("pack size limit with special repack layout"));
     }
     let kept_geometry = geometry.is_some() && !incremental && !cruft && !opts.local;
-    let ordinary = !incremental && geometry.is_none();
+    let ordinary = geometry.is_none();
     if pack_kept == Some(true) && (dropping || (filters.is_empty() && !kept_geometry && !ordinary)) {
         return Err(Error::unsupported("pack-kept-objects with special repack layout"));
     }
@@ -488,15 +488,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if !keep_names.is_empty() {
         opts.bases = BasePacks::Named(keep_names);
     }
+    opts.configure_bitmap(bitmap, !explicit_bitmap && config.write.is_none(), pack_kept);
     if incremental {
-        opts.pack_kept = pack_kept.unwrap_or(false) && opts.selection != Selection::Incremental;
+        // The layer writer, not the ordinary pack installer, owns the bitmap.
         opts.midx = false;
+        let layer_bitmap = std::mem::take(&mut opts.bitmap);
         return match ctx.repo.layout.format {
-            Format::Sha1 => append_midx::<Sha1>(ctx, opts, bitmap),
-            Format::Sha256 => append_midx::<Sha256>(ctx, opts, bitmap),
+            Format::Sha1 => append_midx::<Sha1>(ctx, opts, layer_bitmap),
+            Format::Sha256 => append_midx::<Sha256>(ctx, opts, layer_bitmap),
         };
     }
-    opts.configure_bitmap(bitmap, !explicit_bitmap && config.write.is_none(), pack_kept);
     match ctx.repo.layout.format {
         Format::Sha1 => prepare::<Sha1>(ctx, opts)?.run(ctx, None),
         Format::Sha256 => prepare::<Sha256>(ctx, opts)?.run(ctx, None),
@@ -508,15 +509,6 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
     let dir = root.join("pack");
     let layers = dir.join("multi-pack-index.d");
     let chain = layers.join("multi-pack-index-chain");
-    if opts.rollup && (!bitmap || Stamp::get(&chain)?.is_some()) {
-        opts.bitmap = bitmap;
-        let prepared = prepare::<H>(ctx, opts)?;
-        if prepared.plan.tip.as_ref().is_some_and(|tip| tip.missing_preference) {
-            let _ = writeln!(io::stderr().lock(), "error: could not find preferred pack for MIDX base");
-            return Ok(ExitStatus::Code(255));
-        }
-        return prepared.run(ctx, None);
-    }
     if ctx.storage()?.shared_repository != 0 || Stamp::get(&dir.join("multi-pack-index"))?.is_some() {
         return Err(Error::unsupported("shared or monolithic MIDX conversion"));
     }
@@ -531,21 +523,35 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
     if Stamp::get(&chain.with_extension("lock"))?.is_some() {
         return Err(Error::invalid("MIDX chain locked"));
     }
-    if let Selection::Geometric(factor) = opts.selection {
-        // A first layer may cover kept packs without retiring anything.
-        let (ids, old, _) = geometry::<H>(std::iter::once(root.as_path()), factor, &opts, None, false, false)?;
-        if !ids.is_empty()
-            || !old.is_empty()
-            || Stamp::get(&chain)?.is_some()
-            || crate::fsck::has_promisor(ctx)?
-            || ctx.objects::<H>()?.dirs().nth(1).is_some()
-        {
-            return Err(Error::unsupported("initial incremental MIDX rollup"));
-        }
-        return crate::multi_pack_index::run(ctx, &["write".into(), "--incremental".into(), "--bitmap".into()]);
-    }
+    // A first layer or an untouched tip can use the ordinary append writer.
+    // Only the compaction path may replace a chain while retiring donors.
+    let geometric = opts.rollup;
+    let prior = Stamp::get(&chain)?;
+    opts.rollup = geometric && prior.is_some();
+    opts.bitmap = opts.rollup && bitmap;
     let prepared = prepare::<H>(ctx, opts)?;
-    if Stamp::get(&chain)?.is_some() {
+    if let Some(tip) = &prepared.plan.tip
+        && !tip.append_only
+    {
+        if tip.missing_preference {
+            let _ = writeln!(io::stderr().lock(), "error: could not find preferred pack for MIDX base");
+            return Ok(ExitStatus::Code(255));
+        }
+        return prepared.run(ctx, None);
+    }
+    if geometric
+        && (!prepared.plan.old.is_empty()
+            || prepared.plan.promisor.is_some()
+            || prepared.plan.existing.is_some()
+            || prepared.store.dirs().nth(1).is_some()
+            || crate::fsck::has_promisor(ctx)?)
+    {
+        return Err(Error::unsupported("incremental MIDX append with special geometry"));
+    }
+    if Stamp::get(&chain)? != prior {
+        return Err(Error::invalid("MIDX chain changed during repack"));
+    }
+    if prior.is_some() {
         if bitmap {
             let mut count = 0;
             let prefix = prepared.store.visit_multi_pack_prefix_paths(

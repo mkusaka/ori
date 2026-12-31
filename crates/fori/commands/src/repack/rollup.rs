@@ -18,6 +18,7 @@ pub(super) struct Tip<H: HashKind> {
     base_rows: Vec<usize>,
     preferred: Option<OsString>,
     pub(super) missing_preference: bool,
+    pub(super) append_only: bool,
     members: Vec<Pack<H>>,
     maps: Option<bitmap::Bitmaps>,
     version: u8,
@@ -125,7 +126,8 @@ impl<H: HashKind> Tip<H> {
         if !names.iter().copied().eq(ends.iter().map(|e| e.0)) {
             return Err(changed());
         }
-        let (_, _, tip_packs, _) = ends.pop().ok_or_else(changed)?;
+        let (_, tip_rows, tip_packs, _) = ends.pop().ok_or_else(changed)?;
+        let append_only = tip_packs < threshold as usize;
         let mut bases = HashSet::new();
         let mut base_rows = Vec::new();
         let mut preferred = None;
@@ -150,7 +152,6 @@ impl<H: HashKind> Tip<H> {
         let unique = indexed.iter().map(|p| pack_name(p)).collect::<HashSet<_>>();
         if indexed.len() != members.len()
             || unique.len() != members.len()
-            || tip_packs < threshold as usize
             || members.iter().any(|p| !unique.contains(pack_name(&p.path)) || fori_odb::temporary_pack(&p.path))
         {
             return Err(Error::unsupported("incomplete or below-threshold MIDX tip"));
@@ -175,9 +176,23 @@ impl<H: HashKind> Tip<H> {
                 return Err(Error::unsupported("ambiguous MIDX base preference"));
             }
         }
+        if append_only {
+            // With every physical pack indexed and the tip below threshold,
+            // no donor contributes weight. Git can still absorb a tiny tip
+            // when integer division makes its compaction threshold zero.
+            let factor = ctx.repo.config.integer("repack.midxsplitfactor", 2)? as usize;
+            // Every remaining layer must also stand alone: even an idle
+            // append can require merging adjacent historical layers.
+            let newer = base_rows.iter().copied().skip(1).chain(std::iter::once(tip_rows));
+            if tip_rows < factor || base_rows.iter().zip(newer).any(|(older, rows)| rows >= older / factor) {
+                return Err(Error::unsupported("incremental MIDX layers require compaction"));
+            }
+            bases.extend(remaining.iter().map(|p| pack_name(p).to_owned()));
+        }
         Ok(Self {
             chain,
             prior,
+            append_only,
             bases,
             base_rows,
             preferred,
@@ -197,6 +212,12 @@ impl<H: HashKind> Tip<H> {
         ids: &[Id<H>],
         bitmap: bool,
     ) -> Result<()> {
+        if self.append_only {
+            if !old.is_empty() || !self.prior.matches(&self.chain) {
+                return Err(changed());
+            }
+            return self.proof.check();
+        }
         if old.len() < 2 {
             return Err(Error::unsupported("no incremental MIDX tip rollup"));
         }

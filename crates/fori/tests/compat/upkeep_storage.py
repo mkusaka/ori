@@ -7044,6 +7044,146 @@ def check_existing_bitmap(repo, tool, case):
     candidate(repo, tool, 'multi-pack-index', 'verify')
 
 
+def check_incremental_policy(repo, tool, case):
+    layout, mode = case.removeprefix('layer-policy-').split('-')
+    git = repo.setup
+    seed(repo)
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    prior = layout in ('chain', 'mapped', 'base', 'geochain', 'geomapped', 'geobase', 'geopair', 'geodeep')
+    idle = layout in ('idle', 'geoidle', 'base', 'geobase')
+    if layout == 'geodeep':
+        # Keep the base larger than twice the three-row middle layer.
+        for i in range(8):
+            repo.write(f'base{i}', str(i).encode())
+        git('add', '.')
+        git('commit', '-qm', 'wide base')
+    if layout not in ('loose', 'geoloose'):
+        git('repack', '-adn')
+        donor, = directory.glob('*.idx')
+        if layout in ('kept', 'geokept', 'chain'):
+            donor.with_suffix('.keep').write_bytes(b'peer')
+        if layout == 'geopair':
+            # Two equal packs would collapse if the below-threshold tip
+            # were incorrectly treated as unindexed geometric inputs.
+            repo.write('a', b'second\n')
+            git('commit', '-qam', 'second')
+            git('repack', '-dn')
+        if prior:
+            flags = ['--bitmap'] if layout in ('mapped', 'geomapped') or mode == 'ordered' else []
+            git('multi-pack-index', 'write', '--incremental', *flags)
+            if layout == 'geodeep':
+                repo.write('a', b'next\n')
+                git('commit', '-qam', 'middle')
+                git('repack', '-dn')
+                git('multi-pack-index', 'write', '--incremental', *flags)
+                assert len(chain.read_text().splitlines()) == 2
+        if not idle:
+            git('commit', '--allow-empty', '-qm', 'new tip')
+    prefix = chain.read_text().splitlines() if prior else []
+    original = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
+    before = objects(repo)
+    tip = git('rev-parse', 'HEAD').strip()
+    if mode in ('off', 'configured'):
+        git('config', 'pack.writeBitmaps', 'true')
+    if mode == 'config':
+        git('config', 'repack.packKeptObjects', 'true')
+    base = []
+    if mode not in ('work', 'key'):
+        git('config', 'core.bare', 'true')
+        base = ['-C', '.git']
+    if mode == 'key':
+        base.extend(['-c', 'repack.packKeptObjects'])
+    args = ['repack', '-n', '--write-midx=incremental']
+    if layout.startswith('geo'):
+        args.extend(['-d', '--geometric=2'])
+    if mode == 'quiet':
+        args.append('-q')
+    if mode in ('on', 'ordered'):
+        args.append('--write-bitmap-index')
+    if mode == 'off':
+        args.append('--no-write-bitmap-index')
+    if mode == 'copy':
+        args.append('--pack-kept-objects')
+    code, out, err = repo.call(tool, [*base, *args])
+    expected = b'Nothing new to pack.\n' if idle and mode != 'quiet' else b''
+    assert (code, out) == (0, expected), (case, code, out, err)
+    assert all((p.stat().st_ino, p.read_bytes()) == image for p, image in original.items() if p != chain), case
+    names = chain.read_text().splitlines()
+    assert names[:len(prefix)] == prefix and len(names) == len(prefix) + int(not (idle and prior)), case
+    assert not (directory / 'multi-pack-index').exists()
+    assert not list(directory.glob('*.bitmap')) and not list(layers.glob('*.lock'))
+    assert set(directory.glob('*.keep')) == {p for p in original if p.suffix == '.keep'}
+    indexes = set(directory.glob('*.idx'))
+    assert set(directory.glob('*.pack')) == {idx.with_suffix('.pack') for idx in indexes}
+    seen = set()
+    for idx in indexes:
+        git(*base, 'verify-pack', str(idx))
+        rows = {row.split()[1] for row in git(*base, 'show-index', data=idx.read_bytes()).splitlines()}
+        # Kept copying does not turn an incremental append into a full repack.
+        assert not seen.intersection(rows), (case, rows)
+        seen.update(rows)
+    assert seen == before and git(*base, 'rev-parse', 'HEAD').strip() == tip
+    paths = []
+    for name in names:
+        raw = (layers / f'multi-pack-index-{name}.midx').read_bytes()
+        assert raw[-len(name)//2:].hex() == name
+        chunks = {raw[i:i+4]: int.from_bytes(raw[i+4:i+12], 'big') for i in range(12, 12 + 12*raw[6], 12)}
+        paths.extend(raw[chunks[b'PNAM']:].split(b'\0')[:int.from_bytes(raw[8:12], 'big')])
+    assert sorted(paths) == sorted(p.name.encode() for p in indexes), (case, paths)
+    maps = {p.name for p in layers.glob('*.bitmap')}
+    expected_maps = {p.name for p in original if p.suffix == '.bitmap'}
+    if mode in ('on', 'configured', 'ordered') and not (idle and prior):
+        expected_maps.add(f'multi-pack-index-{names[-1]}.bitmap')
+        git(*base, 'rev-list', '--test-bitmap', 'HEAD')
+    assert maps == expected_maps, (case, maps, expected_maps)
+    git(*base, 'multi-pack-index', 'verify')
+    git(*base, 'fsck', '--full', '--strict')
+
+
+def check_layer_policy_guard(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    packs = repo.root / '.git/objects/pack'
+    git('repack', '-adn')
+    mode = case.removeprefix('layer-guard-')
+    if mode != 'initial':
+        git('multi-pack-index', 'write', '--incremental')
+    if mode in ('initial', 'unindexed', 'merge'):
+        repo.write('a', b'changed\n')
+        git('commit', '-qam', 'second donor')
+        git('repack', '-dn')
+        if mode == 'merge':
+            git('multi-pack-index', 'write', '--incremental')
+            chain = packs / 'multi-pack-index.d/multi-pack-index-chain'
+            prefix = chain.read_text().splitlines()
+            assert len(prefix) == 2
+    if mode == 'tiny':
+        git('commit', '--allow-empty', '-qm', 'one row')
+        git('repack', '-dn')
+        git('multi-pack-index', 'write', '--incremental')
+    if mode == 'locked':
+        (packs / 'multi-pack-index.d/multi-pack-index-chain.lock').write_bytes(b'peer')
+    git('commit', '--allow-empty', '-qm', 'tip')
+    before = verification_image(repo)
+    args = ['repack', '-dn', '--geometric=2', '--write-midx=incremental']
+    if mode == 'order':
+        args.append('--write-bitmap-index')
+    code, out, err = repo.call(tool, args)
+    if tool == repo.git:
+        # Git can compact an initial pair or equal layers. Missing order
+        # can also be diagnosed after installing the fresh loose tip.
+        expected = {'initial': 0, 'merge': 0, 'unindexed': 255, 'locked': 128, 'order': 255, 'tiny': 255}[mode]
+        assert code == expected, (case, code, out, err)
+        if mode == 'merge':
+            assert not set(prefix).intersection(chain.read_text().splitlines())
+    else:
+        assert code == (255 if mode == 'order' else 128) and not out and err, (case, code, out, err)
+        assert verification_image(repo) == before, case
+    git('fsck', '--full', '--strict')
+
+
 def check_append_bitmap(repo, tool):
     seed(repo)
     chain = repo.root / '.git/objects/pack/multi-pack-index.d/multi-pack-index-chain'
@@ -11254,6 +11394,23 @@ def main():
                   'gc-filter',
                   'kept-layer',
                   'cruft-layer',
+                  *(f'layer-policy-{layout}-{mode}' for layout, modes in (
+                      ('loose', ('auto', 'on', 'off')),
+                      ('idle', ('auto', 'on', 'quiet')),
+                      ('kept', ('auto', 'config', 'copy', 'key')),
+                      ('chain', ('auto', 'off', 'copy', 'key')),
+                      ('mapped', ('auto', 'on', 'configured')),
+                      ('base', ('auto', 'on', 'config')),
+                      ('geoidle', ('auto', 'on', 'off', 'work', 'quiet')),
+                      ('geoloose', ('auto', 'on', 'off', 'work')),
+                      ('geofresh', ('auto', 'configured', 'work')),
+                      ('geokept', ('auto', 'on', 'off')),
+                      ('geochain', ('auto', 'off', 'work')),
+                      ('geomapped', ('auto', 'on', 'configured')),
+                      ('geobase', ('auto', 'on', 'quiet')),
+                      ('geopair', ('auto', 'off', 'work')),
+                      ('geodeep', ('auto', 'ordered', 'work'))) for mode in modes),
+                  *(f'layer-guard-{mode}' for mode in ('initial', 'unindexed', 'tiny', 'locked', 'order', 'merge')),
                   'append-bitmap',
                   'rollup-reuse',
                   'rollup-reuse-bitmap',
@@ -11831,6 +11988,10 @@ def main():
                 check_gc_filter(repo, args.fori.resolve())
             elif case in ('kept-layer', 'cruft-layer'):
                 check_existing_bitmap(repo, args.fori.resolve(), case)
+            elif case.startswith('layer-guard-'):
+                check_layer_policy_guard(repo, args.fori.resolve(), case)
+            elif case.startswith('layer-policy-'):
+                check_incremental_policy(repo, args.fori.resolve(), case)
             elif case == 'append-bitmap':
                 check_append_bitmap(repo, args.fori.resolve())
             elif case in ('rollup-reuse', 'rollup-reuse-bitmap'):
