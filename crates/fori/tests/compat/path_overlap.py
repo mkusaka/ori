@@ -2537,7 +2537,7 @@ def chain_peers(base, trace, table):
             r.git('-C ' + path + ' fsck --strict')
 
 
-def cached_peer(base, trace, table, seed, mode, case):
+def cached_peer(base, trace, table, seed, mode, case, force=False):
     r = Repo(base/(mode + '-' + case), FORI, trace, table, seed=seed)
     command = 'submodule update --remote --no-fetch'
     if mode != 'direct':
@@ -2551,6 +2551,11 @@ def cached_peer(base, trace, table, seed, mode, case):
     check(parent == r.git('rev-parse :middle') and target != old, case)
     if mode == 'stable':
         r.git(middle + 'switch -q --detach ' + parent.decode())
+    if force:
+        command += ' --force'
+        r.git(middle + 'switch -qc main-peer')
+        r.git(leaf + 'update-ref refs/remotes/origin/main-peer ' + target.decode())
+        (r.root/'middle/deep/sub/one').write_bytes(b'inspected')
     admin = r.dot/'modules/parent'
     child = admin/'modules/child'
 
@@ -2581,6 +2586,8 @@ def cached_peer(base, trace, table, seed, mode, case):
             elif case.endswith('-redirect'):
                 r.git(args + 'update-ref refs/remotes/origin/peer ' + tracking)
                 r.git(args + 'symbolic-ref ' + tracking + ' refs/remotes/origin/peer')
+            elif case == 'payload':
+                (r.root/'middle/deep/sub/one').write_bytes(b'peer')
             elif case == 'unrelated':
                 r.git(args + 'update-ref refs/remotes/origin/other HEAD')
             saved.append(state())
@@ -2593,6 +2600,9 @@ def cached_peer(base, trace, table, seed, mode, case):
         if ok:
             check(r.git(middle + 'rev-parse HEAD') == parent, case)
             check(r.git(leaf + 'rev-parse HEAD') == (old if mode == 'direct' else target), case)
+            if force:
+                check(r.run(middle + 'symbolic-ref -q HEAD').returncode == 1, case)
+                check((r.root/'middle/deep/sub/one').read_bytes() == b'one\n', case)
         else:
             check(saved == [state()] and not state()[1], (case, 'checkout after tracking ref changed'))
     check(not list(r.dot.rglob('*.lock')), case)
@@ -2716,6 +2726,9 @@ def ancestor_peers(base, trace, table):
             cases.extend(('changed-url', 'tree'))
         for case in cases:
             cached_peer(base/'cached', trace, table, seed, mode, case)
+        if mode != 'direct':
+            for case in (*cases, 'payload'):
+                cached_peer(base/'forced-cached', trace, table, seed, mode, case, True)
     seed.git('-c protocol.file.allow=always submodule add -q --name second ../middle other')
     seed.git('commit -qm second')
     seed.git('-c protocol.file.allow=always submodule update --init --recursive -q other')
@@ -2901,7 +2914,88 @@ def local_siblings(base, trace, table):
     print('PASS local submodule siblings preserved peer and parent changes', backend, len(cases))
 
 
+def forced_fetch_peer(base, trace, table, seed, tip, case):
+    r = Repo(base/case, FORI, trace, table, seed=seed)
+    middle = '-C middle '
+    leaf = '-C middle/deep/sub '
+    r.git(middle + 'update-index --cacheinfo 160000,' + tip + ',deep/sub')
+    r.git(middle + 'commit -qm pin')
+    r.git('add middle')
+    r.git(middle + 'switch -q --detach HEAD^')
+    admin = r.dot/'modules/parent'
+    child = admin/'modules/child'
+    root = r.root/'middle/deep/sub'
+    payload, added, incoming = (root/name for name in ('one', 'added', 'new'))
+    payload.write_bytes(b'inspected')
+    added.write_bytes(b'addition')
+    r.git(leaf + 'add one added')
+    command = '-c protocol.file.allow=always submodule update --recursive --force'
+
+    def state():
+        files = (child/'index', payload, added, incoming, admin/'index')
+        return ([(p.stat().st_ino, p.read_bytes()) if p.exists() else None for p in files],
+                r.git(leaf + 'rev-parse HEAD'), r.git(middle + 'rev-parse HEAD'))
+
+    def unpublished():
+        check(r.git(leaf + 'rev-parse origin/main').decode() == r.b, case)
+        check(r.run(leaf + 'cat-file -e ' + tip).returncode != 0 and not (child/'FETCH_HEAD').exists(), case)
+
+    saved = []
+
+    def edit():
+        if case in ('private', 'appeared'):
+            unpublished()
+        if case == 'unrelated':
+            (root/'other').write_bytes(b'keep')
+        elif case == 'added':
+            added.write_bytes(b'peer addition')
+        elif case == 'appeared':
+            incoming.write_bytes(b'peer file')
+        elif case != 'clean':
+            payload.write_bytes(b'peer')
+        saved.append(state())
+
+    unpublished()
+    ok = case in ('clean', 'unrelated')
+    if case == 'collision':
+        incoming.write_bytes(b'existing file')
+        saved.append(state())
+        check(r.run(command, exe=FORI).returncode == 128, case)
+    else:
+        held = []
+        if case in ('private', 'appeared'):
+            gate = 'after-link .pack'
+        elif case == 'object':
+            gate = 'after-link ' + tip[2:]
+        elif case == 'published':
+            gate = 'rename modules/child/' + ('reftable/tables.list' if table else 'refs/remotes/origin/main')
+        else:
+            lock = 'modules/parent/' + ('index.lock' if case == 'early' else 'modules/child/index.lock')
+            held.append(lock)
+            gate = 'after-create ' + lock
+        result = r.overlap(command, gate, 'rev-parse HEAD', receipt=edit, pause_candidate=True,
+                           held=held, success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors, r.gated_stderr))
+    if case in ('collision', 'private', 'appeared', 'early'):
+        unpublished()
+    else:
+        check(r.git(leaf + 'rev-parse origin/main').decode() == tip, case)
+    if ok:
+        check(state()[1].decode() == tip and payload.read_bytes() == b'incoming\n', case)
+        check(incoming.read_bytes() == b'from source' and not added.exists(), case)
+        if case == 'unrelated':
+            check((root/'other').read_bytes() == b'keep', case)
+    elif case == 'early':
+        check(state()[0][:4] == saved[0][0][:4] and state()[1] == saved[0][1], case)
+    else:
+        check(saved == [state()], (case, 'disputed forced fetch changed'))
+    check(not list(r.dot.rglob('*.lock')), case)
+    for args in ('', middle, leaf):
+        r.git(args + 'fsck --strict')
+
+
 def recursive_fetch_peers(base, trace, table):
+    forced_fetch_siblings(base/'siblings', trace, table)
     seed = Repo(base/'seed', FORI, trace, table)
     backend = 'reftable' if table else 'files'
     seed.env['GIT_DEFAULT_REF_FORMAT'] = backend
@@ -2918,6 +3012,8 @@ def recursive_fetch_peers(base, trace, table):
     leaf = '-C middle/deep/sub '
     check(seed.git(leaf + 'rev-parse --show-ref-format') == backend.encode(), backend)
     (seed.base/'source/one').write_bytes(b'incoming\n')
+    (seed.base/'source/new').write_bytes(b'from source')
+    seed.git('-C ../source add new')
     seed.git('-C ../source commit -qam incoming')
     tip = seed.git('-C ../source rev-parse HEAD').decode()
     seed.git('-C ../source switch -qc nested')
@@ -2925,6 +3021,8 @@ def recursive_fetch_peers(base, trace, table):
     seed.git('-C ../source commit -qm nested')
     nested = seed.git('-C ../source rev-parse HEAD').decode()
     seed.git('-C ../source switch -q main')
+    for case in ('collision', 'private', 'appeared', 'early', 'object', 'published', 'locked', 'added', 'clean', 'unrelated'):
+        forced_fetch_peer(base/'forced', trace, table, seed, tip, case)
     refusals = ('no-fetch', 'staged-link', 'existing-link', 'incoming-link', 'dirty')
     for case in (*refusals, 'prepared', 'stage', 'pin', 'manifest', 'checkout', 'unrelated', 'clean'):
         r = Repo(base/case, FORI, trace, table, seed=seed)
@@ -3075,6 +3173,37 @@ def fetched_checkout(base, trace, table):
         r.git('-C sub fsck --full --strict')
         print('PASS fetched checkout peer', backend, case, flush=True)
     print('PASS fetched submodule preserved peer checkout', backend, len(peers))
+
+
+def forced_fetch_siblings(base, trace, table):
+    r = Repo(base, FORI, trace, table)
+    r.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    r.git('clone -q . ../origin')
+    for name in ('first', 'second'):
+        r.git('-c protocol.file.allow=always submodule add -q ../origin ' + name)
+    r.git('commit -qm registered')
+    (r.base/'origin/one').write_bytes(b'incoming')
+    r.git('-C ../origin commit -qam remote')
+    target = r.git('-C ../origin rev-parse HEAD').decode()
+    for name in ('first', 'second'):
+        (r.root/name/'one').write_bytes(b'inspected')
+
+    def edit():
+        (r.root/'second/one').write_bytes(b'peer')
+
+    update = '-c protocol.file.allow=always submodule update --recursive --remote --force'
+    result = r.overlap(update, 'after-link .pack', '-C second rev-parse HEAD', receipt=edit,
+                       pause_candidate=True, success=(False, True))
+    check(result == (128, 0) and not r.errors, (result, r.errors))
+    for name, expected in (('first', b'inspected'), ('second', b'peer')):
+        args = '-C ' + name + ' '
+        check((r.root/name/'one').read_bytes() == expected, name)
+        check(r.git(args + 'rev-parse HEAD').decode() == r.b, name)
+        check(r.git(args + 'rev-parse origin/main').decode() == r.b, name)
+        check(r.run(args + 'cat-file -e ' + target).returncode != 0, name)
+        check(not (r.dot/'modules'/name/'FETCH_HEAD').exists(), name)
+        r.git(args + 'fsck --strict')
+    check(not list(r.dot.rglob('*.lock')), 'forced siblings')
 
 
 def fetched_sibling(base, trace):

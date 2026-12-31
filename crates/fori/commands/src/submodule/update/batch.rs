@@ -58,19 +58,23 @@ impl<H: HashKind> Checkout<H> {
         })
     }
 
-    // Force covers the inspected edits, not subsequent peer or hook writes.
-    // Watch indexed paths and additions from the incoming tree.
-    pub(super) fn inspect_discard(&mut self, ctx: &Context<'_>, target: Id<H>) -> Result<()> {
-        let root = ctx.root()?;
-        let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        let mut watch = |path: &[u8]| -> Result<()> {
-            if self.discard.len() >= 65_536 {
-                return Err(Error::unsupported("large recursive forced checkout"));
-            }
-            let (file, _) = super::mapping::status_path(root, path)?;
-            self.discard.push((path.to_owned(), Stamp::get(&file)?));
-            Ok(())
-        };
+    fn watch(&mut self, root: &Path, path: &[u8], require_absent: bool) -> Result<()> {
+        if self.discard.len() >= 65_536 {
+            return Err(Error::unsupported("large recursive forced checkout"));
+        }
+        let (file, _) = super::mapping::status_path(root, path)?;
+        let stamp = Stamp::get(&file)?;
+        if require_absent && stamp.is_some() {
+            return Err(Error::unsupported("untracked file at fetched submodule destination"));
+        }
+        self.discard.push((path.to_owned(), stamp));
+        Ok(())
+    }
+
+    // Capture indexed files before any sibling starts a private fetch.
+    fn inspect_index(&mut self, repo: &Repository) -> Result<crate::stage::Snapshot<H>> {
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        let image = crate::stage::Snapshot::<H>::read(&repo.layout.index_file)?;
         for slot in image.index.slots() {
             let entry = image.index.entry(slot)?;
             if entry.stage != 0 || entry.flags != fori_index::Flags::default() {
@@ -79,7 +83,7 @@ impl<H: HashKind> Checkout<H> {
             match entry.mode {
                 0o160000 => (),
                 0o100644 | 0o100755 => {
-                    watch(entry.path)?;
+                    self.watch(root, entry.path, false)?;
                     if entry.path == b".gitmodules" {
                         // A rewritten manifest would invalidate the descendant plan.
                         let (bytes, mode) = super::mapping::contents(root)?
@@ -94,9 +98,24 @@ impl<H: HashKind> Checkout<H> {
                 _ => return Err(Error::unsupported("special recursive forced path")),
             }
         }
-        let objects = ctx.objects::<H>()?;
-        let tree = revision::tree(&objects, target, &mut Vec::new())?;
-        fori_diff::staged(&crate::stage::Store(&objects), Some(tree), &image.index, fori_diff::Intent::Show, |change| {
+        Ok(image)
+    }
+
+    pub(super) fn inspect_discard(&mut self, ctx: &Context<'_>, target: Id<H>) -> Result<()> {
+        let image = self.inspect_index(&ctx.repo)?;
+        self.inspect_target(ctx.root()?, &ctx.objects::<H>()?, target, &image.index, false)
+    }
+
+    fn inspect_target(
+        &mut self,
+        root: &Path,
+        objects: &fori_odb::ObjectStore<H>,
+        target: Id<H>,
+        index: &fori_index::Image<H>,
+        fetched: bool,
+    ) -> Result<()> {
+        let tree = revision::tree(objects, target, &mut Vec::new())?;
+        fori_diff::staged(&crate::stage::Store(objects), Some(tree), index, fori_diff::Intent::Show, |change| {
             let link = |item: fori_diff::Item<H>| item.mode == 0o160000;
             if change.before.is_some_and(link) != change.after.is_some_and(link) {
                 return Err(Error::unsupported("changing recursive forced gitlink layout"));
@@ -108,7 +127,8 @@ impl<H: HashKind> Checkout<H> {
                     return Err(Error::unsupported("special recursive forced target"));
                 }
                 if change.after.is_none() {
-                    watch(change.path)?;
+                    // A new path discovered after transport cannot authorize discarding an existing file.
+                    self.watch(root, change.path, fetched)?;
                 }
             }
             Ok(())
@@ -208,7 +228,7 @@ pub(super) enum Prepared<H: HashKind> {
 impl<H: HashKind> Move<H> {
     fn prepare(self, ctx: &Context<'_>, opts: &super::Options, group: bool) -> Result<Move<H, Prepared<H>>> {
         let force = opts.force;
-        let Self { repo, dir, head, checkout, target, display } = self;
+        let Self { repo, dir, head, mut checkout, target, display } = self;
         let mut sink = io::sink();
         let mut child = children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
         child.optional_locks = ctx.optional_locks;
@@ -240,6 +260,10 @@ impl<H: HashKind> Move<H> {
                 if opts.recursive && super::recursive::has_links(&objects, id, &mut Vec::new())? {
                     return Err(Error::unsupported("recursive fetch would introduce nested gitlinks"));
                 }
+                if opts.recursive && force {
+                    let image = crate::stage::Snapshot::<H>::read(&child.repo.layout.index_file)?;
+                    checkout.inspect_target(child.root()?, &objects, id, &image.index, true)?;
+                }
                 switch::check_submodule_update(&child, &objects, before, id, force)?;
                 child.repo.layout.alternates.pop();
             } else if !switch::probe_submodule_update(&child, &objects, before, id, force)? {
@@ -258,7 +282,7 @@ type PreparedGroup<H> = Vec<Move<H, Prepared<H>>>;
 
 pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
-    changes: Vec<Move<H>>,
+    mut changes: Vec<Move<H>>,
     descendants: &mut super::recursive::Groups<H>,
     opts: &super::Options,
 ) -> Result<Vec<PreparedGroup<H>>> {
@@ -289,6 +313,15 @@ pub(super) fn prepare<H: HashKind>(
             seen.push(item);
         }
     }
+    let mut forced_fetch = false;
+    if opts.recursive && opts.force {
+        for item in changes.iter_mut().chain(descendants.values_mut().flat_map(|tree| &mut tree.populated)) {
+            if matches!(item.target, Destination::Fetch(_)) {
+                item.checkout.inspect_index(&item.repo)?;
+                forced_fetch = true;
+            }
+        }
+    }
     let mut ready = Vec::with_capacity(changes.len());
     for (i, change) in changes.into_iter().enumerate() {
         // recursive::plan already probed each recursive parent and its leaves.
@@ -300,6 +333,13 @@ pub(super) fn prepare<H: HashKind>(
             }
         }
         ready.push(group);
+    }
+    // A transport may have run while another checkout was waiting. Check the
+    // entire batch before publishing even the first parent or sibling.
+    if forced_fetch {
+        for item in ready.iter().flatten() {
+            item.checkout.check(&item.repo, &ctx.overrides, item.head)?;
+        }
     }
     Ok(ready)
 }

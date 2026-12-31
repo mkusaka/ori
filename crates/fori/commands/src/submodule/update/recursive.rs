@@ -206,8 +206,9 @@ pub(super) fn plan<H: HashKind>(
         let mut checkout = super::batch::Checkout::capture(&leaf.repo, resolved.name)?;
         // The parent index keeps its gitlink even when --remote selects another commit.
         let target = if options.remote {
-            let branch = remote::branch(ctx, &cfg, name, from != to)?;
-            if from != to
+            let detaching = options.force || from != to;
+            let branch = remote::branch(ctx, &cfg, name, detaching)?;
+            if detaching
                 && module.url.is_some_and(|u| u.starts_with(b"../") || u.starts_with(b"./"))
                 && url::default_remote(&ctx.repo)? != url::remote_for_branch(&ctx.repo, b"HEAD")?
             {
@@ -220,7 +221,7 @@ pub(super) fn plan<H: HashKind>(
         };
         let store = leaf.objects::<H>()?;
         let missing = !store.contains(&target)?;
-        if missing && (options.no_fetch || options.remote || options.force) {
+        if missing && (options.no_fetch || options.remote) {
             return Err(Error::unsupported("recursive submodule leaf requires fetch"));
         }
         let nested = !missing && has_links(&store, target, &mut buf)?;
@@ -231,7 +232,7 @@ pub(super) fn plan<H: HashKind>(
         if position >= 32 {
             return Err(Error::unsupported("large submodule update group"));
         }
-        if options.force {
+        if options.force && !missing {
             checkout.inspect_discard(&leaf, target)?;
         }
         let display = super::display_path(&options.super_prefix, top, &dir);
