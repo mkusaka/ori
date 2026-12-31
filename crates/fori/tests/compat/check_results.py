@@ -164,18 +164,30 @@ CHILD_PUSH = {
 }
 
 
+def paired_exit(by_name, name, field, status):
+    row = by_name.get(name, {})
+    if (row.get('steps') != 1 or row.get('result') not in ('equal', 'equal, other wording')
+            or any(row['fsck'][side]['exit'] for side in ('upstream', 'candidate'))):
+        raise ValueError(f'{name}: expected one matching command and clean fscks')
+    exits = row.get(field)
+    if exits != [status, status] or not all(type(n) is int for n in exits):
+        raise ValueError(f'{name}: expected paired exit {status}, got {exits}')
+
+
+def flush_exits(rows):
+    by_name = {row['scenario']: row for row in rows}
+    for suffix in 'same quiet verbose setup status ssh ssh-status dry dry-status unmatched veto'.split():
+        paired_exit(by_name, 'push.flush-' + suffix, 'flush_exits', 1)
+    paired_exit(by_name, 'push.flush-only', 'flush_exits', 0)
+    paired_exit(by_name, 'send-pack.flush-exit', 'flush_exits', 17)
+    print('Flush-only receiver: 11 push exits 1, unused parent exit 0, send-pack exit 17')
+
+
 def child_push(rows):
     by_name = {row['scenario']: row for row in rows}
     for status, cases in CHILD_PUSH.items():
         for suffix in cases.split():
-            name = 'push.child-' + suffix
-            row = by_name.get(name, {})
-            if (row.get('steps') != 1 or row.get('result') not in ('equal', 'equal, other wording')
-                    or any(row['fsck'][side]['exit'] for side in ('upstream', 'candidate'))):
-                raise ValueError(f'{name}: expected one matching command and clean fscks')
-            exits = row.get('child_push_exits')
-            if exits != [status, status] or not all(type(n) is int for n in exits):
-                raise ValueError(f'{name}: expected paired exit {status}, got {exits}')
+            paired_exit(by_name, 'push.child-' + suffix, 'child_push_exits', status)
     print('Recursive child pushes: 18 signing and 23 capability cases, 6 successes, 4 parent vetoes, 31 exit 128')
 
 
@@ -214,11 +226,13 @@ def compare_self(native, control, kind, *, require_usage):
 
 
 def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False,
-          against_self=False, require_child_push=False):
+          against_self=False, require_child_push=False, require_flush_exits=False):
     if against_self and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('Git control comparison needs a Linux native comparison')
     if require_folded and kind:
         raise ValueError('folded coverage requires an overlap job')
+    if require_flush_exits and not kind:
+        raise ValueError('flush exits require a comparison job')
     if require_child_push and not kind:
         raise ValueError('recursive push receipts require a comparison job')
     if require_usage and not kind:
@@ -235,7 +249,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
             try:
                 reports[target] = review_job(directory, jobs, manifest, target, panel, require_hg=require_hg,
                                              require_usage=require_usage, require_folded=require_folded,
-                                             require_child_push=require_child_push)
+                                             require_child_push=require_child_push, require_flush_exits=require_flush_exits)
             except REVIEW_ERRORS as exc:
                 if kind != 'all':
                     raise
@@ -252,7 +266,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
 
 
 def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False,
-               require_child_push=False):
+               require_child_push=False, require_flush_exits=False):
     name, owner, phases = assignment(platform, kind)
     job, artifact = evidence(jobs, manifest, name, owner, phases)
     rows = None
@@ -275,6 +289,8 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                 diff_usage(rows)
             if require_child_push:
                 child_push(rows)
+            if require_flush_exits:
+                flush_exits(rows)
         else:
             overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux', require_folded=require_folded)
     if job['conclusion'] != 'success':
@@ -294,12 +310,14 @@ if __name__ == '__main__':
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
     parser.add_argument('--require-child-push', action='store_true',
                         help='verify paired exit statuses for recursive signing and capability checks')
+    parser.add_argument('--require-flush-exits', action='store_true',
+                        help='verify paired push and send-pack exits after a commandless flush')
     parser.add_argument('--against-self', action='store_true',
                         help='compare Linux coverage with the Git control from the same run')
     args = parser.parse_args()
     try:
         audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
               require_folded=args.require_folded, against_self=args.against_self,
-              require_child_push=args.require_child_push)
+              require_child_push=args.require_child_push, require_flush_exits=args.require_flush_exits)
     except REVIEW_ERRORS as exc:
         parser.error(str(exc))

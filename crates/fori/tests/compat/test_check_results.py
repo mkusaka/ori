@@ -365,8 +365,39 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'require a comparison job'):
             checks.audit(self.directory, HEAD, ARM, require_child_push=True)
 
-    def test_recursive_push_exits_recorded_even_when_veto_statuses_differ(self):
-        for name in ('push.child-sign-only', 'push.child-cap-sign-veto', 'push.child-track-move'):
+    def test_flush_panel_separates_unused_parent_and_plumbing_on_both_clients(self):
+        names = [name for name in run.cases if name.startswith(('push.flush-', 'send-pack.flush-'))]
+        self.assertEqual(len(names), 13)
+        rows = []
+        for i, name in enumerate(names, 1):
+            status = {'push.flush-only': 0, 'send-pack.flush-exit': 17}.get(name, 1)
+            rows.append(self.row | dict(scenario=name, steps=1, flush_exits=[status, status],
+                                        timing=dict(workers=1, start_ns=i, elapsed_ns=1)))
+        checks.flush_exits(rows)
+        for i, row in enumerate(rows):
+            status = row['flush_exits'][0]
+            wrong = 1 if status != 1 else 17
+            for exits in (None, [status], [wrong, status], [status, wrong], [wrong, wrong], [status, float(status)]):
+                with self.subTest(name=row['scenario'], exits=exits), self.assertRaisesRegex(ValueError, 'paired exit'):
+                    checks.flush_exits(rows[:i] + [row | dict(flush_exits=exits)] + rows[i+1:])
+            with self.assertRaisesRegex(ValueError, row['scenario']):
+                checks.flush_exits(rows[:i] + rows[i+1:])
+        with patch.dict(checks.results.cases, {name: None for name in names}):
+            self.save_pair(rows, rows)
+            self.audit(require_flush_exits=True, against_self=True)
+            old = deepcopy(rows)
+            del old[-1]['flush_exits']
+            for native, control in ((old, rows), (rows, old)):
+                self.save_pair(native, control)
+                self.audit(against_self=True)
+                with self.assertRaisesRegex(ValueError, 'expected paired exit'):
+                    self.audit(require_flush_exits=True, against_self=True)
+        with self.assertRaisesRegex(ValueError, 'require a comparison job'):
+            checks.audit(self.directory, HEAD, ARM, require_flush_exits=True)
+
+    def test_push_exits_recorded_even_when_statuses_differ(self):
+        for name in ('push.child-sign-only', 'push.child-cap-sign-veto', 'push.child-track-move',
+                     'push.flush-ssh', 'send-pack.flush-exit'):
             repos = [Mock(git='git'), Mock(git='git')]
             for repo, status in zip(repos, (1, 128)):
                 repo.call.return_value = (status, b'', b'')
@@ -375,7 +406,9 @@ class SavedCheck(unittest.TestCase):
             with patch.object(run, 'paired_states', return_value=({}, {})):
                 result, _ = run.run_steps(self.directory.parent, repos, 'fori', lambda r: [(('push',), b'')], row)
             self.assertEqual(result, 'different')
-            self.assertEqual(row.get('child_push_exits'), None if name.endswith('move') else [1, 128])
+            child = name in ('push.child-sign-only', 'push.child-cap-sign-veto')
+            self.assertEqual(row.get('child_push_exits'), [1, 128] if child else None)
+            self.assertEqual(row.get('flush_exits'), [1, 128] if '.flush-' in name else None)
 
     def usage_rows(self):
         rows = []

@@ -77,6 +77,8 @@ The reader reports unsupported operations separately. It rejects new or displace
 
 With both strict diagnostic flags, the reader also checks the Git control's five Hg errors and exit pairs, and compares all 58 usage digests across jobs. This catches a same-length change shared by both clients in only one job. Only the native candidate must supply the unchanged-state proof. Do not pair a macOS comparison with the Linux Git control.
 
+On revisions that record `flush_exits`, add `--require-flush-exits` to check the 13 single-command scenarios selected by `^(push|send-pack)\.flush-`. Require eleven paired exits of 1, exit 0 for `push.flush-only` (unused parent) and exit 17 for `send-pack.flush-exit`. With `--against-self`, require the same evidence in the separate Git control. The [receiver logs](#check-receiver-shutdown) test pipe ownership and real updates independently.
+
 Add `--require-child-push` to verify the 18 recursive signing and 23 capability scenarios on revisions that record `child_push_exits`. With `--against-self`, both jobs must supply the receipts. Each scenario must complete one command with matching state and two clean fscks. The paired exit codes must match Git's expected outcome for that case:
 
 - Six signing scenarios succeed: fallback, reset, dry run, already covered, only dry run and only fallback.
@@ -453,7 +455,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 40 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 42 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Before the local sibling checks, require 23 retained submodule peer receipts per backend, including the unchanged controls for initialization, connection, checkout and fetch. The producer prints `False` for files and `True` for reftable. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -544,6 +546,15 @@ Add `--details` to print one `action ` line followed by JSON for each missing or
 The reference-pair step writes `names-pairs.txt`, including standard error. Require all 340 ordered rows, not just the four shards covering rows 181–340. Each row reports both command orders with each client paused in turn. All eleven `submodule set-url` pairs require `(0, 0)` in every order: the peers leave the mapping alone. In cases 138 and 260 the last result must be `(0, 1)`: native rebase completes while Git pull or merge fails. The producer checks the actual failed peer, index, worktree, references, logs and journals. The archive cannot repeat those live checks.
 
 `switch-stopped.txt` records both directions of the case-folded directory/file change under SIGKILL and a competing destination during directory-to-file checkout. `checkout-publication.txt` records recovery and retry in both directions. Require the completion lines as well as the individual markers. `SKIP distinct names` reports a filesystem where the spellings are distinct, not a successful folding test. Do not infer folding from the runner OS.
+
+### Check receiver shutdown
+
+The Linux overlap job runs `ssh_push.py` and `receive_close.py` with Git first, then the native client. Both use disposable receivers and cover SHA-1 and SHA-256. A commandless push must send just the flush packet and close the pipes before waiting. The peer checks EOF and closure of the stdout reader; the timeout only breaks a deadlock.
+
+- `ssh-push.txt`: 16 pairs per client and two native custom echoes. Require all three protocol settings, the late failure, a truncated greeting, the traced receiver, the untraced close and a real update.
+- `receive-close.txt`: 50 pairs per client and eight native custom echoes. Check paths, file URLs and SSH separately. An explicit path ending in `git-receive-pack` still names a custom program. The two local transports also test a receiver that exits 17 after accepting the update. Require the committed failure and clean retry in order, not just a successful retry.
+
+The scripts check the receiver's raw Trace2 exit. For the late failures, require `child=17 CLI [1, 1]` for push and `child=17 CLI [17, 17]` for send-pack. A nonzero push exit does not establish rollback or authorize automatic replay. These logs do not count as evidence for earlier runs.
 
 ### Check helper transfers
 

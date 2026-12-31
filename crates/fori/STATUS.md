@@ -82,7 +82,7 @@ The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet
 
 The [Linux ARM overlap job at `3620bcea`](https://github.com/mkusaka/ori/actions/runs/52858892703/job/163645735439) passed 387 writer pairs, 248 path checkpoints and 24 failed push previews. The five helper clone selection logs covered 154 Git and 176 native pairs. These checks did not exercise the later exact-mapping schedules.
 
-The same job ran 13,134 read commands on 2,189 damaged repositories without a crash or hang. Exit classes still differed 354 times: Git succeeded and fori failed 286 times, while fori succeeded and Git failed 68 times. The crash check does not establish that both clients reject the same damaged input.
+The same job ran 13,134 read commands on 2,189 damaged repositories without a crash or hang. Exit classes still differed 354 times: Git succeeded and fori failed 286 times, while fori succeeded and Git failed 68 times. Of the 68 fori-only successes, 18 were `multi-pack-index verify` on damaged pack files and eight were `cat-file` on damaged object storage. The crash check does not establish that both clients reject the same damaged input.
 
 At [`b4aaf4d9`](https://github.com/mkusaka/ori/actions/runs/52763673285), each Linux ARM format ran 4,685 scenarios. All four still differed on the two cherry-pick continuations below. All four also printed an extra `|` before the first patch line for `diff-tree --line-prefix=| --format= -p`. The other six differences involved cached timestamps after interactive checkout or restore with intent-to-add entries. Git compared with itself also showed timestamp differences in three formats. The cancelled macOS jobs did not verify case folding.
 

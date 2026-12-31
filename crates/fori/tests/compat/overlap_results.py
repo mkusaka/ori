@@ -727,6 +727,48 @@ def peer_imports(lines, pairs, refusals, peer):
     return helper_pairs(lines, pairs, guards, retry=None)
 
 
+def ssh_push(lines):
+    expected = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            expected.extend([f'{fmt} guard 2 [] paired [0, 0]', f'{fmt} guard 1 [] paired [0, 0]',
+                             f"{fmt} guard 0 ['--dry-run'] paired [0, 0]",
+                             f'{fmt} late 2 [] paired failures child=17 CLI [1, 1]',
+                             f'{fmt} short 2 [] paired [128, 128]', f'{fmt} real 2 [] paired [0, 0]'])
+            if native:
+                expected.append(f'{fmt} custom echo drained')
+            expected.extend([f'{fmt} untraced flush and close paired', f'{fmt} real update paired'])
+    helper_schedule(lines, expected)
+    return '16 Git and 16 native pairs, two custom echoes'
+
+
+def receive_close(lines):
+    explicit = "('--receive-pack=git-receive-pack',)"
+    late = '{} paired failures child=17 CLI [1, 1]'
+    expected = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            for transport in ('path', 'file'):
+                prefix = f'{fmt} {transport} '
+                expected.extend(prefix + row for row in (
+                    'guard () {} paired', "guard " + explicit + " {'version': '1', 'nested': True} paired",
+                    "guard ('--dry-run',) {'version': '0'} paired", "guard () {'configured': True} paired",
+                    "guard () {'plumbing': True} paired", late,
+                    "{'plumbing': True} paired failures child=17 CLI [17, 17]", 'short () {} paired'))
+                if native:
+                    for name in ('custom', '../bin/git-receive-pack'):
+                        expected.append(f'{prefix}{name} custom echo drained')
+            expected.extend(f'{fmt} ssh {row}' for row in (
+                f'guard {explicit} {{}} paired', "guard () {'configured': True} paired",
+                f"guard {explicit} {{'plumbing': True}} paired", late))
+            for transport in ('path', 'file', 'ssh'):
+                expected.append(f'{fmt} {transport} real update paired')
+                if transport != 'ssh':
+                    expected.append(f'{fmt} {transport} paired committed failures child=17 CLI [1, 1] retry clean')
+    helper_schedule(lines, expected)
+    return '50 Git and 50 native pairs, eight custom echoes, eight committed failures with clean retries'
+
+
 def push_signing(lines):
     expected = [f'sha1-files {mode} verified both signatures and blocked stale coverage'
                 for mode in ('check', 'on-demand')]
@@ -778,7 +820,8 @@ def audit(path, runner_os='Linux', *, require_folded=False):
                'checkout-publication.txt': lambda lines: folded(lines, stopped=False, require_folded=require_folded)}
     check(runner_os in ('Linux', 'macOS'), 'unknown runner OS')
     if runner_os == 'Linux':
-        reviews.update({'push-signing.txt': push_signing, 'push-capabilities.txt': push_capabilities,
+        reviews.update({'ssh-push.txt': ssh_push, 'receive-close.txt': receive_close,
+                        'push-signing.txt': push_signing, 'push-capabilities.txt': push_capabilities,
                         'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
                         'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,

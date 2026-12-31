@@ -322,6 +322,27 @@ class RestoredChecks(unittest.TestCase):
                     self.assertEqual(log.read_text().splitlines(),
                                      [f'-Bu crates/fori/net/tls/{suite}.py <{name}>' for name in ('oracle', 'candidate')])
 
+    def test_receiver_checks_keep_both_clients_and_later_transports_after_failure(self):
+        script = self.command(self.overlap, 'Check receive-pack pipes and child exits')
+        stub = '''python3() { echo "$1 $2 <$3>" >&2; [[ $2:$3 != "$FAIL" ]]; }
+tee() {
+  command tee "$@" && [[ $2 != "$FAIL" ]]
+}
+'''
+        self.assertEqual(self.shell(stub + script, RUNNER_OS='macOS').returncode, 0)
+        self.assertFalse(list(self.root.iterdir()))
+        calls = [(f'crates/fori/net/tls/{suite}.py', client) for suite in ('ssh_push', 'receive_close')
+                 for client in ('Git control', 'native client')]
+        expected = [f'-Bu {path} <{client}>' for path, client in calls]
+        for failure in ['', 'ssh-push.txt', 'receive-close.txt', *(f'{path}:{client}' for path, client in calls)]:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                result = self.shell('cd "$WORK"\n' + stub + script, WORK=tmp, RUNNER_OS='Linux', FAIL=failure,
+                                    FORI_GIT='Git control', FORI='native client')
+                self.assertEqual(result.returncode, int(bool(failure)), result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
+                self.assertEqual((Path(tmp)/'ssh-push.txt').read_text().splitlines(), expected[:2])
+                self.assertEqual((Path(tmp)/'receive-close.txt').read_text().splitlines(), expected[2:])
+
     def test_helper_log_write_failure_keeps_later_evidence_but_fails_the_step(self):
         script = self.command(self.overlap, 'Check helper options, reference bytes and branch selection')
         stub = '''python3() { echo "$3"; }

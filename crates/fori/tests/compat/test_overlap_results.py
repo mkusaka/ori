@@ -15,7 +15,8 @@ from overlap_results import (CASES, audit, export_branches, export_options, expo
                              import_direct_head, import_local_revision, import_namespaces, import_private, import_revision,
                              import_selected, import_tag_checkout, import_tags, import_unknown, import_unresolved_head,
                              interruptions, pairs, paths,
-                             push_capabilities, push_signing, recursive_clone, reference_pairs, stopped_branches,
+                             push_capabilities, push_signing, receive_close, recursive_clone, reference_pairs, ssh_push,
+                             stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops, retained_peers
 
@@ -621,6 +622,42 @@ sha1-files blocked changed child provider
 sha1-files blocked changed child capability'''.splitlines()
 
 
+def ssh_rows():
+    guards = ['guard 2 [] paired [0, 0]', 'guard 1 [] paired [0, 0]', "guard 0 ['--dry-run'] paired [0, 0]",
+              'late 2 [] paired failures child=17 CLI [1, 1]', 'short 2 [] paired [128, 128]', 'real 2 [] paired [0, 0]']
+    tail = ['untraced flush and close paired', 'real update paired']
+    return [f'{fmt} {row}' for echo in ([], ['custom echo drained']) for fmt in ('sha1', 'sha256')
+            for row in guards + echo + tail]
+
+
+def receiver_rows():
+    local = '''guard () {} paired
+guard ('--receive-pack=git-receive-pack',) {'version': '1', 'nested': True} paired
+guard ('--dry-run',) {'version': '0'} paired
+guard () {'configured': True} paired
+guard () {'plumbing': True} paired
+{} paired failures child=17 CLI [1, 1]
+{'plumbing': True} paired failures child=17 CLI [17, 17]
+short () {} paired'''.splitlines()
+    echoes = ['custom custom echo drained', '../bin/git-receive-pack custom echo drained']
+    tail = '''ssh guard ('--receive-pack=git-receive-pack',) {} paired
+ssh guard () {'configured': True} paired
+ssh guard ('--receive-pack=git-receive-pack',) {'plumbing': True} paired
+ssh {} paired failures child=17 CLI [1, 1]
+path real update paired
+path paired committed failures child=17 CLI [1, 1] retry clean
+file real update paired
+file paired committed failures child=17 CLI [1, 1] retry clean
+ssh real update paired'''.splitlines()
+    rows = []
+    for cases in (local, local + echoes):
+        for fmt in ('sha1', 'sha256'):
+            rows.extend(f'{fmt} path {case}' for case in cases)
+            rows.extend(f'{fmt} file {case}' for case in cases)
+            rows.extend(f'{fmt} {case}' for case in tail)
+    return rows
+
+
 def preview_rows():
     changes = 'repair tracking urls parent-urls sibling nested'.split()
     return [f'{group} {change} kept failed preview binding'
@@ -880,6 +917,45 @@ class Evidence(unittest.TestCase):
                 storage_controls([line.replace(old, new) for line in rows])
         with self.assertRaisesRegex(AssertionError, 'unexpected storage receipt'):
             storage_controls(rows + [rows[-1]])
+
+    def test_receiver_receipts_require_every_case_and_native_echo_in_order(self):
+        for review, rows, count in [(ssh_push, ssh_rows(), 34), (receive_close, receiver_rows(), 108)]:
+            self.assertEqual(len(rows), count)
+            review(rows)
+            for i, row in enumerate(rows):
+                for replacement in ([], [row, row], [rows[i-1]]):
+                    with self.subTest(row=row, i=i), self.assertRaises(AssertionError):
+                        review(rows[:i] + replacement + rows[i+1:])
+            control = rows[:16] if review == ssh_push else rows[:50]
+            for wrong in (control * 2, rows + ['Traceback'], rows[::-1]):
+                with self.assertRaises(AssertionError):
+                    review(wrong)
+
+    def test_receiver_child_status_is_not_the_push_or_plumbing_exit(self):
+        for review, rows in [(ssh_push, ssh_rows()), (receive_close, receiver_rows())]:
+            for i, row in enumerate(rows):
+                if 'child=17' not in row:
+                    continue
+                for bad in ('child=1', 'child=0', 'child=128'):
+                    with self.subTest(row=row, bad=bad), self.assertRaises(AssertionError):
+                        review(rows[:i] + [row.replace('child=17', bad)] + rows[i+1:])
+                for codes in ('[1, 128]', '[0, 0]', '[128, 128]', '[1, 1]', '[17, 17]'):
+                    if codes not in row:
+                        with self.subTest(row=row, codes=codes), self.assertRaises(AssertionError):
+                            old = row.split('CLI ')[1].removesuffix(' retry clean')
+                            review(rows[:i] + [row.replace(old, codes)] + rows[i+1:])
+
+    def test_committed_failures_need_the_update_and_retry_for_the_same_receiver(self):
+        rows = receiver_rows()
+        for i, row in enumerate(rows):
+            if 'committed failures' not in row:
+                continue
+            for wrong in (row.removesuffix(' retry clean'), row.replace('committed ', ''),
+                          row.replace('retry clean', 'retry failed'), row.replace(row.split()[1], 'ssh')):
+                with self.subTest(wrong=wrong), self.assertRaises(AssertionError):
+                    receive_close(rows[:i] + [wrong] + rows[i+1:])
+            with self.assertRaises(AssertionError):
+                receive_close(rows[:i-1] + [row, rows[i-1]] + rows[i+1:])
 
     def test_push_signing_requires_independent_child_controls(self):
         push_signing(SIGNING)
@@ -1159,6 +1235,7 @@ class Evidence(unittest.TestCase):
                     'import-private.txt': private_rows(), 'import-namespaces.txt': private_rows(tags=True),
                     'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows(),
                     'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING, 'push-capabilities.txt': preview_rows(),
+                    'ssh-push.txt': ssh_rows(), 'receive-close.txt': receiver_rows(),
                     'import-unknown.txt': unknown_rows(), 'import-revision.txt': revision_rows(),
                     'import-local-revision.txt': revision_rows(local=True), 'import-direct-head.txt': direct_rows(),
                     'import-unresolved-head.txt': unresolved_rows(), 'import-guess.txt': guess_rows(),
@@ -1189,6 +1266,7 @@ class Evidence(unittest.TestCase):
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
                          'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt',
+                         'ssh-push.txt', 'receive-close.txt',
                          'import-unknown.txt', 'import-revision.txt', 'import-local-revision.txt', 'import-direct-head.txt',
                          'import-unresolved-head.txt', 'import-guess.txt', 'import-exact.txt', 'import-exact-set.txt',
                          'import-exact-default.txt', 'import-mixed.txt', 'export-shared.txt',

@@ -422,6 +422,8 @@ jobs:
             export-shared.txt
             helper-push-options.txt
             export-options.txt
+            ssh-push.txt
+            receive-close.txt
             push-signing.txt
             push-capabilities.txt
             helper-archive.txt
@@ -554,6 +556,21 @@ jobs:
                          import_bare import_unknown import_revision import_local_revision import_direct_head \
                          import_unresolved_head import_guess import_exact import_exact_set import_exact_default \
                          import_mixed export_shared helper_push_options export_options; do
+              log=${suite//_/-}.txt
+              for client in "$FORI_GIT" "$FORI"; do
+                python3 -Bu "crates/fori/net/tls/$suite.py" "$client" 2>&1 | tee -a "$log" || result=1
+              done
+            done
+            exit "$result"
+          fi
+      - name: Check receive-pack pipes and child exits
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            result=0
+            for suite in ssh_push receive_close; do
               log=${suite//_/-}.txt
               for client in "$FORI_GIT" "$FORI"; do
                 python3 -Bu "crates/fori/net/tls/$suite.py" "$client" 2>&1 | tee -a "$log" || result=1
