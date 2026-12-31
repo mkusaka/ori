@@ -4207,6 +4207,31 @@ not verification of that whole Rust function, native sorting, fanout byte
 conversion, I/O or cross-layer selection. Controls reject an empty bucket,
 lose a histogram increment and emit IDs in discovery order.
 
+### F217–F219 — newest-first split graph lookup (F199 root)
+
+`graph_layers.rs` composes F215 directories with production `search.rs`
+and `dates.rs`. The layers are supplied in base-to-tip order. IDs can
+repeat across layers but each readable directory has F214's ordering.
+
+* F217: `locate` identifies the exact matching rank and discovery ID or
+  excludes all IDs in a readable layer. An observed directory read failure
+  yields no rank, not evidence that the layer lacks the ID.
+* F218: `entry` distinguishes global position, raw level, corrected date,
+  ordinary fallback and the two missing-overflow diagnostics. A missing
+  offset word differs from a readable pointer beyond the last full word.
+  Position lookup never requires entry data.
+* F219: `newest` returns the highest layer with a terminal outcome. `compare`
+  proves that a generation result cannot be newer than a position hit.
+  Passing over the newest matching position requires a nonterminal entry;
+  a missing-overflow error cannot fall through to an older duplicate.
+
+These are adapters for `Graph::find` and `Graph::position`. They assume
+consistent layer starts, supplied record fields and availability outside
+those fields, stable offset reads and readable complete overflow words.
+They do not verify I/O, arbitrary damaged directories, graph opening or
+error text. Controls change the overflow boundary, suppress its diagnostic
+and return the base layer index for every hit.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

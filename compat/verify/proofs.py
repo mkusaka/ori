@@ -2267,6 +2267,9 @@ PROOFS = [
         ("valid", GRAPH_SEARCH, "cursor <= end && end <= count", "cursor < end && end <= count", "postcondition not satisfied"),
         ("histogram", "compat/verify/graph_directory.rs", "fan[b] = fan[b] + 1;", "fan[b] = fan[b] + 0;", "assertion failed"),
         ("directory", "compat/verify/graph_directory.rs", "let id = &ids[order[k]];", "let id = &ids[k];", "assertion failed"),
+        ("missing", GRAPH_DATES, "i >= bytes / 8", "i > bytes / 8", "postcondition not satisfied"),
+        ("entry", "compat/verify/graph_layers.rs", "if dates::missing(word,l.bytes)", "if false", "postcondition not satisfied"),
+        ("newest", "compat/verify/graph_layers.rs", "return Some((i,k,a));", "return Some((0,k,a));", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

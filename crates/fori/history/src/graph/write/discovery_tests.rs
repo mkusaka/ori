@@ -32,6 +32,41 @@ fn layer<H: HashKind>(base: Option<&Graph<H>>, first: u32, count: u32) -> Test<V
 }
 
 #[test]
+fn newest_duplicate_distinguishes_entry_fallback_from_overflow_errors() -> Test {
+    let mut graph = Graph::<Sha1>::parse(layer::<Sha1>(None, 10, 2)?).ok_or("base")?;
+    let bytes = layer(Some(&graph), 9, 2)?;
+    let mut upper = super::Layer::parse(bytes, &graph.layers).ok_or("upper")?;
+    let dates = upper.chunks.dates.clone();
+    let super::super::Image::Full(data) = &mut upper.bytes else { return Err("resident layer".into()) };
+    data.get_mut(dates.start + 4..dates.end).ok_or("date")?.copy_from_slice(&8u32.to_be_bytes());
+    graph.layers.push(upper);
+    assert_eq!(graph.position(id(10)), Some(3));
+    assert_eq!(graph.find(id(10))?.ok_or("newest")?.generation, 9);
+    assert_eq!(graph.find(id(11))?.ok_or("base only")?.generation, 1);
+    assert!(graph.find(id(12))?.is_none());
+
+    // An unavailable offset falls through, but a readable bad pointer
+    // must not let the older duplicate hide the diagnostic.
+    graph.layers.last_mut().ok_or("upper")?.chunks.dates.end -= 4;
+    assert_eq!(graph.find(id(10))?.ok_or("fallback")?.generation, 1);
+    assert_eq!(graph.position(id(10)), Some(3));
+    let upper = graph.layers.last_mut().ok_or("upper")?;
+    upper.chunks.dates = dates.clone();
+    let super::super::Image::Full(data) = &mut upper.bytes else { return Err("resident layer".into()) };
+    data.get_mut(dates.start + 4..dates.end).ok_or("date")?.copy_from_slice(&0x8000_0000u32.to_be_bytes());
+    for (overflow, expected) in [
+        (0..0, "commit-graph requires overflow generation data but has none"),
+        (8..15, "commit-graph overflow generation data is too small"),
+    ] {
+        graph.layers.last_mut().ok_or("upper")?.chunks.overflow = overflow;
+        assert_eq!(graph.position(id(10)), Some(3));
+        assert!(graph.find(id(10)).err().ok_or("expected diagnostic")?.to_string().ends_with(expected));
+        assert_eq!(graph.find(id(9))?.ok_or("unaffected")?.generation, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_base_tips_do_not_consume_the_threshold_or_repeat_searches() -> Test {
     fn check<H: HashKind>() -> Test {
         let store = ObjectStore::<H>::standalone()?;

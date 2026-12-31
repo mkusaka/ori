@@ -13,6 +13,7 @@ mod graph_order;
 mod graph_views;
 mod graph_lookup;
 mod graph_directory;
+mod graph_layers;
 use graph_directory::names;
 mod graph_path;
 mod graph_words;
