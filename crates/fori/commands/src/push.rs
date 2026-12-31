@@ -103,11 +103,12 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
     opts.transport = send::colour(ctx, "transport")?;
     opts.errors = send::colour(ctx, "push")?;
     let mut push_options = Vec::new();
+    let mut receiver_unset = false;
     let mut repo = None;
     let mut positional = Vec::new();
     let mut verbosity = 0i32;
     use crate::options::{Argument, Flags};
-    if !plumbing && long::completion(ctx.out, args)? {
+    if long::completion(ctx.out, args, plumbing)? {
         return Ok(ExitStatus::Success);
     }
     let typo_names = long::typo_names(args, plumbing);
@@ -157,10 +158,14 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
                     opts.force = opts.mirror;
                 }
             }
-            b"--no-receive-pack" | b"--no-exec" if !plumbing => opts.receive = None,
+            b"--no-receive-pack" | b"--no-exec" => {
+                opts.receive = None;
+                receiver_unset = plumbing;
+            }
             b"--receive-pack" | b"--exec" => {
                 let Some(value) = value() else { return Ok(ExitStatus::Code(129)) };
                 opts.receive = Some(OsStr::from_bytes(value));
+                receiver_unset = false;
             }
             b"--atomic" | b"--no-atomic" => opts.atomic = arg == b"--atomic",
             b"--signed" => {
@@ -245,7 +250,8 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
     // A positional repository takes precedence over push --repo.
     let requested = rest.next().or(repo);
     let mut specs = rest.collect::<Vec<_>>();
-    if plumbing && requested.is_none() {
+    // Unlike push, send-pack has no configured fallback for a cleared program.
+    if plumbing && (requested.is_none() || receiver_unset) {
         return crate::help::usage_error(b"send-pack");
     }
     if plumbing {

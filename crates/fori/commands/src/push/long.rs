@@ -32,7 +32,7 @@ pub(super) fn help(arg: &[u8]) -> bool {
     matches!(arg, b"h" | b"--help" | b"--help-all")
 }
 
-pub(super) fn completion(out: &mut dyn Write, args: &[OsString]) -> Result<bool> {
+pub(super) fn completion(out: &mut dyn Write, args: &[OsString], plumbing: bool) -> Result<bool> {
     let [arg] = args else { return Ok(false) };
     let all = match arg.as_bytes() {
         b"--git-completion-helper" => false,
@@ -41,9 +41,9 @@ pub(super) fn completion(out: &mut dyn Write, args: &[OsString]) -> Result<bool>
     };
     let mut positive = Vec::new();
     let mut negative = Vec::new();
-    for flag in flags(false).filter(|flag| flag.starts_with("--")) {
+    for flag in flags(plumbing).filter(|flag| flag.starts_with("--")) {
         let name = flag.split(['[', '=']).next().unwrap_or_default();
-        if name == "--verify" || !all && matches!(name, "--branches" | "--thin" | "--no-thin") {
+        if name == "--verify" || !plumbing && !all && matches!(name, "--branches" | "--thin" | "--no-thin") {
             continue;
         }
         if name.starts_with("--no-") && name != "--no-verify" {
@@ -53,7 +53,17 @@ pub(super) fn completion(out: &mut dyn Write, args: &[OsString]) -> Result<bool>
             positive.push(if flag[name.len()..].starts_with('=') { &flag[..=name.len()] } else { name });
         }
     }
-    writeln!(out, "{} --verify -- {}", positive.join(" "), negative.join(" ")).map_err(crate::output_error)?;
+    // Git puts the first negation before the separator. For push this is
+    // the inverse of the declared --no-verify, not --no-verbose.
+    let mut negative = negative.into_iter();
+    if plumbing {
+        positive.extend(negative.next());
+    } else {
+        positive.push("--verify");
+    }
+    positive.push("--");
+    positive.extend(negative);
+    writeln!(out, "{}", positive.join(" ")).map_err(crate::output_error)?;
     Ok(true)
 }
 

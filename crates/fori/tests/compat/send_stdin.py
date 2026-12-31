@@ -25,6 +25,66 @@ def check(r, client, flags, data, expected):
     assert not (r.root/'contacted').exists()
 
 
+def check_options(r, git, client):
+    # Only standalone, usable modes belong in completion. Check the entire
+    # ordered line, including required argument suffixes and the separator.
+    unsupported = (b'--stateless-rpc', b'--no-exec', b'--no-receive-pack')
+    for helper in ('--git-completion-helper', '--git-completion-helper-all'):
+        args = ['send-pack', helper]
+        code, out, err = r.call(git, args)
+        assert code == 0 and not err and out.endswith(b'\n'), (code, out, err)
+        words = out[:-1].split(b' ')
+        assert all(words.count(word) == 1 for word in unsupported)
+        if client != git:
+            out = b' '.join(word for word in words if word not in unsupported)+b'\n'
+        result = r.call(client, args)
+        assert result == (0, out, b''), (args, result)
+
+    # A reset is not an early return: preserve later help on stdout and
+    # diagnostics that would otherwise be hidden by the generic usage page.
+    code, usage, err = r.call(client, ['send-pack', '-h'])
+    assert code == 0 and usage.startswith(b'usage: git send-pack ') and not err
+    for clear in ('--no-exec', '--no-receive-pack'):
+        start = ['send-pack', '--stdin', '--exec=./receiver', clear]
+        for help_flag in ('-h', '--help', '--help-all'):
+            result = r.call(client, [*start, help_flag])
+            assert result == (0, usage, b''), (help_flag, result)
+        for arg in ('--exec', '--receive-pack', '--signed=bad', '--force-with-lease=topic:bad..ref',
+                    '--no-exec=x', '--no-receive-pack=x'):
+            args = [*start, arg]
+            expected = r.call(git, args)
+            assert expected[0] in (128, 129) and not expected[1] and expected[2]
+            result = r.call(client, args)
+            assert result == expected, (args, result, expected)
+
+    # A replacement may follow either spelling, but a final reset must not
+    # read the open producer, start the old program or use a default program.
+    if client == git:
+        return
+    r.setup('config', 'remote.origin.receivepack', './receiver')
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ntouch received\nexit 1\n').chmod(0o755)
+    for flags in (
+            ['--no-exec'],
+            ['--no-receive-pack'],
+            ['--no-ex'],
+            ['--no-rec'],
+            ['--no-exec', '--receive-pack=./receiver', '--no-exec'],
+            ['--no-receive-pack', '--exec', './receiver', '--no-receive-pack'],
+            ['--no-exec', '--no-stdin'],
+            ['--no-receive-pack', '--stateless-rpc', '--no-stateless-rpc']):
+        args = [client, 'send-pack', '--remote=origin', '--stdin', '--exec=./receiver',
+                '../peer', 'main', *flags]
+        with Popen(args, cwd=r.cwd, env=r.env, stdin=PIPE, stdout=PIPE, stderr=PIPE) as child:
+            try:
+                code = child.wait(timeout=10)
+                out, err = child.communicate()
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        assert code == 129 and not out and err.startswith(b'usage: git send-pack '), (flags, code, out, err)
+        assert not (r.root/'contacted').exists() and not (r.root/'../peer/received').exists()
+
+
 def trial(git, client, kind):
     with TemporaryDirectory() as directory:
         r = Repo(Path(directory), git, kind)
@@ -53,6 +113,7 @@ def trial(git, client, kind):
                     assert child.returncode == 128 and not out and b'stdin' in err, (out, err)
             finally:
                 os.close(fd)
+        check_options(r, git, client)
         assert not (r.root/'contacted').exists()
         assert not r.setup('-C', '../peer', 'for-each-ref')
         assert not r.setup('for-each-ref', 'refs/remotes')

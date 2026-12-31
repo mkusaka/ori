@@ -10182,6 +10182,92 @@ def send_invalid_options(r):
         assert r.setup('-C', '../peer', 'for-each-ref') == before
 
 
+def send_receiver_reset(r, case):
+    upstream_peer(r)
+    peer = '../peer'
+    push_option_receipt(r, peer)
+    r.write('discarded', b'#!/bin/sh\ntouch wrong\nexit 9\n').chmod(0o755)
+    r.write('receiver', b'#!/bin/sh\necho "$1" >>calls\nexec git receive-pack "$@"\n').chmod(0o755)
+    flags = ['--helper-status', '--remote=origin', '--exec=./discarded']
+    spec = 'main:refs/heads/topic'
+    data = b''
+    receipt = b'0||\n'
+    if case == 'literal' or case == 'end':
+        source = '--no-exec' if case == 'literal' else '--no-receive-pack'
+        r.setup('update-ref', 'refs/heads/'+source, 'HEAD')
+        stop = '--' if case == 'literal' else '--end-of-options'
+        args = ['--exec=./receiver', peer, stop, source+':refs/heads/topic']
+    elif case == 'value':
+        args = ['--exec=./receiver', '--push-option', '--no-exec', '--push-option=--no-receive-pack', peer, spec]
+        receipt = b'2|--no-exec|--no-receive-pack\n'
+    elif case == 'completion-value':
+        args = ['--exec=./receiver', '--push-option', '--git-completion-helper', peer, spec]
+        receipt = b'1|--git-completion-helper|\n'
+    elif case == 'late':
+        args = [peer, spec, '--no-exec', '--receive-pack', './receiver']
+    elif case == 'stdin':
+        args = ['--stdin', '--no-rec', '--exe=./receiver', peer]
+        data = (spec+'\n').encode()
+    else:
+        flags.extend({
+            'exec': ['--no-exec', '--exec=./receiver'],
+            'receive': ['--no-receive-pack', '--receive-pack=./receiver'],
+            'alias': ['--no-receive-pack', '--exec', './receiver'],
+            'short': ['--no-ex', '--rec=./receiver'],
+            'repeated': ['--no-exec', '--exec=./discarded', '--no-rec', '--no-ex', '--exec=./receiver'],
+            'stateless': ['--stateless-rpc', '--no-exec', '--no-stateless-rpc', '--exec=./receiver'],
+            'lease': ['--no-exec', '--force-with-lease=topic:', '--exec=./receiver'],
+        }[case])
+        args = [peer, spec]
+    yield step('send-pack', *flags, *args, data=data)
+    assert not (r.root/'wrong').exists()
+    assert (r.root/'calls').read_bytes() == b'../peer\n'
+    assert (r.root/peer/'receipt').read_bytes() == receipt
+    tip = r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', peer, 'rev-parse', 'topic') == r.setup('rev-parse', 'origin/topic') == tip
+    assert (r.root/peer/'input').read_bytes() == b'0'*len(tip.strip())+b' '+tip.strip()+b' refs/heads/topic\n'
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def send_replaced_status(r, case):
+    upstream_peer(r)
+    peer = '../peer'
+    r.write('discarded', b'#!/bin/sh\ntouch wrong\nexit 9\n').chmod(0o755)
+    r.write('receiver', b'#!/bin/sh\necho call >>calls\ngit receive-pack "$@" || exit $?\nexit 17\n').chmod(0o755)
+    flags = ['--exec=./discarded', '--no-receive-pack', '--exec=./receiver', '--remote=origin', '--helper-status']
+    if case == 'dry':
+        flags.append('--dry-run')
+    elif case == 'stale':
+        flags.append('--force-with-lease=topic:HEAD')
+    reject = b'exit 1\n' if case == 'veto' else b''
+    r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\n'+reject).chmod(0o755)
+    yield step('send-pack', *flags, peer, 'main:refs/heads/topic')
+    assert (r.root/'calls').read_bytes() == b'call\n' and not (r.root/'wrong').exists()
+    assert (r.root/peer/'input').exists() == (case in ('late', 'veto'))
+    expected = r.setup('rev-parse', 'HEAD') if case == 'late' else b''
+    for repo, name in ((peer, 'refs/heads/topic'), ('.', 'refs/remotes/origin/topic')):
+        assert r.setup('-C', repo, 'for-each-ref', '--format=%(objectname)', name) == expected
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def send_receiver_errors(r, case):
+    upstream_peer(r)
+    r.write('discarded', b'#!/bin/sh\ntouch contacted\nexit 9\n').chmod(0o755)
+    if case == 'strict':
+        r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = 'true'
+    for flag in {
+        'missing': ('--exec', '--receive-pack', '--remote', '--push-option'),
+        'bad': ('--signed=bad', '--force-with-lease=topic:bad..ref', '--no-exec=x', '--no-receive-pack=x'),
+        'ambiguous': ('--no-re', '--no-st', '--no-s', '--no-f'),
+        'strict': ('--no-rec', '--no-ex', '--exe=./discarded', '--rec=./discarded'),
+        'completion': ('--git-completion-helper', '--git-completion-helper-all', '--git-completion-helper=x'),
+    }[case]:
+        yield step('send-pack', '--exec=./discarded', '../peer', 'main', '--no-exec', flag)
+        assert not (r.root/'contacted').exists()
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+        assert not r.setup('for-each-ref', 'refs/remotes')
+
+
 def send_stdin_record(r, case):
     from . import Pipe
     upstream_peer(r)
@@ -17335,6 +17421,28 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.send-remote-partial': send_remote_partial,
          'push.send-invalid-options': send_invalid_options,
          'push.send-stdin-lines': send_stdin_lines,
+         'send-pack.reset-exec': lambda r: send_receiver_reset(r, 'exec'),
+         'send-pack.reset-receive': lambda r: send_receiver_reset(r, 'receive'),
+         'send-pack.reset-alias': lambda r: send_receiver_reset(r, 'alias'),
+         'send-pack.reset-short': lambda r: send_receiver_reset(r, 'short'),
+         'send-pack.reset-repeated': lambda r: send_receiver_reset(r, 'repeated'),
+         'send-pack.reset-stateless': lambda r: send_receiver_reset(r, 'stateless'),
+         'send-pack.reset-lease': lambda r: send_receiver_reset(r, 'lease'),
+         'send-pack.reset-late': lambda r: send_receiver_reset(r, 'late'),
+         'send-pack.reset-stdin': lambda r: send_receiver_reset(r, 'stdin'),
+         'send-pack.reset-literal': lambda r: send_receiver_reset(r, 'literal'),
+         'send-pack.reset-end': lambda r: send_receiver_reset(r, 'end'),
+         'send-pack.reset-value': lambda r: send_receiver_reset(r, 'value'),
+         'send-pack.reset-completion-value': lambda r: send_receiver_reset(r, 'completion-value'),
+         'send-pack.reset-status-late': lambda r: send_replaced_status(r, 'late'),
+         'send-pack.reset-status-veto': lambda r: send_replaced_status(r, 'veto'),
+         'send-pack.reset-status-dry': lambda r: send_replaced_status(r, 'dry'),
+         'send-pack.reset-status-stale': lambda r: send_replaced_status(r, 'stale'),
+         'send-pack.reset-missing': lambda r: send_receiver_errors(r, 'missing'),
+         'send-pack.reset-bad': lambda r: send_receiver_errors(r, 'bad'),
+         'send-pack.reset-ambiguous': lambda r: send_receiver_errors(r, 'ambiguous'),
+         'send-pack.reset-strict': lambda r: send_receiver_errors(r, 'strict'),
+         'send-pack.reset-completion': lambda r: send_receiver_errors(r, 'completion'),
          'send-pack.record-blank': lambda r: send_stdin_record(r, 'blank'),
          'send-pack.record-crlf': lambda r: send_stdin_record(r, 'crlf'),
          'send-pack.record-bare-cr': lambda r: send_stdin_record(r, 'bare-cr'),
