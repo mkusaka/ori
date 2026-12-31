@@ -190,7 +190,8 @@ jobs:
     permissions:
       contents: read
     if: *full
-    timeout-minutes: 45
+    # One optimized crate has taken 36 minutes on a slow hosted Mac.
+    timeout-minutes: 90
     strategy:
       matrix:
         os: &compat-macos [macos-26]
