@@ -1618,7 +1618,8 @@ fn push_url<H: HashKind>(
     // A promisor may refuse. Resolve the parent's required blobs before
     // publishing any child, never during the read-only preview.
     let mut refreshed = None;
-    let selected = if !opts.dry && opts.recursion != Recursion::Only && !changes.is_empty() {
+    let publishing = !opts.dry && opts.recursion != Recursion::Only && !changes.is_empty();
+    let selected = if publishing {
         let tips: Vec<_> = changes.iter().map(|c| c.new).filter(|id| !id.is_null()).collect();
         let mut negotiated = false;
         if negotiate && !tips.is_empty() {
@@ -1666,6 +1667,24 @@ fn push_url<H: HashKind>(
         None
     };
     let verify = || {
+        // A callback can expire the integrating reflog entry or advance the
+        // tracking log's cutoff without changing the tracking tip.
+        if publishing && includes && !expectations.is_empty() {
+            let mut checks = changes
+                .iter()
+                .filter(|change| !change.old.is_null())
+                .filter_map(|change| Some((change, expectations.get(change.name)?.tracking.as_deref()?)))
+                .peekable();
+            if checks.peek().is_some() {
+                let mut fresh = graph()?;
+                for (change, local) in checks {
+                    let tracking = RefName::qualified(local)?;
+                    if !send::includes(&*refs, &store, &mut fresh, change.name, tracking, change.old)? {
+                        return Err(Error::invalid("tracking lease lost integration evidence during push"));
+                    }
+                }
+            }
+        }
         plan.verify_deletions(&*refs, &changes, &patterns)?;
         // Hooks and signers have already seen the command set. Do not drop
         // individual rows or silently replace their authorization on a race.

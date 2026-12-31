@@ -10787,6 +10787,64 @@ def push_includes_window(r):
     assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'base')
 
 
+def push_includes_refresh(r, case):
+    old = lease_peer(r)
+    base = r.setup('rev-parse', 'base')
+    main = r.setup('rev-parse', 'main')
+    r.setup('branch', 'topic', 'published')
+    flags = ['--force-with-lease=topic', '--force-if-includes']
+    spec = 'base:topic'
+    expected = base
+    edit = 'git update-ref -d refs/heads/topic'
+    if case == 'exact':
+        flags = ['--force-with-lease=topic:published', '--force-with-lease', '--force-if-includes']
+    elif case == 'force':
+        flags.append('--force')
+    elif case == 'plus':
+        spec = '+base:topic'
+    elif case == 'disabled':
+        r.setup('config', 'push.useForceIfIncludes', 'true')
+        flags.append('--no-force-if-includes')
+    elif case == 'no-lease':
+        flags = ['--force-if-includes']
+        spec = 'main:topic'
+        expected = main
+    elif case == 'dry':
+        flags.append('--dry-run')
+        expected = old
+    elif case == 'veto':
+        edit += '; exit 1'
+        expected = old
+    elif case == 'current':
+        spec = 'published:topic'
+        expected = old
+    elif case == 'restored':
+        edit += ' && git branch topic published'
+    elif case == 'ancestor':
+        edit += ' && git branch topic main'
+    elif case == 'delete':
+        spec = ':topic'
+        expected = b''
+        edit = 'git update-ref refs/heads/topic main'
+    elif case == 'old-entry':
+        edit = 'git update-ref refs/heads/topic base'
+    elif case == 'unrelated':
+        edit = 'git update-ref refs/heads/unrelated main'
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\nset -e\ncat >seen\n'+edit.encode()+b'\n').chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >>input\n').chmod(0o755)
+    yield step('push', '--porcelain', *flags, 'origin', spec)
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)', 'refs/heads/topic') == expected
+    assert r.setup('for-each-ref', '--format=%(objectname)', 'refs/remotes/origin/topic') == expected
+    assert len((r.root/'seen').read_bytes().splitlines()) == int(case != 'current')
+    received = r.root/'../peer/input'
+    if expected == old:
+        assert not received.exists()
+    else:
+        new = expected.strip() or b'0'*len(old.strip())
+        assert received.read_bytes() == old.strip()+b' '+new+b' refs/heads/topic\n'
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
 def push_includes_partial(r, atomic):
     old = lease_peer(r)
     args = ['push', '--porcelain', '--force-with-lease', '--force-if-includes']
@@ -17193,6 +17251,19 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.includes-delete': push_includes_delete,
          'push.includes-policy': push_includes_policy,
          'push.includes-window': push_includes_window,
+         'push.includes-refresh-exact': lambda r: push_includes_refresh(r, 'exact'),
+         'push.includes-refresh-force': lambda r: push_includes_refresh(r, 'force'),
+         'push.includes-refresh-plus': lambda r: push_includes_refresh(r, 'plus'),
+         'push.includes-refresh-disabled': lambda r: push_includes_refresh(r, 'disabled'),
+         'push.includes-refresh-no-lease': lambda r: push_includes_refresh(r, 'no-lease'),
+         'push.includes-refresh-dry': lambda r: push_includes_refresh(r, 'dry'),
+         'push.includes-refresh-veto': lambda r: push_includes_refresh(r, 'veto'),
+         'push.includes-refresh-current': lambda r: push_includes_refresh(r, 'current'),
+         'push.includes-refresh-restored': lambda r: push_includes_refresh(r, 'restored'),
+         'push.includes-refresh-ancestor': lambda r: push_includes_refresh(r, 'ancestor'),
+         'push.includes-refresh-delete': lambda r: push_includes_refresh(r, 'delete'),
+         'push.includes-refresh-old-entry': lambda r: push_includes_refresh(r, 'old-entry'),
+         'push.includes-refresh-unrelated': lambda r: push_includes_refresh(r, 'unrelated'),
          'push.group-includes-rewind': lambda r: group_includes(r, 'rewind'),
          'push.group-includes-advance': lambda r: group_includes(r, 'advance'),
          'push.group-includes-delete': lambda r: group_includes(r, 'delete'),
