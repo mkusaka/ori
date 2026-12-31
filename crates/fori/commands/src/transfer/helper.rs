@@ -211,44 +211,49 @@ pub(super) fn start(
     Err(Error::invalid("too many remote helper capabilities"))
 }
 
-fn exact_specs(specs: &[Vec<u8>]) -> bool {
-    let mut sources = std::collections::HashSet::new();
-    let mut destinations = Vec::new();
-    for raw in specs {
-        let mut fields = raw.splitn(2, |&b| b == b':');
-        let source = fields.next().unwrap_or_default();
-        let Some(dst) = fields.next().and_then(|name| name.strip_prefix(b"refs/private/")) else {
-            return false;
-        };
-        if raw.contains(&b'*')
-            || !(source == b"HEAD" || source.starts_with(b"refs/heads/") || source.starts_with(b"refs/tags/"))
-            || !sources.insert(source)
-        {
-            return false;
-        }
-        // Sort with a separator so a sibling like 'main-alt' cannot hide 'main/child'.
-        destinations.push([dst, b"/"].concat());
-    }
-    destinations.sort_unstable();
-    !destinations.windows(2).any(|pair| pair[1].starts_with(&pair[0]))
-}
-
-// Multiple destinations must be disjoint so validation never depends on mapping order.
+// Accept only disjoint sources and private destinations, independent of advertisement order.
 fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    // Preserve branch-first planning for the two wildcard namespaces.
     if specs.len() == 2 && specs[0].starts_with(b"refs/tags/*:") {
         specs.swap(0, 1);
     }
-    let valid = match specs.as_slice() {
-        [first, ..] if !first.contains(&b'*') => exact_specs(&specs),
-        [heads] => heads.starts_with(b"refs/heads/*:refs/private/") && heads.ends_with(b"/*"),
-        [heads, tags] if heads.ends_with(b"/*") && tags.ends_with(b"/*") => {
-            let head = heads.strip_prefix(b"refs/heads/*:refs/private/").and_then(|s| s.strip_suffix(b"*"));
-            let tag = tags.strip_prefix(b"refs/tags/*:refs/private/").and_then(|s| s.strip_suffix(b"*"));
-            matches!((head, tag), (Some(h), Some(t)) if !h.starts_with(t) && !t.starts_with(h))
+    let mut sources = std::collections::HashSet::new();
+    let mut destinations = Vec::new();
+    let mut heads = 0;
+    let mut tags = 0;
+    for raw in &specs {
+        let mut fields = raw.splitn(2, |&b| b == b':');
+        let source = fields.next().unwrap_or_default();
+        let Some(dst) = fields.next().filter(|name| name.starts_with(b"refs/private/")) else {
+            return Vec::new();
+        };
+        if !sources.insert(source) {
+            return Vec::new();
         }
-        _ => false,
-    };
-    if valid { specs } else { Vec::new() }
+        if source.starts_with(b"refs/heads/") {
+            heads += 1;
+        } else if source.starts_with(b"refs/tags/") {
+            tags += 1;
+        } else if source != b"HEAD" {
+            return Vec::new();
+        }
+        // Compare whole namespace roots, including exact names that would block a directory.
+        if raw.contains(&b'*') {
+            if !matches!(source, b"refs/heads/*" | b"refs/tags/*") || !dst.ends_with(b"/*") {
+                return Vec::new();
+            }
+            destinations.push(dst[..dst.len() - 1].to_vec());
+        } else {
+            destinations.push([dst, b"/"].concat());
+        }
+    }
+    if sources.contains(b"refs/heads/*".as_slice()) && heads != 1
+        || sources.contains(b"refs/tags/*".as_slice()) && (tags != 1 || heads == 0)
+    {
+        return Vec::new();
+    }
+    destinations.sort_unstable();
+    if destinations.windows(2).any(|pair| pair[1].starts_with(&pair[0])) { Vec::new() } else { specs }
 }
 
 /// Archive starts directly with the argument batch, not upload-pack discovery.

@@ -315,16 +315,16 @@ impl Batch {
         };
         let mut private = std::mem::take(&mut self.helper.private);
         let mapped = !private.is_empty();
-        let exact = private.first().is_some_and(|raw| !raw.contains(&b'*'));
+        let has_exact = private.iter().any(|raw| !raw.contains(&b'*'));
         let mut mappings = HashMap::new();
         for raw in &private {
             let spec = crate::transfer::refspec::Spec::fetch(raw)?;
             mappings.insert(spec.source, spec);
         }
-        if exact && selected.is_none() && head.is_none() {
+        if has_exact && selected.is_none() && head.is_none() {
             return Err(Error::unsupported("selection outside exact helper mapping"));
         }
-        let import_head = exact && selected.as_deref() == Some(b"HEAD");
+        let import_head = mappings.contains_key(b"HEAD".as_slice()) && selected.as_deref() == Some(b"HEAD");
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
         // Single-branch requests need a name now. A full import can resolve '?' before choosing.
         let mut deferred = None;
@@ -372,12 +372,15 @@ impl Batch {
                 }
             }
             let destination = if mapped {
-                let spec = if exact {
-                    mappings.get(branch.name.as_slice())
+                let wildcard = if branch.name.starts_with(b"refs/tags/") {
+                    b"refs/tags/*".as_slice()
                 } else {
-                    mappings.values().find(|s| s.matches(&branch.name))
-                }
-                .ok_or_else(|| Error::unsupported("selection outside private helper mapping"))?;
+                    b"refs/heads/*".as_slice()
+                };
+                let spec = mappings
+                    .get(branch.name.as_slice())
+                    .or_else(|| mappings.get(wildcard))
+                    .ok_or_else(|| Error::unsupported("selection outside private helper mapping"))?;
                 let name = spec.mapped(&branch.name)?.ok_or_else(|| Error::invalid("unmapped helper ref"))?;
                 if name.len() > remaining {
                     return Err(Error::unsupported("large private helper mapping"));
@@ -398,9 +401,12 @@ impl Batch {
         if expected.is_empty() {
             return Err(Error::invalid("requested helper branch not found"));
         }
-        if exact {
-            // Plan only requested destinations, never an unused mapping or the symbolic HEAD alias.
-            private.retain(|raw| raw.splitn(2, |&b| b == b':').nth(1).is_some_and(|dst| expected.contains_key(dst)));
+        if has_exact {
+            // Unused exact mappings must not select extra refs. Wildcards apply to the narrowed listing.
+            private.retain(|raw| {
+                raw.contains(&b'*')
+                    || raw.splitn(2, |&b| b == b':').nth(1).is_some_and(|dst| expected.contains_key(dst))
+            });
         }
         request.extend_from_slice(b"\n\n");
         if matches!(self.operation, Operation::Fetch { follow_tags: true }) {
