@@ -594,7 +594,7 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'names-pairs.txt'):
             checks.audit(self.directory, HEAD, ARM)
         self.assertIn('job=12 artifact=34 overlap-ubuntu-24.04-arm job conclusion=failure', self.output.getvalue())
-        with patch.object(checks.overlap_results, 'audit'):
+        with patch.object(checks.overlap_results, 'audit'), patch.object(checks.damage_results, 'audit'):
             with self.assertRaisesRegex(ValueError, 'failed job despite clean archive'):
                 checks.audit(self.directory, HEAD, ARM)
 
@@ -604,8 +604,12 @@ class SavedCheck(unittest.TestCase):
         self.steps = ['Check release clients and overlap output paths',
                       'Verify overlap schedules and transport checkpoints', UPLOAD]
         self.save()
-        with patch.object(checks.overlap_results, 'audit') as review:
+        with patch.object(checks.overlap_results, 'audit'):
+            with self.assertRaisesRegex(AssertionError, 'damaged.txt'):
+                checks.audit(self.directory, HEAD, 'macos-26')
+        with patch.object(checks.overlap_results, 'audit') as review, patch.object(checks.damage_results, 'audit') as damage:
             checks.audit(self.directory, HEAD, 'macos-26')
+            damage.assert_called_once_with(review.call_args.args[0])
             self.assertEqual(review.call_args.args[1], 'macOS')
             with self.assertRaises(ValueError):
                 checks.audit(self.directory, HEAD, ARM)

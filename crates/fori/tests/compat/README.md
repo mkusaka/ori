@@ -549,6 +549,12 @@ The reference-pair step writes `names-pairs.txt`, including standard error. Requ
 
 `switch-stopped.txt` records both directions of the case-folded directory/file change under SIGKILL and a competing destination during directory-to-file checkout. `checkout-publication.txt` records recovery and retry in both directions. Require the completion lines as well as the individual markers. `SKIP distinct names` reports a filesystem where the spellings are distinct, not a successful folding test. Do not infer folding from the runner OS.
 
+### Check damaged repositories
+
+After the overlap checkpoints, a separate release build check runs six distinct read commands per damaged copy. Use `python3 -B damage_results.py ARCHIVE.zip --seed FIRST` with the workflow run number times 100,000, not the run ID. The saved branch reviewer also checks these three logs on both platforms. Earlier archives without `damaged-cases.jsonl` cannot show complete coverage.
+
+`damaged-cases.jsonl` records the seed, file and triples of command index in `damaged.READ`, Git exit class and native exit class. Workers finish out of order. Require every seed from the first through the last exactly once. Match each difference to `damaged.jsonl` in completion order, then reconcile the totals in `damaged.txt`. An empty findings file alone does not establish equality. Count unpaired commands separately. A native crash or hang fails the check; a difference between ordinary exit classes remains a finding.
+
 ### Check receiver shutdown
 
 The Linux overlap job runs `ssh_push.py` and `receive_close.py` with Git first, then the native client. Both use disposable receivers and cover SHA-1 and SHA-256. A commandless push must send just the flush packet and close the pipes before waiting. The peer checks EOF and closure of the stdout reader; the timeout only breaks a deadlock.
@@ -623,6 +629,8 @@ For editable commit indexes, require `PASS hook indexes regular 4 rejected 6 vet
 For configuration updates, require `PASS config drafts: disputed 14 exclusive 2 clean 6` in `trace-gates.txt`. Change the empty reservation during the write-access check or the completed draft at close. Edits, aliases, mode changes and replacements must survive refusal, including close errors and a repository format switch. Verify the old checkout before releasing the disputed name and retrying. For an absent target, create the destination immediately before installation, both directly and through a dangling config symlink. Neither the new file nor the symlink may be replaced.
 
 For exclusive draft creation, require `PASS draft creation edit 5 link 5 close 10` in `trace-gates.txt`. Each writer stops immediately after creating its file: config, index, packed refs, graft conversion and a generated reftable. A peer writes to the new file or adds a hard link before its first inspection. Require the writer to refuse without changing the peer or repository, including on injected close errors. Only after the test releases the name should the retry match a clean Git run. `Git only 5` is a baseline, not race coverage.
+
+On a hard-linked close, Darwin can report either name for the descriptor. The fault probe records the exact original name at the gate, looks up the peer last and checks both names without following symlinks. Both must be regular files with two links and the descriptor's device and inode. A different inode or a symbolic link must stop the probe without recording or injecting a close.
 
 For `replace --convert-graft-file`, require `PASS graft retirement` for `sha1-files` and `sha256-reftable` in `trace-gates.txt`, each with `reservation 1 initial 1 hooks 14 faults 6`. A peer change before publication must leave neither replacement ref. A change after publication must keep both, preserve the peer and report that the refs were published. The clean Git controls alone do not cover these boundaries.
 

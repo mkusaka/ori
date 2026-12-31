@@ -429,6 +429,7 @@ jobs:
             helper-archive.txt
             damaged.txt
             damaged.jsonl
+            damaged-cases.jsonl
         run: |
           test -x "$FORI_GIT"
           test -x "$FORI"
@@ -639,6 +640,7 @@ jobs:
         if: *checkpoints
         run: |
           python3 -B crates/fori/tests/compat/test_overlap_results.py
+          python3 -B crates/fori/tests/compat/test_damage_results.py
           python3 -B crates/fori/tests/compat/overlap_results.py . --runner-os "$RUNNER_OS"
       - name: Damaged repositories end in errors, not in crashes
         if: &release-ready ${{ !cancelled() && steps.release.outcome == 'success' }}
@@ -647,7 +649,8 @@ jobs:
           SEED: ${{ github.run_number }}
         run: |
           python3 -u crates/fori/tests/compat/damaged.py --upstream "$FORI_GIT" --fori "$PWD/crates/fori/target/release/fori" \
-            --seconds 60 --seed "$((SEED * 100000))" --compare --out damaged.jsonl 2>&1 | tee damaged.txt
+            --seconds 60 --seed "$((SEED * 100000))" --compare --out damaged.jsonl --cases damaged-cases.jsonl 2>&1 | tee damaged.txt
+          python3 -B crates/fori/tests/compat/damage_results.py . --seed "$((SEED * 100000))"
       - name: Keep HTTP and TLS out of local command startup
         if: ${{ !cancelled() }}
         working-directory: crates/fori

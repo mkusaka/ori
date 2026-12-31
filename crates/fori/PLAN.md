@@ -32,6 +32,8 @@ For injected errors, compare each ordinary site with the same platform, format, 
 
 For `submodule.recursive-names`, check both the Git self-comparison and the native comparison on each reftable format. Compare the parent update ranges and records before and after the recursive update. Keep the child checkout and integrity checks even when the final parent stack has one table.
 
+Reconcile the [damage campaign](tests/compat/README.md#check-damaged-repositories) against individual command results. Separate crashes and hangs from ordinary exit differences. Check both directions and count unpaired reads separately.
+
 Check path writers against each live baseline. A contiguous prefix of checkpoints is not enough: removing the last stop must invalidate the archive. Require both stash reservation failures and the individual peer outcomes before crediting the path checks.
 
 For commands that consume standard input before writing a named file, hold the pipe open after the first read. Edit, replace or create the destination before EOF and check that the peer's bytes survive. Test both option orders and implicit standard input.

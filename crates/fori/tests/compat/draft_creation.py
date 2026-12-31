@@ -70,7 +70,9 @@ def disputed(base, trace, case, linked, error, expected):
         log.touch(exist_ok=False)
         r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='close',
                        OV_IO_LEAF=str(r.dot/pattern), OV_IO_NTH='1', OV_IO_ERR=str(error))
-    alias = base/'peer'
+    alias, witness = base/'peer', base/'draft-name'
+    if linked and error:
+        r.trace.update(OV_IO_DRAFT_ALIAS=str(alias), OV_IO_DRAFT_NAME=str(witness))
     with ExitStack() as stack:
         def change():
             nonlocal path, held, stamp
@@ -82,6 +84,10 @@ def disputed(base, trace, case, linked, error, expected):
                 path.write_bytes(b'peer\n')
             held = stack.enter_context(path.open('rb'))
             stamp = os.fstat(held.fileno())
+            if linked and error:
+                witness.symlink_to(path)
+                # Look up the peer last: F_GETPATH can now name it instead of the draft.
+                check(os.path.samestat(stamp, alias.stat()), 'wrong disputed alias')
 
         path = held = stamp = None
         # Config distinguishes a failed write to an acquired lock from a fatal refusal.
@@ -108,6 +114,31 @@ def disputed(base, trace, case, linked, error, expected):
     check(completed(r, case) == expected, ('different retry', case))
 
 
+def reject_alias(base, trace, symlink):
+    r = fixture(base/'case', trace, FORI, 'config')
+    path, alias, witness = r.dot/'config.lock', base/'peer', base/'draft-name'
+    log, hit = base/'io.log', base/'injected'
+    log.touch(exist_ok=False)
+    r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='close', OV_IO_LEAF=str(path),
+                   OV_IO_NTH='1', OV_IO_ERR=str(errno.ENOSPC), OV_IO_DRAFT_ALIAS=str(alias),
+                   OV_IO_DRAFT_NAME=str(witness))
+
+    def change():
+        witness.symlink_to(path)
+        os.link(path, base/'other')
+        if symlink:
+            alias.symlink_to(path)
+        else:
+            alias.touch(exist_ok=False)
+            os.link(alias, base/'second')
+        check(path.stat().st_nlink == 2, 'missing disputed link')
+
+    status = r.overlap(CASES['config'][0], 'after-create config.lock', 'rev-parse HEAD', pause_candidate=True,
+                       receipt=change, gate_dir=base, success=(False, True), expected_status=125)
+    check(status == (125, 0) and not r.errors and not os.path.lexists(hit) and not log.read_bytes(),
+          ('accepted false draft alias', symlink, status, r.errors))
+
+
 def check_drafts(base, trace):
     for case in CASES:
         root = base/case
@@ -120,4 +151,6 @@ def check_drafts(base, trace):
     if FORI == GIT:
         print('PASS draft creation Git only', len(CASES))
     else:
+        reject_alias(base/'wrong-inode', trace, False)
+        reject_alias(base/'symlink', trace, True)
         print('PASS draft creation edit', len(CASES), 'link', len(CASES), 'close', 2*len(CASES))

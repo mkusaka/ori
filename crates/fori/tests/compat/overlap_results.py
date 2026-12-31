@@ -810,6 +810,18 @@ def helper_archive(lines):
     return '21 Git and 21 native pairs, route refusals and output preservation with retry'
 
 
+def read_log(path, archive, name):
+    if archive is None:
+        stream = (path / name).open('rb')
+    else:
+        check(archive.namelist().count(name) == 1, f'expected one {name}')
+        stream = archive.open(name)
+    with stream:
+        data = stream.read(MAX_LOG_BYTES + 1)
+        check(len(data) <= MAX_LOG_BYTES, f'oversized overlap log: {name}')
+    return data.decode().splitlines()
+
+
 def audit(path, runner_os='Linux', *, require_folded=False):
     reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
                'names-stopped.txt': lambda lines: stopped_branches(lines, require_folded=require_folded),
@@ -840,15 +852,7 @@ def audit(path, runner_os='Linux', *, require_folded=False):
     with (nullcontext(None) if isinstance(path, Path) and path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():
             try:
-                if archive is None:
-                    stream = (path / name).open('rb')
-                else:
-                    check(archive.namelist().count(name) == 1, f'expected one {name}')
-                    stream = archive.open(name)
-                with stream:
-                    data = stream.read(MAX_LOG_BYTES + 1)
-                    check(len(data) <= MAX_LOG_BYTES, 'oversized overlap log')
-                print(name, review(data.decode().splitlines()))
+                print(name, review(read_log(path, archive, name)))
             except (OSError, AssertionError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error) as exc:
                 failures.append(f'{name}: {exc}')
     check(not failures, '; '.join(failures))

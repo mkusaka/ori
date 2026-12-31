@@ -6,6 +6,7 @@ import re
 from zipfile import BadZipFile
 import zlib
 
+import damage_results
 from io_assignments import snapshot, zip_evidence
 import overlap_results
 import results
@@ -293,6 +294,7 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                 flush_exits(rows)
         else:
             overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux', require_folded=require_folded)
+            damage_results.audit(stream)
     if job['conclusion'] != 'success':
         raise ValueError(f'{owner}: failed job despite clean archive')
     return rows

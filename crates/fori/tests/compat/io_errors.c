@@ -125,6 +125,34 @@ static int draft_close_trial(const char *op, int fd, const struct stat *st, cons
     return failed;
 }
 
+/* Darwin can report either hard link after the peer looks up its name.
+ * The gate records the exact original, including generated table names. */
+static void disputed_close(char *path, const struct stat *fd) {
+    const char *peer = getenv("OV_IO_DRAFT_ALIAS");
+    if (!peer) return;
+    const char *leaf = getenv("OV_IO_LEAF"), *witness = getenv("OV_IO_DRAFT_NAME");
+    if (!leaf || !witness) _exit(125);
+    int unrelated = strcmp(path,peer) && fnmatch(leaf,path,FNM_PATHNAME);
+    if (unrelated && fd->st_nlink != 2) return;
+    char original[PATH_MAX];
+    ssize_t n = readlink(witness,original,sizeof original);
+    if (unrelated && n < 0 && errno == ENOENT) return;
+    if (n <= 0 || n >= sizeof original) _exit(125);
+    original[n] = 0;
+    struct stat a, b;
+    /* F_GETPATH can also return the unapproved second link in a negative trial. */
+    if (unrelated) {
+        if (lstat(original,&a) || (a.st_dev == fd->st_dev && a.st_ino == fd->st_ino)) _exit(125);
+        return;
+    }
+    if (!strcmp(original,peer) || fnmatch(leaf,original,FNM_PATHNAME) ||
+        (strcmp(path,peer) && strcmp(path,original)) || fd->st_nlink != 2 ||
+        lstat(original,&a) || lstat(peer,&b) || !S_ISREG(a.st_mode) || !S_ISREG(b.st_mode) ||
+        a.st_nlink != 2 || b.st_nlink != 2 || a.st_dev != fd->st_dev || b.st_dev != fd->st_dev ||
+        a.st_ino != fd->st_ino || b.st_ino != fd->st_ino) _exit(125);
+    memcpy(path,original,n+1);
+}
+
 static void gate(const char *, const char *);
 static int descriptor_size(const char *op, int fd, off_t bytes) {
     int saved = errno;
@@ -150,6 +178,7 @@ static int descriptor_size(const char *op, int fd, off_t bytes) {
     if (n < 0 || n == sizeof path) _exit(125);
     path[n] = 0;
 #endif
+    if (!strcmp(op,"close")) disputed_close(path,&st);
 #ifdef DURABILITY
     if (!strcmp(op,"flush") && (!st.st_size || !strstr(path,"/.git/packed-refs.new"))) {
         errno = saved;

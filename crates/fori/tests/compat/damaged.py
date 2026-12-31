@@ -7,6 +7,7 @@ time over --limit seconds or an address space over the limit fails. The exit cla
 beside it: where upstream succeeds and fori does not, or the reverse, the case is listed, not failed.
 """
 import argparse, collections, concurrent.futures as cf, json, os, random, shutil, subprocess as sp, sys, tempfile, time
+from contextlib import nullcontext
 from pathlib import Path
 
 READ = [('status', '--porcelain=v2'), ('log', '--oneline', '-5'), ('log', '-p', '-2'), ('show', '--stat', 'HEAD'), ('fsck', '--full'),
@@ -73,36 +74,58 @@ def case(opts, base, seed):
         groups = collections.defaultdict(list)
         for p in files: groups['loose' if len(p.parent.name) == 2 else p.suffix or p.name].append(p)
         path = rng.choice(groups[rng.choice(sorted(groups))]); data = seal(rng, path, damage(rng, path.read_bytes()), algo)
-        path.chmod(0o644); path.write_bytes(data); found = []
+        path.chmod(0o644); path.write_bytes(data)
+        target = dict(seed=seed, file=str(path.relative_to(root)))
+        found, commands = [], []
         for args in rng.sample(READ, opts.commands):
             kind, took, err = run(opts.fori, args, root, opts)
-            if kind in ('crash', 'hang'): found.append(dict(seed=seed, file=str(path.relative_to(root)), args=args, result=kind, seconds=round(took, 1), stderr=err.decode(errors='replace')))
+            other = None
+            if kind in ('crash', 'hang'):
+                found.append(dict(**target, args=args, result=kind, seconds=round(took, 1), stderr=err.decode(errors='replace')))
             elif opts.compare:
                 other = run(opts.upstream, args, root, opts)[0]
-                if other != kind and other in ('ok', 'error'): found.append(dict(seed=seed, file=str(path.relative_to(root)), args=args, result=f'upstream {other}, fori {kind}', stderr=err.decode(errors='replace')))
-        return found
+                if other != kind and other in ('ok', 'error'):
+                    found.append(dict(**target, args=args, result=f'upstream {other}, fori {kind}', stderr=err.decode(errors='replace')))
+            commands.append((READ.index(args), other, kind))
+        return found, dict(**target, commands=commands)
 
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument('--fori', required=True); p.add_argument('--upstream', required=True)
     for n, d in (('seconds', 50), ('seed', 0), ('jobs', 4), ('limit', 10), ('memory', 2048), ('commands', 6)): p.add_argument('--'+n, type=int, default=d)
     p.add_argument('--compare', action='store_true'); p.add_argument('--only', type=int); p.add_argument('--out', type=Path)
+    p.add_argument('--cases', type=Path, help='save the sampled commands and exit classes for every seed')
     opts = p.parse_args(); found, done = [], 0
-    with tempfile.TemporaryDirectory() as tmp:
+    if opts.cases and (not opts.compare or not opts.out or opts.cases.resolve() == opts.out.resolve()):
+        p.error('--cases requires --compare and a separate --out')
+
+    def collect(result):
+        nonlocal done
+        failures, receipt = result
+        found.extend(failures)
+        if log:
+            print(json.dumps(receipt), file=log)
+        done += 1
+
+    with tempfile.TemporaryDirectory() as tmp, (opts.cases.open('x') if opts.cases else nullcontext()) as log:
         base = Path(tmp).resolve()
-        with cf.ThreadPoolExecutor(4) as pool: list(pool.map(lambda k: build(opts.upstream, base/'-'.join(k), *k), KINDS))
+        kinds = KINDS if opts.only is None else [KINDS[opts.only % len(KINDS)]]
+        with cf.ThreadPoolExecutor(min(opts.jobs, len(kinds))) as pool:
+            list(pool.map(lambda k: build(opts.upstream, base/'-'.join(k), *k), kinds))
         end = time.time()+opts.seconds
-        if opts.only is not None: found = case(opts, base, opts.only); done = 1
+        if opts.only is not None: collect(case(opts, base, opts.only))
         else:
             with cf.ThreadPoolExecutor(opts.jobs) as pool:
                 seed, waiting = opts.seed, set()
                 while time.time() < end or waiting:
                     while time.time() < end and len(waiting) < opts.jobs*2: waiting.add(pool.submit(case, opts, base, seed)); seed += 1
                     ready, waiting = cf.wait(waiting, return_when=cf.FIRST_COMPLETED)
-                    for f in ready: found += f.result(); done += 1
+                    for f in ready: collect(f.result())
     hard = [f for f in found if f['result'] in ('crash', 'hang')]
     for f in hard: print(json.dumps(f))
     if opts.out: opts.out.write_text('\n'.join(map(json.dumps, found)))
+    if opts.cases:
+        print('First damage seed:', opts.seed if opts.only is None else opts.only)
     print(f'{done} damaged repositories, {done*opts.commands} commands: {len(hard)} crashes or hangs, {len(found)-len(hard)} other results than upstream')
     if not done: sys.exit('nothing was tested')
     return bool(hard)
