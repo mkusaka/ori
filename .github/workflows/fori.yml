@@ -299,7 +299,8 @@ jobs:
       contents: read
     if: ((github.event_name == 'push' && github.ref != 'refs/heads/main') || github.event_name == 'schedule') && vars.FORI_LINUX_X64 != ''
     name: compat (${{ matrix.os }}, ${{ matrix.kind }}, false) part ${{ matrix.part }}
-    timeout-minutes: 60
+    # Half of the scenarios can take an hour on the shared ARM machines.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
