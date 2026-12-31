@@ -147,6 +147,32 @@ pub(super) fn changed<H: HashKind>(
     Ok(staged || dirty)
 }
 
+/// Git's check after the hook of the start checkout: a staged change, or an edit
+/// of a path which that checkout did not rewrite (Git takes those it wrote as up to date).
+pub(super) fn dirtied<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &super::Replay<'_, H>,
+    before: fori_core::Id<H>,
+    tree: fori_core::Id<H>,
+) -> Result<bool> {
+    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let store = crate::stage::Store(machine.objects);
+    let staged = !fori_diff::merge::staged_paths(&store, tree, &image.index)?.is_empty();
+    let written = fori_diff::merge::staged_paths(&store, before, &image.index)?;
+    let written = written.iter().map(Vec::as_slice).collect::<std::collections::HashSet<_>>();
+    let scan = fori_work::scan(&ctx.repo, &image.index, fori_work::Untracked::No)?;
+    let mut dirty = false;
+    let changed = |slot, _, _, _| dirty |= image.index.path(slot).map_or(true, |path| !written.contains(path));
+    crate::status::refresh_after(ctx, &image, machine.objects, &scan, None, changed, || Ok(()))?;
+    if dirty {
+        eprintln!("error: cannot rebase: You have unstaged changes.");
+    }
+    if staged {
+        eprintln!("error: cannot rebase: Your index contains uncommitted changes.");
+    }
+    Ok(staged || dirty)
+}
+
 pub(super) fn unstaged<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,

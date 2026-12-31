@@ -4720,6 +4720,39 @@ exit 1
     assert (r.root / 'checkout-view').read_bytes() == b'base\ntopic\ntodo\n'
 
 
+def rebase_hook_edits(r):
+    divergence(r, False)
+    r.setup('switch', '-q', 'topic')
+    r.setup('reset', '-q', '--hard', 'main~1')
+    r.write('topic', b'topic\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'topic')
+    r.setup('switch', '-q', 'main')
+    r.write('file', b'base\n')
+    r.write('other', b'main\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'main keeps the file')
+    r.write('.git/hooks/post-checkout', b'#!/bin/sh\necho hook >>file\n')
+    (r.root / '.git/hooks/post-checkout').chmod(0o755)
+    yield step('rebase', 'topic')
+    assert (r.root / 'file').read_bytes().endswith(b'hook\n')
+    r.setup('restore', 'file')
+    yield step('rebase', '--continue')
+
+
+def rebase_under_am(r):
+    divergence(r, False)
+    r.setup('format-patch', '-q', '-1', 'topic', '-o', '.git/patches')
+    r.env['GIT_SEQUENCE_EDITOR'] = 'echo break >> "$1"; :'
+    r.setup('rebase', '-i', 'topic')
+    r.write('file', b'staged\n')
+    r.setup('add', 'file')
+    yield step('am', '.git/patches/0001-topic.patch')
+    for action in ('--abort', '--continue', '--quit'):
+        yield step('rebase', action)
+    assert (r.root / 'file').read_bytes() == b'staged\n'
+
+
 def rebase_blocked_stash(r):
     divergence(r, False)
     r.write('topic', b'untracked\n')
@@ -7816,6 +7849,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.stat-config': merge_stat_config, 'sequence.rebase-fork-tag': rebase_fork_tag,
          **{'sequence.rebase-empty-' + mode: rebase_empty(mode) for mode in ('drop', 'keep', 'stop', 'ask', 'skip', 'interactive', 'exec', 'reapply', 'discard')},
          'sequence.rebase-editor-failure': rebase_editor_failure,
+         'sequence.rebase-hook-edits': rebase_hook_edits,
+         'sequence.rebase-under-am': rebase_under_am,
          **{'sequence.reflog-' + b + '-' + c: rebase_custom_reflog(b, c)
             for b in ('merge', 'apply') for c in ('continue', 'skip', 'abort')},
          'sequence.apply-saved-author': apply_saved_author,

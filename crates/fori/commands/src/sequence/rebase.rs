@@ -1102,6 +1102,10 @@ pub(crate) fn execute<H: HashKind>(
     upkeep: Option<crate::commit::Auto>,
 ) -> Result<ExitStatus> {
     crate::commit::warn_auto(ctx);
+    // As Git: an am stopped inside a rebase owns the worktree, so --abort must not reset it.
+    if ctx.repo.layout.git_dir.join("rebase-apply/applying").exists() {
+        return Err(Error::invalid("It looks like 'git am' is in progress. Cannot rebase."));
+    }
     if matches!(args, [arg] if arg == "--continue" || arg == "--skip") {
         super::record::summary_options(ctx)?;
     }
@@ -2426,6 +2430,10 @@ impl<H: HashKind> Chain<H> {
                 self.start.tip,
                 initial,
             )?;
+            // Git requires a clean worktree again after the hook of the start checkout.
+            if request.checkout_hook && edit::dirtied(ctx, machine, checkout.tree, initial_tree)? {
+                return Ok(ExitStatus::Failure);
+            }
             // sequencer_continue and pick_commits refresh on opposite sides of end.
             let refresh = || -> Result<()> {
                 if index_hook {
