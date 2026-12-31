@@ -237,19 +237,19 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         crate::pull::autostash::check(ctx)?;
     }
     let refs = refs::store::<H>(ctx)?;
-    let labels = if apply {
-        super::topology::Labels::new()
-    } else {
-        super::topology::Labels::load(&*refs, read(&dir, "refs-to-delete")?.unwrap_or_default())?
-    };
+    let labels = if apply { super::topology::Labels::new() } else { super::topology::Labels::load(ctx, &*refs)? };
     let verify = |ctx: &Context<'_>| {
         super::check_saved(ctx, apply, saved)?;
         match &mail {
             Some(journal) => journal.verify(),
-            None => Ok(()),
+            None => labels.check_cleanup(ctx, "rebase cleanup"),
         }
     };
     let remove = |ctx: &Context<'_>| {
+        if !apply {
+            labels.check_cleanup(ctx, "rebase cleanup")?;
+        }
+        labels.finish(ctx, &*refs)?;
         super::check_saved(ctx, apply, saved)?;
         state::retire_rebase_with(&dir, saved.map(|s| s.id), || verify(ctx))
     };
@@ -262,7 +262,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
                 "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
             );
         }
-        labels.finish(ctx, &*refs)?;
         remove(ctx)?;
         return Ok(ExitStatus::Success);
     }
@@ -430,7 +429,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             super::check_restore(ctx, &*refs, branch, original)?;
             restore.apply(ctx, &objects, &*refs)?;
         }
-        labels.finish(ctx, &*refs)?;
         remove(ctx)?;
         return Ok(ExitStatus::Success);
     }

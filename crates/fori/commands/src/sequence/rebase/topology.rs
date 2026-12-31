@@ -1,7 +1,7 @@
 //! A reset moves the replay cursor to an earlier private commit. Resolve
 //! labels to slots before publishing anything. Slot zero is the onto tip.
 use super::{Journal, Ready, journal::Instructions, update};
-use crate::{Context, effects::sequence as state};
+use crate::{Context, effects::sequence as state, prune_packed::Stamp};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
@@ -265,15 +265,31 @@ pub(super) fn links<'a, H: HashKind>(
     Ok(graph)
 }
 
+const CLEANUP: &str = "rebase-merge/refs-to-delete";
+
 pub(super) struct Labels<H: HashKind> {
     list: Vec<(Vec<u8>, Id<H>)>,
     remove: Vec<u8>,
+    stamp: Option<Stamp>,
 }
 impl<H: HashKind> Labels<H> {
     pub(super) fn new() -> Self {
-        Self { list: Vec::new(), remove: Vec::new() }
+        Self { list: Vec::new(), remove: Vec::new(), stamp: None }
     }
-    pub(super) fn load(store: &dyn RefStore<H>, remove: Vec<u8>) -> Result<Self> {
+    fn read(ctx: &Context<'_>) -> Result<(Vec<u8>, Stamp)> {
+        let path = ctx.repo.layout.git_dir.join(CLEANUP);
+        let (bytes, meta) = crate::bounded::Budget::new(64 * 1024 * 1024).regular_file(&path)?;
+        let stamp = Stamp::from_metadata(&meta);
+        if !stamp.matches(&path) {
+            return Err(Error::invalid("refs-to-delete changed while reading rebase labels"));
+        }
+        Ok((bytes, stamp))
+    }
+    pub(super) fn load(ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<Self> {
+        if Stamp::get(&ctx.repo.layout.git_dir.join(CLEANUP))?.is_none() {
+            return Ok(Self::new());
+        }
+        let (remove, stamp) = Self::read(ctx)?;
         let mut list = Vec::new();
         for full in remove.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
             if !full.starts_with(b"refs/rewritten/") {
@@ -285,15 +301,32 @@ impl<H: HashKind> Labels<H> {
                 _ => return Err(Error::invalid("symbolic rebase label")),
             }
         }
-        Ok(Self { list, remove })
+        Ok(Self { list, remove, stamp: Some(stamp) })
+    }
+    pub(super) fn check_cleanup(&self, ctx: &Context<'_>, action: &str) -> Result<()> {
+        if Stamp::get(&ctx.repo.layout.git_dir.join(CLEANUP))? != self.stamp {
+            return Err(Error::invalid(format!(
+                "refs-to-delete changed during {action}; inspect the journal before recovering"
+            )));
+        }
+        Ok(())
     }
     pub(super) fn mark(&mut self, ctx: &Context<'_>, store: &dyn RefStore<H>, key: &[u8], head: Id<H>) -> Result<()> {
         let full = name(key)?;
+        self.check_cleanup(ctx, "label")?;
         update(ctx, store, &full, Expected::Missing, Change::Set(head), b"rebase (label)")?;
+        // A reference-transaction hook may have displaced the cleanup list.
+        self.check_cleanup(ctx, "label")?;
         self.remove.extend_from_slice(&full);
         self.remove.push(b'\n');
         self.list.push((full, head));
-        state::state(ctx, "rebase-merge/refs-to-delete", &self.remove)
+        state::state(ctx, CLEANUP, &self.remove)?;
+        let (bytes, stamp) = Self::read(ctx)?;
+        if bytes != self.remove {
+            return Err(Error::invalid("refs-to-delete changed after publishing rebase label"));
+        }
+        self.stamp = Some(stamp);
+        Ok(())
     }
     pub(super) fn check(&self, store: &dyn RefStore<H>, action: &str) -> Result<()> {
         for (full, id) in &self.list {
@@ -316,9 +349,9 @@ impl<H: HashKind> Labels<H> {
             _ => Err(Error::invalid("rebase label changed before reset")),
         }
     }
-    pub(super) fn finish(self, ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
-        for (full, id) in self.list {
-            update(ctx, store, &full, Expected::Direct(id), Change::Delete, b"")?;
+    pub(super) fn finish(&self, ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
+        for (full, id) in &self.list {
+            update(ctx, store, full, Expected::Direct(*id), Change::Delete, b"")?;
         }
         Ok(())
     }

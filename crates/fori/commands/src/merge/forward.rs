@@ -953,9 +953,8 @@ fn execute<H: HashKind>(
 }
 
 fn reflog_action(opts: &Options<'_>) -> Vec<u8> {
-    let name = if opts.fetched.is_some() { b"FETCH_HEAD".as_slice() } else { opts.name };
     std::env::var_os("GIT_REFLOG_ACTION").map_or_else(
-        || opts.action.map_or_else(|| [b"merge ".as_slice(), name].concat(), <[u8]>::to_vec),
+        || opts.action.map_or_else(|| [b"merge ".as_slice(), opts.name].concat(), <[u8]>::to_vec),
         |s| s.as_bytes().to_vec(),
     )
 }

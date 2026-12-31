@@ -424,6 +424,23 @@ def described_merge(r):
     yield step('merge', '--no-edit', '--log=1', '--into-name', 'destination', 'topic')
 
 
+def fetched_forward(override):
+    def run(r):
+        divergence(r, False)
+        r.setup('switch', '-qc', 'local', 'main^')
+        r.setup('remote', 'add', 'origin', '.')
+        r.setup('fetch', '-q', 'origin', 'main')
+        tip = r.setup('rev-parse', 'main').strip()
+        if override:
+            r.env['GIT_REFLOG_ACTION'] = 'custom integration'
+        yield step('merge', '-q', '--ff-only', 'FETCH_HEAD')
+        action = b'custom integration' if override else b'merge '+tip
+        for ref in ('HEAD', 'local'):
+            assert r.setup('rev-parse', ref).strip() == tip
+            assert r.setup('reflog', '-1', '--format=%gs', ref) == action+b': Fast-forward\n'
+    return run
+
+
 def fetched_merge(r):
     divergence(r, False)
     topic = r.setup('rev-parse', 'topic').strip()
@@ -7982,6 +7999,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.am-fallback': am_fallback,
          **{'sequence.rebase-atomic-'+k: rebase_atomic_draft(k) for k in (
              'pick', 'interactive', 'merge', 'merge-hook', 'series', 'exec', 'reword', 'unused', 'resume', 'merge-series')},
+         'merge.fetched-forward': fetched_forward(False), 'merge.fetched-action': fetched_forward(True),
          'sequence.rebase-prepare-change': rebase_prepare_hook(False),
          'sequence.rebase-prepare-veto': rebase_prepare_hook(True),
          'sequence.rebase-post-replace': rebase_post_replace,

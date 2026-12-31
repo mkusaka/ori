@@ -302,6 +302,7 @@ def check_retry(base, trace, kind):
         check_reset_targets(base/'reset-targets', kind)
         check_graph_reload(base/'graph-reload', kind)
         check_graph_worktree(base/'graph-worktree', kind)
+        check_graph_ownership(base/'graph-ownership', kind)
         check_root_checkpoint(base/'root-checkpoint', kind)
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
@@ -1708,6 +1709,106 @@ def check_root_checkpoint(base, kind):
             if stage != 'continue':
                 assert r.setup('rev-parse', 'HEAD') == original
             r.setup('fsck', '--strict')
+
+
+def check_graph_ownership(base, kind):
+    from scenarios.sequence import merge_spine
+    for mode, action in (('cancel', ': >"$1"; :'), ('fail', 'false; exit 1; :'), ('accept', ':')):
+        r = Repo(base/mode, TOOLS[0], kind)
+        merge_spine(r)
+        old = r.setup('rev-parse', 'HEAD', 'main', 'ORIG_HEAD')
+        r.env['GIT_SEQUENCE_EDITOR'] = 'echo peer >.git/rebase-merge/refs-to-delete; '+action
+        code, _, err = r.call(TOOLS[1], ['rebase', '-ir', 'start'])
+        assert code == 128 and b'refs-to-delete changed during rebase editor' in err, (mode, code, err)
+        cleanup = r.root/'.git/rebase-merge/refs-to-delete'
+        assert cleanup.read_bytes() == b'peer\n' and r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        assert r.setup('rev-parse', 'HEAD', 'main', 'ORIG_HEAD') == old
+        cleanup.unlink()
+        code, _, err = r.call(TOOLS[1], ['rebase', '--quit'])
+        assert code == 0 and not cleanup.parent.exists() and not r.setup('status', '--short'), err
+        r.setup('fsck', '--full', '--strict')
+
+    for hook, ordinal in (('prepare-commit-msg', 1), ('post-commit', 1), ('post-commit', 3),
+                          ('post-commit', 4), ('post-rewrite', 1)):
+        for event, command in {
+            'write': 'echo peer >"$p"',
+            'replace': 'cp "$p" .git/new && mv .git/new "$p"',
+            'delete': 'rm "$p"',
+            'move': '"$TEST_GIT" update-ref refs/rewritten/onto other',
+        }.items():
+            r = Repo(base/hook/str(ordinal)/event, TOOLS[0], kind)
+            merge_spine(r)
+            old = r.setup('rev-parse', 'main')
+            r.env.update(GIT_SEQUENCE_EDITOR=':', TEST_GIT=str(r.git), GIT_COMMITTER_DATE='1700001000 +0000')
+            script = ('#!/bin/sh\necho hit >>.git/count\ntest "$(wc -l <.git/count)" -eq '+str(ordinal)+
+                      ' || exit 0\np=.git/rebase-merge/refs-to-delete\ncp "$p" .git/saved && '+command+'\n')
+            r.write('.git/hooks/'+hook, script.encode()).chmod(0o755)
+            code, _, err = r.call(TOOLS[1], ['rebase', '-fir', 'start'])
+            published = hook == 'post-rewrite'
+            action = b'rebase publication' if published else b'pick commit' if ordinal == 1 else b'merge commit'
+            reason = b'rebase label' if event == 'move' else b'refs-to-delete'
+            assert code == 128 and reason+b' changed during '+action in err, (event, hook, ordinal, code, err)
+            assert b'Successfully rebased' not in err and (r.root/'.git/count').read_bytes() == b'hit\n'*ordinal
+            journal = r.root/'.git/rebase-merge'
+            cleanup = journal/'refs-to-delete'
+            saved = (r.root/'.git/saved').read_bytes()
+            assert saved.startswith(b'refs/rewritten/onto\n')
+            assert (journal/'msgnum').read_bytes().strip() == {1: b'3', 3: b'9', 4: b'10'}[4 if published else ordinal]
+            todo = (journal/'git-rebase-todo').read_bytes().strip()
+            if published or ordinal == 4:
+                assert not todo
+            else:
+                assert todo.startswith(b'label topic' if ordinal == 1 else b'merge -C ')
+            if event == 'delete':
+                assert not cleanup.exists()
+            else:
+                assert cleanup.read_bytes() == (b'peer\n' if event == 'write' else saved)
+            target = 'other' if event == 'move' else 'start'
+            assert r.setup('rev-parse', 'refs/rewritten/onto') == r.setup('rev-parse', target)
+            tip = r.setup('rev-parse', 'HEAD')
+            if published:
+                assert b'do not replay the completed commits' in err
+                assert old != tip == r.setup('rev-parse', 'main')
+                assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+            else:
+                assert r.setup('rev-parse', 'main') == old and r.call(r.git, ['symbolic-ref', '-q', 'HEAD'])[0] == 1
+            # Restore the known fixture, never abort a branch that was already published.
+            if event == 'move':
+                r.setup('update-ref', 'refs/rewritten/onto', 'start')
+            else:
+                cleanup.write_bytes(saved)
+            code, _, err = r.call(TOOLS[1], ['rebase', '--quit' if published else '--abort'])
+            assert code == 0 and not journal.exists() and not r.setup('status', '--short'), (hook, ordinal, err)
+            assert r.setup('rev-parse', 'HEAD') == (tip if published else old)
+            assert not r.setup('for-each-ref', 'refs/rewritten/')
+            r.setup('fsck', '--full', '--strict')
+
+    # Resume a Git journal. The cleanup file can change inside the label transaction itself.
+    for operation in ('--continue', '--abort', '--quit'):
+        r = Repo(base/operation, TOOLS[0], kind)
+        merge_spine(r)
+        r.env['GIT_SEQUENCE_EDITOR'] = 'printf "label onto\\nbreak\\nlabel another\\n" >"$1"; :'
+        r.setup('rebase', '-ir', 'start')
+        journal = r.root/'.git/rebase-merge'
+        cleanup = journal/'refs-to-delete'
+        assert cleanup.read_bytes() == b'refs/rewritten/onto\n'
+        script = b'''#!/bin/sh
+if test "$1" = committed && grep -q ' refs/rewritten/' ; then
+    echo peer >.git/rebase-merge/refs-to-delete
+fi
+'''
+        hook = r.write('.git/hooks/reference-transaction', script)
+        hook.chmod(0o755)
+        code, _, err = r.call(TOOLS[1], ['rebase', operation])
+        assert code == 128 and b'refs-to-delete changed during' in err, (operation, code, err)
+        assert cleanup.read_bytes() == b'peer\n' and b'Successfully rebased' not in err
+        hook.unlink()
+        names = r.setup('for-each-ref', '--format=%(refname)', 'refs/rewritten/')
+        assert names == (b'refs/rewritten/another\nrefs/rewritten/onto\n' if operation == '--continue' else b'')
+        cleanup.write_bytes(names)
+        code, _, err = r.call(TOOLS[1], ['rebase', '--quit'])
+        assert code == 0 and not journal.exists() and not r.setup('for-each-ref', 'refs/rewritten/'), err
+        r.setup('fsck', '--full', '--strict')
 
 
 def check_graph_worktree(base, kind):

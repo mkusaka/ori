@@ -1712,6 +1712,7 @@ fn start<H: HashKind>(
         finish_saved(ctx, &*refs, (branch, onto), captured, false)?;
         return Ok(ExitStatus::Success);
     }
+    let labels = topology::Labels::new();
     if request.interactive {
         updates.save(ctx)?;
         let checkpoint = Receipt::root(ctx, sentinel)?;
@@ -1747,6 +1748,7 @@ fn start<H: HashKind>(
                 "squash-onto changed during rebase editor; inspect the journal before recovering",
             ));
         }
+        labels.check_cleanup(ctx, "rebase editor")?;
         updates.check(ctx)?;
         if matches!(&edited, Ok(edit::Edited::Cancelled) | Err(_))
             && let Some(Receipt { id, .. }) = captured
@@ -1759,6 +1761,7 @@ fn start<H: HashKind>(
                 .and_then(|saved| saved.apply_detached(ctx))
                 .map_err(|err| Error::invalid(format!("cannot restore autostash after editor failure: {err}")))?;
             check_saved(ctx, false, captured)?;
+            labels.check_cleanup(ctx, "autostash restore")?;
         }
         journal = match edited {
             Ok(edit::Edited::Ready(next)) => next,
@@ -1821,7 +1824,7 @@ fn start<H: HashKind>(
         saved: captured,
         branch,
         updates,
-        labels: topology::Labels::new(),
+        labels,
     };
     chain.publish(ctx, &machine, &request, original, journal, None)
 }
@@ -2079,34 +2082,27 @@ fn update<H: HashKind>(
 
 // A callback may amend the detached tip, but cannot transfer ownership of the graph.
 struct GraphReceipt<H: HashKind> {
-    cleanup: Option<Stamp>,
     root: Option<Receipt<H>>,
 }
 
 impl<H: HashKind> GraphReceipt<H> {
     fn capture(ctx: &Context<'_>, sentinel: Option<Id<H>>) -> Result<Self> {
-        let cleanup = Stamp::get(&ctx.repo.layout.git_dir.join("rebase-merge/refs-to-delete"))?;
-        Ok(Self { cleanup, root: Receipt::root(ctx, sentinel)? })
+        Ok(Self { root: Receipt::root(ctx, sentinel)? })
     }
 
     fn check(
-        self,
+        &self,
         ctx: &Context<'_>,
         refs: &dyn RefStore<H>,
-        head: Id<H>,
         labels: &topology::Labels<H>,
         updates: &updates::Updates<H>,
         action: &str,
     ) -> Result<()> {
-        check_checkout(refs, b"HEAD", head)?;
-        let now = Self::capture(ctx, self.root.map(|r| r.id))?;
-        for (file, changed) in [("refs-to-delete", self.cleanup != now.cleanup), ("squash-onto", self.root != now.root)]
-        {
-            if changed {
-                return Err(Error::invalid(format!(
-                    "{file} changed during {action}; inspect the journal before recovering"
-                )));
-            }
+        labels.check_cleanup(ctx, action)?;
+        if Receipt::root(ctx, self.root.map(|r| r.id))? != self.root {
+            return Err(Error::invalid(format!(
+                "squash-onto changed during {action}; inspect the journal before recovering"
+            )));
         }
         labels.check(refs, action)?;
         updates.check(ctx)
@@ -2341,6 +2337,7 @@ impl<H: HashKind> Chain<H> {
                     state::retire_rebase_with(&dir, saved.map(|s| s.id), || opening.check(ctx))?;
                 } else {
                     updates.check(ctx)?;
+                    labels.check_cleanup(ctx, "checkout")?;
                     check_saved(ctx, false, saved)?;
                     journal.finish(ctx, saved)?;
                 }
@@ -2437,6 +2434,7 @@ impl<H: HashKind> Chain<H> {
         let mut cursor = completed;
         let mut reload_from = None;
         let mut graph = journal.has_labels();
+        let checkpoint = GraphReceipt::capture(ctx, self.sentinel)?;
         loop {
             // Both exec and a message editor can edit the live todo, even
             // when it was empty. Check before deciding the sequence is done.
@@ -2495,6 +2493,10 @@ impl<H: HashKind> Chain<H> {
             // Keep a displaced reset pending. Never check out a newer revision and
             // then publish children that were prepared on the previous one.
             let (verb, args) = edit::word(journal.line(pos)?);
+            if matches!(verb, b"label" | b"l") {
+                labels.check_cleanup(ctx, "label")?;
+                check_checkout(refs, b"HEAD", head)?;
+            }
             if matches!(verb, b"update-ref" | b"u") {
                 updates.check(ctx)?;
                 check_checkout(refs, b"HEAD", head)?;
@@ -2581,7 +2583,6 @@ impl<H: HashKind> Chain<H> {
                         state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
                     }
                     let command = fields.next().map(<[u8]>::trim_ascii_start);
-                    let checkpoint = GraphReceipt::capture(ctx, self.sentinel)?;
                     let next = match edit::observe(ctx, machine, head, command, request.quiet)? {
                         std::ops::ControlFlow::Break(ExitStatus::Failure) if request.reschedule => {
                             return journal.retry(ctx, pos);
@@ -2589,7 +2590,8 @@ impl<H: HashKind> Chain<H> {
                         std::ops::ControlFlow::Break(status) => return Ok(status),
                         std::ops::ControlFlow::Continue(id) => id,
                     };
-                    checkpoint.check(ctx, refs, next, &labels, &updates, "exec")?;
+                    check_checkout(refs, b"HEAD", next)?;
+                    checkpoint.check(ctx, refs, &labels, &updates, "exec")?;
                     reload_from = Some(head);
                     refresh_draft = true;
                     head = next;
@@ -2768,7 +2770,6 @@ impl<H: HashKind> Chain<H> {
             let subject = || line.splitn(3, |b| *b == b' ').nth(2).unwrap_or_default();
             let mut amend = |ctx: &mut Context<'_>, head: Id<H>, squash: Option<&[u8]>| {
                 let at = continue_pick::Position { branch, onto, journal: &journal, completed: number };
-                let checkpoint = GraphReceipt::capture(ctx, self.sentinel)?;
                 let edited = continue_pick::Resolution::amend(
                     ctx,
                     machine,
@@ -2780,7 +2781,8 @@ impl<H: HashKind> Chain<H> {
                 if let Some(new) = edited {
                     refresh_draft = true;
                     notes.amended(ctx, refs, objects, format!("{head} {new}\n").as_bytes());
-                    checkpoint.check(ctx, refs, new, &labels, &updates, if reword { "reword" } else { "fold" })?;
+                    check_checkout(refs, b"HEAD", new)?;
+                    checkpoint.check(ctx, refs, &labels, &updates, if reword { "reword" } else { "fold" })?;
                 } else if reword && !matches!(pick.commit, Outcome::FastForward) {
                     if !rewritten.is_empty() {
                         state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
@@ -3001,6 +3003,9 @@ impl<H: HashKind> Chain<H> {
                     check_checkout(refs, b"HEAD", id)?;
                 }
                 state::finish_merge(ctx, refs)?;
+                if request.commit_hook {
+                    checkpoint.check(ctx, refs, &labels, &updates, "merge commit")?;
+                }
                 if strategy_merge && !request.quiet {
                     ctx.line(b"Merge made by the 'ort' strategy.")?;
                 }
@@ -3045,6 +3050,10 @@ impl<H: HashKind> Chain<H> {
                 if prepared || matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
                     state::discard(ctx, "MERGE_MSG")?;
                 }
+                if request.commit_hook {
+                    check_checkout(refs, b"HEAD", head)?;
+                    checkpoint.check(ctx, refs, &labels, &updates, "pick commit")?;
+                }
                 if reword {
                     let Some(id) = amend(ctx, head, None)? else { return Ok(ExitStatus::Failure) };
                     head = id;
@@ -3068,7 +3077,7 @@ impl<H: HashKind> Chain<H> {
             }
             mapped(ctx, &mut rewritten, head)?;
         }
-        updates.check(ctx)?;
+        checkpoint.check(ctx, refs, &labels, &updates, "rebase")?;
         finish_branch(ctx, refs, request.action, branch, original, onto, head)?;
         if let Some(diff) = &request.verbose {
             let old = revision::tree(objects, original, &mut Vec::new())?;
@@ -3092,6 +3101,9 @@ impl<H: HashKind> Chain<H> {
             let _ = ctx.hook(Hook::Rebased(&rewritten));
             check_checkout(refs, branch, head)?;
         }
+        checkpoint.check(ctx, refs, &labels, &updates, "rebase publication").inspect_err(|_| {
+            eprintln!("hint: Rebase updated HEAD. Inspect the journal and refs before recovery; do not replay the completed commits.");
+        })?;
         if let Some(Receipt { id, .. }) = saved {
             let restore = merge::restore::Restore::plan(ctx, objects, id, self.end.tree)?;
             check_saved(ctx, false, saved)?;
@@ -3103,7 +3115,12 @@ impl<H: HashKind> Chain<H> {
         };
         updates.check(ctx)?;
         check_saved(ctx, false, saved)?;
-        if let Err(error) = journal.finish(ctx, saved) {
+        // Recheck ownership after retirement pins the inventory.
+        let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+        if let Err(error) = state::retire_rebase_with(&dir, saved.map(|s| s.id), || {
+            checkpoint.check(ctx, refs, &labels, &updates, "rebase cleanup")?;
+            check_saved(ctx, false, saved)
+        }) {
             // The branch is already published. Retrying the pick or aborting can undo it.
             eprintln!("fatal: {error}");
             if ctx.repo.layout.git_dir.join("rebase-merge").is_dir() {
