@@ -6,7 +6,7 @@ Recheck `submodule.status-index-flags` against Git and against the candidate on 
 
 Compare `restore.patch-zero-exec` against Git itself with a fixed original modification time. Require the empty executable and refreshed index timestamps. Recheck `revision.empty-head-log` after expiry and `sequence.guard-checkout-auto-directory` after the checkout refusal. Require exit 128, the same recovery refs and objects, staged deletion, worktree and cached tree. Report wording separately.
 
-Check implicit helper clones with unknown tips and explicit selections with one or several exact mappings. Check option negotiation on both direct pushes and exports. A rejected sibling must retain its previous tracking value when another target shares its source.
+Check implicit helper clones with unknown tips and explicit selections with one or several exact mappings. For default selection, verify full and single-branch clones separately. For mixed mappings, reject overlapping destinations before listing refs and require each competing private ref to survive before checkout. Check option negotiation on both direct pushes and exports. A rejected sibling must retain its previous tracking value when another target shares its source.
 
 Check explicit helper clone selections on Linux with unknown, direct and dangling `HEAD`. Verify each [helper log](tests/compat/README.md) against Git and the candidate. Distinguish refusals before import from failed snapshots, and require the competing ref to survive before crediting the retry.
 

@@ -303,10 +303,12 @@ class RestoredChecks(unittest.TestCase):
                   'import_default', 'import_branches', 'import_duplex', 'import_tags', 'import_private',
                   'import_namespaces', 'import_tag_checkout', 'import_bare', 'import_unknown', 'import_revision',
                   'import_local_revision', 'import_direct_head', 'import_unresolved_head', 'import_guess',
-                  'import_exact', 'import_exact_set', 'export_shared', 'helper_push_options', 'export_options')
+                  'import_exact', 'import_exact_set', 'import_exact_default', 'import_mixed', 'export_shared',
+                  'helper_push_options', 'export_options')
         for failed, client in [('helper_options', 'oracle'), ('helper_options', 'candidate'),
                                ('import_revision', 'oracle'), ('import_unresolved_head', 'candidate'),
                                ('import_guess', 'oracle'), ('import_exact_set', 'candidate'),
+                               ('import_exact_default', 'candidate'), ('import_mixed', 'oracle'),
                                ('export_options', 'candidate'), ('', None)]:
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 prefix = 'cd "$WORK"\n' + stub
@@ -319,6 +321,23 @@ class RestoredChecks(unittest.TestCase):
                     log = Path(tmp) / (suite.replace('_', '-') + '.txt')
                     self.assertEqual(log.read_text().splitlines(),
                                      [f'-Bu crates/fori/net/tls/{suite}.py <{name}>' for name in ('oracle', 'candidate')])
+
+    def test_helper_log_write_failure_keeps_later_evidence_but_fails_the_step(self):
+        script = self.command(self.overlap, 'Check helper options, reference bytes and branch selection')
+        stub = '''python3() { echo "$3"; }
+tee() {
+  if [[ $2 == import-mixed.txt ]]; then
+    cat > /dev/null
+    return 1
+  fi
+  command tee "$@"
+}
+'''
+        result = self.shell(stub + script, RUNNER_OS='Linux')
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.root / 'import-mixed.txt').exists())
+        for log in ('import-exact-default.txt', 'export-options.txt'):
+            self.assertEqual((self.root / log).read_text().splitlines(), ['oracle', 'candidate'])
 
     def test_overlap_rejects_existing_files_and_dangling_links_before_trials(self):
         script = self.command(self.overlap, 'Check release clients')

@@ -449,7 +449,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 38 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 40 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Before the local sibling checks, require 23 retained submodule peer receipts per backend, including the unchanged controls for initialization, connection, checkout and fetch. The producer prints `False` for files and `True` for reftable. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -562,6 +562,8 @@ Check the Linux-only client runs in order: Git against itself, then Git against 
 | `import-guess.txt` | 80 | 92 | Per hash, 14 failed imports, eleven unresolved imports, four failures before ref preparation with a witnessed retry, and four private peer checks with retries |
 | `import-exact.txt` | 46 | 56 | Per hash, eight failed imports each for HEAD, branch and tag, eleven mappings rejected at capabilities, eleven selections refused before import, and two private peer checks with retries |
 | `import-exact-set.txt` | 30 | 36 | Per hash, twelve invalid mapping sets, twelve rejected selections or streams, a clean retry, and private peers on both backends with retries |
+| `import-exact-default.txt` | 40 | 50 | Per hash, fifteen refused snapshots, a clean retry and four retained private peers with retries for full and single-branch clones on both backends |
+| `import-mixed.txt` | 52 | 60 | Per hash, twelve invalid mapping sets refused before listing. Each branch and tag group has nine refusals and two private peer checks with retries. |
 | `import-selected.txt` | 16 | 18 | Per hash, eleven failed selections without publication or replay |
 | `import-default.txt` | 16 | 18 | Per hash, ten rejected snapshots without publication or replay |
 | `import-branches.txt` | 14 | 16 | Ordinary bundle, refusal of invalid, incomplete and selective snapshots, then a clean full retry |
@@ -576,6 +578,8 @@ Check the Linux-only client runs in order: Git against itself, then Git against 
 | `import-namespaces.txt` | 16 | 20 | Per hash, 17 invalid imports, then a retained peer tag and clean retry for both files and reftable |
 | `import-private.txt` | 16 | 20 | Per hash, 21 failed clones and a refused mapped fetch, then a preserved private peer and clean retry on each backend |
 | `import-duplex.txt` | 6 | 6 | Per hash, five refused batches and separate native input EOF and retry checks at 4,096 and 65,536 bytes |
+
+For mixed mappings, the twelve refusals precede both groups. The branch group must finish both peer retries before the tag group starts. A matching total cannot replace a missing or displaced retry. If the reader reports a helper line number, compare the first mismatch with the schedule at the tested revision. The diagnostic quotes the expected receipt, not the helper's output.
 
 For implicit selection, check the branch chosen as well as the number of pairs. The mixed listing selects `alias` for `--single-branch`, but a full import can resolve `main` from the stream. The shifted listing selects `alias` after import. Check both immediate and deferred private ref updates on files and reftable. The reference-transaction witness must observe the successful retry after observing no preparation on the four failures.
 

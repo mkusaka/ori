@@ -354,7 +354,7 @@ def helper_imports(lines):
                 expected.extend([f'{fmt} empty stream refused; unrelated helper scratch ref isolated',
                                  f'{fmt} destination mismatch preserved local refs',
                                  f"{fmt} {4 if fmt == 'sha1' else 8} refusals before publication", known])
-    check(lines == expected, 'missing, reordered or unexpected helper import evidence')
+    helper_schedule(lines, expected)
     return '14 Git and 16 native pairs, 12 refusals, both isolation controls per hash'
 
 
@@ -373,7 +373,7 @@ def helper_exports(lines):
             if native:
                 expected.extend([f'{fmt} guarded fallback, dry run and push precedence passed',
                                  f'{fmt} five failed exports without replay', f'{fmt} fallback () paired'])
-    check(lines == expected, 'missing, reordered or unexpected helper export evidence')
+    helper_schedule(lines, expected)
     pairs = 12 if no_thin else 10
     return f'{pairs} Git and {pairs + 2} native pairs, 10 failed exports without replay'
 
@@ -385,8 +385,15 @@ def helper_options(lines):
     expected = [*pairs, 'late batch push output and exit failed without replay', *pairs,
                 'invalid thin replies and trailing dry-run data refused',
                 'late list and fetch refused before object publication; clean retry passed']
-    check(lines == expected, 'missing, reordered or unexpected helper option evidence')
+    helper_schedule(lines, expected)
     return '7 Git and 7 native pairs, push and fetch refusal controls'
+
+
+def helper_schedule(lines, expected):
+    for index, row in enumerate(expected):
+        if index >= len(lines) or lines[index] != row:
+            raise AssertionError(f'helper line {index + 1} of {len(expected)}: expected {row}; got {len(lines)} lines')
+    check(len(lines) == len(expected), f'unexpected helper output after line {len(expected)}; got {len(lines)} lines')
 
 
 def helper_pairs(lines, pairs, guards, retry):
@@ -398,7 +405,7 @@ def helper_pairs(lines, pairs, guards, retry):
                 expected.extend(f'{fmt} {row}' for row in guards)
                 if retry is not None:
                     expected.append(f'{fmt} {pairs[retry]} paired')
-    check(lines == expected, 'missing, reordered or unexpected helper pairs or controls')
+    helper_schedule(lines, expected)
     count = len(pairs) * 2
     extra_pairs = sum(row.endswith(' paired') for row in guards)
     native_count = count + 2 * (extra_pairs + (retry is not None))
@@ -657,6 +664,45 @@ def import_exact_set(lines):
     return helper_pairs(lines, pairs, guards, retry=None)
 
 
+def import_exact_default(lines):
+    pairs = []
+    for flags in ((), ('--single-branch',)):
+        pairs.extend(f'{mode} {flags}' for mode in ('plain', 'one', 'unknown'))
+        pairs.extend([f"reverse {(*flags, '--no-tags')}", f"topic {(*flags, '--ref-format=reftable')}",
+                      f"alias {(*flags, '--bare')}", f"fallback {(*flags, '--bare', '--no-tags')}"])
+    pairs.extend(["plain ('--mirror',)", "heads ('--no-tags',)", "heads ('--single-branch',)",
+                  "unmapped ('--single-branch',)", "unused ('-b', 'topic')", "plain ('--single-branch', '--no-tags')"])
+    guards = ['fifteen incomplete or invalid snapshots refused without publication or replay', 'plain () paired']
+    for backend in ('files', 'reftable'):
+        for flags in ([], ['--single-branch']):
+            args = (*flags, '--ref-format=' + backend)
+            guards.extend([f'{backend} {flags} private peer retained before checkout', f'plain {args} paired'])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def import_mixed(lines):
+    selections = ['plain ()', "reverse ('--mirror',)", "unused ('--bare',)", "unknown ('--ref-format=reftable',)",
+                  "required ('--no-tags',)", "fallback ('--single-branch',)",
+                  "reverse ('--single-branch', '-b', 'topic')", "plain ('--single-branch', '-b', 'base', '--no-tags')",
+                  "reverse ('--single-branch', '-b', 'release/current', '--bare')", "plain ('--revision=topic',)",
+                  "unknown ('--revision=base',)", "direct ('--revision=HEAD',)", "symbolic ('--revision=HEAD',)"]
+    expected = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            if native:
+                expected.append(f'{fmt} twelve overlapping or invalid sets refused before listing')
+            for group in ('branches', 'tags'):
+                prefix = f'{fmt} {group}'
+                expected.extend(f'{prefix} {case} paired' for case in selections)
+                if native:
+                    expected.append(f'{prefix} nine failures without publication or replay')
+                    for backend in ('files', 'reftable'):
+                        expected.extend([f'{prefix} {backend} private peer retained',
+                                         f"{prefix} plain ('--ref-format={backend}',) paired"])
+    helper_schedule(lines, expected)
+    return '52 Git and 60 native pairs, two invalid mapping groups, four refusal groups and eight private peers'
+
+
 def import_private(lines):
     pairs = ['plain ()', 'one ()', 'flat ()', "reverse ('--ref-format=reftable',)", "fallback ('--no-tags',)",
              "plain ('-b', 'topic/base')", "plain ('--single-branch',)",
@@ -744,6 +790,7 @@ def audit(path, runner_os='Linux', *, require_folded=False):
                         'import-local-revision.txt': import_local_revision, 'import-direct-head.txt': import_direct_head,
                         'import-unresolved-head.txt': import_unresolved_head, 'import-guess.txt': import_guess,
                         'import-exact.txt': import_exact, 'import-exact-set.txt': import_exact_set,
+                        'import-exact-default.txt': import_exact_default, 'import-mixed.txt': import_mixed,
                         'export-shared.txt': export_shared, 'helper-push-options.txt': helper_push_options,
                         'export-options.txt': export_options})
     failures = []

@@ -48,7 +48,8 @@ class InterruptLog(unittest.TestCase):
                      'import-default', 'import-branches', 'import-duplex', 'import-tags', 'import-private', 'import-namespaces',
                      'import-tag-checkout', 'import-bare', 'import-unknown', 'import-revision',
                      'import-local-revision', 'import-direct-head', 'import-unresolved-head', 'import-guess',
-                     'import-exact', 'import-exact-set', 'export-shared', 'helper-push-options', 'export-options'):
+                     'import-exact', 'import-exact-set', 'import-exact-default', 'import-mixed',
+                     'export-shared', 'helper-push-options', 'export-options'):
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertTrue(after.startswith(' --runner-os "$RUNNER_OS"'))
         self.assertIn('path: *overlap-files', after)

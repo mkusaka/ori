@@ -417,6 +417,8 @@ jobs:
             import-guess.txt
             import-exact.txt
             import-exact-set.txt
+            import-exact-default.txt
+            import-mixed.txt
             export-shared.txt
             helper-push-options.txt
             export-options.txt
@@ -550,8 +552,8 @@ jobs:
             for suite in helper_options helper_ref_bytes export_branches import_selected import_default \
                          import_branches import_duplex import_tags import_private import_namespaces import_tag_checkout \
                          import_bare import_unknown import_revision import_local_revision import_direct_head \
-                         import_unresolved_head import_guess import_exact import_exact_set export_shared \
-                         helper_push_options export_options; do
+                         import_unresolved_head import_guess import_exact import_exact_set import_exact_default \
+                         import_mixed export_shared helper_push_options export_options; do
               log=${suite//_/-}.txt
               for client in "$FORI_GIT" "$FORI"; do
                 python3 -Bu "crates/fori/net/tls/$suite.py" "$client" 2>&1 | tee -a "$log" || result=1

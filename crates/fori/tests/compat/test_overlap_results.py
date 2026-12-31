@@ -10,7 +10,7 @@ from overlap import Repo, compare
 from names_pairs import PAIRS
 from overlap_results import (CASES, audit, export_branches, export_options, export_shared, folded,
                              helper_archive, helper_exports, helper_imports, helper_push_options, import_exact,
-                             import_exact_set, import_guess,
+                             import_exact_default, import_exact_set, import_guess, import_mixed,
                              helper_options, helper_ref_bytes, import_bare, import_branches, import_default, import_duplex,
                              import_direct_head, import_local_revision, import_namespaces, import_private, import_revision,
                              import_selected, import_tag_checkout, import_tags, import_unknown, import_unresolved_head,
@@ -255,6 +255,62 @@ unknown b'refs/tags/base' ('--revision=base',)""".splitlines()
         "reverse b'refs/heads/main' ('--revision=main', '--ref-format=files') paired",
         'reftable selected private peer retained before checkout',
         "reverse b'refs/heads/main' ('--revision=main', '--ref-format=reftable') paired"])
+
+
+def exact_default_rows():
+    pairs = """plain ()
+one ()
+unknown ()
+reverse ('--no-tags',)
+topic ('--ref-format=reftable',)
+alias ('--bare',)
+fallback ('--bare', '--no-tags')
+plain ('--single-branch',)
+one ('--single-branch',)
+unknown ('--single-branch',)
+reverse ('--single-branch', '--no-tags')
+topic ('--single-branch', '--ref-format=reftable')
+alias ('--single-branch', '--bare')
+fallback ('--single-branch', '--bare', '--no-tags')
+plain ('--mirror',)
+heads ('--no-tags',)
+heads ('--single-branch',)
+unmapped ('--single-branch',)
+unused ('-b', 'topic')
+plain ('--single-branch', '--no-tags')""".splitlines()
+    return selection_log(pairs, [
+        'fifteen incomplete or invalid snapshots refused without publication or replay', 'plain () paired',
+        'files [] private peer retained before checkout', "plain ('--ref-format=files',) paired",
+        "files ['--single-branch'] private peer retained before checkout",
+        "plain ('--single-branch', '--ref-format=files') paired",
+        'reftable [] private peer retained before checkout', "plain ('--ref-format=reftable',) paired",
+        "reftable ['--single-branch'] private peer retained before checkout",
+        "plain ('--single-branch', '--ref-format=reftable') paired"])
+
+
+def mixed_rows():
+    cases = """plain () paired
+reverse ('--mirror',) paired
+unused ('--bare',) paired
+unknown ('--ref-format=reftable',) paired
+required ('--no-tags',) paired
+fallback ('--single-branch',) paired
+reverse ('--single-branch', '-b', 'topic') paired
+plain ('--single-branch', '-b', 'base', '--no-tags') paired
+reverse ('--single-branch', '-b', 'release/current', '--bare') paired
+plain ('--revision=topic',) paired
+unknown ('--revision=base',) paired
+direct ('--revision=HEAD',) paired
+symbolic ('--revision=HEAD',) paired""".splitlines()
+    controls = ['nine failures without publication or replay', 'files private peer retained',
+                "plain ('--ref-format=files',) paired", 'reftable private peer retained',
+                "plain ('--ref-format=reftable',) paired"]
+    rows = [f'{fmt} {group} {case}' for fmt in ('sha1', 'sha256') for group in ('branches', 'tags') for case in cases]
+    for fmt in ('sha1', 'sha256'):
+        rows.append(f'{fmt} twelve overlapping or invalid sets refused before listing')
+        rows.extend(f'{fmt} branches {case}' for case in cases + controls)
+        rows.extend(f'{fmt} tags {case}' for case in cases + controls)
+    return rows
 
 
 def guess_rows():
@@ -685,6 +741,8 @@ class Evidence(unittest.TestCase):
     def test_selection_and_export_logs_require_every_control_and_pair(self):
         for review, rows, counts in [(import_guess, guess_rows(), (80, 92)), (export_shared, shared_rows(), (18, 18)),
                                      (import_exact, exact_rows(), (46, 56)), (import_exact_set, exact_set_rows(), (30, 36)),
+                                     (import_exact_default, exact_default_rows(), (40, 50)),
+                                     (import_mixed, mixed_rows(), (52, 60)),
                                      (helper_push_options, push_option_rows(), (20, 22)),
                                      (export_options, push_option_rows(export=True), (16, 18))]:
             self.assertIn(f'{counts[0]} Git and {counts[1]} native pairs', review(rows))
@@ -692,6 +750,38 @@ class Evidence(unittest.TestCase):
                 for replacement in ([], [row, row], [row.replace('sha', 'other')]):
                     with self.subTest(row=row, i=i), self.assertRaises(AssertionError):
                         review(rows[:i] + replacement + rows[i+1:])
+
+    def test_exact_default_retries_cannot_switch_selection_or_backend(self):
+        rows = exact_default_rows()
+        for old, new in [('files [] private', "files ['--single-branch'] private"),
+                         ('--ref-format=files', '--ref-format=reftable'), ('unmapped', 'heads'),
+                         ('fifteen incomplete', 'fourteen incomplete')]:
+            with self.subTest(old=old), self.assertRaises(AssertionError):
+                import_exact_default([row.replace(old, new) for row in rows])
+
+    def test_mixed_mappings_need_refusals_and_peer_retries_in_their_own_group(self):
+        rows = mixed_rows()
+        for old, new in [('branches files private', 'tags files private'), ('direct', 'symbolic'),
+                         ('before listing', 'after listing'), ('tags nine failures', 'branches nine failures'),
+                         ('release/current', 'topic')]:
+            with self.subTest(old=old), self.assertRaises(AssertionError):
+                import_mixed([row.replace(old, new) for row in rows])
+        i = rows.index('sha1 branches nine failures without publication or replay')
+        moved = rows[:i] + rows[i+5:i+18] + rows[i:i+5] + rows[i+18:]
+        self.assertCountEqual(rows, moved)
+        with self.assertRaisesRegex(AssertionError, 'expected sha1 branches nine failures'):
+            import_mixed(moved)
+
+    def test_helper_diagnostic_identifies_first_missing_line_without_echoing_input(self):
+        rows = mixed_rows()
+        for changed in [rows[:52], rows[:52] + ['untrusted output'] + rows[53:]]:
+            with self.assertRaisesRegex(AssertionError, 'helper line 53 of 126: expected sha1 twelve') as failure:
+                import_mixed(changed)
+            self.assertNotIn('untrusted', str(failure.exception))
+        with self.assertRaisesRegex(AssertionError, 'unexpected helper output after line 126'):
+            import_mixed(rows + ['extra'])
+        with self.assertRaisesRegex(AssertionError, 'helper line 1 of 100: expected sha1 plain'):
+            import_exact_default([])
 
     def test_implicit_selection_distinguishes_full_and_single_and_deferred_publication(self):
         for old, new in [("mixed main b'refs/heads/alias'", "mixed main b'refs/heads/main'"),
@@ -1073,6 +1163,7 @@ class Evidence(unittest.TestCase):
                     'import-local-revision.txt': revision_rows(local=True), 'import-direct-head.txt': direct_rows(),
                     'import-unresolved-head.txt': unresolved_rows(), 'import-guess.txt': guess_rows(),
                     'import-exact.txt': exact_rows(), 'import-exact-set.txt': exact_set_rows(),
+                    'import-exact-default.txt': exact_default_rows(), 'import-mixed.txt': mixed_rows(),
                     'export-shared.txt': shared_rows(), 'helper-push-options.txt': push_option_rows(),
                     'export-options.txt': push_option_rows(export=True)}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
@@ -1082,13 +1173,25 @@ class Evidence(unittest.TestCase):
             with patch.object(Path, 'read_text', return_value=''):
                 audit(root)
                 audit(root/'results.zip')
+                with zipfile.ZipFile(root/'incomplete.zip', 'w') as archive:
+                    for name, rows in data.items():
+                        if name == 'import-exact-default.txt':
+                            rows = rows[:40] + rows[41:]
+                        if name == 'import-mixed.txt':
+                            rows = rows[:52] + ['unexpected output'] + rows[53:]
+                        archive.writestr(name, '\n'.join(rows))
+                with self.assertRaises(AssertionError) as failure:
+                    audit(root/'incomplete.zip')
+                self.assertIn('import-exact-default.txt: helper line 41 of 100', str(failure.exception))
+                self.assertIn('import-mixed.txt: helper line 53 of 126', str(failure.exception))
+                self.assertNotIn('unexpected output', str(failure.exception))
             for name in ('import-format.txt', 'helper-export.txt', 'helper-options.txt', 'helper-ref-bytes.txt',
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
                          'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt',
                          'import-unknown.txt', 'import-revision.txt', 'import-local-revision.txt', 'import-direct-head.txt',
                          'import-unresolved-head.txt', 'import-guess.txt', 'import-exact.txt', 'import-exact-set.txt',
-                         'export-shared.txt',
+                         'import-exact-default.txt', 'import-mixed.txt', 'export-shared.txt',
                          'helper-push-options.txt', 'export-options.txt'):
                 (root/name).unlink()
                 with self.assertRaisesRegex(AssertionError, name + ':'):
