@@ -9211,6 +9211,61 @@ def module_recursive_groups(r, moving, blocked, init=False):
         r.setup(*leaf, 'fsck', '--strict')
 
 
+def module_force_batch(r, mode):
+    seed(r)
+    module_source(r)
+    source = ('-C', '../child')
+    permit = ('-c', 'protocol.file.allow=always')
+    r.write('../child/one', b'original')
+    if mode == 'reshape':
+        r.write('../child/deep', b'file')
+        r.write('../child/flat/old', b'child')
+    r.write('../child/.gitmodules', b'# original\n')
+    (r.base/'child/link').symlink_to('one')
+    r.setup(*source, 'add', '.')
+    r.setup(*source, 'commit', '-qm', 'base')
+    names = ('first', 'second')
+    if mode == 'fetch':
+        for name in names:
+            r.setup(*permit, 'submodule', 'add', '../child', name)
+    r.write('../child/one', b'incoming')
+    if mode == 'reshape':
+        r.setup(*source, 'rm', '-q', 'deep', 'flat/old')
+        r.write('../child/flat', b'file')
+    r.write('../child/deep/new', b'new')
+    r.setup(*source, 'add', '.')
+    r.setup(*source, 'commit', '-qm', 'incoming')
+    target = r.setup(*source, 'rev-parse', 'HEAD')
+    for name in names:
+        child = ('-C', name)
+        if mode != 'fetch':
+            r.setup(*permit, 'submodule', 'add', '../child', name)
+            if name == 'second':
+                r.setup(*child, 'switch', '-q', '--detach', 'HEAD^')
+        r.write(name + '/one', b'dirty')
+        r.write(name + '/.gitmodules', b'# dirty\n')
+        r.write(name + '/added', b'staged')
+        r.setup(*child, 'add', 'one', 'added')
+        r.write(name + '/other', b'keep')
+        (r.root/name/'link').unlink()
+        (r.root/name/'link').symlink_to('other')
+    if mode == 'helper':
+        yield step('submodule--helper', 'update', '--force', '--super-prefix=prefix//')
+    else:
+        flags = {'local': (), 'reshape': (), 'cached': ('--remote', '--no-fetch'), 'fetch': ('--remote',)}[mode]
+        yield step(*permit, 'submodule', 'update', '--force', *flags)
+    for name in names:
+        root = r.root/name
+        assert r.setup('-C', name, 'rev-parse', 'HEAD') == target
+        assert (root/'one').read_bytes() == b'incoming' and (root/'deep/new').read_bytes() == b'new'
+        if mode == 'reshape':
+            assert (root/'flat').read_bytes() == b'file'
+        assert (root/'.gitmodules').read_bytes() == b'# original\n'
+        assert str((root/'link').readlink()) == 'one' and (root/'other').read_bytes() == b'keep'
+        assert not (root/'added').exists() and not r.setup('-C', name, 'diff', '--cached', '--name-only')
+        r.setup('-C', name, 'fsck', '--strict')
+
+
 def module_recursive_force(r, mode):
     registered_child(r)
     r.write('note', b'original')
@@ -10856,6 +10911,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
          'submodule.recursive-ancestors': module_recursive_ancestors,
+         **{'submodule.force-batch-' + mode: lambda r, m=mode: module_force_batch(r, m)
+            for mode in ('local', 'helper', 'cached', 'fetch', 'reshape')},
          **{'submodule.recursive-force-' + mode: lambda r, m=mode: module_recursive_force(r, m)
             for mode in ('current', 'moving', 'leaf', 'staged', 'helper')},
          **{'submodule.recursive-force-fetch-' + mode: lambda r, m=mode: module_recursive_fetch(r, m, True)

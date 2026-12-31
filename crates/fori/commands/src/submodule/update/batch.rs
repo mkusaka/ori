@@ -2,7 +2,9 @@
 //! downloads private until the entire group's checkouts have been inspected.
 use super::{Context, Destination, Error, HashKind, Id, Move, PreparedUpdate, Result, prepare_update, switch};
 use crate::{prune_packed::Stamp, revision, submodule::children};
+use fori_core::RepoPath;
 use fori_repo::Repository;
+use fori_work::{FileStat, checkout::Worktree};
 use std::{ffi::OsString, io, path::Path};
 
 // Force applies to the inspected index, not a peer's new staging while
@@ -11,10 +13,13 @@ pub(super) struct Checkout<H: HashKind> {
     name: Vec<u8>,
     tracking: Option<(Vec<u8>, fori_refs::Resolved<H>)>,
     discard: Vec<(Vec<u8>, Option<Stamp>)>,
+    flat: Vec<(Vec<u8>, Option<FileStat>)>,
     index: Option<Stamp>,
     alternates: Option<Stamp>,
     pub(super) location: children::Location,
 }
+
+const DISCARD_LIMIT: usize = 65_536;
 
 // Populated children can already have a symlink to an alternates file.
 // Watch the file the object reader follows without imposing clone policy here.
@@ -34,14 +39,50 @@ impl<H: HashKind> Checkout<H> {
             name,
             tracking: None,
             discard: Vec::new(),
+            flat: Vec::new(),
             index: Stamp::get(&layout.index_file)?,
             alternates: alternates(&layout.objects_dir)?,
             location: children::Location::capture(repo)?,
         })
     }
 
+    // Ordinary forced checkouts can displace symlinks, parent files and whole
+    // directories. Use the checkout engine's no-follow view of those paths.
+    fn watch_flat(&mut self, work: &Worktree, path: &[u8], mode: u32, fetched: bool) -> Result<()> {
+        let name = RepoPath::new(path)?;
+        let (name, stat) = match work.stat(name) {
+            Ok(stat) => (name, stat),
+            Err(e) => {
+                let blocker = work.blocker(name)?.ok_or(e)?;
+                (blocker, work.stat(blocker)?)
+            }
+        };
+        let directory = stat.is_some_and(|s| s.mode & 0o170000 == 0o040000);
+        // A gitlink keeps a directory, but checkout can remove a file at its path.
+        if fetched && stat.is_some() && !(directory && mode == 0o160000) {
+            return Err(Error::unsupported("untracked file at fetched submodule destination"));
+        }
+        if self.flat.len() >= DISCARD_LIMIT {
+            return Err(Error::unsupported("large forced submodule checkout"));
+        }
+        self.flat.push((name.as_bytes().to_vec(), stat));
+        if directory
+            && mode != 0o160000
+            && !work.inspect_entries(name, |child, stat| {
+                if self.flat.len() >= DISCARD_LIMIT || RepoPath::new(child).is_err() {
+                    return false;
+                }
+                self.flat.push((child.to_owned(), Some(stat)));
+                true
+            })?
+        {
+            return Err(Error::unsupported("unsafe or large forced submodule obstruction"));
+        }
+        Ok(())
+    }
+
     fn watch(&mut self, root: &Path, path: &[u8], require_absent: bool) -> Result<()> {
-        if self.discard.len() >= 65_536 {
+        if self.discard.len() >= DISCARD_LIMIT {
             return Err(Error::unsupported("large recursive forced checkout"));
         }
         let (file, _) = super::mapping::status_path(root, path)?;
@@ -54,11 +95,16 @@ impl<H: HashKind> Checkout<H> {
     }
 
     // Capture indexed files before any sibling starts a private fetch.
-    fn inspect_index(&mut self, repo: &Repository) -> Result<crate::stage::Snapshot<H>> {
+    fn inspect_index(&mut self, repo: &Repository, recursive: bool) -> Result<crate::stage::Snapshot<H>> {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         let image = crate::stage::Snapshot::<H>::read(&repo.layout.index_file)?;
+        let flat = (!recursive).then(|| Worktree::open(root, &repo.config)).transpose()?;
         for slot in image.index.slots() {
             let entry = image.index.entry(slot)?;
+            if let Some(work) = &flat {
+                self.watch_flat(work, entry.path, entry.mode, false)?;
+                continue;
+            }
             if entry.stage != 0 || entry.flags != fori_index::Flags::default() {
                 return Err(Error::unsupported("special recursive forced index entry"));
             }
@@ -83,22 +129,34 @@ impl<H: HashKind> Checkout<H> {
         Ok(image)
     }
 
-    pub(super) fn inspect_discard(&mut self, ctx: &Context<'_>, target: Id<H>) -> Result<()> {
-        let image = self.inspect_index(&ctx.repo)?;
-        self.inspect_target(ctx.root()?, &ctx.objects::<H>()?, target, &image.index, false)
+    pub(super) fn inspect_discard(&mut self, ctx: &Context<'_>, target: Id<H>, recursive: bool) -> Result<()> {
+        let image = self.inspect_index(&ctx.repo, recursive)?;
+        self.inspect_target(ctx, &ctx.objects::<H>()?, target, &image.index, false, recursive)
     }
 
     fn inspect_target(
         &mut self,
-        root: &Path,
+        ctx: &Context<'_>,
         objects: &fori_odb::ObjectStore<H>,
         target: Id<H>,
         index: &fori_index::Image<H>,
         fetched: bool,
+        recursive: bool,
     ) -> Result<()> {
+        let root = ctx.root()?;
+        let flat = (!recursive).then(|| Worktree::open(root, &ctx.repo.config)).transpose()?;
         let tree = revision::tree(objects, target, &mut Vec::new())?;
         fori_diff::staged(&crate::stage::Store(objects), Some(tree), index, fori_diff::Intent::Show, |change| {
             let link = |item: fori_diff::Item<H>| item.mode == 0o160000;
+            if let Some(work) = &flat {
+                if !change.unmerged
+                    && let Some(item) = change.before
+                    && (change.after.is_none() || change.after.is_some_and(link) && !link(item))
+                {
+                    self.watch_flat(work, change.path, item.mode, fetched)?;
+                }
+                return Ok(());
+            }
             if change.before.is_some_and(link) != change.after.is_some_and(link) {
                 return Err(Error::unsupported("changing recursive forced gitlink layout"));
             }
@@ -193,6 +251,14 @@ impl<H: HashKind> Checkout<H> {
         {
             return Err(Error::invalid("submodule configuration changed during update"));
         }
+        if !self.flat.is_empty() {
+            let work = Worktree::open(root, &current.config)?;
+            for (path, expected) in &self.flat {
+                if work.stat(RepoPath::new(path)?)? != *expected {
+                    return Err(Error::invalid("submodule file changed before forced checkout"));
+                }
+            }
+        }
         for (path, expected) in &self.discard {
             let (file, _) = super::mapping::status_path(root, path)?;
             if Stamp::get(&file)? != *expected {
@@ -249,9 +315,9 @@ impl<H: HashKind> Move<H> {
                 if opts.recursive && super::recursive::has_links(&objects, id, &mut Vec::new())? {
                     return Err(Error::unsupported("recursive fetch would introduce nested gitlinks"));
                 }
-                if opts.recursive && force {
+                if force {
                     let image = crate::stage::Snapshot::<H>::read(&child.repo.layout.index_file)?;
-                    checkout.inspect_target(child.root()?, &objects, id, &image.index, true)?;
+                    checkout.inspect_target(&child, &objects, id, &image.index, true, opts.recursive)?;
                 }
                 switch::check_submodule_update(&child, &objects, before, id, force)?;
                 child.repo.layout.alternates.pop();
@@ -303,10 +369,23 @@ pub(super) fn prepare<H: HashKind>(
         }
     }
     let mut forced_fetch = false;
-    if opts.recursive && opts.force {
+    if opts.force {
+        // A lone local switch already checks its preimages. Pin every waiting
+        // sibling before the first transport, probe or checkout can run hooks.
+        if !opts.recursive && count > 1 {
+            let mut sink = io::sink();
+            for mut item in std::mem::take(&mut changes) {
+                if let Destination::Local(id) = item.target {
+                    let child = children::context(item.repo, item.dir.clone(), &ctx.overrides, &mut sink);
+                    item.checkout.inspect_discard(&child, id, false)?;
+                    item.repo = child.repo;
+                }
+                changes.push(item);
+            }
+        }
         for item in changes.iter_mut().chain(descendants.values_mut().flat_map(|tree| &mut tree.populated)) {
             if matches!(item.target, Destination::Fetch(_)) {
-                item.checkout.inspect_index(&item.repo)?;
+                item.checkout.inspect_index(&item.repo, opts.recursive)?;
                 forced_fetch = true;
             }
         }

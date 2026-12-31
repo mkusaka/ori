@@ -1040,7 +1040,7 @@ impl<H: HashKind> Plan<H> {
                 {
                     let before = head.ok_or_else(|| Error::unsupported("recursive update on unborn branch"))?;
                     if self.opts.force {
-                        checkout.inspect_discard(&child, *to)?;
+                        checkout.inspect_discard(&child, *to, true)?;
                     }
                     let Some(nested) = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd, depth, 0)? else {
                         checkout_failure(*to, &display)?;

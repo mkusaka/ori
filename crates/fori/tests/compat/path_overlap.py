@@ -3470,7 +3470,113 @@ def populated_peers(base, trace, table):
             populated_peer(base, trace, table, seed, mode, case)
 
 
+def forced_local_peer(base, trace, table, seed, mode, case):
+    r = Repo(base/mode/case, FORI, trace, table, seed=seed)
+    root = r.root/'second'
+    admin = r.dot/'modules/second'
+    payload, incoming = root/'one', root/'two'
+    added = root/'added'
+    command = 'submodule update --force'
+    if mode == 'current':
+        r.git('-C second switch -q --detach origin/main')
+    elif mode == 'cached':
+        command += ' --remote --no-fetch'
+    elif mode == 'helper':
+        command = 'submodule--helper update --force'
+    elif mode == 'single':
+        command += ' second'
+    old = r.git('-C second rev-parse HEAD')
+    if case == 'gitlink':
+        r.git('-C second update-index --add --cacheinfo 160000,' + r.b + ',two')
+        r.git('-C second commit -qm nested')
+        r.git('add second')
+        r.git('-C second switch -q --detach HEAD^')
+    target = r.git('rev-parse :second')
+    payload.write_bytes(b'inspected')
+    added.write_bytes(b'addition')
+    r.git('-C second add added')
+    if case == 'absent':
+        payload.unlink()
+    if case == 'existing':
+        incoming.write_bytes(b'inspected obstruction')
+    if case in ('directory', 'new-child'):
+        incoming.mkdir()
+        (incoming/'inside').write_bytes(b'inspected')
+    if case == 'symlink':
+        payload.unlink()
+        payload.symlink_to('added')
+    saved = []
+
+    def state():
+        paths = (admin/'index', payload, incoming, added)
+        if incoming.is_dir():
+            paths += (incoming/'inside', incoming/'new')
+        return ([(p.lstat().st_ino, p.read_bytes()) if p.is_file() else None for p in paths],
+                r.git('-C second rev-parse HEAD'))
+
+    def change():
+        if case == 'replace':
+            shutil.copyfile(payload, base/'replacement')
+            (base/'replacement').replace(payload)
+        elif case in ('appeared', 'existing', 'gitlink'):
+            incoming.write_bytes(b'peer destination')
+        elif case in ('directory', 'new-child'):
+            (incoming/('inside' if case == 'directory' else 'new')).write_bytes(b'peer')
+        elif case == 'symlink':
+            payload.unlink()
+            payload.symlink_to('index-target')
+        elif case == 'deleted':
+            payload.unlink()
+        elif case == 'added':
+            added.write_bytes(b'peer addition')
+        elif case == 'unrelated':
+            (root/'other').write_bytes(b'keep')
+        elif case != 'clean':
+            payload.write_bytes(b'peer')
+        saved.append(state())
+
+    ok = case in ('clean', 'unrelated')
+    lock = 'modules/' + ('second' if mode == 'single' or case == 'locked' else 'first') + '/index.lock'
+    result = r.overlap(command, 'after-create ' + lock, '-C second rev-parse HEAD', receipt=change,
+                       held=[lock], pause_candidate=True, success=(ok, True))
+    check(len(saved) == 1, (mode, case, result, r.errors))
+    if ok:
+        check(state()[1] == target and payload.read_bytes() == b'one\n' and incoming.read_bytes() == b'two\n', mode)
+        check(not added.exists(), (mode, case, 'staged addition survived force'))
+        if case == 'unrelated':
+            check((root/'other').read_bytes() == b'keep', mode)
+    else:
+        check(saved == [state()] and saved[0][1] == old, (mode, case, 'discarded peer', result))
+        if case == 'symlink':
+            check(str(payload.readlink()) == 'index-target', case)
+    if mode != 'single':
+        check(r.git('-C first rev-parse HEAD') == r.git('rev-parse :first'), (mode, case, 'first checkout incomplete'))
+    check(result == (0 if ok else 128, 0) and not r.errors, (mode, case, result, r.errors))
+    check(not list(r.dot.rglob('*.lock')) and b'not supported by fori yet' not in r.gated_stderr, (mode, case))
+    r.git('fsck --strict')
+    r.git('-C second fsck --strict')
+
+
+def forced_local_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    seed.git('clone -q . ../origin')
+    for name in ('first', 'second'):
+        seed.git('-c protocol.file.allow=always submodule add -q ../origin ' + name)
+        seed.git('-C ' + name + ' switch -q --detach HEAD^')
+    seed.git('commit -qm register')
+    for mode in ('local', 'cached', 'helper', 'single', 'current'):
+        cases = ['modified', 'locked', 'added', 'clean', 'unrelated']
+        if mode == 'local':
+            cases += ['deleted', 'absent', 'replace', 'existing', 'directory', 'new-child', 'symlink', 'gitlink']
+        if mode != 'current':
+            cases.append('appeared')
+        for case in cases:
+            forced_local_peer(base, trace, table, seed, mode, case)
+
+
 def local_siblings(base, trace, table):
+    forced_local_peers(base/'forced', trace, table)
     backend = 'reftable' if table else 'files'
     cases = ('stage', 'attach', 'config', 'index', 'manifest', 'policy', 'unchanged')
     for case in cases:
@@ -3529,14 +3635,15 @@ def local_siblings(base, trace, table):
     print('PASS local submodule siblings preserved peer and parent changes', backend, len(cases))
 
 
-def forced_fetch_peer(base, trace, table, seed, tip, case):
+def forced_fetch_peer(base, trace, table, seed, tip, case, *, recursive=True):
     r = Repo(base/case, FORI, trace, table, seed=seed)
     middle = '-C middle '
     leaf = '-C middle/deep/sub '
     r.git(middle + 'update-index --cacheinfo 160000,' + tip + ',deep/sub')
     r.git(middle + 'commit -qm pin')
     r.git('add middle')
-    r.git(middle + 'switch -q --detach HEAD^')
+    if recursive:
+        r.git(middle + 'switch -q --detach HEAD^')
     admin = r.dot/'modules/parent'
     child = admin/'modules/child'
     root = r.root/'middle/deep/sub'
@@ -3545,6 +3652,8 @@ def forced_fetch_peer(base, trace, table, seed, tip, case):
     added.write_bytes(b'addition')
     r.git(leaf + 'add one added')
     command = '-c protocol.file.allow=always submodule update --recursive --force'
+    if not recursive:
+        command = middle + '-c protocol.file.allow=always submodule update --force'
 
     def state():
         files = (child/'index', payload, added, incoming, admin/'index')
@@ -3611,6 +3720,7 @@ def forced_fetch_peer(base, trace, table, seed, tip, case):
 
 def recursive_fetch_peers(base, trace, table):
     forced_fetch_siblings(base/'siblings', trace, table)
+    forced_fetch_siblings(base/'flat-siblings', trace, table, recursive=False)
     seed = Repo(base/'seed', FORI, trace, table)
     backend = 'reftable' if table else 'files'
     seed.env['GIT_DEFAULT_REF_FORMAT'] = backend
@@ -3638,6 +3748,8 @@ def recursive_fetch_peers(base, trace, table):
     seed.git('-C ../source switch -q main')
     for case in ('collision', 'private', 'appeared', 'early', 'object', 'published', 'locked', 'added', 'clean', 'unrelated'):
         forced_fetch_peer(base/'forced', trace, table, seed, tip, case)
+        if case != 'early':
+            forced_fetch_peer(base/'flat', trace, table, seed, tip, case, recursive=False)
     refusals = ('no-fetch', 'staged-link', 'existing-link', 'incoming-link', 'dirty')
     for case in (*refusals, 'prepared', 'stage', 'pin', 'manifest', 'checkout', 'unrelated', 'clean'):
         r = Repo(base/case, FORI, trace, table, seed=seed)
@@ -3790,7 +3902,7 @@ def fetched_checkout(base, trace, table):
     print('PASS fetched submodule preserved peer checkout', backend, len(peers))
 
 
-def forced_fetch_siblings(base, trace, table):
+def forced_fetch_siblings(base, trace, table, *, recursive=True):
     r = Repo(base, FORI, trace, table)
     r.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
     r.git('clone -q . ../origin')
@@ -3807,6 +3919,8 @@ def forced_fetch_siblings(base, trace, table):
         (r.root/'second/one').write_bytes(b'peer')
 
     update = '-c protocol.file.allow=always submodule update --recursive --remote --force'
+    if not recursive:
+        update = '-c protocol.file.allow=always submodule update --remote --force'
     result = r.overlap(update, 'after-link .pack', '-C second rev-parse HEAD', receipt=edit,
                        pause_candidate=True, success=(False, True))
     check(result == (128, 0) and not r.errors, (result, r.errors))
