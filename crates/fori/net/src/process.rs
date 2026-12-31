@@ -93,6 +93,7 @@ pub struct Upload {
     pub input: Box<dyn io::Write + Send>,
     pub output: Box<dyn io::Read + Send>,
     child: Option<Running>,
+    flush_echo: bool,
 }
 impl Upload {
     pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
@@ -122,11 +123,11 @@ impl Upload {
             }
         };
         let output = child.0.stdout.take().ok_or_else(|| invalid("no child stdout"))?;
-        Ok(Self { input: Box::new(input), output: Box::new(output), child: Some(child) })
+        Ok(Self { input: Box::new(input), output: Box::new(output), child: Some(child), flush_echo: true })
     }
     // A legacy listing helper may echo the client's final flush before exiting.
     pub(crate) fn drain_flush(&mut self) -> io::Result<()> {
-        if self.child.is_some() {
+        if self.flush_echo {
             drop(std::mem::replace(&mut self.input, Box::new(io::sink())));
             io::copy(&mut io::Read::take(&mut self.output, 4), &mut io::sink())?;
         }
@@ -369,6 +370,35 @@ mod tests {
     }
 
     #[test]
+    fn commandless_push_needs_only_the_advertisement() -> io::Result<()> {
+        let mut advertisement = Vec::new();
+        Packet::Data(b"1111111111111111111111111111111111111111 refs/heads/main\0report-status\n")
+            .encode(&mut advertisement)?;
+        Packet::Flush.encode(&mut advertisement)?;
+        for flush_echo in [false, true] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            // Deliver the echo separately so read-ahead cannot mask a post-flush read.
+            let stream = Responses {
+                replies: vec![advertisement.clone(), b"0000".to_vec()].into_iter(),
+                current: io::Cursor::default(),
+                reads: reads.clone(),
+            };
+            let upload = Upload { input: Box::new(io::sink()), output: Box::new(stream), child: None, flush_echo };
+            let peer = Negotiated::start(upload)?;
+            let mut listed = Vec::new();
+            let session = peer.list::<Sha1>(|item| {
+                listed.push(item.name.to_vec());
+                Ok(())
+            })?;
+            assert_eq!(listed, [b"refs/heads/main"]);
+            assert_eq!(reads.load(Ordering::Relaxed), 1);
+            session.finish()?;
+            assert_eq!(reads.load(Ordering::Relaxed), 1 + usize::from(flush_echo));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stream_reads_each_small_response_once() -> io::Result<()> {
         let tip = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
         let mut discovery = Vec::new();
@@ -390,7 +420,7 @@ mod tests {
             current: io::Cursor::default(),
             reads: reads.clone(),
         };
-        let upload = Upload { input: Box::new(io::sink()), output: Box::new(stream), child: None };
+        let upload = Upload { input: Box::new(io::sink()), output: Box::new(stream), child: None, flush_echo: false };
         let peer = Negotiated::start(upload)?;
         let mut listed = Vec::new();
         let session = peer.list::<Sha1>(|item| {
@@ -604,6 +634,9 @@ impl Ssh {
         }
         let mut c = make(kind, false);
         c.arg(remote(service, path));
-        Upload::spawn(c)
+        let mut upload = Upload::spawn(c)?;
+        // A commandless receive-pack has no reply. Close both pipes before waiting, as Git does.
+        upload.flush_echo = !matches!(service, Service::Push(_));
+        Ok(upload)
     }
 }

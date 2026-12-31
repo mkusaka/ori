@@ -53,6 +53,7 @@ impl Upload {
                         input: Box::new(Socket(socket.clone())),
                         output: Box::new(Socket(socket)),
                         child: None,
+                        flush_echo: false,
                     });
                 }
                 Err(e) => errors.push_str(&format!("\n{addr}: {e}")),
