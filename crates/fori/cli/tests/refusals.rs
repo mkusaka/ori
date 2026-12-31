@@ -12,6 +12,18 @@ fn preflight_names_the_setting_without_printing_values_or_starting_tools() -> io
         (&["help", "-w", "status"], unsupported("help --web: help.htmlPath is not configured")),
         (&["help", "-m", "status"], unsupported("help --man, --info or help.format: manual viewer")),
         (
+            &["--exec-path=first:second", "-c", "alias.probe=!: >marker", "probe"],
+            unsupported("path separator in executable directory"),
+        ),
+        (
+            &["--exec-path=bin", "add", "file"],
+            "fatal: not supported by fori yet: exec-path override for builtin children\n".to_owned(),
+        ),
+        (
+            &["--exec-path=bin", "help", "--web", "status"],
+            "fatal: not supported by fori yet: exec-path override for web help\n".to_owned(),
+        ),
+        (
             &["-c", "man.viewer=probe", "-c", "man.probe.cmd=: >marker", "help", "status;private"],
             unsupported("unsafe help topic"),
         ),

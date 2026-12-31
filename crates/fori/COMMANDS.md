@@ -180,6 +180,12 @@ refusals, not instructions to invoke another Git client.
   date formats, pretty aliases, placeholders or revision flags are supported.
   Bloom statistics count the actual filters probed or computed by fori.
   The number of probes and recomputations can differ from Git.
+- `--exec-path=<dir>` selects the helper directory for command discovery,
+  dashed commands, shell aliases and manual help. Relative search paths use
+  the directory after `-C`, even if the child starts from the worktree root.
+  An empty override adds no directory to PATH. Child lookup refuses a
+  directory containing `:`. Web help and general builtin child overrides
+  remain unsupported.
 - `--list-cmds` combines command categories, installed and PATH helpers,
   aliases, `nohelpers` and `completion.commands` in selector order. Listing
   a command does not run it or grant permission to dispatch it. The installed

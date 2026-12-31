@@ -136,7 +136,7 @@ pub(super) fn documentation_dir(kind: &[u8]) -> Result<std::path::PathBuf> {
 }
 
 pub(super) fn executable_dir(override_path: Option<OsString>) -> Result<OsString> {
-    if let Some(path) = override_path.or_else(|| env::var_os("GIT_EXEC_PATH")).filter(|p| !p.is_empty()) {
+    if let Some(path) = override_path.or_else(|| env::var_os("GIT_EXEC_PATH").filter(|p| !p.is_empty())) {
         return Ok(path);
     }
     let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
@@ -147,6 +147,23 @@ pub(super) fn executable_dir(override_path: Option<OsString>) -> Result<OsString
     } else {
         dir.as_os_str().to_owned()
     })
+}
+
+// Git exports the original spelling but anchors the search path before repository setup.
+pub(super) fn helper_search(cmd: &mut std::process::Command, cwd: &Path, explicit: Option<&OsStr>) -> Result<()> {
+    let inherited = env::var_os("GIT_EXEC_PATH");
+    let Some(dir) = explicit.or_else(|| inherited.as_deref().filter(|p| !p.is_empty())) else { return Ok(()) };
+    let mut search = OsString::new();
+    if !dir.is_empty() {
+        search = cwd.join(dir).into_os_string();
+        if search.as_bytes().contains(&b':') {
+            return Err(Error::refused("path separator in executable directory"));
+        }
+        search.push(":");
+    }
+    search.push(env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()));
+    cmd.env("GIT_EXEC_PATH", dir).env("PATH", search);
+    Ok(())
 }
 
 pub(super) fn directory_error(path: &OsStr, error: &std::io::Error) -> Result<ExitStatus> {
@@ -593,13 +610,22 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             return Ok(ExitStatus::Success);
         }
     }
-    if exec_path.is_some() {
+    if exec_path.is_some() && name != b"help" {
         return Err(Error::unsupported("exec-path override for builtin children"));
     }
     let init = matches!(name, b"init" | b"init-db");
     if bare && !init && !bare_transfer {
         return Err(Error::unsupported("global bare repository override"));
     }
+    let select_pager = |config: &fori_repo::Config, args: &[OsString], base: &Path| {
+        let mut pager = crate::pager::select(config, name, args, pagination, base)?;
+        if name == b"help"
+            && let Some(command) = &mut pager
+        {
+            helper_search(command, &cwd, exec_path.as_deref())?;
+        }
+        Ok::<_, Error>(pager)
+    };
     let standalone = |run: crate::StandaloneDriver, out: &mut dyn Write| {
         let mut config = fori_repo::Config::standalone(&cwd, &overrides)?;
         config.pathspec_defaults = pathspec;
@@ -617,7 +643,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             words = &init_args;
         }
         let args = command_args(name, &config, words)?;
-        let pager = crate::pager::select(&config, name, &args, pagination, &cwd)?;
+        let pager = select_pager(&config, &args, &cwd)?;
         crate::pager::run(pager, out, |out| {
             let mut ctx = Standalone { config, cwd: cwd.clone(), overrides: overrides.clone(), out };
             if init
@@ -625,6 +651,9 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 && let Some(dir) = git_dir.as_deref()
             {
                 return crate::init::explicit(&mut ctx, &args, Some(Path::new(dir)), tree);
+            }
+            if name == b"help" && exec_path.is_some() {
+                return crate::help::standalone_with(&mut ctx, &args, exec_path.as_deref());
             }
             run(&mut ctx, &args)
         })
@@ -793,7 +822,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     repo.no_replace_objects = no_replace_objects;
     repo.config.pathspec_defaults = pathspec;
     let root = repo.layout.worktree.as_deref().filter(|root| cwd.starts_with(root)).unwrap_or(&cwd);
-    let pager = crate::pager::select(&repo.config, name, &args, pagination, root)?;
+    let pager = select_pager(&repo.config, &args, root)?;
     let paging = pager.is_some();
     crate::pager::run(pager, out, |out| {
         let mut ctx = Context {
@@ -807,6 +836,9 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             author_env: None,
             paging,
         };
+        if name == b"help" && exec_path.is_some() {
+            return crate::help::run_with(&mut ctx, &args, exec_path.as_deref());
+        }
         if let Some(source) = &diff_source {
             return crate::diff_tree::sourced_diff(&mut ctx, &args, source.as_bytes());
         }

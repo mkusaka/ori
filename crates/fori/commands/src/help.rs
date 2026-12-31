@@ -9,7 +9,13 @@ use crate::{Context, ExitStatus, Standalone, output_error};
 use catalog::{BUILTINS, DEVELOPER, GUIDES, INTERFACES, SECTIONS};
 use fori_core::{Error, Result};
 use fori_repo::Config;
-use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt, path::Path};
+use std::{
+    ffi::{OsStr, OsString},
+    io::Write,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    process::Command,
+};
 
 // Headings and group order from Git help.c and command-list.txt.
 const GROUPS: &[(&str, &str, &str)] = &[
@@ -249,17 +255,45 @@ pub(super) fn overview(out: &mut dyn Write) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.repo.config, &ctx.cwd, ctx.repo.layout.config_base(&ctx.cwd), ctx.out, args, &|cmd| {
-        ctx.repo.child_env(cmd);
-    })
+    run_with(ctx, args, None)
+}
+
+pub(super) fn run_with(ctx: &mut Context<'_>, args: &[OsString], exec: Option<&OsStr>) -> Result<ExitStatus> {
+    let env = Environment { cwd: &ctx.cwd, exec, prepare: &|cmd| ctx.repo.child_env(cmd) };
+    execute(&ctx.repo.config, ctx.repo.layout.config_base(&ctx.cwd), ctx.out, args, &env)
 }
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.config, &ctx.cwd, &ctx.cwd, ctx.out, args, &|cmd| {
-        fori_core::child::prepare_path(cmd);
-        if let Some(parameters) = fori_repo::child_parameters(&ctx.overrides) {
-            cmd.env("GIT_CONFIG_PARAMETERS", parameters);
-        }
-    })
+    standalone_with(ctx, args, None)
+}
+
+pub(super) fn standalone_with(ctx: &mut Standalone<'_>, args: &[OsString], exec: Option<&OsStr>) -> Result<ExitStatus> {
+    let env = Environment {
+        cwd: &ctx.cwd,
+        exec,
+        prepare: &|cmd| {
+            if let Some(parameters) = fori_repo::child_parameters(&ctx.overrides) {
+                cmd.env("GIT_CONFIG_PARAMETERS", parameters);
+            }
+        },
+    };
+    execute(&ctx.config, &ctx.cwd, ctx.out, args, &env)
+}
+
+struct Environment<'a> {
+    cwd: &'a Path,
+    exec: Option<&'a OsStr>,
+    prepare: &'a dyn Fn(&mut Command),
+}
+
+impl Environment<'_> {
+    fn directory(&self) -> Result<OsString> {
+        crate::options::executable_dir(self.exec.map(OsStr::to_owned))
+    }
+
+    fn child(&self, cmd: &mut Command) -> Result<()> {
+        (self.prepare)(cmd);
+        crate::options::helper_search(cmd, self.cwd, self.exec)
+    }
 }
 
 fn negatable() -> &'static [&'static [u8]] {
@@ -335,9 +369,9 @@ fn columns(config: &Config) -> Result<crate::column::Mode> {
     Ok(mode)
 }
 
-fn compact(config: &Config, cwd: &Path, out: &mut dyn Write) -> Result<ExitStatus> {
-    let exec = crate::options::executable_dir(None)?;
-    let commands = listing::commands(cwd, Path::new(&exec), true, &mut crate::bounded::Budget::new(64 << 20))?;
+fn compact(config: &Config, env: &Environment<'_>, out: &mut dyn Write) -> Result<ExitStatus> {
+    let exec = env.directory()?;
+    let commands = listing::commands(env.cwd, Path::new(&exec), true, &mut crate::bounded::Budget::new(64 << 20))?;
     writeln!(out, "{GLOBAL_USAGE}\n").map_err(output_error)?;
     let mode = columns(config)?;
     out.write_all(b"available git commands in '")
@@ -354,7 +388,14 @@ fn compact(config: &Config, cwd: &Path, out: &mut dyn Write) -> Result<ExitStatu
     overview(out)
 }
 
-fn verbose_list(config: &Config, cwd: &Path, out: &mut dyn Write, external: bool, aliases: bool) -> Result<()> {
+fn verbose_list(
+    config: &Config,
+    env: &Environment<'_>,
+    out: &mut dyn Write,
+    external: bool,
+    aliases: bool,
+) -> Result<()> {
+    let cwd = env.cwd;
     let longest = SECTIONS
         .iter()
         .flat_map(|(_, _, names)| names.split_ascii_whitespace())
@@ -368,7 +409,7 @@ fn verbose_list(config: &Config, cwd: &Path, out: &mut dyn Write, external: bool
     }
     let mut budget = crate::bounded::Budget::new(64 << 20);
     if external {
-        let exec = crate::options::executable_dir(None)?;
+        let exec = env.directory()?;
         let commands = listing::commands(cwd, Path::new(&exec), true, &mut budget)?;
         if !commands.others.is_empty() {
             writeln!(out, "\nExternal commands").map_err(output_error)?;
@@ -404,11 +445,10 @@ fn verbose_list(config: &Config, cwd: &Path, out: &mut dyn Write, external: bool
 
 fn execute(
     config: &Config,
-    cwd: &Path,
     base: &Path,
     out: &mut dyn Write,
     args: &[OsString],
-    child_env: &dyn Fn(&mut std::process::Command),
+    env: &Environment<'_>,
 ) -> Result<ExitStatus> {
     if let [arg] = args
         && matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")
@@ -528,8 +568,8 @@ fn execute(
             return usage_error(b"help");
         }
         match kind {
-            b"all" if !verbose => return compact(config, cwd, out),
-            b"all" => verbose_list(config, cwd, out, external, aliases)?,
+            b"all" if !verbose => return compact(config, env, out),
+            b"all" => verbose_list(config, env, out, external, aliases)?,
             b"guides" | b"user-interfaces" | b"developer-interfaces" => {
                 let (heading, topics) = match kind {
                     b"guides" => ("The Git concept guides are", GUIDES),
@@ -550,7 +590,7 @@ fn execute(
             b"config-for-completion" => completions(out, false)?,
             b"config-sections-for-completion" => completions(out, true)?,
             b"aliases-for-completion" => {
-                for (name, value) in listing::aliases(config, cwd, |name, value| (name, value))? {
+                for (name, value) in listing::aliases(config, env.cwd, |name, value| (name, value))? {
                     for bytes in [name, b"\n", value, b"\0"] {
                         out.write_all(bytes).map_err(output_error)?;
                     }
@@ -561,5 +601,5 @@ fn execute(
         return Ok(ExitStatus::Success);
     }
     let Some(topic) = topic else { return overview(out) };
-    topic::show(config, base, out, topic, exclude, format, child_env)
+    topic::show(config, base, out, topic, exclude, format, env)
 }

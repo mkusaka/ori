@@ -49,17 +49,17 @@ pub(super) fn show(
     topic: &[u8],
     exclude_guides: bool,
     format: Option<&[u8]>,
-    child_env: &dyn Fn(&mut std::process::Command),
+    env: &super::Environment<'_>,
 ) -> Result<ExitStatus> {
     let viewers = validate(config, cwd)?;
-    let manual = |name: &[u8], command| manual(config, cwd, name, command, format, &viewers, child_env);
+    let manual = |name: &[u8], command| manual(config, cwd, name, command, format, &viewers, env);
     // Some commands installed as dashed scripts by Git are built into this client.
     let registered = |word: &[u8]| crate::COMMANDS.iter().any(|(key, _)| *key == word);
     if registered(topic) || BUILTINS.split_ascii_whitespace().any(|name| name.as_bytes() == topic) {
         return manual(topic, true);
     }
-    let exec = crate::options::executable_dir(None)?;
-    let commands = listing::commands(cwd, Path::new(&exec), true, &mut crate::bounded::Budget::new(64 << 20))?;
+    let exec = env.directory()?;
+    let commands = listing::topic_commands(cwd, env.cwd, Path::new(&exec))?;
     let known = |word: &[u8]| commands.main.contains(word) || commands.others.contains(word);
     if known(topic) {
         return manual(topic, true);
@@ -91,7 +91,7 @@ fn manual(
     command: bool,
     format: Option<&[u8]>,
     viewers: &man::Viewers<'_>,
-    child_env: &dyn Fn(&mut std::process::Command),
+    env: &super::Environment<'_>,
 ) -> Result<ExitStatus> {
     // Topic bytes become part of a local path or a URL, not a free-form browser argument.
     if name.iter().any(|&b| b.is_ascii() && !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'_' | b'.')) {
@@ -105,6 +105,7 @@ fn manual(
         b"git"
     };
     match format.or_else(|| config.get("help.format")).unwrap_or(b"man") {
+        b"web" | b"html" if env.exec.is_some() => Err(Error::unsupported("exec-path override for web help")),
         b"web" | b"html" => {
             let root = config
                 .get("help.htmlpath")
@@ -120,7 +121,7 @@ fn manual(
                 .ok_or_else(|| Error::refused("help --web: set help.browser or web.browser"))?;
             crate::web_browse::launch(config, cwd, browser, &[path.to_owned()])
         }
-        b"man" => viewers.show(cwd, &[prefix, name].concat(), child_env),
+        b"man" => viewers.show(cwd, &[prefix, name].concat(), env),
         _ => Err(Error::refused("help --man, --info or help.format: manual viewer")),
     }
 }

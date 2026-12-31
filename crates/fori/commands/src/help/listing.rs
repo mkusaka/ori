@@ -82,7 +82,9 @@ pub(crate) struct Commands {
 
 pub(crate) fn commands(base: &Path, exec: &Path, needs_path: bool, budget: &mut Budget) -> Result<Commands> {
     let mut main = BUILTINS.split_ascii_whitespace().map(|s| s.as_bytes().to_vec()).collect();
-    scan(&base.join(exec), &mut main, budget)?;
+    if !exec.as_os_str().is_empty() {
+        scan(&base.join(exec), &mut main, budget)?;
+    }
     let mut others = BTreeSet::new();
     if needs_path && let Some(path) = env::var_os("PATH") {
         for dir in env::split_paths(&path).filter(|p| !p.as_os_str().is_empty() && p != exec) {
@@ -91,6 +93,16 @@ pub(crate) fn commands(base: &Path, exec: &Path, needs_path: bool, budget: &mut 
         others.retain(|name| !main.contains(name));
     }
     Ok(Commands { main, others })
+}
+
+// Topic lookup happens after setup, when PATH already contains the original absolute exec directory.
+pub(super) fn topic_commands(base: &Path, cwd: &Path, exec: &Path) -> Result<Commands> {
+    let mut budget = Budget::new(64 << 20);
+    let mut names = commands(base, exec, true, &mut budget)?;
+    if cwd != base && exec.is_relative() && !exec.as_os_str().is_empty() {
+        scan(&cwd.join(exec), &mut names.others, &mut budget)?;
+    }
+    Ok(names)
 }
 
 pub(crate) fn run(

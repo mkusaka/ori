@@ -177,21 +177,14 @@ pub(super) struct Helpers<'a> {
     pub no_replace_objects: bool,
     pub no_optional_locks: bool,
 }
-fn helper_path(cmd: &mut Command, env: Helpers<'_>) {
+fn helper_path(cmd: &mut Command, cwd: &Path, env: Helpers<'_>) -> Result<()> {
     if env.no_optional_locks {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
     if env.no_replace_objects {
         cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
     }
-    if let Some(dir) = env.exec {
-        let mut search = dir.to_owned();
-        search.push(":");
-        search.push(std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()));
-        cmd.env("GIT_EXEC_PATH", dir).env("PATH", search);
-    } else {
-        child::prepare_path(cmd);
-    }
+    crate::options::helper_search(cmd, cwd, env.exec)
 }
 
 pub(super) fn resolve(
@@ -212,7 +205,7 @@ pub(super) fn resolve(
         let mut dashed = OsString::from("git-");
         dashed.push(name);
         let mut cmd = Command::new(dashed);
-        helper_path(&mut cmd, exec);
+        helper_path(&mut cmd, cwd, exec)?;
         inherit_config(&mut cmd, options.overrides);
         if let Some(dir) = options.git_dir {
             cmd.env("GIT_DIR", dir);
@@ -305,7 +298,7 @@ fn resolve_config(
         if repo.is_none() {
             inherit_config(&mut cmd, options.overrides);
         }
-        helper_path(&mut cmd, exec);
+        helper_path(&mut cmd, cwd, exec)?;
         crate::trace::alias(name, cmd.get_args().skip(2), true);
         return run(&mut cmd, "shell_alias")?.map(Some).ok_or_else(|| Error::invalid("cannot run shell alias"));
     }

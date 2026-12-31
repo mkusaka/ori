@@ -50,7 +50,7 @@ impl<'a> Viewers<'a> {
         Ok(())
     }
 
-    pub(super) fn show(&self, cwd: &Path, page: &[u8], child_env: &dyn Fn(&mut Command)) -> Result<ExitStatus> {
+    pub(super) fn show(&self, cwd: &Path, page: &[u8], env: &super::Environment<'_>) -> Result<ExitStatus> {
         let fallback = std::env::var_os("GIT_MAN_VIEWER");
         let mut path = crate::options::documentation_dir(b"--man-path")?.into_os_string();
         path.push(":");
@@ -85,7 +85,7 @@ impl<'a> Viewers<'a> {
                 cmd.arg("-c").arg(script);
                 cmd
             };
-            child_env(&mut command);
+            env.child(&mut command)?;
             command.current_dir(cwd).env("MANPATH", &path);
             // A viewer replaces Git. Do not trace its configured script or retry after it starts.
             let mut process = match command.spawn() {
