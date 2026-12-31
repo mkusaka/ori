@@ -887,6 +887,60 @@ def split_patch_mode(command, down, case):
     return scenario
 
 
+def converted_mode(route, conversion, case):
+    def scenario(r):
+        r.setup('config', 'core.filemode', 'true')
+        rule = {'crlf': 'text eol=crlf', 'lf': 'text eol=lf', 'wide': 'working-tree-encoding=UTF-16LE',
+                'latin': 'working-tree-encoding=ISO-8859-1', 'ident': 'ident'}[conversion]
+        binary = case == 'binary'
+        r.write('.git/info/attributes', f'a {rule}{" -diff" if binary else ""}\n'.encode())
+
+        def canonical(label):
+            return (label + ' café $Id$\n').encode()
+
+        def display(label):
+            data = canonical(label)
+            if conversion == 'ident':
+                oid = r.setup('hash-object', '--stdin', data=data).strip()
+                return data.replace(b'$Id$', b'$Id: ' + oid + b' $')
+            if conversion == 'crlf':
+                return data.replace(b'\n', b'\r\n')
+            return data.decode().encode({'wide': 'utf-16le', 'latin': 'latin1'}.get(conversion, 'utf8'))
+
+        path = r.write('a', display('base'))
+        sibling = r.write('two', b'original\n')
+        for p in (path, sibling):
+            os.utime(p, (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'prior')
+        path.chmod(0o755)
+        if case != 'mode':
+            path.write_bytes(display('edit'))
+        sibling.write_bytes(b'unsaved\n')
+        for p in (path, sibling):
+            os.utime(p, (1577880010,) * 2)
+        both = route in ('both', 'apply')
+        if both:
+            r.setup('add', '.')
+        if case == 'fallback':
+            path.write_bytes(display('pending'))
+            os.utime(path, (1577880020,) * 2)
+        answers = {'keep': b'y\nn\ny\n', 'text': b'n\ny\ny\n'}.get(case, b'y\n' * 4)
+        with path.open('rb') as original, sibling.open('rb'):
+            yield step('-c', 'core.abbrev=no', *PATCH_MODES[route], '--', 'a', 'two', data=answers)
+            assert not os.path.samestat(os.fstat(original.fileno()), path.stat())
+            assert path.read_bytes() == display('edit' if case == 'keep' else 'base')
+            assert bool(path.stat().st_mode & 0o100) == (case == 'text')
+            expected_mode = b'100755 ' if both and case in ('text', 'fallback') else b'100644 '
+            assert r.setup('ls-files', '-s', 'a').startswith(expected_mode)
+            assert r.setup('show', ':a') == canonical('edit' if both and case in ('keep', 'fallback') else 'base')
+            assert sibling.read_bytes() == r.setup('show', ':two') == b'original\n'
+            assert not (r.root/'.git/index.lock').exists()
+            yield step('status', '--porcelain=v2', '-z')
+    return scenario
+
+
 def converted_binary(command, conversion, case):
     def scenario(r):
         rule = {'crlf': 'text eol=crlf', 'ident': 'ident', 'wide': 'working-tree-encoding=UTF-16LE',
@@ -10053,6 +10107,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{args[0]}.patch-mode-{route}-{case}': patch_mode(route, case)
             for route, args in PATCH_MODES.items()
             for case in ('up', 'down', 'binary', 'empty', 'reject', 'mode', 'text', 'all', 'skip', 'filter')},
+         **{f'{PATCH_MODES[route][0]}.patch-converted-mode-{route}-{conversion}-{case}': converted_mode(route, conversion, case)
+            for route in ('work', 'apply') for conversion in ('crlf', 'lf', 'wide', 'latin', 'ident')
+            for case in ('mode', 'mixed', 'binary', 'keep', 'text', 'fallback')
+            if route == 'apply' or case != 'fallback'},
          **{f'{cmd}.patch-converted-binary-{conversion}-{case}': converted_binary(cmd, conversion, case)
             for cmd in ('checkout', 'restore')
             for conversion in ('crlf', 'ident', 'latin', 'wide', 'smudge', 'copy', 'smudge-crlf', 'copy-wide')

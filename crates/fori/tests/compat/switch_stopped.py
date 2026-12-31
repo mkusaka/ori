@@ -785,14 +785,19 @@ def patch_name_peers(base, trace):
 def patch_mode_peers(base, trace):
     for table in (False, True):
         for case in ('chmod', 'replace', 'index', 'split-chmod', 'split-replace', 'split-index',
-                     'binary-chmod', 'binary-replace', 'binary-index'):
+                     'binary-chmod', 'binary-replace', 'binary-index',
+                     'wide-chmod', 'wide-replace', 'wide-index', 'wide-rules'):
             r = Repo(base/str(table)/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
             split = case.startswith('split-')
             binary = case.startswith('binary-')
+            wide = case.startswith('wide-')
             action = case.rsplit('-', 1)[-1]
             r.git('config core.filemode true')
             one, two = r.root/'one', r.root/'two'
             one.chmod(0o755)
+            if wide:
+                (r.dot/'info/attributes').write_bytes(b'one working-tree-encoding=UTF-16LE\n')
+                one.write_bytes('unsaved wide\n'.encode('utf-16le'))
             two.write_bytes(b'unsaved edit\n')
             r.git('add one two')
             saved = two.stat()
@@ -817,6 +822,8 @@ def patch_mode_peers(base, trace):
                     replacement.write_bytes(b'peer bytes\n')
                     replacement.chmod(0o755)
                     replacement.replace(one)
+                elif action == 'rules':
+                    (r.dot/'info/attributes').write_bytes(b'one text eol=lf\n')
                 else:
                     (r.dot/'peer').write_bytes(peer)
                     (r.dot/'peer').replace(r.dot/'index')
@@ -824,7 +831,7 @@ def patch_mode_peers(base, trace):
 
             cmd = '-c core.abbrev=no restore -SWps HEAD^0' if binary else 'checkout -p HEAD'
             r.overlap(cmd + ' -- one two', 'after-create index.lock', 'rev-parse HEAD',
-                      stdin=b'y\ny\ny\n' if binary else b'y\ny\n', pause_candidate=True, held=['index.lock'], receipt=change,
+                      stdin=b'y\ny\ny\n' if binary or wide else b'y\ny\n', pause_candidate=True, held=['index.lock'], receipt=change,
                       success=(False, True), expected_status=128)
             check(not r.errors and len(receipts) == 1, r.errors)
             stat, data, index = receipts[0]
@@ -832,6 +839,10 @@ def patch_mode_peers(base, trace):
             check(one.read_bytes() == data and (r.dot/'index').read_bytes() == index, case)
             if split or binary:
                 check(r.git('show :one') == (b'one' if action == 'index' else staged.rstrip(b'\n')), case)
+            if wide:
+                check(r.git('show :one') == b'unsaved wide', case)
+            if action == 'rules':
+                check((r.dot/'info/attributes').read_bytes() == b'one text eol=lf\n', case)
             check(os.path.samestat(saved, two.stat()) and two.read_bytes() == b'unsaved edit\n', case)
             check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
             r.git('fsck --strict')

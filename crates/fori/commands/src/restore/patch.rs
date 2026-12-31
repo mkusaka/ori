@@ -24,6 +24,7 @@ struct Replacement<H: HashKind> {
     recipe: Recipe,
     input_eol: &'static str,
     mode: u32,
+    mode_patch: bool,
     data: Vec<u8>,
     saved: Option<Vec<u8>>,
     work_only: bool,
@@ -44,7 +45,7 @@ fn smudge_only(config: &fori_repo::Conversion, name: &[u8]) -> bool {
 
 fn verify_drivers<H: HashKind>(ctx: &Context<'_>, choices: &[Replacement<H>]) -> Result<()> {
     let mut names = choices.iter().filter_map(|choice| choice.recipe.1.as_deref()).peekable();
-    if names.peek().is_none() {
+    if names.peek().is_none() && !choices.iter().any(|c| c.mode_patch) {
         return Ok(());
     }
     let fresh = crate::sparse_checkout::current_repo(ctx)?;
@@ -197,7 +198,8 @@ fn install<H: HashKind>(
                             && !choice.work_only
                             && choice.index_mode == choice.mode
                             && choice.index_data.is_none()
-                            && choice.recipe.1.is_none(),
+                            && choice.recipe.1.is_none()
+                            && !(choice.mode_patch && choice.recipe.0.is_some()),
                 );
             }
         }
@@ -228,20 +230,20 @@ fn install<H: HashKind>(
                     return Err(Error::invalid("attributes changed during patch conversion"));
                 }
             }
-            if choices.iter().any(|c| c.before.is_none() && c.recipe != (None, None)) {
+            if choices.iter().any(|c| (c.before.is_none() || c.mode_patch) && c.recipe != (None, None)) {
                 let config = &ctx.repo.policies()?.conversion;
                 let mut cleaner = local_rules()?;
                 let mut index = snapshot.index.cursor();
                 let outputs = choices.iter().filter(|c| c.mode != 0);
                 for ((choice, bytes), same) in outputs.zip(&converted).zip(&mut refresh) {
-                    if choice.before.is_some()
+                    if choice.before.is_some() && !choice.mode_patch
                         || choice.recipe == (None, None)
                         || *same
                         || choice.recipe.1.as_deref().is_some_and(|name| !smudge_only(config, name))
                     {
                         continue;
                     }
-                    // Only refresh a missing file if its actual output cleans back to the staged blob.
+                    // A recreated file or mode replacement must clean back to the staged bytes and mode.
                     // Require a loaded parent so the proof cannot discover a new filter on a second lookup.
                     if let Some(end) = choice.name.iter().rposition(|&b| b == b'/')
                         && cleaner.stat_cached(&choice.name[..end])?.is_none()
@@ -255,7 +257,8 @@ fn install<H: HashKind>(
                     let mut canonical = bytes.to_vec();
                     cleaner.convert_input(&choice.name, &mut canonical)?;
                     if staged && !choice.work_only {
-                        *same = canonical == choice.index_data.as_ref().unwrap_or(&choice.data).as_slice();
+                        *same = choice.index_mode == choice.mode
+                            && canonical == choice.index_data.as_ref().unwrap_or(&choice.data).as_slice();
                     } else if let Some(entry) = index.get(&choice.name, 0)?
                         && !entry.flags.intent_to_add
                         && !entry.flags.skip_worktree
@@ -273,17 +276,41 @@ fn install<H: HashKind>(
             bodies = converted.iter().map(AsRef::as_ref).collect();
         }
     }
-    // Removals have no output in Prepared. Recheck their input rules after prompts and sibling filters.
-    if work.is_some() && destination != Destination::Stash && choices.iter().any(|c| c.mode == 0) {
+    // A mode-only decision still rewrites bytes. Check clean rules after prompts and sibling filters.
+    if work.is_some() && destination != Destination::Stash && choices.iter().any(|c| c.mode == 0 || c.mode_patch) {
         let mut cleaner = local_rules()?;
         let config = &ctx.repo.policies()?.conversion;
-        for choice in choices.iter().filter(|c| c.mode == 0) {
-            let attrs = cleaner.checkout_attributes(&choice.name)?;
+        let mut stats = refresh.iter_mut();
+        for choice in &choices {
+            let same = if choice.mode != 0 { stats.next() } else { None };
+            if choice.mode != 0 && !choice.mode_patch {
+                continue;
+            }
+            // Pin the existing parent before convert_input can look up a driver again.
+            let attrs = if choice.mode_patch {
+                cleaner.attributes(&choice.name, false)?
+            } else {
+                cleaner.checkout_attributes(&choice.name)?
+            };
             // A clean-only rule such as text eol=lf need not change the checkout recipe.
             if fori_work::eol_attr(&attrs) != choice.input_eol
                 || checkout_index::recipe(&attrs, config)? != choice.recipe
             {
-                return Err(Error::invalid("attributes changed before patch removal"));
+                return Err(Error::invalid(if choice.mode == 0 {
+                    "attributes changed before patch removal"
+                } else {
+                    "attributes changed before patch mode change"
+                }));
+            }
+            // A blob committed before text normalization may contain literal CRLF.
+            if let Some(same) = same
+                && *same
+                && choice.recipe == (None, None)
+                && choice.data.contains(&b'\r')
+            {
+                let mut canonical = choice.data.clone();
+                cleaner.convert_input(&choice.name, &mut canonical)?;
+                *same = canonical == choice.data;
             }
         }
     }
@@ -1048,6 +1075,7 @@ fn collect<H: HashKind>(
         let mut stat = None;
         let mut recipe = (None, None);
         let mut input_eol = "";
+        let mut filter = false;
         let skipped = e.is_some_and(|entry| entry.flags.skip_worktree);
         if let Some(work) = &work
             && !skipped
@@ -1085,6 +1113,7 @@ fn collect<H: HashKind>(
                 let attrs = cleaner.checkout_attributes(name)?;
                 recipe = checkout_index::recipe(&attrs, config)?;
                 input_eol = fori_work::eol_attr(&attrs);
+                filter = matches!(attrs.get(b"filter"), fori_repo::Attribute::Value(_));
                 if conflicted_rules && recipe.1.is_some() {
                     return Err(Error::unsupported("interactive filter with conflicted attributes"));
                 }
@@ -1128,12 +1157,7 @@ fn collect<H: HashKind>(
         }
         let mode_change = old.zip(new).is_some_and(|(a, b)| a.mode != b.mode);
         if old.into_iter().chain(new).any(|v| !matches!(v.mode, 0o100644 | 0o100755))
-            || mode_change
-                && (destination == Destination::Stash
-                    || unmerged
-                    || skipped
-                    || intent
-                    || work.is_some() && cleaner.would_convert(name)?)
+            || mode_change && (destination == Destination::Stash || unmerged || skipped || intent || filter)
         {
             return Err(Error::unsupported("interactive mode change"));
         }
@@ -1767,6 +1791,7 @@ fn interact<H: HashKind>(
     let mut pending = pending.into_iter().flatten();
     for slot in files {
         let Slot::Selectable(file) = slot else { continue };
+        let mode_patch = file.stat.is_some() && file.old.zip(file.new).is_some_and(|(a, b)| a.mode != b.mode);
         let path = &file.name;
         let (header, mut pieces, body) = match pending.next() {
             Some(prepared) => prepared,
@@ -1821,6 +1846,7 @@ fn interact<H: HashKind>(
                     recipe: file.recipe,
                     input_eol: file.input_eol,
                     mode,
+                    mode_patch,
                     index_mode: mode,
                     data,
                     saved: None,
@@ -1957,6 +1983,7 @@ fn interact<H: HashKind>(
                 recipe: file.recipe,
                 input_eol: file.input_eol,
                 mode,
+                mode_patch,
                 data,
                 saved,
                 work_only,
