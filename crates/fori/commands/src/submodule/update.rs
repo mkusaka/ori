@@ -429,6 +429,15 @@ fn recurse_failure(display: &[u8]) -> Result<()> {
     failure(b"Failed to recurse into", display)
 }
 
+fn check_config_lock(repo: &Repository) -> Result<()> {
+    let lock = repo.layout.common_dir.join("config.lock");
+    match lock.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("inspect", lock, e)),
+        Ok(_) => Err(Error::invalid("nested submodule config is locked")),
+    }
+}
+
 fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]) -> Result<ExitStatus> {
     let mut plan = Plan::<H> {
         opts,
@@ -474,12 +483,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         for nested in plan.nested.iter().skip(1) {
             nested.reopen(ctx)?;
             if nested.initial.register {
-                let lock = nested.repo.layout.common_dir.join("config.lock");
-                match lock.symlink_metadata() {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(Error::io("inspect", lock, e)),
-                    Ok(_) => return Err(Error::invalid("nested submodule config is locked")),
-                }
+                check_config_lock(&nested.repo)?;
             }
         }
         for nested in plan.nested {
@@ -523,13 +527,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     {
         return Err(Error::unsupported("multiple submodule strategy transitions"));
     }
-    // Fresh registration still requires a single changing tree.
-    let mut fresh = plan.descendants.get_mut(&0).map(|d| std::mem::take(&mut d.fresh)).unwrap_or_default();
-    if !fresh.is_empty() && plan.changes.len() != 1 {
-        return Err(Error::unsupported("multiple changing submodule trees with registration"));
-    }
     let references = &plan.opts.references;
-    initial.check_references(ctx, &plan.opts, &fresh)?;
+    let multiple = plan.changes.len() > 1;
+    let incoming = plan.descendants.values().filter_map(|tree| tree.incoming.as_ref());
+    initial.check_references(ctx, &plan.opts, incoming.flat_map(|group| &group.clones))?;
     let groups = batch::prepare(ctx, plan.changes, &mut plan.descendants, &plan.opts)?;
     // An unchanged ancestor can own several moves, but not later siblings.
     let mut scopes = vec![Vec::new(); groups.len()];
@@ -538,10 +539,27 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             scopes[i].push(scope);
         }
     }
-    for child in &mut fresh {
-        child.stage_clone(ctx, plan.opts.clone, plan.opts.single, plan.opts.quiet, plan.opts.no_fetch, references)?;
+    for incoming in plan.descendants.values_mut().filter_map(|tree| tree.incoming.as_mut()) {
+        for child in &mut incoming.clones {
+            child.stage_clone(
+                ctx,
+                plan.opts.clone,
+                plan.opts.single,
+                plan.opts.quiet,
+                plan.opts.no_fetch,
+                references,
+            )?;
+        }
     }
     initial.stage(ctx, &plan.opts)?;
+    // A later parent's registration must be viable before the first checkout.
+    for (&i, tree) in &plan.descendants {
+        if let Some(incoming) = &tree.incoming {
+            let change = &groups[i][0];
+            change.checkout.check(&change.repo, &ctx.overrides, change.head)?;
+            incoming.before_checkout(&change.repo, multiple)?;
+        }
+    }
     parent.check(&ctx.repo)?;
     let guard = super::InitGuard { parent: &mut parent, verify: &|_| Ok(()) };
     if !initial.install(ctx, &plan.opts, paths, guard)? {
@@ -551,7 +569,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     let mut result = ExitStatus::Success;
     let mut listing = plan.opts.listing();
     for (i, group) in groups.into_iter().enumerate() {
-        let mut branches = plan.descendants.remove(&i).unwrap_or_default().branches;
+        let recursive::Descendants { mut incoming, mut branches, .. } = plan.descendants.remove(&i).unwrap_or_default();
         let mut active: Vec<recursive::Scope<H>> = Vec::new();
         for (position, change) in group.into_iter().enumerate() {
             while active.last().is_some_and(|scope| position >= scope.range.end) {
@@ -578,6 +596,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 verify_parents()?;
                 if let Some(branch) = &branch {
                     recursive::check_manifest(repo, branch.manifest)?;
+                }
+                if let Some(group) = &incoming {
+                    group.before_checkout(repo, multiple)?;
                 }
                 checkout.check(repo, &ctx.overrides, head)
             };
@@ -684,9 +705,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 active.push(recursive::Scope { range: position..end, display, ancestor });
                 continue;
             }
-            if !fresh.is_empty() {
+            if let Some(group) = incoming.take() {
                 Fresh::descendants(
-                    std::mem::take(&mut fresh),
+                    group.after_checkout(&child.repo, multiple)?,
                     &mut child,
                     &mut listing,
                     &top,
@@ -738,17 +759,23 @@ impl<H: HashKind> Initial<H> {
         self.register || !self.clones.is_empty()
     }
 
-    fn check_references(&self, ctx: &Context<'_>, opts: &Options, fresh: &[Fresh<H>]) -> Result<usize> {
-        let mut children = self.clones.iter().chain(fresh);
+    fn check_references<'a>(
+        &'a self,
+        ctx: &Context<'_>,
+        opts: &Options,
+        fresh: impl IntoIterator<Item = &'a Fresh<H>>,
+    ) -> Result<usize> {
         let mut staged = 0;
-        for child in children.clone() {
+        let mut cloning = false;
+        for child in self.clones.iter().chain(fresh) {
+            cloning |= !child.retained();
             staged += child.check_staging(opts.clone, opts.single, &opts.references)?;
         }
         // Each staged admin pins a private directory until publication.
         if staged > 32 {
             return Err(Error::unsupported("too many staged submodules"));
         }
-        if !opts.relative_pools() && children.any(|child| !child.retained()) {
+        if !opts.relative_pools() && cloning {
             opts.references.check(ctx, opts.clone)?;
         }
         Ok(staged)
@@ -1023,9 +1050,6 @@ impl<H: HashKind> Plan<H> {
                         })?;
                         continue;
                     };
-                    if !self.changes.is_empty() && !nested.fresh.is_empty() {
-                        return Err(Error::unsupported("multiple changing submodule trees with registration"));
-                    }
                     if nested.populated.iter().any(|leaf| matches!(leaf.target, Destination::Blocked)) {
                         recurse_failure(&display)?;
                         self.last_blocked = Some(self.changes.len());

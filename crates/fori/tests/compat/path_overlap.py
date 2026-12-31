@@ -2886,7 +2886,109 @@ def forced_peer(base, trace, table, seed, case):
         r.git(args + 'fsck --strict')
 
 
+def incoming_group_peer(base, trace, table, seed, mode, change):
+    r = Repo(base/mode/change, FORI, trace, table, seed=seed)
+    command = '-c protocol.file.allow=always submodule update --init --recursive'
+    if mode == 'staged':
+        command += ' --single-branch'
+    right = r.root/'other'
+    admin = r.dot/'modules/second'
+    lock = admin/'config.lock'
+    leaf = right/'deep/sub'
+    expected = r.git('rev-parse :other')
+    old = r.git('-C other rev-parse HEAD')
+    check(old != expected, change)
+
+    def state():
+        files = (admin/'index', admin/'config', right/'.git', right/'.gitmodules', leaf/'one', lock)
+        return [(p.stat().st_ino, p.read_bytes()) if p.is_file() else None for p in files]
+
+    if change in ('preflight', 'occupied'):
+        if change == 'preflight':
+            lock.write_bytes(b'held')
+        else:
+            leaf.mkdir(parents=True, exist_ok=True)
+            (leaf/'one').write_bytes(b'kept')
+        before = state(), r.git('-C middle rev-parse HEAD')
+        result = r.run(command, exe=FORI)
+        check(result.returncode == 128 and before == (state(), r.git('-C middle rev-parse HEAD'))
+              and not (r.dot/'modules/parent/modules/child').exists(), (mode, change, result.stderr))
+        if change == 'preflight':
+            lock.unlink()
+    else:
+        ok = change in ('clean', 'finished')
+        point = 'after-create modules/parent/index.lock'
+        if change.startswith('locked-'):
+            point = 'after-create modules/second/index.lock'
+        if change.startswith('published'):
+            point = 'after-rename modules/second/index'
+        saved = []
+
+        def edit():
+            if change in ('replace', 'locked-replace', 'published'):
+                shutil.copyfile(admin/'config', r.base/'copy')
+                (r.base/'copy').replace(admin/'config')
+            elif change in ('manifest', 'locked-manifest'):
+                (right/'.gitmodules').write_bytes(b'# keep\n')
+            elif change in ('file', 'locked-file', 'published-file'):
+                leaf.mkdir(parents=True, exist_ok=True)
+                (leaf/'one').write_bytes(b'kept')
+            elif change == 'lock':
+                lock.write_bytes(b'held')
+            elif change in ('pointer', 'published-pointer'):
+                shutil.copyfile(right/'.git', r.base/'copy')
+                (r.base/'copy').replace(right/'.git')
+            elif change == 'finished':
+                r.git('-C middle config peer.finished yes')
+            saved.append(state())
+
+        if change == 'finished':
+            point = 'after-create modules/second/index.lock'
+        result = r.overlap(command, point, 'rev-parse HEAD', pause_candidate=True, receipt=edit, success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (mode, change, result, r.errors, r.gated_stderr))
+        check(b'not supported by fori yet' not in r.gated_stderr, (mode, change, 'late unsupported'))
+        check(b'done.' not in r.gated_stderr.splitlines(), 'file transport reported local copy')
+        check(r.git('-C middle rev-parse HEAD') == expected and (r.root/'middle/deep/sub/one').is_file(), change)
+        r.git('-C middle/deep/sub fsck --strict')
+        if ok:
+            check(r.git('-C other rev-parse HEAD') == expected and (leaf/'one').is_file(), change)
+            if change == 'finished':
+                check(r.git('-C middle config peer.finished') == b'yes', change)
+            r.git('-C other/deep/sub fsck --strict')
+        else:
+            check(saved == [state()] and not (admin/'modules/child').exists(), (mode, change, 'changed peer'))
+            if not change.startswith('published'):
+                check(r.git('-C other rev-parse HEAD') == old, change)
+            if change == 'lock':
+                lock.unlink()
+    check(not list(r.dot.rglob('*.lock')), change)
+    r.git('fsck --strict')
+    for path in ('middle', 'other'):
+        r.git('-C ' + path + ' fsck --strict')
+
+
+def incoming_group_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    for name in ('leaf', 'middle'):
+        seed.git('clone -q . ../' + name)
+    seed.git('-C ../middle -c protocol.file.allow=always submodule add -q --name child ' +
+             shlex.quote((seed.base/'leaf').as_uri()) + ' deep/sub')
+    seed.git('-C ../middle commit -qm register')
+    for path, name in (('middle', 'parent'), ('other', 'second')):
+        seed.git('-c protocol.file.allow=always submodule add -q --name ' + name + ' ../middle ' + path)
+    seed.git('commit -qm parents')
+    for path in ('middle', 'other'):
+        seed.git('-C ' + path + ' switch -q --detach HEAD^')
+    for mode in ('direct', 'staged'):
+        for change in ('preflight', 'occupied', 'replace', 'manifest', 'file', 'lock', 'pointer', 'locked-file',
+                       'locked-manifest', 'locked-replace', 'published', 'published-file', 'published-pointer',
+                       'finished', 'clean'):
+            incoming_group_peer(base, trace, table, seed, mode, change)
+
+
 def ancestor_peers(base, trace, table):
+    incoming_group_peers(base/'incoming', trace, table)
     seed = Repo(base/'seed', FORI, trace, table)
     backend = 'reftable' if table else 'files'
     seed.env['GIT_DEFAULT_REF_FORMAT'] = backend

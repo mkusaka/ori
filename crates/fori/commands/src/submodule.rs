@@ -257,7 +257,7 @@ fn execute<H: HashKind>(
             continue;
         }
         let resolved = if op == Operation::Init && !known {
-            Some(url::resolve_relative(ctx, module.url.ok_or_else(missing_url)?, true)?)
+            Some(url::resolve_relative(ctx, module.url.ok_or_else(missing_url)?, true, None)?)
         } else {
             None
         };

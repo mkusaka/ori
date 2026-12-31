@@ -20,7 +20,7 @@ pub(crate) use reconnect::Checkout;
 
 enum Source<H: HashKind> {
     Clone(Vec<u8>),
-    Staged(claim::Claimed, Box<Checkout<H>>),
+    Staged { staging: claim::Claimed, checkout: Box<Checkout<H>>, local: bool },
     Retained(reconnect::Retained<H>),
 }
 
@@ -95,11 +95,16 @@ impl Parent {
         if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
             inputs.branch = Some(url::branch(&ctx.repo.layout)?);
         }
+        inputs.watch_pointer(ctx)?;
+        Ok(inputs)
+    }
+
+    pub(super) fn watch_pointer(&mut self, ctx: &Context<'_>) -> Result<()> {
         let pointer = ctx.root()?.join(".git");
         if pointer != ctx.repo.layout.git_dir {
-            inputs.watch(pointer)?;
+            self.watch(pointer)?;
         }
-        Ok(inputs)
+        Ok(())
     }
 
     pub(super) fn capture(ctx: &Context<'_>) -> Result<Self> {
@@ -380,7 +385,7 @@ impl<H: HashKind> Fresh<H> {
                 let checkout = plan.checkout(&child)?;
                 (child, checkout)
             }
-            Source::Staged(..) => return Err(Error::invalid("unexpected staged add")),
+            Source::Staged { .. } => return Err(Error::invalid("unexpected staged add")),
             Source::Clone(source) => {
                 let client = Standalone {
                     cwd: ctx.cwd.clone(),
@@ -841,6 +846,8 @@ impl<H: HashKind> Fresh<H> {
             overrides: ctx.overrides.clone(),
             out: &mut sink,
         };
+        // Only a local object copy, not a file transport, reports completion.
+        let local = transfer::config::fetch_url(&client.config, None, Some(source))?.starts_with(b"/");
         let admin = staging.path().join("admin");
         let depth = if self.recommended { std::num::NonZeroU32::new(1) } else { policy.depth };
         let mut child = clone::modules::checkout::<H>(
@@ -872,7 +879,7 @@ impl<H: HashKind> Fresh<H> {
         )?;
         crate::config::set_local(&child, b"core.worktree", None)?;
         let checkout = Checkout::cloned(&child.repo)?;
-        self.source = Source::Staged(staging, Box::new(checkout));
+        self.source = Source::Staged { staging, checkout: Box::new(checkout), local };
         Ok(())
     }
 
@@ -965,6 +972,25 @@ impl<H: HashKind> Fresh<H> {
         Ok(())
     }
 
+    pub(super) fn check_destination(&self, repo: &Repository) -> Result<()> {
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing superproject root"))?;
+        let locate = if self.retained() { locations } else { destination };
+        let (dir, admin) = locate(root, &repo.layout.git_dir, &self.path, &self.name).map_err(|e| {
+            if matches!(e.reason(), fori_core::Reason::Unsupported(_)) {
+                Error::invalid("submodule destination changed after preflight")
+            } else {
+                e
+            }
+        })?;
+        if dir != self.dir || admin != self.admin {
+            return Err(Error::invalid("submodule destination changed"));
+        }
+        if let Some(pools) = &self.pools {
+            pools.check()?;
+        }
+        Ok(())
+    }
+
     fn install(
         self,
         ctx: &mut Context<'_>,
@@ -975,17 +1001,10 @@ impl<H: HashKind> Fresh<H> {
         references: &clone::modules::References,
     ) -> Result<()> {
         let quiet = listing.quiet;
-        if let Some(pools) = &self.pools {
-            pools.check()?;
-        }
+        self.check_destination(&ctx.repo)?;
         let check_parent = || guard.map_or(Ok(()), |guard| guard.check(&ctx.repo));
         let mut child = match self.source {
             Source::Clone(source) => {
-                if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
-                    != (self.dir.clone(), self.admin.clone())
-                {
-                    return Err(Error::invalid("submodule destination changed"));
-                }
                 let client = Standalone {
                     cwd: ctx.cwd.clone(),
                     config: self.config,
@@ -1002,12 +1021,7 @@ impl<H: HashKind> Fresh<H> {
                     self.pools.as_ref().map_or(references, |p| &p.references),
                 )?
             }
-            Source::Staged(staging, checkout) => {
-                if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
-                    != (self.dir.clone(), self.admin.clone())
-                {
-                    return Err(Error::invalid("staged destination changed"));
-                }
+            Source::Staged { staging, checkout, local } => {
                 if !quiet {
                     eprintln!("Cloning into '{}'...", self.dir.display());
                 }
@@ -1017,6 +1031,9 @@ impl<H: HashKind> Fresh<H> {
                     .map_err(|e| Error::io("publish staged repository", &self.admin, e.into()))?;
                 check_parent()?;
                 checkout.check_admin(&self.admin)?;
+                if local && !quiet {
+                    eprintln!("done.");
+                }
                 let previous = Repository::discover_absorbed(&self.admin, &ctx.overrides)?;
                 let cwd = gitlink::reconnect(ctx, &self.path, &previous)?;
                 let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
@@ -1038,11 +1055,6 @@ impl<H: HashKind> Fresh<H> {
                 child
             }
             Source::Retained(plan) => {
-                if locations(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
-                    != (self.dir.clone(), self.admin.clone())
-                {
-                    return Err(Error::invalid("retained submodule destination changed"));
-                }
                 let guard = guard.ok_or_else(|| Error::invalid("missing retained checkout guard"))?;
                 plan.install(ctx, &self.path, &self.admin, self.target, guard)?;
                 if !quiet {

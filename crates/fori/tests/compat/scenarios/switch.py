@@ -8851,6 +8851,57 @@ def module_recursive_hook(r):
     assert (r.base / 'outer/middle/note').read_bytes() == b'ok\n'
 
 
+def module_incoming_groups(r, mode):
+    r.setup('commit', '--allow-empty', '-qm', 'before')
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    outer = ('-C', '../outer')
+    paths = ('a/left', 'z/right')
+    for path, name in zip(paths, ('alpha', 'omega')):
+        r.setup(*outer, *permit, 'submodule', 'add', '-q', '--name', name, '../repo', path)
+        parent = (*outer, '-C', path)
+        if mode == path:
+            r.setup(*parent, *permit, 'submodule', 'update', '-q', '--init')
+            r.setup(*parent, '-C', 'sub', 'checkout', '-q', 'HEAD^')
+            r.setup(*parent, 'commit', '-qam', 'old pin')
+        elif mode == 'detach':
+            r.setup(*parent, 'switch', '-qc', 'previous', 'HEAD^')
+            r.setup(*parent, 'remote', 'add', 'other', str(r.base/'absent/repo'))
+            r.setup(*parent, 'config', 'branch.previous.remote', 'other')
+        else:
+            r.setup(*parent, 'checkout', '-q', 'HEAD^')
+    r.setup(*outer, 'commit', '-qm', 'parents')
+    # The outer index pins the incoming commits, not the checked out ones.
+    for path in paths:
+        assert r.setup(*outer, 'rev-parse', ':' + path) == r.setup('rev-parse', 'HEAD')
+    args = ('submodule', 'update', '--init', '--recursive')
+    if mode == 'helper':
+        args = ('submodule--helper', 'update', '--init', '--recursive', '--super-prefix=top//')
+    elif mode == 'staged':
+        args += ('--single-branch',)
+    elif mode == 'pools':
+        for path in paths:
+            r.setup('clone', '-q', '../child', '../outer/' + path + '/pool')
+        args += ('--reference=pool',)
+    yield step(*outer, *permit, *args)
+    for path, name in zip(paths, ('alpha', 'omega')):
+        parent = (*outer, '-C', path)
+        assert r.setup(*parent, 'rev-parse', 'HEAD') == r.setup(*outer, 'rev-parse', ':' + path)
+        assert r.setup(*parent, '-C', 'sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+        assert (r.base/'outer'/path/'sub/a').read_bytes() == b'two'
+        assert r.setup(*parent, 'config', 'submodule.sub.active') == b'true\n'
+        if mode == 'detach':
+            for args, key in ((parent, 'submodule.sub.url'), ((*parent, '-C', 'sub'), 'remote.origin.url')):
+                assert r.setup(*args, 'config', key).strip().decode() == str(r.base/'child')
+        if mode == 'pools':
+            alt = r.base/'outer/.git/modules'/name/'modules/sub/objects/info/alternates'
+            assert alt.read_text().splitlines() == [str(r.base/'outer'/path/'pool/.git/objects')]
+        r.setup(*parent, 'fsck', '--strict')
+        r.setup(*parent, '-C', 'sub', 'fsck', '--strict')
+    yield step(*outer, *permit, *args)
+
+
 def module_recursive_groups(r, moving, blocked, init=False):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -10442,6 +10493,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.recursive-chain-stable-blocked': lambda r: module_recursive_chain(r, 2, stable=True),
          'submodule.recursive-chain-leaf': lambda r: module_recursive_chain(r, 2),
          'submodule.recursive-chain-prefix': lambda r: module_recursive_chain(r, helper=True),
+         **{'submodule.incoming-groups-' + mode.split('/')[-1]: lambda r, m=mode: module_incoming_groups(r, m)
+            for mode in ('both', 'helper', 'staged', 'pools', 'detach', 'a/left', 'z/right')},
          'submodule.recursive-groups': lambda r: module_recursive_groups(r, ('a/left', 'z/right'), ()),
          'submodule.recursive-stable': lambda r: module_recursive_groups(r, (), ()),
          'submodule.recursive-registered': lambda r: module_recursive_groups(r, ('a/left', 'z/right'), (), True),

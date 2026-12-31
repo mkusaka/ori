@@ -43,9 +43,40 @@ pub(super) struct Scope<H: HashKind> {
 
 #[derive(Default)]
 pub(super) struct Descendants<H: HashKind> {
-    pub(super) fresh: Vec<Fresh<H>>,
+    pub(super) incoming: Option<Incoming<H>>,
     pub(super) populated: Vec<super::Move<H>>,
     pub(super) branches: std::collections::BTreeMap<usize, Branch<H>>,
+}
+
+pub(super) struct Incoming<H: HashKind> {
+    pub(super) clones: Vec<Fresh<H>>,
+    config: super::Parent,
+    manifest: Option<Stamp>,
+    register: bool,
+}
+
+impl<H: HashKind> Incoming<H> {
+    pub(super) fn before_checkout(&self, repo: &Repository, multiple: bool) -> Result<()> {
+        check_manifest(repo, self.manifest)?;
+        self.check(repo, multiple)
+    }
+
+    fn check(&self, repo: &Repository, multiple: bool) -> Result<()> {
+        self.config.check(repo)?;
+        if multiple && self.register {
+            super::check_config_lock(repo)?;
+        }
+        for child in &self.clones {
+            child.check_destination(repo)?;
+        }
+        Ok(())
+    }
+
+    // Checkout intentionally replaces the parent index, HEAD and possibly its manifest.
+    pub(super) fn after_checkout(self, repo: &Repository, multiple: bool) -> Result<Vec<Fresh<H>>> {
+        self.check(repo, multiple)?;
+        Ok(self.clones)
+    }
 }
 
 // A depth-first range covers only this checkout and its dependent moves.
@@ -153,6 +184,7 @@ pub(super) fn plan<H: HashKind>(
         }
     }
     let mut requests = Vec::new();
+    let mut register = false;
     let mut populated = Vec::new();
     let mut branches = std::collections::BTreeMap::new();
     let mut pins = Vec::new();
@@ -179,12 +211,16 @@ pub(super) fn plan<H: HashKind>(
             }
             let source = match known {
                 Some(source) => std::borrow::Cow::Borrowed(source),
-                None if registering => crate::submodule::url::resolve(
+                // Registration runs after checkout has detached the moving parent.
+                None if registering => url::resolve_relative(
                     ctx,
                     module.url.ok_or_else(|| Error::invalid("missing nested URL"))?,
+                    false,
+                    (from != to).then_some(b"HEAD"),
                 )?,
                 None => return Err(Error::unsupported("nested submodule registration")),
             };
+            register |= registering;
             requests.push((path, module.name, source, *pin));
             continue;
         };
@@ -282,5 +318,12 @@ pub(super) fn plan<H: HashKind>(
     if !populated.is_empty() {
         branches.insert(start, Branch { end: start + 1 + populated.len(), pins, manifest });
     }
-    Ok(Some(Descendants { fresh, populated, branches }))
+    let incoming = if fresh.is_empty() {
+        None
+    } else {
+        let mut config = super::Parent::configs(&ctx.repo.layout)?;
+        config.watch_pointer(ctx)?;
+        Some(Incoming { clones: fresh, config, manifest, register })
+    };
+    Ok(Some(Descendants { incoming, populated, branches }))
 }

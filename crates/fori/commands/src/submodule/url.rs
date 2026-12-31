@@ -5,14 +5,22 @@ use fori_core::{Error, Format, Result, Sha1, Sha256};
 use std::{borrow::Cow, os::unix::ffi::OsStrExt};
 
 pub(super) fn resolve<'a>(ctx: &Context<'_>, value: &'a [u8]) -> Result<Cow<'a, [u8]>> {
-    resolve_relative(ctx, value, false)
+    resolve_relative(ctx, value, false, None)
 }
 
-pub(super) fn resolve_relative<'a>(ctx: &Context<'_>, value: &'a [u8], warn: bool) -> Result<Cow<'a, [u8]>> {
+pub(super) fn resolve_relative<'a>(
+    ctx: &Context<'_>,
+    value: &'a [u8],
+    warn: bool,
+    planned_branch: Option<&[u8]>,
+) -> Result<Cow<'a, [u8]>> {
     if !value.starts_with(b"../") && !value.starts_with(b"./") {
         return Ok(Cow::Borrowed(value));
     }
-    let remote = default_remote(&ctx.repo)?;
+    let remote = match planned_branch {
+        Some(name) => remote_for_branch(&ctx.repo, name)?,
+        None => default_remote(&ctx.repo)?,
+    };
     let key = [b"remote.".as_slice(), remote, b".url"].concat();
     let base = ctx.repo.config.entries().rev().find_map(|(_, k, v)| if k == key { v } else { None });
     if warn && base.is_none() {
