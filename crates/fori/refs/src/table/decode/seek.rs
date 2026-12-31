@@ -153,14 +153,9 @@ impl<H: HashKind> Cursor<H> {
             t.read(self.body, &mut self.buf)?;
             &self.buf
         };
-        let (body, count) = bytes.split_last_chunk::<2>().ok_or_else(bad)?;
-        let n = usize::from(u16::from_be_bytes(*count));
-        self.end = block::records_end(body.len(), n).ok_or_else(bad)?;
-        let mut offsets = Input(body.get(self.end..).ok_or_else(bad)?);
-        let mut prev = None;
-        for _ in 0..n {
-            prev = Some(block::restart(body, self.end, prev, base, offsets.u24()?).ok_or_else(bad)?);
-        }
+        let (records, offsets) = block::frame(bytes).ok_or_else(bad)?;
+        self.end = records.len();
+        block::validate(records, offsets, base).ok_or_else(bad)?;
         self.at = 0;
         Ok(kind)
     }

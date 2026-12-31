@@ -486,12 +486,13 @@ snapshot decoder both use `records_end` and `rebuild`.
   stays unchanged and the caller continues scanning. Every descent strictly
   decreases the position, including a descent to block zero.
 
-Seventeen controls break key bounds or contents, trailer sizing, restart order
+The original seventeen controls break key bounds or contents, trailer sizing, restart order
 or location, child validation, equality handling or position updates. The proof
 assumes decoded fields and a comparison for the correct keys. It does not prove
 that a restart is a record boundary, that index keys are sorted or describe the
 right children, or that the whole cursor returns the first matching reference.
 File reads, varints, block padding and target decoding are outside the proof.
+F136–138 below extend the same root to the entire restart trailer.
 
 ### F12 — cache-tree invalidation and reuse boundaries
 
@@ -3472,6 +3473,41 @@ IEOT emission, then retries and checks both the prefix and the new table.
 F132's input and reader contracts still apply. This is an in-memory result
 for the checked adapter, not a proof of the full `emit.rs` closure, actual
 extension or checksum failures, process interruption or filesystem writes.
+
+### F136–F138 — reftable restart trailers and record boundaries (F11 root)
+
+`refs/src/table/decode/seek/block.rs` supplies the functions checked by
+`compat/verify/fori_seek.rs` and `restart_trailer.rs`. The input begins after
+any file and block headers. Offsets on disk still count those header bytes.
+
+* F136: `frame` reads the final big-endian count and splits the payload into
+  records and exactly that many three-byte offsets. It rejects a missing or
+  zero count or a trailer too large for the body. `take` returns the unsigned
+  big-endian value and the exact unread suffix, or fails on a short field.
+  Both the snapshot decoder and the seek cursor use these operations.
+* F137: `Cursor::load` calls `validate`. Its loop accepts the framed trailer
+  exactly when subtracting the supplied base gives a sequence starting at
+  zero, strictly increasing, with each position in the records at a zero
+  byte. This checks every offset, not just the first two.
+* F138: `Snapshot::block` calls `advance` with the pending offset and the
+  current record's position and prefix length. The verified walk requires
+  the first offset to equal the base and no pending restart at the end.
+  It accepts exactly when the offsets match distinct zero-prefix records
+  in order, starting at the base. Such a trailer also passes `validate`.
+  For any restart ordinal `locate` identifies the corresponding record;
+  `rebuild` with its prefix and a supplied suffix of at most 65,536 bytes
+  returns precisely that suffix regardless of the previous key. An oversized
+  suffix leaves the key unchanged.
+
+The converse is false: the regression moves a restart from a record start
+onto the preceding record's zero update delta. The cheap seek check accepts
+that byte, but the full walk cannot consume the offset. This does not mean
+that the seek cursor uses it as a key. The walk assumes strictly increasing
+in-bounds record positions, representable block offsets and decoded prefixes
+that are zero exactly at a zero first byte. It does not derive this trace or
+the suffix from varints, check key ordering or prove how a tombstone changes
+the reference map. Three controls alter the count weight, forget the previous
+restart or accept a one-byte prefix at a restart.
 
 ## Properties
 

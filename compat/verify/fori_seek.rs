@@ -2,6 +2,7 @@
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/refs/src/table/decode/seek/block.rs"]
 mod block;
+mod restart_trailer;
 use std::cmp::Ordering;
 use vstd::prelude::*;
 

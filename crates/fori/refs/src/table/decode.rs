@@ -22,8 +22,9 @@ impl<'a> Input<'a> {
         Ok(u8::from_be_bytes(self.array()?))
     }
     fn u24(&mut self) -> Result<usize> {
-        let [a, b, c] = self.array()?;
-        usize::try_from(u32::from_be_bytes([0, a, b, c])).map_err(|_| bad())
+        let (value, rest) = seek::block::take(self.0).ok_or_else(bad)?;
+        self.0 = rest;
+        Ok(value)
     }
     fn var(&mut self) -> Result<u64> {
         let mut value = 0u64;
@@ -187,25 +188,18 @@ impl<H: HashKind> Snapshot<H> {
     }
 
     fn block(&mut self, kind: u8, payload: &[u8], base: usize, layout: &Layout, key: &mut Vec<u8>) -> Result<()> {
-        let (body, count) = payload.split_last_chunk::<2>().ok_or_else(bad)?;
-        let count = usize::from(u16::from_be_bytes(*count));
-        let end = seek::block::records_end(body.len(), count).ok_or_else(bad)?;
-        let (records, offsets) = body.split_at_checked(end).ok_or_else(bad)?;
-        let mut restarts = Input(offsets);
-        let mut next = Some(restarts.u24()?);
-        if next != Some(base) {
+        let (records, offsets) = seek::block::frame(payload).ok_or_else(bad)?;
+        let (first, mut restarts) = seek::block::take(offsets).ok_or_else(bad)?;
+        if first != base {
             return Err(bad());
         }
+        let mut next = Some(first);
+        let end = records.len();
         let mut input = Input(records);
         while !input.0.is_empty() {
             let offset = base.checked_add(end.checked_sub(input.0.len()).ok_or_else(bad)?).ok_or_else(bad)?;
             let prefix = input.len()?;
-            if next == Some(offset) {
-                if prefix != 0 {
-                    return Err(bad());
-                }
-                next = if restarts.0.is_empty() { None } else { Some(restarts.u24()?) };
-            }
+            (next, restarts) = seek::block::advance(next, restarts, offset, prefix).ok_or_else(bad)?;
             let value = input.len()?;
             next_key(key, prefix, input.take(value >> 3)?)?;
             self.record(kind, value & 7, key, &mut input, layout)?;

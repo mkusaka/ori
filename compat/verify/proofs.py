@@ -457,6 +457,11 @@ PROOFS = [
          "postcondition not satisfied"),
         ("descend", SEEK_BLOCK, "if selected {", "if !selected {", "postcondition not satisfied"),
         ("descend", SEEK_BLOCK, "*pos = child;", "*pos = 0;", "postcondition not satisfied"),
+        ("frame", SEEK_BLOCK, "(tail[0] as usize) * 256", "(tail[0] as usize) * 128", "postcondition not satisfied"),
+        ("validate", SEEK_BLOCK, "prev = Some(restart(records, records.len(), prev, base, offset)?);",
+         "prev = Some(restart(records, records.len(), None, base, offset)?);", "invariant not satisfied at end of loop body"),
+        ("advance", SEEK_BLOCK, "if prefix != 0 {\n        return None;", "if prefix > 1 {\n        return None;",
+         "postcondition not satisfied"),
     ]),
     ("F12", "verus", "compat/verify/fori_cache.rs", set(), [
         ("invalidate", CACHE_DECISION, "    *valid = None;", "    let _ = valid;", "postcondition not satisfied"),
