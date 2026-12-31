@@ -472,15 +472,26 @@ fn create_with<H: HashKind>(
 ) -> Result<ExitStatus> {
     let mut recovery = None;
     let result = create_inner(ctx, store, op, args, capture, &mut recovery);
-    if let Some(saved) = recovery {
-        if matches!(result, Ok(ExitStatus::Success)) {
+    if let Some((id, saved)) = recovery {
+        // Cleanup can run checkout filters after the committed hook has returned.
+        let checked = revision::refs::<H>(&ctx.repo.layout).and_then(|live| store::verify(&*live, id, &[id]));
+        let success = matches!(result, Ok(ExitStatus::Success));
+        if success && checked.is_ok() {
             saved.done();
         } else {
-            drop(saved);
+            if checked.is_err() {
+                saved.done();
+                drop(Recovery::new("a stash commit", id));
+            } else {
+                drop(saved);
+            }
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "Worktree cleanup may be incomplete. Check 'git status' before retrying; another stash push may save unintended deletions."
             );
+            if success {
+                checked.map_err(Error::after_ref_publication)?;
+            }
         }
     }
     result
@@ -492,7 +503,7 @@ fn create_inner<H: HashKind>(
     op: &[u8],
     args: &[OsString],
     capture: Option<&mut Option<Id<H>>>,
-    recovery: &mut Option<Recovery>,
+    recovery: &mut Option<(Id<H>, Recovery)>,
 ) -> Result<ExitStatus> {
     let push = op != b"create";
     let (mut quiet, mut keep) = (false, false);
@@ -772,10 +783,10 @@ fn create_inner<H: HashKind>(
     // A committed hook can redirect the slot to a branch with the same ID.
     let verify_saved = |ctx: &Context<'_>, stash| {
         let live = revision::refs::<H>(&ctx.repo.layout)?;
-        if live.resolve(RefName::new(b"HEAD")?)? != head || store::tip(&*live)? != Some(stash) {
+        if live.resolve(RefName::new(b"HEAD")?)? != head {
             return Err(Error::invalid("reference changed after saving stash"));
         }
-        Ok(())
+        store::verify(&*live, stash, &[stash])
     };
     let save_index = |tree| commit(&objects, tree, &[id], &ident, &[b"index on ".as_slice(), &label, b"\n"].concat());
     if patch {
@@ -798,7 +809,7 @@ fn create_inner<H: HashKind>(
                 let Some(work_tree) = work_tree else { return Ok(None) };
                 let stash = commit(&objects, work_tree, &[id, saved], &ident, &summary)?;
                 store::publish(ctx, store, previous, stash, &summary)?;
-                *recovery = Some(Recovery::new("stash@{0}", stash));
+                *recovery = Some((stash, Recovery::new("stash@{0}", stash)));
                 verify_saved(ctx, stash)?;
                 if !quiet {
                     ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
@@ -1220,7 +1231,7 @@ fn create_inner<H: HashKind>(
     }
     let index = &snapshot.index;
     store::publish(ctx, store, previous, stash, &summary)?;
-    *recovery = Some(Recovery::new("stash@{0}", stash));
+    *recovery = Some((stash, Recovery::new("stash@{0}", stash)));
     if !quiet {
         ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
     }

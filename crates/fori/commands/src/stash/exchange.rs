@@ -280,8 +280,16 @@ fn import<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, name: &[u8]) 
     }
     // Each committed hook can change the slot. Only our own last write can
     // authorize the next append, never a fresh observation of a peer's tip.
+    // Check each direct tip, but read the growing log only once. Consecutive
+    // identical IDs are no-op updates, not additional reflog entries.
+    let total = entries.len();
+    let mut expected = Vec::new();
     for (count, (id, message)) in entries.into_iter().rev().enumerate() {
-        if let Err(err) = store::publish(ctx, store, previous_tip, id, &message) {
+        if expected.last() != Some(&id) {
+            expected.push(id);
+        }
+        let suffix = if count + 1 == total { expected.as_slice() } else { &[] };
+        if let Err(err) = store::append(ctx, store, previous_tip, id, &message, suffix) {
             if count != 0
                 && let Some(last) = previous_tip
             {

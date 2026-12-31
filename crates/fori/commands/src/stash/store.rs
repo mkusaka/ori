@@ -33,6 +33,34 @@ pub(super) fn publish<H: HashKind>(
     id: Id<H>,
     message: &[u8],
 ) -> Result<()> {
+    append(ctx, store, previous, id, message, &[id])
+}
+
+// A reflog-only edit can remove the saved entry without changing refs/stash.
+pub(super) fn verify<H: HashKind>(live: &dyn RefStore<H>, id: Id<H>, expected: &[Id<H>]) -> Result<()> {
+    if tip(live)? != Some(id) {
+        return Err(Error::invalid("refs/stash changed after publication"));
+    }
+    if !expected.is_empty() {
+        let log = live.reflog_for_edit(RefName::new(STASH)?)?;
+        let mut entries = log.checked_entries().rev();
+        for &saved in expected.iter().rev() {
+            if entries.next().transpose()?.is_none_or(|entry| entry.new != saved) {
+                return Err(Error::invalid(format!("stash reflog no longer records saved commit {saved}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn append<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    previous: Option<Id<H>>,
+    id: Id<H>,
+    message: &[u8],
+    expected: &[Id<H>],
+) -> Result<()> {
     let edit = Edit {
         name: RefName::new(STASH)?,
         change: Change::Set(id),
@@ -41,10 +69,10 @@ pub(super) fn publish<H: HashKind>(
         message,
     };
     let result = refs::publish(ctx, store, &[edit], true);
-    // The committed hook can delete, advance or redirect the slot. A reftable
-    // reader opened before publication still sees its original snapshot.
-    let live = revision::refs::<H>(&ctx.repo.layout).and_then(|refs| tip(&*refs));
-    if matches!(live, Ok(Some(current)) if current == id) {
+    // A reftable reader opened before publication still sees its original snapshot.
+    let expected = if result.is_err() { std::slice::from_ref(&id) } else { expected };
+    let checked = revision::refs::<H>(&ctx.repo.layout).and_then(|live| verify(&*live, id, expected));
+    if checked.is_ok() {
         return result.inspect_err(|_| drop(Recovery::new("stash@{0}", id)));
     }
     if result.is_ok() || result.as_ref().is_err_and(|err| err.is_ref_published()) {
@@ -52,7 +80,7 @@ pub(super) fn publish<H: HashKind>(
     }
     result?;
     eprintln!("Inspect 'git stash list' before retrying.");
-    Err(live.err().unwrap_or_else(|| Error::invalid("refs/stash changed after publication")).after_ref_publication())
+    checked.map_err(Error::after_ref_publication)
 }
 
 pub(super) fn clear<H: HashKind>(

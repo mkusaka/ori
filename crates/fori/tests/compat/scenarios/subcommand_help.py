@@ -66,7 +66,17 @@ def operands(r):
     yield step('maintenance', 'bogus', '-h')
 
 
+def prune(r):
+    oid = r.setup('hash-object', '-w', '--stdin', data=b'keep\n').strip().decode()
+    loose = r.root/'.git/objects'/oid[:2]/oid[2:]
+    before = loose.stat().st_ino, loose.read_bytes()
+    for flag in ('-h', '--help-all'):
+        yield step('prune', flag)
+        assert (loose.stat().st_ino, loose.read_bytes()) == before
+
+
 cases = {
+    'tools.prune-help': prune,
     'tools.group-short': lambda r: groups(r, '-h'),
     'tools.group-full': lambda r: groups(r, '--help-all'),
     'tools.group-complete': lambda r: groups(r, COMPLETE),

@@ -72,6 +72,20 @@ pub(super) fn write(out: &mut dyn Write, name: &[u8]) -> io::Result<()> {
 ",
             );
         }
+        b"prune" => {
+            return out.write_all(
+                b"
+    -n, --[no-]dry-run    do not remove, show only
+    -v, --[no-]verbose    report pruned objects
+    --[no-]progress       show progress
+    --[no-]expire <expiry-date>
+                          expire objects older than <time>
+    --[no-]exclude-promisor-objects
+                          limit traversal to objects outside promisor packfiles
+
+",
+            );
+        }
         b"rm" => {
             return out.write_all(
                 b"

@@ -709,6 +709,8 @@ fi
                 check(r.oid('refs/heads/peer') == old, (case, 'changed peer target'))
             r.git('fsck --strict')
         stash_committed_peers(base/str(table)/'committed', table)
+        stash_log_peers(base/str(table)/'log', table)
+        stash_filter_peers(base/str(table)/'filter', table)
         stash_exchange_peers(base/str(table)/'exchange', table)
         stash_selector_guards(base/str(table)/'selectors', table, trace)
     stash_cut_peer(base/'cut', trace)
@@ -766,6 +768,100 @@ fi
             retry = r.run('stash store ' + published, exe=FORI)
             check(not retry.returncode and r.oid('refs/stash') == published, (cmd, retry.stderr))
             r.git('fsck --strict')
+
+
+def stash_log_peers(base, table):
+    # The committed hook can remove the log entry while leaving the direct tip intact.
+    for command in ('push', 'patch', 'store', 'import'):
+        changes = ('expire', 'delete', 'drop')
+        if command == 'import':
+            changes += ('earlier',)
+        for change in changes:
+            r = Repo(base/command/change, FORI, {}, table, algorithm='sha256' if table else 'sha1')
+            head = r.oid()
+            path = r.root/'two'
+            path.write_bytes(b'older\n')
+            r.git('stash push -qm older')
+            older = r.oid('refs/stash')
+            path.write_bytes(b'pending\n')
+            cmd, data = 'stash push -m pending', b''
+            if command == 'patch':
+                cmd, data = 'stash push -p', b'y\n'
+            if command == 'store':
+                cmd = 'stash store -q ' + r.git('stash create pending').decode()
+            if command == 'import':
+                r.git('mktree')
+                r.git('stash push -qm pending')
+                r.git('stash export --to-ref refs/heads/transfer')
+                r.git('stash clear')
+                path.write_bytes(b'pending\n')
+                cmd = 'stash import transfer'
+            entries = r.git('ls-files -s')
+            action = {'expire': 'expire --expire=all refs/stash', 'delete': 'delete refs/stash@{0}',
+                      'drop': 'drop refs/stash', 'earlier': 'delete refs/stash@{1}'}[change]
+            count = 2 if command == 'import' else 1
+            hook = r.dot/'hooks/reference-transaction'
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(f'''#!/bin/sh
+if test "$1" = committed && grep ' refs/stash$' >>.git/observed &&
+   test "$(wc -l <.git/observed)" -eq {count}; then
+    git -c core.hooksPath=/dev/null reflog {action} && echo yes >.git/edited || exit 1
+fi
+''')
+            hook.chmod(0o755)
+            p = r.run(cmd, data, exe=FORI)
+            check(p.returncode == 128 and (r.dot/'edited').read_bytes() == b'yes\n', (cmd, change, p.stderr))
+            observed = (r.dot/'observed').read_text().splitlines()
+            saved = observed[-1].split()[1]
+            check(len(observed) == count and r.oid('refs/stash') == saved, (cmd, change, observed))
+            check(b'git stash apply ' + saved.encode() in p.stderr and b'stash@{0}' not in p.stderr, p.stderr)
+            check(b'Saved working directory' not in p.stdout and r.git('show ' + saved + ':two') == b'pending', cmd)
+            check(path.read_bytes() == b'pending\n' and r.git('ls-files -s') == entries and r.oid() == head, cmd)
+            log = r.git('reflog show --format=%H refs/stash')
+            expected = {'delete': older.encode(), 'earlier': saved.encode()}.get(change, b'')
+            check(log == expected, (cmd, change, log))
+            if change == 'earlier':
+                check(older.encode() in p.stderr, p.stderr)
+            check(not list(r.dot.rglob('*.lock')), cmd)
+            hook.unlink()
+            r.git('update-ref refs/stash ' + older + ' ' + saved)
+            retry = r.run('stash store ' + saved, exe=FORI)
+            check(not retry.returncode and r.oid('stash@{0}') == saved, (cmd, retry.stderr))
+            r.git('fsck --strict')
+
+
+def stash_filter_peers(base, table):
+    for change, action in [('delete', 'update-ref -d refs/stash'), ('advance', 'update-ref refs/stash HEAD'),
+                           ('expire', 'reflog expire --expire=all refs/stash')]:
+        r = Repo(base/change, FORI, {}, table, algorithm='sha256' if table else 'sha1')
+        path = r.root/'two'
+        path.write_bytes(b'pending\n')
+        head, entries = r.oid(), r.git('ls-files -s')
+        (r.dot/'info').mkdir(exist_ok=True)
+        (r.dot/'info/attributes').write_text('two filter=sample\n')
+        r.git(['config', 'filter.sample.smudge', f'''if test ! -e .git/changed; then
+    git rev-parse --verify refs/stash >.git/saved && git {action} && echo yes >.git/changed || exit 1
+fi
+cat'''])
+        p = r.run('stash push -q', exe=FORI)
+        check(p.returncode == 128 and (r.dot/'changed').read_bytes() == b'yes\n', (change, p.stderr))
+        saved = (r.dot/'saved').read_bytes().strip()
+        check(b'git stash apply ' + saved in p.stderr and b'stash@{0}' not in p.stderr, p.stderr)
+        check(r.git('show ' + saved.decode() + ':two') == b'pending', change)
+        check(r.oid() == head and r.git('ls-files -s') == entries and not list(r.dot.rglob('*.lock')), change)
+        if change == 'delete':
+            check(r.run('rev-parse --verify refs/stash').returncode != 0, change)
+        elif change == 'advance':
+            check(r.oid('refs/stash') == head, change)
+        else:
+            check(r.oid('refs/stash').encode() == saved and not r.git('stash list'), change)
+        # Reset may have completed, or checkout may already have restored the original.
+        check(path.read_bytes() in (b'two\n', b'pending\n'), (change, path.read_bytes()))
+        r.git('config --unset filter.sample.smudge')
+        r.git('restore -- two')
+        r.git('stash apply ' + saved.decode())
+        check(path.read_bytes() == b'pending\n', change)
+        r.git('fsck --strict')
 
 
 def stash_exchange_peers(base, table):
