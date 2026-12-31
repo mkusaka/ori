@@ -140,7 +140,8 @@ pub(super) enum Prepared<H: HashKind> {
 }
 
 impl<H: HashKind> Move<H> {
-    fn prepare(self, ctx: &Context<'_>, force: bool, group: bool) -> Result<Move<H, Prepared<H>>> {
+    fn prepare(self, ctx: &Context<'_>, opts: &super::Options, group: bool) -> Result<Move<H, Prepared<H>>> {
+        let force = opts.force;
         let Self { repo, dir, head, checkout, target, display } = self;
         let mut sink = io::sink();
         let mut child = children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
@@ -151,10 +152,13 @@ impl<H: HashKind> Move<H> {
             }
             Destination::Local(id) => (id, None),
             Destination::Fetch(request) => {
-                if child.repo.config.boolean("submodule.recurse", false)? || head.is_none() {
+                let (Some(before), false) = (head, child.repo.config.boolean("submodule.recurse", false)?) else {
                     return Err(Error::unsupported("recursive or unborn submodule fetch"));
-                }
+                };
                 checkout.check(&child.repo, &child.overrides, head)?;
+                if opts.recursive {
+                    super::recursive::check_fetch_source(&child, before)?;
+                }
                 let pending = prepare_update(&child, request)?;
                 (pending.target(), Some(pending))
             }
@@ -167,6 +171,9 @@ impl<H: HashKind> Move<H> {
             }
             let objects = child.objects::<H>()?;
             if fetch.is_some() {
+                if opts.recursive && super::recursive::has_links(&objects, id, &mut Vec::new())? {
+                    return Err(Error::unsupported("recursive fetch would introduce nested gitlinks"));
+                }
                 switch::check_submodule_update(&child, &objects, before, id, force)?;
                 child.repo.layout.alternates.pop();
             } else if !switch::probe_submodule_update(&child, &objects, before, id, force)? {
@@ -187,7 +194,7 @@ pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     changes: Vec<Move<H>>,
     descendants: &mut super::recursive::Groups<H>,
-    force: bool,
+    opts: &super::Options,
 ) -> Result<Vec<PreparedGroup<H>>> {
     let count = changes.len() + descendants.values().map(|group| group.populated.len()).sum::<usize>();
     if count > 32 {
@@ -220,10 +227,10 @@ pub(super) fn prepare<H: HashKind>(
     for (i, change) in changes.into_iter().enumerate() {
         // recursive::plan already probed each recursive parent and its leaves.
         let tree = descendants.get_mut(&i);
-        let mut group = vec![change.prepare(ctx, force, count > 1 && tree.is_none())?];
+        let mut group = vec![change.prepare(ctx, opts, count > 1 && tree.is_none())?];
         if let Some(tree) = tree {
             for leaf in tree.populated.drain(..) {
-                group.push(leaf.prepare(ctx, force, false)?);
+                group.push(leaf.prepare(ctx, opts, false)?);
             }
         }
         ready.push(group);

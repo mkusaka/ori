@@ -55,6 +55,42 @@ pub(super) struct Branch<H: HashKind> {
     pub(super) manifest: Option<Stamp>,
 }
 
+pub(super) fn has_links<H: HashKind>(store: &fori_odb::ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<bool> {
+    let kind = store.read(&id, buf)?;
+    if kind != super::ObjectKind::Commit {
+        return Err(Error::invalid("submodule target is not a commit"));
+    }
+    let tree = revision::tree_id(kind, id, buf)?;
+    let mut nested = false;
+    fori_diff::staged(
+        &stage::Store(store),
+        Some(tree),
+        &fori_index::Image::empty(),
+        fori_diff::Intent::Show,
+        |change| {
+            nested |= change.before.is_some_and(|i| i.mode == 0o160000);
+            Ok(())
+        },
+    )?;
+    Ok(nested)
+}
+
+// A fetched checkout has no descendant plan. Check both the current index
+// (including staged-only links) and HEAD before opening the transport.
+pub(super) fn check_fetch_source<H: HashKind>(ctx: &Context<'_>, head: Id<H>) -> Result<()> {
+    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    for slot in image.index.slots() {
+        let entry = image.index.entry(slot)?;
+        if entry.stage != 0 || matches!(entry.mode, 0o160000 | 0o040000) {
+            return Err(Error::unsupported("recursive fetch with nested or unresolved index"));
+        }
+    }
+    if has_links(&ctx.objects::<H>()?, head, &mut Vec::new())? {
+        return Err(Error::unsupported("recursive fetch with existing nested gitlinks"));
+    }
+    Ok(())
+}
+
 pub(super) fn plan<H: HashKind>(
     ctx: &Context<'_>,
     from: Id<H>,
@@ -180,28 +216,12 @@ pub(super) fn plan<H: HashKind>(
             *pin
         };
         let store = leaf.objects::<H>()?;
-        if !store.contains(&target)? {
+        let missing = !store.contains(&target)?;
+        if missing && (options.no_fetch || options.remote) {
             return Err(Error::unsupported("recursive submodule leaf requires fetch"));
         }
-        let kind = store.read(&target, &mut buf)?;
-        if kind != super::ObjectKind::Commit {
-            return Err(Error::invalid("submodule target is not a commit"));
-        }
-        let tree = revision::tree_id(kind, target, &buf)?;
-        let mut nested = false;
-        fori_diff::staged(
-            &stage::Store(&store),
-            Some(tree),
-            &fori_index::Image::empty(),
-            fori_diff::Intent::Show,
-            |change| {
-                if change.before.is_some_and(|i| i.mode == 0o160000) {
-                    nested = true;
-                }
-                Ok(())
-            },
-        )?;
-        if head == target && !nested {
+        let nested = !missing && has_links(&store, target, &mut buf)?;
+        if !missing && head == target && !nested {
             continue;
         }
         let position = start + 1 + populated.len();
@@ -210,7 +230,10 @@ pub(super) fn plan<H: HashKind>(
         }
         let display = super::display_path(&options.super_prefix, top, &dir);
         let mut children = Vec::new();
-        let ready = if nested {
+        let destination = if missing {
+            // Probe only once the private fetch has supplied the target tree.
+            super::Destination::Fetch(super::UpdateTarget::Pinned(target))
+        } else if nested {
             drop(store);
             if let Some(tree) = plan(&leaf, head, target, options, top, depth + 1, position)? {
                 if head == target && tree.populated.is_empty() {
@@ -221,19 +244,18 @@ pub(super) fn plan<H: HashKind>(
                 }
                 branches.extend(tree.branches);
                 children = tree.populated;
-                true
+                super::Destination::Local(target)
             } else {
-                false
+                super::Destination::Blocked
             }
-        } else {
-            switch::probe_submodule_update(&leaf, &store, head, target, false)?
-        };
-        let destination = if ready {
+        } else if switch::probe_submodule_update(&leaf, &store, head, target, false)? {
             super::Destination::Local(target)
         } else {
-            super::checkout_failure(target, &display)?;
             super::Destination::Blocked
         };
+        if matches!(destination, super::Destination::Blocked) {
+            super::checkout_failure(target, &display)?;
+        }
         pins.push((path.clone(), *pin));
         populated.push(super::Move { checkout, repo: leaf.repo, display, dir, head: Some(head), target: destination });
         populated.extend(children);

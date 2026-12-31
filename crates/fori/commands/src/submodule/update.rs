@@ -522,7 +522,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         return Ok(ExitStatus::Success);
     }
     let mut parent = Parent::capture(ctx)?;
-    let groups = batch::prepare(ctx, plan.changes, &mut plan.descendants, plan.opts.force)?;
+    let groups = batch::prepare(ctx, plan.changes, &mut plan.descendants, &plan.opts)?;
     // An unchanged ancestor can own several moves, but not later siblings.
     let mut scopes = vec![Vec::new(); groups.len()];
     for scope in &plan.parents {
@@ -945,14 +945,14 @@ impl<H: HashKind> Plan<H> {
             if !self.opts.remote && !self.opts.recursive && !self.opts.force && head == Some(entry.id) {
                 continue;
             }
+            if self.opts.recursive && self.opts.force {
+                return Err(Error::unsupported("recursive forced checkout"));
+            }
             let mut checkout = batch::Checkout::capture(&repo, resolved.name)?;
             let target = if self.opts.remote {
                 let branch = super::remote::branch(ctx, &cfg, name, false)?;
                 let remote = super::remote::name(ctx, &repo, module.url)?;
                 if !self.opts.no_fetch {
-                    if self.opts.recursive {
-                        return Err(Error::unsupported("multiple or recursive submodule transitions"));
-                    }
                     let request = UpdateTarget::Remote { remote: remote.to_vec(), branch };
                     self.schedule(Move { repo, dir, head, checkout, target: Destination::Fetch(request), display })?;
                     continue;
@@ -964,9 +964,6 @@ impl<H: HashKind> Plan<H> {
             if self.opts.force || head != Some(target) {
                 if self.opts.recursive && !self.changes.is_empty() && self.strategy.is_some() {
                     return Err(Error::unsupported("multiple populated submodule transitions"));
-                }
-                if self.opts.recursive && self.opts.force {
-                    return Err(Error::unsupported("recursive forced checkout"));
                 }
                 let mut sink = io::sink();
                 let child = super::children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
@@ -995,10 +992,11 @@ impl<H: HashKind> Plan<H> {
                     self.schedule(Move { repo: nested.repo, dir, head, checkout, target, display })?;
                     continue;
                 }
-                if self.opts.recursive {
-                    let (Some(before), Destination::Local(to)) = (head, &target) else {
-                        return Err(Error::unsupported("recursive submodule update requiring fetch"));
-                    };
+                // Fetched leaves are inspected against the private store in batch preparation.
+                if self.opts.recursive
+                    && let Destination::Local(to) = &target
+                {
+                    let before = head.ok_or_else(|| Error::unsupported("recursive update on unborn branch"))?;
                     let Some(nested) = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd, depth, 0)? else {
                         checkout_failure(*to, &display)?;
                         self.last_blocked = Some(self.changes.len());

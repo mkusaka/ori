@@ -2816,6 +2816,111 @@ def local_siblings(base, trace, table):
     print('PASS local submodule siblings preserved peer and parent changes', backend, len(cases))
 
 
+def recursive_fetch_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    backend = 'reftable' if table else 'files'
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = backend
+    for name in ('source', 'middle'):
+        seed.git('clone -q . ../' + name)
+    permit = '-c protocol.file.allow=always '
+    seed.git('-C ../middle ' + permit + 'submodule add -q --name child ' +
+             shlex.quote(str(seed.base/'source')) + ' deep/sub')
+    seed.git('-C ../middle commit -qm register')
+    seed.git(permit + 'submodule add -q --name parent ../middle middle')
+    seed.git('commit -qm register')
+    seed.git(permit + 'submodule update -q --init --recursive')
+    middle = '-C middle '
+    leaf = '-C middle/deep/sub '
+    check(seed.git(leaf + 'rev-parse --show-ref-format') == backend.encode(), backend)
+    (seed.base/'source/one').write_bytes(b'incoming\n')
+    seed.git('-C ../source commit -qam incoming')
+    tip = seed.git('-C ../source rev-parse HEAD').decode()
+    seed.git('-C ../source switch -qc nested')
+    seed.git('-C ../source update-index --add --cacheinfo 160000,' + seed.a + ',nested')
+    seed.git('-C ../source commit -qm nested')
+    nested = seed.git('-C ../source rev-parse HEAD').decode()
+    seed.git('-C ../source switch -q main')
+    refusals = ('no-fetch', 'staged-link', 'existing-link', 'incoming-link', 'dirty')
+    for case in (*refusals, 'prepared', 'stage', 'pin', 'manifest', 'checkout', 'unrelated', 'clean'):
+        r = Repo(base/case, FORI, trace, table, seed=seed)
+        target = nested if case == 'incoming-link' else tip
+        r.git(middle + 'update-index --cacheinfo 160000,' + target + ',deep/sub')
+        r.git(middle + 'commit -qm pin')
+        r.git('add middle')
+        r.git(middle + 'switch -q --detach HEAD^')
+        admin = r.dot/'modules/parent'
+        child = admin/'modules/child'
+        payload = r.root/'middle/deep/sub/one'
+        command = permit + 'submodule update --recursive'
+        if case in ('staged-link', 'existing-link'):
+            r.git(leaf + 'update-index --add --cacheinfo 160000,' + r.a + ',extra')
+            if case == 'existing-link':
+                r.git(leaf + 'commit -qm extra')
+                r.git(leaf + 'update-index --force-remove extra')
+        elif case == 'dirty':
+            payload.write_bytes(b'keep\n')
+        elif case == 'no-fetch':
+            command += ' --no-fetch'
+
+        def state():
+            files = (admin/'index', child/'index', child/'config', r.root/'middle/.gitmodules', payload)
+            return ([(p.stat().st_ino, p.read_bytes()) for p in files], r.git(middle + 'rev-parse HEAD'),
+                    r.git(leaf + 'rev-parse HEAD'))
+
+        def unpublished():
+            check(r.git(leaf + 'rev-parse origin/main').decode() == r.b, case)
+            check(r.run(leaf + 'cat-file -e ' + target).returncode != 0, (case, 'leaked private target'))
+            check(not (child/'FETCH_HEAD').exists(), case)
+
+        unpublished()
+        if case in refusals:
+            before = state()
+            result = r.run(command, exe=FORI)
+            check(result.returncode == 128 and state() == before, (case, result.stderr))
+            unpublished()
+        else:
+            saved = []
+
+            def edit():
+                if case == 'prepared':
+                    r.git(leaf + 'config peer.value kept')
+                elif case == 'stage':
+                    payload.write_bytes(b'peer\n')
+                    r.git(leaf + 'add one')
+                elif case in ('pin', 'checkout'):
+                    r.git(middle + 'update-index --cacheinfo 160000,' + r.b + ',deep/sub')
+                elif case == 'manifest':
+                    r.git(middle + 'config -f .gitmodules submodule.child.update none')
+                elif case == 'unrelated':
+                    r.git(middle + 'branch peer HEAD')
+                saved.append(state())
+
+            held = []
+            if case in ('prepared', 'checkout'):
+                lock = 'modules/parent/' + ('index.lock' if case == 'prepared' else 'modules/child/index.lock')
+                held.append(lock)
+                gate = 'after-create ' + lock
+            else:
+                gate = 'rename modules/child/' + ('reftable/tables.list' if table else 'refs/remotes/origin/main')
+            ok = case in ('clean', 'unrelated')
+            result = r.overlap(command, gate, 'rev-parse HEAD', receipt=edit, pause_candidate=True,
+                               held=held, success=(ok, True))
+            check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
+            check(r.git(middle + 'rev-parse HEAD') == r.git('rev-parse :middle'), case)
+            if case == 'prepared':
+                unpublished()
+                check(r.git(leaf + 'config peer.value') == b'kept' and state()[0][1:] == saved[0][0][1:], case)
+            else:
+                check(r.git(leaf + 'rev-parse origin/main').decode() == tip, case)
+                if ok:
+                    check(state()[-1].decode() == tip and payload.read_bytes() == b'incoming\n', case)
+                else:
+                    check(saved == [state()] and state()[-1].decode() == r.b, case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        for args in ('', middle, leaf):
+            r.git(args + 'fsck --strict')
+
+
 def fetched_checkout(base, trace, table):
     backend = 'reftable' if table else 'files'
     point = 'rename modules/sub/' + ('reftable/tables.list' if table else 'refs/remotes/origin/main')
@@ -4739,6 +4844,7 @@ def main():
                 worktree_branch_preflight(base/('branch-preflight-' + backend), trace, backend == 'reftable')
                 worktree_shadow_peer(base/('shadow-' + backend), trace, backend == 'reftable')
                 retire_refs(base/('retire-' + backend), trace, backend == 'reftable')
+                recursive_fetch_peers(base/('recursive-fetch-' + backend), trace, backend == 'reftable')
                 fetched_checkout(base/('fetched-' + backend), trace, backend == 'reftable')
                 deinit_peers(base/('deinit-' + backend), trace, backend == 'reftable')
                 sync_peers(base/('sync-' + backend), trace, backend == 'reftable')

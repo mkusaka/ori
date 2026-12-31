@@ -8401,6 +8401,51 @@ def module_recursive_groups(r, moving, blocked, init=False):
         r.setup(*leaf, 'fsck', '--strict')
 
 
+def module_recursive_fetch(r, mode):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always', '-c', 'maintenance.auto=false')
+    outer = ()
+    if mode in ('moving', 'stable'):
+        r.setup('init', '-q', '../outer')
+        outer = ('-C', '../outer')
+        r.setup(*outer, *permit, 'submodule', 'add', '--name', 'parent', '../repo', 'middle')
+        r.setup(*outer, 'commit', '-qm', 'register')
+        r.setup(*outer, *permit, 'submodule', 'update', '--init', '--recursive')
+    if mode == 'siblings':
+        r.setup(*permit, 'submodule', 'add', '--name', 'second', '../child', 'other')
+        r.setup('commit', '-qm', 'sibling')
+    middle = (*outer, '-C', 'middle') if outer else ()
+    old = r.setup(*middle, 'rev-parse', ':sub')
+    r.write('../child/a', b'next')
+    r.setup('-C', '../child', 'commit', '-qam', 'next')
+    tip = r.setup('-C', '../child', 'rev-parse', 'HEAD')
+    paths = ('sub', 'other') if mode == 'siblings' else ('sub',)
+    for path in paths:
+        assert r.setup(*middle, '-C', path, 'rev-parse', 'HEAD') == old != tip
+        if mode != 'remote':
+            r.setup(*middle, 'update-index', '--cacheinfo', '160000', tip.strip().decode(), path)
+    if mode == 'moving':
+        r.setup(*middle, 'commit', '-qm', 'new pin')
+        parent = r.setup(*middle, 'rev-parse', 'HEAD')
+        r.setup(*outer, 'add', 'middle')
+        r.setup(*middle, 'checkout', '-q', 'HEAD^')
+    if mode == 'helper':
+        yield step(*permit, 'submodule--helper', 'update', '--recursive', '--super-prefix=prefix//')
+    else:
+        extra = ('--remote',) if mode == 'remote' else ()
+        yield step(*outer, *permit, 'submodule', 'update', '--recursive', *extra)
+    if mode == 'moving':
+        assert r.setup(*middle, 'rev-parse', 'HEAD') == parent
+    for path in paths:
+        args = (*middle, '-C', path)
+        assert r.setup(*args, 'rev-parse', 'HEAD') == tip
+        assert r.setup(*args, 'rev-parse', 'origin/HEAD') == tip
+        assert r.setup(*args, 'show', ':a') == b'next'
+        assert r.setup(*middle, 'rev-parse', ':' + path) == (old if mode == 'remote' else tip)
+        r.setup(*args, 'fsck', '--strict')
+    r.setup(*middle, 'fsck', '--strict')
+
+
 def module_cached_remote(r, mode):
     registered_child(r)
     tip = r.setup('rev-parse', ':sub')
@@ -9785,6 +9830,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
          'submodule.recursive-ancestors': module_recursive_ancestors,
+         **{'submodule.recursive-fetch-' + mode: lambda r, m=mode: module_recursive_fetch(r, m)
+            for mode in ('pinned', 'remote', 'moving', 'stable', 'siblings', 'helper')},
          **{'submodule.cached-remote-' + mode: lambda r, m=mode: module_cached_remote(r, m)
             for mode in ('default', 'manifest', 'override', 'inherit', 'helper', 'blocked')},
          'submodule.recursive-chain': module_recursive_chain,
