@@ -53,13 +53,13 @@ async fn replacement() -> io::Result<()> {
     );
     let (socket, observed, _release) = worker(r"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false).await?;
     let sender = socket.http_one().await?;
-    *client.active.lock().await = Some((url.clone(), sender));
+    *client.active.lock().await = Some((url.clone(), sender, false));
     let response = client.exchange(&url, &Operation::Discovery, false).await?;
     assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "ok");
     observed.recv().await.unwrap();
     {
         let cached = client.active.lock().await;
-        let Some((_, Sender::One(tx, _))) = cached.as_ref() else { panic!("missing HTTP/1 sender") };
+        let Some((_, Sender::One(tx, _), false)) = cached.as_ref() else { panic!("missing HTTP/1 sender") };
         assert!(!tx.is_closed());
     }
     let op = Operation::Rpc(Bytes::from_static(b"0000"));
@@ -100,7 +100,7 @@ async fn body(response: &str, success: bool, complete: bool) -> io::Result<()> {
     );
     let (socket, observed, release) = worker(response, success).await?;
     let closed = socket.closed.clone();
-    *client.active.lock().await = Some((url.clone(), socket.http_one().await?));
+    *client.active.lock().await = Some((url.clone(), socket.http_one().await?, false));
     let response = client.exchange(&url, &Operation::Download, false).await?;
     let mut collect = std::pin::pin!(response.into_body().collect());
     or(async { observed.recv().await.unwrap() }, async {

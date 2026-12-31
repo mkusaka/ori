@@ -79,7 +79,7 @@ async fn run(stop: Stop, service: Service, payload: &[u8]) -> io::Result<()> {
         None
     };
     let closed = matches!(stop, Stop::TunnelEof).then(Arc::<AtomicBool>::default);
-    *client.active.lock().await = Some((url.clone(), Sender::One(tx, closed.clone())));
+    *client.active.lock().await = Some((url.clone(), Sender::One(tx, closed.clone()), false));
     let op = if payload.len() > 65536 {
         use std::io::Write;
         let tmp =

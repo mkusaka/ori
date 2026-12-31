@@ -122,9 +122,12 @@ CONNECT (`http.proxy`, `https_proxy` or `HTTPS_PROXY`).
 `no_proxy` takes precedence over `NO_PROXY`. Use comma-separated domain
 names, literal addresses or IPv4 ranges such as `192.0.2.0/24`. Address
 ranges match literal IPv4 hosts only, not names that resolve to those
-addresses. Use `*` alone to bypass all proxies. A redirect that would
-switch between a configured proxy and direct access is refused before
-the next request. Update `fori-http` alongside `fori` for this check.
+addresses. Use `*` alone to bypass all proxies. If the first connection
+uses an HTTP proxy, a discovery redirect to an excluded host goes direct,
+without proxy credentials. Further redirects can use the same proxy again.
+If the original host bypassed a configured proxy, the worker has no proxy
+settings and refuses a redirect that would require them. SOCKS routes
+cannot switch to direct access. Update `fori-http` alongside `fori`.
 
 For a proxy connection, `GIT_HTTP_PROXY_AUTHMETHOD` overrides
 `remote.<name>.proxyAuthMethod`, which overrides the URL-matched

@@ -74,7 +74,7 @@ type RetryTrace = fn(Option<u64>, Duration) -> io::Result<()>;
 
 pub struct Client<C> {
     connect: C,
-    active: Mutex<Option<(Uri, Sender)>>,
+    active: Mutex<Option<(Uri, Sender, bool)>>,
     follow: Follow,
     pub(crate) retry: super::http_settings::Retry,
     pub(crate) retry_trace: Option<RetryTrace>,
@@ -708,7 +708,7 @@ where
         }
     }
 
-    async fn open(&self, url: &Uri) -> io::Result<Sender> {
+    async fn open(&self, url: &Uri, proxy: Option<&Uri>) -> io::Result<Sender> {
         // Substitute only the TCP destination. Host, credential scope and
         // redirect checks always see the original authority.
         let resolved = self.resolved.as_ref().filter(|_| self.origin.as_ref().is_some_and(|base| same(base, url)));
@@ -731,8 +731,8 @@ where
                 origin,
                 (policy, self.family),
                 resolved,
-                self.proxy.as_ref(),
-                self.proxy_login.as_ref(),
+                proxy,
+                proxy.and(self.proxy_login.as_ref()),
                 self.socks.as_deref(),
             )
             .await?;
@@ -742,9 +742,9 @@ where
             return Self::handshake(socket, version).await;
         }
         if self.family != IpFamily::All && url.scheme_str() == Some("http") {
-            let hop = self.proxy.as_ref().unwrap_or(url);
+            let hop = proxy.unwrap_or(url);
             let host = hop.host().ok_or_else(|| invalid("missing host"))?.trim_matches(['[', ']']);
-            let address = if self.proxy.is_none() {
+            let address = if proxy.is_none() {
                 resolved
                     .and_then(Uri::host)
                     .map(|s| s.trim_matches(['[', ']']).parse().map_err(io::Error::other))
@@ -763,7 +763,7 @@ where
             }
             return Err(last);
         }
-        let (socket, version) = (self.connect)(self.proxy.as_ref().or(resolved).unwrap_or(url).clone()).await?;
+        let (socket, version) = (self.connect)(proxy.or(resolved).unwrap_or(url).clone()).await?;
         Self::handshake(socket, version).await
     }
     async fn handshake(
@@ -815,7 +815,7 @@ where
     async fn attempt(&self, url: &Uri, op: &Operation, fresh: bool) -> io::Result<Option<Response<Incoming>>> {
         let mut active = self.active.lock().await;
         let reused = !fresh
-            && active.as_ref().is_some_and(|(old, sender)| {
+            && active.as_ref().is_some_and(|(old, sender, _)| {
                 same(old, url)
                     && match sender {
                         Sender::One(tx, closed) => {
@@ -825,9 +825,16 @@ where
                     }
             });
         if !reused {
-            *active = Some((url.clone(), self.open(url).await?));
+            // Keep the forward request form and proxy credentials bound to the actual connection.
+            let proxy = self.proxy.as_ref().filter(|_| {
+                self.origin.as_ref().is_none_or(|origin| same(origin, url))
+                    || !url.host().is_some_and(super::http_settings::Target::bypass_host)
+            });
+            let forward = proxy.is_some() && url.scheme_str() == Some("http");
+            *active = Some((url.clone(), self.open(url, proxy).await?, forward));
         }
-        let (_, sender) = active.as_mut().ok_or_else(|| invalid("no HTTP connection"))?;
+        let (_, sender, forward) = active.as_mut().ok_or_else(|| invalid("no HTTP connection"))?;
+        let forward = *forward;
         let mut builder = Request::builder();
         if matches!(op, Operation::Discovery) {
             builder = builder.header("accept", "*/*");
@@ -892,7 +899,6 @@ where
             Protocol::V1 => builder.header("git-protocol", "version=1"),
             Protocol::V2 => builder.header("git-protocol", "version=2"),
         };
-        let forward = self.proxy.is_some() && url.scheme_str() == Some("http");
         if forward && let Some(value) = &self.proxy_login {
             builder = builder.header("proxy-authorization", value);
         }
@@ -1232,9 +1238,9 @@ where
                     if !same(&url, &target) && op.rpc() {
                         return Err(unsupported("cross-origin RPC redirect"));
                     }
-                    // The worker has only the selected route, never credentials for a bypassed proxy.
+                    // An initially bypassed route has no proxy settings. SOCKS stays fixed.
                     if !same(&url, &target)
-                        && (self.bypassed || self.proxy.is_some() || self.socks.is_some())
+                        && (self.bypassed || self.socks.is_some())
                         && target
                             .host()
                             .is_some_and(|host| super::http_settings::Target::bypass_host(host) != self.bypassed)
