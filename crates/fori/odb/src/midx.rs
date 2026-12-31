@@ -268,11 +268,11 @@ impl MultiIndex {
         Ok(())
     }
 
-    pub(super) fn find<H: HashKind>(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
+    pub(super) fn find<H: HashKind>(&self, id: &Id<H>, batch: bool) -> Result<Option<(usize, u64)>> {
         for layer in &self.layers {
-            match layer.find(id) {
+            match layer.find(id, batch) {
                 Ok(None) => (),
-                Err(err) if self.incremental => {
+                Err(err) if self.incremental && !matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
                     let _ = writeln!(std::io::stderr().lock(), "warning: ignoring multi-pack-index layer: {err}");
                     return Ok(None);
                 }
@@ -426,14 +426,21 @@ impl Layer {
         })?;
         Ok(Some(Self { data, packs, first_missing, unavailable, names, offsets, large, count, fan }))
     }
-    fn find<H: HashKind>(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
+    fn find<H: HashKind>(&self, id: &Id<H>, batch: bool) -> Result<Option<(usize, u64)>> {
         let (row, matched) = self.fan.search(&self.data, id.as_bytes(), self.names.start, H::LEN)?;
         if !matched {
             return Ok(None);
         }
         let pair = self.data.read::<8>(self.offsets.start + row * 8)?;
         let slot = word(&pair, 0)?;
-        let Some(pack) = *self.packs.get(slot).ok_or_else(invalid)? else {
+        let Some(pack) = *self.packs.get(slot).ok_or_else(|| {
+            if batch {
+                Error::invalid(format!("bad pack-int-id: {slot} ({} total packs)", self.packs.len()))
+            } else {
+                invalid()
+            }
+        })?
+        else {
             if let Some(Unavailable { report, pack }) = self.unavailable.get(&slot) {
                 report(&format!("packfile {} index unavailable", display_path(pack).display()));
             }

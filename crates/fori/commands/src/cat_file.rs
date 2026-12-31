@@ -565,9 +565,24 @@ impl Batch<'_> {
         let mut answers =
             Answers { index: None, reader: store.reader(), replacements: &replacements, bytes: Vec::new() };
         if self.all {
+            let contents = self.mode == Mode::Contents;
+            let header = contents
+                || self.filter.is_some()
+                || self.format.iter().any(|field| matches!(field, Field::Type | Field::Size | Field::Base));
+            answers.reader.batch_metadata(header);
+            let names_only = !header && !self.format.contains(&Field::Disk);
+            let size_only = !contents
+                && self.filter.is_none()
+                && !self.mapping.active()
+                && self.format.contains(&Field::Size)
+                && !self.format.iter().any(|field| matches!(field, Field::Type | Field::Base | Field::Disk));
             for id in store.all_ids()? {
-                let contents = self.mode == Mode::Contents;
-                if let Err(err) = self.emit(ctx, store, (id, None, b""), b"", contents, &mut answers) {
+                let projection = if names_only {
+                    None
+                } else {
+                    let Err(err) = self.emit(ctx, store, (id, None, b""), b"", contents, &mut answers) else {
+                        continue;
+                    };
                     // A failed check has emitted no bytes. Never append a missing
                     // record to a partially streamed body or hide an output error.
                     if contents
@@ -578,9 +593,31 @@ impl Batch<'_> {
                     {
                         return Err(err);
                     }
-                    write!(ctx.out, "{id} missing").map_err(output_error)?;
-                    ctx.out.write_all(&[self.output]).map_err(output_error)?;
+                    if size_only
+                        && matches!(err.reason(), Reason::Corrupt(_))
+                        && let Some(size) = answers.reader.untyped_batch_size(&id)?
+                    {
+                        Some(size)
+                    } else {
+                        write!(ctx.out, "{id} missing").map_err(output_error)?;
+                        ctx.out.write_all(&[self.output]).map_err(output_error)?;
+                        continue;
+                    }
+                };
+                // An all-object listing has neither a path mode nor trailing input.
+                let line = &mut answers.bytes;
+                line.clear();
+                for field in &self.format {
+                    match (field, projection) {
+                        (Field::Text(text), _) => line.extend_from_slice(text),
+                        (Field::Name, _) => line.extend_from_slice(id.hex().as_str().as_bytes()),
+                        (Field::Size, Some(size)) => write!(line, "{size}").map_err(output_error)?,
+                        (Field::Rest | Field::ObjectMode, _) => (),
+                        _ => return Err(Error::invalid("missing batch object metadata")),
+                    }
                 }
+                line.push(self.output);
+                ctx.out.write_all(line).map_err(output_error)?;
             }
             return Ok(());
         }

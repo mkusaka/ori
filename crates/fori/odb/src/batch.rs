@@ -12,6 +12,9 @@ impl<H: HashKind> ObjectStore<H> {
         let mut ids = Vec::new();
         for idx in self.indexes(true)?.iter() {
             idx.bulk()?;
+            if self.packs.report.is_some() {
+                idx.check_offset_pointers()?;
+            }
             for i in 0..idx.count {
                 ids.push(idx.id(i)?);
             }

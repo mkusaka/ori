@@ -153,6 +153,19 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     assert!(display.reverse().is_err());
     let eager = Index::<H>::parse(pack, raw.clone())?;
     eager.verify_names()?;
+    eager.check_offset_pointers()?;
+    if let Some((at, words)) = eager.offset_words(&raw) {
+        let remaining = raw.len() - at - 4 * words.len();
+        // The last eight bytes are never an addressable indirect offset.
+        for (back, valid) in [(16, true), (8, false), (0, false)] {
+            let slot = u32::try_from((remaining - back) / 8)?;
+            let mut bytes = raw.clone();
+            bytes[at..at + 4].copy_from_slice(&(0x8000_0000 | slot).to_be_bytes());
+            let probe = Index::<H>::parse(path.clone(), bytes)?;
+            assert_eq!(probe.check_offset_pointers().is_ok(), valid);
+            assert!(probe.offset(0).is_err());
+        }
+    }
     assert_eq!(eager.storage_position(pos, true, None)?, (row as usize, Some(pos + 32)));
     assert!(eager.rev.get().is_none());
     for damage in 0..3 {
@@ -176,7 +189,7 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     fs::write(dir.join("multi-pack-index"), &midx)?;
     let slots = [crate::pack::Slot::<H>::new(index.path.clone())];
     let multi = MultiIndex::load(&dir, &slots)?.ok_or("missing midx")?;
-    assert_eq!(multi.find(&key)?, Some((0, pos)));
+    assert_eq!(multi.find(&key, false)?, Some((0, pos)));
     assert!(slots[0].loaded().is_none());
     assert!(multi.bytes_read() < 8192);
     eprintln!(

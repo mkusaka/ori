@@ -57,7 +57,7 @@ impl<H: HashKind> ObjectStore<H> {
             |_, index, slot| {
                 count += 1;
                 if frames.is_ok() && checked.insert(slot) {
-                    frames = crate::pack::verify_frame(index);
+                    frames = crate::pack::frame_end(index).map(|_| ());
                 }
             },
             |_, _, _| Ok(()),

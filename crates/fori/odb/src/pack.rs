@@ -333,8 +333,12 @@ impl<H: HashKind> Snapshot<H> {
         Ok(())
     }
     pub(super) fn preferred(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
+        self.preferred_for(id, Lookup::Ordinary)
+    }
+
+    fn preferred_for(&self, id: &Id<H>, lookup: Lookup) -> Result<Option<(usize, u64)>> {
         for m in &self.multi {
-            if let Some((slot, offset)) = m.find(id)? {
+            if let Some((slot, offset)) = m.find(id, lookup != Lookup::Ordinary)? {
                 let entry = self.indexes.get(slot).ok_or_else(|| Error::corrupt("invalid pack slot"))?;
                 let Some(index) = entry.open(self.report)? else {
                     if let Some(report) = self.report {
@@ -347,6 +351,21 @@ impl<H: HashKind> Snapshot<H> {
                 };
                 // A damaged OOFF may still point at a valid but unrelated object.
                 if m.incremental && index.find(id)? != Some(offset) {
+                    if lookup == Lookup::BatchHeader {
+                        // An address in the pack header cannot alias a real object.
+                        if offset < 12 {
+                            return Ok(Some((slot, offset)));
+                        }
+                        match frame_end(index) {
+                            Ok(end) if offset > end => return Err(beyond_end()),
+                            Err(err)
+                                if !err.is_not_found() && !matches!(err.reason(), fori_core::Reason::Corrupt(_)) =>
+                            {
+                                return Err(err);
+                            }
+                            _ => (),
+                        }
+                    }
                     let _ = writeln!(
                         io::stderr().lock(),
                         "warning: ignoring inconsistent multi-pack-index offset for {id}"
@@ -536,6 +555,7 @@ impl<H: HashKind> ObjectStore<H> {
             scratch: Scratch::default(),
             headers: Default::default(),
             pin: true,
+            lookup: Lookup::Ordinary,
             frames: Frames::Required,
         }
     }
@@ -558,7 +578,15 @@ pub struct Reader<'a, H: HashKind> {
     scratch: Scratch<H>,
     headers: headers::Headers,
     pin: bool,
+    lookup: Lookup,
     frames: Frames,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Ordinary,
+    BatchDisk,
+    BatchHeader,
 }
 
 // Only read-only pack inspection can skip a pack that fails its opening checks.
@@ -752,9 +780,13 @@ fn delta_size(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflat
     Ok(delta::sizes(&mut &prefix[..n])?.1)
 }
 
-pub(super) fn verify_frame<H: HashKind>(index: &Index<H>) -> Result<()> {
+fn beyond_end() -> Error {
+    Error::invalid("offset beyond end of packfile (truncated pack?)")
+}
+
+pub(super) fn frame_end<H: HashKind>(index: &Index<H>) -> Result<u64> {
     let (file, metadata) = crate::open_pack_file(&index.path).map_err(|e| Error::io("open pack", &index.path, e))?;
-    pack_end(&file, metadata, index, None, &Frames::Required).map(|_| ())
+    pack_end(&file, metadata, index, None, &Frames::Required).map(|(end, _)| end)
 }
 
 fn pack_end<H: HashKind>(
@@ -859,6 +891,33 @@ impl<H: HashKind> Reader<'_, H> {
         self.reused_lookups
     }
 
+    /// Batch queries require a valid pack number. A disk-size-only query
+    /// uses reverse positions without requesting the object header.
+    pub fn batch_metadata(&mut self, header: bool) {
+        self.lookup = if header { Lookup::BatchHeader } else { Lookup::BatchDisk };
+    }
+
+    /// A size-only batch can project the low nibble of a one-byte header
+    /// without accepting its representation type as evidence of an object.
+    pub fn untyped_batch_size(&self, id: &Id<H>) -> Result<Option<u64>> {
+        let Some(catalog) = self.catalog.as_ref().filter(|_| self.lookup == Lookup::BatchHeader) else {
+            return Ok(None);
+        };
+        let Some((slot, offset)) = catalog.preferred_for(id, self.lookup)? else { return Ok(None) };
+        let index = catalog.indexes.get(slot).and_then(Slot::loaded).ok_or_else(invalid)?;
+        let Some(opened) = index.opened.get() else { return Ok(None) };
+        if offset >= 12 || offset >= opened.end {
+            return Ok(None);
+        }
+        let mut first = [0];
+        opened.file.read_exact_at(&mut first, offset).map_err(|e| Error::io("read pack", &index.path, e))?;
+        let metadata = opened.file.metadata().map_err(|e| Error::io("stat pack", &index.path, e))?;
+        if PackStamp::from(metadata) != opened.stamp {
+            return Err(Error::invalid("pack changed during size query"));
+        }
+        Ok((first[0] & 0x80 == 0).then_some(u64::from(first[0] & 15)))
+    }
+
     pub(super) fn rejected_frame(&self) -> bool {
         matches!(self.frames, Frames::Rejected)
     }
@@ -900,7 +959,7 @@ impl<H: HashKind> Reader<'_, H> {
             location.filter(|(name, _, _)| VERIFY && name == id)
         };
         let catalog = self.catalog.as_ref().ok_or_else(invalid)?;
-        let preferred = catalog.preferred(id)?;
+        let preferred = catalog.preferred_for(id, self.lookup)?;
         // Display walks often stay in a small history pack. Avoid promoting an
         // unrelated large index on misses. MIDX and verification keep priority.
         let display = !VERIFY || self.store.packs.report.is_some();
@@ -983,6 +1042,9 @@ impl<H: HashKind> Reader<'_, H> {
                     &local
                 }
             };
+            if self.lookup == Lookup::BatchHeader && offset > opened.end {
+                return Err(beyond_end());
+            }
             let mut started = false;
             let mut emit = |out: &mut W, kind, size| {
                 started = true;

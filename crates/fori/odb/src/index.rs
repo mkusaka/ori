@@ -163,6 +163,24 @@ impl<H: HashKind> Index<H> {
         Some((at, bytes.as_chunks::<4>().0))
     }
 
+    // Enumeration can skip object metadata, but cannot follow an indirect
+    // offset pointer beyond the index file itself.
+    pub(super) fn check_offset_pointers(&self) -> Result<()> {
+        let data = self.bytes.all()?;
+        if let Some((at, words)) = self.offset_words(data) {
+            let remaining = data.len() - (at + 4 * words.len());
+            // Git checks against file_end - 8 here. Actual offset decoding
+            // still excludes both checksum trailers in v2_offset.
+            if words.iter().any(|word| {
+                let off = u32::from_be_bytes(*word);
+                off >= 0x8000_0000 && (u64::from(off & 0x7fff_ffff) + 1) * 8 >= remaining as u64
+            }) {
+                return Err(Error::invalid("offset beyond end of pack index"));
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the rest of a single-pack boundary batch. Return rows indexed
     /// and exact direct hits, or None for a missing object.
     pub(super) fn boundary_offsets(&self, ids: &[Id<H>], offsets: &mut Vec<u64>) -> Result<Option<(usize, usize)>> {

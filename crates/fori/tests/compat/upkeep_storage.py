@@ -3917,6 +3917,128 @@ def check_verify_missing_modules(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def check_display_address(repo, tool, case):
+    mode = case.removeprefix('display-address-')
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    pack, = directory.glob('*.pack')
+    index = pack.with_suffix('.idx')
+    if mode == 'v1':
+        git('index-pack', '--index-version=1', str(pack))
+    indexed = mode in ('v1', 'v2', 'wide', 'slot-overflow', 'without-midx')
+    layer = mode.startswith('layer-')
+    if not indexed:
+        git('multi-pack-index', 'write', *(['--incremental'] if layer else []))
+    check = ['cat-file', '--batch-all-objects', '--batch-check']
+    healthy = git(*check)
+    rows = healthy.splitlines(keepends=True)
+    row = 0 if mode == 'first' else len(rows) - 1 if mode == 'last' else 1
+    oid, kind, _ = rows[row].split()
+    width = len(oid) // 2
+    if mode == 'loose':
+        # Force a real loose copy rather than letting hash-object reuse the pack.
+        raw = git('cat-file', kind.decode(), oid.decode())
+        path = directory.parent / oid[:2].decode() / oid[2:].decode()
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(zlib.compress(kind + b' ' + str(len(raw)).encode() + b'\0' + raw))
+    if mode in ('peer', 'frame-peer'):
+        alias = directory / ('pack-' + '1' * (2 * width) + '.pack')
+        for suffix in ('.pack', '.idx'):
+            shutil.copyfile(pack.with_suffix(suffix), alias.with_suffix(suffix))
+    end = pack.stat().st_size - width
+    offset = end + 1
+    if mode in ('zero', 'layer-zero'):
+        offset = 0
+    elif mode == 'high':
+        offset = 0xffffffff
+    if indexed:
+        path = index
+        raw = bytearray(path.read_bytes())
+        if mode == 'v1':
+            at = 1024 + row * (width + 4)
+            assert raw[at+4:at+4+width].hex() == oid.decode()
+        else:
+            at = 1032 + len(rows) * (width + 4) + row * 4
+            if mode == 'wide':
+                raw[-2*width:-2*width] = offset.to_bytes(8, 'big')
+                offset = 0x80000000
+            elif mode == 'slot-overflow':
+                offset = 0xffffffff
+    else:
+        path = next(directory.glob('multi-pack-index.d/*.midx')) if layer else directory / 'multi-pack-index'
+        raw = bytearray(path.read_bytes())
+        chunks = {bytes(raw[i:i+4]): int.from_bytes(raw[i+4:i+12], 'big') for i in range(12, 12+12*raw[6], 12)}
+        start = chunks[b'OIDL'] + row * width
+        assert raw[start:start+width].hex() == oid.decode()
+        at = chunks[b'OOFF'] + 8 * row + 4
+        if mode in ('slot', 'layer-slot', 'max-slot', 'slot-disabled'):
+            at -= 4
+            offset = 0xffffffff if mode == 'max-slot' else 1
+    if mode != 'truncated':
+        raw[at:at+4] = offset.to_bytes(4, 'big')
+    if mode == 'resealed':
+        raw[-width:] = hashlib.new(repo.algo, raw[:-width]).digest()
+    saved = repo.root / 'original'
+    path.rename(saved)
+    path.write_bytes(raw)
+    if mode in ('frame', 'frame-peer', 'truncated'):
+        original = pack.read_bytes()
+        pack.unlink()
+        if mode == 'truncated':
+            # Keep the first entry header intact, not just the pack header.
+            first = git('show-index', data=index.read_bytes()).splitlines()[0]
+            row = int(first.split()[0] == b'12')
+            pack.write_bytes(original[:20] + original[-width:])
+        else:
+            pack.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    if mode in ('disabled', 'slot-disabled', 'without-midx'):
+        git('config', 'core.multiPackIndex', 'false')
+    fatal = mode not in ('frame', 'frame-peer', 'zero', 'layer-zero', 'disabled', 'slot-disabled')
+    before = verification_image(repo)
+    for fmt in ('--batch-check', '--batch-check=%(objectname) %(objecttype)', '--batch-check=%(objectsize)'):
+        args = [*check[:-1], fmt]
+        expected, output, diagnostic = repo.call(repo.git, args)
+        assert expected == (128 if fatal else 0), (mode, fmt, expected, output, diagnostic)
+        if fatal and fmt == '--batch-check':
+            assert output == (b'' if mode == 'slot-overflow' else b''.join(rows[:row])), (mode, output)
+        code, out, err = repo.call(tool, args)
+        assert (code, out) == (expected, output), (mode, fmt, code, out, expected, output, err)
+        assert verification_image(repo) == before
+    # Collecting names never needs object metadata, but a table pointer
+    # outside the index itself can fail even during enumeration.
+    names = [r.split()[0] for r in rows]
+    for options, listed in [(['--batch-check=%(objectname)'], [name + b'\n' for name in names]),
+                            (['--batch-check=%%:%(objectname):%(rest):%(objectmode)', '-Z'],
+                             [b'%:' + name + b'::\0' for name in names]),
+                            (['--batch-command=%(objectname) %(objectname)'],
+                             [name + b' ' + name + b'\n' for name in names]),
+                            (['--batch-check='], [b'\n'] * len(names))]:
+        args = [*check[:-1], *options]
+        expected = (128, b'') if mode == 'slot-overflow' else (0, b''.join(listed))
+        assert repo.call(tool, args)[:2] == expected, (mode, options)
+    if mode in ('slot', 'offset', 'v2', 'layer-slot'):
+        for options in (['--batch-check=%(objectname)', '--filter=blob:none'], ['--batch=%(objectname)'],
+                        ['--batch-check=%(objectsize:disk)'], ['--batch-check=%(deltabase)']):
+            args = [*check[:-1], *options]
+            expected = repo.call(repo.git, args)[:2]
+            disk_only = options == ['--batch-check=%(objectsize:disk)'] and mode in ('offset', 'v2')
+            assert expected[0] == (0 if disk_only else 128), (mode, args, expected)
+            code, output, err = repo.call(tool, args)
+            assert code == expected[0], (mode, args, code, err)
+            if not disk_only:
+                assert output == expected[1], (mode, args, output, expected)
+    assert verification_image(repo) == before
+    path.unlink()
+    saved.rename(path)
+    if mode in ('frame', 'frame-peer', 'truncated'):
+        pack.unlink()
+        pack.write_bytes(original)
+    assert repo.call(tool, check)[:2] == (0, healthy)
+    git('fsck', '--strict', '--full')
+
+
 def check_midx_frame(repo, tool, case):
     mode = case.removeprefix('midx-frame-')
     seed(repo)
@@ -9691,6 +9813,9 @@ def main():
                     for mode in ('packed', 'loose', 'alternate', 'frame', 'directory', 'missing', 'wrong', 'error',
                                  'warn', 'ignore', 'skip', 'local', 'local-error')),
                   *(f'verify-modules-{mode}' for mode in ('order', 'stats', 'skip', 'warn', 'ignore', 'mixed', 'delta', 'forward')),
+                  *(f'display-address-{mode}' for mode in ('slot', 'max-slot', 'first', 'last', 'offset', 'high',
+                    'resealed', 'loose', 'peer', 'layer-slot', 'layer-offset', 'v1', 'v2', 'wide', 'slot-overflow',
+                    'disabled', 'slot-disabled', 'without-midx', 'truncated', 'frame', 'frame-peer', 'zero', 'layer-zero')),
                   *(f'midx-frame-{mode}' for mode in ('signature', 'version', 'count', 'short', 'cut', 'append',
                     'trailer', 'bitmap', 'base', 'tip', 'duplicate', 'unused', 'unindexed', 'body')),
                   *(f'verify-queued-{mode}' for mode in ('absent', 'shared', 'wrong', 'line', 'only', 'module',
@@ -10162,6 +10287,8 @@ def main():
                 check_verify_special(repo, args.fori.resolve(), case)
             elif case.startswith('verify-modules-'):
                 check_verify_missing_modules(repo, args.fori.resolve(), case)
+            elif case.startswith('display-address-'):
+                check_display_address(repo, args.fori.resolve(), case)
             elif case.startswith('midx-frame-'):
                 check_midx_frame(repo, args.fori.resolve(), case)
             elif case.startswith('verify-queued-'):
