@@ -316,11 +316,9 @@ impl Batch {
         let mut private = std::mem::take(&mut self.helper.private);
         let mapped = !private.is_empty();
         let has_exact = private.iter().any(|raw| !raw.contains(&b'*'));
-        let mut mappings = HashMap::new();
-        for raw in &private {
-            let spec = crate::transfer::refspec::Spec::fetch(raw)?;
-            mappings.insert(spec.source, spec);
-        }
+        let specs = private.iter().map(|raw| crate::transfer::refspec::Spec::fetch(raw)).collect::<Result<Vec<_>>>()?;
+        let partial = specs.iter().any(|s| s.wildcard() && !matches!(s.source, b"refs/heads/*" | b"refs/tags/*"));
+        let mappings: HashMap<_, _> = specs.iter().map(|s| (s.source, s)).collect();
         let maps_head = mappings.contains_key(b"HEAD".as_slice());
         let head_only = maps_head && selected.as_deref() == Some(b"HEAD");
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
@@ -374,17 +372,24 @@ impl Batch {
                 }
             }
             let destination = if mapped {
-                let wildcard = if branch.name.starts_with(b"refs/tags/") {
-                    b"refs/tags/*".as_slice()
+                let spec = if partial {
+                    // Partial patterns can overlap each other and literals in either order.
+                    if expected.len() == 128 {
+                        return Err(Error::unsupported("large partial helper mapping"));
+                    }
+                    specs.iter().find(|s| s.matches(&branch.name))
                 } else {
-                    b"refs/heads/*".as_slice()
-                };
-                let exact = mappings.get(branch.name.as_slice());
-                // Fully shadowed literals were removed while reading capabilities.
-                overlap |= exact.is_some() && branch.name != b"HEAD" && mappings.contains_key(wildcard);
-                let spec = exact
-                    .or_else(|| mappings.get(wildcard))
-                    .ok_or_else(|| Error::unsupported("selection outside private helper mapping"))?;
+                    let wildcard = if branch.name.starts_with(b"refs/tags/") {
+                        b"refs/tags/*".as_slice()
+                    } else {
+                        b"refs/heads/*".as_slice()
+                    };
+                    let exact = mappings.get(branch.name.as_slice());
+                    // Fully shadowed literals were removed while reading capabilities.
+                    overlap |= exact.is_some() && branch.name != b"HEAD" && mappings.contains_key(wildcard);
+                    exact.or_else(|| mappings.get(wildcard)).copied()
+                }
+                .ok_or_else(|| Error::unsupported("selection outside private helper mapping"))?;
                 let name = spec.mapped(&branch.name)?.ok_or_else(|| Error::invalid("unmapped helper ref"))?;
                 if name.len() > remaining {
                     return Err(Error::unsupported("large private helper mapping"));
@@ -394,7 +399,9 @@ impl Batch {
             } else {
                 std::borrow::Cow::Borrowed(branch.name.as_slice())
             };
-            expected.insert(destination, branch);
+            if expected.insert(destination, branch).is_some() {
+                return Err(Error::invalid("conflicting private helper destinations"));
+            }
             request.extend_from_slice(b"import ");
             request.extend_from_slice(&branch.name);
             request.push(b'\n');
@@ -405,7 +412,14 @@ impl Batch {
         if expected.is_empty() {
             return Err(Error::invalid("requested helper branch not found"));
         }
-        if overlap {
+        if partial {
+            // Stripping a suffix can turn separate names into a file and its child.
+            let mut names: Vec<_> = expected.keys().map(|dst| [dst.as_ref(), b"/"].concat()).collect();
+            if !super::disjoint(&mut names) {
+                return Err(Error::invalid("conflicting private helper destinations"));
+            }
+        }
+        if partial || overlap {
             // Clone applies all matching specs. Give it only the winners, with a bounded literal count.
             if expected.len() > 128 {
                 return Err(Error::unsupported("large overlapping helper mapping"));

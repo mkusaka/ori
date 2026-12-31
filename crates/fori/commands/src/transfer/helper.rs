@@ -221,6 +221,7 @@ fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let mut destinations = Vec::new();
     let mut keep = Vec::new();
     let mut heads = false;
+    let mut tag_pattern = false;
     for raw in &specs {
         let mut fields = raw.splitn(2, |&b| b == b':');
         let source = fields.next().unwrap_or_default();
@@ -231,6 +232,7 @@ fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
             heads = true;
             sources.contains(b"refs/heads/*".as_slice())
         } else if source.starts_with(b"refs/tags/") {
+            tag_pattern |= source.contains(&b'*');
             sources.contains(b"refs/tags/*".as_slice())
         } else if source == b"HEAD" {
             false
@@ -241,7 +243,7 @@ fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         keep.push(!covered && sources.insert(source));
         // Compare whole namespace roots, including exact names that would block a directory.
         if raw.contains(&b'*') {
-            if !matches!(source, b"refs/heads/*" | b"refs/tags/*") || !dst.ends_with(b"/*") {
+            if !dst.ends_with(b"/*") {
                 return Vec::new();
             }
             destinations.push(dst[..dst.len() - 1].to_vec());
@@ -249,14 +251,16 @@ fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
             destinations.push([dst, b"/"].concat());
         }
     }
-    if sources.contains(b"refs/tags/*".as_slice()) && !heads {
-        return Vec::new();
-    }
-    destinations.sort_unstable();
-    if destinations.windows(2).any(|pair| pair[1].starts_with(&pair[0])) {
+    if (tag_pattern && !heads) || !disjoint(&mut destinations) {
         return Vec::new();
     }
     specs.into_iter().zip(keep).filter(|(_, keep)| *keep).map(|(spec, _)| spec).collect()
+}
+
+// Slash-terminated names put an ancestor before its descendants even with a sibling like `a-alt`.
+fn disjoint(destinations: &mut [Vec<u8>]) -> bool {
+    destinations.sort_unstable();
+    !destinations.windows(2).any(|pair| pair[1].starts_with(&pair[0]))
 }
 
 /// Archive starts directly with the argument batch, not upload-pack discovery.
