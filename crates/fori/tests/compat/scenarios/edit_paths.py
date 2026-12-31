@@ -44,7 +44,8 @@ def attribute(r, source, mode):
     if source == 'index':
         rules.unlink()
     elif source == 'local':
-        rules.write_bytes(b'other pick\n')
+        # Another length: equal sizes in one second leave the index entry racily clean or not by chance.
+        rules.write_bytes(b'other  pick\n')
         expected = ['other']
     elif source == 'nested':
         r.write('sub/.gitattributes', b'two.txt -pick\nmore pick\n')
