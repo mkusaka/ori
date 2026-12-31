@@ -44,9 +44,10 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         let mut page = Page::default();
         let mut scratch = Vec::new();
         while walk.read_page(Need::Bodies, 256, &mut page)? {
-            for (_, raw) in page.bodies() {
+            for (id, raw) in page.bodies() {
                 let commit = Commit::<H>::parse(raw)?;
-                let base = commit.parents().next().map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
+                let parent = crate::pretty::display_parents(&commit, walk.graft_parents(id)).next();
+                let base = parent.map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
                 let header = result.fingerprints.compute(store, base, commit.tree, true)?;
                 result.entries.entry(header).or_default().push(Candidate { base, tree: commit.tree, digest: None });
             }
@@ -69,9 +70,10 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         let mut raw = Vec::new();
         let mut trees = std::collections::BTreeSet::new();
         while walk.read_page(Need::Bodies, 256, &mut page)? {
-            for (_, bytes) in page.bodies() {
+            for (id, bytes) in page.bodies() {
                 let commit = Commit::<H>::parse(bytes)?;
-                let base = commit.parents().next().map(|p| revision::tree(store, p, &mut raw)).transpose()?;
+                let parent = crate::pretty::display_parents(&commit, walk.graft_parents(id)).next();
+                let base = parent.map(|p| revision::tree(store, p, &mut raw)).transpose()?;
                 let header = self.fingerprints.compute(store, base, commit.tree, true)?;
                 if let Some(matches) = self.entries.get(&header) {
                     trees.insert((base, commit.tree));

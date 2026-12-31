@@ -37,13 +37,24 @@ impl LogDiff {
         commit: &Commit<'_, H>,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        let mut parents = commit.parents();
+        self.remerge_from(ctx, store, minimum, commit.tree, commit.parents(), out)
+    }
+
+    pub(super) fn remerge_from<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        tree: Id<H>,
+        mut parents: impl Iterator<Item = Id<H>>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
         let (Some(a), Some(b), None) = (parents.next(), parents.next(), parents.next()) else {
             return Err(Error::unsupported("octopus remerge"));
         };
         let plan = self.reconstruct(ctx, store, [a, b])?;
         let mut output = self.output(store, minimum, out);
-        output.queue_remerge(plan, commit.tree)?;
+        output.queue_remerge(plan, tree)?;
         output.flush()?;
         Ok(output.render.selected)
     }

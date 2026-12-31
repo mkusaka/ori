@@ -890,6 +890,39 @@ def stream_literals(repo, client):
             assert repo.setup('write-tree') == repo.setup('rev-parse', expected + '^{tree}')
 
 
+def shallow_patches(repo, client):
+    from scenarios.patches import detection_commit, requests
+    root = detection_commit(repo, {'file': b'contents\n', 'sub/other': b'more\n'})
+    raw = repo.setup('cat-file', 'commit', root)
+    # Model a depth-one clone: the parent named in the commit is not in the object store.
+    parent = '1' * len(root)
+    data = raw.replace(b'\n', f'\nparent {parent}\n'.encode(), 1)
+    tip = repo.setup('hash-object', '-w', '-t', 'commit', '--stdin', data=data).strip().decode()
+    repo.write('.git/shallow', requests(tip))
+    repo.setup('reset', '--hard', tip)
+    assert repo.call(repo.git, ['cat-file', '-e', parent])[0] != 0
+    tree = repo.setup('rev-parse', 'HEAD^{tree}')
+    for args, data in ((['diff-tree', 'HEAD'], b''), (['diff-tree', '--root', '-r', '-p', 'HEAD'], b''),
+                       (['diff-tree', '--stdin', '--root', '-r', '-p', '--format=%P'], requests(tip)),
+                       (['format-patch', '--stdout', '-1', 'HEAD'], b'')):
+        before = repo.state(raw=True)
+        expected = repo.call(repo.git, args, data)
+        assert expected[0] == 0 and not expected[2]
+        actual = repo.call(client, args, data)
+        assert actual == expected and before == repo.state(raw=True)
+        if args == ['diff-tree', 'HEAD']:
+            assert not actual[1]
+            continue
+        assert actual[1].count(b'new file mode') == 2
+        repo.setup('read-tree', '--empty')
+        repo.setup('apply', '--cached', data=actual[1])
+        assert repo.setup('write-tree') == tree
+    repo.write('saved', b'peer\n')
+    before = repo.state(raw=True)
+    code, out, err = repo.call(client, ['format-patch', '--output=saved', '--graph', '-1', 'HEAD'])
+    assert code == 128 and not out and b'not supported' in err and repo.state(raw=True) == before
+
+
 def external_selection(repo, client):
     from scenarios.patches import external_history
     external_history(repo, trusted=True)
@@ -1740,6 +1773,7 @@ if __name__ == '__main__':
         decorated_options(Repo(Path(directory) / 'decorated-options', args.upstream, 'sha256-reftable'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
+        shallow_patches(Repo(Path(directory) / 'shallow-patches', args.upstream, 'sha256-reftable'), client)
         external_selection(Repo(Path(directory) / 'external-selection', args.upstream, 'sha256-reftable'), client)
         conversion_selection(Repo(Path(directory) / 'conversion-selection', args.upstream, 'sha256-reftable'), client)
         conversion_passes(Repo(Path(directory) / 'conversion-passes', args.upstream, 'sha256-reftable'), client)

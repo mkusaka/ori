@@ -373,6 +373,7 @@ fn render<H: HashKind>(
         HashMap::new()
     };
     let signature_fields = fmt.requests(|field| field.starts_with(b"G"));
+    let mut ancestry = None;
     let mut output = diff.output(&store, opts.width(), ctx.out);
     output.links = Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree));
     let mut compare = |output: &mut Output<'_, '_, H>, before, after| -> Result<()> {
@@ -460,7 +461,17 @@ fn render<H: HashKind>(
         match kind {
             ObjectKind::Commit => {
                 let commit = Commit::<H>::parse(&raw)?;
-                let supplied = graft(&mut grafts, id, rest)?;
+                // Literal and tree-only streams never consult commit ancestry.
+                let overrides = match &ancestry {
+                    Some(known) => known,
+                    None => {
+                        let mut known = fori_history::Overrides::default();
+                        ranges::read_ancestry_from(&ctx.repo.layout.common_dir, &mut known, Some(&ctx.repo.config))?;
+                        ancestry.insert(known)
+                    }
+                };
+                // Explicit stdin parents replace even a shallow boundary for subsequent requests.
+                let supplied = graft(&mut grafts, id, rest)?.or_else(|| overrides.parents(id));
                 let marked = excluded.contains(&id);
                 let entry = if let Some(encoding) = &encoding {
                     if let Some(description) = &mut description {
@@ -496,10 +507,7 @@ fn render<H: HashKind>(
                 } else {
                     None
                 };
-                let parents = || {
-                    let actual = supplied.is_none().then(|| commit.parents());
-                    actual.into_iter().flatten().chain(supplied.unwrap_or_default().iter().copied())
-                };
+                let parents = || pretty::display_parents(&commit, supplied);
                 let signed = signature_fields && commit.signatures().next().is_some();
                 let header = |parent, context: Option<&Context<'_>>| {
                     if let Some(entry) = &entry {

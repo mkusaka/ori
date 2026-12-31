@@ -133,8 +133,8 @@ pub(super) fn base_info<H: HashKind>(
     let included = ids.iter().copied().collect::<std::collections::HashSet<_>>();
     let mut raw = Vec::new();
     for &id in ids {
-        store.read(&id, &mut raw)?;
-        let parent = fori_history::Commit::<H>::parse(&raw)?.parents().next();
+        let pos = history.position(id)?;
+        let parent = history.get(pos)?.parents.first().copied().map(|p| history.id(p)).transpose()?;
         if id == base || (!parent.is_some_and(|p| included.contains(&p)) && !history.is_ancestor(base, id)?) {
             if optional {
                 return Ok(Vec::new());
@@ -145,20 +145,23 @@ pub(super) fn base_info<H: HashKind>(
     let mut patches = Vec::new();
     let mut fingerprints = crate::patch_id::Fingerprints::default();
     let mut scratch = Vec::new();
-    for id in history.excluding(ids, &[base], Default::default())? {
+    let mut walk = history.excluding(ids, &[base], Default::default())?;
+    while let Some(id) = walk.next() {
         let id = id?;
         if included.contains(&id) {
             continue;
         }
         store.read(&id, &mut raw)?;
         let commit = fori_history::Commit::<H>::parse(&raw)?;
-        if commit.parents().nth(1).is_some() {
+        let mut parents = crate::pretty::display_parents(&commit, walk.graft_parents(id));
+        let parent = parents.next();
+        if parents.next().is_some() {
             continue;
         }
         if patches.len() >= 65_536 {
             return Err(Error::unsupported("too many prerequisite patches"));
         }
-        let parent = commit.parents().next().map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
+        let parent = parent.map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
         patches.push(fingerprints.compute(store, parent, commit.tree, false)?);
     }
     let mut info = format!("\nbase-commit: {base}\n").into_bytes();

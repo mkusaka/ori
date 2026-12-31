@@ -292,6 +292,9 @@ refusals, not instructions to invoke another Git client.
   Unchanged sources for copies (`-C -C`)
   require recursive tree comparisons or forward staged comparisons.
   No formatted `diff-tree` ranges or NUL-separated pretty headings.
+  `diff-tree` and `format-patch` compare against the parents visible through
+  shallow boundaries and grafts. Explicit `diff-tree --stdin` parent lists
+  take precedence for that commit until the next replacement or end of input.
   `diff-tree -m`, `-c` and `--cc` handle single commits, including colour
   and per-parent pickaxe. No reverse, check, quiet, explicit exit checks,
   word diffs or combined directory patches on merges.

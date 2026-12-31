@@ -1784,6 +1784,115 @@ def resolve_merge(r):
     r.write('order', b'z\nf\n')
 
 
+def boundary_history(r, *, graft=None, linear=False):
+    resolve_merge(r)
+    tip, left, base = (r.setup('rev-parse', ref).strip().decode() for ref in ('HEAD', 'HEAD^', 'HEAD^^'))
+    if linear:
+        r.setup('reset', '--hard', left)
+        tip, left = left, r.setup('rev-parse', tip + '^2').strip().decode()
+    if graft is None:
+        r.write('.git/shallow', requests(tip))
+    else:
+        r.setup('config', 'advice.graftFileDeprecated', 'false')
+        parents = [base] if graft == 1 else [left, base]
+        r.write('.git/info/grafts', requests(' '.join([tip, *parents])))
+    return tip, left, base
+
+
+def boundary_tree(r, **options):
+    tip, left, base = boundary_history(r, **options)
+    for flags in ((), ('--root',), ('--root', '--stat'), ('--root', '--exit-code'), ('--name-status',),
+                  ('--root', '--no-commit-id', '-p'), ('--cc',), ('-c', '--stat'), ('-m', '-p'), ('--dd',),
+                  ('--format=%P', '--root'), ('--parents', '--root'), ('--always', '--format=%P')):
+        yield step('diff-tree', *flags, 'HEAD')
+        yield step('diff-tree', '--stdin', *flags, data=requests(tip))
+    for flags in (('--root', '--name-status'), ('--format=%P', '--root'), ('--cc', '-p'), ('-m', '--stat')):
+        yield step('diff-tree', '--stdin', *flags, data=requests(tip, f'{tip} {base}', tip, f'{tip} {left} {base}', tip))
+
+
+def shallow_tree(r):
+    yield from boundary_tree(r, linear=True)
+
+
+def shallow_merge(r):
+    yield from boundary_tree(r)
+
+
+def graft_single(r):
+    yield from boundary_tree(r, graft=1)
+
+
+def graft_merge(r):
+    yield from boundary_tree(r, graft=2)
+
+
+def boundary_mail(r, **options):
+    boundary_history(r, **options)
+    for flags in ((), ('--root',), ('--cover-letter', '--root'), ('--no-stat',), ('--attach=boundary',),
+                  ('--no-walk',), ('--first-parent',), ('--root', '--binary'), ('--root', '--numbered')):
+        yield step('format-patch', '--stdout', '-1', *flags, 'HEAD')
+    for mode in ('--dd', '-m', '-c', '--cc'):
+        yield step('format-patch', '--stdout', '-1', '--no-max-parents', mode, 'HEAD')
+
+
+def shallow_mail(r):
+    yield from boundary_mail(r, linear=True)
+
+
+def shallow_merge_mail(r):
+    yield from boundary_mail(r)
+
+
+def graft_single_mail(r):
+    yield from boundary_mail(r, graft=1)
+
+
+def graft_merge_mail(r):
+    yield from boundary_mail(r, graft=2)
+
+
+def shallow_series(r):
+    tip, _, _ = boundary_history(r)
+    next_id = detection_commit(r, {'a': b'next\n'}, tip)
+    r.setup('reset', '--hard', next_id)
+    for flags in (('--graph', '-1'), ('--root', '--cover-letter', '-2'), ('--root', '--max-count-oldest=1'),
+                  ('--root', '--reverse', '-2'), ('--root', '--grep=copies'), ('--root', '--skip=1', '-1'),
+                  ('--root', '-2', '--no-max-parents', '--dd')):
+        yield step('format-patch', '--stdout', *flags, 'HEAD')
+    yield step('format-patch', '--root', '-2', '-o', 'series', 'HEAD')
+
+
+def graft_requests(r):
+    tip, left, base = boundary_history(r, graft=1)
+    r.setup('config', 'advice.graftFileDeprecated', 'true')
+    for flags in ((), ('--format=%P',), ('--cc', '--stat')):
+        yield step('diff-tree', '--stdin', *flags, data=requests('literal'))
+        yield step('diff-tree', '--stdin', *flags, data=requests('literal', tip, left, tip, f'{tip} {left} {base}', tip))
+    for flags in (('--cc',), ('--root', '-m', '--textconv'), ('--root', '--remerge-diff', '--textconv')):
+        yield step('diff-tree', *flags, 'HEAD')
+
+
+def graft_patch_ids(r):
+    def commit(value, *parents):
+        return detection_commit(r, {'f': value + b'\n'}, *parents)
+
+    base = commit(b'a')
+    mid = commit(b'b', base)
+    upstream = commit(b'c', mid)
+    other = commit(b'c', base)
+    tip = commit(b'd', upstream)
+    r.setup('reset', '--hard', tip)
+    r.write('.git/info/grafts', requests(f'{upstream} {base}'))
+    for left, right, side in ((upstream, other, '--right-only'), (other, upstream, '--left-only')):
+        yield step('log', '--oneline', '--cherry-mark', '--left-right', f'{left}...{right}')
+        yield step('rev-list', side, '--cherry-mark', '--left-right', f'{left}...{right}')
+        yield step('cherry', left, right)
+        yield step('cherry', '-v', left, right)
+        yield step('format-patch', '--stdout', '--ignore-if-in-upstream', f'{left}..{right}')
+    for flags in ((), ('--cover-letter',), ('--no-stat',)):
+        yield step('format-patch', '--stdout', '-1', f'--base={base}', *flags, 'HEAD')
+
+
 def transformed_merge(r):
     a, b, c, d, e = [(x.encode() + b'012345678\n') * 55 for x in 'abcde']
     common = {'dir/src': a, 'dir/sub/old': b, 'top': c, 'swap': d, 'copy': e}
@@ -8009,6 +8118,17 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-dates': mail_dates,
          'patches.mail-skew': mail_skew,
          'patches.mail-parent-limits': mail_parent_limits,
+         'patches.shallow-tree': shallow_tree,
+         'patches.shallow-merge': shallow_merge,
+         'patches.graft-single': graft_single,
+         'patches.graft-merge': graft_merge,
+         'patches.shallow-mail': shallow_mail,
+         'patches.shallow-merge-mail': shallow_merge_mail,
+         'patches.graft-single-mail': graft_single_mail,
+         'patches.graft-merge-mail': graft_merge_mail,
+         'patches.graft-patch-ids': graft_patch_ids,
+         'patches.shallow-series': shallow_series,
+         'patches.graft-requests': graft_requests,
          'patches.mail-merge-selection': mail_merge_selection,
          'patches.mail-merge-modes': mail_merge_modes,
          'patches.mail-merge-separate': mail_merge_separate,

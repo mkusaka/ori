@@ -32,9 +32,21 @@ pub(super) fn show<H: HashKind>(
     let mut raw = Vec::new();
     store.read(&id, &mut raw)?;
     let commit = Commit::<H>::parse(&raw)?;
-    if commit.parents().count() < 2 {
-        return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, capture.map(|(bytes, _)| bytes))
-            .map(|status| (status, false));
+    let mut ancestry = fori_history::Overrides::default();
+    crate::ranges::read_ancestry(ctx, &mut ancestry)?;
+    let rewritten = ancestry.parents(id);
+    let parents = || crate::pretty::display_parents(&commit, rewritten);
+    if parents().nth(1).is_none() {
+        return super::compare_with_ancestry(
+            ctx,
+            Command::Tree,
+            &opts,
+            &[id.hex().as_bytes()],
+            &paths,
+            capture.map(|(bytes, _)| bytes),
+            Some(&ancestry),
+        )
+        .map(|status| (status, false));
     }
     if (opts.reverse || opts.remerge && opts.rotate.is_some()) && opts.drivers.as_ref().is_some_and(|d| d.has_program())
         || !opts.combined_tree && (opts.check || opts.words.is_some() || opts.quiet || opts.exit)
@@ -66,7 +78,7 @@ pub(super) fn show<H: HashKind>(
     let mut body = Vec::new();
     if opts.separate {
         let limit = opts.walk_limit.insert(Default::default()).clone();
-        for parent in commit.parents() {
+        for parent in parents() {
             body.clear();
             let comparison = compare::<H>(
                 ctx,
@@ -88,9 +100,17 @@ pub(super) fn show<H: HashKind>(
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
         if diff.opts.remerge {
             // Header-only conflicts select the merge even without raw or stat rows.
-            keep_heading = diff.remerge(ctx, &store, minimum, &commit, &mut body)? && body.is_empty();
+            keep_heading =
+                diff.remerge_from(ctx, &store, minimum, commit.tree, parents(), &mut body)? && body.is_empty();
         } else {
-            late_error = defer_rotation(diff.merge(&store, minimum, &commit, &mut body))?;
+            late_error = defer_rotation(diff.combined(
+                &store,
+                minimum,
+                commit.tree,
+                parents,
+                super::Request::Direct,
+                &mut body,
+            ))?;
         }
         append(&body, keep_heading);
     }

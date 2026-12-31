@@ -932,10 +932,13 @@ fn series<H: HashKind>(
                 skip -= 1;
                 continue;
             }
-            let merge = commit.parents().nth(1).is_some();
+            // The walk filters on effective parents, but the mail still uses the original message.
+            let rewritten = walk.graft_parents(id);
+            let effective = || crate::pretty::display_parents(&commit, rewritten);
+            let merge = effective().nth(1).is_some();
             let mode = if merge { opts.merges } else { Mode::First };
             if merge {
-                let count = commit.parents().count();
+                let count = effective().count();
                 if count > MAX_PATCHES || mode.combined() && count >= u64::BITS as usize {
                     return Err(Error::unsupported("too many merge patch parents"));
                 }
@@ -946,7 +949,7 @@ fn series<H: HashKind>(
             }
             remaining = remaining.saturating_sub(1);
             let parent = if matches!(mode, Mode::First | Mode::Separate) {
-                commit.parents().next().map(|p| revision::tree(&store, p, &mut scratch)).transpose()?
+                effective().next().map(|p| revision::tree(&store, p, &mut scratch)).transpose()?
             } else {
                 None
             };
@@ -963,12 +966,11 @@ fn series<H: HashKind>(
             let mut earlier = Vec::new();
             let (mut selected, mut patch_start) = (false, None);
             if let Mode::Combined { all_paths, .. } = mode {
-                diff.mail_combined(all_paths);
-                diff.merge(&store, minimum, &commit, &mut patch)?;
+                diff.mail_combined(all_paths, &store, minimum, commit.tree, effective, &mut patch)?;
             } else if mode != Mode::Off {
                 (selected, patch_start) = diff.render_mail(&store, minimum, parent, commit.tree, &mut patch)?;
                 if mode == Mode::Separate {
-                    for id in commit.parents().skip(1) {
+                    for id in effective().skip(1) {
                         let tree = revision::tree(&store, id, &mut scratch)?;
                         let mut next = Vec::new();
                         diff.render(&store, minimum, Some(tree), commit.tree, &mut next)?;
@@ -1076,13 +1078,14 @@ fn series<H: HashKind>(
             }
             message_info.push(merges::Letter { first_line, eight_bit, author, prefix: content.len(), earlier });
             content.extend_from_slice(&patch);
-            base = commit.parents().next();
-            parents.extend(commit.parents());
+            base = effective().next();
+            parents.extend(effective());
             ids.push(id);
             series.try_reserve(1).map_err(|_| Error::invalid("patch series allocation"))?;
             series.push((header, title, content));
         }
     }
+    let base_has_parents = base.and_then(|id| walk.graft_parents(id)).map(|ids| !ids.is_empty());
     let count = series.len();
     let last = opts
         .start
@@ -1241,7 +1244,8 @@ fn series<H: HashKind>(
         && let Some(parent) = base
     {
         store.read(&parent, &mut scratch)?;
-        if Commit::<H>::parse(&scratch)?.parents().next().is_some() { b"| " } else { b"  " }
+        let commit = Commit::<H>::parse(&scratch)?;
+        if base_has_parents.unwrap_or_else(|| commit.parents().next().is_some()) { b"| " } else { b"  " }
     } else {
         b"  "
     };

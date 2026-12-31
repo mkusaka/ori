@@ -1220,6 +1220,18 @@ fn compare<H: HashKind>(
     paths: &Pathspec,
     destination: Option<&mut Vec<u8>>,
 ) -> Result<ExitStatus> {
+    compare_with_ancestry::<H>(ctx, command, opts, revs, paths, destination, None)
+}
+
+fn compare_with_ancestry<H: HashKind>(
+    ctx: &mut Context<'_>,
+    command: Command,
+    opts: &Options,
+    revs: &[&[u8]],
+    paths: &Pathspec,
+    destination: Option<&mut Vec<u8>>,
+    ancestry: Option<&fori_history::Overrides<H>>,
+) -> Result<ExitStatus> {
     let store = if destination.is_some() { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
     let mut buf = Vec::new();
     let resolve = |name: &[u8]| revision::resolve_in(ctx, name, &store).map(|r| r.id);
@@ -1259,7 +1271,15 @@ fn compare<H: HashKind>(
             let mut data = Vec::new();
             store.read(&id, &mut data)?;
             let commit = Commit::<H>::parse(&data)?;
-            let mut parents = commit.parents();
+            let mut local = fori_history::Overrides::default();
+            let ancestry = match ancestry {
+                Some(known) => known,
+                None => {
+                    crate::ranges::read_ancestry(ctx, &mut local)?;
+                    &local
+                }
+            };
+            let mut parents = crate::pretty::display_parents(&commit, ancestry.parents(id));
             let parent = parents.next();
             if parents.next().is_some() {
                 // Direct-only options cannot use the formatted parent loop.
@@ -1691,8 +1711,17 @@ impl LogDiff {
         Ok((receipt.selected, receipt.patch_start))
     }
 
-    pub(crate) fn mail_combined(&mut self, all_paths: bool) {
+    pub(crate) fn mail_combined<H: HashKind, I: Iterator<Item = Id<H>>>(
+        &mut self,
+        all_paths: bool,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        tree: Id<H>,
+        parents: impl Fn() -> I,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         self.opts.combined_paths = all_paths;
+        self.combined(store, minimum, tree, parents, Request::Direct, out)
     }
 
     // Reuse the same path selection, order file and diff rules for the whole series.

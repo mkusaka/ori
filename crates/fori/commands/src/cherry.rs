@@ -77,7 +77,8 @@ fn compare<H: HashKind>(
     while walk.read_page(Need::Bodies, 256, &mut page)? {
         for (id, raw) in page.bodies() {
             let commit = Commit::<H>::parse(raw)?;
-            let base = commit.parents().next().map(|p| revision::tree(store, p, &mut buf)).transpose()?;
+            let parent = crate::pretty::display_parents(&commit, walk.graft_parents(id)).next();
+            let base = parent.map(|p| revision::tree(store, p, &mut buf)).transpose()?;
             let sign = if patches.contains(store, base, commit.tree)? { b'-' } else { b'+' };
             out.extend_from_slice(&[sign, b' ']);
             let hex = id.hex();
