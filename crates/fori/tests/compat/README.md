@@ -327,6 +327,8 @@ Use `run.py --filter '^(push|send-pack)\.refused-'` with both Git and the candid
 
 Use `--filter '^(push|send-pack)\.flush-'` to check a receiver that exits 17 after just `0000`. Compare local and SSH status, output and tracking, including `-u`, dry runs, vetoes and the unused parent in child-only mode. Plumbing preserves the receiver code.
 
+Compare `--filter '^push\.lease-series-'` with Git and the candidate. Check earlier receipts, later stale rejections and surviving sibling commands, explicit expectations, forced updates and per-URL tracking. For the candidate-only preflight checks, run `python3 -B tests/compat/push_leases.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `sha256-reftable`. All twelve trials must reject newly authorized sends without dropping valid commands or running extra receivers. A fresh invocation can use the changed tracking tip.
+
 Compare `--filter '^push\.group-(includes|sign)-'` with Git and the candidate. Check each member’s hook feed, actual receive commands, peer refs and tracking refs, including a mixed batch where only the unrelated creation may proceed. Single-member groups must still honor explicit overrides.
 
 Run `python3 -B tests/compat/push_signing.py --groups --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `sha256-reftable`. The candidate must refuse a signing conflict at the second member before either member runs a hook or signer. On a fresh push both clients must produce two independently verified certificates with the expected options and commands.

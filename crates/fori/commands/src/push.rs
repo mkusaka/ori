@@ -463,11 +463,11 @@ fn push_many<'a, 'b, H: HashKind>(
     mut send: impl FnMut(&'b [u8], Options<'a, H>, &mut Receipts, &mut Preflight<H>) -> Result<ExitStatus>,
 ) -> Result<ExitStatus> {
     if opts.preview || !opts.multiple {
+        let save_url = !group
+            && opts.depth == 0
+            && (opts.recursion != Recursion::No || opts.atomic || opts.leases.uses_tracking());
         for name in targets.clone() {
-            let mut nested = Preflight {
-                targets: Vec::new(),
-                url: (!group && opts.depth == 0 && (opts.recursion != Recursion::No || opts.atomic)).then(Box::default),
-            };
+            let mut nested = Preflight { targets: Vec::new(), url: save_url.then(Box::default) };
             let status = send(name, Options { preview: true, multiple: true, ..opts.clone() }, out, &mut nested);
             if let Err(e) = &status
                 && matches!(e.reason(), fori_core::Reason::Unsupported(_))
@@ -1063,7 +1063,13 @@ fn push_url<H: HashKind>(
     if !opts.dry && !tracking.is_empty() {
         fori_repo::Hooks::check_tracking_jobs(&ctx.repo)?;
     }
+    let pin_leases = opts.depth == 0 && opts.recursion == Recursion::No && preview.is_some() && leases.uses_tracking();
     if opts.preview && receive.is_some() {
+        // A custom receiver cannot run in preview. Pin the local evidence
+        // before any earlier URL's hook or receiver can grant a new lease.
+        if pin_leases && let Some(saved) = preview.as_deref_mut() {
+            saved.custom_tracking = Some(transfer::updates::tracking(&*refs, &[], &fetch)?);
+        }
         return Ok(ExitStatus::Success);
     }
     let observed = if tracking.is_empty() || opts.dry && !leases.uses_tracking() {
@@ -1319,6 +1325,7 @@ fn push_url<H: HashKind>(
         }
     }
     let stale = stale_leases(&*refs, expectations.values(), false)?;
+    let prior = preview.as_deref().filter(|_| pin_leases && !opts.preview);
     let mut rows = Vec::with_capacity(plan.rows.len());
     for candidate in &plan.rows {
         let name = plan.name(&candidate.dest)?;
@@ -1328,7 +1335,7 @@ fn push_url<H: HashKind>(
         let expected = lease.map(|lease| lease.old);
         let force = opts.force || candidate.force;
         let check = lease.and_then(|lease| lease.tracking.as_deref()).map(RefName::qualified).transpose()?;
-        let decision = if let Some(local) = check
+        let mut decision = if let Some(local) = check
             && stale.contains(local.as_bytes())
         {
             Decision::Reject(b"stale info")
@@ -1341,18 +1348,19 @@ fn push_url<H: HashKind>(
         } else {
             send::decide(&mut history, &store, &change, bases.binary_search(&old).is_ok(), force, expected)?
         };
+        let source = plan.name(&candidate.source)?;
+        if decision.send()
+            && let (Some(saved), Some(local)) = (prior, check)
+            && !saved.allows_lease(local.as_bytes(), source, &change)
+        {
+            decision = Decision::Reject(b"stale info");
+        }
         if decision.send()
             && let Download::Helper(batch) = &mut session
         {
             batch.prepare(&change, force || expected.is_some())?;
         }
-        rows.push(Row {
-            source: plan.name(&candidate.source)?,
-            peerless: candidate.peerless,
-            change,
-            decision,
-            refusal: None,
-        });
+        rows.push(Row { source, peerless: candidate.peerless, change, decision, refusal: None });
     }
     // Git remote.c:match_push_refs updates advertised refs in place and
     // appends new destinations in the order given on the command line.
@@ -1399,7 +1407,9 @@ fn push_url<H: HashKind>(
             }
         }
     }
-    if defer_atomic && let Some(saved) = preview.as_deref_mut() {
+    if (defer_atomic || pin_leases)
+        && let Some(saved) = preview.as_deref_mut()
+    {
         if opts.preview {
             saved.atomic_error = atomic_error.take();
         }
@@ -1408,8 +1418,9 @@ fn push_url<H: HashKind>(
         if saved.atomic_error.is_some() && opts.recursion == Recursion::Demand && !opts.dry {
             child_specs = None;
         }
-        // Successful nonrecursive previews do not pin unrelated ref selections.
-        if saved.atomic_error.is_none() && opts.recursion == Recursion::No {
+        // Ordinary leases record the selection but check only the relevant
+        // rows above. Recursive and deferred fatal checks still bind it all.
+        if saved.atomic_error.is_none() && opts.recursion == Recursion::No && !(opts.preview && pin_leases) {
             preview = None;
         } else if !opts.preview {
             atomic_error = saved.atomic_error.take().or(atomic_error);

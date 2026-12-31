@@ -10487,6 +10487,86 @@ def check_group_tips(r, tips, events):
         r.setup('-C', peer, 'fsck', '--strict')
 
 
+def lease_series(r, case):
+    old = protected_group(r)
+    base = r.setup('rev-parse', 'base')
+    target = 'pair'
+    tracking = 'refs/remotes/other/topic'
+    if case.startswith('urls'):
+        target = 'origin'
+        tracking = 'refs/remotes/origin/topic'
+        for url in ('../peer', '../other'):
+            r.setup('config', '--add', 'remote.origin.pushurl', url)
+    flags = ['--force-with-lease=topic']
+    specs = ['base:topic']
+    edit = 'git update-ref refs/remotes/other/unrelated main'
+    if case in ('stale', 'stale-mixed', 'stale-delete', 'custom-stale'):
+        r.setup('update-ref', tracking, 'base')
+    if case in ('revoke', 'custom-revoke', 'explicit', 'force', 'plus'):
+        edit = 'git update-ref '+tracking+' base'
+    if case == 'explicit':
+        flags = ['--force-with-lease=topic:published', '--force-with-lease']
+    elif case == 'force':
+        flags.append('--force')
+    elif case == 'plus':
+        specs = ['+base:topic']
+    elif case == 'restored':
+        edit = 'git update-ref '+tracking+' base && git update-ref '+tracking+' published'
+    elif case == 'packed':
+        edit = 'git pack-refs --all'
+    elif case in ('dry', 'urls-dry'):
+        flags.append('--dry-run')
+    elif case == 'urls-atomic':
+        flags.append('--atomic')
+    elif case == 'urls-delivered':
+        edit = 'git -C ../other update-ref refs/heads/topic topic^'
+    elif case == 'stale-mixed':
+        specs.append('main:new')
+    elif case == 'stale-delete':
+        specs = [':topic']
+    if case.startswith('custom'):
+        if case == 'custom':
+            # A successful packet includes client-specific capabilities. Check
+            # the actual old/new/ref command in each pre-receive feed below.
+            r.write('receiver', b'#!/bin/sh\necho "$1" >>calls\nexec git receive-pack "$@"\n').chmod(0o755)
+        else:
+            record_push_input(r)
+        flags.append('--exec=./receiver')
+    hook = b'''#!/bin/sh
+echo "$2" >>events
+cat >>feed
+unset GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_INDEX_FILE
+if test "$2" = ../peer; then '''+edit.encode()+b'; fi\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    yield step('push', '--porcelain', *flags, target, *specs)
+    assert (r.root/'events').read_bytes() == b'../peer\n../other\n'
+    if case == 'custom':
+        assert (r.root/'calls').read_bytes() == b'../peer\n../other\n'
+    elif case.startswith('custom'):
+        assert (r.root/'calls').read_bytes() == b'call\ncall\n'
+        assert (r.root/'received').read_bytes() == b'0000'
+    dry = '--dry-run' in flags
+    first = old if dry else b'' if case == 'stale-delete' else base
+    rejected = case in ('stale', 'stale-delete', 'stale-mixed', 'revoke', 'custom-stale', 'custom-revoke',
+                        'urls', 'urls-atomic')
+    second = old if rejected or dry else base
+    for peer, tip in (('../peer', first), ('../other', second)):
+        assert r.setup('-C', peer, 'for-each-ref', '--format=%(objectname)', 'refs/heads/topic') == tip
+        path = r.root/peer/'input'
+        expected = []
+        if tip != old and not (peer == '../other' and case == 'urls-delivered'):
+            expected.append(old.strip()+b' '+(tip.strip() or b'0'*len(old.strip()))+b' refs/heads/topic')
+        if case == 'stale-mixed':
+            expected.append(b'0'*len(old.strip())+b' '+r.setup('rev-parse', 'main').strip()+b' refs/heads/new')
+        if expected:
+            assert path.read_bytes().splitlines() == expected
+        else:
+            assert not path.exists()
+        r.setup('-C', peer, 'fsck', '--strict')
+    assert r.setup('for-each-ref', '--format=%(objectname)', 'refs/remotes/origin/topic') == first
+    assert r.setup('rev-parse', tracking) == (old if dry else base)
+
+
 def group_includes(r, case):
     old = protected_group(r)
     r.setup('config', 'push.useForceIfIncludes', 'true')
@@ -16933,6 +17013,24 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.lease-reset-invalid': lambda r: push_lease_reset_invalid(r, False),
          'push.lease-reset-send': lambda r: push_lease_reset_invalid(r, True),
          'push.lease-urls': push_lease_urls,
+         'push.lease-series-unrelated': lambda r: lease_series(r, 'unrelated'),
+         'push.lease-series-restored': lambda r: lease_series(r, 'restored'),
+         'push.lease-series-packed': lambda r: lease_series(r, 'packed'),
+         'push.lease-series-stale': lambda r: lease_series(r, 'stale'),
+         'push.lease-series-stale-mixed': lambda r: lease_series(r, 'stale-mixed'),
+         'push.lease-series-stale-delete': lambda r: lease_series(r, 'stale-delete'),
+         'push.lease-series-revoke': lambda r: lease_series(r, 'revoke'),
+         'push.lease-series-explicit': lambda r: lease_series(r, 'explicit'),
+         'push.lease-series-force': lambda r: lease_series(r, 'force'),
+         'push.lease-series-plus': lambda r: lease_series(r, 'plus'),
+         'push.lease-series-dry': lambda r: lease_series(r, 'dry'),
+         'push.lease-series-custom': lambda r: lease_series(r, 'custom'),
+         'push.lease-series-custom-stale': lambda r: lease_series(r, 'custom-stale'),
+         'push.lease-series-custom-revoke': lambda r: lease_series(r, 'custom-revoke'),
+         'push.lease-series-urls': lambda r: lease_series(r, 'urls'),
+         'push.lease-series-urls-atomic': lambda r: lease_series(r, 'urls-atomic'),
+         'push.lease-series-urls-dry': lambda r: lease_series(r, 'urls-dry'),
+         'push.lease-series-urls-delivered': lambda r: lease_series(r, 'urls-delivered'),
          'push.negative-named': lambda r: push_negative_width(r, 'named'),
          'push.negative-alias': lambda r: push_negative_width(r, 'alias'),
          'push.negative-send': lambda r: push_negative_width(r, 'send'),
