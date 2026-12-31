@@ -42,6 +42,39 @@ fn size(ctx: &Context<'_>, key: &str) -> Result<u64> {
     }
 }
 
+fn check_cruft_tuning(ctx: &Context<'_>, active: bool) -> Result<()> {
+    let cfg = &ctx.repo.config;
+    // Repack reads every string, but pack-objects parses only the last value
+    // and only when writing cruft. A missing value fails even if overridden.
+    for (_, key, value) in cfg.entries() {
+        if value.is_none()
+            && matches!(
+                key,
+                b"repack.cruftwindow" | b"repack.cruftdepth" | b"repack.cruftthreads" | b"repack.cruftwindowmemory"
+            )
+        {
+            return Err(Error::invalid(format!("missing value for {}", String::from_utf8_lossy(key))));
+        }
+    }
+    if !active {
+        return Ok(());
+    }
+    for key in ["repack.cruftwindow", "repack.cruftdepth", "repack.cruftthreads"] {
+        if let Some(raw) = cfg.get(key) {
+            // The native repack writer accepts decimal counts. Never interpret
+            // an octal Git setting as a different decimal value.
+            let value = number(ctx, key, 0)?;
+            let decimal = crate::revision::number(raw).map_err(|_| Error::unsupported(format!("non-decimal {key}")))?;
+            if usize::try_from(value).ok() != Some(decimal) || (key == "repack.cruftdepth" && value > 4095) {
+                return Err(Error::unsupported(format!("{key} range")));
+            }
+        }
+    }
+    i64::try_from(size(ctx, "repack.cruftwindowmemory")?)
+        .map_err(|_| Error::unsupported("cruft window memory range"))?;
+    Ok(())
+}
+
 // Git prepares these repository settings on object access. Our fast paths can
 // retire objects or log entries without opening the corresponding reader.
 pub(super) fn check_settings(ctx: &Context<'_>) -> Result<()> {
@@ -810,14 +843,21 @@ fn finish_collection<H: HashKind>(
     {
         return Err(Error::unsupported("filtered gc repack"));
     }
-    if cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft")) {
-        return Err(Error::unsupported("gc pack tuning"));
-    }
     let pack_refs = opts.pack_refs;
     let precious = ctx.repo.layout.precious_objects;
     // A sequencer can hide pruning roots without truncating the history reachable from refs.
     let incomplete = !precious && prune::incomplete_history(ctx)?;
     let retain = incomplete || (!precious && prune::sequencing(ctx)?);
+    if !precious
+        && !retain
+        && let Err(err) = check_cruft_tuning(ctx, full && opts.cruft && opts.expiry != u64::MAX)
+    {
+        if invocation.is_none() {
+            return Err(err);
+        }
+        let _ = report(format_args!("error: task 'gc' failed: {err}"));
+        return Ok(ExitStatus::Failure);
+    }
     let worktrees = if retain { None } else { worktrees(ctx, false)? };
     let rerere = !retain && crate::rerere::enabled(ctx)?;
     if retain {
