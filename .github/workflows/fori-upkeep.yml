@@ -245,6 +245,9 @@ jobs:
           fi
       - if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_roots.py" --kind '${{ matrix.kind }}'
+      - name: Preserve replaced temporary files and interrupted cleanup claims
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_temp_files.py" --kind '${{ matrix.kind }}' --native
       - name: Preserve concurrent writes in stale object staging directories
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_staging.py" --kind '${{ matrix.kind }}' --native

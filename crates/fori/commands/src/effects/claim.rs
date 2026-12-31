@@ -27,6 +27,12 @@ pub(crate) fn retire(from: &Path, to: &Path) -> rustix::io::Result<PathBuf> {
     Ok(child.map_or_else(|| to.to_owned(), |name| to.join(name)))
 }
 
+/// Require an atomic no-replace move when a link/unlink fallback could
+/// remove a peer's replacement at the source name.
+pub(crate) fn rename_new_at(src: impl AsFd, from: &Path, dst: impl AsFd, to: &Path) -> rustix::io::Result<()> {
+    at::renameat_with(src, from, dst, to, RenameFlags::NOREPLACE)
+}
+
 fn move_exclusive(
     src: impl AsFd,
     from: &Path,
@@ -34,7 +40,7 @@ fn move_exclusive(
     to: &Path,
     private: bool,
 ) -> rustix::io::Result<Option<String>> {
-    let result = at::renameat_with(&src, from, &dst, to, RenameFlags::NOREPLACE);
+    let result = rename_new_at(&src, from, &dst, to);
     finish_move(src, from, dst, to, private, result)
 }
 

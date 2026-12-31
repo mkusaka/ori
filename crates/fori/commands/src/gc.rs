@@ -495,6 +495,7 @@ pub(super) struct Temporary {
 // A write inside an existing fanout does not change the staging root's mtime.
 // Bound the entire plan and the number of descriptors held during descent.
 const STAGING_ENTRIES: usize = 32_768;
+const MAX_TEMPORARY_BYTES: u64 = 16 * 1024 * 1024;
 type StagingTree = std::collections::BTreeMap<OsString, Staged>;
 
 #[derive(PartialEq, Eq)]
@@ -621,7 +622,11 @@ pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporar
             {
                 continue;
             }
-        } else if !meta.is_file() || [b"obj_".as_slice(), b"objdir-", b"fori_"].iter().any(|s| suffix.starts_with(s)) {
+        } else if !meta.is_file()
+            || meta.nlink() != 1
+            || stamp.len > MAX_TEMPORARY_BYTES
+            || [b"obj_".as_slice(), b"objdir-", b"fori_"].iter().any(|s| suffix.starts_with(s))
+        {
             continue;
         }
         let contents = if meta.is_dir() {
@@ -646,6 +651,63 @@ pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporar
 }
 
 impl Temporary {
+    fn prune_file(path: &Path, private: &Path, stamp: Stamp) -> Result<()> {
+        use crate::effects::claim::rename_new_at;
+        use rustix::fs::{AtFlags, statat};
+
+        let parent = path.parent().ok_or_else(|| Error::invalid("missing temporary directory"))?;
+        let name = path.strip_prefix(parent).map_err(|_| Error::invalid("invalid temporary name"))?;
+        let claimed = private.strip_prefix(parent).map_err(|_| Error::invalid("invalid temporary claim"))?;
+        let dir = fori_core::open_parent_nofollow(parent).map_err(|e| Error::io("pin object directory", parent, e))?;
+        let (mut file, original) =
+            fori_core::open_regular(path).map_err(|e| Error::io("open temporary file", path, e))?;
+        if original.nlink() != 1 || Stamp::from_metadata(&original) != stamp {
+            return Ok(());
+        }
+        // Rename changes ctime. Keep the bytes as well as the open inode so a
+        // same-length rewrite with a restored mtime cannot pass as unchanged.
+        let mut bytes = vec![0; stamp.len as usize];
+        file.read_exact(&mut bytes).map_err(|e| Error::io("read temporary file", path, e))?;
+        let current = |leaf: &Path| {
+            statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .map(|s| Stamp::from_stat(&s))
+                .map_err(|e| Error::io("check temporary file", parent.join(leaf), e.into()))
+        };
+        if current(name)? != stamp {
+            return Ok(());
+        }
+        match rename_new_at(&dir, name, &dir, claimed) {
+            Ok(()) => (),
+            Err(Errno::NOENT | Errno::EXIST) => return Ok(()),
+            Err(e) if [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS].contains(&e) => return Ok(()),
+            Err(e) => return Err(Error::io("claim temporary file", path, e.into())),
+        }
+        let remove = || -> Result<bool> {
+            let moved = file.metadata().map_err(|e| Error::io("check temporary claim", private, e))?;
+            let generation = Stamp::from_metadata(&moved);
+            if moved.nlink() != 1 || !stamp.published_from(&moved) || current(claimed)? != generation {
+                return Ok(false);
+            }
+            match fori_core::verify_file(private, &original, &bytes) {
+                Ok(()) => (),
+                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            if current(claimed)? != generation {
+                return Ok(false);
+            }
+            rustix::fs::unlinkat(&dir, claimed, AtFlags::empty())
+                .map_err(|e| Error::io("prune temporary file", path, e.into()))?;
+            Ok(true)
+        };
+        let result = remove();
+        if !matches!(result, Ok(true)) {
+            rename_new_at(&dir, claimed, &dir, name)
+                .map_err(|e| Error::io("restore temporary file", private, e.into()))?;
+        }
+        result.map(|_| ())
+    }
+
     pub(super) fn prune(self, ctx: &mut Context<'_>, dry: bool, report: bool) -> Result<()> {
         use crate::effects::claim;
         let Self { path, stamp, contents } = self;
@@ -667,11 +729,10 @@ impl Temporary {
         if dry {
             return Ok(());
         }
+        // Interrupted claims must not become candidates for the next tmp_* sweep.
+        let private = path.with_file_name(format!(".fori-{}-prune-{}", std::process::id(), stamp.inode));
         let Some((tree, count)) = contents else {
-            if stamp.matches(&path) {
-                fs::remove_file(&path).map_err(|e| Error::io("prune temporary file", &path, e))?;
-            }
-            return Ok(());
+            return Self::prune_file(&path, &private, stamp);
         };
         let dir = Staged::open(rustix::fs::CWD, path.as_os_str())
             .map_err(|e| Error::io("open temporary directory", &path, e.into()))?;
@@ -683,9 +744,6 @@ impl Temporary {
         if !unchanged().map_err(inspect)? || Stamp::from_metadata(&dir.metadata().map_err(inspect)?) != stamp {
             return Ok(());
         }
-        // A disputed claim can survive a failed restore. Keep it out of both
-        // clients' tmp_* sweeps so a retry cannot discard the peer's only copy.
-        let private = path.with_file_name(format!(".fori-{}-prune-{}", std::process::id(), stamp.inode));
         let claimed = match claim::retire(&path, &private) {
             Ok(claimed) => claimed,
             Err(rustix::io::Errno::NOENT | rustix::io::Errno::EXIST) => return Ok(()),
