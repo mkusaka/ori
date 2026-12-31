@@ -14334,6 +14334,69 @@ def send_match_failure(r, case):
     r.setup('-C', peer, 'fsck', '--strict')
 
 
+def tracking_hook_config(r, case):
+    upstream_peer(r)
+    peer = '../peer'
+    target = 'refs/heads/topic'
+    send = case.startswith('send')
+    flags = ['send-pack', '--helper-status'] if send else ['push', '--no-verify', '--porcelain']
+    if send and case != 'send-untracked':
+        flags.append('--remote=origin')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch unexpected\nexit 1\n').chmod(0o755)
+    r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\n').chmod(0o755)
+    event = 'reference-transaction' if case in ('disabled', 'reference', 'send-reference') else 'pre-push'
+    r.setup('config', 'hook.reader.event', event)
+    tracked = True
+    published = True
+    if case in ('dry', 'send-dry', 'only', 'stale', 'send-stale'):
+        published = tracked = False
+        if case == 'only':
+            flags.append('--recurse-submodules=only')
+        elif case.endswith('stale'):
+            flags.append('--force-with-lease=topic:HEAD')
+        else:
+            flags.append('--dry-run')
+    elif case == 'send-untracked':
+        tracked = False
+    elif case == 'no-fetch':
+        r.setup('config', '--unset-all', 'remote.origin.fetch')
+        tracked = False
+    elif case in ('unmapped', 'send-unmapped'):
+        target = 'refs/other/topic'
+        tracked = False
+    elif case == 'other-map':
+        r.setup('config', 'remote.origin.fetch', '+refs/heads/other:refs/remotes/origin/other')
+        tracked = False
+    elif case == 'disabled':
+        r.setup('config', 'hook.reader.enabled', 'false')
+    elif case in ('reset', 'send-reset'):
+        r.setup('config', '--add', 'hook.reader.event', '')
+    elif case in ('reference', 'send-reference'):
+        r.write('reader', b'#!/bin/sh\necho "$1" >>phases\ncat >"$1.input"\n').chmod(0o755)
+        r.setup('config', 'hook.reader.command', './reader')
+    else:
+        r.setup('config', 'hook.reader.command', 'touch unexpected; exit 1')
+        if case == 'warning':
+            r.setup('config', 'hook.reader.parallel', 'bad')
+        elif case == 'jobs':
+            r.setup('config', 'hook.jobs', 'bad')
+        elif case == 'friendly':
+            r.setup('config', 'hook.reader.jobs', '1')
+    yield step(*flags, peer if send else 'origin', 'main:'+target)
+    assert not (r.root/'unexpected').exists()
+    assert (r.root/peer/'input').exists() == published
+    tip = r.setup('rev-parse', 'main')
+    assert r.setup('-C', peer, 'for-each-ref', '--format=%(objectname)', target) == (tip if published else b'')
+    assert r.setup('for-each-ref', '--format=%(objectname)', 'refs/remotes/') == (tip if tracked else b'')
+    if case in ('reference', 'send-reference'):
+        assert (r.root/'phases').read_bytes().splitlines() == [b'preparing', b'prepared', b'committed']
+        for phase in ('preparing', 'prepared', 'committed'):
+            assert (r.root/(phase+'.input')).read_bytes().endswith(tip.strip()+b' refs/remotes/origin/topic\n')
+    else:
+        assert not (r.root/'phases').exists()
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
 def record_push_input(r, status=None):
     script = b'#!/bin/sh\necho call >>calls\ntee received | git receive-pack "$@"\n'
     if status is not None:
@@ -17638,6 +17701,25 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.lease-source-head': lambda r: custom_lease_source(r, 'head'),
          'push.lease-source-tag': lambda r: custom_lease_source(r, 'tag'),
          'push.lease-source-dry': lambda r: custom_lease_source(r, 'dry'),
+         'push.tracking-hook-dry': lambda r: tracking_hook_config(r, 'dry'),
+         'push.tracking-hook-only': lambda r: tracking_hook_config(r, 'only'),
+         'push.tracking-hook-stale': lambda r: tracking_hook_config(r, 'stale'),
+         'push.tracking-hook-no-fetch': lambda r: tracking_hook_config(r, 'no-fetch'),
+         'push.tracking-hook-unmapped': lambda r: tracking_hook_config(r, 'unmapped'),
+         'push.tracking-hook-other-map': lambda r: tracking_hook_config(r, 'other-map'),
+         'push.tracking-hook-disabled': lambda r: tracking_hook_config(r, 'disabled'),
+         'push.tracking-hook-reset': lambda r: tracking_hook_config(r, 'reset'),
+         'push.tracking-hook-reference': lambda r: tracking_hook_config(r, 'reference'),
+         'push.tracking-hook-command': lambda r: tracking_hook_config(r, 'command'),
+         'push.tracking-hook-warning': lambda r: tracking_hook_config(r, 'warning'),
+         'push.tracking-hook-jobs': lambda r: tracking_hook_config(r, 'jobs'),
+         'push.tracking-hook-friendly': lambda r: tracking_hook_config(r, 'friendly'),
+         'send-pack.tracking-hook-dry': lambda r: tracking_hook_config(r, 'send-dry'),
+         'send-pack.tracking-hook-stale': lambda r: tracking_hook_config(r, 'send-stale'),
+         'send-pack.tracking-hook-untracked': lambda r: tracking_hook_config(r, 'send-untracked'),
+         'send-pack.tracking-hook-unmapped': lambda r: tracking_hook_config(r, 'send-unmapped'),
+         'send-pack.tracking-hook-reset': lambda r: tracking_hook_config(r, 'send-reset'),
+         'send-pack.tracking-hook-reference': lambda r: tracking_hook_config(r, 'send-reference'),
          'push.lease-series-unrelated': lambda r: lease_series(r, 'unrelated'),
          'push.lease-series-restored': lambda r: lease_series(r, 'restored'),
          'push.lease-series-packed': lambda r: lease_series(r, 'packed'),

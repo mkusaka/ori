@@ -159,25 +159,34 @@ impl<'a> Hooks<'a> {
         event_name(event.as_bytes())
     }
     pub fn new(repo: &'a Repository) -> Result<Self> {
+        Self::repository(repo, true)
+    }
+    /// A skipped pre-push hook must not defer configuration errors until after
+    /// publication. Leave warnings to the real tracking transaction.
+    pub fn check_tracking_config(repo: &'a Repository) -> Result<()> {
+        Self::repository(repo, false).map(|_| ())
+    }
+    fn repository(repo: &'a Repository, warn: bool) -> Result<Self> {
         let layout = &repo.layout;
         let directory = match repo.config.path("core.hookspath")? {
             Some(path) => layout.worktree.as_ref().unwrap_or(&layout.git_dir).join(path),
             None => layout.common_dir.join("hooks"),
         };
-        Self::load(Some(directory), &repo.config, Some(repo), None)
+        Self::load(Some(directory), &repo.config, Some(repo), None, warn)
     }
     /// Without a repository, `hook list` reads only system and global configuration.
     pub fn standalone(config: &'a Config) -> Result<Self> {
-        Self::load(None, config, None, None)
+        Self::load(None, config, None, None, true)
     }
     pub fn standalone_run(config: &'a Config, event: &str, requested: usize) -> Result<Self> {
-        Self::load(None, config, None, Some((event, requested)))
+        Self::load(None, config, None, Some((event, requested)), true)
     }
     fn load(
         directory: Option<PathBuf>,
         config: &'a Config,
         repo: Option<&'a Repository>,
         standalone_run: Option<(&str, usize)>,
+        warn: bool,
     ) -> Result<Self> {
         let mut registrations = Registrations::default();
         let mut commands = HashMap::new();
@@ -211,6 +220,9 @@ impl<'a> Hooks<'a> {
                 let event = key.strip_suffix(b".jobs").unwrap_or_default();
                 let parsed = crate::config::integer(value).ok().and_then(|n| i32::try_from(n).ok());
                 let Some(count) = parsed.and_then(job_count) else {
+                    if !warn {
+                        continue;
+                    }
                     let key = String::from_utf8_lossy(key);
                     let value = String::from_utf8_lossy(value);
                     let constraint = if parsed.is_some() { "a positive integer or -1" } else { "an integer" };
@@ -233,7 +245,7 @@ impl<'a> Hooks<'a> {
                                 "hook friendly-name '{label}' collides with a known event name; please choose a different friendly-name"
                             )));
                         }
-                        if name == event {
+                        if warn && name == event {
                             let label = String::from_utf8_lossy(name);
                             eprintln!(
                                 "warning: hook friendly-name '{label}' is the same as its event; this may cause ambiguity with hook.{label}.enabled"
@@ -261,6 +273,7 @@ impl<'a> Hooks<'a> {
                     Ok(false) => {
                         parallel.remove(name);
                     }
+                    Err(_) if !warn => (),
                     Err(_) => {
                         let name = String::from_utf8_lossy(name);
                         let value = String::from_utf8_lossy(v.unwrap_or_default());
@@ -277,7 +290,7 @@ impl<'a> Hooks<'a> {
             |name: &[u8]| commands.contains_key(name) || parallel.contains(name) || positions.contains_key(name);
         let disabled_events = disabled.iter().copied().filter(|name| !friendly(name)).collect();
         for name in job_names {
-            if friendly(name) {
+            if warn && friendly(name) {
                 let label = String::from_utf8_lossy(name);
                 eprintln!(
                     "warning: hook.{label}.jobs is set but '{label}' looks like a hook friendly-name, not an event name; hook.<event>.jobs uses the event name (e.g. hook.post-receive.jobs), so this setting will be ignored"
@@ -300,7 +313,9 @@ impl<'a> Hooks<'a> {
                 let Some(cmd) = commands.get(name) else {
                     let name = String::from_utf8_lossy(name);
                     if disabled {
-                        eprintln!("warning: disabled hook '{name}' has no command configured");
+                        if warn {
+                            eprintln!("warning: disabled hook '{name}' has no command configured");
+                        }
                         continue;
                     }
                     return Err(Error::invalid(format!(

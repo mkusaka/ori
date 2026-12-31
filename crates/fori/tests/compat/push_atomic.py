@@ -85,4 +85,5 @@ if __name__ == '__main__':
     args = parser.parse_args()
     for action in ('repair', 'veto', 'delete', 'delivered'):
         trial(args.upstream.resolve(), args.fori.resolve(), args.kind, action, args.intermediate)
-        print(args.kind, action, 'preserved original atomic refusal and earlier receipt')
+        label = 'intermediate' if args.intermediate else 'original'
+        print(args.kind, action, f'preserved {label} atomic refusal and earlier receipt')

@@ -108,6 +108,24 @@ fn order() {
     reset_moved_registrations().unwrap();
     commands_for_each_event().unwrap();
     tracking_checks_missing_values().unwrap();
+    tracking_checks_final_registrations().unwrap();
+}
+
+fn tracking_checks_final_registrations() -> Result<(), Box<dyn std::error::Error>> {
+    for (settings, valid) in [
+        (vec!["hook.pre-push.event=other", "hook.pre-push.command=true"], false),
+        (vec!["hook.reader.event=pre-push"], false),
+        (vec!["hook.reader.event=pre-push", "hook.reader.event="], true),
+        (vec!["hook.reader.event=pre-push", "hook.reader.enabled=false"], true),
+        (vec!["hook.reader.event=other", "hook.reader.command=true"], true),
+    ] {
+        let args: Vec<_> = settings.iter().map(Into::into).collect();
+        let repo = Repository::discover(Path::new("."), &args)?;
+        let check = Hooks::check_tracking_config(&repo);
+        assert_eq!(check.is_ok(), valid, "{settings:?}");
+        assert_eq!(check.err().map(|e| e.to_string()), Hooks::new(&repo).err().map(|e| e.to_string()));
+    }
+    Ok(())
 }
 
 fn tracking_checks_missing_values() -> Result<(), Box<dyn std::error::Error>> {

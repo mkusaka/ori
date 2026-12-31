@@ -1486,6 +1486,18 @@ fn push_url<H: HashKind>(
             atomic_error = saved.atomic_error.take().or(atomic_error);
         }
     }
+    // Without pre-push, the first real hook lookup can be after the peer has
+    // accepted the commands. Validate only if a local transaction is planned.
+    if opts.no_verify && track && !opts.dry && opts.recursion != Recursion::Only && !tracking.is_empty() {
+        for row in &rows {
+            if !matches!(row.decision, Decision::Reject(_))
+                && tracking_name(tracking, row.change.name, &mut scratch)?.is_some()
+            {
+                session = checked(session, fori_repo::Hooks::check_tracking_config(&ctx.repo))?;
+                break;
+            }
+        }
+    }
     let required =
         fori_net::session::HelperPushOptions { force_if_includes: helper_options && includes, values: push_options };
     let mut push_options = push_options;

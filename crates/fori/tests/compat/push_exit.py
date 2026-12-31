@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from run import Repo
-from scenarios.transfer import filter_receive_report, late_receiver, upstream_peer
+from scenarios.transfer import filter_receive_report, late_receiver, record_push_input, upstream_peer
 
 
 def trial(upstream, client, kind, case, conflict):
@@ -88,13 +88,85 @@ def invalid_report(upstream, candidate, kind, case, packet):
         assert not list(r.base.rglob('*.lock'))
 
 
+def tracking_config(upstream, candidate, kind, case):
+    with TemporaryDirectory() as directory:
+        r = Repo(Path(directory), upstream, kind)
+        upstream_peer(r)
+        peer = '../peer'
+        spec = 'main:topic'
+        if case in ('delete', 'advance', 'same', 'send-delete', 'lease'):
+            r.setup('push', '-q', 'origin', spec)
+            if case.endswith('delete'):
+                spec = ':topic'
+            elif case != 'same':
+                r.setup('commit', '--allow-empty', '-qm', 'next')
+        if case == 'mapping':
+            r.setup('config', 'remote.origin.fetch', '+refs/heads/topic:refs/remotes/origin/custom')
+        record_push_input(r)
+        r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\n').chmod(0o755)
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch unexpected\nexit 1\n').chmod(0o755)
+        r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>phases\ncat >/dev/null\n').chmod(0o755)
+        send = case.startswith('send')
+        args = (['send-pack', '--helper-status', '--remote=origin'] if send else
+                ['push', '--porcelain', '--no-verify'])
+        args.append('--exec=./receiver')
+        if case in ('atomic', 'lease', 'upstream'):
+            args.append({'atomic': '--atomic', 'lease': '--force-with-lease', 'upstream': '-u'}[case])
+        args.append(peer if send else 'origin')
+        if case in ('mixed', 'atomic', 'send-mixed'):
+            args.append('main:refs/other/free')
+        args.append(spec)
+        event = {'unrelated': 'custom', 'ref': 'reference-transaction', 'send-ref': 'reference-transaction'}.get(case, 'pre-push')
+        name = 'pre-commit' if case == 'collision' else 'nested.reader'
+        setting = 'hook.'+name+'.event'
+        r.setup('config', setting, event)
+        if case == 'reenabled':
+            r.setup('config', 'hook.'+name+'.enabled', 'false')
+            r.setup('config', '--add', 'hook.'+name+'.enabled', 'true')
+        local = r.setup('for-each-ref')
+        remote = r.setup('-C', peer, 'for-each-ref')
+        config = (r.root/'.git/config').read_bytes()
+        code, out, err = r.call(candidate, args)
+        reason = b'collides with a known event' if case == 'collision' else b'hook.nested.reader.command'
+        assert code == 128 and not out and reason in err, (case, code, out, err)
+        assert (r.root/'calls').read_bytes() == b'call\n' and (r.root/'received').read_bytes() == b'0000'
+        assert not (r.root/peer/'input').exists() and not (r.root/'phases').exists()
+        assert (r.root/'.git/config').read_bytes() == config and not (r.root/'unexpected').exists()
+        assert r.setup('for-each-ref') == local and r.setup('-C', peer, 'for-each-ref') == remote
+        assert not list(r.base.rglob('*.lock'))
+
+        # Only a fresh invocation after a repair may publish the selected rows.
+        r.setup('config', '--unset-all', setting)
+        code, out, err = r.call(candidate, args)
+        assert code == 0 and not (r.root/'unexpected').exists(), (code, out, err)
+        assert (r.root/'calls').read_bytes() == b'call\ncall\n'
+        assert (r.root/peer/'input').exists() == (case != 'same')
+        tip = b'' if case.endswith('delete') else r.setup('rev-parse', 'HEAD')
+        local_name = 'custom' if case == 'mapping' else 'topic'
+        for repo, ref in ((peer, 'refs/heads/topic'), ('.', 'refs/remotes/origin/'+local_name)):
+            assert r.setup('-C', repo, 'for-each-ref', '--format=%(objectname)', ref) == tip
+            r.setup('-C', repo, 'fsck', '--strict')
+        if case in ('mixed', 'atomic', 'send-mixed'):
+            assert r.setup('-C', peer, 'rev-parse', 'refs/other/free') == tip
+        if case != 'same':
+            assert b'committed' in (r.root/'phases').read_bytes().splitlines()
+        assert not list(r.base.rglob('*.lock'))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
     parser.add_argument('--kind', default='sha1-files')
+    parser.add_argument('--tracking-config', action='store_true')
     args = parser.parse_args()
     git, candidate = args.upstream.resolve(), args.fori.resolve()
+    if args.tracking_config:
+        for case in ('missing', 'ref', 'unrelated', 'collision', 'reenabled', 'advance', 'delete', 'same',
+                     'lease', 'upstream', 'mapping', 'mixed', 'atomic', 'send', 'send-ref', 'send-delete', 'send-mixed'):
+            tracking_config(git, candidate, args.kind, case)
+            print(args.kind, case, 'validated hook configuration before tracking push')
+        raise SystemExit(0)
     for operation in ('create', 'advance', 'same', 'delete'):
         for tool in (git, candidate):
             trial(git, tool, args.kind, operation, False)
