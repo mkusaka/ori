@@ -66,3 +66,8 @@ codegen-units = 1
 debug = "line-tables-only"
 lto = "fat"
 panic = "abort"
+
+# Each command is compiled for both hashes. Speed comes from the other crates;
+# here a smaller image starts faster.
+[profile.release.package.fori-commands]
+opt-level = "s"
