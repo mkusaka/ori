@@ -478,20 +478,27 @@ enum Sources<'a, 'b, H: HashKind> {
     Mapped(Vec<&'a mut super::updates::Mapped<'b, H>>, Option<&'a super::map::Listing<H>>),
 }
 
+// A new cut disqualifies the private view during planning and invalidates
+// a previously accepted dependency at publication. Other errors propagate.
 pub(crate) fn verify_reused<H: HashKind>(
     options: &Options<'_, '_>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     tips: &[Id<H>],
-) -> Result<()> {
+) -> Result<bool> {
     let boundary = Boundary::open(options.dir, None)?;
     if !boundary.original.is_empty() {
-        return Err(Error::invalid("shallow boundary changed during grouped fetch"));
+        return Ok(false);
     }
-    let mut excluded = ranges::groups::Exclusions::default();
-    excluded.push(options.ctx, b"--exclude-hidden=fetch")?;
-    let stops = local_haves(options, refs, store, &excluded, &[])?;
-    boundary.verify_objects(store, tips, &stops, |_, _| Ok(false))
+    let stops = if options.algorithm == Algorithm::Noop {
+        Vec::new()
+    } else {
+        let mut excluded = ranges::groups::Exclusions::default();
+        excluded.push(options.ctx, b"--exclude-hidden=fetch")?;
+        local_haves(options, refs, store, &excluded, &[])?
+    };
+    boundary.verify_objects(store, tips, &stops, |_, _| Ok(false))?;
+    Ok(true)
 }
 
 fn local_haves<H: HashKind>(

@@ -1189,11 +1189,16 @@ def partial_depth_retry(base, cli, trace, table):
     print(algo, 'partial depth: private refusal, retained lock receipt, peer-safe retry PASS', flush=True)
 
 
-def staged_alias_retry(base, cli, trace, table, *, peer_cut=False, tagged=False):
+def staged_alias_retry(base, cli, trace, table, *, peer_cut=False, tagged=False, interior=False):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
     r.git('clone -q --no-local . ../source')
     r.git('-C ../source commit --allow-empty -qm next')
+    middle = r.git('-C ../source rev-parse HEAD')
+    if interior:
+        r.git('-C ../source branch middle')
+        r.git('-C ../source commit --allow-empty -qm tip')
+        r.env['EXPECTED_MIDDLE'] = middle.decode()
     tip = r.git('-C ../source rev-parse HEAD')
     if tagged:
         r.git('-C ../source tag -a -m release release')
@@ -1204,12 +1209,16 @@ def staged_alias_retry(base, cli, trace, table, *, peer_cut=False, tagged=False)
     receipt.write_bytes(b'previous\n')
     for name in ('one', 'two', 'last'):
         r.git('remote add '+name+' '+name+':src')
+        if interior:
+            source = 'main' if name == 'one' else 'middle'
+            r.git('config remote.'+name+'.fetch +refs/heads/'+source+':refs/remotes/'+name+'/main')
     ssh = base/'ssh'
     ssh.write_text('''#!/bin/sh
 set -eu
 echo "$1" >>../calls
 if git --no-lazy-fetch cat-file -e "$EXPECTED" 2>/dev/null ||
    (test -n "${EXPECTED_TAG:-}" && git --no-lazy-fetch cat-file -e "$EXPECTED_TAG" 2>/dev/null) ||
+   (test -n "${EXPECTED_MIDDLE:-}" && git --no-lazy-fetch cat-file -e "$EXPECTED_MIDDLE" 2>/dev/null) ||
    test "$(cat .git/FETCH_HEAD)" != previous ||
    test -n "$(git for-each-ref refs/remotes refs/tags)"; then
     echo premature >>../calls
@@ -1217,7 +1226,10 @@ if git --no-lazy-fetch cat-file -e "$EXPECTED" 2>/dev/null ||
 fi
 if test "$1" = last; then
     if test -f ../stop; then exit 1; fi
-    if test -f ../cut; then mv ../cut .git/shallow; fi
+    if test -f ../cut; then
+        if test -n "${EXPECTED_MIDDLE:-}"; then cp ../packets ../before-cut; fi
+        mv ../cut .git/shallow
+    fi
 fi
 exec git-upload-pack ../source
 ''')
@@ -1241,7 +1253,15 @@ exec git-upload-pack ../source
         assert receipt.read_bytes().count(tip+b'\t') == 1 and b'one:src' in receipt.read_bytes()
         assert not list(r.dot.rglob('*.lock')) and not list(r.dot.rglob('*.keep'))
         r.git('--no-lazy-fetch fsck --full --strict')
-        print(algo, 'staged alias retained peer cut and only the first receipt PASS', flush=True)
+        if interior:
+            # Only the last peer, contacted after the first two plans, sees
+            # the new cut during verification and needs an independent pack.
+            assert middle not in receipt.read_bytes()
+            assert b'fetch> want '+middle not in (base/'before-cut').read_bytes()
+            assert packets.read_bytes().count(b'fetch> want '+middle) == 1
+            print(algo, 'staged interior retained peer cut and only the first receipt PASS', flush=True)
+        else:
+            print(algo, 'staged alias retained peer cut and only the first receipt PASS', flush=True)
         return
     stop.touch()
     for fail in (True, False):
@@ -1250,6 +1270,8 @@ exec git-upload-pack ../source
         result = r.run('fetch -q --jobs=1 --multiple one two last', exe=cli)
         assert (base/'calls').read_text().splitlines() == ['one', 'two', 'last'], result
         assert packets.read_bytes().count(b'fetch> want '+tip) == 1, result
+        if interior:
+            assert b'fetch> want '+middle not in packets.read_bytes(), result
         if tagged:
             assert packets.read_bytes().count(b'fetch> want '+tag) == 1, result
         assert not list(r.dot.rglob('*.lock')) and not list(r.dot.rglob('*.keep'))
@@ -1257,20 +1279,27 @@ exec git-upload-pack ../source
             assert result.returncode and r.git('for-each-ref') == before, result
             assert receipt.read_bytes() == b'previous\n'
             assert r.run('cat-file -e '+tip.decode()).returncode
+            if interior:
+                assert r.run('cat-file -e '+middle.decode()).returncode
             if tagged:
                 assert r.run('cat-file -e '+tag.decode()).returncode
             stop.unlink()
         else:
             assert result.returncode == 0, result
-            assert receipt.read_bytes().count(tip+b'\t') == 3
+            if interior:
+                assert [line.split(b'\t')[0] for line in receipt.read_bytes().splitlines()] == [tip, middle, middle]
+            else:
+                assert receipt.read_bytes().count(tip+b'\t') == 3
             if tagged:
                 assert r.git('rev-parse refs/tags/release') == tag
                 assert receipt.read_bytes().count(tag+b'\t') == 1
                 assert b"tag 'release' of one:src" in receipt.read_bytes()
             for name in ('one', 'two', 'last'):
-                assert r.git('rev-parse '+name+'/main') == tip
+                assert r.git('rev-parse '+name+'/main') == (middle if interior and name != 'one' else tip)
             r.git('--no-lazy-fetch fsck --full --strict')
-    if tagged:
+    if interior:
+        print(algo, 'staged interior stayed private and retried without a second download PASS', flush=True)
+    elif tagged:
         print(algo, 'staged tag stayed private and retried with one tag receipt PASS', flush=True)
     else:
         print(algo, 'staged aliases stayed private through failure and retried with one transfer PASS', flush=True)
@@ -1616,6 +1645,8 @@ def check(base, cli):
         staged_alias_retry(base/('aliases'+str(table)), cli, trace, table)
         staged_alias_retry(base/('alias-cut'+str(table)), cli, trace, table, peer_cut=True)
         staged_alias_retry(base/('alias-tag'+str(table)), cli, trace, table, tagged=True)
+        staged_alias_retry(base/('interior'+str(table)), cli, trace, table, interior=True)
+        staged_alias_retry(base/('interior-cut'+str(table)), cli, trace, table, interior=True, peer_cut=True)
         family_preflight(base/('family'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)

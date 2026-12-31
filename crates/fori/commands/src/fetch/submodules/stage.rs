@@ -3,7 +3,7 @@ use super::{
     fetch_head, receive, report, revision, transfer, updates,
 };
 use crate::transfer::{
-    map::{Entry, Listing, Plan, Tags},
+    map::{Entry, Listing, Tags},
     updates::{Action, Decided, Publication, RemoteHead},
 };
 use effects::claim::Claimed;
@@ -73,32 +73,13 @@ pub(crate) struct Pending<H: HashKind> {
 // Tag names accumulate even when no download was needed. Only one
 // independent pack store is available for object reuse.
 #[derive(Default)]
-pub(super) struct Serial<H: HashKind> {
+pub(super) struct Serial {
     tags: HashSet<Vec<u8>>,
-    tips: HashSet<Id<H>>,
     scratch: Option<Arc<Claimed>>,
 }
 
-impl<H: HashKind> Serial<H> {
-    fn covers_backfill(&self, plan: &Plan<'_, H>, list: &Listing<H>) -> bool {
-        let mut unknown: HashSet<_> = list
-            .advertised()
-            .filter_map(|(name, id)| {
-                (name.starts_with(b"refs/tags/") && !self.tags.contains(name) && !self.tips.contains(&id))
-                    .then_some(name)
-            })
-            .collect();
-        // Already mapped destinations (including existing local tags) are
-        // excluded by Plan::backfill. Only a new candidate needs isolation.
-        if !unknown.is_empty() {
-            for name in plan.rows.iter().filter_map(|row| row.destination(&plan.destinations)) {
-                unknown.remove(name);
-            }
-        }
-        unknown.is_empty()
-    }
-
-    pub(super) fn remember(&mut self, plan: &Pending<H>) {
+impl Serial {
+    pub(super) fn remember<H: HashKind>(&mut self, plan: &Pending<H>) {
         if !plan.opts.dry_run {
             for (name, _) in &plan.stale {
                 self.tags.remove(name);
@@ -112,7 +93,6 @@ impl<H: HashKind> Serial<H> {
             }
         }
         if plan.supplies_pack() {
-            self.tips = plan.rows.iter().map(|row| row.new).collect();
             self.scratch = Some(plan.scratch.clone());
         }
     }
@@ -169,7 +149,7 @@ pub(super) fn prepare<H: HashKind>(
     mut required: Vec<Id<H>>,
     fallback: Option<&[u8]>,
     depth: usize,
-    serial: Option<&Serial<H>>,
+    serial: Option<&Serial>,
 ) -> Result<Option<Pending<H>>> {
     use crate::fetch::Integration;
     let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
@@ -231,7 +211,21 @@ pub(super) fn prepare<H: HashKind>(
     if session.shallow() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));
     }
-    let plan = opts.plan(&list, remote, &specs, &configured, &store, &mut session)?;
+    // Git's next child sees interior objects as well as the previous tips.
+    // Select tags in advertisement order against that view, even if a new
+    // annotated tag will require an independent transfer.
+    let candidate = serial
+        .and_then(|s| s.scratch.as_deref())
+        .filter(|_| {
+            !stage_boundary
+                && opts.filter.is_none()
+                && !opts.existing_promises
+                && !opts.refetch
+                && matches!(session, transfer::source::Download::Wire(_))
+        })
+        .map(|prior| staged_store(ctx, &scratch, Some(prior)))
+        .transpose()?;
+    let plan = opts.plan(&list, remote, &specs, &configured, candidate.as_ref().unwrap_or(&store), &mut session)?;
     // find_non_local_tags skips names, not target IDs. Explicit mappings
     // still require their own receipt and update checks.
     let skip_planned = |rows: &mut Vec<updates::Mapped<'_, H>>| {
@@ -280,35 +274,35 @@ pub(super) fn prepare<H: HashKind>(
             return Ok(None);
         }
     }
-    // A later alias may have fewer rows after removing auto tags. Check
-    // coverage of every remaining tip and every possible backfill.
-    let previous = serial
-        .filter(|s| {
-            s.scratch.is_some()
-                && !stage_boundary
-                && opts.filter.is_none()
-                && !opts.existing_promises
-                && !opts.refetch
-                && matches!(session, transfer::source::Download::Wire(_))
-                && !rows.is_empty()
-                && rows.iter().all(|row| s.tips.contains(&row.new) && !row.virtual_tree(empty))
-                && (!plan.follow_tags || s.covers_backfill(&plan, &list))
-        })
-        .and_then(|s| s.scratch.as_deref());
-    if previous.is_some() {
-        store = staged_store(ctx, &scratch, previous)?;
+    // Never negotiate against a private alternate. Reject a mixed map in
+    // one batch, then verify the union of the remaining roots in one walk.
+    let mut reused = false;
+    if let Some(candidate) = candidate
+        && !rows.is_empty()
+        && !rows.iter().any(|row| row.virtual_tree(empty))
+    {
+        let ids: Vec<_> = rows.iter().map(|row| row.new).collect();
+        let mut present = Vec::new();
+        candidate.probe(&ids, &mut present)?;
+        if !present.contains(&false) {
+            match receive::verify_reused(&options, &*refs, &candidate, &ids) {
+                Ok(true) => {
+                    store = candidate;
+                    reused = true;
+                }
+                Ok(false) => {}
+                Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
-    let listing = (!by_id).then_some(&list);
-    let received = receive::try_fetch(
-        &options,
-        (session, listing),
-        opts.depth.clone(),
-        &*refs,
-        &store,
-        (&mut rows, empty),
-        &haves,
-    )
-    .and_then(receive::Receipt::into_pack);
+    let received = if reused {
+        session.finish().map_err(transfer::transport_error).map(|()| None)
+    } else {
+        let listing = (!by_id).then_some(&list);
+        receive::try_fetch(&options, (session, listing), opts.depth.clone(), &*refs, &store, (&mut rows, empty), &haves)
+            .and_then(receive::Receipt::into_pack)
+    };
     if depth == 0 && received.as_ref().is_err_and(super::super::wire_failure) {
         invalidate_head::<H>(ctx, &opts)?;
     }
@@ -316,7 +310,7 @@ pub(super) fn prepare<H: HashKind>(
     // The server may have resolved a named want to a newer tip.
     let mut tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect::<Vec<_>>();
     let backfill;
-    if plan.follow_tags {
+    if plan.follow_tags && !reused {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
         let mut extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
         skip_planned(&mut extra);
@@ -503,7 +497,7 @@ pub(super) fn prepare<H: HashKind>(
         replay,
         opts,
         scratch: Arc::new(scratch),
-        reused: previous.is_some(),
+        reused,
         shallow,
         packs,
         rows: rows.iter().map(Row::own).collect(),
@@ -685,7 +679,9 @@ impl<H: HashKind> Pending<H> {
             // The previous scratch directory is gone. Prove connectivity from
             // the destination before writing even the first receipt byte.
             let tips: Vec<_> = rows.iter().map(|row| row.new).collect();
-            receive::verify_reused(&options, &*refs, &store, &tips)?;
+            if !receive::verify_reused(&options, &*refs, &store, &tips)? {
+                return Err(Error::invalid("shallow boundary changed during grouped fetch"));
+            }
         }
         let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };
         let mut deletions = self

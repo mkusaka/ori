@@ -4934,6 +4934,113 @@ def named_http(r, mode):
         assert not list((r.root/'.git').rglob('*.lock'))
 
 
+def staged_interior(r, mode, version='2'):
+    clone_source(r)
+    client = ('-C', '../client')
+    dot = r.base/'client/.git'
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*client, 'fetch', '-qu', '../repo', 'main:local')
+    (dot/'modules').mkdir()
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('branch', 'old')
+    r.write('new', b'interior\n')
+    r.setup('add', 'new')
+    r.setup('commit', '-qm', 'inner')
+    r.setup('branch', 'inner')
+    inner = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '-qm', 'outer', '--allow-empty')
+    r.setup('branch', 'outer')
+    outer = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '-qm', 'tip', '--allow-empty')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    targets = [('refs/heads/inner', inner)]
+    if mode in ('tree', 'blob'):
+        name = 'refs/interior/'+mode
+        oid = r.setup('rev-parse', 'inner:' if mode == 'tree' else 'inner:new').strip()
+        r.setup('update-ref', name, oid.decode())
+        targets = [(name, oid)]
+    elif mode == 'many':
+        targets.extend([('refs/heads/old', base), ('refs/heads/outer', outer)])
+    elif mode == 'alias':
+        targets *= 2
+    elif mode == 'repair':
+        # The tip alone is resident, but neither local storage nor the
+        # first peer's pack contains its tree. A second request is required.
+        blob = r.setup('hash-object', '-w', '--stdin', data=b'separate\n').strip()
+        tree = r.setup('mktree', data=b'100644 blob '+blob+b'\tseparate\n').strip()
+        other = r.setup('commit-tree', tree.decode(), '-p', 'old', '-m', 'other').strip()
+        r.setup('branch', 'other', other.decode())
+        body = r.setup('cat-file', 'commit', other.decode())
+        assert r.setup(*client, 'hash-object', '-w', '-t', 'commit', '--stdin', data=body).strip() == other
+        targets = [('refs/heads/other', other)]
+    names = ['one', 'two', 'last'] if mode == 'three' else ['one', 'two']
+    for name in names:
+        r.setup(*client, 'remote', 'add', name, '../repo')
+        mappings = [('refs/heads/main', tip)] if name == 'one' else targets
+        r.setup(*client, 'config', '--unset-all', 'remote.'+name+'.fetch')
+        for i, (source, _) in enumerate(mappings):
+            r.setup(*client, 'config', '--add', 'remote.'+name+'.fetch',
+                    '+'+source+':refs/remotes/'+name+'/n'+str(i))
+    tags = []
+    if mode in ('tags', 'unrelated', 'existing', 'mixed'):
+        # Only the first pack contains outer. The second branch stops at
+        # inner, so backfilling after a separate branch download loses a.
+        r.setup(*client, 'config', 'remote.one.tagOpt', '--no-tags')
+        r.setup('tag', 'a', 'outer')
+        r.setup('tag', 'z', 'inner')
+        tags = [('a', outer), ('z', inner)]
+        if mode != 'tags':
+            target = 'outer'
+            if mode == 'unrelated':
+                target = r.setup('commit-tree', 'HEAD:', '-m', 'other').strip().decode()
+            r.setup('tag', '-a', '-m', 'annotated', 't', target)
+            if mode == 'existing':
+                r.setup(*client, 'tag', 't', 'local')
+            elif mode == 'mixed':
+                tags.insert(1, ('t', r.setup('rev-parse', 'refs/tags/t').strip()))
+    if mode == 'hidden':
+        r.setup(*client, 'config', 'fetch.hideRefs', 'refs/remotes/one')
+    if mode == 'packed':
+        r.setup(*client, 'config', 'fetch.unpackLimit', '1')
+    if mode == 'noop':
+        r.setup(*client, 'config', 'fetch.negotiationAlgorithm', 'noop')
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    flags = ['--dry-run'] if mode == 'dry' else []
+    trace = yield from fetch_packets(r, *client, '-c', 'protocol.version='+version, 'fetch', '-q',
+                                     '--jobs=1', '--no-auto-maintenance', *flags, '--multiple', *names)
+    wants = [line.split(b'fetch> want ')[1].split()[0] for line in trace.splitlines() if b'fetch> want ' in line]
+    if mode == 'repair':
+        assert wants == [tip, other], wants
+        assert r.setup(*client, '--no-lazy-fetch', 'cat-file', 'blob', blob.decode()) == b'separate\n'
+    elif mode == 'mixed':
+        assert wants[0] == tip and wants.count(tags[1][1]) == 1, wants
+    else:
+        assert wants == [tip], (mode, wants)
+        haves = [line.split(b'fetch> have ')[1] for line in trace.splitlines() if b'fetch> have ' in line]
+        assert haves == ([] if mode == 'noop' else [base]), (mode, haves)
+    if mode == 'dry':
+        assert receipt.read_bytes() == b'previous\n' and not r.setup(*client, 'for-each-ref', 'refs/remotes')
+        assert r.setup(*client, 'cat-file', '-t', inner.decode()) == b'commit\n'
+    else:
+        assert r.setup(*client, 'rev-parse', 'one/n0').strip() == tip
+        for name in names[1:]:
+            for i, (_, oid) in enumerate(targets):
+                assert r.setup(*client, 'rev-parse', name+'/n'+str(i)).strip() == oid
+        for tag, oid in tags:
+            assert r.setup(*client, 'rev-parse', 'refs/tags/'+tag).strip() == oid
+        if mode == 'existing':
+            assert r.setup(*client, 'rev-parse', 'refs/tags/t').strip() == base
+        if mode == 'unrelated':
+            assert not r.setup(*client, 'for-each-ref', 'refs/tags/t')
+        lines = receipt.read_bytes().splitlines()
+        expected = [tip]+[oid for _, oid in targets]*(len(names)-1)+[oid for _, oid in tags]
+        assert [line.split(b'\t')[0] for line in lines] == expected, (mode, lines)
+        assert [line.split(b"'")[1].decode() for line in lines if b"tag '" in line] == [name for name, _ in tags]
+    assert not list(dot.rglob('*.keep')) and not list(dot.rglob('*.lock'))
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def staged_alias_tags(r, mode, version='2'):
     clone_source(r)
     c = ('-C', '../client')
@@ -15831,6 +15938,21 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
          'fetch.family-tags': lambda r: family_backfill(r, False),
          'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.interior-commit': lambda r: staged_interior(r, 'commit'),
+         'fetch.interior-tree': lambda r: staged_interior(r, 'tree', '0'),
+         'fetch.interior-blob': lambda r: staged_interior(r, 'blob'),
+         'fetch.interior-many': lambda r: staged_interior(r, 'many'),
+         'fetch.interior-alias': lambda r: staged_interior(r, 'alias', '1'),
+         'fetch.interior-three': lambda r: staged_interior(r, 'three'),
+         'fetch.interior-tags': lambda r: staged_interior(r, 'tags'),
+         'fetch.interior-unrelated': lambda r: staged_interior(r, 'unrelated', '0'),
+         'fetch.interior-existing': lambda r: staged_interior(r, 'existing'),
+         'fetch.interior-mixed': lambda r: staged_interior(r, 'mixed'),
+         'fetch.interior-hidden': lambda r: staged_interior(r, 'hidden'),
+         'fetch.interior-packed': lambda r: staged_interior(r, 'packed'),
+         'fetch.interior-dry': lambda r: staged_interior(r, 'dry'),
+         'fetch.interior-noop': lambda r: staged_interior(r, 'noop'),
+         'fetch.interior-repair': lambda r: staged_interior(r, 'repair'),
          'fetch.serial-tag-tip': lambda r: staged_alias_tags(r, 'tip'),
          'fetch.serial-tag-light': lambda r: staged_alias_tags(r, 'light', '0'),
          'fetch.serial-tag-backfill': lambda r: staged_alias_tags(r, 'backfill'),
