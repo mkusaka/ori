@@ -1,11 +1,11 @@
-//! Suggest only executable dashed commands, registered commands and configuration aliases.
-use super::{RESERVED, Resolution};
-use crate::{COMMANDS, ExitStatus};
+//! Rank the same commands as --list-cmds before considering automatic dispatch.
+use super::Resolution;
+use crate::{ExitStatus, bounded::Budget, help::listing, output_error};
 use fori_core::{Error, Result};
 use fori_repo::Config;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -39,45 +39,73 @@ fn distance(input: &[u8], word: &[u8]) -> usize {
     row[word.len()]
 }
 
-fn candidates(config: &Config, cwd: &Path, exec: Option<&OsStr>) -> BTreeSet<OsString> {
-    let mut names: BTreeSet<_> = RESERVED.split_ascii_whitespace().map(OsString::from).collect();
-    names.extend(COMMANDS.iter().map(|(name, _)| OsStr::from_bytes(name).to_owned()));
+fn candidates<'a>(
+    config: &'a Config,
+    commands: &'a listing::Commands,
+    budget: &mut Budget,
+) -> Result<BTreeSet<&'a [u8]>> {
+    let mut names: BTreeSet<_> = commands.main.iter().chain(&commands.others).map(Vec::as_slice).collect();
     for (_, key, _) in config.entries() {
         if let Some(name) = key.strip_prefix(b"alias.") {
-            let name = name.strip_suffix(b".command").unwrap_or(name);
-            names.insert(OsStr::from_bytes(name).to_owned());
+            budget.charge(name.len() + size_of::<&[u8]>())?;
+            names.insert(name.strip_suffix(b".command").unwrap_or(name));
         }
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let default_exec = std::env::var_os("GIT_EXEC_PATH");
-    let dirs = exec.or(default_exec.as_deref()).map(std::path::PathBuf::from);
-    for dir in dirs.into_iter().chain(std::env::split_paths(&path)) {
-        names.extend(
-            super::dashed_commands(&cwd.join(dir), 0o111)
-                .filter(|name| !name.is_empty() && !name.as_bytes().starts_with(b"-")),
-        );
-    }
-    names
+    Ok(names)
 }
 
 enum Action {
     Never,
     Show,
-    Immediate,
+    Prompt,
+    Run(u32),
 }
 
-fn action(config: &Config) -> Result<Action> {
-    let Some(value) = config.raw("help.autocorrect") else { return Ok(Action::Show) };
-    match value.unwrap_or(b"true").to_ascii_lowercase().as_slice() {
-        b"never" => Ok(Action::Never),
-        b"prompt" if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() => Ok(Action::Never),
-        b"show" | b"false" | b"off" | b"no" | b"0" | b"" => Ok(Action::Show),
-        b"immediate" | b"true" | b"on" | b"yes" | b"1" => Ok(Action::Immediate),
-        n if std::str::from_utf8(n).ok().and_then(|s| s.parse::<i32>().ok()).is_some_and(|v| v < 0) => {
-            Ok(Action::Immediate)
+fn action(config: &Config, cwd: &Path) -> Result<Action> {
+    let mut action = Action::Show;
+    for (source, key, value) in config.entries() {
+        if key != b"help.autocorrect" {
+            continue;
         }
-        _ => Err(Error::refused("delayed or interactive help.autoCorrect")),
+        // Only boolean text is case-insensitive. Validate earlier assignments before overrides.
+        action = match value.unwrap_or(b"true") {
+            b"never" => Action::Never,
+            b"show" => Action::Show,
+            b"immediate" => Action::Run(0),
+            b"prompt" if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() => Action::Never,
+            b"prompt" => Action::Prompt,
+            word if crate::config::boolean_word(word) => {
+                if fori_repo::config_boolean(value)? {
+                    Action::Run(0)
+                } else {
+                    Action::Show
+                }
+            }
+            raw => {
+                let n = crate::config::number::<i32>(key, raw, || {
+                    source
+                        .file
+                        .as_ref()
+                        .map(|file| format!(" in file {}", file.strip_prefix(cwd).unwrap_or(file).display()))
+                        .unwrap_or_default()
+                })?;
+                match n {
+                    0 => Action::Show,
+                    ..=1 => Action::Run(0),
+                    _ => Action::Run(n.unsigned_abs()),
+                }
+            }
+        };
     }
+    Ok(action)
+}
+
+fn diagnostic(parts: &[&[u8]]) -> Result<()> {
+    let mut err = std::io::stderr().lock();
+    for part in parts {
+        err.write_all(part).map_err(output_error)?;
+    }
+    Ok(())
 }
 
 pub(super) fn suggest(
@@ -86,22 +114,35 @@ pub(super) fn suggest(
     config: &Config,
     cwd: &Path,
     exec: Option<&OsStr>,
+    inventory: Option<&listing::Commands>,
 ) -> Result<Resolution> {
-    let action = action(config)?;
+    let action = action(config, cwd)?;
+    let name = name.as_bytes();
+    let scanned;
     let mut best = 6;
     let mut matches = Vec::new();
     let mut prefixes = Vec::new();
-    if !matches!(action, Action::Never) && !name.is_empty() && !name.as_bytes().contains(&b'/') {
-        for word in candidates(config, cwd, exec) {
-            let bytes = word.as_bytes();
-            if word == name || bytes.starts_with(b"-") || bytes.contains(&b'/') || bytes.is_empty() {
-                continue;
+    if !matches!(action, Action::Never) && !name.is_empty() && !name.contains(&b'/') {
+        let mut budget = Budget::new(64 << 20);
+        let commands = if let Some(commands) = inventory {
+            commands
+        } else {
+            let dir = crate::options::executable_dir(exec.map(OsStr::to_owned))?;
+            scanned = listing::commands(cwd, Path::new(&dir), true, &mut budget)?;
+            &scanned
+        };
+        for word in candidates(config, commands, &mut budget)? {
+            if word == name {
+                let cmd = String::from_utf8_lossy(name);
+                return Err(Error::invalid(format!(
+                    "'{cmd}' appears to be a git command, but we were not\nable to execute it. Maybe git-{cmd} is broken?"
+                )));
             }
-            if bytes.starts_with(name.as_bytes()) && COMMON.split_ascii_whitespace().any(|w| w.as_bytes() == bytes) {
+            if word.starts_with(name) && COMMON.split_ascii_whitespace().any(|w| w.as_bytes() == word) {
                 prefixes.push(word);
                 continue;
             }
-            let score = distance(name.as_bytes(), bytes);
+            let score = distance(name, word);
             if score < best {
                 matches.clear();
                 best = score;
@@ -115,20 +156,42 @@ pub(super) fn suggest(
         prefixes.append(&mut matches);
         matches = prefixes;
     }
-    let display = name.to_string_lossy();
-    if let [word] = matches.as_slice()
-        && matches!(action, Action::Immediate)
-    {
-        eprintln!("WARNING: You called a Git command named '{display}', which does not exist.");
-        eprintln!("Continuing under the assumption that you meant '{}'.", word.to_string_lossy());
-        matches.extend_from_slice(args);
-        return Ok(Resolution::Expand(matches));
+    if let [word] = matches.as_slice() {
+        match action {
+            Action::Run(delay) => {
+                // Count every name in ties, but never turn one into an option or a path.
+                if word.is_empty() || word.starts_with(b"-") || word.contains(&b'/') {
+                    return Err(Error::refused("unsafe corrected command"));
+                }
+                if delay > 600 {
+                    return Err(Error::refused("help.autoCorrect wait over one minute"));
+                }
+                diagnostic(&[b"WARNING: You called a Git command named '", name, b"', which does not exist.\n"])?;
+                if delay == 0 {
+                    diagnostic(&[b"Continuing under the assumption that you meant '", word, b"'.\n"])?;
+                } else {
+                    let wait =
+                        format!("Continuing in {}.{} seconds, assuming that you meant '", delay / 10, delay % 10);
+                    diagnostic(&[wait.as_bytes(), word, b"'.\n"])?;
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(delay) * 100));
+                }
+                let mut expanded = vec![OsStr::from_bytes(word).to_owned()];
+                expanded.extend_from_slice(args);
+                return Ok(Resolution::Expand(expanded));
+            }
+            Action::Prompt => return Err(Error::refused("interactive help.autoCorrect")),
+            _ => (),
+        }
     }
-    eprintln!("git: '{display}' is not a git command. See 'git --help'.");
+    diagnostic(&[b"git: '", name, b"' is not a git command. See 'git --help'.\n"])?;
     if !matches.is_empty() {
-        eprintln!("\nThe most similar {}", if matches.len() == 1 { "command is" } else { "commands are" });
+        diagnostic(&[if matches.len() == 1 {
+            b"\nThe most similar command is\n"
+        } else {
+            b"\nThe most similar commands are\n"
+        }])?;
         for word in matches {
-            eprintln!("\t{}", word.to_string_lossy());
+            diagnostic(&[b"\t", word, b"\n"])?;
         }
     }
     Ok(Resolution::Done(ExitStatus::Failure))

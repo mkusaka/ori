@@ -66,7 +66,7 @@ pub(super) fn show(
         definition(&mut std::io::stderr().lock(), topic, value)?;
         alias::words(OsStr::from_bytes(topic), value)?
     } else if exclude_guides {
-        match alias::suggest_help(OsStr::from_bytes(topic), config, cwd)? {
+        match alias::suggest_help(OsStr::from_bytes(topic), config, cwd, &commands)? {
             alias::Resolution::Done(status) => return Ok(status),
             alias::Resolution::Expand(words) => words,
         }

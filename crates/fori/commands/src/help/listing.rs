@@ -59,9 +59,15 @@ fn completion<'a>(config: &'a Config, base: &Path) -> Result<Option<&'a [u8]>> {
 }
 
 fn scan(dir: &Path, names: &mut BTreeSet<Vec<u8>>, budget: &mut Budget) -> Result<()> {
-    // Git run-command.c:is_executable tests the owner execute bit on Unix.
-    for file in crate::alias::dashed_commands(dir, 0o100) {
-        let name = file.as_bytes();
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(entries) = dir.read_dir() else { return Ok(()) };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let Some(name) = file.as_bytes().strip_prefix(b"git-") else { continue };
+        // Git run-command.c:is_executable tests the owner execute bit on Unix.
+        if !entry.path().metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o100 != 0) {
+            continue;
+        }
         budget.charge(name.len() + size_of::<Vec<u8>>())?;
         names.insert(name.strip_suffix(b".exe").unwrap_or(name).to_vec());
     }
@@ -69,12 +75,12 @@ fn scan(dir: &Path, names: &mut BTreeSet<Vec<u8>>, budget: &mut Budget) -> Resul
 }
 
 #[derive(Default)]
-pub(super) struct Commands {
+pub(crate) struct Commands {
     pub main: BTreeSet<Vec<u8>>,
     pub others: BTreeSet<Vec<u8>>,
 }
 
-pub(super) fn commands(base: &Path, exec: &Path, needs_path: bool, budget: &mut Budget) -> Result<Commands> {
+pub(crate) fn commands(base: &Path, exec: &Path, needs_path: bool, budget: &mut Budget) -> Result<Commands> {
     let mut main = BUILTINS.split_ascii_whitespace().map(|s| s.as_bytes().to_vec()).collect();
     scan(&base.join(exec), &mut main, budget)?;
     let mut others = BTreeSet::new();

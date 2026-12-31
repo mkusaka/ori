@@ -484,9 +484,7 @@ fn convert<'a>(
     if input.is_none() && kind != Some(Kind::Int) {
         return Ok(Cow::Borrowed(b"true"));
     }
-    let word =
-        [b"true".as_slice(), b"false", b"yes", b"no", b"on", b"off", b""].iter().any(|v| value.eq_ignore_ascii_case(v));
-    if kind == Some(Kind::Bool) || kind != Some(Kind::Int) && word {
+    if kind == Some(Kind::Bool) || kind != Some(Kind::Int) && boolean_word(value) {
         let boolean = fori_repo::config_boolean(input).map_err(|_| {
             Error::invalid(format!(
                 "bad boolean config value '{}' for '{}'",
@@ -499,18 +497,28 @@ fn convert<'a>(
     if kind == Some(Kind::BoolOrStr) {
         return Ok(Cow::Borrowed(value));
     }
-    let invalid = |why: fori_repo::ConfigNumberError| {
-        let file = origin();
-        Error::invalid(format!(
-            "bad numeric config value '{}' for '{}'{file}: {}",
-            String::from_utf8_lossy(value),
-            String::from_utf8_lossy(key),
-            why.reason()
-        ))
+    let number = if kind == Some(Kind::BoolOrInt) {
+        i64::from(number::<i32>(key, value, origin)?)
+    } else {
+        number::<i64>(key, value, origin)?
     };
-    let number = fori_repo::checked_config_integer(value).map_err(invalid)?;
-    if kind == Some(Kind::BoolOrInt) && i32::try_from(number).is_err() {
-        return Err(invalid(fori_repo::ConfigNumberError::OutOfRange));
-    }
     Ok(Cow::Owned(number.to_string().into_bytes()))
+}
+
+pub(super) fn boolean_word(value: &[u8]) -> bool {
+    [b"true".as_slice(), b"false", b"yes", b"no", b"on", b"off", b""].iter().any(|v| value.eq_ignore_ascii_case(v))
+}
+
+pub(super) fn number<T: TryFrom<i64>>(key: &[u8], value: &[u8], origin: impl FnOnce() -> String) -> Result<T> {
+    fori_repo::checked_config_integer(value)
+        .and_then(|number| T::try_from(number).map_err(|_| fori_repo::ConfigNumberError::OutOfRange))
+        .map_err(|why| {
+            let file = origin();
+            Error::invalid(format!(
+                "bad numeric config value '{}' for '{}'{file}: {}",
+                String::from_utf8_lossy(value),
+                String::from_utf8_lossy(key),
+                why.reason()
+            ))
+        })
 }

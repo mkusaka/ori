@@ -62,8 +62,13 @@ pub(super) fn words(name: &OsStr, value: &[u8]) -> Result<Vec<OsString>> {
     split(value).map_err(|err| Error::invalid(format!("bad alias.{} string: {err}", name.to_string_lossy())))
 }
 
-pub(super) fn suggest_help(name: &OsStr, config: &Config, cwd: &Path) -> Result<Resolution> {
-    correct::suggest(name, &[], config, cwd, None)
+pub(super) fn suggest_help(
+    name: &OsStr,
+    config: &Config,
+    cwd: &Path,
+    commands: &crate::help::listing::Commands,
+) -> Result<Resolution> {
+    correct::suggest(name, &[], config, cwd, None, Some(commands))
 }
 
 pub(super) fn split(value: &[u8]) -> Result<Vec<OsString>> {
@@ -151,16 +156,6 @@ fn run(cmd: &mut Command, class: &str) -> Result<Option<Resolution>> {
         Err(e) if class == "dashed" && e.kind() == io::ErrorKind::PermissionDenied && !has_helper(cmd) => Ok(None),
         Err(e) => Err(Error::io("run", cmd.get_program(), e)),
     }
-}
-
-pub(super) fn dashed_commands(dir: &Path, mode: u32) -> impl Iterator<Item = OsString> + use<> {
-    use std::os::unix::fs::PermissionsExt;
-    dir.read_dir().into_iter().flatten().flatten().filter_map(move |entry| {
-        let file = entry.file_name();
-        let name = file.as_bytes().strip_prefix(b"git-")?;
-        let metadata = entry.path().metadata().ok()?;
-        (metadata.is_file() && metadata.permissions().mode() & mode != 0).then(|| OsStr::from_bytes(name).to_owned())
-    })
 }
 
 fn has_helper(cmd: &Command) -> bool {
@@ -285,7 +280,7 @@ fn resolve_config(
     let Some(value) = lookup(config, cwd, key)? else {
         if suggest && seen.is_empty() {
             seen.push(name.to_owned());
-            return correct::suggest(name, args, config, cwd, exec.exec).map(Some);
+            return correct::suggest(name, args, config, cwd, exec.exec, None).map(Some);
         }
         return Ok(None);
     };
