@@ -118,7 +118,11 @@ impl<'a> Target<'a> {
     }
 
     pub fn proxy_env(&self) -> Option<Vec<u8>> {
-        let keys: &[&str] = if self.secure {
+        Self::proxy_env_for(self.secure)
+    }
+
+    pub fn proxy_env_for(secure: bool) -> Option<Vec<u8>> {
+        let keys: &[&str] = if secure {
             &["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
         } else {
             &["http_proxy", "all_proxy", "ALL_PROXY"]

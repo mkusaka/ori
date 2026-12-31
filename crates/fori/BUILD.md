@@ -126,11 +126,17 @@ addresses. Use `*` alone to bypass all proxies. If the first connection
 uses an HTTP proxy, a discovery redirect to an excluded host goes direct,
 without proxy credentials. Further redirects can use the same proxy again.
 If the original host bypasses a proxy, a redirect can still use a plain
-HTTP proxy configured by `http.proxy` or `remote.<name>.proxy` without
-credentials. A bypassed proxy with a login, a proxy from the environment
-or a SOCKS proxy remains unavailable. Redirects that need an unavailable
-route are refused. SOCKS routes cannot switch to direct access. Update
-`fori-http` alongside `fori`.
+HTTP proxy without credentials from `http.proxy`, `remote.<name>.proxy`
+or the environment. A bypassed proxy with a login or a SOCKS proxy remains
+unavailable. Redirects that need an unavailable route are refused. SOCKS
+routes cannot switch to direct access.
+
+For an HTTP URL, `http_proxy` takes precedence over `all_proxy` and
+`ALL_PROXY`. If neither configuration nor the environment selects a proxy,
+an upgrade to HTTPS checks `https_proxy` and then `HTTPS_PROXY`. An
+explicitly empty initial proxy disables this lookup. A nonempty initial
+proxy remains selected across upgrades, subject to `no_proxy` on each host.
+Update `fori-http` alongside `fori`.
 
 For a proxy connection, `GIT_HTTP_PROXY_AUTHMETHOD` overrides
 `remote.<name>.proxyAuthMethod`, which overrides the URL-matched

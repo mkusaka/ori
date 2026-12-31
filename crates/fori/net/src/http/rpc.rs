@@ -185,6 +185,7 @@ impl Rpc {
             .tls(settings.tls)
             .resolve(&base, settings.resolve)?;
         client.bypassed = settings.bypassed;
+        client.upgrade_proxy = settings.upgrade_proxy;
         client = client.configure(&base, &settings.proxy, &settings.headers)?;
         client.set_family(settings.family);
         client.retry = settings.retry;

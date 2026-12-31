@@ -295,13 +295,17 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
         }
     }
     // Git http_init applies the named remote after URL matching. Empty means direct.
-    let route = remote_proxy.or(proxy);
+    let configured = remote_proxy.or(proxy);
+    let mut from_env = if configured.is_none() { target.proxy_env() } else { None };
+    // Git fixes an explicitly selected route (even empty). Only an unset route can change on upgrade.
+    if !target.secure && prefs.follow != 0 && configured.is_none() && from_env.is_none() {
+        from_env = Target::proxy_env_for(true);
+        prefs.upgrade_proxy = from_env.as_ref().is_some_and(|route| !route.is_empty());
+    }
+    let route = configured.or(from_env.as_deref());
     let method = env::var_os("GIT_HTTP_PROXY_AUTHMETHOD");
-    if target.bypass() {
-        prefs.bypassed = match route {
-            Some(value) => !value.is_empty(),
-            None => target.proxy_env().is_some_and(|value| !value.is_empty()),
-        };
+    if prefs.upgrade_proxy || target.bypass() {
+        prefs.bypassed = route.is_some_and(|value| !value.is_empty());
         // An unused proxy must neither prompt nor break direct access. Keep only a safe fallback.
         if prefs.follow != 0
             && let Some(value) = route
@@ -314,7 +318,7 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
             prefs.proxy = proxy;
         }
     } else {
-        prefs.proxy = proxy_route(route.map(<[u8]>::to_vec).or_else(|| target.proxy_env()).unwrap_or_default())?;
+        prefs.proxy = proxy_route(configured.map(<[u8]>::to_vec).or(from_env).unwrap_or_default())?;
     }
     // Validate only the winning method, before prompting for proxy credentials.
     let method = method.filter(|_| !prefs.proxy.is_empty());

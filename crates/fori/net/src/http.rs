@@ -80,6 +80,7 @@ pub struct Client<C> {
     pub(crate) retry_trace: Option<RetryTrace>,
     pub(crate) original_only: bool,
     pub(crate) bypassed: bool,
+    pub(crate) upgrade_proxy: bool,
     service: Service,
     protocol: Protocol,
     strict: bool,
@@ -608,6 +609,7 @@ where
             retry_trace: None,
             original_only: false,
             bypassed: false,
+            upgrade_proxy: false,
             service: Service::Upload,
             protocol: Protocol::V2,
             strict: false,
@@ -712,6 +714,11 @@ where
             *self.active.get_mut() = None;
             self.family = family;
         }
+    }
+
+    fn bypass_redirect(&self, url: &Uri) -> bool {
+        self.upgrade_proxy && url.scheme_str() == Some("http")
+            || url.host().is_some_and(super::http_settings::Target::bypass_host)
     }
 
     async fn open(&self, url: &Uri, proxy: Option<&Uri>) -> io::Result<Sender> {
@@ -836,7 +843,7 @@ where
                 if self.origin.as_ref().is_none_or(|origin| same(origin, url)) {
                     !self.bypassed
                 } else {
-                    !url.host().is_some_and(super::http_settings::Target::bypass_host)
+                    !self.bypass_redirect(url)
                 }
             });
             let forward = proxy.is_some() && url.scheme_str() == Some("http");
@@ -1250,9 +1257,7 @@ where
                     // Only an available HTTP proxy can switch routes. SOCKS stays fixed.
                     if !same(&url, &target)
                         && (self.bypassed && self.proxy.is_none() || self.socks.is_some())
-                        && target
-                            .host()
-                            .is_some_and(|host| super::http_settings::Target::bypass_host(host) != self.bypassed)
+                        && self.bypass_redirect(&target) != self.bypassed
                     {
                         return Err(unsupported("redirect changes HTTP proxy bypass policy"));
                     }

@@ -80,6 +80,7 @@ pub struct Settings {
     pub headers: Vec<Vec<u8>>,
     pub proxy: Vec<u8>,
     pub bypassed: bool,
+    pub upgrade_proxy: bool,
     pub resolve: Option<std::net::IpAddr>,
     pub proxy_login: Vec<u8>,
     pub cookie_file: Vec<u8>,
@@ -102,6 +103,7 @@ impl Default for Settings {
             headers: Vec::new(),
             proxy: Vec::new(),
             bypassed: false,
+            upgrade_proxy: false,
             resolve: None,
             proxy_login: Vec::new(),
             cookie_file: Vec::new(),
@@ -145,6 +147,7 @@ impl Settings {
             u8::from(self.report_post),
             (u8::from(self.bypassed) << 7)
                 | (u8::from(self.bypassed && !self.proxy.is_empty()) << 6)
+                | (u8::from(self.upgrade_proxy) << 5)
                 | match self.proactive {
                     None => 0,
                     Some(true) => 1,
@@ -193,7 +196,9 @@ impl Settings {
         let proxy_login = read(input)?;
         let bypassed = proactive & 128 != 0;
         let fallback = proactive & 64 != 0;
-        if fallback && (!bypassed || !proxy.starts_with(b"http://") || proxy.contains(&b'@'))
+        let upgrade_proxy = proactive & 32 != 0;
+        if upgrade_proxy && !bypassed
+            || fallback && (!bypassed || !proxy.starts_with(b"http://") || proxy.contains(&b'@'))
             || bypassed && (!proxy_login.is_empty() || !fallback && !proxy.is_empty())
         {
             return Err(invalid("unexpected bypassed proxy settings"));
@@ -260,7 +265,8 @@ impl Settings {
             cookie_file,
             save_cookies: save == 1,
             bypassed,
-            proactive: match proactive & 63 {
+            upgrade_proxy,
+            proactive: match proactive & 31 {
                 0 => None,
                 1 => Some(true),
                 2 => Some(false),
@@ -334,6 +340,23 @@ mod tests {
         }
         settings.retry.status_codes(b"");
         assert!(!settings.retry.allows(429));
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_proxy_requires_direct_start() -> io::Result<()> {
+        for proxy in [Vec::new(), b"http://proxy.invalid".to_vec()] {
+            let mut settings = Settings { proxy, upgrade_proxy: true, ..Settings::default() };
+            let mut wire = Vec::new();
+            settings.send(&mut wire)?;
+            assert!(Settings::receive(&mut wire.as_slice()).is_err());
+            settings.bypassed = true;
+            wire.clear();
+            settings.send(&mut wire)?;
+            let parsed = Settings::receive(&mut wire.as_slice())?;
+            assert!(parsed.bypassed && parsed.upgrade_proxy);
+            assert_eq!(parsed.proxy, settings.proxy);
+        }
         Ok(())
     }
 

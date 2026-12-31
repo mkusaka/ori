@@ -27,7 +27,7 @@ def check(root, client):
         discovery = '/info/refs?service=git-upload-pack'
 
         def run(tool, label, op, tls, *, named=False, bare=False, retire=False, disabled=False, family=False,
-                scoped=False, unavailable=None):
+                scoped=False, unavailable=None, variable=None):
             proxy, target, handler = (tunnel, secure, secure) if tls else (forward, plain, forward)
             entry.redirect = target.url
             handler.retire = retire
@@ -37,15 +37,15 @@ def check(root, client):
             before = (plain.attempts, secure.attempts, tunnel.attempts, forward.attempts)
             settings = env.copy()
             route = proxy.url.removeprefix('http://') if bare else proxy.url
-            if unavailable == 'login':
+            if unavailable in ('login', 'environment-login'):
                 route = route.replace('://', '://fixture@')
             if unavailable == 'invalid':
                 route += '/path'
             if unavailable == 'authority':
                 route = 'http://[broken'
             args = [tool]
-            if unavailable == 'environment':
-                settings['http_proxy'] = route
+            if unavailable == 'environment-login' or variable:
+                settings[variable or 'http_proxy'] = route
             else:
                 key = 'remote.origin.proxy' if named else 'http.'+source+'.proxy' if scoped else 'http.proxy'
                 args.extend(['-c', key+'='+route])
@@ -122,6 +122,9 @@ def check(root, client):
         for op in ('list', 'clone', 'fetch'):
             pair('forward', op, False)
             pair('connect', op, True)
+            pair('environment', op, False, variable='http_proxy')
+            pair('environment-upgrade', op, True, variable='http_proxy')
+            pair('all', op, True, variable='ALL_PROXY')
             pair('bare', op, False, bare=True)
             pair('scoped', op, True, scoped=True)
             pair('reopen', op, False, retire=True)
@@ -131,7 +134,7 @@ def check(root, client):
                 pair('named', op, False, named=True)
                 pair('family', op, True, family=True)
             if client != git:
-                for reason in ('login', 'invalid', 'authority', 'environment'):
+                for reason in ('login', 'invalid', 'authority', 'environment-login'):
                     run(client, reason, op, False, unavailable=reason)
                 print(op, 'four unavailable routes refused before second hop', flush=True)
             pair('retry', op, True)
