@@ -8,6 +8,7 @@ use fori_core::{Format, HashKind, Id};
 mod bloom;
 mod bounds;
 mod pages;
+mod parents;
 #[cfg(test)]
 mod search_tests;
 mod write;
@@ -166,7 +167,7 @@ impl<H: HashKind> Entry<'_, H> {
     fn parents(&self) -> impl Iterator<Item = usize> + '_ {
         let direct = [self.first, self.second].into_iter().filter(|&p| p < NONE);
         // entry() ends this slice at the first marked word.
-        let extra = self.extra.as_chunks::<4>().0.iter().map(|b| u32::from_be_bytes(*b) & !HIGH);
+        let extra = self.extra.as_chunks::<4>().0.iter().map(|b| parents::position(u32::from_be_bytes(*b)));
         direct.chain(extra).map(|p| p as usize)
     }
 }
@@ -315,7 +316,7 @@ impl<H: HashKind> Layer<H> {
                     return None;
                 }
                 if entry.second >= HIGH {
-                    if (entry.second & !HIGH) as usize != extra_cursor {
+                    if parents::position(entry.second) as usize != extra_cursor {
                         return None;
                     }
                     extra_cursor = extra_cursor.checked_add(entry.extra.len() / 4)?;
@@ -380,26 +381,15 @@ impl<H: HashKind> Layer<H> {
     }
 
     fn extra_parents(&self, index: usize) -> Option<&[u8]> {
-        let chunk = &self.chunks.extra;
-        let start = chunk.start.checked_add(index.checked_mul(4)?)?;
-        // One record must come from one pinned page, including its overlap.
-        // Exhausting that view before the chunk is a fallback, not corruption.
-        let remaining = chunk.end.saturating_sub(start) / 4;
-        let available = match &self.bytes {
-            Image::Full(_) => remaining,
-            Image::Paged(_) => remaining.min(bounds::record_limit(start) / 4),
-        };
-        if available != 0 {
-            let edges = self.bytes.get(start..start + available * 4)?;
-            for (i, word) in edges.as_chunks::<4>().0.iter().enumerate() {
-                #[cfg(test)]
-                EDGE_WORDS.set(EDGE_WORDS.get() + 1);
-                if u32::from_be_bytes(*word) >= HIGH {
-                    return edges.get(..(i + 1) * 4);
-                }
+        let (range, complete) = parents::view(&self.chunks.extra, index, matches!(self.bytes, Image::Paged(_)))?;
+        if !range.is_empty() {
+            let edges = self.bytes.get(range)?;
+            if let Some(len) = parents::list(edges.as_chunks::<4>().0) {
+                return edges.get(..len);
             }
         }
-        if available == remaining {
+        // Exhausting the pinned page before the chunk is a fallback, not corruption.
+        if complete {
             self.bad_edges.call_once(|| (self.warn)("error: commit-graph extra-edges pointer out of bounds"));
         }
         None
@@ -411,7 +401,7 @@ impl<H: HashKind> Layer<H> {
         let (tree, data) = data.split_at_checked(H::LEN)?;
         let (time, generation) = self.dates(local, data, corrected)?;
         let second = word(data, 1)?;
-        let extra = if second >= HIGH { self.extra_parents((second & !HIGH) as usize)? } else { &[] };
+        let extra = if second >= HIGH { self.extra_parents(parents::position(second) as usize)? } else { &[] };
         let entry = Entry { tree: Id::from_bytes(tree)?, time, generation, first: word(data, 0)?, second, extra };
         if matches!(self.bytes, Image::Paged(_))
             && (entry.first > NONE
@@ -638,10 +628,15 @@ impl<H: HashKind> Graph<H> {
         Filter::from_bits(layer.bytes.row(&c.filters, 0, 12)?, layer.bytes.get(range)?)
     }
 
+    fn resolve_parent(&self, pos: usize) -> Option<(&Layer<H>, usize)> {
+        let layer = self.layers.get(self.layers.partition_point(|l| parents::before(l.end, pos)))?;
+        Some((layer, parents::local(layer.start, pos)?))
+    }
+
     pub(crate) fn parents<'a>(&'a self, entry: &'a Entry<'a, H>) -> impl Iterator<Item = Option<Id<H>>> + 'a {
         entry.parents().map(|pos| {
-            let layer = self.layers.get(self.layers.partition_point(|l| l.end <= pos))?;
-            Id::from_bytes(layer.id(pos.checked_sub(layer.start)?)?)
+            let (layer, local) = self.resolve_parent(pos)?;
+            Id::from_bytes(layer.id(local)?)
         })
     }
 }

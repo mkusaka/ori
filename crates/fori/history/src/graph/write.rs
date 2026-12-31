@@ -107,8 +107,7 @@ impl<H: HashKind> Graph<H> {
     }
 
     fn generation_at(&self, pos: usize) -> Result<Generation> {
-        let layer = self.layers.get(self.layers.partition_point(|l| l.end <= pos)).ok_or_else(invalid)?;
-        let index = pos.checked_sub(layer.start).ok_or_else(invalid)?;
+        let (layer, index) = self.resolve_parent(pos).ok_or_else(invalid)?;
         layer.parent_generation(index, self.corrected).ok_or_else(invalid)
     }
 
@@ -618,8 +617,8 @@ impl<H: HashKind> Plan<'_, H> {
                     self.rows.get(i).ok_or_else(invalid)?.tree
                 } else {
                     let base = self.base.ok_or_else(invalid)?;
-                    let layer = base.layers.get(base.layers.partition_point(|l| l.end <= pos)).ok_or_else(invalid)?;
-                    layer.parent_tree(pos.checked_sub(layer.start).ok_or_else(invalid)?).ok_or_else(invalid)?
+                    let (layer, index) = base.resolve_parent(pos).ok_or_else(invalid)?;
+                    layer.parent_tree(index).ok_or_else(invalid)?
                 })
             } else {
                 None
@@ -1184,8 +1183,7 @@ impl<H: HashKind> Graph<H> {
                 let mut expected = commit.parents();
                 let mut maximum = 0;
                 for pos in entry.parents() {
-                    let base = self.layers.get(self.layers.partition_point(|l| l.end <= pos)).ok_or_else(invalid)?;
-                    let local = pos.checked_sub(base.start).ok_or_else(invalid)?;
+                    let (base, local) = self.resolve_parent(pos).ok_or_else(invalid)?;
                     let parent = expected.next().ok_or_else(|| {
                         Error::invalid(format!("commit-graph parent list for commit {id} is too long"))
                     })?;

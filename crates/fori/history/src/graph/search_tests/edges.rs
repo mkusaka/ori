@@ -36,6 +36,29 @@ fn layer<H: HashKind>(offset: usize, words: &[u32], skip: u32, paged: bool) -> T
 }
 
 #[test]
+fn terminated_edges_resolve_global_positions_across_an_empty_layer() -> Test {
+    for paged in [false, true] {
+        let base = super::layer::<Sha256>(1024, &[10, 11], paged)?;
+        let mut empty = super::layer::<Sha256>(1024, &[], paged)?;
+        empty.start = 2;
+        empty.end = 2;
+        let mut top = super::layer::<Sha256>(4080, &[20, 21], paged)?;
+        top.start = 2;
+        top.end = 4;
+        let graph = super::Graph { layers: vec![base, empty, top], corrected: false };
+        // Skip a previous list, then stop before another marked word.
+        let mut source = layer::<Sha256>(4088, &[HIGH | 3, 2, 0, HIGH | 3, HIGH | 4], 1, paged)?;
+        source.start = 4;
+        source.end = 5;
+        let entry = source.entry(0, false).ok_or("crossing list")?;
+        assert!(graph.parents(&entry).eq([11, 20, 10, 21].map(|n| Some(super::name(n)))));
+        assert!(graph.resolve_parent(4).is_none());
+        assert!(graph.resolve_parent(usize::MAX).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn wide_parent_lists_need_one_edge_view() -> Test {
     fn check<H: HashKind>() -> Test {
         let mut words = vec![HIGH | 7];

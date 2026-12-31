@@ -3640,6 +3640,37 @@ file validation, page I/O, global parent positions and search algorithm
 are outside this proof. Controls drop the terminal offset equality, check
 only a row's start and use the last byte instead of the last row start.
 
+### F151–F153 — extra edges and split graph parents (F148 root)
+
+`compat/verify/fori_graph.rs` also imports `history/src/graph/parents.rs`.
+`graph_edges.rs` connects its operations to the F149 row check.
+
+* F151: `view` starts at the EDGE chunk origin plus four times the local
+  word index, rejecting unrepresentable offsets. It returns only complete
+  words, capped in paged images by the F150 record limit. Its flag says
+  whether the view covers all remaining complete words, including when
+  there are none. Missing a terminator in a shorter view is a fallback,
+  not evidence of a corrupt pointer.
+* F152: `list` returns the byte length through the first marked word, or
+  no length if there is none. `scan` checks this on the visible prefix
+  and derives the missing-terminator warning condition. `position` strips
+  bit 31 from the CDAT pointer or an EDGE parent. For any included word
+  `check` shows only the final one loses that bit.
+* F153: `Graph::resolve_parent` shares `before` and `local` across parent
+  reads, generation lookup, parent tree lookup and graph verification.
+  For contiguous layers starting at zero, the first end strictly above
+  the global position selects the unique containing layer, skipping even
+  consecutive empty layers. Subtracting its start yields the local index.
+  For exact 20- or 32-byte OID tables, a resolved EDGE parent selects
+  the corresponding in-bounds row.
+
+The harness supplies the complete chunk words from the pointer onward,
+assumes successful reads and witnesses big-endian decoding and the native
+`partition_point` contract. It does not verify those library calls, page
+I/O, diagnostic emission, CDAT validation, ancestry or object identity.
+Controls treat any view as complete, drop the terminal word and stop at
+an end equal to the parent position.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

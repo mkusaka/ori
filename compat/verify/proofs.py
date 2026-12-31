@@ -85,6 +85,7 @@ DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 PACK_ENTRY = "crates/fori/odb/src/pack/entry.rs"
 GRAPH_BOUNDS = "crates/fori/history/src/graph/bounds.rs"
+GRAPH_PARENTS = "crates/fori/history/src/graph/parents.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_STAT = "crates/fori/index/src/stat.rs"
 INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
@@ -2193,6 +2194,9 @@ PROOFS = [
         ("table", GRAPH_BOUNDS, "from != end || tag != [0; 4]", "tag != [0; 4]", "postcondition not satisfied"),
         ("row", GRAPH_BOUNDS, "(end <= chunk.end).then_some", "(start <= chunk.end).then_some", "postcondition not satisfied"),
         ("window", GRAPH_BOUNDS, "start / PAGE != (end - width) / PAGE", "start / PAGE != (end - 1) / PAGE", "postcondition not satisfied"),
+        ("view", GRAPH_PARENTS, "available == remaining", "true", "postcondition not satisfied"),
+        ("list", GRAPH_PARENTS, "Some((i + 1) * 4)", "Some(i * 4)", "postcondition not satisfied"),
+        ("before", GRAPH_PARENTS, "    end <= pos\n", "    end < pos\n", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
