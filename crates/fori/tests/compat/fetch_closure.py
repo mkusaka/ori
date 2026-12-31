@@ -234,6 +234,22 @@ def packed_boundary(root, cli, batch=8193):
     magic = b'PACK\0\0\0\x02'
     data = magic + batch.to_bytes(4, 'big') + wide_payload
     git(source, 'index-pack', '--strict', '--stdin', data=data + hashlib.new(algo, data).digest())
+    def check_preparation(client, events, kept=False):
+        # The three incoming objects normally unpack loose. Keeping them
+        # instead leaves two packs, so no single index predicts the walk.
+        indexes = list((client / '.git/objects/pack').glob('*.idx'))
+        assert len(indexes) == (2 if kept else 1), indexes
+        size = indexes[0].stat().st_size
+        expected = [size] if not kept and 65536 < size <= 1048576 else []
+        hits = [i for i, e in enumerate(events) if e.get('key') == 'boundary_index_bytes']
+        assert [int(events[i]['value']) for i in hits] == expected, (client.name, expected, hits)
+        assert not any(e.get('key') == 'boundary_index_retry' for e in events)
+        if hits:
+            start = next(i for i, e in enumerate(events) if e.get('label') == 'walk_objects')
+            lookup = next(i for i, e in enumerate(events) if e.get('label') == 'boundary_lookup')
+            assert start < hits[0] < lookup, (start, hits, lookup)
+        print(client.name, 'prepared index bytes', expected)
+
     wide = obj('tree', entries + entry(b'100644', b'z', wrong))
     for layout, subtree in [('whole', sub), ('ref', sub), ('ofs', sub), ('deep', fixed), ('wide', wide),
                             ('chain-wrong', sub)]:
@@ -291,6 +307,8 @@ def packed_boundary(root, cli, batch=8193):
                 assert not actual and (not receipt.exists() or not receipt.read_bytes())
                 if traced_retry:
                     events = [e for e in map(json.loads, trace.read_bytes().splitlines()) if '/' not in e['sid']]
+                    if layout == 'wide':
+                        check_preparation(client, events, kept=name == 'kept')
                     scanned = next(i for i, e in enumerate(events) if e.get('key') == 'pack_ordered')
                     assert any(e.get('label') == 'boundary_retry' and e['event'] == 'region_enter'
                                for e in events[scanned + 1:]), 'missing typed fallback after scan'
@@ -358,6 +376,7 @@ def packed_boundary(root, cli, batch=8193):
 
     events, counters = traced('wide-valid', obj('tree', entries), batch, wide_payload)
     if counters is not None:
+        check_preparation(root / 'wide-valid', events)
         assert counters['scan_targets'] == batch and not counters['scan_bases'], counters
         counts = {e['key']: int(e['value']) for e in events if e.get('key') in
                   ('boundary_workers', 'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_headers')}

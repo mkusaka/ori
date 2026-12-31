@@ -393,6 +393,15 @@ This avoids preliminary page reads, not the fresh catalog after publication.
 Look for fewer receiver index calls and repeated bytes, not necessarily
 fewer large prefix reads. Ordinary promotions do not emit this event.
 
+A verified negative tree walk samples the first 96 deferred blob edges
+once. With one already opened pack, no temporary pack or MIDX routing,
+and more than 48 distinct nonempty fanout buckets, the reader can promote
+a paged index of at most 1 MiB before walking the remaining trees. Trace2
+`odb/boundary_index_bytes` records the prepared image size, not the number
+of bytes saved. `odb/boundary_index_retry` indicates a failed hint; the
+normal lookups still determine success and error order. Compare receiver
+`.idx` calls and repeated bytes, not just the final full-image read.
+
 `boundary_direct_rows` and `boundary_direct_hits` cover the selected index
 of each successful boundary batch. The first edge selects a pack normally.
 If its index is already resident, has 4,096 to 65,535 rows and the remaining

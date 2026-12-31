@@ -93,6 +93,45 @@ fn pinned_headers_and_pages_survive_replacement_during_promotion() -> Test {
 }
 
 #[test]
+fn failed_batch_read_preserves_the_previous_lookup_budget() -> Test {
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let bytes = vec![0x43; SMALL + 1];
+    std::fs::write(file.path(), &bytes)?;
+    let table = Table::open(file.path())?.ok_or("missing index")?;
+    let mut words = Vec::new();
+    for end in 1..=256u32 {
+        words.extend_from_slice(&end.to_be_bytes());
+    }
+    let fan = Fanout::parse(&table, 0, &words)?;
+    table.with(1024..1044, |page| {
+        assert_eq!(page, &[0x43; 20]);
+        Ok(())
+    })?;
+    let before = table.bytes_read();
+    // The optional bulk read is short. Retain the original page, but never
+    // install the partial image or let it satisfy an uncached lookup.
+    std::fs::write(file.path(), &bytes[..2048])?;
+    assert!(fan.prepare(&table, (0..96).map(Some)).is_err());
+    assert!(!table.resident());
+    table.with(1024..1044, |page| {
+        assert_eq!(page, &[0x43; 20]);
+        Ok(())
+    })?;
+    assert_eq!(table.bytes_read(), before);
+    {
+        let cache = table.backing()?.cache.lock().map_err(|_| bad())?;
+        assert_eq!((cache.misses, cache.pages.len(), cache.bytes), (1, 1, 20));
+    }
+    assert!(table.with(4096..4116, |_| Ok(())).is_err());
+    std::fs::write(file.path(), &bytes)?;
+    assert_eq!(fan.prepare(&table, (0..96).map(Some))?, Some(bytes.len()));
+    assert_eq!(table.all()?, bytes);
+    let cache = table.backing()?.cache.lock().map_err(|_| bad())?;
+    assert_eq!((cache.misses, cache.pages.len(), cache.bytes), (0, 0, 0));
+    Ok(())
+}
+
+#[test]
 fn final_growth_stops_at_the_original_index_extent() -> Test {
     let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
     let mut raw = vec![0x42; MAX_BUCKET + 17];

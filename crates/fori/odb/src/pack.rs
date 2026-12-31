@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod batch_tests;
+#[cfg(test)]
 mod boundary_tests;
 #[cfg(test)]
 mod catalog_tests;
@@ -832,6 +834,20 @@ impl<H: HashKind> Reader<'_, H> {
             return Err(fori_core::Reason::Missing(id.to_string()).into());
         }
         Ok(info)
+    }
+
+    /// Warm at most one already opened index for a pending blob boundary.
+    /// This is only a read-ahead hint: every edge still needs a checked lookup.
+    pub fn prepare_boundary(&self, ids: &[Id<H>]) -> Result<Option<usize>> {
+        let Some(catalog) = &self.catalog else { return Ok(None) };
+        // Other packs, MIDX or temporary entries can route the batch elsewhere.
+        // Never discover a pack or open a descriptor on the strength of a hint.
+        let [slot] = catalog.indexes.as_slice() else { return Ok(None) };
+        if catalog.has_temporary || !catalog.multi.is_empty() || catalog.report.is_some() {
+            return Ok(None);
+        }
+        let Some(index) = slot.loaded().filter(|index| index.opened.get().is_some()) else { return Ok(None) };
+        index.prepare_lookups(ids.iter().map(|id| id.as_bytes().first().copied()))
     }
 
     /// Time verified whole packed trees in a separate diagnostic walk only.

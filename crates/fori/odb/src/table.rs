@@ -203,8 +203,13 @@ impl Table {
         if let Some(all) = file.full.get() {
             return Ok(all);
         }
-        *cache = Cache::default();
+        // A bounded batch hint may fail before the actual lookups. Leave
+        // their pages and miss budget intact until the image is complete.
+        if file.len > MAX_BUCKET {
+            *cache = Cache::default();
+        }
         let bytes = self.read_range(0..file.len)?;
+        *cache = Cache::default();
         Ok(file.full.get_or_init(|| bytes))
     }
     // Fill spare capacity directly on the pinned descriptor. Never publish a

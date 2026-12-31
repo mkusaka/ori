@@ -313,6 +313,7 @@ impl<H: HashKind> Boundary<H> {
                 if detail && inherited {
                     inherited_trees += 1;
                 }
+                let before = excluded.len();
                 crate::fsck::links(kind, &data, self.current.contains(&id), |child, kind| {
                     if negative {
                         if kind == ObjectKind::Blob {
@@ -327,6 +328,17 @@ impl<H: HashKind> Boundary<H> {
                 })?;
                 if let Some(start) = start {
                     links += start.elapsed();
+                }
+                // Sample once, after validating the tree. Subsequent tree reads
+                // can share the same index as the deferred blob checks.
+                const SAMPLE: usize = 96;
+                if before < SAMPLE && excluded.len() >= SAMPLE {
+                    match reader.prepare_boundary(&excluded[..SAMPLE]) {
+                        Ok(Some(bytes)) => fori_core::trace::number("odb", "boundary_index_bytes", bytes),
+                        Ok(None) => (),
+                        // A speculative read cannot decide which edge fails first.
+                        Err(_) => fori_core::trace::number("odb", "boundary_index_retry", 1),
+                    }
                 }
             }
         }
