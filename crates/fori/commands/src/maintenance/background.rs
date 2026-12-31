@@ -278,7 +278,7 @@ pub(crate) fn finish(
     result: Result<ExitStatus>,
     path: &Path,
     previous: Option<Stamp>,
-    check_owner: impl FnOnce() -> Result<()>,
+    check_owner: impl Fn() -> Result<()>,
 ) -> Result<ExitStatus> {
     let (status, log) = if let Some(log) = log {
         let (status, lock, meta) = log.seal(result)?;
@@ -286,8 +286,19 @@ pub(crate) fn finish(
     } else {
         (result?, None)
     };
-    // Even a clean worker must not retire a diagnostic after another collector takes over.
-    check_owner()?;
+    // Keep checking the empty diagnostic reservation through retirement, not
+    // just when the worker finishes writing it.
+    let owned = || {
+        check_owner()?;
+        if let Some((lock, meta)) = &log
+            && meta.len() == 0
+            && !Stamp::from_metadata(meta).matches(lock.path())
+        {
+            return Err(Error::invalid("gc.log lock changed during collection"));
+        }
+        Ok(())
+    };
+    owned()?;
     match log {
         Some((lock, meta)) if meta.len() != 0 => {
             if let Some(old) = previous {
@@ -299,11 +310,10 @@ pub(crate) fn finish(
                 lock.commit_new()?;
             }
         }
-        Some((lock, meta)) if !Stamp::from_metadata(&meta).matches(lock.path()) => {
-            return Err(Error::invalid("gc.log lock changed during collection"));
-        }
-        _ if status == ExitStatus::Success && previous.is_some_and(|stamp| stamp.matches(path)) => {
-            std::fs::remove_file(path).map_err(|e| Error::io("remove old gc.log", path, e))?;
+        _ if status == ExitStatus::Success => {
+            if let Some(old) = previous.filter(|stamp| stamp.matches(path)) {
+                crate::gc::retire_log(path, old, owned)?;
+            }
         }
         _ => {}
     }

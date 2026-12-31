@@ -650,15 +650,23 @@ pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporar
     Ok(files)
 }
 
+pub(super) fn retire_log(path: &Path, stamp: Stamp, owned: impl Fn() -> Result<()>) -> Result<()> {
+    let private = path.with_file_name(format!(".fori-{}-gc-log-{}", std::process::id(), stamp.inode));
+    Temporary::retire_file(path, &private, stamp, owned)
+}
+
 impl Temporary {
-    fn prune_file(path: &Path, private: &Path, stamp: Stamp) -> Result<()> {
+    fn retire_file(path: &Path, private: &Path, stamp: Stamp, owned: impl Fn() -> Result<()>) -> Result<()> {
         use crate::effects::claim::rename_new_at;
         use rustix::fs::{AtFlags, statat};
 
+        if stamp.len > MAX_TEMPORARY_BYTES {
+            return Ok(());
+        }
         let parent = path.parent().ok_or_else(|| Error::invalid("missing temporary directory"))?;
         let name = path.strip_prefix(parent).map_err(|_| Error::invalid("invalid temporary name"))?;
         let claimed = private.strip_prefix(parent).map_err(|_| Error::invalid("invalid temporary claim"))?;
-        let dir = fori_core::open_parent_nofollow(parent).map_err(|e| Error::io("pin object directory", parent, e))?;
+        let dir = fori_core::open_parent_nofollow(parent).map_err(|e| Error::io("pin cleanup directory", parent, e))?;
         let (mut file, original) =
             fori_core::open_regular(path).map_err(|e| Error::io("open temporary file", path, e))?;
         if original.nlink() != 1 || Stamp::from_metadata(&original) != stamp {
@@ -673,6 +681,7 @@ impl Temporary {
                 .map(|s| Stamp::from_stat(&s))
                 .map_err(|e| Error::io("check temporary file", parent.join(leaf), e.into()))
         };
+        owned()?;
         if current(name)? != stamp {
             return Ok(());
         }
@@ -683,6 +692,7 @@ impl Temporary {
             Err(e) => return Err(Error::io("claim temporary file", path, e.into())),
         }
         let remove = || -> Result<bool> {
+            owned()?;
             let moved = file.metadata().map_err(|e| Error::io("check temporary claim", private, e))?;
             let generation = Stamp::from_metadata(&moved);
             if moved.nlink() != 1 || !stamp.published_from(&moved) || current(claimed)? != generation {
@@ -693,6 +703,8 @@ impl Temporary {
                 Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => return Ok(false),
                 Err(e) => return Err(e),
             }
+            // Reading the claimed bytes may have blocked past a collector takeover.
+            owned()?;
             if current(claimed)? != generation {
                 return Ok(false);
             }
@@ -732,7 +744,7 @@ impl Temporary {
         // Interrupted claims must not become candidates for the next tmp_* sweep.
         let private = path.with_file_name(format!(".fori-{}-prune-{}", std::process::id(), stamp.inode));
         let Some((tree, count)) = contents else {
-            return Self::prune_file(&path, &private, stamp);
+            return Self::retire_file(&path, &private, stamp, || Ok(()));
         };
         let dir = Staged::open(rustix::fs::CWD, path.as_os_str())
             .map_err(|e| Error::io("open temporary directory", &path, e.into()))?;

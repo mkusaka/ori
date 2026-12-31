@@ -269,6 +269,9 @@ jobs:
       - name: Check previous GC log output and failed maintenance diagnostics
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_report.py" --kind '${{ matrix.kind }}' --native
+      - name: Preserve peer diagnostics during clean GC log retirement
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_gc_retire.py" --kind '${{ matrix.kind }}' --native
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker
