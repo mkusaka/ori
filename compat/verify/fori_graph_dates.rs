@@ -4,6 +4,7 @@
 mod bounds;
 #[path = "../../crates/fori/history/src/graph/dates.rs"]
 mod dates;
+mod graph_generation;
 use vstd::prelude::*;
 
 verus! {

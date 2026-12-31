@@ -2215,6 +2215,9 @@ PROOFS = [
         ("pack", GRAPH_DATES, "u64::from(depth) << 34", "u64::from(depth) << 33", "postcondition not satisfied"),
         ("pointer", GRAPH_DATES, "total.checked_sub(remaining / 8)?", "total.checked_sub(remaining / 4)?", "postcondition not satisfied"),
         ("corrected", GRAPH_DATES, "Some(i) => read(i)?", "Some(i) => read(0)?", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("merge", GRAPH_DATES, "saved.date.max(parent.date)", "parent.date", "postcondition not satisfied"),
+        ("next_date", GRAPH_DATES, "parent.checked_add(1)?", "parent.saturating_add(1)", "postcondition not satisfied"),
+        ("invalid", GRAPH_DATES, "!corrected && maximum ==", "maximum ==", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

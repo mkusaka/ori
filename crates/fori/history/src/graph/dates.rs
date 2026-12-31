@@ -5,6 +5,54 @@ use vstd::prelude::*;
 #[cfg_attr(verus_only, verus_verify)]
 const HIGH: u32 = 0x8000_0000;
 
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) const MAX_LEVEL: u32 = 0x3fff_ffff;
+
+#[cfg_attr(verus_only, verus_verify)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct Generation {
+    pub(super) level: u32,
+    pub(super) date: u64,
+}
+
+// Different parents can supply the longest path and the latest corrected date.
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret.level == if saved.level >= parent.level { saved.level } else { parent.level },
+        ret.date == if saved.date >= parent.date { saved.date } else { parent.date },
+))]
+#[inline]
+pub(super) fn merge(saved: Generation, parent: Generation) -> Generation {
+    Generation { level: saved.level.max(parent.level), date: saved.date.max(parent.date) }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret == if parent < 0x3fff_ffff { parent + 1 } else { 0x3fff_ffffint },
+))]
+#[inline]
+pub(super) fn next_level(parent: u32) -> u32 {
+    parent.saturating_add(1).min(MAX_LEVEL)
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret is Some <==> parent < u64::MAX,
+        ret is Some ==> ret->Some_0 == if stamp > parent { stamp as int } else { parent + 1 },
+))]
+#[inline]
+pub(super) fn next_date(stamp: u64, parent: u64) -> Option<u64> {
+    Some(stamp.max(parent.checked_add(1)?))
+}
+
+// Zero generations are checked separately for consistency across the graph.
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret == (value != 0 && value <= maximum &&
+        (corrected || maximum != 0x3fff_ffff || value != maximum)),
+))]
+#[inline]
+pub(super) fn invalid(corrected: bool, maximum: u64, value: u64) -> bool {
+    let saturated = !corrected && maximum == u64::from(MAX_LEVEL) && value == maximum;
+    value != 0 && !saturated && value <= maximum
+}
+
 #[cfg_attr(verus_only, verus_spec(ret =>
     ensures ret == value % 0x4_0000_0000,
 ))]

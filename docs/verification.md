@@ -3787,6 +3787,32 @@ or counts all rows, native byte conversion, error reporting or publication.
 Controls shift the level by 33, count four-byte overflow rows and read the
 first overflow word regardless of the pointer.
 
+### F166–F168 — parent maxima and generation limits (F163 root)
+
+`compat/verify/graph_generation.rs` checks the arithmetic used by the
+commit-graph writer and verifier in `history/src/graph/dates.rs`.
+
+* F166: given resolved parents, the adapter folds a prefix, resumes at
+  any selected edge, then folds the suffix using production `merge`.
+  It also checks the single-parent shortcut. Both maxima bound every
+  parent and, for a nonempty list, each comes from an actual parent.
+  The longest path and latest date can come from different parents.
+* F167: `next_level` caps the successor at 2³⁰−1. `next_date` instead
+  returns the greater of the original timestamp and the latest parent
+  date plus one. It fails exactly when a parent date is `u64::MAX`.
+  Roots start at level one and have a corrected date of at least one.
+* F168: with 30-bit parent levels the adapter encodes and decodes the
+  result through F163–F165 for a single child. It independently scans
+  the parents in each mode and checks the production `invalid` predicate.
+  Only topological levels may tie a parent at the saturation limit.
+  The separate check for mixed zero and nonzero generations is outside
+  this predicate.
+
+The parent sequence is supplied, not reconstructed from DFS frames. This
+checks neither traversal, cycle detection and base-layer resolution nor
+whole-table allocation and publication. Controls discard a saved date,
+saturate instead of rejecting overflow, and allow a tie in corrected mode.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

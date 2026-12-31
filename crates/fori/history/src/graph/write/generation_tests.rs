@@ -1,4 +1,4 @@
-use super::{Generation, MAX_LEVEL, Plan, Row};
+use super::{Generation, Plan, Row, dates::MAX_LEVEL};
 use fori_core::{Id, Result, Sha1};
 use std::cell::Cell;
 
@@ -117,6 +117,23 @@ fn resumed_merges_preserve_separate_level_and_date_sources() -> Result<()> {
     assert_eq!(graph.rows[0].generation.date, 702);
     assert_eq!(graph.rows[2].generation.date, 701);
     assert_eq!(graph.rows[3].generation.date, 500);
+    Ok(())
+}
+
+#[test]
+fn saturated_levels_do_not_saturate_corrected_dates_on_resume() -> Result<()> {
+    // The last parent is discovered through a linear chain while a merge is suspended.
+    let mut graph = plan(&[vec![1, 2], vec![], vec![3], vec![4], vec![]]);
+    graph.rows[1].generation = Generation { level: MAX_LEVEL - 1, date: 1 };
+    graph.rows[4].time = u64::MAX - 3;
+    graph.rows[0].time = u64::MAX - 1;
+    EDGES.set(0);
+    graph.generations()?;
+    assert_eq!(EDGES.get(), 4);
+    assert_eq!(graph.rows[0].generation.level, MAX_LEVEL);
+    assert_eq!(graph.rows[0].generation.date, u64::MAX);
+    assert_eq!(graph.rows[0].offset()?, u64::MAX - ((1 << 34) - 2));
+    assert!(graph.order.is_empty());
     Ok(())
 }
 

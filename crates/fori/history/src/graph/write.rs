@@ -1,6 +1,7 @@
 //! Verification reads commits directly. Using a History backed by the graph
 //! under test would make the comparison circular.
-use super::{Graph, HIGH, Layer, NONE, dates};
+use super::dates::{self, Generation};
+use super::{Graph, HIGH, Layer, NONE};
 use crate::Commit;
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
@@ -15,14 +16,6 @@ mod discovery_tests;
 mod parent_tests;
 #[cfg(test)]
 mod repack_tests;
-
-const MAX_LEVEL: u32 = (1 << 30) - 1;
-
-#[derive(Clone, Copy, Default)]
-struct Generation {
-    level: u32,
-    date: u64,
-}
 
 struct Row<H: HashKind> {
     id: Id<H>,
@@ -304,8 +297,8 @@ impl<'a, H: HashKind> Plan<'a, H> {
                     }
                 } else {
                     let row = self.rows.get_mut(index).ok_or_else(invalid)?;
-                    row.generation.level = maximum.level.saturating_add(1).min(MAX_LEVEL);
-                    row.generation.date = row.time.max(maximum.date.checked_add(1).ok_or_else(too_large)?);
+                    row.generation.level = dates::next_level(maximum.level);
+                    row.generation.date = dates::next_date(row.time, maximum.date).ok_or_else(too_large)?;
                     steps = steps.saturating_add(1);
                     let Some(child) = path.pop() else { break };
                     let parent = row.generation;
@@ -321,8 +314,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
                     maximum = saved;
                     parent
                 };
-                maximum.level = maximum.level.max(parent.level);
-                maximum.date = maximum.date.max(parent.date);
+                maximum = dates::merge(maximum, parent);
             }
         }
         #[cfg(test)]
@@ -1207,8 +1199,7 @@ impl<H: HashKind> Graph<H> {
                 if expected.next().is_some() {
                     return Err(Error::invalid(format!("commit-graph parent list for commit {id} terminates early")));
                 }
-                let saturated = !self.corrected && maximum == (1 << 30) - 1 && entry.generation == maximum;
-                if entry.generation != 0 && !saturated && entry.generation <= maximum {
+                if dates::invalid(self.corrected, maximum, entry.generation) {
                     return Err(Error::invalid(format!(
                         "commit-graph generation for commit {id} is {} < {}",
                         entry.generation,
