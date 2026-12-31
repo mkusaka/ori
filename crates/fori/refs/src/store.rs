@@ -93,6 +93,10 @@ impl PreparedUpdate<'_> {
 
 pub trait RefStore<H: HashKind> {
     fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next>;
+    /// One ordered display scan. The consumer may take the page. Use read_batch
+    /// instead when each continuation must observe a fresh generation.
+    fn display_pages(&self, prefix: &[u8], consume: &mut dyn FnMut(&mut crate::RefPage<H>) -> Result<()>)
+    -> Result<()>;
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<PreparedUpdate<'a>>;
     /// Non-atomic fetch may reject individual locked direct destinations.
     /// A stack-wide lock failure still rejects the whole transaction.

@@ -142,6 +142,68 @@ fn display_pages_seek_and_revalidate_the_packed_image() -> Result<(), Box<dyn st
 }
 
 #[test]
+fn listing_keeps_one_merge_across_pages_but_not_between_scans() -> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write;
+    let root = std::env::temp_dir().join(format!("fori-page-list-{}", std::process::id()));
+    let heads = root.join("refs/heads");
+    fs::create_dir_all(&heads)?;
+    let store = Files::<fori_core::Sha1>::new(&root, &root).for_display();
+    let a = "ab".repeat(20);
+    let b = "cd".repeat(20);
+    let mut image = String::from("# pack-refs with: sorted\n");
+    for i in 0..514 {
+        writeln!(image, "{a} refs/heads/p{i:03}")?;
+    }
+    fs::write(root.join("packed-refs"), &image)?;
+    fs::write(heads.join("p511a"), b"broken\n")?;
+    fs::write(heads.join("p511b"), b"ref: refs/heads/missing\n")?;
+    fs::write(heads.join("p512"), format!("{b}\n"))?;
+    fs::write(heads.join("z"), b"ref: refs/heads/p000\n")?;
+    let prefix = b"refs/heads/";
+    let mut pages = Vec::new();
+    store.display_pages(prefix, &mut |page| {
+        pages.push(std::mem::take(page));
+        if pages.len() == 1 {
+            // A new packed generation and a pruned shadow must not split this listing.
+            fs::write(root.join("new"), image.replace(&a, &b))
+                .and_then(|()| {
+                    fs::rename(root.join("new"), root.join("packed-refs"))?;
+                    fs::remove_file(heads.join("p512"))
+                })
+                .map_err(|e| fori_core::Error::io("replace references", &root, e))?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(pages.iter().map(|page| page.rows().count()).collect::<Vec<_>>(), [512, 3]);
+    assert_eq!(pages.iter().flat_map(RefPage::broken).collect::<Vec<_>>(), [b"refs/heads/p511a".as_slice()]);
+    assert_eq!(pages.iter().flat_map(RefPage::dangling).collect::<Vec<_>>(), [b"refs/heads/p511b".as_slice()]);
+    let tail = pages.last().ok_or("missing tail")?;
+    assert_eq!(
+        tail.rows().map(|row| (row.id.hex().as_str().to_owned(), row.packed)).collect::<Vec<_>>(),
+        [(b.clone(), false), (a.clone(), true), (a, true)]
+    );
+    let mut count = 0;
+    store.display_pages(prefix, &mut |page| {
+        assert!(page.rows().all(|row| row.packed && row.id.hex().as_str() == b));
+        count += page.rows().count();
+        Ok(())
+    })?;
+    assert_eq!(count, 515);
+    let mut calls = 0;
+    assert!(
+        store
+            .display_pages(prefix, &mut |_| {
+                calls += 1;
+                Err(fori_core::Error::invalid("stop listing"))
+            })
+            .is_err()
+    );
+    assert_eq!(calls, 1);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn raw_presence_survives_packing_and_keeps_dangling_aliases() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-ref-presence-{}", std::process::id()));
     fs::create_dir(&root)?;

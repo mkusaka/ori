@@ -858,7 +858,7 @@ fn list<H: HashKind>(
         branches.filter(|_| q.sorts.is_empty()).map_or(b"refs/".as_slice(), crate::branch::List::plain_prefix)
     };
     let mut pages = Vec::new();
-    ranges::ref_pages(refs.as_ref(), prefix, |page| {
+    refs.display_pages(prefix, &mut |page| {
         pages.push(std::mem::take(page));
         Ok(())
     })?;

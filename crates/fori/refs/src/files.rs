@@ -440,6 +440,15 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next> {
         self.batch(query, page)
     }
+    fn display_pages(
+        &self,
+        prefix: &[u8],
+        consume: &mut dyn FnMut(&mut crate::RefPage<H>) -> Result<()>,
+    ) -> Result<()> {
+        let mut image = display::Image::default();
+        let query = crate::Query::Prefix { prefix, after: None };
+        self.listing(prefix, consume, |unresolved| self.load(&mut image, query, unresolved))
+    }
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
         self.prepare(tx).map(crate::PreparedUpdate::Files).inspect(crate::store::prepared)
     }

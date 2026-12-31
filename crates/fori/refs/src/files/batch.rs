@@ -5,7 +5,7 @@ use fori_core::{Error, HashKind, Id, Reason, Result};
 // No packed lookup until every loose candidate and symbolic chain has been
 // observed. A concurrent pack publishes the replacement before pruning.
 enum Pending<H: HashKind> {
-    Direct(Id<H>, Peel<H>),
+    Direct { id: Id<H>, peel: Peel<H>, packed: bool },
     Packed,
     Alias { first: Vec<u8>, terminal: Option<Vec<u8>>, value: Option<(Id<H>, Peel<H>)> },
     Broken,
@@ -23,7 +23,7 @@ impl<H: HashKind> Pending<H> {
             Ok(index.lookup::<H>(bytes, RefName::new(name)?)?.map(|r| (r.id, r.peel)))
         };
         match self {
-            Self::Direct(id, peel) => page.resolved(key, None, id, peel, false),
+            Self::Direct { id, peel, packed } => page.resolved(key, None, id, peel, packed),
             Self::Packed => match lookup(key)? {
                 Some((id, peel)) => page.resolved(key, None, id, peel, true),
                 None => Ok(Next::Done),
@@ -88,7 +88,7 @@ impl<H: HashKind> Files<H> {
 
     fn pending(&self, raw: Option<Target<H>>) -> Result<Pending<H>> {
         let first = match raw {
-            Some(Target::Direct(id, peel)) => return Ok(Pending::Direct(id, peel)),
+            Some(Target::Direct(id, peel)) => return Ok(Pending::Direct { id, peel, packed: false }),
             None => return Ok(Pending::Broken),
             Some(Target::Symbolic(first)) => first,
         };
@@ -111,16 +111,15 @@ impl<H: HashKind> Files<H> {
     }
     pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
         let mut image = Image::default();
-        self.observe(query, page, |unresolved| {
-            let bytes = self.packed()?;
-            image = match query {
-                Query::Prefix { prefix, after } if !unresolved => {
-                    Image::scoped::<H>(bytes, &self.common, prefix, after)?
-                }
-                _ => Image::new(bytes),
-            };
-            Ok(&mut image)
-        })
+        self.observe(query, page, |unresolved| self.load(&mut image, query, unresolved))
+    }
+    pub(super) fn load<'a>(&self, image: &'a mut Image, query: Query<'_>, unresolved: bool) -> Result<&'a mut Image> {
+        let bytes = self.packed()?;
+        *image = match query {
+            Query::Prefix { prefix, after } if !unresolved => Image::scoped::<H>(bytes, &self.common, prefix, after)?,
+            _ => Image::new(bytes),
+        };
+        Ok(image)
     }
     pub(super) fn observe<B: std::ops::DerefMut<Target = Image>>(
         &self,
@@ -129,10 +128,29 @@ impl<H: HashKind> Files<H> {
         packed_image: impl FnOnce(bool) -> Result<B>,
     ) -> Result<Next> {
         page.clear(query);
-        let (prefix, after) = match query {
-            Query::Candidates(names) => return self.candidates(names, page, || packed_image(true)),
-            Query::Prefix { prefix, after } => (prefix, after),
-        };
+        match query {
+            Query::Candidates(names) => self.candidates(names, page, || packed_image(true)),
+            Query::Prefix { prefix, after } => self.scan(prefix, after, page, packed_image, |_| Ok(())),
+        }
+    }
+
+    pub(super) fn listing<B: std::ops::DerefMut<Target = Image>>(
+        &self,
+        prefix: &[u8],
+        consume: &mut dyn FnMut(&mut RefPage<H>) -> Result<()>,
+        packed_image: impl FnOnce(bool) -> Result<B>,
+    ) -> Result<()> {
+        RefPage::listing(prefix, consume, |page, flush| self.scan(prefix, None, page, packed_image, flush))
+    }
+
+    fn scan<B: std::ops::DerefMut<Target = Image>>(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        page: &mut RefPage<H>,
+        packed_image: impl FnOnce(bool) -> Result<B>,
+        mut advance: impl FnMut(&mut RefPage<H>) -> Result<()>,
+    ) -> Result<Next> {
         let mut names = Vec::new();
         let mut rows = Vec::new();
         let mut unresolved = false;
@@ -174,11 +192,17 @@ impl<H: HashKind> Files<H> {
                 .map_or(true, |r| r.name.split_scope().0 == Scope::Shared && r.name.as_bytes().starts_with(b"refs/"))
         });
         let mut next = packed.next().transpose()?;
+        let mut emit = |key: &[u8], row: Pending<H>| {
+            if page.full() {
+                advance(page)?;
+            }
+            row.emit(key, page, Some((bytes, index)))
+        };
+        let direct = |r: crate::PackedRef<'_, H>| Pending::Direct { id: r.id, peel: r.peel, packed: true };
         for (span, target) in rows {
             let key = names.get(span).ok_or_else(|| Error::invalid("invalid reference span"))?;
             while let Some(r) = next.filter(|r| r.name.as_bytes() <= key) {
-                if r.name.as_bytes() < key && page.resolved(r.name.as_bytes(), None, r.id, r.peel, true)? == Next::More
-                {
+                if r.name.as_bytes() < key && emit(r.name.as_bytes(), direct(r))? == Next::More {
                     return Ok(Next::More);
                 }
                 next = packed.next().transpose()?;
@@ -186,7 +210,7 @@ impl<H: HashKind> Files<H> {
             match target {
                 Err(e) if e.is_not_found() || matches!(e.reason(), Reason::Corrupt(_)) => continue,
                 raw => {
-                    if raw?.emit(key, page, Some((bytes, index)))? == Next::More {
+                    if emit(key, raw?)? == Next::More {
                         return Ok(Next::More);
                     }
                 }
@@ -194,7 +218,7 @@ impl<H: HashKind> Files<H> {
         }
         for row in next.into_iter().map(Ok).chain(packed) {
             let r = row?;
-            if page.resolved(r.name.as_bytes(), None, r.id, r.peel, true)? == Next::More {
+            if emit(r.name.as_bytes(), direct(r))? == Next::More {
                 return Ok(Next::More);
             }
         }

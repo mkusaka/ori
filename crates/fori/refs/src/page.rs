@@ -91,6 +91,35 @@ impl<H: HashKind> RefPage<H> {
         self.bytes.clear();
         self.slots.clear();
     }
+    pub(crate) fn listing(
+        prefix: &[u8],
+        consume: &mut dyn FnMut(&mut Self) -> Result<()>,
+        scan: impl FnOnce(&mut Self, &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<Next>,
+    ) -> Result<()> {
+        let query = Query::Prefix { prefix, after: None };
+        let mut page = Self::default();
+        page.clear(query);
+        // Continue the same merge even if the consumer takes ownership of each page.
+        let mut cursor = Vec::new();
+        let next = scan(&mut page, &mut |page| {
+            let last = page.rows().next_back().ok_or_else(|| fori_core::Error::corrupt("empty reference page"))?;
+            if last.name <= cursor.as_slice() {
+                return Err(fori_core::Error::corrupt("unordered reference pages"));
+            }
+            cursor.clear();
+            cursor.extend_from_slice(last.name);
+            consume(page)?;
+            page.clear(query);
+            Ok(())
+        })?;
+        if next != Next::Done {
+            return Err(fori_core::Error::corrupt("incomplete reference listing"));
+        }
+        consume(&mut page)
+    }
+    pub(crate) fn full(&self) -> bool {
+        self.slots.len() >= self.limit
+    }
     fn save(&mut self, value: &[u8]) -> Range<usize> {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(value);
@@ -133,7 +162,7 @@ impl<H: HashKind> RefPage<H> {
             self.report_broken(name);
             return Ok(Next::Done);
         }
-        if self.slots.len() >= self.limit {
+        if self.full() {
             return Ok(Next::More);
         }
         let name = self.save(name);

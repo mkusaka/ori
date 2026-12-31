@@ -86,6 +86,41 @@ fn pages<H: HashKind>(algo: &str, tables: bool) -> Test {
     Ok(())
 }
 #[test]
+fn display_scan_keeps_the_selected_tips_until_the_next_listing() -> Test {
+    for tables in [false, true] {
+        let repo = fixture("sha1", tables, "display-scan")?;
+        let store = open::<Sha1>(&repo, tables);
+        let mut input = Vec::new();
+        for i in 0..513 {
+            writeln!(input, "create refs/tags/p{i:03} HEAD")?;
+        }
+        let mut child = repo.command(&["update-ref", "--stdin"]).stdin(Stdio::piped()).spawn()?;
+        child.stdin.take().ok_or("missing stdin")?.write_all(&input)?;
+        assert!(child.wait()?.success());
+        repo.git(&["pack-refs", "--all"]);
+        let tip = repo.git(&["rev-parse", "HEAD"]);
+        let mut counts = Vec::new();
+        store.display_pages(b"refs/tags/p", &mut |page| {
+            assert!(page.rows().all(|row| row.id.hex().as_bytes() == tip.trim_ascii()));
+            counts.push(page.rows().count());
+            if counts.len() == 1 {
+                repo.git(&["update-ref", "refs/tags/p512", "HEAD^"]);
+            }
+            Ok(())
+        })?;
+        assert_eq!(counts, [512, 1]);
+        let parent = repo.git(&["rev-parse", "HEAD^"]);
+        let mut seen = false;
+        store.display_pages(b"refs/tags/p512", &mut |page| {
+            seen = page.rows().any(|row| row.id.hex().as_bytes() == parent.trim_ascii());
+            Ok(())
+        })?;
+        assert!(seen);
+    }
+    Ok(())
+}
+
+#[test]
 fn indexed_points_follow_loose_shadows_and_packed_generations() -> Test {
     indexed_points::<Sha1>("sha1")?;
     indexed_points::<Sha256>("sha256")

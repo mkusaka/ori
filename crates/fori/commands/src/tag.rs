@@ -274,7 +274,7 @@ fn plain<H: HashKind>(
     let mut columns = Vec::new();
     let mut listing = Listing::new(opt, false);
     let mut line = Vec::new();
-    crate::ranges::ref_pages(&*store, b"refs/tags/", |page| {
+    store.display_pages(b"refs/tags/", &mut |page| {
         for row in page.rows() {
             let Some(name) = row.name.strip_prefix(b"refs/tags/") else { continue };
             if !listing.accepts(row.name) {

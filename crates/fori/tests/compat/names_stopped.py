@@ -468,6 +468,26 @@ if sys.argv[1] == 'committed' and Path('.git/packed-refs.lock').exists():
     r.git('fsck --full --strict')
 
 
+def listing_boundary(base, algorithm):
+    r = Repo(base, FORI, {}, False, algorithm=algorithm)
+    # main plus these packed rows fill one page. Diagnostics before the
+    # next resolved name must not be repeated on the next page.
+    names = [f'refs/heads/p{i:03}' for i in range(511)]
+    (r.dot / 'packed-refs').write_bytes(b'# pack-refs with: sorted\n' + b''.join(
+        f'{r.a} {name}\n'.encode() for name in names))
+    broken = r.dot / 'refs/heads/q'
+    broken.write_bytes(b'invalid\n')
+    (r.dot / 'refs/heads/z').write_bytes(f'{r.b}\n'.encode())
+    command = 'for-each-ref --format=%(refname)'
+    expected = ''.join(name + '\n' for name in ['refs/heads/main', *names, 'refs/heads/z']).encode()
+    for exe in (r.upstream, FORI):
+        p = r.run(command, exe=exe)
+        check((p.returncode, p.stdout, p.stderr) == (0, expected, b'warning: ignoring broken ref refs/heads/q\n'),
+              (p.returncode, len(p.stdout), p.stderr))
+    broken.unlink()
+    r.git('fsck --full --strict')
+
+
 def packed_verify_peer(base, trace, algorithm):
     for repack in (False, True):
         r = Repo(base / str(repack), FORI, trace, False, algorithm=algorithm)
@@ -3606,6 +3626,7 @@ if __name__ == '__main__':
                 packed_peer(root / cmd / target, trace, cmd, target)
         packed_peer(root / 'prune', trace, 'pack-refs --all', 'prune')
         for algo in ('sha1', 'sha256'):
+            listing_boundary(root / 'listing-boundary' / algo, algo)
             packed_verify_peer(root / 'packed-verify' / algo, trace, algo)
         update = 'update-ref refs/heads/new HEAD'
         changed_stack(root / 'append-peer', trace, update)

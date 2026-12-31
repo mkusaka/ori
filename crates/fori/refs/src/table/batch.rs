@@ -83,10 +83,30 @@ impl<H: HashKind> Reftable<H> {
 
     pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
         page.clear(query);
-        self.batch_from(&self.pinned()?, query, page)
+        self.batch_from(&self.pinned()?, query, page, |_| Ok(()))
     }
 
-    fn batch_from(&self, tables: &[Member], query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
+    pub(super) fn listing(&self, prefix: &[u8], consume: &mut dyn FnMut(&mut RefPage<H>) -> Result<()>) -> Result<()> {
+        self.list_from(&self.pinned()?, prefix, consume)
+    }
+
+    fn list_from(
+        &self,
+        tables: &[Member],
+        prefix: &[u8],
+        consume: &mut dyn FnMut(&mut RefPage<H>) -> Result<()>,
+    ) -> Result<()> {
+        let query = Query::Prefix { prefix, after: None };
+        RefPage::listing(prefix, consume, |page, flush| self.batch_from(tables, query, page, flush))
+    }
+
+    fn batch_from(
+        &self,
+        tables: &[Member],
+        query: Query<'_>,
+        page: &mut RefPage<H>,
+        mut flush: impl FnMut(&mut RefPage<H>) -> Result<()>,
+    ) -> Result<Next> {
         let mut lookup = self.lookup(tables, false);
         let (prefix, after) = match query {
             Query::Candidates(names) => return page.candidates(names, lookup),
@@ -137,6 +157,9 @@ impl<H: HashKind> Reftable<H> {
                     .find(|(m, _)| m.local.is_none_or(|here| here == local(key)))
                 && let Some(target) = &row.target
             {
+                if page.full() {
+                    flush(page)?;
+                }
                 if RefName::new(key).is_err() {
                     page.report_broken(key);
                 } else if !matches!(target,crate::Target::Symbolic(s) if RefName::new(s).is_err())
@@ -180,7 +203,11 @@ struct Display<H: HashKind> {
 impl<H: HashKind> RefStore<H> for Display<H> {
     fn read_batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
         page.clear(query);
-        self.backend.batch_from(self.tables.as_deref().unwrap_or_default(), query, page)
+        self.backend.batch_from(self.tables.as_deref().unwrap_or_default(), query, page, |_| Ok(()))
+    }
+
+    fn display_pages(&self, prefix: &[u8], consume: &mut dyn FnMut(&mut RefPage<H>) -> Result<()>) -> Result<()> {
+        self.backend.list_from(self.tables.as_deref().unwrap_or_default(), prefix, consume)
     }
 
     fn read(&self, name: RefName<'_>) -> Result<Option<crate::Target<H>>> {

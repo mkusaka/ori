@@ -216,6 +216,34 @@ pub(crate) fn parse<H: HashKind>(line: &[u8]) -> Option<LogEntry<'_, H>> {
 
 pub struct Reflog<H: HashKind>(Vec<u8>, PhantomData<H>);
 
+#[test]
+fn diagnostic_log_roots_skip_only_unusable_lines() {
+    fn check<H: HashKind>() {
+        let old = "ab".repeat(H::LEN);
+        let new = "11".repeat(H::LEN);
+        let pair = format!("{old} {new}");
+        let mut raw = format!("invalid\n{pair} Test <a> 1 +0000\tfirst\n");
+        for invalid in ["a> 0 +0000", "a> 1 +00", "a> 2 +000x", "a> 3z +0000", "a> x> 4 +0000", "a\0> 5 +0000"] {
+            raw.push_str(&format!("{pair} {invalid}\n"));
+        }
+        raw.push_str(&format!("{pair} a>  +6 -0100tail\0\n{pair} a> -1 +0000\n"));
+        raw.push_str(&format!("{pair} a> 18446744073709551616 +0000\n{pair} a> 9 +0000"));
+        let log = Reflog::<H>::from_bytes(raw.into_bytes());
+        let mut stamps = Vec::new();
+        for (a, b, stamp) in log.fsck_entries() {
+            assert_eq!(a.hex().as_str(), old);
+            assert_eq!(b.hex().as_str(), new);
+            stamps.push(stamp);
+        }
+        assert_eq!(stamps, [1, 6, u64::MAX, u64::MAX]);
+        assert!(log.checked_entries().any(|entry| entry.is_err()));
+        assert!(log.strict_entries().any(|entry| entry.is_err()));
+        assert!(log.delete_cut(0).is_err());
+    }
+    check::<fori_core::Sha1>();
+    check::<fori_core::Sha256>();
+}
+
 impl<H: HashKind> Reflog<H> {
     pub fn from_bytes(data: Vec<u8>) -> Self {
         Self(data, PhantomData)
@@ -235,6 +263,38 @@ impl<H: HashKind> Reflog<H> {
     fn fragment(raw: &[u8]) -> bool {
         raw.strip_suffix(b"\n").is_some_and(|prefix| {
             !prefix.is_empty() && prefix.len() < H::LEN * 2 && prefix.iter().all(u8::is_ascii_hexdigit)
+        })
+    }
+
+    /// Files-only diagnostic roots (old, new, timestamp) for read-only fsck.
+    /// Never use this skipping iterator for retention, packing or an edit.
+    pub fn fsck_entries(&self) -> impl Iterator<Item = (Id<H>, Id<H>, u64)> {
+        self.0.split_inclusive(|&b| b == b'\n').filter_map(|raw| {
+            // Git's show_one_reflog_ent stops at the first '>' and accepts
+            // arbitrary bytes after the four timezone digits, even without TAB.
+            let line = raw.strip_suffix(b"\n")?.split(|&b| b == 0).next()?;
+            let mut fields = line.splitn(3, |&b| b == b' ');
+            let old = Id::from_hex(fields.next()?)?;
+            let new = Id::from_hex(fields.next()?)?;
+            let rest = fields.next()?.splitn(2, |&b| b == b'>').nth(1)?.strip_prefix(b" ")?;
+            let start = rest.iter().position(|b| !b.is_ascii_whitespace() && *b != b'\x0b')?;
+            let mut time = rest.get(start..)?.splitn(2, |&b| b == b' ');
+            let stamp = time.next()?;
+            if !matches!(time.next()?, [b'+' | b'-', digits @ ..] if digits.get(..4)?.iter().all(u8::is_ascii_digit)) {
+                return None;
+            }
+            // strtoumax accepts either sign and returns UINTMAX_MAX on overflow.
+            let digits = stamp.strip_prefix(b"-").or_else(|| stamp.strip_prefix(b"+")).unwrap_or(stamp);
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let timestamp = match std::str::from_utf8(digits).ok()?.parse::<u64>() {
+                Ok(0) => return None,
+                Ok(n) if stamp.starts_with(b"-") => n.wrapping_neg(),
+                Ok(n) => n,
+                Err(_) => u64::MAX,
+            };
+            Some((old, new, timestamp))
         })
     }
 

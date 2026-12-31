@@ -1,4 +1,4 @@
-use crate::{Context, ExitStatus, output_error, ranges, revision};
+use crate::{Context, ExitStatus, output_error, revision};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_odb::ObjectStore;
 use fori_refs::{Peel, RefName, RefStore, Resolved};
@@ -279,7 +279,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
     let mut present = Vec::new();
     let matches = suffix_matcher(&opts.patterns);
     for prefix in prefixes {
-        ranges::ref_pages(&*refs, prefix, |page| {
+        refs.display_pages(prefix, &mut |page| {
             // Prefix pages report both lists in name order. Ignore unresolved links,
             // not genuinely broken direct refs, even when both occur on one page.
             let mut dangling = page.dangling().peekable();
@@ -446,7 +446,7 @@ fn exclude<H: HashKind>(ctx: &mut Context<'_>, refs: &dyn fori_refs::RefStore<H>
     // answer halfway through a stream, even for a repeated input name.
     let mut names = Vec::new();
     let mut spans = Vec::new();
-    ranges::ref_pages(refs, b"refs/", |page| {
+    refs.display_pages(b"refs/", &mut |page| {
         for row in page.rows().filter(|row| row.name.starts_with(prefix)) {
             let start = names.len();
             names.extend_from_slice(row.name);

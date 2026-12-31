@@ -104,6 +104,9 @@ impl<H: HashKind> RefStore<H> for Display<H> {
     fn read_batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
         self.files.observe(query, page, |_| self.packed())
     }
+    fn display_pages(&self, prefix: &[u8], consume: &mut dyn FnMut(&mut RefPage<H>) -> Result<()>) -> Result<()> {
+        self.files.listing(prefix, consume, |_| self.packed())
+    }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         self.files.read_with(name, || {
             let mut image = self.packed()?;
