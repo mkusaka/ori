@@ -4,9 +4,26 @@ use rustix::fs::{Access, AtFlags, CWD, accessat};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
+    io::{self, Write},
     os::unix::ffi::OsStrExt,
     path::PathBuf,
+    sync::{Mutex, OnceLock},
 };
+
+#[derive(Debug, Default)]
+pub(crate) struct Warnings {
+    config: OnceLock<()>,
+    ignored: Mutex<HashSet<String>>,
+}
+
+fn warning(parts: &[&[u8]]) {
+    let mut line = b"warning: ".to_vec();
+    for part in parts {
+        line.extend_from_slice(part);
+    }
+    line.push(b'\n');
+    let _ = io::stderr().lock().write_all(&line);
+}
 
 struct Registration<'a> {
     name: &'a [u8],
@@ -159,7 +176,8 @@ impl<'a> Hooks<'a> {
         event_name(event.as_bytes())
     }
     pub fn new(repo: &'a Repository) -> Result<Self> {
-        Self::repository(repo, true)
+        // Diagnose each declaration on the first real load, not once per hook phase.
+        Self::repository(repo, repo.hook_warnings.config.set(()).is_ok())
     }
     /// A skipped pre-push hook must not defer configuration errors until after
     /// publication. Leave warnings to the real tracking transaction.
@@ -223,10 +241,8 @@ impl<'a> Hooks<'a> {
                     if !warn {
                         continue;
                     }
-                    let key = String::from_utf8_lossy(key);
-                    let value = String::from_utf8_lossy(value);
                     let constraint = if parsed.is_some() { "a positive integer or -1" } else { "an integer" };
-                    eprintln!("warning: hook.{key} must be {constraint}, ignoring: '{value}'");
+                    warning(&[b"hook.", key, b" must be ", constraint.as_bytes(), b", ignoring: '", value, b"'"]);
                     continue;
                 };
                 if jobs.insert(event, count).is_none() && !event.is_empty() {
@@ -246,10 +262,13 @@ impl<'a> Hooks<'a> {
                             )));
                         }
                         if warn && name == event {
-                            let label = String::from_utf8_lossy(name);
-                            eprintln!(
-                                "warning: hook friendly-name '{label}' is the same as its event; this may cause ambiguity with hook.{label}.enabled"
-                            );
+                            warning(&[
+                                b"hook friendly-name '",
+                                name,
+                                b"' is the same as its event; this may cause ambiguity with hook.",
+                                name,
+                                b".enabled",
+                            ]);
                         }
                     }
                     registrations.assign(name, event, source.scope)?;
@@ -275,9 +294,7 @@ impl<'a> Hooks<'a> {
                     }
                     Err(_) if !warn => (),
                     Err(_) => {
-                        let name = String::from_utf8_lossy(name);
-                        let value = String::from_utf8_lossy(v.unwrap_or_default());
-                        eprintln!("warning: hook.{name}.parallel must be a boolean, ignoring: '{value}'");
+                        warning(&[b"hook.", key, b" must be a boolean, ignoring: '", v.unwrap_or_default(), b"'"]);
                     }
                 },
                 _ => (),
@@ -291,10 +308,13 @@ impl<'a> Hooks<'a> {
         let disabled_events = disabled.iter().copied().filter(|name| !friendly(name)).collect();
         for name in job_names {
             if warn && friendly(name) {
-                let label = String::from_utf8_lossy(name);
-                eprintln!(
-                    "warning: hook.{label}.jobs is set but '{label}' looks like a hook friendly-name, not an event name; hook.<event>.jobs uses the event name (e.g. hook.post-receive.jobs), so this setting will be ignored"
-                );
+                warning(&[
+                    b"hook.",
+                    name,
+                    b".jobs is set but '",
+                    name,
+                    b"' looks like a hook friendly-name, not an event name; hook.<event>.jobs uses the event name (e.g. hook.post-receive.jobs), so this setting will be ignored",
+                ]);
             }
         }
         // Outside a repository Git discards the temporary jobs cache. Keep
@@ -311,13 +331,13 @@ impl<'a> Hooks<'a> {
                 }
                 let disabled = hooks.disabled.contains(name);
                 let Some(cmd) = commands.get(name) else {
-                    let name = String::from_utf8_lossy(name);
                     if disabled {
                         if warn {
-                            eprintln!("warning: disabled hook '{name}' has no command configured");
+                            warning(&[b"disabled hook '", name, b"' has no command configured"]);
                         }
                         continue;
                     }
+                    let name = String::from_utf8_lossy(name);
                     return Err(Error::invalid(format!(
                         "'hook.{name}.command' must be configured or 'hook.{name}.event' must be removed; aborting."
                     )));
@@ -394,10 +414,12 @@ impl<'a> Hooks<'a> {
         if requested > 1 {
             for (name, _) in self.names(event) {
                 if !self.parallel.contains(name) {
-                    let name = String::from_utf8_lossy(name);
-                    eprintln!(
-                        "warning: hook '{name}' is not marked as parallel=true, running in parallel anyway due to -j{requested}"
-                    );
+                    warning(&[
+                        b"hook '",
+                        name,
+                        b"' is not marked as parallel=true, running in parallel anyway due to -j",
+                        requested.to_string().as_bytes(),
+                    ]);
                 }
             }
         }
@@ -439,7 +461,7 @@ impl<'a> Hooks<'a> {
         // Several phases can look up the same hook during one transaction.
         let repo = self.repo?;
         if repo.config.boolean("advice.ignoredhook", true).unwrap_or(true)
-            && repo.ignored_hooks.lock().ok()?.insert(name.to_owned())
+            && repo.hook_warnings.ignored.lock().ok()?.insert(name.to_owned())
         {
             let path = match repo.config.path("core.hookspath").ok().flatten() {
                 Some(dir) => dir.join(name),

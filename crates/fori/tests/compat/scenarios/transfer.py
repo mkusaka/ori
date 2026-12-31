@@ -14334,6 +14334,73 @@ def send_match_failure(r, case):
     r.setup('-C', peer, 'fsck', '--strict')
 
 
+def hook_warning_phases(r, case):
+    upstream_peer(r)
+    peer = '../peer'
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    zero = b'0'*len(tip)
+    r.setup('config', 'hook.jobs', 'bad')
+    args = ['push', '--porcelain', 'origin', 'main:topic']
+    targets = ['topic']
+    if case == 'repeat':
+        r.setup('config', '--add', 'hook.jobs', 'bad')
+    elif case == 'shadow':
+        r.setup('config', '--add', 'hook.jobs', '1')
+    elif case == 'parallel':
+        r.setup('config', 'hook.recorder.parallel', 'bad')
+    elif case == 'event':
+        r.setup('config', 'hook.pre-push.jobs', '0')
+    elif case == 'ambiguous':
+        r.setup('config', 'hook.custom.event', 'custom')
+        r.setup('config', 'hook.custom.command', 'touch unexpected')
+    elif case == 'disabled':
+        r.setup('config', 'hook.off.event', 'pre-push')
+        r.setup('config', 'hook.off.enabled', 'false')
+    elif case == 'friendly':
+        r.setup('config', 'hook.recorder.jobs', '2')
+    elif case in ('multiple', 'atomic'):
+        targets.append('second')
+        args.append('main:second')
+        if case == 'atomic':
+            args.insert(1, '--atomic')
+    elif case == 'unverified':
+        args.insert(1, '--no-verify')
+    elif case == 'send':
+        args = ['send-pack', '--helper-status', '--remote=origin', peer, 'main:topic']
+    elif case == 'advice':
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch unexpected\n').chmod(0o644)
+        r.write('.git/hooks/reference-transaction', b'#!/bin/sh\ntouch unexpected\n').chmod(0o644)
+    elif case in ('change', 'remove'):
+        # The configured warning is shared, but the executable is looked up at each phase.
+        r.write('next', b'#!/bin/sh\necho new-"$1" >>called\ncat >/dev/null\n').chmod(0o755)
+        change = b'mv next "$0"' if case == 'change' else b'rm "$0"'
+        r.write('.git/hooks/reference-transaction',
+                b'#!/bin/sh\necho old-"$1" >>called\ncat >/dev/null\n'+change+b'\n').chmod(0o755)
+    transaction_reader(r, 'recorder', parallel=False)
+    if case in ('abort', 'commit'):
+        yield step('update-ref', '--stdin', data=b'start\ncreate refs/heads/topic HEAD\nprepare\n'+case.encode()+b'\n')
+        end = 'aborted' if case == 'abort' else 'committed'
+        transaction_rows(r, ('recorder',), ['preparing', 'prepared', end], zero+b' '+tip+b' refs/heads/topic\n')
+        actual = r.setup('for-each-ref', '--format=%(objectname)', 'refs/heads/topic')
+        assert actual == (b'' if case == 'abort' else tip+b'\n')
+        return
+    yield step(*args)
+    phases = ['preparing', 'prepared', 'committed']
+    assert (r.root/'recorder.phases').read_text().splitlines() == phases*len(targets)
+    for phase in phases:
+        rows = (r.root/('recorder.'+phase)).read_bytes().splitlines()
+        assert sorted(rows) == sorted(zero+b' '+tip+b' refs/remotes/origin/'+name.encode() for name in targets)
+    for name in targets:
+        assert r.setup('-C', peer, 'rev-parse', name) == r.setup('rev-parse', 'origin/'+name) == tip+b'\n'
+    if case in ('change', 'remove'):
+        expected = b'old-preparing\n'
+        if case == 'change':
+            expected += b'new-prepared\nnew-committed\n'
+        assert (r.root/'called').read_bytes() == expected
+    assert not (r.root/'unexpected').exists()
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
 def tracking_hook_config(r, case):
     upstream_peer(r)
     peer = '../peer'
@@ -17701,6 +17768,22 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.lease-source-head': lambda r: custom_lease_source(r, 'head'),
          'push.lease-source-tag': lambda r: custom_lease_source(r, 'tag'),
          'push.lease-source-dry': lambda r: custom_lease_source(r, 'dry'),
+         'hook.warning-repeat': lambda r: hook_warning_phases(r, 'repeat'),
+         'hook.warning-shadow': lambda r: hook_warning_phases(r, 'shadow'),
+         'hook.warning-parallel': lambda r: hook_warning_phases(r, 'parallel'),
+         'hook.warning-event': lambda r: hook_warning_phases(r, 'event'),
+         'hook.warning-ambiguous': lambda r: hook_warning_phases(r, 'ambiguous'),
+         'hook.warning-disabled': lambda r: hook_warning_phases(r, 'disabled'),
+         'hook.warning-friendly': lambda r: hook_warning_phases(r, 'friendly'),
+         'hook.warning-multiple': lambda r: hook_warning_phases(r, 'multiple'),
+         'hook.warning-atomic': lambda r: hook_warning_phases(r, 'atomic'),
+         'hook.warning-unverified': lambda r: hook_warning_phases(r, 'unverified'),
+         'hook.warning-send': lambda r: hook_warning_phases(r, 'send'),
+         'hook.warning-advice': lambda r: hook_warning_phases(r, 'advice'),
+         'hook.warning-change': lambda r: hook_warning_phases(r, 'change'),
+         'hook.warning-remove': lambda r: hook_warning_phases(r, 'remove'),
+         'hook.warning-abort': lambda r: hook_warning_phases(r, 'abort'),
+         'hook.warning-commit': lambda r: hook_warning_phases(r, 'commit'),
          'push.tracking-hook-dry': lambda r: tracking_hook_config(r, 'dry'),
          'push.tracking-hook-only': lambda r: tracking_hook_config(r, 'only'),
          'push.tracking-hook-stale': lambda r: tracking_hook_config(r, 'stale'),
