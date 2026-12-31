@@ -2218,6 +2218,9 @@ PROOFS = [
         ("merge", GRAPH_DATES, "saved.date.max(parent.date)", "parent.date", "postcondition not satisfied"),
         ("next_date", GRAPH_DATES, "parent.checked_add(1)?", "parent.saturating_add(1)", "postcondition not satisfied"),
         ("invalid", GRAPH_DATES, "!corrected && maximum ==", "maximum ==", "postcondition not satisfied"),
+        ("indirect", GRAPH_DATES, "delta >= u64::from(HIGH)", "delta > u64::from(HIGH)", "postcondition not satisfied"),
+        ("append", "compat/verify/graph_overflow.rs", "words.push(word);", "words.push(word & 0x7fff_ffff);", "assertion failed"),
+        ("missing", GRAPH_DATES, "i >= bytes / 8", "i > bytes / 8", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

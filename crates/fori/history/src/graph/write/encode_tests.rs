@@ -86,6 +86,43 @@ fn all_commit_chunks_share_one_sorted_pass() -> Test {
 }
 
 #[test]
+fn equal_dates_own_distinct_overflow_words_in_output_order() -> Test {
+    let mut plan = plan::<Sha256>();
+    let stamp = (1u64 << 34) + 17;
+    for row in &mut plan.rows {
+        // Identical dates at both ends, with a different overflow between them.
+        (row.time, row.generation.date) = match row.position {
+            0 | 128 => (stamp, stamp + 1),
+            1 => (17, 17 + u64::from(HIGH - 1)),
+            64 => (17, 17 + u64::from(HIGH)),
+            _ => (17, 17),
+        };
+    }
+    VISITS.set(0);
+    let image = plan.encode(true, None)?;
+    assert_eq!(VISITS.get(), plan.rows.len());
+    let graph = Graph::<Sha256>::parse(image.bytes).ok_or("layer")?;
+    let layer = graph.layers.first().ok_or("layer")?;
+    let dates = layer.chunk(&layer.chunks.dates).ok_or("GDA2")?;
+    let wide = layer.chunk(&layer.chunks.overflow).ok_or("GDO2")?;
+    let repeated = (1u64 << 34) + 1;
+    assert_eq!(wide, [repeated, u64::from(HIGH), repeated].map(u64::to_be_bytes).as_flattened());
+    for (rank, row) in plan.rows.iter().rev().enumerate() {
+        let expected = match rank {
+            0 => HIGH,
+            1 => HIGH - 1,
+            64 => HIGH | 1,
+            128 => HIGH | 2,
+            _ => 0,
+        };
+        assert_eq!(dates.get(4 * rank..4 * rank + 4), Some(expected.to_be_bytes().as_slice()));
+        let entry = graph.find(row.id)?.ok_or("commit")?;
+        assert_eq!((entry.time, entry.generation), (17, row.generation.date));
+    }
+    Ok(())
+}
+
+#[test]
 fn optional_chunks_must_fill_their_own_ranges_exactly() {
     // Keep the row count fixed while substituting a row with more or
     // fewer extra parents or corrected-date overflow words.

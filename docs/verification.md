@@ -3813,6 +3813,31 @@ checks neither traversal, cycle detection and base-layer resolution nor
 whole-table allocation and publication. Controls discard a saved date,
 saturate instead of rejecting overflow, and allow a tie in corrected mode.
 
+### F169–F171 — overflow sizing and ownership across row orders (F163 root)
+
+`compat/verify/graph_overflow.rs` composes the production date helpers
+from F163–F165 over a complete sequence of corrected-date rows. The writer
+sizes GDO2 in discovery order but emits it in object-ID order.
+
+* F169: sizing counts exactly the offsets of at least 2³¹ from the stored
+  34-bit timestamp. Removing one matching pair at a time proves that a
+  permutation preserves the count, even if several commits have identical
+  timestamps and corrected dates.
+* F170: after every output prefix, the number of wide words equals the
+  number of indirect rows in that prefix. Each tagged GDA2 word names
+  the rank **before** its row. Every GDO2 slot has exactly one referring
+  row, and the slot holds that row's delta.
+* F171: final emission fills exactly the discovery-order count. For any
+  output ordinal the production bounds diagnostic accepts its word and
+  corrected-date lookup returns that row's original corrected date.
+
+The adapter takes two equal-length sequences with the same multiset of
+valid timestamp/date pairs, fewer than 2³¹ rows and a representable GDO2
+byte size. It does not assume an overflow count or distinct dates. Native
+sorting, the enclosing writer loops, byte conversion and I/O are not proved.
+Controls move the indirect threshold, clear a tag after emission and admit
+an out-of-range pointer at the end of GDO2.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
