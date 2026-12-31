@@ -466,7 +466,7 @@ impl Request {
             super::send::check_child_exclusions::<H>(&child.repo.layout, &self.specs)?;
             eprintln!("Pushing submodule '{}'", String::from_utf8_lossy(&task.path));
         }
-        let mut opts = super::upstream::defaults::<H>(&child.repo.config, false)?;
+        let mut opts = super::upstream::defaults::<H>(&child.repo.config, &child.cwd, false)?;
         opts.dry = dry;
         opts.preview = preview;
         // Even a single URL must consume the original preflight, not start another.

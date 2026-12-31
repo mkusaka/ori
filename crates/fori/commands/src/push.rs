@@ -99,7 +99,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
 }
 
 fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<ExitStatus> {
-    let mut opts = upstream::defaults::<H>(&ctx.repo.config, plumbing)?;
+    let mut opts = upstream::defaults::<H>(&ctx.repo.config, ctx.repo.layout.config_base(&ctx.cwd), plumbing)?;
     opts.transport = send::colour(ctx, "transport")?;
     opts.errors = send::colour(ctx, "push")?;
     let mut push_options = Vec::new();

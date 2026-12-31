@@ -52,7 +52,7 @@ impl Palette {
         Ok(Palette { enabled, automatic, interactive, slots: None })
     }
 
-    fn advice(config: &fori_repo::Config, use_ui: bool) -> Result<Self> {
+    pub(crate) fn advice(config: &fori_repo::Config, use_ui: bool) -> Result<Self> {
         let setting = config.raw("color.advice").or_else(|| if use_ui { config.raw("color.ui") } else { None });
         let base = Self::base(config, false, setting, true)?;
         let mut slots = Vec::new();
@@ -67,9 +67,19 @@ impl Palette {
     }
 
     pub(crate) fn configured(config: &fori_repo::Config, group: &str, paging: bool) -> Result<Self> {
+        Self::configured_with_ui(config, group, paging, true)
+    }
+
+    pub(crate) fn configured_with_ui(
+        config: &fori_repo::Config,
+        group: &str,
+        paging: bool,
+        use_ui: bool,
+    ) -> Result<Self> {
         let key = format!("color.{group}");
         let group_value = config.raw(&key).or_else(|| if group == "diff" { config.raw("diff.color") } else { None });
-        let base = Self::base(config, paging, group_value.or_else(|| config.raw("color.ui")), false)?;
+        let setting = group_value.or_else(|| if use_ui { config.raw("color.ui") } else { None });
+        let base = Self::base(config, paging, setting, false)?;
         let mut slots = Vec::new();
         for (_, name, value) in config.entries() {
             let Some(slot) = name.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b".")).or_else(|| {

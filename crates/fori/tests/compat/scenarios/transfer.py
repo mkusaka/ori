@@ -14638,6 +14638,74 @@ def hook_warning_phases(r, case):
     r.setup('-C', peer, 'fsck', '--strict')
 
 
+def advice_config(r, command, case):
+    hook = command == 'hook'
+    send = command == 'send-pack'
+    if not hook:
+        upstream_peer(r)
+        r.write('receiver', b'#!/bin/sh\necho call >>calls\nexec git-receive-pack "$@"\n').chmod(0o755)
+        r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >input\n').chmod(0o755)
+        if case == 'delete':
+            r.setup('push', '-q', 'origin', 'main:topic')
+            (r.base/'peer/input').unlink()
+        local = r.setup('for-each-ref')
+        remote = r.setup('-C', '../peer', 'for-each-ref')
+    elif case.startswith('outside'):
+        r.cwd = r.base
+    prefix = ['-c', 'hook.reader.event=pre-push', '-c', 'hook.reader.command=echo ran >>seen']
+    key = {'hint': 'color.advice.hint', 'reset': 'color.advice.reset', 'outside-color': 'color.advice',
+           'disabled': 'advice.pushFetchFirst', 'alias': 'advice.pushNonFastForward',
+           'ui': 'color.ui', 'unknown': 'color.advice.unused', 'custom': 'advice.custom'}.get(case, 'advice.ignoredHook')
+    prefix.extend(['-c', key+'=bogus'])
+    if case == 'shadow':
+        prefix.extend(['-c', key+'=false'])
+    if case == 'disabled':
+        r.env['GIT_ADVICE'] = '0'
+    data = b''
+    if hook:
+        args = ['hook', 'list' if case == 'list' else 'run']
+        if case == 'parallel':
+            args.append('-j2')
+        if case == 'missing':
+            args.append('--ignore-missing')
+        if case != 'usage':
+            args.append({'missing': 'pre-commit', 'event': 'custom'}.get(case, 'pre-push'))
+    else:
+        args = [command, '--receive-pack=./receiver', '--helper-status' if send else '--porcelain']
+        if send:
+            args.append('--remote=origin')
+        if case in ('atomic', 'no-verify', 'dry-run', 'stdin'):
+            args.append('--'+case)
+        args.append('../peer' if send else 'origin')
+        if case == 'stdin':
+            data = b'main:topic\n'
+        else:
+            args.append(':topic' if case == 'delete' else 'main:topic')
+    yield step(*prefix, *args, data=data)
+    valid = case in ('ui', 'unknown', 'custom')
+    assert (r.cwd/'seen').exists() == (valid and not send)
+    r.cwd = r.root
+    if not hook:
+        assert (r.root/'calls').exists() == valid
+        assert (r.base/'peer/input').exists() == valid
+        if valid:
+            assert (r.root/'calls').read_bytes() == b'call\n'
+            tip = r.setup('rev-parse', 'HEAD')
+            assert r.setup('-C', '../peer', 'rev-parse', 'topic') == tip
+            assert r.setup('rev-parse', 'origin/topic') == tip
+        else:
+            assert r.setup('for-each-ref') == local
+            assert r.setup('-C', '../peer', 'for-each-ref') == remote
+        r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def push_advice_reset(r):
+    next(push_colour(r))
+    yield step('-c', 'color.advice=always', '-c', 'color.advice.reset=bold red',
+               '-c', 'color.advice.hint=blue', 'push', 'origin', 'main')
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'origin/main')
+
+
 def tracking_hook_config(r, case):
     upstream_peer(r)
     peer = '../peer'
@@ -18396,6 +18464,40 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.mismatch': push_mismatch,
          'push.signal': push_signal,
          'push.colour': push_colour,
+         'push.advice-reset': push_advice_reset,
+         'push.advice-config-invalid': lambda r: advice_config(r, 'push', 'invalid'),
+         'push.advice-config-no-verify': lambda r: advice_config(r, 'push', 'no-verify'),
+         'push.advice-config-delete': lambda r: advice_config(r, 'push', 'delete'),
+         'push.advice-config-atomic': lambda r: advice_config(r, 'push', 'atomic'),
+         'push.advice-config-dry-run': lambda r: advice_config(r, 'push', 'dry-run'),
+         'push.advice-config-disabled': lambda r: advice_config(r, 'push', 'disabled'),
+         'push.advice-config-shadow': lambda r: advice_config(r, 'push', 'shadow'),
+         'push.advice-config-alias': lambda r: advice_config(r, 'push', 'alias'),
+         'push.advice-config-hint': lambda r: advice_config(r, 'push', 'hint'),
+         'push.advice-config-reset': lambda r: advice_config(r, 'push', 'reset'),
+         'push.advice-config-ui': lambda r: advice_config(r, 'push', 'ui'),
+         'push.advice-config-unknown': lambda r: advice_config(r, 'push', 'unknown'),
+         'push.advice-config-custom': lambda r: advice_config(r, 'push', 'custom'),
+         'send-pack.advice-config-invalid': lambda r: advice_config(r, 'send-pack', 'invalid'),
+         'send-pack.advice-config-delete': lambda r: advice_config(r, 'send-pack', 'delete'),
+         'send-pack.advice-config-stdin': lambda r: advice_config(r, 'send-pack', 'stdin'),
+         'send-pack.advice-config-disabled': lambda r: advice_config(r, 'send-pack', 'disabled'),
+         'send-pack.advice-config-shadow': lambda r: advice_config(r, 'send-pack', 'shadow'),
+         'send-pack.advice-config-hint': lambda r: advice_config(r, 'send-pack', 'hint'),
+         'send-pack.advice-config-ui': lambda r: advice_config(r, 'send-pack', 'ui'),
+         'send-pack.advice-config-unknown': lambda r: advice_config(r, 'send-pack', 'unknown'),
+         'hook.advice-config-invalid': lambda r: advice_config(r, 'hook', 'invalid'),
+         'hook.advice-config-outside': lambda r: advice_config(r, 'hook', 'outside'),
+         'hook.advice-config-outside-color': lambda r: advice_config(r, 'hook', 'outside-color'),
+         'hook.advice-config-event': lambda r: advice_config(r, 'hook', 'event'),
+         'hook.advice-config-usage': lambda r: advice_config(r, 'hook', 'usage'),
+         'hook.advice-config-list': lambda r: advice_config(r, 'hook', 'list'),
+         'hook.advice-config-missing': lambda r: advice_config(r, 'hook', 'missing'),
+         'hook.advice-config-shadow': lambda r: advice_config(r, 'hook', 'shadow'),
+         'hook.advice-config-disabled': lambda r: advice_config(r, 'hook', 'disabled'),
+         'hook.advice-config-parallel': lambda r: advice_config(r, 'hook', 'parallel'),
+         'hook.advice-config-custom': lambda r: advice_config(r, 'hook', 'custom'),
+         'hook.advice-config-ui': lambda r: advice_config(r, 'hook', 'ui'),
          'push.signing': push_signing,
          'push.from-subdir': push_from_subdir,
          'push.send-from-subdir': send_from_subdir,

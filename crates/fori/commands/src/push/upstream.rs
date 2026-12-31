@@ -6,8 +6,13 @@ use crate::config::{
 };
 
 /// Git reads each declaration before parsing options, including superseded values.
-pub(super) fn defaults<H: HashKind>(config: &fori_repo::Config, plumbing: bool) -> Result<Options<'_, H>> {
+pub(super) fn defaults<'a, H: HashKind>(
+    config: &'a fori_repo::Config,
+    base: &std::path::Path,
+    plumbing: bool,
+) -> Result<Options<'a, H>> {
     use super::{Recursion, config::boolean};
+    crate::validate_advice(config, base, false)?;
     let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
     for (source, key, value) in config.entries() {
         super::config::check_branch_default(source, key, value)?;
@@ -61,11 +66,12 @@ fn ordered_defaults_keep_plumbing_separate() -> Result<()> {
         b"[submodule]\nrecurse\n[push]\nautoSetupRemote = false\nfollowTags = false\nuseForceIfIncludes\n\
           pushOption =\npushOption = new\n[branch]\nautoSetupRebase = remote\n",
     )?;
-    let push = defaults::<Sha1>(&config, false)?;
+    let base = std::path::Path::new(".");
+    let push = defaults::<Sha1>(&config, base, false)?;
     assert!(push.auto && !push.follow_tags && push.includes && push.rebase);
     assert!(push.recursion == Recursion::Demand && push.signed == Signing::IfAsked);
     assert_eq!(push.push_options, [b"new"]);
-    let send = defaults::<Sha1>(&config, true)?;
+    let send = defaults::<Sha1>(&config, base, true)?;
     assert!(!send.auto && !send.follow_tags && !send.includes && send.push_options.is_empty());
     assert!(send.recursion == Recursion::No && send.signed == Signing::Off);
     Ok(())

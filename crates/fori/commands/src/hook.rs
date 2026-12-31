@@ -228,6 +228,14 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
             return invalid();
         }
     };
+    // Only run reads Git's default configuration, after usage checks but before event lookup.
+    if !listing {
+        let (config, base) = match &site {
+            Site::Repository(ctx) => (&ctx.repo.config, ctx.repo.layout.config_base(&ctx.cwd)),
+            Site::Outside(ctx) => (&ctx.config, ctx.cwd.as_path()),
+        };
+        crate::validate_advice(config, base, false)?;
+    }
     if !allow && !name.to_str().is_some_and(Hooks::is_known) {
         let mut err = io::stderr().lock();
         let _ = err.write_all(b"error: unknown hook event '");

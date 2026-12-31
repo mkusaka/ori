@@ -1,6 +1,7 @@
 """Compare hook job diagnostics byte for byte, including warnings before failure."""
 import argparse
 from pathlib import Path
+from subprocess import PIPE, Popen
 from tempfile import TemporaryDirectory
 
 from run import Repo
@@ -222,6 +223,56 @@ def paths(git, candidate, kind):
     print(kind, checks, 'exact hook path diagnostics')
 
 
+def advice(git, candidate, kind):
+    checks = 0
+    for name, setup in scenarios.items():
+        if not name.startswith(('hook.advice-config-', 'push.advice-config-', 'send-pack.advice-config-')) and name != 'push.advice-reset':
+            continue
+        results = []
+        for tool in (git, candidate):
+            with TemporaryDirectory() as directory:
+                r = Repo(Path(directory), git, kind)
+                steps = setup(r)
+                args, data = next(steps)
+                results.append(r.call(tool, args, data))
+                assert next(steps, None) is None
+                assert not list(r.base.rglob('*.lock'))
+        expected, actual = results
+        assert expected == actual, (name, expected, actual)
+        code, out, err = actual
+        if name == 'push.advice-reset':
+            hints = [line for line in err.splitlines() if b'hint:' in line]
+            assert code == 1 and hints and all(line.startswith(b'\x1b[34m') and line.endswith(b'\x1b[1;31m')
+                                               for line in hints), actual
+        elif name.endswith(('-ui', '-unknown', '-custom', '-list')):
+            assert code == 0, actual
+        elif name.endswith('-usage'):
+            assert code == 129, actual
+        else:
+            assert code == 128 and not out and b'advice' in err, actual
+        checks += 1
+    assert checks == 34, checks
+
+    # An invalid declaration must win before stdin, even if shadowed later.
+    with TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        upstream_peer(r)
+        r.write('receiver', b'#!/bin/sh\ntouch contacted\nexit 1\n').chmod(0o755)
+        for tool in (git, candidate):
+            args = [tool, '-c', 'advice.ignoredHook=bad', '-c', 'advice.ignoredHook=false',
+                    'send-pack', '--stdin', '--exec=./receiver', '../peer']
+            with Popen(args, cwd=r.cwd, env=r.env, stdin=PIPE, stdout=PIPE, stderr=PIPE) as child:
+                try:
+                    code = child.wait(timeout=10)
+                    out, err = child.communicate()
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            assert (code, out, err) == (128, b'', b"fatal: bad boolean config value 'bad' for 'advice.ignoredhook'\n")
+            assert not (r.root/'contacted').exists()
+    print(kind, checks, 'exact advice checks and refusal before stdin')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path)
@@ -231,8 +282,11 @@ if __name__ == '__main__':
     mode.add_argument('--warnings', action='store_true')
     mode.add_argument('--groups', action='store_true')
     mode.add_argument('--paths', action='store_true')
+    mode.add_argument('--advice', action='store_true')
     args = parser.parse_args()
-    if args.paths:
+    if args.advice:
+        advice(args.upstream.resolve(), args.fori.resolve(), args.kind)
+    elif args.paths:
         paths(args.upstream.resolve(), args.fori.resolve(), args.kind)
     elif args.groups:
         groups(args.upstream.resolve(), args.fori.resolve(), args.kind)

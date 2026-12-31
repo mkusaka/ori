@@ -855,7 +855,10 @@ pub(crate) fn advice(ctx: &Context<'_>, key: &str) -> Result<bool> {
 pub(crate) fn colour(ctx: &Context<'_>, group: &str) -> Result<crate::colour::Palette> {
     use std::io::IsTerminal;
     // Push uses stderr and the individual colour groups, not color.ui.
-    let palette = ctx.colour(group)?;
+    if group == "advice" {
+        return crate::colour::Palette::advice(&ctx.repo.config, false);
+    }
+    let palette = crate::colour::Palette::configured_with_ui(&ctx.repo.config, group, ctx.paging, false)?;
     let auto = std::io::stderr().is_terminal() && std::env::var_os("TERM").is_some_and(|term| term != "dumb");
     let enabled = match ctx.repo.config.raw(&format!("color.{group}")) {
         None => auto,
@@ -869,7 +872,7 @@ pub(crate) fn colour(ctx: &Context<'_>, group: &str) -> Result<crate::colour::Pa
 
 pub(crate) fn hints(palette: &crate::colour::Palette, message: &str) -> String {
     let colour = String::from_utf8_lossy(palette.slot("hint", b"\x1b[33m"));
-    let reset = String::from_utf8_lossy(palette.reset());
+    let reset = String::from_utf8_lossy(palette.slot("reset", palette.reset()));
     message.lines().map(|line| format!("{colour}{line}{reset}")).collect::<Vec<_>>().join("\n")
 }
 
