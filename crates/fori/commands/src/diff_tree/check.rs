@@ -1,5 +1,4 @@
-//! Check the added lines of the same edit script used for a patch, without
-//! guessing line numbers from hunk headers or interpreting file contents.
+//! Check selected files with an exact edit script, independently of patch formatting.
 use super::{options::Options, render::File};
 use crate::output_error;
 use fori_core::{HashKind, Result};
@@ -25,7 +24,13 @@ pub(super) fn inspect<H: HashKind>(
     work: &mut Workspace,
     out: &mut Vec<u8>,
 ) -> Result<bool> {
-    if file.pair.new.mode == 0 || !opts.unified.force_text && (is_binary(file.old) || is_binary(file.new)) {
+    let mode = file.pair.new.mode;
+    if mode == 0 {
+        return Ok(false);
+    }
+    // Git loads the postimage before testing for binary data, bypassing the size shortcut and -a.
+    let binary = opts.drivers.as_ref().and_then(|drivers| drivers.choose(file.path, mode).binary);
+    if binary.unwrap_or_else(|| is_binary(file.new)) {
         return Ok(false);
     }
     let mut style = opts.whitespace.as_ref().map(|r| r.style(file.path)).transpose()?.unwrap_or_default();
@@ -33,10 +38,12 @@ pub(super) fn inspect<H: HashKind>(
         style = style.symlink();
     }
     let length = opts.whitespace.as_ref().map_or(7, |r| r.marker_length(file.path));
+    let path = opts.display_path(file.path);
     let mut lines = file.new.split_inclusive(|&c| c == b'\n').enumerate().peekable();
     let start = out.len();
     let prefix = if opts.record_prefix { opts.line_prefix.as_slice() } else { &[] };
-    for edit in work.diff(file.old, file.new, opts.unified.diff) {
+    let exact = fori_diff::text::Options { indent_heuristic: false, ..Default::default() };
+    for edit in work.diff(file.old, file.new, exact) {
         if edit.ignorable || edit.new.is_empty() {
             continue;
         }
@@ -46,7 +53,7 @@ pub(super) fn inspect<H: HashKind>(
             }
             if marker(line, length) {
                 out.extend_from_slice(prefix);
-                out.extend_from_slice(file.path);
+                out.extend_from_slice(path);
                 writeln!(out, ":{}: leftover conflict marker", n + 1).map_err(output_error)?;
             }
             let desc = style.describe(line, false);
@@ -54,7 +61,7 @@ pub(super) fn inspect<H: HashKind>(
                 continue;
             }
             out.extend_from_slice(prefix);
-            out.extend_from_slice(file.path);
+            out.extend_from_slice(path);
             writeln!(out, ":{}: {desc}.", n + 1).map_err(output_error)?;
             if desc == "no newline at the end of file" {
                 continue;
@@ -73,7 +80,7 @@ pub(super) fn inspect<H: HashKind>(
         let trailing = blank_count(file.new);
         if trailing > blank_count(file.old) {
             let number = file.new.split_inclusive(|&c| c == b'\n').count().saturating_sub(trailing) + 1;
-            out.extend_from_slice(file.path);
+            out.extend_from_slice(path);
             writeln!(out, ":{number}: new blank line at EOF.").map_err(output_error)?;
         }
     }

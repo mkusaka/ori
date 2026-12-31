@@ -4280,6 +4280,119 @@ def mail_merge_separate(r):
         yield step('format-patch', '--stdout', '--no-max-parents', '-1', *flags)
 
 
+def anchor_history(r):
+    # The moved unique line in a selects an anchor; b separates patience from Myers.
+    left = detection_commit(r, dict(a=b'one\ntwo\nthree\nanchor\nlast\n', b=b'a\na\na\nb\na\n', q=b'bad\n', z=b'old\n'))
+    right = detection_commit(r, dict(a=b'right\n', b=b'other\n', q=b'other\n', z=b'right\n'))
+    merge = detection_commit(r, dict(a=b'anchor\none\ntwo\nthree\nlast\n', b=b'b\na\na\na\na\n',
+                                     q=b'bad \n', z=b'fine \n'), left, right)
+    r.setup('reset', '--hard', merge)
+    return merge, left
+
+
+def anchor_options(r):
+    merge, left = anchor_history(r)
+    for flags in (('--anchored=anchor',), ('--anchored', 'anchor', '--diff-algorithm=patience'),
+                  ('--anchored=anchor', '--patience'), ('--anchored=anchor', '--histogram'),
+                  ('--anchored=anchor', '--histogram', '--anchored=b'),
+                  ('--anchored=anchor', '--minimal', '--diff-algorithm=patience')):
+        for fmt in ('--numstat', '-p', '--check'):
+            yield step('diff-tree', *flags, fmt, left, merge)
+
+
+def combined_anchors(r):
+    merge, _ = anchor_history(r)
+    for mode in ('-c', '--cc'):
+        for flags in (('--anchored=anchor',), ('--anchored=anchor', '--anchored=b'),
+                      ('--histogram', '--anchored', 'anchor')):
+            for fmt in (('-p',), ('--stat', '-p'), ('--numstat',), ('-M', '--stat', '-p')):
+                yield step('diff-tree', mode, *flags, *fmt, merge)
+
+
+def stream_anchors(r):
+    merge, left = anchor_history(r)
+    for mode in ('--cc', '-c', '-m', '--dd'):
+        for flags in (('-p',), ('--numstat',), ('--stat', '-p'), ('--raw', '-z'), ('-M', '--stat', '-p')):
+            yield step('diff-tree', '--stdin', mode, '--anchored=anchor', *flags, data=requests(merge, left, merge))
+
+
+def stage_anchors(r):
+    stage_changes(r)
+    for cmd in ('diff', 'diff-files'):
+        for flags in (('--cc',), ('-c',), ('-p',), ('--stat',), ('--cc', '--raw'), ('--cc', '--stat', '-p'),
+                      ('-p', '--ours')):
+            yield step(cmd, '--anchored=ours', *flags)
+
+
+def mail_merge_anchors(r):
+    anchor_history(r)
+    for mode in ('-c', '--diff-merges=cc'):
+        for flags in ((), ('--no-stat',), ('--numstat',), ('--raw',), ('--inline=part',), ('--attach=part',),
+                      ('-Gbad',), ('--diff-filter=M',), ('--reverse', '-2')):
+            yield step('format-patch', '--stdout', '--no-max-parents', '-1', mode, '--anchored=anchor', *flags)
+
+
+def mail_merge_rotation(r):
+    anchor_history(r)
+    for mode in ('-c', '--diff-merges=cc'):
+        for flags in (('--rotate-to=b',), ('--skip-to', 'q'), ('--rotate-to=missing',), ('--skip-to=zz',)):
+            for fmt in (('--no-stat',), ('--numstat',), ('--raw',), ('--no-renames',)):
+                yield step('format-patch', '--stdout', '--no-max-parents', '-1', mode, *flags, *fmt)
+
+
+def mail_merge_ordered_search(r):
+    anchor_history(r)
+    for selection in ('-Sabsent', '-Gbad', '-C', '--diff-filter=M'):
+        for flags in (('--rotate-to=b',), ('--skip-to=q',), ('--anchored=anchor', '--skip-to=b')):
+            for fmt in (('--attach=part',), ('--reverse', '-2')):
+                yield step('format-patch', '--stdout', '--no-max-parents', '-1', '--diff-merges=cc',
+                           selection, *flags, *fmt)
+
+
+def check_history(r):
+    parent = detection_commit(r, {'dir/a': b'one\n', 'dir/b': b'bin\0\n', 'dir/c': b'old\n', 'dir/d': b'old\n',
+                                  'dir/e': b'old\n', 'dir/f': b'bad\n', 'dir/g': b'one\n', 'dir/h': b'old\n',
+                                  'dir/i': b'old\n'})
+    tip = detection_commit(r, {'dir/a': b'one \n', 'dir/b': b'text \n', 'dir/c': b'bad \n\0\n',
+                               'dir/d': b'bad \n\0\n', 'dir/e': b'new \n', 'dir/f': b'bad \nnew \n',
+                               'dir/g': b'one\n\n', 'dir/h': b'<<< conflict\n', 'dir/i': b'new \n'}, parent)
+    r.setup('reset', '--hard', tip)
+    r.write('.gitattributes', b'dir/c diff\ndir/e -diff\ndir/h conflict-marker-size=3\ndir/i diff=bin\n')
+    r.setup('config', 'diff.bin.binary', 'true')
+    return parent, tip
+
+
+def check_postimages(r):
+    parent, tip = check_history(r)
+    for path in ('dir/b', 'dir/c', 'dir/d', 'dir/e', 'dir/i'):
+        for flags in ((), ('-a',), ('--exit-code',), ('-R',), ('--anchored=bad',)):
+            yield step('diff-tree', '--check', *flags, parent, tip, '--', path)
+
+
+def check_exact_lines(r):
+    parent, tip = check_history(r)
+    for path in ('dir/a', 'dir/f', 'dir'):
+        for flag in ('-w', '--ignore-space-at-eol', '-Ibad', '--anchored=bad', '--ignore-blank-lines', '--patience'):
+            yield step('diff-tree', '--check', '--exit-code', flag, parent, tip, '--', path)
+
+
+def check_relative_paths(r):
+    parent, tip = check_history(r)
+    for cmd, *args in (('diff-tree', parent, tip), ('diff', parent, tip), ('diff-index', '--cached', parent),
+                       ('diff-files',)):
+        if cmd == 'diff-files':
+            r.setup('read-tree', parent)
+        for flags in ((), ('-w',), ('--line-prefix=|',), ('--color=always',), ('--anchored=one',)):
+            yield step(cmd, '--check', '--exit-code', '--relative=dir', *flags, *args)
+
+
+def check_stream_attributes(r):
+    parent, tip = check_history(r)
+    for flags in (('--relative=dir',), ('--anchored=bad',), ('--exit-code',), ('-a',), ('--line-prefix=|',)):
+        for path in ('dir', 'dir/h', 'dir/b'):
+            yield step('diff-tree', '--stdin', '--check', *flags, '--', path, data=requests(tip, parent, tip))
+
+
 def mail_merge_combined(r):
     width_merge(r)
     r.setup('notes', 'add', '-m', 'detail')
@@ -7620,6 +7733,17 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-merge-selection': mail_merge_selection,
          'patches.mail-merge-modes': mail_merge_modes,
          'patches.mail-merge-separate': mail_merge_separate,
+         'patches.anchor-options': anchor_options,
+         'patches.combined-anchors': combined_anchors,
+         'patches.stream-anchors': stream_anchors,
+         'patches.stage-anchors': stage_anchors,
+         'patches.mail-merge-anchors': mail_merge_anchors,
+         'patches.mail-merge-rotation': mail_merge_rotation,
+         'patches.mail-merge-ordered-search': mail_merge_ordered_search,
+         'patches.check-postimages': check_postimages,
+         'patches.check-exact-lines': check_exact_lines,
+         'patches.check-relative-paths': check_relative_paths,
+         'patches.check-stream-attributes': check_stream_attributes,
          'patches.mail-merge-combined': mail_merge_combined,
          'patches.mail-merge-files': mail_merge_files,
          'patches.mail-merge-empty': mail_merge_empty,

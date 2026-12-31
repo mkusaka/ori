@@ -253,9 +253,6 @@ pub(super) fn compare<H: HashKind>(
                 let combined_names = output.opts.names != super::Names::None;
                 if combine {
                     let show = output.opts.patch || combined_names;
-                    if show && !output.opts.anchors.is_empty() {
-                        return Err(Error::unsupported("anchors with combined patches"));
-                    }
                     // Modify/delete conflicts have no second comparison. Git
                     // emits U followed by an ordinary diff against stage 2.
                     if first && let (Some(ours), Some(theirs)) = (stages.get(path, 2)?, stages.get(path, 3)?) {

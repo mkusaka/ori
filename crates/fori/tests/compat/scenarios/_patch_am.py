@@ -883,12 +883,35 @@ def stream_literals(repo, client):
             assert repo.setup('write-tree') == repo.setup('rev-parse', expected + '^{tree}')
 
 
+def check_attributes(repo, client):
+    from scenarios.patches import check_history
+    parent, tip = check_history(repo)
+    repo.write('.gitattributes', b'dir/h diff=probe conflict-marker-size=3\n')
+    repo.setup('config', 'diff.probe.textconv', 'echo converted >&2; cat')
+    repo.setup('config', 'diff.probe.command', 'echo external >&2; true')
+    args = ['diff-tree', '--relative=dir', '--textconv', '--ext-diff']
+    for flags in ([], ['-a'], ['--anchored=old'], ['--exit-code']):
+        command = ['-c', 'core.bigFileThreshold=4', *args, '--check', *flags, parent, tip, '--', 'dir/h']
+        expected = repo.call(repo.git, command)
+        assert expected == (3 if '--exit-code' in flags else 2, b'h:1: leftover conflict marker\n', b'')
+        before = repo.state(raw=True)
+        assert repo.call(client, command) == expected and repo.state(raw=True) == before
+    for flags, marker in ((['--textconv'], b'converted'), (['--ext-diff'], b'external')):
+        command = ['diff-tree', '-p', *flags, parent, tip, '--', 'dir/h']
+        expected = repo.call(repo.git, command)
+        assert expected[0] == 0 and marker in expected[2]
+        before = repo.state(raw=True)
+        assert repo.call(client, command) == expected and repo.state(raw=True) == before
+
+
 def combined_outputs(repo, client):
     from scenarios.patches import width_merge
     width_merge(repo)
     for mode in (['-c'], ['--diff-merges=cc'], ['-c', '-Gmerge'], ['--diff-merges=cc', '-Smerge'],
                  ['-c', '--inline=part'], ['--diff-merges=cc', '--attach=part', '--no-stat'],
-                 ['--diff-merges=cc', '-Gmerge', '-C']):
+                 ['--diff-merges=cc', '-Gmerge', '-C'], ['--diff-merges=cc', '-Smerge', '--rotate-to=z'],
+                 ['--diff-merges=cc', '-Gmerge', '-C', '--rotate-to=a'],
+                 ['-c', '--anchored=merge', '--skip-to=z'], ['-c', '--anchored=merge', '--inline=part']):
         args = ['format-patch', '--no-max-parents', *mode]
         expected = repo.setup(*args, '-1', '--stdout')
         assert b'\n@@@ ' in expected
@@ -1071,8 +1094,8 @@ def patch_outputs(repo, client):
     child = repo.setup('commit-tree', tree, '-p', merge, '-m', 'child').strip().decode()
     for flags, reason in ((['-m', '--attach=part'], b'multipart parent diffs'),
                           (['--diff-merges=separate', '--inline=part'], b'multipart parent diffs'),
-                          (['--diff-merges=cc', '-Stext', '--rotate-to=a'], b'combined mail with rotation'),
-                          (['--diff-merges=cc', '-Gtext', '-C', '--rotate-to=a'], b'combined mail with rotation'),
+                          (['--diff-merges=cc', '-Stext', '--rotate-to=a', '--graph'], b'merge mail with patch IDs'),
+                          (['--diff-merges=cc', '-Gtext', '-C', '--rotate-to=a', '--graph'], b'merge mail with patch IDs'),
                           (['--diff-merges', 'bad'], b"invalid value for '--diff-merges'"),
                           (['--remerge-diff'], b'--remerge-diff does not make sense')):
         for dest in (['--output=saved-series'], ['-o', 'unsent-merge']):
@@ -1617,6 +1640,7 @@ if __name__ == '__main__':
         decorated_options(Repo(Path(directory) / 'decorated-options', args.upstream, 'sha256-reftable'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
+        check_attributes(Repo(Path(directory) / 'check-attributes', args.upstream, 'sha256-reftable'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)
         trailer_peers(Repo(Path(directory) / 'trailers', args.upstream, 'sha1-files'), client)
         mailinfo_peers(Repo(Path(directory) / 'info', args.upstream, 'sha1-files'), client)

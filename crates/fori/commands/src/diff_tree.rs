@@ -1680,12 +1680,8 @@ impl LogDiff {
         Ok((receipt.selected, receipt.patch_start))
     }
 
-    pub(crate) fn mail_combined(&mut self, all_paths: bool) -> Result<()> {
-        if self.opts.rotate.is_some() || !self.opts.anchors.is_empty() {
-            return Err(Error::unsupported("combined mail with rotation or anchors"));
-        }
+    pub(crate) fn mail_combined(&mut self, all_paths: bool) {
         self.opts.combined_paths = all_paths;
-        Ok(())
     }
 
     // Reuse the same path selection, order file and diff rules for the whole series.

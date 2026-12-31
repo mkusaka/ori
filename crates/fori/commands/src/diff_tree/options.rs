@@ -316,7 +316,6 @@ pub(super) fn algorithm(name: &[u8]) -> Result<(fori_diff::text::Algorithm<'stat
 
 fn set_algorithm(options: &mut Options, name: &[u8]) -> Result<()> {
     (options.unified.diff.algorithm, options.unified.diff.minimal) = algorithm(name)?;
-    options.anchors.clear();
     options.explicit_algorithm = true;
     Ok(())
 }
@@ -825,9 +824,9 @@ impl Options {
                     options.limit = rename_limit(n, default_limit)?;
                 }
                 _ if arg.starts_with(b"--anchored=") => {
+                    // Combined rows inherit patience, not the ordinary patch's anchor list.
+                    set_algorithm(&mut options, b"patience")?;
                     options.anchors.push(arg.strip_prefix(b"--anchored=").unwrap_or_default().to_vec());
-                    options.explicit_algorithm = true;
-                    options.unified.diff.minimal = false;
                 }
                 _ if arg.starts_with(b"--rotate-to=") || arg.starts_with(b"--skip-to=") => {
                     let path = arg.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();
@@ -901,7 +900,11 @@ impl Options {
                 b"--indent-heuristic" => options.unified.diff.indent_heuristic = true,
                 b"--no-indent-heuristic" => options.unified.diff.indent_heuristic = false,
                 b"--minimal" => set_algorithm(&mut options, b"minimal")?,
-                b"--patience" => set_algorithm(&mut options, b"patience")?,
+                b"--patience" => {
+                    // Unlike --diff-algorithm=patience this explicitly forgets previous anchors.
+                    options.anchors.clear();
+                    set_algorithm(&mut options, b"patience")?;
+                }
                 b"--histogram" => set_algorithm(&mut options, b"histogram")?,
                 _ if options.moved.option(arg)? => (),
                 _ if words.option(arg)? => (),
@@ -1095,8 +1098,8 @@ impl Options {
                 options.names = Names::Raw;
             }
         }
-        if !options.anchors.is_empty() && (options.combined_tree || revs.len() >= 3 || options.check) {
-            return Err(Error::unsupported("anchors with combined output or check"));
+        if !matches!(options.unified.diff.algorithm, fori_diff::text::Algorithm::Patience(_)) {
+            options.anchors.clear();
         }
         if options.bodies() {
             options.drivers = super::drivers::Drivers::build_with_attributes(

@@ -963,7 +963,7 @@ fn series<H: HashKind>(
             let mut earlier = Vec::new();
             let (mut selected, mut patch_start) = (false, None);
             if let Mode::Combined { all_paths, .. } = mode {
-                diff.mail_combined(all_paths)?;
+                diff.mail_combined(all_paths);
                 diff.merge(&store, minimum, &commit, &mut patch)?;
             } else if mode != Mode::Off {
                 (selected, patch_start) = diff.render_mail(&store, minimum, parent, commit.tree, &mut patch)?;
