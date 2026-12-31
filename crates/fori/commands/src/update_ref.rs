@@ -191,9 +191,9 @@ fn destination(name: RefName<'_>, writes_oid: bool) -> Result<RefName<'_>> {
     Ok(name)
 }
 
-// A linked worktree store already locks the private and shared stacks
-// together. Select it for the entire transaction, not one edit at a time.
-fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Result<Option<Box<dyn RefStore<H>>>> {
+// Keep the caller's worktree and names: HEAD, symbolic targets and diagnostics
+// belong to the store that runs the command, not to the one it names.
+fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>]) -> Result<Option<Box<dyn RefStore<H>>>> {
     use fori_refs::Scope;
     let Some(id) = edits.iter().find_map(|edit| match edit.name.split_scope().0 {
         Scope::Linked(id) => Some(id),
@@ -209,11 +209,11 @@ fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Re
         // Hook input must retain the fully qualified names.
         return Err(Error::unsupported("cross-worktree reference hooks"));
     }
-    for edit in edits.iter_mut() {
+    for edit in edits {
         RefName::new(edit.name.as_bytes())?;
         let (scope, name) = edit.name.split_scope();
         match scope {
-            Scope::Linked(other) if id == other && name.as_bytes().starts_with(b"refs/") => edit.name = name,
+            Scope::Linked(other) if id == other && (name.is_root() || name.as_bytes().starts_with(b"refs/")) => (),
             Scope::Shared if matches!(edit.expected, Expected::Missing) => (),
             _ => return Err(Error::unsupported("multiple worktree reference contexts")),
         }
@@ -228,7 +228,7 @@ fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Re
     {
         return Err(Error::invalid("unknown worktree for reference update"));
     }
-    crate::effects::refs::worktree_store(ctx, &dir).map(Some)
+    Ok(Some(Box::new(crate::effects::refs::files(ctx)?.with_linked_worktree(id))))
 }
 
 fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
@@ -286,8 +286,8 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
         Err(error) if opts.delete => return Ok(refusal(error)),
         Err(error) => return Err(failed(error)),
     };
-    let mut edit = Edit { name, expected, change, follow, message: opts.message };
-    let refs = linked_store(ctx, std::slice::from_mut(&mut edit))?.unwrap_or(refs);
+    let edit = Edit { name, expected, change, follow, message: opts.message };
+    let refs = linked_store(ctx, &[edit])?.unwrap_or(refs);
     let before = before.unwrap_or_else(|| Destination::read(&*refs, edit.name, follow));
     match crate::refs::publish_single(ctx, &*refs, edit, opts.create_log, before) {
         Err(e)

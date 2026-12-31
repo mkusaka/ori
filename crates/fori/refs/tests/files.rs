@@ -394,6 +394,32 @@ fn reftable_readers_and_compaction_reject_redirected_inputs() -> Test {
 }
 
 #[test]
+fn only_a_selected_worktree_accepts_qualified_updates() -> Test {
+    let repo = fixture("sha1", false, "qualified-update")?;
+    repo.git(&["worktree", "add", "linked"]);
+    let common = repo.0.join(".git");
+    let id = Id::<Sha1>::parse(repo.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    let publish = |store: Files<Sha1>, name: &[u8]| -> fori_core::Result<()> {
+        let edits = [Edit {
+            name: RefName::new(name)?,
+            change: Change::Set(id),
+            expected: Expected::Missing,
+            follow: Follow::Dereference,
+            message: b"",
+        }];
+        let committer = b"Test <test@example.org> 1700000000 +0000";
+        store.prepare(Transaction { edits: &edits, committer, logs: LogPolicy::Normal, hook: None })?.commit()
+    };
+    let store = || Files::<Sha1>::new(&common, &common);
+    assert!(publish(store(), b"worktrees/linked/refs/bisect/one").is_err());
+    assert!(publish(store().with_linked_worktree(b"linked"), b"worktrees/other/refs/bisect/one").is_err());
+    assert!(!common.join("worktrees/other").exists() && !common.join("worktrees/linked/refs/bisect").exists());
+    publish(store().with_linked_worktree(b"linked"), b"worktrees/linked/refs/bisect/one")?;
+    assert_eq!(repo.git(&["-C", "linked", "rev-parse", "refs/bisect/one"]).trim_ascii(), id.hex().as_bytes());
+    Ok(())
+}
+
+#[test]
 fn display_lookup_skips_only_an_unrequested_broken_head() -> Test {
     let repo = fixture("sha1", true, "broken-head")?;
     repo.git(&["worktree", "add", "linked"]);

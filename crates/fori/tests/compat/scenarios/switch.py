@@ -72,6 +72,26 @@ def linked_transaction(r):
         b'create refs/branches/shared HEAD\nprepare\ncommit\n'))
     yield from inspect('second', 'shared')
     yield step('update-ref', '-d', name)
+    if r.setup('rev-parse', '--show-ref-format').strip() != b'files':
+        return
+    # Diagnostics, symbolic targets and HEAD logs belong to the caller's worktree.
+    stale = '1' * len(r.setup('rev-parse', 'HEAD').strip())
+    update = f'update {name} HEAD {stale}\n'.encode()
+    yield step('update-ref', name, 'HEAD', stale)
+    yield step('update-ref', '-d', name, stale)
+    yield step('update-ref', '--stdin', data=update)
+    yield step('update-ref', '--stdin', data=f'create {name}/child HEAD\n'.encode())
+    yield step('update-ref', '--stdin', '--batch-updates', data=update + f'create {name}-new HEAD\n'.encode())
+    r.setup('commit', '-q', '--allow-empty', '-m', 'next')
+    for target in ('refs/bisect/target', 'refs/heads/main'):
+        r.setup('-C', '../linked', 'symbolic-ref', 'refs/bisect/link', target)
+        yield step('update-ref', '-m', 'outside', 'worktrees/linked/refs/bisect/link', 'HEAD~1')
+        r.setup('reset', '-q', '--hard', 'HEAD@{1}' if target.endswith('main') else 'HEAD')
+    yield step('update-ref', '-m', 'outside', 'worktrees/linked/HEAD', 'HEAD')
+    yield step('update-ref', 'worktrees/linked/HEAD', 'HEAD', stale)
+    r.setup('-C', '../linked', 'checkout', '-q', '--detach')
+    yield step('update-ref', '-m', 'detached', 'worktrees/linked/HEAD', 'HEAD~1')
+    yield step('update-ref', 'worktrees/linked/ORIG_HEAD', 'HEAD')
 
 
 def ref_batch(r):

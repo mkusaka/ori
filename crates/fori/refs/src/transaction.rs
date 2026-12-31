@@ -166,7 +166,7 @@ impl<'a, H: HashKind> Transaction<'a, H> {
         self.validate_names(|name| writable(name) || !name.as_bytes().contains(&b'/') && !name.is_pseudo())
     }
 
-    fn validate_names(&self, allowed: impl Fn(RefName<'_>) -> bool) -> Result<()> {
+    pub(crate) fn validate_names(&self, allowed: impl Fn(RefName<'_>) -> bool) -> Result<()> {
         // Receive hooks can see objects that disappear on rejection. Even an
         // empty marker disables publication; never let a wrapper replay this.
         if std::env::var_os("GIT_QUARANTINE_PATH").is_some() {

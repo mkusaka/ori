@@ -19,6 +19,8 @@ pub struct Files<H: HashKind> {
     pub(crate) symlink_notice: Option<fn(bool)>,
     pub(crate) loose_timeout: LockTimeout,
     pub(crate) packed_timeout: LockTimeout,
+    // The caller has validated this registration; other linked names stay read-only.
+    linked: Option<Vec<u8>>,
     hash: PhantomData<H>,
 }
 
@@ -212,6 +214,7 @@ impl<H: HashKind> Files<H> {
             symlink_notice: None,
             loose_timeout: LockTimeout::REFERENCE,
             packed_timeout: LockTimeout::PACKED,
+            linked: None,
             hash: PhantomData,
         }
     }
@@ -221,6 +224,22 @@ impl<H: HashKind> Files<H> {
         self.loose_timeout = loose;
         self.packed_timeout = packed;
         self
+    }
+
+    /// Accept qualified names of one other worktree as update destinations.
+    #[must_use]
+    pub fn with_linked_worktree(mut self, id: &[u8]) -> Self {
+        self.linked = Some(id.to_vec());
+        self
+    }
+
+    pub(crate) fn writable(&self, name: RefName<'_>) -> bool {
+        match name.split_scope() {
+            (Scope::Linked(id), bare) => {
+                self.linked.as_deref() == Some(id) && (bare.is_root() || bare.as_bytes().starts_with(b"refs/"))
+            }
+            _ => crate::transaction::writable(name),
+        }
     }
 
     #[must_use]
@@ -550,7 +569,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
 
 impl<H: HashKind> Files<H> {
     fn check_update_path(&self, name: RefName<'_>) -> Result<()> {
-        if !crate::transaction::writable(name) {
+        if !self.writable(name) {
             return Err(Error::unsupported("updating special reference"));
         }
         crate::publish::check_path(&self.path(name, false)?, name, false)

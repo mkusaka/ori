@@ -180,9 +180,9 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                 }
             };
             objects = None;
-            let mut edits = pending.iter().map(|row| row.edit(options.message)).collect::<Result<Vec<_>>>()?;
+            let edits = pending.iter().map(|row| row.edit(options.message)).collect::<Result<Vec<_>>>()?;
             let aborting = command == b"abort" || (eof && started);
-            let linked = if aborting { None } else { super::super::linked_store(ctx, &mut edits)? };
+            let linked = if aborting { None } else { super::super::linked_store(ctx, &edits)? };
             let store = linked.as_deref().unwrap_or(&*store);
             if aborting {
                 abort(ctx, &edits)?;

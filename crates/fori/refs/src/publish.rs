@@ -561,6 +561,8 @@ pub(crate) fn adjust(file: &fs::File, path: &Path, shared: i32) -> Result<()> {
 }
 
 fn depth(name: RefName<'_>, log: bool) -> usize {
+    // Components above another worktree's private directory are not part of the ref.
+    let name = name.split_scope().1;
     let depth = name.as_bytes().split(|b| *b == b'/').count().saturating_add(usize::from(log));
     // The repository may deliberately share its entire refs directory. A
     // link below that storage root (or anywhere in logs) is still forbidden.
@@ -1634,7 +1636,7 @@ impl<H: HashKind> Files<H> {
         recreate: Option<Id<H>>,
         mut source_lock: Option<Lock>,
     ) -> Result<Prepared<'a>> {
-        tx.validate()?;
+        tx.validate_names(|name| self.writable(name))?;
         if hook_count == 0 && !tx.edits.is_empty() {
             tx.hook = None;
         }
@@ -1682,7 +1684,7 @@ impl<H: HashKind> Files<H> {
                 } else {
                     RefName::new(&current)?
                 };
-                if !crate::transaction::writable(name) {
+                if !self.writable(name) {
                     return Err(Error::invalid("invalid symbolic reference destination"));
                 }
                 let path = self.path(name, false)?;
