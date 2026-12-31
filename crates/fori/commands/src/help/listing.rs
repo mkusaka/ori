@@ -37,19 +37,23 @@ fn category(token: &[u8]) -> Result<&'static str> {
     }
 }
 
-fn aliases<'a>(config: &'a Config, base: &Path) -> Result<Vec<&'a [u8]>> {
+pub(super) fn aliases<'a, T>(
+    config: &'a Config,
+    base: &Path,
+    item: impl Fn(&'a [u8], &'a [u8]) -> T,
+) -> Result<Vec<T>> {
     let mut names = Vec::new();
     for (i, (source, key, value)) in config.entries().enumerate() {
         let Some(name) = alias_name(key) else { continue };
-        if value.is_none() {
+        let Some(value) = value else {
             eprintln!("error: missing value for '{}'", String::from_utf8_lossy(key));
             if let (Some(path), Some(line)) = (&source.file, config.entry_line(i)) {
                 let file = path.strip_prefix(base).unwrap_or(path);
                 return Err(Error::invalid(format!("bad config line {line} in file {}", file.display())));
             }
             return Err(Error::invalid("unable to parse command-line config"));
-        }
-        names.push(name);
+        };
+        names.push(item(name, value));
     }
     Ok(names)
 }
@@ -137,7 +141,7 @@ pub(crate) fn run(
             b"deprecated" => names.extend([b"pack-redundant".as_slice(), b"whatchanged"]),
             b"alias" => {
                 if cached_aliases.is_none() {
-                    cached_aliases = Some(aliases(&config, &base)?);
+                    cached_aliases = Some(aliases(&config, &base, |name, _| name)?);
                 }
                 names.extend_from_slice(cached_aliases.as_deref().unwrap_or_default());
             }

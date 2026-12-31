@@ -86,7 +86,41 @@ pub(super) fn write_verify_options(out: &mut dyn Write, tag: bool) -> std::io::R
     writeln!(out)
 }
 
+pub(super) fn help_usage(out: &mut dyn Write, all: bool) -> Result<ExitStatus> {
+    let synopsis = reserved_usage(b"help").expect("help synopsis");
+    let exclude = if all { "    --[no-]exclude-guides exclude guides\n" } else { "" };
+    let completion = if all {
+        "    --config-for-completion\n    --config-sections-for-completion\n    --aliases-for-completion\n"
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "{synopsis}
+
+    -a, --all             print all available commands
+    --[no-]external-commands
+                          show external commands in --all
+    --[no-]aliases        show aliases in --all
+{exclude}    -m, --[no-]man        show man page
+    -w, --[no-]web        show manual in web browser
+    -i, --[no-]info       show info page
+    -v, --[no-]verbose    print command description
+    -g, --guides          print list of useful guides
+    --user-interfaces     print list of user-facing repository, command and file interfaces
+    --developer-interfaces
+                          print list of file formats, protocols and other developer interfaces
+    -c, --config          print all configuration variable names
+{completion}"
+    )
+    .map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
 pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
+    if name == b"help" {
+        return help_usage(out, false);
+    }
     if name == b"for-each-ref" {
         return crate::for_each_ref::usage(out, "for-each-ref");
     }
@@ -153,6 +187,40 @@ fn entries(out: &mut dyn Write, names: &str, width: usize) -> Result<()> {
             "fetch" => "Download objects and refs from another repository",
             "pull" => "Fetch from and integrate with another repository or a local branch",
             "push" => "Update remote refs along with associated objects",
+            "core-tutorial" => "A Git core tutorial for developers",
+            "credentials" => "Providing usernames and passwords to Git",
+            "cvs-migration" => "Git for CVS users",
+            "datamodel" => "Git's core data model",
+            "diffcore" => "Tweaking diff output",
+            "everyday" => "A useful minimum set of commands for Everyday Git",
+            "faq" => "Frequently asked questions about using Git",
+            "glossary" => "A Git Glossary",
+            "mergeconflicts" => "Guide to handling merge conflicts",
+            "namespaces" => "Git namespaces",
+            "remote-helpers" => "Helper programs to interact with remote repositories",
+            "securityboundary" => "Git's security boundary",
+            "submodules" => "Mounting one repository inside another",
+            "tutorial" => "Introduction to Git for beginners",
+            "workflows" => "An overview of recommended workflows with Git",
+            "attributes" => "Defining attributes per path",
+            "cli" => "Git command-line interface and conventions",
+            "hooks" => "Hooks used by Git",
+            "ignore" => "Specifies intentionally untracked files to ignore",
+            "mailmap" => "Map author/committer names and/or E-Mail addresses",
+            "modules" => "Defining submodule properties",
+            "repository-layout" => "Git Repository Layout",
+            "revisions" => "Specifying revisions and ranges for Git",
+            "format-bundle" => "The bundle file format",
+            "format-chunk" => "Chunk-based file formats",
+            "format-commit-graph" => "Git commit-graph format",
+            "format-index" => "Git index format",
+            "format-pack" => "Git pack format",
+            "format-signature" => "Git cryptographic signature formats",
+            "protocol-capabilities" => "Protocol v0 and v1 capabilities",
+            "protocol-common" => "Things common to various protocols",
+            "protocol-http" => "Git HTTP-based protocols",
+            "protocol-pack" => "How packs are transferred over-the-wire",
+            "protocol-v2" => "Git Wire Protocol, Version 2",
             _ => "",
         };
         writeln!(out, "   {word:<width$} {about}").map_err(output_error)?;
@@ -184,12 +252,63 @@ pub(super) fn overview(out: &mut dyn Write) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.repo.config, &ctx.cwd, ctx.out, args)
+    execute(&ctx.repo.config, &ctx.cwd, ctx.repo.layout.config_base(&ctx.cwd), ctx.out, args)
 }
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.config, &ctx.cwd, ctx.out, args)
+    execute(&ctx.config, &ctx.cwd, &ctx.cwd, ctx.out, args)
 }
-fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+
+fn negatable() -> &'static [&'static [u8]] {
+    // Only the modifiers between --all and --guides accept negation.
+    &NAMES[1..8]
+}
+
+// Option table order determines which two names Git reports for ambiguous prefixes.
+const NAMES: &[&[u8]] = &[
+    b"all",
+    b"external-commands",
+    b"aliases",
+    b"exclude-guides",
+    b"man",
+    b"web",
+    b"info",
+    b"verbose",
+    b"guides",
+    b"user-interfaces",
+    b"developer-interfaces",
+    b"config",
+    b"config-for-completion",
+    b"config-sections-for-completion",
+    b"aliases-for-completion",
+];
+
+fn option_names(out: &mut dyn Write, all: bool) -> Result<ExitStatus> {
+    let mut words = Vec::new();
+    let mut negative = Vec::new();
+    for &name in NAMES {
+        if !all && (name == b"exclude-guides" || name.ends_with(b"-for-completion")) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(name);
+        words.push(format!("--{text}"));
+        if negatable().contains(&name) {
+            negative.push(format!("--no-{text}"));
+            // The completion protocol places the separator after the first negation.
+            if negative.len() == 1 {
+                negative.push("--".into());
+            }
+        }
+    }
+    writeln!(out, "{} {}", words.join(" "), negative.join(" ")).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+fn execute(config: &Config, cwd: &Path, base: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+    if let [arg] = args
+        && matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")
+    {
+        return option_names(out, arg == "--git-completion-helper-all");
+    }
     let mut topic = None;
     let mut category = None;
     let mut format = None;
@@ -197,52 +316,111 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     let mut modifiers = false;
     let mut aliases = true;
     let mut verbose = true;
+    let mut operands = false;
+    let mut extra = false;
     for arg in args {
-        match arg.as_bytes() {
-            k @ (b"-a"
-            | b"--all"
-            | b"-g"
-            | b"--guides"
-            | b"-c"
-            | b"--config"
-            | b"--config-for-completion"
-            | b"--config-sections-for-completion"
-            | b"--user-interfaces"
-            | b"--developer-interfaces") => {
-                if category.replace(k).is_some() {
-                    return Ok(ExitStatus::Usage);
-                }
-            }
-            b"-w" | b"--web" => format = Some(b"html".as_slice()),
-            b"-i" | b"--info" => format = Some(b"info"),
-            b"-m" | b"--man" => format = Some(b"man"),
-            b"--exclude-guides" => exclude = true,
-            b"--aliases" | b"--no-aliases" => {
-                modifiers = true;
-                aliases = arg == "--aliases";
-            }
-            b"--no-verbose" | b"--verbose" => {
-                modifiers = true;
-                verbose = arg == "--verbose";
-            }
-            b"--no-external-commands" | b"--external-commands" => modifiers = true,
-            k if k.starts_with(b"-") => return Err(Error::refused_option("help", k)),
-            k => {
-                if topic.replace(k).is_some() {
-                    return Ok(ExitStatus::Usage);
-                }
-            }
+        let word = arg.as_bytes();
+        if operands || !word.starts_with(b"-") || word == b"-" {
+            extra |= topic.replace(word).is_some();
+            continue;
         }
-    }
-    if modifiers && !matches!(category, Some(b"-a" | b"--all")) {
-        return Ok(ExitStatus::Usage);
-    }
-    if let Some(kind) = category {
-        if topic.is_some() || format.is_some() {
+        if matches!(word, b"--" | b"--end-of-options") {
+            operands = true;
+            continue;
+        }
+        if matches!(word, b"--help" | b"--help-all") {
+            return help_usage(out, word == b"--help-all");
+        }
+        let mut short = &word[1..];
+        if !short.starts_with(b"-") && crate::options::short_typo(word, NAMES) {
             return Ok(ExitStatus::Usage);
         }
+        while let Some((&flag, rest)) = short.split_first() {
+            short = rest;
+            let (name, positive) = if flag == b'-' && word.starts_with(b"--") {
+                short = &[];
+                let candidates =
+                    if rest.starts_with(b"no-") || matches!(rest, b"n" | b"no") { negatable() } else { NAMES };
+                let key = rest.split(|&b| b == b'=').next().unwrap_or_default();
+                if rest.contains(&b'=') {
+                    let prefix = key.strip_prefix(b"no-").unwrap_or(key);
+                    if !candidates.iter().any(|name| name.starts_with(prefix)) {
+                        return Err(Error::refused_option("help", word));
+                    }
+                }
+                // Exact names win over longer completion options with the same prefix.
+                let resolved = if let Some(&name) = candidates.iter().find(|&&n| n == key) {
+                    (name, true)
+                } else if let Some(option) = crate::options::long_option(key, candidates)? {
+                    option
+                } else {
+                    return usage_error(b"help");
+                };
+                if rest.contains(&b'=') {
+                    return crate::options::no_value(resolved.0, resolved.1);
+                }
+                resolved
+            } else {
+                let name: &[u8] = match flag {
+                    b'h' => return help_usage(out, false),
+                    b'g' => b"guides",
+                    b'a' => b"all",
+                    b'c' => b"config",
+                    b'm' => b"man",
+                    b'w' => b"web",
+                    b'i' => b"info",
+                    b'v' => b"verbose",
+                    _ => {
+                        eprintln!("error: unknown switch `{}'", char::from(flag));
+                        return usage_error(b"help");
+                    }
+                };
+                (name, true)
+            };
+            match name {
+                b"man" | b"web" | b"info" => format = positive.then_some(name),
+                b"exclude-guides" => exclude = positive,
+                b"verbose" => verbose = positive,
+                b"aliases" | b"external-commands" => {
+                    modifiers = true;
+                    if name == b"aliases" {
+                        aliases = positive;
+                    }
+                }
+                _ => {
+                    let spelling = if flag == b'-' {
+                        format!("--{}", String::from_utf8_lossy(name))
+                    } else {
+                        format!("-{}", char::from(flag))
+                    };
+                    if let Some((previous, first)) = &category {
+                        if *previous != name {
+                            eprintln!("error: options '{spelling}' and '{first}' cannot be used together");
+                            return Ok(ExitStatus::Usage);
+                        }
+                    } else {
+                        category = Some((name, spelling));
+                    }
+                }
+            }
+        }
+    }
+    if modifiers && !matches!(category, Some((b"all", _))) {
+        eprintln!("fatal: the '--no-[external-commands|aliases]' options can only be used with '--all'\n");
+        return usage_error(b"help");
+    }
+    if let Some((kind, _)) = category {
+        let mode = String::from_utf8_lossy(kind);
+        if topic.is_some() {
+            eprintln!("fatal: the '--{mode}' option doesn't take any non-option arguments\n");
+            return usage_error(b"help");
+        }
+        if let Some(fmt) = format {
+            eprintln!("fatal: options '--{mode}' and '--{}' cannot be used together\n", String::from_utf8_lossy(fmt));
+            return usage_error(b"help");
+        }
         match kind {
-            b"-a" | b"--all" => {
+            b"all" => {
                 if verbose {
                     writeln!(out, "See 'git help <command>' to read about a specific subcommand")
                         .map_err(output_error)?;
@@ -268,21 +446,38 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                     }
                 }
             }
-            b"-g" | b"--guides" => {
-                writeln!(out, "The Git concept guides are:").map_err(output_error)?;
-                entries(out, GUIDES, 20)?;
-                write!(out, "\n{TRAILER}").map_err(output_error)?;
+            b"guides" | b"user-interfaces" | b"developer-interfaces" => {
+                let (heading, topics) = match kind {
+                    b"guides" => ("The Git concept guides are", GUIDES),
+                    b"user-interfaces" => ("User-facing repository, command and file interfaces", INTERFACES),
+                    _ => ("File formats, protocols and other developer interfaces", DEVELOPER),
+                };
+                writeln!(out, "{heading}:").map_err(output_error)?;
+                let width = topics.split_ascii_whitespace().map(str::len).max().unwrap_or_default() + 2;
+                entries(out, topics, width)?;
+                writeln!(out).map_err(output_error)?;
+                if kind == b"guides" {
+                    out.write_all(TRAILER.as_bytes()).map_err(output_error)?;
+                }
             }
-            b"--user-interfaces" => entries(out, INTERFACES, 20)?,
-            b"--developer-interfaces" => entries(out, DEVELOPER, 20)?,
-            b"-c" | b"--config" => {
+            b"config" => {
                 writeln!(out, "{CONFIG_KEYS}\n'git help config' for more information").map_err(output_error)?;
             }
-            b"--config-for-completion" => completions(out, false)?,
-            b"--config-sections-for-completion" => completions(out, true)?,
+            b"config-for-completion" => completions(out, false)?,
+            b"config-sections-for-completion" => completions(out, true)?,
+            b"aliases-for-completion" => {
+                for (name, value) in listing::aliases(config, base, |name, value| (name, value))? {
+                    for bytes in [name, b"\n", value, b"\0"] {
+                        out.write_all(bytes).map_err(output_error)?;
+                    }
+                }
+            }
             _ => return Err(Error::refused_option("help", kind)),
         }
         return Ok(ExitStatus::Success);
+    }
+    if extra {
+        return Ok(ExitStatus::Usage);
     }
     let Some(topic) = topic else { return overview(out) };
     let builtin = COMMANDS.iter().any(|(name, _)| *name == topic);
