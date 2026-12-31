@@ -6,6 +6,7 @@ mod bounds;
 mod parents;
 mod graph_edges;
 mod graph_admission;
+mod graph_ordinals;
 use vstd::prelude::*;
 use std::ops::Range;
 use bounds::{at, be, step, valid};

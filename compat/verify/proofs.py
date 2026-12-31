@@ -2202,6 +2202,9 @@ PROOFS = [
         ("header", GRAPH_PARENTS, "first == NONE && second != NONE", "first == NONE && second > NONE", "postcondition not satisfied"),
         ("invalid", GRAPH_PARENTS, "Some(parent) == start.checked_add(local)", "parent == local", "postcondition not satisfied"),
         ("advance", GRAPH_PARENTS, "position(second) as usize != cursor", "(position(second) as usize) < cursor", "postcondition not satisfied"),
+        ("slot", GRAPH_PARENTS, "if pos < NONE as usize", "if pos <= NONE as usize", "postcondition not satisfied"),
+        ("sorted", GRAPH_PARENTS, "(start + rank) as u32", "rank as u32", "postcondition not satisfied"),
+        ("translate", GRAPH_PARENTS, "None => Some(pos),", "None => Some(0),", "postcondition not satisfied"),
     ]),
     ("F157", "verus", "compat/verify/fori_graph_search.rs", set(), [
         ("bucket", GRAPH_SEARCH, "read(i - 1)? as usize", "read(i)? as usize", "postcondition not satisfied"),

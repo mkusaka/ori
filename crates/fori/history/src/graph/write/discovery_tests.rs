@@ -51,6 +51,33 @@ fn repeated_base_tips_do_not_consume_the_threshold_or_repeat_searches() -> Test 
 }
 
 #[test]
+fn sorted_parent_positions_preserve_base_and_repeated_discovery_slots() -> Test {
+    let mut graph = Graph::<Sha256>::parse(layer::<Sha256>(None, 101, 2)?).ok_or("base")?;
+    let mut plan = Plan { base: Some(&graph), start: 2, rows: Vec::new(), edges: Vec::new(), order: Vec::new() };
+    let mut slots = HashMap::new();
+    // Discovery indices [0, 1, 2] have sorted ranks [2, 0, 1]. Reversing
+    // the permutation would not be caught by a reverse-order fixture.
+    for n in [30, 10, 20] {
+        plan.intern(&mut slots, id(n))?;
+    }
+    for n in [102, 20, 10, 20, 101] {
+        let pos = plan.intern(&mut slots, id(n))?;
+        plan.edges.push(pos);
+    }
+    assert_eq!(plan.edges, [1, 4, 3, 4, 0]);
+    plan.rows[0].parents = 0..5;
+    plan.generations()?;
+    plan.sort_positions()?;
+    assert_eq!(plan.order, [1, 2, 0]);
+    assert!(plan.position(5).is_err());
+    let bytes = plan.encode(true, None)?.bytes;
+    graph.layers.push(super::Layer::parse(bytes, &graph.layers).ok_or("upper")?);
+    let entry = graph.find(id(30))?.ok_or("child")?;
+    assert_eq!(entry.parents().collect::<Vec<_>>(), [1, 3, 2, 3, 0]);
+    Ok(())
+}
+
+#[test]
 fn cached_positions_stay_global_and_local_to_one_discovery() -> Test {
     let mut graph = Graph::<Sha256>::parse(layer::<Sha256>(None, 101, 96)?).ok_or("base")?;
     let upper = layer(Some(&graph), 1, 96)?;

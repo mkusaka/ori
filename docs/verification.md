@@ -3962,6 +3962,33 @@ rows are preserved, not revalidated. The proof does not verify the enclosing
 `Plan::generations` implementation, partial state on error, allocation, I/O
 or the mapping from commit IDs to supplied edge positions.
 
+### F187–F189 — parent identity after sorting a split layer (F148 root)
+
+`fori_graph.rs` imports `history/src/graph/parents.rs` directly. The
+`graph_ordinals.rs` adapter follows new global positions from discovery
+through the inverse permutation used by the writer:
+
+* F187: `slot` admits exactly the sums below the absent-parent word
+  `0x70000000`, including rejection on machine overflow. `discover` derives
+  the final count bound and consecutive positions for a sequence of new
+  rows. Base hits do not participate in this sequence.
+* F188: given a permutation of discovery indices in output order, `assign`
+  writes the result of production `sorted` back to the indexed row. The
+  bound follows from discovery. Looking up that stored position in output
+  order recovers the original row, regardless of the permutation.
+* F189: `translate` passes earlier-layer positions through unchanged and
+  delegates only local positions to the row lookup. `check` proves exact
+  acceptance for a vector of positions, preservation of each endpoint in
+  order, and equality of output positions if and only if the inputs were
+  equal. An out-of-range local index is not a base hit.
+
+The base size must not exceed the absent-parent word. This checks position
+arithmetic and translation, not the native sort, object-ID interning,
+base search, enclosing writer loops or CDAT/EDGE byte emission. The adapter
+uses a position vector in place of the field in each production row.
+Controls admit the reserved word, omit the base from a sorted rank and
+redirect base parents to position zero.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

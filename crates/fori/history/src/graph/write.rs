@@ -175,7 +175,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
             }
             return Ok(pos);
         }
-        let pos = self.start.checked_add(self.rows.len()).filter(|&n| n < NONE as usize).ok_or_else(too_large)? as u32;
+        let pos = parents::slot(self.start, self.rows.len()).ok_or_else(too_large)?;
         vacant.insert(pos);
         self.rows.push(Row {
             id,
@@ -240,14 +240,18 @@ impl<'a, H: HashKind> Plan<'a, H> {
 
     fn collect(store: &ObjectStore<H>, tips: &[Id<H>], base: Option<&'a Graph<H>>) -> Result<Self> {
         let mut plan = Self::discover(store, tips, base, usize::MAX)?;
-        let start = plan.start;
         plan.generations()?;
-        plan.order.extend(0..plan.rows.len());
-        plan.order.sort_unstable_by_key(|&i| plan.rows.get(i).map(|row| row.id));
-        for (rank, &i) in plan.order.iter().enumerate() {
-            plan.rows.get_mut(i).ok_or_else(invalid)?.position = (start + rank) as u32;
-        }
+        plan.sort_positions()?;
         Ok(plan)
+    }
+
+    fn sort_positions(&mut self) -> Result<()> {
+        self.order.extend(0..self.rows.len());
+        self.order.sort_unstable_by_key(|&i| self.rows.get(i).map(|row| row.id));
+        for (rank, &i) in self.order.iter().enumerate() {
+            self.rows.get_mut(i).ok_or_else(invalid)?.position = parents::sorted(self.start, rank);
+        }
+        Ok(())
     }
 
     fn generations(&mut self) -> Result<()> {
@@ -315,10 +319,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
     }
 
     fn position(&self, pos: u32) -> Result<u32> {
-        match parents::local(self.start, pos as usize) {
-            Some(local) => self.rows.get(local).map(|r| r.position).ok_or_else(invalid),
-            None => Ok(pos),
-        }
+        parents::translate(self.start, pos, |i| self.rows.get(i).map(|r| r.position)).ok_or_else(invalid)
     }
 }
 

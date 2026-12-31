@@ -163,3 +163,36 @@ pub(super) fn before(end: usize, pos: usize) -> bool {
 pub(super) fn local(start: usize, pos: usize) -> Option<usize> {
     pos.checked_sub(start)
 }
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret is Some <==> start + count < 0x7000_0000,
+        ret is Some ==> ret->Some_0 == start + count,
+))]
+#[inline]
+pub(super) fn slot(start: usize, count: usize) -> Option<u32> {
+    let pos = start.checked_add(count)?;
+    if pos < NONE as usize { Some(pos as u32) } else { None }
+}
+
+// Discovery admitted the same number of positions before sorting.
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires start + rank < 0x7000_0000,
+    ensures ret == start + rank,
+))]
+#[inline]
+pub(super) fn sorted(start: usize, rank: usize) -> u32 {
+    (start + rank) as u32
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires pos >= start ==> lookup.requires((((pos - start) as usize),)),
+    ensures pos < start ==> ret == Some(pos),
+        pos >= start ==> lookup.ensures((((pos - start) as usize),), ret),
+))]
+#[inline]
+pub(super) fn translate(start: usize, pos: u32, lookup: impl FnOnce(usize) -> Option<u32>) -> Option<u32> {
+    match local(start, pos as usize) {
+        Some(i) => lookup(i),
+        None => Some(pos),
+    }
+}
