@@ -79,6 +79,8 @@ With both strict diagnostic flags, the reader also checks the Git control's five
 
 On revisions that record `group_push_exits`, add `--require-group-push` for the 15 remote group lease cases and 14 signing cases. Require 12 paired exits of 0 and 17 paired exits of 1 at their assigned cases, including both jobs when using `--against-self`. Exit 1 in `push.group-includes-mixed` still requires the unrelated creation on both receivers. The command comparison checks their actual inputs and tips.
 
+Use `--require-lease-exits` on revisions that record `lease_exits`. Check one command per `push.lease-series-*` and `push.lease-source-*` case in each requested archive, including both sides of `--against-self`. Eight destination cases require paired exits of 1. The other ten and all fourteen source cases require paired exits of 0. The separate `push-leases.txt` probes test native protection against later changes, not paired exit parity.
+
 On revisions that record `flush_exits`, add `--require-flush-exits` to check the 13 single-command scenarios selected by `^(push|send-pack)\.flush-`. Require eleven paired exits of 1, exit 0 for `push.flush-only` (unused parent) and exit 17 for `send-pack.flush-exit`. With `--against-self`, require the same evidence in the separate Git control. The [receiver logs](#check-receiver-shutdown) test pipe ownership and real updates independently.
 
 Add `--require-child-push` to verify the 18 recursive signing and 23 capability scenarios on revisions that record `child_push_exits`. With `--against-self`, both jobs must supply the receipts. Each scenario must complete one command with matching state and two clean fscks. The paired exit codes must match Git's expected outcome for that case:
@@ -453,6 +455,10 @@ If backup removal fails, the retained file must be the original manifest inode w
 
 From this directory, run `python3 -B retirement_results.py RUN_DIRECTORY ubuntu-24.04-arm` or select `macos-26` separately. Use native mixed-I/O archives from one tested revision. Check job ownership, the planned shards and archive digests first. Do not combine platforms, revisions or reruns to fill gaps. Git self-comparisons do not run the native peer races.
 
+Add `--require-migration-reservation` for runs with the post-switch reservation. In addition to the 32 retirement probes, require seven ordered peer checks and all 41 files or 48 reftable trials. The second `.git/config.lock` close (6 or 7) must follow the `.git/config` rename and precede old-store retirement, with separate ENOSPC and EIO passes. Check the unmatched retry totals (8 or 4). These receipts do not record individual retry statuses. Omit the flag for older traces.
+
+When crossing the exclusive lost-found publication change, use `io_delta.py BEFORE AFTER --require-plan PLATFORM --require-lost-found-transition`. Both `fsck` and `fsck-objects` must pass the seven trials per format on each side: write and close the private draft, then rename before the change or link after it. This does not waive lost rename receipts or turn a nonzero delta green. The normal trace does not inject cleanup unlink faults here; verify simultaneous collision and cleanup failure separately.
+
 The reviewer requires nine writer selections in each of the four formats. It checks commit redirects, preview and partial indexes, stash reservations before and after publication, both marks exports, merge and sequencer cleanup, ordinary and peer submodule removal, legacy remote migration and merge input compensation. Fault ordinals can change across builds. ENOSPC and EIO must target the same occurrence within a probe; the second marks export must target a later occurrence than the first. Clean hook and log comparisons cannot substitute for missing injections. Older logs without these probes cannot establish coverage.
 
 The result covers retirement only. An ordinary writer retry can still differ even with 36/36 selections verified. Check `io_delta.py`, durability, linked transactions and the workflow outcome separately.
@@ -725,6 +731,12 @@ one second, as seen in the cancelled matrices for runs 52749984632 and
 52761800335. There must be no runner, labels or steps. ARM review can still
 proceed. Mac coverage remains missing and the full handoff cannot
 pass. A conflicting Mac assignment or archive is not a valid substitute.
+
+Run 52869671843 also left an unexpanded Linux matrix. Both Linux groups use
+the same job name. Attribute it to the post-volume group only if the x64 volume
+job was cancelled, all initial ARM shards were assigned, and no deferred shard
+has an owner, manifest entry or local ZIP. Apply the same no-runner and timing
+checks. The deferred shards remain missing.
 
 The `mixed-io-*` volume check needs Linux x64. When Linux writers use ARM, the volume job builds its own x64 client alongside the native producers. When they use x64, the volume is listed first in the single-slot Linux matrix to avoid waiting behind all six writer shards. Matrix order is a scheduling preference, not proof of pickup. Check actual job starts.
 

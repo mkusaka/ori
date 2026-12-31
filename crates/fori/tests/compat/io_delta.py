@@ -1,13 +1,14 @@
 """Compare ordinary writer faults in two saved mixed-io runs, independent of sharding."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 import zlib
 
-from mixed_jobs import SYSTEMS, io_jobs
+from mixed_jobs import KINDS, SYSTEMS, io_jobs
 
 
 ARCHIVE = re.compile(r'writer-errors-(.+)-[0-9]+\.zip')
@@ -670,6 +671,22 @@ def load(directory, *, require_targets=False, require_plan=None, late=None, pair
     return selected, outcomes, other
 
 
+def lost_found_transition(before, after, platform):
+    """Check both fsck spellings without suppressing the lost rename receipts in the delta."""
+    for run, op in [(before, 'rename'), (after, 'link')]:
+        for kind in KINDS:
+            # writers.prepare creates this dangling blob, not a commit or a private draft.
+            oid = hashlib.new(kind.split('-')[0], b'blob 5\0lost\n').hexdigest()
+            root = '.git/lost-found/other/'
+            events = [['write', 1, root + 'tmp'], ['close', 1, root + 'tmp'], [op, 1, root + oid]]
+            for writer in ('fsck', 'fsck-objects'):
+                selected = platform, kind, writer
+                actual = [(key[2:], result) for key, result in run[1].items() if key[:3] == selected]
+                plan = planned_sites(writer, events, str({'write': 1, 'close': 1, op: 1}))
+                if selected not in run[0] or actual != [(key, 'passed') for key in plan]:
+                    raise ValueError(f'{platform} {kind} {writer}: expected seven passing {op} publication trials')
+
+
 def changes(before, after, *, details=False):
     previous, old, _ = before
     current, new, _ = after
@@ -710,7 +727,11 @@ def main():
     parser.add_argument('--require-gc-recovery', action='store_true', help='require separate GC controls in the AFTER plan')
     parser.add_argument('--require-driver-recovery', action='store_true', help='require full-disk driver controls in AFTER')
     parser.add_argument('--require-filter-recovery', action='store_true', help='require the paired backup schedule in AFTER')
+    parser.add_argument('--require-lost-found-transition', action='store_true',
+                        help='require fsck rename in BEFORE and exclusive link in AFTER for both spellings')
     args = parser.parse_args()
+    if args.require_lost_found_transition and not args.require_plan:
+        parser.error('--require-lost-found-transition needs --require-plan')
     if args.require_filter_recovery and not args.require_plan:
         parser.error('--require-filter-recovery needs --require-plan')
     if args.require_driver_recovery and not args.require_plan:
@@ -725,6 +746,13 @@ def main():
     after = load(args.after, require_targets=args.require_targets, require_plan=args.require_plan, late=late, pairs=pairs,
                  gc=gc, require_gc=args.require_gc_recovery, driver=driver, require_driver=args.require_driver_recovery,
                  require_filter=args.require_filter_recovery)
+    if args.require_lost_found_transition:
+        try:
+            lost_found_transition(before, after, args.require_plan)
+        except ValueError as exc:
+            after[2].append(('lost-found', args.require_plan, str(exc)))
+        else:
+            print(args.require_plan, 'fsck and fsck-objects: 56 rename-schedule and 56 link-schedule trials verified')
     for platform, kind in sorted(driver):
         print('after', platform, kind, 'driver output preserved at 3 full-disk sites; not equality')
     for platform, kind in sorted(gc):

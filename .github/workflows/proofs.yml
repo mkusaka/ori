@@ -31,6 +31,7 @@ on:
       - 'crates/fori/index/src/cache/decision.rs'
       - 'crates/fori/history/src/reach/paint.rs'
       - 'crates/fori/history/src/graph/bounds.rs'
+      - 'crates/fori/history/src/graph/dates.rs'
       - 'crates/fori/history/src/graph/parents.rs'
       - 'crates/fori/history/src/graph/search.rs'
       - 'crates/fori/diff/src/text/merge/region.rs'

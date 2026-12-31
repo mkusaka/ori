@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from zipfile import ZipFile
 
-from io_assignments import MAC_MATRIX, assignments, zip_evidence
+from io_assignments import LINUX_MATRIX, MAC_MATRIX, assignments, zip_evidence
 from io_platform import RETIREMENTS, audit, schedule
 from replay_io import receipts
 from test_durability_results import sample
@@ -177,6 +177,38 @@ class Platform(unittest.TestCase):
         self.jobs['duplicate'] = dict(job, id=901)
         with self.assertRaisesRegex(ValueError, 'matrix cancellation'):
             self.report()
+
+    def test_post_volume_cancellation_keeps_only_the_first_arm_matrix(self):
+        self.build(ARM)
+        placeholder = dict(self.cancelled_matrix(), id=901, name=LINUX_MATRIX)
+        self.jobs[LINUX_MATRIX] = placeholder
+        volume = 'writer errors ubuntu-24.04 volume'
+        self.jobs[volume] = dict(placeholder, name=volume, id=902)
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            self.report()
+        for n in (2, 4, 5):
+            del self.jobs[f'writer errors {ARM} {n}']
+        with self.assertRaisesRegex(ValueError, 'archive evidence'):
+            self.report()
+        self.artifacts = [a for a in self.artifacts if a['name'][-1] in '013']
+        with self.assertRaisesRegex(ValueError, 'archive evidence'):
+            self.report()
+        for n in (2, 4, 5):
+            (self.root / f'writer-errors-{ARM}-{n}.zip').unlink()
+        status, text = self.report()
+        self.assertEqual(status, 1)
+        self.assertIn('job=901 post-volume matrix cancelled before assignment', text)
+        self.assertIn('archives=3/6 successful-handoffs=3/6', text)
+        for change in (dict(steps=[{'name': 'Set up job'}]), dict(runner_id=False), dict(conclusion='failure')):
+            self.jobs[LINUX_MATRIX] = placeholder | change
+            with self.assertRaisesRegex(ValueError, 'matrix cancellation'):
+                self.report()
+        self.jobs[LINUX_MATRIX] = placeholder
+        for name in (volume, f'writer errors {ARM} 3'):
+            job = self.jobs.pop(name)
+            with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                self.report()
+            self.jobs[name] = job
 
     def test_cancelled_matrix_cannot_coexist_with_mac_evidence(self):
         self.build(ARM)

@@ -38,7 +38,7 @@ For [durability traces](tests/compat/README.md#review-durability-traces), run `p
 
 For [linked reftable updates](tests/compat/README.md#review-linked-reftable-updates), run `python3 -B crates/fori/tests/compat/linked_results.py RUN_DIRECTORY ubuntu-24.04-arm` and repeat for `macos-26`. Check both publication orders and both hashes before counting any repair.
 
-For native mixed-I/O runs, check [retirement receipts](tests/compat/README.md#review-retirement-probes) per platform. Run `python3 -B crates/fori/tests/compat/retirement_results.py RUN_DIRECTORY ubuntu-24.04-arm` and repeat with `macos-26`. Keep missing probes separate from failed ordinary retries.
+For native mixed-I/O runs, check [retirement receipts](tests/compat/README.md#review-retirement-probes) per platform. Run `python3 -B crates/fori/tests/compat/retirement_results.py RUN_DIRECTORY ubuntu-24.04-arm` and repeat with `macos-26`. Keep missing probes separate from failed ordinary retries. For runs containing `868d9299`, add `--require-migration-reservation` to verify the close after the config rename. When comparing runs across `d587146b`, also use `io_delta.py BEFORE AFTER --require-plan PLATFORM --require-lost-found-transition`. Inspect the lost rename rows even if both exclusive-link schedules pass.
 
 For upkeep recovery, run `python3 -B crates/fori/tests/compat/recovery_results.py RUN_DIRECTORY FULL_COMMIT` with the [saved jobs and logs](tests/compat/README.md#review-upkeep-recovery). Check the separate late GC and expiry steps even when all twenty command comparisons pass.
 

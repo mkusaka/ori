@@ -1,12 +1,14 @@
 """Offline controls for retirement receipts; no writer or repository is needed."""
+from collections import Counter
 from contextlib import redirect_stdout
+import json
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from zipfile import ZipFile
 
-from retirement_results import audit, check, review, CLEAN, MARKS, RECEIPT
+from retirement_results import audit, check, migration_trace, review, CLEAN, MARKS, RECEIPT
 
 
 FILES = 'sha256-files'
@@ -56,7 +58,73 @@ def log(writer, rows, kind=FILES):
             f'I/O writers 1 planned {len(rows)} passed {len(rows)} failures 0']
 
 
+def migration_log(kind, events):
+    lines = []
+    for case in ('remotes', 'branches'):
+        labels = [f'{case} {change}' for change in 'edit remove replace unrelated held saved collision redirect'.split()]
+        labels += faults(case, 'close', 2, '.git/config.lock') + faults(case, 'rename', 2, '.migrated-#')
+        labels += faults(case, 'unlink', 1, f'.git/{case}/.migrated-#') + faults(case, 'unlink', 2, '.git/config.lock')
+        lines.extend(RECEIPT + 'refs-migrate ' + label for label in labels)
+    lines.extend('verified migration peer ' + name for name in ('config', 'replace', 'draft', 'member', 'foreign',
+                                                              'adopt', 'cleanup'))
+    counts = Counter(event[0] for event in events)
+    lines.append(f'refs-migrate {kind} baseline {dict(counts)}')
+    lines.append('site targets refs-migrate ' + json.dumps(events, separators=(',', ':')))
+    trials = counts['write'] + 2 * len(events)
+    lines.append(f'site trials refs-migrate {trials}')
+    for event in events:
+        if event[0] == 'write':
+            lines.append(f'verified site refs-migrate full disk {(*event, 28)}')
+    for event in events:
+        for mode, error in [('ENOSPC', 28), ('EIO', 5)]:
+            lines.append(f'verified site refs-migrate {mode} {(*event, error)}')
+    lines.append("refs-migrate retry counts {'unmatched': %d}" % (8 if kind.endswith('-files') else 4))
+    lines.append(f'I/O writers 1 planned {39 + trials} passed {39 + trials} failures 0')
+    return lines
+
+
 class Retirement(unittest.TestCase):
+    def test_migration_requires_reservation_between_switch_and_first_retirement(self):
+        for kind, close, switch, leaf in [(FILES, 6, 4, 'HEAD'), (TABLE, 7, 7, 'reftable')]:
+            events = list(migration_trace(kind))
+            i = events.index(['close', close, '.git/config.lock'])
+            self.assertEqual(events[i-1], ['rename', switch, '.git/config'])
+            self.assertEqual(events[i+1], ['rename', switch+1, '.git/ref_migration.#/' + leaf])
+            good = migration_log(kind, events)
+            self.assertEqual(review(good, kind, require_migration=True), {'refs-migrate': 32})
+            # Regenerate the baselines, targets, individual passes and totals together.
+            for changed in [events[:i] + events[i+1:], events[:i-1] + events[i-1:i+1][::-1] + events[i+1:],
+                            events[:i] + events[i:i+2][::-1] + events[i+2:],
+                            events[:i] + [['close', close, '.git/HEAD.lock']] + events[i+1:]]:
+                lines = migration_log(kind, changed)
+                self.assertEqual(review(lines, kind), {'refs-migrate': 32})
+                self.assertIn('migration reservation', review(lines, kind, require_migration=True)['refs-migrate'])
+            for i, line in enumerate(good):
+                if line.startswith('verified migration peer '):
+                    bad = good[:i] + [good[32 if i != 32 else 33]] + good[i+1:]
+                    self.assertIn('migration reservation', review(bad, kind, require_migration=True)['refs-migrate'])
+            passed = 80 if kind == FILES else 87
+            failed = good[:-1] + ["FAIL migration peer cleanup RuntimeError('retry')",
+                                  f'I/O writers 1 planned {passed + 1} passed {passed} failures 1']
+            for bad in (failed, good[:-2] + good[-1:], good[:-2] + [good[-2].replace('unmatched', 'verified'), good[-1]],
+                        good[:-3] + good[-3:-1][::-1] + good[-1:]):
+                self.assertIn('migration reservation', review(bad, kind, require_migration=True)['refs-migrate'])
+
+    def test_failed_reservation_does_not_discard_an_independent_retirement(self):
+        lines = migration_log(FILES, list(migration_trace(FILES)))
+        i = lines.index("verified site refs-migrate EIO ('close', 6, '.git/config.lock', 5)")
+        lines[i] = lines[i].replace('verified site', 'FAIL') + " RuntimeError('retry')"
+        lines[-1:] = log('module-rm-embedded', gitfile('module-rm-embedded'))[:-2]
+        lines.extend(["module-rm-embedded sha256-files baseline {'close': 1}",
+                      'site targets module-rm-embedded [["close",1,"sub/.git"]]',
+                      'site trials module-rm-embedded 2',
+                      "verified site module-rm-embedded ENOSPC ('close', 1, 'sub/.git', 28)",
+                      "verified site module-rm-embedded EIO ('close', 1, 'sub/.git', 5)",
+                      'I/O writers 2 planned 86 passed 85 failures 1'])
+        result = review(lines, FILES, require_migration=True)
+        self.assertIn('migration reservation', result['refs-migrate'])
+        self.assertEqual(result['module-rm-embedded'], 4)
+
     def test_redirects_cannot_be_replaced_by_duplicate_markers(self):
         for kind, tables, count in [(FILES, False, 87), (TABLE, True, 78)]:
             rows = commit(tables)

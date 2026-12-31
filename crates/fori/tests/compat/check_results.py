@@ -175,6 +175,17 @@ def paired_exit(by_name, name, field, status):
         raise ValueError(f'{name}: expected paired exit {status}, got {exits}')
 
 
+def lease_exits(rows):
+    by_name = {row['scenario']: row for row in rows}
+    for suite, status, cases in (
+            ('series', 0, 'unrelated restored packed explicit force plus dry custom urls-dry urls-delivered'),
+            ('series', 1, 'stale stale-mixed stale-delete revoke custom-stale custom-revoke urls urls-atomic'),
+            ('source', 0, 'force plus exact restored packed excluded pattern prune matching delete revision head tag dry')):
+        for case in cases.split():
+            paired_exit(by_name, f'push.lease-{suite}-{case}', 'lease_exits', status)
+    print('Later leases: 18 destination and 14 source cases, 24 paired exits 0, 8 paired exits 1')
+
+
 def group_push(rows):
     by_name = {row['scenario']: row for row in rows}
     # A mixed lease rejection can still create the unrelated ref. The scenario checks both tips.
@@ -240,11 +251,14 @@ def compare_self(native, control, kind, *, require_usage):
 
 
 def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False,
-          against_self=False, require_child_push=False, require_flush_exits=False, require_group_push=False):
+          against_self=False, require_child_push=False, require_flush_exits=False, require_group_push=False,
+          require_lease_exits=False):
     if against_self and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('Git control comparison needs a Linux native comparison')
     if require_folded and kind:
         raise ValueError('folded coverage requires an overlap job')
+    if require_lease_exits and not kind:
+        raise ValueError('lease exits require a comparison job')
     if require_group_push and not kind:
         raise ValueError('group push exits require a comparison job')
     if require_flush_exits and not kind:
@@ -266,7 +280,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
                 reports[target] = review_job(directory, jobs, manifest, target, panel, require_hg=require_hg,
                                              require_usage=require_usage, require_folded=require_folded,
                                              require_child_push=require_child_push, require_flush_exits=require_flush_exits,
-                                             require_group_push=require_group_push)
+                                             require_group_push=require_group_push, require_lease_exits=require_lease_exits)
             except REVIEW_ERRORS as exc:
                 if kind != 'all':
                     raise
@@ -283,7 +297,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
 
 
 def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False,
-               require_child_push=False, require_flush_exits=False, require_group_push=False):
+               require_child_push=False, require_flush_exits=False, require_group_push=False, require_lease_exits=False):
     name, owner, phases = assignment(platform, kind)
     job, artifact = evidence(jobs, manifest, name, owner, phases)
     rows = None
@@ -310,6 +324,8 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                 flush_exits(rows)
             if require_group_push:
                 group_push(rows)
+            if require_lease_exits:
+                lease_exits(rows)
         else:
             overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux', require_folded=require_folded)
             damage_results.audit(stream)
@@ -330,6 +346,8 @@ if __name__ == '__main__':
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
     parser.add_argument('--require-child-push', action='store_true',
                         help='verify paired exit statuses for recursive signing and capability checks')
+    parser.add_argument('--require-lease-exits', action='store_true',
+                        help='verify paired exits for lease changes across destinations and custom receivers')
     parser.add_argument('--require-group-push', action='store_true',
                         help='verify paired exits for remote group lease and signing policy')
     parser.add_argument('--require-flush-exits', action='store_true',
@@ -341,6 +359,6 @@ if __name__ == '__main__':
         audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
               require_folded=args.require_folded, against_self=args.against_self,
               require_child_push=args.require_child_push, require_flush_exits=args.require_flush_exits,
-              require_group_push=args.require_group_push)
+              require_group_push=args.require_group_push, require_lease_exits=args.require_lease_exits)
     except REVIEW_ERRORS as exc:
         parser.error(str(exc))

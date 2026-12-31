@@ -1,11 +1,12 @@
 """Audit native retirement probes separately from ordinary mixed-io retries."""
 import argparse
+import json
 from collections import defaultdict
 from pathlib import Path
 import re
 from zipfile import BadZipFile
 
-from io_delta import logs, read_log
+from io_delta import logs, planned_sites, read_log
 
 
 KINDS = ('sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable')
@@ -144,11 +145,53 @@ def check(writer, kind, rows):
         raise ValueError('extra retirement receipt')
 
 
-def review(lines, kind, *, platform=None):
+def migration_trace(kind):
+    stage = '.git/ref_migration.#/'
+    if kind.endswith('-files'):
+        drafts = ['HEAD', 'refs/heads', 'reftable/0x000000000001-0x000000000005-#.ref', 'reftable/tables.list']
+        install, retire = ['reftable'], ['HEAD', 'logs', 'refs']
+    else:
+        drafts = ['HEAD', 'logs/HEAD', 'logs/refs/heads/keep-tip', 'logs/refs/heads/main', 'packed-refs']
+        install, retire = ['HEAD', 'logs', 'packed-refs', 'refs'], ['reftable']
+    paths = ['.git/config.lock', *(stage + name for name in drafts)]
+    for i, path in enumerate(paths, 1):
+        yield ['write', i, path]
+        yield ['close', i, path]
+    targets = [stage + 'refs'] * 2 + ['.git/' + name for name in [*install, 'config']]
+    for i, path in enumerate(targets, 1):
+        yield ['rename', i, path]
+    # The second reservation closes after the format switch and before retiring the old store.
+    yield ['close', len(paths) + 1, '.git/config.lock']
+    for i, name in enumerate(retire, len(targets) + 1):
+        yield ['rename', i, stage + name]
+
+
+def migration_evidence(kind):
+    for peer in 'config replace draft member foreign adopt cleanup'.split():
+        yield 'verified migration peer ' + peer
+    events = list(migration_trace(kind))
+    yield 'site targets refs-migrate ' + json.dumps(events, separators=(',', ':'))
+    files = kind.endswith('-files')
+    counts = {'write': 5, 'close': 6, 'rename': 7} if files else {'write': 6, 'close': 7, 'rename': 8}
+    for writer, mode, site in planned_sites('refs-migrate', events, str(counts)):
+        yield f'verified site {writer} {mode} {site}'
+    yield f"refs-migrate retry counts {{'unmatched': {8 if files else 4}}}"
+
+
+def review(lines, kind, *, platform=None, require_migration=False):
     receipts = defaultdict(list)
+    migration = migration_evidence(kind)
+    seen = migration_error = False
 
     def collect():
+        nonlocal seen, migration_error
         for line in lines:
+            if require_migration and line.startswith(('verified migration peer ', 'FAIL migration peer ',
+                                                      'site targets refs-migrate ',
+                                                      'verified site refs-migrate ', 'refs-migrate retry counts ')):
+                seen = True
+                if line != next(migration, None):
+                    migration_error = True
             if line.startswith(RECEIPT):
                 writer, label = line[len(RECEIPT):].split(' ', 1)
                 if label.startswith('verified '):
@@ -167,6 +210,8 @@ def review(lines, kind, *, platform=None):
             yield line
 
     baselines, _, failures = read_log(collect(), kind, platform=platform)
+    if seen and 'refs-migrate' not in baselines:
+        raise ValueError('migration evidence without baseline')
     failed = set()
     for row in failures:
         if row.startswith('merge-driver retirement '):
@@ -179,6 +224,9 @@ def review(lines, kind, *, platform=None):
     results = {}
     for writer in sorted(selected):
         count = sum(not row.startswith((CLEAN, MARKS, PENDING)) for row in receipts[writer])
+        if writer == 'refs-migrate' and require_migration and (migration_error or next(migration, None)):
+            results[writer] = f'{count} receipts; incomplete migration reservation or peer checks'
+            continue
         if writer in failed:
             results[writer] = f'{count} receipts; failed retirement trial or baseline'
             continue
@@ -191,7 +239,7 @@ def review(lines, kind, *, platform=None):
     return results
 
 
-def audit(directory, platform):
+def audit(directory, platform, *, require_migration=False):
     seen = set()
     verified = 0
     valid = True
@@ -199,7 +247,7 @@ def audit(directory, platform):
         if system != platform:
             continue
         try:
-            results = review(lines, kind, platform=platform)
+            results = review(lines, kind, platform=platform, require_migration=require_migration)
         except ValueError as exc:
             print(name, kind, 'invalid:', exc)
             valid = False
@@ -212,12 +260,15 @@ def audit(directory, platform):
             print(name, kind, writer, count)
             if isinstance(count, int):
                 verified += 1
+                if require_migration and writer == 'refs-migrate':
+                    print(kind, 'migration reservation close ENOSPC and EIO, seven peer checks verified')
     for kind in KINDS:
         missing = [w for w in WRITERS if (kind, w) not in seen]
         if missing:
             print(kind, 'missing:', *missing)
     total = len(KINDS) * len(WRITERS)
-    print(f'{platform}: {verified}/{total} retirement selections verified; ordinary retries not assessed')
+    scope = 'other ordinary retries not assessed' if require_migration else 'ordinary retries not assessed'
+    print(f'{platform}: {verified}/{total} retirement selections verified; {scope}')
     return valid and verified == total
 
 
@@ -225,8 +276,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('platform', choices=('ubuntu-24.04-arm', 'ubuntu-24.04', 'macos-26'))
+    parser.add_argument('--require-migration-reservation', action='store_true',
+                        help='check the post-switch config reservation and all migration trials')
     args = parser.parse_args()
     try:
-        raise SystemExit(not audit(args.directory, args.platform))
+        raise SystemExit(not audit(args.directory, args.platform, require_migration=args.require_migration_reservation))
     except (BadZipFile, OSError, ValueError) as error:
         parser.error(str(error))

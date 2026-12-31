@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 
-from mixed_jobs import io_jobs
+from mixed_jobs import ARM_AFTER_VOLUME, io_jobs
 
 
 VOLUME_CHECKS = (
@@ -26,7 +26,9 @@ def snapshot(directory, key):
     return rows
 
 
-MAC_MATRIX = 'writer errors ${{ matrix.os }} ${{ matrix.shard }} and ${{ matrix.peer.shard }}'
+LINUX_MATRIX = 'writer errors ${{ matrix.os }} ${{ matrix.shard }}'
+MAC_MATRIX = LINUX_MATRIX + ' and ${{ matrix.peer.shard }}'
+DEFERRED = {f'writer-errors-ubuntu-24.04-arm-{n}' for n in ARM_AFTER_VOLUME}
 
 
 def cancellation_times(job):
@@ -43,19 +45,19 @@ def cancellation_times(job):
 
 def owners(jobs):
     result = {}
-    cancelled = None
+    cancelled = {}
     for job in jobs:
         if job['conclusion'] == 'skipped' or not job['name'].startswith('writer errors '):
             continue
-        # Cancelling the Mac build can leave one unexpanded matrix instead
-        # of twelve consumers. It owns no shard, even with synthetic times.
-        if job['name'] == MAC_MATRIX:
-            if (cancelled is not None or not job['id'] or job['status'] != 'completed'
+        # A cancellation can leave both the Mac and post-volume matrices unexpanded.
+        if job['name'] in (MAC_MATRIX, LINUX_MATRIX):
+            if (job['name'] in cancelled or not job['id'] or job['status'] != 'completed'
                     or job['conclusion'] != 'cancelled'
-                    or job['runner_id'] not in (None, 0) or job.get('runner_name') or job['labels'] != []
+                    or not (job['runner_id'] is None or type(job['runner_id']) is int and job['runner_id'] == 0)
+                    or job.get('runner_name') or job['labels'] != []
                     or job['steps'] != [] or not cancellation_times(job)):
-                raise ValueError('unexpected Mac matrix cancellation')
-            cancelled = job['id']
+                raise ValueError('unexpected matrix cancellation')
+            cancelled[job['name']] = job['id']
             continue
         match = re.fullmatch(r'writer errors (\S+) (volume|\d+)(?: and (\d+))?', job['name'])
         if not match or (match[3] and match[1] != 'macos-26'):
@@ -87,10 +89,19 @@ def owners(jobs):
             if name in result:
                 raise ValueError(f'duplicate owner for {name}')
             result[name] = job, phases[name] if named else None
-    if cancelled is not None:
+    if LINUX_MATRIX in cancelled:
+        # Both ARM matrices share a name. Only attribute the placeholder when the
+        # first matrix expanded and cancellation of volume blocked the second.
+        volume = result.get('writer-errors-ubuntu-24.04-volume')
+        early = {f'writer-errors-ubuntu-24.04-arm-{n}' for n in range(6)} - DEFERRED
+        if (not volume or volume[0]['conclusion'] != 'cancelled' or not early <= result.keys()
+                or DEFERRED.intersection(result)):
+            raise ValueError('ambiguous post-volume matrix cancellation')
+        print(f'job={cancelled[LINUX_MATRIX]} post-volume matrix cancelled before assignment; no deferred owners')
+    if MAC_MATRIX in cancelled:
         if any(name.startswith('writer-errors-macos-26-') for name in result):
             raise ValueError('cancelled Mac matrix also has assigned shards')
-        print(f'job={cancelled} macos-26 matrix cancelled before assignment; no Mac owners')
+        print(f'job={cancelled[MAC_MATRIX]} macos-26 matrix cancelled before assignment; no Mac owners')
     return result
 
 
@@ -129,6 +140,9 @@ def archives(directory, run, head, jobs):
     if (any(job['name'] == MAC_MATRIX and job['conclusion'] == 'cancelled' for job in jobs)
             and any(name.startswith('writer-errors-macos-26-') for name in artifacts.keys() | files.keys())):
         raise ValueError('cancelled Mac matrix also has archive evidence')
+    if (any(job['name'] == LINUX_MATRIX and job['conclusion'] == 'cancelled' for job in jobs)
+            and DEFERRED.intersection(artifacts.keys() | files.keys())):
+        raise ValueError('cancelled post-volume matrix also has archive evidence')
     return artifacts, files
 
 

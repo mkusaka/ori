@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from io_delta import changes, load, main, read_log, writer_plan
+from io_delta import changes, load, lost_found_transition, main, read_log, writer_plan
 from mixed_jobs import KINDS, SYSTEMS
 from test_durability_results import sample as durability_sample
 from writers import IO_WRITERS
@@ -613,6 +613,36 @@ class PublishedRetries(unittest.TestCase):
 
 
 class Delta(unittest.TestCase):
+    def test_lost_found_transition_requires_every_alias_and_path_without_hiding_losses(self):
+        def evidence(publication):
+            selected, rows = set(), {}
+            for kind in KINDS:
+                oid = ('a50bcb6003fee24cd0dcb7d7da23c9150cd95457' if kind.startswith('sha1-') else
+                       'f87841315e53790a6b3b94a39f0233e40fa52c9569019830419a6566667a88c6')
+                for writer in ('fsck', 'fsck-objects'):
+                    prefix = SYSTEMS[0], kind, writer
+                    selected.add(prefix)
+                    for op, leaf in [('write', 'tmp'), ('close', 'tmp'), (publication, oid)]:
+                        modes = [('full disk', 28)] if op == 'write' else []
+                        for mode, error in modes + [('ENOSPC', 28), ('EIO', 5)]:
+                            site = op, 1, '.git/lost-found/other/' + leaf, error
+                            rows[(*prefix, mode, repr(site))] = 'passed'
+            return selected, rows, []
+
+        before, after = evidence('rename'), evidence('link')
+        lost_found_transition(before, after, SYSTEMS[0])
+        self.assertEqual([label for label, *_ in changes(before, after)], ['lost receipt'] * 16)
+        for a, b, system in [(before, before, SYSTEMS[0]), (after, after, SYSTEMS[0]), (before, after, SYSTEMS[1])]:
+            with self.assertRaisesRegex(ValueError, 'publication trials'):
+                lost_found_transition(a, b, system)
+        for run in (before, after):
+            for key in list(run[1]):
+                with patch.dict(run[1], {key: 'failed'}), self.assertRaisesRegex(ValueError, key[2]):
+                    lost_found_transition(before, after, SYSTEMS[0])
+            extra = (*key[:4], key[4].replace('other', 'commit'))
+            with patch.dict(run[1], {extra: 'passed'}), self.assertRaisesRegex(ValueError, key[2]):
+                lost_found_transition(before, after, SYSTEMS[0])
+
     def compare(self, lines, platform='ubuntu-24.04-arm'):
         with TemporaryDirectory() as tmp:
             old, new = Path(tmp)/'old', Path(tmp)/'new'
