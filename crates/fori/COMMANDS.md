@@ -69,6 +69,16 @@ Path checkout and restore pin the source ref and tree-ish for process filters
 when resolving the source, before reading a path list. The initial request
 and any delayed retry use the same metadata.
 
+Ordinary path checkout and restore with saved local files or only new outputs
+recheck conversion settings under the index lock and after writing. A changed
+filter command, required flag or conversion rule can stop publication without
+running a new helper. This cannot undo effects of helpers already run.
+When replacing `.gitattributes` is the first conversion in its directory,
+the incoming rule file supplies that layer. A preceding conversion or racy
+content check can instead have loaded the previous rules. After removing or
+replacing such a previously loaded layer, fori cannot recheck attributes
+beneath it, but still checks the selected drivers' configuration.
+
 Before publishing an ordinary path checkout or restore with saved local files
 or only new outputs, fori rechecks the installed file stats and link counts
 and checks that removed paths have not reappeared. For a worktree-only

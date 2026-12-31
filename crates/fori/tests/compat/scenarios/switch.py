@@ -5712,6 +5712,47 @@ def fallback_rules(r):
         yield step('read-tree', '--reset', '-u', 'HEAD')
 
 
+def path_attribute_change(r, command, layer):
+    prefix = 'dir/' if layer in ('nested', 'outside', 'prior') else ''
+    attrs, name = prefix + '.gitattributes', prefix + 'item'
+    r.write(name, b'original\n')
+    r.write('sibling', b'other\n')
+    source = b'item text eol=lf\n' if layer in ('root', 'nested') else b'item filter=view\n'
+    if layer != 'remove':
+        r.write(attrs, source)
+    first = '!' if layer == 'outside' else prefix + '!first'
+    earlier = layer in ('prior', 'outside', 'aged', 'racy')
+    if earlier:
+        stamp = 2000000000 if layer == 'racy' else 1577880000
+        os.utime(r.write(first, b'first\n'), (stamp,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    r.setup('config', 'filter.view.smudge', 'echo view >>.git/calls; sed s/^/view:/')
+    if layer in ('prior', 'outside'):
+        r.write(first, b'pending first\n')
+    r.write(attrs, b'item text eol=crlf\n')
+    if layer == 'remove':
+        r.setup('add', attrs)
+    r.write(name, b'pending\n')
+    r.write('sibling', b'pending sibling\n')
+    with ExitStack() as held:
+        paths = [attrs, name, 'sibling'] + ([first] if earlier else [])
+        for path in paths:
+            held.enter_context((r.root/path).open('rb'))
+        yield step(*command.split(), '--', *paths)
+    assert (r.root/attrs).exists() == (layer != 'remove')
+    if layer != 'remove':
+        assert (r.root/attrs).read_bytes() == source
+    calls = r.root/'.git/calls'
+    if layer in ('driver', 'outside', 'aged'):
+        assert calls.read_bytes() == b'view\n' and (r.root/name).read_bytes() == b'view:original\n'
+    else:
+        expected = b'original\n' if layer in ('root', 'nested') else b'original\r\n'
+        assert not calls.exists() and (r.root/name).read_bytes() == expected
+    assert (r.root/'sibling').read_bytes() == b'other\n'
+    yield step('ls-files', '--stage', '-z')
+
+
 def path_output_shapes(r, command, shape):
     r.write('one', b'one\n')
     r.write('two', b'two\n')
@@ -10472,6 +10513,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
             for kind, command in [('index', 'checkout'), ('source', 'checkout HEAD'), ('quiet', 'checkout -q HEAD'),
                                   ('paths', 'checkout HEAD --'), ('work', 'restore --'), ('both', 'restore -SWs HEAD --')]
             for driver in ('smudge', 'delay')},
+         **{f'{command.split()[0]}.path-attributes-{layer}': partial(path_attribute_change, command=command, layer=layer)
+            for command in ('checkout --no-overlay HEAD', 'restore -SW')
+            for layer in ('root', 'nested', 'remove', 'driver', 'prior', 'outside', 'aged', 'racy')},
          **{f'{command.split()[0]}.output-shape-{shape}': partial(path_output_shapes, command=command, shape=shape)
             for command in ('checkout --no-overlay HEAD', 'restore -SW')
             for shape in ('module', 'file', 'directory', 'link')},

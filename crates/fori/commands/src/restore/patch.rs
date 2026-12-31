@@ -47,17 +47,9 @@ fn verify_drivers<H: HashKind>(
 ) -> Result<()> {
     let names = choices.iter().filter_map(|choice| choice.recipe.1.as_deref());
     let mut inactive = choices.iter().filter(|c| c.recipe.1.is_none()).peekable();
-    let fresh = crate::sparse_checkout::current_repo(ctx)?;
-    let old = &ctx.repo.policies()?.conversion;
-    let new = &fresh.policies()?.conversion;
     let changed = || Error::invalid("filter settings changed during patch selection");
-    if old.auto != new.auto
-        || old.input != new.input
-        || old.crlf != new.crlf
-        || ctx.repo.config.raw("core.attributesfile") != fresh.config.raw("core.attributesfile")
-    {
-        return Err(changed());
-    }
+    let fresh = super::checked_conversion(ctx, names, changed)?;
+    let new = &fresh.policies()?.conversion;
     // A missing driver has no recipe. A peer may install one and change the attribute together.
     if inactive.peek().is_some() {
         let mut cleaner = fori_work::Cleaner::with_blobs(
@@ -72,13 +64,6 @@ fn verify_drivers<H: HashKind>(
             {
                 return Err(changed());
             }
-        }
-    }
-    for name in names {
-        let a = old.driver(name).ok_or_else(changed)?;
-        let b = new.driver(name).ok_or_else(changed)?;
-        if a.required != b.required || a.clean != b.clean || a.smudge != b.smudge || a.process != b.process {
-            return Err(changed());
         }
     }
     Ok(())

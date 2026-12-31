@@ -864,9 +864,13 @@ impl<H: HashKind> Prepared<H> {
         }
     }
 
+    pub(super) fn store<'a>(&'a self, original: &'a ObjectStore<H>) -> &'a ObjectStore<H> {
+        self.refreshed.as_ref().unwrap_or(original)
+    }
+
     // Validate fallible built-in conversions before removing any tracked preimage.
     pub(super) fn check_blobs(&self, objects: &ObjectStore<H>, plan: &Plan<'_, H>) -> Result<()> {
-        let mut reader = self.refreshed.as_ref().unwrap_or(objects).reader();
+        let mut reader = self.store(objects).reader();
         let mut data = Vec::new();
         let mut scratch = Vec::new();
         for ((_, item), (recipe, _)) in plan.files.iter().zip(&self.recipes) {
@@ -1052,12 +1056,23 @@ pub(super) fn prepare_paths<H: HashKind>(
     plan: &Plan<'_, H>,
     worktree_attributes: bool,
 ) -> Result<Prepared<H>> {
+    let rules = if worktree_attributes { Rules::Indexed } else { Rules::Snapshot };
+    prepare_planned(ctx, store, base, source, plan, rules)
+}
+
+pub(super) fn prepare_planned<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    base: &Snapshot<H>,
+    source: Option<Id<H>>,
+    plan: &Plan<'_, H>,
+    rules: Rules<'_, H>,
+) -> Result<Prepared<H>> {
     // The writer removes old paths before reading its first page. Resolve the
     // entire batch here, including blobs needed to select checkout attributes.
     let refreshed = promised(ctx, store, || {
         Ok(plan.files.iter().filter(|(_, item)| item.mode != 0o160000).map(|(_, item)| item.id).collect())
     })?;
-    let rules = if worktree_attributes { Rules::Indexed } else { Rules::Snapshot };
     let mut prepared = prepare_with_attributes(ctx, refreshed.as_ref().unwrap_or(store), base, source, plan, rules)?;
     prepared.refreshed = refreshed;
     Ok(prepared)
@@ -1078,10 +1093,11 @@ pub(super) fn prepare_resolved<H: HashKind>(
     prepare_with_attributes(ctx, store, base, source, plan, rules)
 }
 
-pub(super) enum Rules<'a> {
+pub(super) enum Rules<'a, H: HashKind> {
     Snapshot,
     Worktree,
     Indexed,
+    Paths(&'a std::collections::HashMap<Vec<u8>, Id<H>>, &'a mut Vec<&'static str>),
     Prefix(&'a mut fori_repo::Attributes),
 }
 
@@ -1091,11 +1107,16 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
     base: &Snapshot<H>,
     source: Option<Id<H>>,
     plan: &Plan<'_, H>,
-    mut rules: Rules<'_>,
+    mut rules: Rules<'_, H>,
 ) -> Result<Prepared<H>> {
-    let mut local = matches!(rules, Rules::Worktree | Rules::Indexed)
-        .then(|| fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, blobs(store, "expected attribute blob")))
-        .transpose()?;
+    let read_rules = blobs(store, "expected attribute blob");
+    let mut local = match rules {
+        Rules::Paths(incoming, _) => {
+            Some(fori_work::Cleaner::for_path_checkout(&ctx.repo, &base.index, read_rules, incoming)?)
+        }
+        Rules::Worktree | Rules::Indexed => Some(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, read_rules)?),
+        _ => None,
+    };
     let mut reader = store.reader();
     let config = &ctx.repo.policies()?.conversion;
     let replacements = crate::ranges::replacements(ctx)?;
@@ -1120,6 +1141,11 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
             let resolved = match (&mut rules, &mut local, &mut attrs) {
                 (Rules::Prefix(attrs), _, _) => attrs.query(path.as_bytes(), false),
                 (Rules::Indexed, Some(cleaner), _) => cleaner.indexed_attributes(path.as_bytes())?,
+                (Rules::Paths(_, endings), Some(cleaner), _) => {
+                    let attrs = cleaner.indexed_attributes(path.as_bytes())?;
+                    endings.push(fori_work::eol_attr(&attrs));
+                    attrs
+                }
                 (_, Some(cleaner), _) => cleaner.checkout_attributes(path.as_bytes())?,
                 (_, _, Some(attrs)) => attrs.query(path.as_bytes(), false)?,
                 _ => return Err(Error::invalid("missing attribute source")),
@@ -1140,7 +1166,7 @@ pub(super) fn materialize<H: HashKind>(
     tree: &Worktree,
     plan: &Plan<'_, H>,
 ) -> Result<Vec<StatData>> {
-    let (stats, status, _) = materialize_paths(ctx, store, prepared, tree, plan, None)?;
+    let (stats, status, _) = materialize_paths(ctx, store, &prepared, tree, plan, None)?;
     if status != ExitStatus::Success {
         return Err(Error::invalid("filter did not return all delayed blobs"));
     }
@@ -1210,20 +1236,21 @@ pub(super) fn write_bodies<H: HashKind>(
 pub(super) fn materialize_paths<H: HashKind>(
     ctx: &Context<'_>,
     store: &fori_odb::ObjectStore<H>,
-    prepared: Prepared<H>,
+    prepared: &Prepared<H>,
     tree: &Worktree,
     plan: &Plan<'_, H>,
     mut session: Option<&mut fori_work::SmudgeFilters>,
 ) -> Result<(Vec<StatData>, ExitStatus, usize)> {
     let mut failed = 0usize;
-    let Prepared { source, recipes, reference, delay, refreshed, filtered, outputs } = prepared;
+    let Prepared { source, recipes, reference, delay, filtered, outputs, .. } = prepared;
+    let delay = *delay;
     if let Some(bodies) = filtered {
-        return Ok((write_bodies(tree, plan, &bodies)?, ExitStatus::Success, plan.files.len()));
+        return Ok((write_bodies(tree, plan, bodies)?, ExitStatus::Success, plan.files.len()));
     }
-    let store = refreshed.as_ref().unwrap_or(store);
+    let store = prepared.store(store);
     // The writer has not returned to its caller to publish an index yet.
     let failed_write = |stats: &[StatData]| {
-        for (i, (((path, item), (recipe, driver)), &stat)) in plan.files.iter().zip(&recipes).zip(stats).enumerate() {
+        for (i, (((path, item), (recipe, driver)), &stat)) in plan.files.iter().zip(recipes).zip(stats).enumerate() {
             if let Some(data) = outputs.as_ref().and_then(|batch| batch.get(i)?.get()) {
                 discard_filtered(tree, path.as_bytes(), stat, data);
             } else {

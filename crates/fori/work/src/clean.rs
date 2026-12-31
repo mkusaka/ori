@@ -14,6 +14,7 @@ use rustix::{
     io::Errno,
 };
 use std::{
+    collections::HashMap,
     fs::File,
     io::{Read, Write},
 };
@@ -35,6 +36,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     conversion: &'a fori_repo::Conversion,
     writing: bool,
     index_first: bool,
+    incoming: Option<&'a HashMap<Vec<u8>, Id<H>>>,
     rule_lookup: Option<Box<RuleLookup<'a, H>>>,
     missing_layers: usize,
     symlinks: Vec<std::path::PathBuf>,
@@ -62,7 +64,17 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     }
 
     pub fn with_blobs(repo: &'a Repository, index: &'a Index<H>, blobs: F) -> Result<Self> {
-        Self::open(repo, index, blobs, false, None)
+        Self::open(repo, index, blobs, false, None, None)
+    }
+    /// A path checkout unlinks each file before its first conversion query. If that
+    /// query loads a layer while replacing its rule file, it sees the incoming blob.
+    pub fn for_path_checkout(
+        repo: &'a Repository,
+        index: &'a Index<H>,
+        blobs: F,
+        incoming: &'a HashMap<Vec<u8>, Id<H>>,
+    ) -> Result<Self> {
+        Self::open(repo, index, blobs, false, None, Some(incoming))
     }
     /// Worktree-first queries can fall back to sparse trees and unmerged stage two.
     pub fn for_query(
@@ -75,7 +87,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             return Self::with_blobs(repo, index, blobs);
         }
         let lookup = Box::new(RuleLookup { source: crate::snapshot::Source::index(index, true), read });
-        Self::open(repo, index, blobs, false, Some(lookup))
+        Self::open(repo, index, blobs, false, Some(lookup), None)
     }
     /// Freeze the parent rules for additions under an empty prefix. Unpack-trees
     /// consults the index first, even below a missing worktree directory.
@@ -85,7 +97,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         blobs: F,
         prefix: RepoPath<'_>,
     ) -> Result<Attributes> {
-        let mut this = Self::open(repo, index, blobs, true, None)?;
+        let mut this = Self::open(repo, index, blobs, true, None, None)?;
         this.indexed_parents(prefix.as_bytes())?;
         Ok(this.attrs)
     }
@@ -95,6 +107,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         blobs: F,
         index_first: bool,
         rule_lookup: Option<Box<RuleLookup<'a, H>>>,
+        incoming: Option<&'a HashMap<Vec<u8>, Id<H>>>,
     ) -> Result<Self> {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
         let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
@@ -106,6 +119,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             conversion: &repo.policies()?.conversion,
             writing: false,
             index_first,
+            incoming,
             rule_lookup,
             missing_layers: 0,
             symlinks: Vec::new(),
@@ -128,7 +142,9 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         Ok(())
     }
     fn read_index_rules(&mut self, base: &[u8], data: &mut Vec<u8>) -> Result<bool> {
-        let blob = if let Some(lookup) = &mut self.rule_lookup {
+        let blob = if let Some(id) = self.incoming.and_then(|rules| rules.get(base)) {
+            Some(*id)
+        } else if let Some(lookup) = &mut self.rule_lookup {
             let blob = lookup.source.lookup(base, data, &mut lookup.read)?;
             data.clear();
             blob
@@ -149,7 +165,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         Ok(true)
     }
     fn load(&mut self, fd: &OwnedFd, base: &[u8]) -> Result<()> {
-        if self.index_first && self.load_index(base)? {
+        if (self.index_first || self.incoming.is_some_and(|rules| rules.contains_key(base))) && self.load_index(base)? {
             return Ok(());
         }
         let mut data = Vec::new();

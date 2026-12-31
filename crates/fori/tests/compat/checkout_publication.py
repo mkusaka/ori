@@ -481,6 +481,86 @@ def check_early_stop(r, status, hit):
     check(not hit.exists() and b"path 'one' changed before checkout publication" in r.gated_stderr, r.gated_stderr)
 
 
+def path_conversion_peers(base, trace, table):
+    from scenarios.switch import DELAY_DRIVER
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    (seed.root/'extra').write_bytes(b'staged\n')
+    seed.git('add extra')
+    for name in ('one', 'two', 'extra'):
+        (seed.root/name).write_bytes(b'unsaved ' + name.encode() + b'\n')
+    (seed.dot/'delay.py').write_bytes(DELAY_DRIVER)
+    seed.git(['config', 'filter.test.process', 'python3 .git/delay.py'])
+    seed.git('config filter.test.required true')
+    seed.git(['config', 'filter.other.smudge', 'echo unexpected >.git/called; cat'])
+    seed.git('config core.autocrlf false')
+    for late in (False, True):
+        for case in ('required', 'process', 'auto', 'global', 'driver', 'disabled', 'lf', 'crlf', 'ident',
+                     'encoding', 'combined', 'work', 'plain', 'missing', 'same', 'unrelated', 'override', 'inactive'):
+            r = Repo(base/str(late)/case, FORI, trace, table, seed=seed)
+            one, two, extra = (r.root/name for name in ('one', 'two', 'extra'))
+            rules = r.dot/'info/attributes'
+            attrs = b'' if case == 'plain' else b'two filter=test\n'
+            if case in ('disabled', 'inactive'):
+                attrs += b'one filter=absent\n'
+            rules.write_bytes(attrs)
+            if case == 'missing':
+                one.unlink()
+            cmd = 'restore -s HEAD -- extra one two' if case == 'work' else 'checkout --no-overlay HEAD extra one two'
+            if case == 'override':
+                cmd = '-c core.autocrlf=false ' + cmd
+            originals = {p: (p.stat(), p.read_bytes()) for p in (one, two, extra) if p.exists()}
+            index = (r.dot/'index').read_bytes()
+            protocol = r.root/'protocol'
+            settings = {'required': ('filter.test.required', 'false'),
+                        'process': ('filter.test.process', 'echo unexpected >.git/called; exit 1'),
+                        'auto': ('core.autocrlf', 'true'), 'override': ('core.autocrlf', 'true'),
+                        'global': ('core.attributesfile', '.git/new-rules'),
+                        'disabled': ('filter.absent.smudge', 'echo unexpected >.git/called; cat'),
+                        'same': ('filter.test.required', 'yes'), 'unrelated': ('filter.unused.required', 'true')}
+            changes = {'driver': b'filter=other', 'lf': b'text eol=lf', 'crlf': b'text eol=crlf',
+                       'encoding': b'working-tree-encoding=UTF-16LE', 'ident': b'ident',
+                       'combined': b'filter=new', 'inactive': b'filter=another'}
+
+            def change():
+                if late:
+                    check(one.read_bytes() == b'one\n' and not two.exists(), case)
+                else:
+                    check(all(os.path.samestat(p.stat(), old) for p, (old, _) in originals.items()), case)
+                if case in settings:
+                    r.git(['config', *settings[case]])
+                else:
+                    if case == 'combined':
+                        r.git(['config', 'filter.new.smudge', 'echo unexpected >.git/called; cat'])
+                    rules.write_bytes(attrs + b'one ' + changes.get(case, b'text eol=crlf') + b'\n')
+
+            ok = case in ('same', 'unrelated', 'override', 'inactive')
+            status = r.overlap(cmd, 'create two' if late else 'after-create index.lock', 'rev-parse HEAD',
+                               pause_candidate=True, held=['index.lock'], receipt=change, success=(ok, True))
+            check(status == (0 if ok else 128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+            check(not (r.dot/'called').exists() and not list(r.dot.glob('.fori-stage-*')), case)
+            if case != 'plain' and (late or ok):
+                check(protocol.read_bytes().count(b'pathname=two\n') == 2, case)
+            else:
+                check(not protocol.exists(), case)
+            if case in settings:
+                key, value = settings[case]
+                check(r.git(['config', key]) == value.encode(), case)
+            else:
+                check(rules.read_bytes() == attrs + b'one ' + changes.get(case, b'text eol=crlf') + b'\n', case)
+            if ok:
+                check(one.read_bytes() == b'one\n' and two.read_bytes() == b'two\n' and not extra.exists(), case)
+                check(b'Updated 2 paths' in r.gated_stderr and not r.git('ls-files extra'), case)
+            else:
+                check(b'changed during path checkout' in r.gated_stderr and b'Updated ' not in r.gated_stderr,
+                      (case, r.gated_stderr))
+                check(index == (r.dot/'index').read_bytes() and one.exists() == (case != 'missing'), case)
+                for path, (old, data) in originals.items():
+                    check(os.path.samestat(old, path.stat()) and path.read_bytes() == data, (case, path))
+            writers.check_locks(r)
+            r.git('fsck --strict')
+            print('path conversion peer', table, late, case, 'PASS')
+
+
 def path_output_peers(base, trace, table):
     from scenarios.switch import DELAY_DRIVER
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -4331,6 +4411,7 @@ if __name__ == '__main__':
             patch_mode_stats(root/f'mode-stats-{table}', trace, table)
             for delayed in (False, True):
                 streamed_filter_inputs(root/f'streamed-{table}-{delayed}', trace, table, delayed)
+            path_conversion_peers(root/f'conversion-peers-{table}', trace, table)
             path_output_peers(root/f'output-peers-{table}', trace, table)
             structural_resolution_inputs(root/f'structural-resolution-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)

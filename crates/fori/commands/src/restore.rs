@@ -663,6 +663,116 @@ fn select<'a, H: HashKind>(
     Ok((!failed).then_some(paths))
 }
 
+fn checked_conversion<'a>(
+    ctx: &Context<'_>,
+    names: impl Iterator<Item = &'a [u8]>,
+    changed: fn() -> Error,
+) -> Result<fori_repo::Repository> {
+    let fresh = crate::sparse_checkout::current_repo(ctx)?;
+    let old = &ctx.repo.policies()?.conversion;
+    let new = &fresh.policies()?.conversion;
+    if old.auto != new.auto
+        || old.input != new.input
+        || old.crlf != new.crlf
+        || ctx.repo.config.raw("core.attributesfile") != fresh.config.raw("core.attributesfile")
+    {
+        return Err(changed());
+    }
+    for name in names {
+        let a = old.driver(name).ok_or_else(changed)?;
+        let b = new.driver(name).ok_or_else(changed)?;
+        if a.required != b.required || a.clean != b.clean || a.smudge != b.smudge || a.process != b.process {
+            return Err(changed());
+        }
+    }
+    Ok(fresh)
+}
+
+struct PathRules<H: HashKind> {
+    incoming: std::collections::HashMap<Vec<u8>, Id<H>>,
+    endings: Vec<&'static str>,
+}
+
+fn path_rules<H: HashKind>(plan: &Plan<'_, H>, queried: &[Vec<u8>]) -> PathRules<H> {
+    let mut incoming = std::collections::HashMap::new();
+    let mut previous: Option<&[u8]> = None;
+    for (path, item) in &plan.files {
+        if item.mode & 0o170000 != 0o100000 {
+            continue;
+        }
+        let name = path.as_bytes();
+        // An earlier conversion or racy comparison in this directory already loaded its rules.
+        if let Some(prefix) = name.strip_suffix(b".gitattributes")
+            && (prefix.is_empty() || prefix.ends_with(b"/"))
+            && !previous.is_some_and(|p| p.starts_with(prefix))
+        {
+            let first = queried.partition_point(|p| p.as_slice() < prefix);
+            if !queried.get(first).is_some_and(|p| p.starts_with(prefix) && p.as_slice() <= name) {
+                incoming.insert(prefix.strip_suffix(b"/").unwrap_or(prefix).to_vec(), item.id);
+            }
+        }
+        previous = Some(name);
+    }
+    PathRules { incoming, endings: Vec::new() }
+}
+
+fn check_path_rules<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    base: &crate::stage::Snapshot<H>,
+    plan: &Plan<'_, H>,
+    prepared: &checkout_index::Prepared<H>,
+    rules: &PathRules<H>,
+    installed: bool,
+) -> Result<()> {
+    let recipes = prepared.recipes();
+    let fresh = checked_conversion(ctx, recipes.iter().filter_map(|r| r.1.as_deref()), || {
+        Error::invalid("filter settings changed during path checkout")
+    })?;
+    let config = &fresh.policies()?.conversion;
+    let mut cleaner = fori_work::Cleaner::for_path_checkout(
+        &fresh,
+        &base.index,
+        checkout_index::blobs(prepared.store(objects), "expected attribute blob"),
+        &rules.incoming,
+    )?;
+    // A removed or already consulted layer cannot be reconstructed from the new worktree.
+    let mut edited = std::collections::HashSet::new();
+    if installed {
+        for (path, change) in &plan.edits {
+            if matches!(change, Change::Replace(_))
+                && let Some(dir) = path.as_bytes().strip_suffix(b".gitattributes")
+                && (dir.is_empty() || dir.ends_with(b"/"))
+                && !rules.incoming.contains_key(dir.strip_suffix(b"/").unwrap_or(dir))
+            {
+                edited.insert(dir);
+            }
+        }
+    }
+    let mut endings = rules.endings.iter();
+    for ((path, item), recipe) in plan.files.iter().zip(recipes) {
+        if item.mode & 0o170000 != 0o100000 {
+            continue;
+        }
+        let eol = endings.next().ok_or_else(|| Error::invalid("missing checkout attributes"))?;
+        let name = path.as_bytes();
+        if !edited.is_empty()
+            && (edited.contains(b"".as_slice())
+                || name
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &b)| b == b'/' && name.get(..=i).is_some_and(|dir| edited.contains(dir))))
+        {
+            continue;
+        }
+        let attrs = cleaner.indexed_attributes(name)?;
+        if fori_work::eol_attr(&attrs) != *eol || checkout_index::recipe(&attrs, config)? != *recipe {
+            return Err(Error::invalid("attributes changed during path checkout"));
+        }
+    }
+    Ok(())
+}
+
 // A later filter or index write may have given a peer time to replace an earlier output.
 fn output_check<H: HashKind>(
     plan: &Plan<'_, H>,
@@ -879,6 +989,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let mut filters = fori_work::SmudgeFilters::default();
     let mut observed_files = Vec::new();
     let mut retained = Vec::new();
+    let mut queried = Vec::new();
     let mut missing = Vec::new();
     if let Some(tree) = &tree {
         let mut cursor = base.index.cursor();
@@ -911,6 +1022,11 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 };
                 if smudged && reader.would_convert(e.path)? {
                     return Ok(Disk::Modified);
+                }
+                if e.mode & 0o170000 == 0o100000
+                    && e.path.split(|&b| b == b'/').any(|part| part <= b".gitattributes".as_slice())
+                {
+                    queried.push(e.path.to_vec());
                 }
                 filtered |= reader.read(e.path, &file, &mut data)?.filter_ran;
                 if hash_object::<H>(ObjectKind::Blob, &data)? != e.id {
@@ -1075,8 +1191,17 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     };
     let mut cleanup = None;
     let mut check = None;
+    let mut rules_check = Ok(());
     let (lock, stats, status, updated) = if let Some(tree) = &mut tree {
-        let mut prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
+        let local = nested.is_none() && !opts.reverse_stash && can_save_inputs(&plan);
+        let guarded = local || nested.is_none() && !opts.reverse_stash && plan.removals.is_empty();
+        let mut inputs = path_rules(&plan, &queried);
+        let rules = if guarded {
+            checkout_index::Rules::Paths(&inputs.incoming, &mut inputs.endings)
+        } else {
+            checkout_index::Rules::Indexed
+        };
+        let mut prepared = checkout_index::prepare_planned(ctx, &objects, base, root, &plan, rules)?;
         if let Some(source) = path_source {
             prepared.source = Some(source.treeish);
             prepared.reference = source.reference;
@@ -1106,11 +1231,12 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 .and_then(|()| err.write_all(b"': Directory not empty\n"))
                 .map_err(crate::output_error)?;
         }
-        let local = nested.is_none() && !opts.reverse_stash && can_save_inputs(&plan);
+        if !inputs.endings.is_empty() {
+            check_path_rules(ctx, &objects, base, &plan, &prepared, &inputs, false)?;
+        }
         if local {
             save_inputs(ctx, tree, &plan)?;
         }
-        let guarded = local || nested.is_none() && !opts.reverse_stash && plan.removals.is_empty();
         if guarded {
             prepared.remember_outputs();
         }
@@ -1118,7 +1244,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             cleanup = Some(prepared.cleanup_paths(base, &plan, false, None, guarded));
         }
         let (stats, status, updated) =
-            checkout_index::materialize_paths(ctx, &objects, prepared, tree, &plan, Some(&mut filters)).inspect_err(
+            checkout_index::materialize_paths(ctx, &objects, &prepared, tree, &plan, Some(&mut filters)).inspect_err(
                 |_| {
                     tree.restore_unopened();
                     if let Err(error) = tree.release_inputs(false) {
@@ -1127,6 +1253,10 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 },
             )?;
         if status == ExitStatus::Success {
+            if !inputs.endings.is_empty() {
+                // Route late failures through the same original-index proof as publication errors.
+                rules_check = check_path_rules(ctx, &objects, base, &plan, &prepared, &inputs, true);
+            }
             if guarded {
                 check = Some(output_check(&plan, &retained));
             }
@@ -1165,6 +1295,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let publish = opts.staged || root.is_none();
     let union = opts.overlay && !directories.is_empty();
     let edits = (|| {
+        rules_check?;
         if !publish {
             return Ok(());
         }
