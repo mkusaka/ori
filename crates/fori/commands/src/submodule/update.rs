@@ -528,8 +528,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         return Err(Error::unsupported("multiple submodule strategy transitions"));
     }
     let references = &plan.opts.references;
-    let multiple = plan.changes.len() > 1;
-    let incoming = plan.descendants.values().filter_map(|tree| tree.incoming.as_ref());
+    let multiple = plan.changes.len() > 1 || plan.descendants.values().any(|tree| !tree.populated.is_empty());
+    let incoming = plan.descendants.values().flat_map(|tree| tree.incoming.values());
     initial.check_references(ctx, &plan.opts, incoming.flat_map(|group| &group.clones))?;
     let groups = batch::prepare(ctx, plan.changes, &mut plan.descendants, &plan.opts)?;
     // An unchanged ancestor can own several moves, but not later siblings.
@@ -539,7 +539,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             scopes[i].push(scope);
         }
     }
-    for incoming in plan.descendants.values_mut().filter_map(|tree| tree.incoming.as_mut()) {
+    for incoming in plan.descendants.values_mut().flat_map(|tree| tree.incoming.values_mut()) {
         for child in &mut incoming.clones {
             child.stage_clone(
                 ctx,
@@ -554,8 +554,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     initial.stage(ctx, &plan.opts)?;
     // A later parent's registration must be viable before the first checkout.
     for (&i, tree) in &plan.descendants {
-        if let Some(incoming) = &tree.incoming {
-            let change = &groups[i][0];
+        for (&position, incoming) in &tree.incoming {
+            let change = &groups[i][position];
             change.checkout.check(&change.repo, &ctx.overrides, change.head)?;
             incoming.before_checkout(&change.repo, multiple)?;
         }
@@ -576,6 +576,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 active.pop();
             }
             let branch = branches.remove(&position);
+            let registration = incoming.remove(&position);
             let report_parents = || -> Result<()> {
                 for scope in active.iter().rev().chain(scopes[i].iter().copied()) {
                     recurse_failure(&scope.display)?;
@@ -585,7 +586,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             let Move { repo, dir, head, checkout, target, display } = change;
             let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
             child.optional_locks = ctx.optional_locks;
-            let verify_parents = || {
+            let verify_parents = || -> Result<()> {
                 parent.check(&ctx.repo)?;
                 for scope in scopes[i].iter().copied().chain(&active) {
                     scope.ancestor.check(&ctx.overrides)?;
@@ -597,7 +598,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 if let Some(branch) = &branch {
                     recursive::check_manifest(repo, branch.manifest)?;
                 }
-                if let Some(group) = &incoming {
+                if let Some(group) = &registration {
                     group.before_checkout(repo, multiple)?;
                 }
                 checkout.check(repo, &ctx.overrides, head)
@@ -667,45 +668,36 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 }
                 continue;
             }
-            if let Some(parent) = &branch
-                && !plan.opts.force
-                && head == Some(target)
-            {
-                // A stationary intermediate contributes its original guards,
-                // without detaching its branch or firing checkout hooks.
-                let ancestor =
-                    recursive::Ancestor { repo: child.repo, checkout, head: target, manifest: parent.manifest };
-                active.push(recursive::Scope { range: position..parent.end, display, ancestor });
-                continue;
-            }
-            // Keep the exact gitlink pin and recheck the plan under the child's index lock.
-            let hex = target.hex();
-            let detached = if plan.opts.force {
-                switch::Reconnected::Detached(hex.as_bytes())
-            } else {
-                switch::Reconnected::Staged(hex.as_bytes())
-            };
-            let status = switch::checkout_reconnected(&mut child, detached, &verify)?;
-            if status != ExitStatus::Success {
-                checkout_failure(target, &display)?;
-                report_parents()?;
-                return Ok(status);
-            }
-            if !plan.opts.quiet {
-                child
-                    .out
-                    .write_all(b"Submodule path '")
-                    .and_then(|()| child.out.write_all(&display))
-                    .and_then(|()| writeln!(child.out, "': checked out '{target}'"))
-                    .map_err(output_error)?;
+            // Stationary intermediates still recurse, without detaching or running checkout hooks.
+            let moving = plan.opts.force || head != Some(target) || (branch.is_none() && registration.is_none());
+            if moving {
+                let hex = target.hex();
+                let detached = if plan.opts.force {
+                    switch::Reconnected::Detached(hex.as_bytes())
+                } else {
+                    switch::Reconnected::Staged(hex.as_bytes())
+                };
+                let status = switch::checkout_reconnected(&mut child, detached, &verify)?;
+                if status != ExitStatus::Success {
+                    checkout_failure(target, &display)?;
+                    report_parents()?;
+                    return Ok(status);
+                }
+                if !plan.opts.quiet {
+                    child
+                        .out
+                        .write_all(b"Submodule path '")
+                        .and_then(|()| child.out.write_all(&display))
+                        .and_then(|()| writeln!(child.out, "': checked out '{target}'"))
+                        .map_err(output_error)?;
+                }
             }
             if let Some(recursive::Branch { end, pins, manifest }) = branch {
-                let checkout = checkout.detached(&child, target, &pins)?;
+                let checkout = if moving { checkout.detached(&child, target, &pins)? } else { checkout };
                 let ancestor = recursive::Ancestor { repo: child.repo, checkout, head: target, manifest };
                 active.push(recursive::Scope { range: position..end, display, ancestor });
-                continue;
-            }
-            if let Some(group) = incoming.take() {
+            } else if let Some(group) = registration {
+                let checkout = if moving { checkout.detached(&child, target, &[])? } else { checkout };
                 Fresh::descendants(
                     group.after_checkout(&child.repo, multiple)?,
                     &mut child,
@@ -713,7 +705,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                     &top,
                     (plan.opts.clone, references),
                     (target, plan.opts.init),
-                    &verify_parents,
+                    &|repo| {
+                        verify_parents()?;
+                        checkout.check_identity(repo, Some(target))
+                    },
                 )?;
             }
         }

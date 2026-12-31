@@ -9211,6 +9211,86 @@ def module_cached_remote(r, mode, force=False):
         r.setup(*args, 'fsck', '--strict')
 
 
+def module_incoming_chain(r, mode):
+    r.setup('commit', '--allow-empty', '-qm', 'before')
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../layer')
+    layer = ('-C', '../layer')
+    paths = ['deep/part']
+    if mode in ('twins', 'staged', 'mixed'):
+        paths.append('second')
+    for path in paths:
+        r.setup(*layer, *permit, 'submodule', 'add', '-q', '--name', path.split('/')[-1], '../repo', path)
+    r.setup(*layer, *permit, 'submodule', 'add', '-q', '../child', 'sibling')
+    r.setup(*layer, 'commit', '-qm', 'layer')
+    source = '../layer'
+    if mode == 'deep':
+        source = '../bridge'
+        r.setup('init', '-q', source)
+        r.setup('-C', source, *permit, 'submodule', 'add', '-q', '../layer', 'link')
+        r.setup('-C', source, 'commit', '-qm', 'bridge')
+    outer = ('-C', '../outer')
+    r.setup('init', '-q', '../outer')
+    r.setup(*outer, *permit, 'submodule', 'add', '-q', source, 'first')
+    r.setup(*outer, 'commit', '-qm', 'outer')
+    first = (*outer, '-C', 'first')
+    r.setup(*first, *permit, 'submodule', 'update', '-q', '--init')
+    r.setup(*first, 'commit', '--allow-empty', '-qm', 'move')
+    worktree = 'first'
+    modules = '../outer/.git/modules/first/modules/'
+    if mode == 'deep':
+        worktree += '/link'
+        modules += 'link/modules/'
+        r.setup(*outer, '-C', worktree, 'switch', '-qc', 'bridge')
+        r.setup(*outer, '-C', worktree, *permit, 'submodule', 'update', '-q', '--init')
+    layer = (*outer, '-C', worktree)
+    r.setup(*layer, '-C', 'sibling', 'checkout', '-q', 'HEAD^')
+    stable = mode in ('stable', 'mixed', 'known')
+    for path in paths:
+        parent = (*layer, '-C', path)
+        if r.env['GIT_DEFAULT_REF_FORMAT'] == 'reftable':
+            # Clone URLs can compress on opposite sides of the default compaction boundary.
+            r.setup(*parent, 'config', 'reftable.geometricFactor', '4')
+        if stable and path == paths[0]:
+            r.setup(*parent, 'switch', '-qc', 'keep')
+        else:
+            r.setup(*parent, 'checkout', '-q', 'HEAD^')
+        if mode == 'known':
+            r.setup(*parent, 'submodule', 'init', '-q')
+        admin = modules + path.split('/')[-1]
+        if r.env['GIT_DEFAULT_REF_FORMAT'] == 'reftable':
+            assert len((r.root/admin/'reftable/tables.list').read_bytes().splitlines()) == 1
+        hook = r.write(admin + '/hooks/post-checkout', b'#!/bin/sh\necho moved >>receipt\n')
+        hook.chmod(0o755)
+    args = ('submodule', 'update', '--init', '--recursive')
+    if mode == 'helper':
+        args = ('submodule--helper', 'update', '--init', '--recursive', '--super-prefix=outer//')
+    if mode == 'staged':
+        args += ('--single-branch',)
+    if mode == 'known':
+        args = ('submodule', 'update', '--recursive')
+    yield step(*outer, *permit, *args)
+    assert r.setup(*first, 'rev-parse', 'HEAD') == r.setup(*outer, 'rev-parse', ':first')
+    if mode == 'deep':
+        assert r.setup(*layer, 'symbolic-ref', 'HEAD').strip() == b'refs/heads/bridge'
+    assert r.setup(*layer, '-C', 'sibling', 'rev-parse', 'HEAD') == r.setup(*layer, 'rev-parse', ':sibling')
+    for path in paths:
+        parent = (*layer, '-C', path)
+        assert r.setup(*parent, 'rev-parse', 'HEAD') == r.setup(*layer, 'rev-parse', ':' + path)
+        assert r.setup(*parent, '-C', 'sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+        root = r.base/'outer'/worktree/path
+        assert (root/'sub/a').read_bytes() == b'two'
+        if stable and path == paths[0]:
+            assert r.setup(*parent, 'symbolic-ref', 'HEAD').strip() == b'refs/heads/keep'
+            assert not (root/'receipt').exists()
+        else:
+            assert (root/'receipt').read_bytes() == b'moved\n'
+        r.setup(*parent, 'fsck', '--strict')
+        r.setup(*parent, '-C', 'sub', 'fsck', '--strict')
+    yield step(*outer, *permit, *args)
+
+
 def module_recursive_chain(r, blocked=None, helper=False, stable=False):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -10603,6 +10683,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
             for mode in ('pinned', 'remote', 'moving', 'stable', 'siblings', 'helper')},
          **{'submodule.cached-remote-' + mode: lambda r, m=mode: module_cached_remote(r, m)
             for mode in ('default', 'manifest', 'override', 'inherit', 'helper', 'blocked')},
+         **{'submodule.incoming-chain-' + mode: lambda r, m=mode: module_incoming_chain(r, m)
+            for mode in ('moving', 'stable', 'twins', 'mixed', 'staged', 'helper', 'deep', 'known')},
          'submodule.recursive-chain': module_recursive_chain,
          'submodule.recursive-chain-parent': lambda r: module_recursive_chain(r, 1),
          'submodule.recursive-chain-stable': lambda r: module_recursive_chain(r, stable=True),

@@ -2645,6 +2645,106 @@ def recursive_group_peer(base, trace, table, seed, moving, case):
         r.git('-C ' + path + ' fsck --strict')
 
 
+def incoming_chain_peer(base, trace, table, seed, stable, case):
+    r = Repo(base/str(stable)/case, FORI, trace, table, seed=seed)
+    command = '-c protocol.file.allow=always submodule update --recursive --init'
+    parent = r.root/'first/part'
+    leaf = parent/'deep/sub'
+    admin = r.dot/'modules/first/modules/part'
+    target = r.git('-C first rev-parse :part')
+    if stable:
+        r.git('-C first/part switch -qc keep')
+    else:
+        r.git('-C first/part switch -q --detach HEAD^')
+    before = r.git('-C first rev-parse HEAD')
+    sibling = r.git('-C first/sibling rev-parse HEAD')
+    lock = admin/'config.lock'
+
+    def state():
+        files = (r.dot/'index', r.dot/'modules/first/index', r.root/'first/.gitmodules', admin/'index',
+                 admin/'config', parent/'.git', parent/'.gitmodules', admin/'modules/sub/index', leaf/'one')
+        return (r.git('-C first/part rev-parse HEAD'),
+                [(p.stat().st_ino, p.read_bytes()) if p.is_file() else None for p in files])
+
+    if case == 'preflight':
+        lock.write_bytes(b'held')
+        saved = state()
+        result = r.run(command, exe=FORI)
+        check(result.returncode == 128 and saved == state() and r.git('-C first rev-parse HEAD') == before
+              and lock.read_bytes() == b'held', (stable, case, result.stderr))
+        lock.unlink()
+    else:
+        phase, change = case.split('-')
+        held = {'early': 'modules/first/index.lock', 'register': 'modules/first/modules/part/config.lock',
+                'child': 'modules/first/modules/part/modules/sub/index.lock',
+                'later': 'modules/first/modules/sibling/index.lock'}[phase]
+        saved = []
+
+        def edit():
+            if change == 'pin':
+                r.git('-C first update-index --cacheinfo 160000,' + r.a + ',part')
+            elif change == 'outer':
+                r.git('update-index --cacheinfo 160000,' + r.a + ',first')
+            elif change == 'attach':
+                r.git('-C first/part branch other HEAD')
+                r.git('-C first/part symbolic-ref HEAD refs/heads/other')
+            elif change == 'manifest':
+                r.git('-C first config -f .gitmodules submodule.part.url ../changed')
+            elif change == 'pointer':
+                shutil.copyfile(parent/'.git', r.base/'copy')
+                (r.base/'copy').replace(parent/'.git')
+            elif change == 'config':
+                shutil.copyfile(admin/'config', r.base/'copy')
+                (r.base/'copy').replace(admin/'config')
+            elif change == 'finished':
+                r.git('-C first/part config peer.finished yes')
+            elif change == 'clean':
+                r.git('-C first/part branch other HEAD')
+            saved.append(state())
+
+        ok = change in ('clean', 'finished')
+        result = r.overlap(command, 'after-create ' + held, 'rev-parse HEAD', pause_candidate=True, held=[held],
+                           receipt=edit, success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (stable, case, result, r.errors, r.gated_stderr))
+        check(b'not supported by fori yet' not in r.gated_stderr, case)
+        if ok:
+            check(r.git('-C first/part rev-parse HEAD') == target and (leaf/'one').is_file(), case)
+            check(r.git('-C first/sibling rev-parse HEAD') == r.git('-C first rev-parse :sibling'), case)
+            if stable:
+                check(r.git('-C first/part symbolic-ref HEAD') == b'refs/heads/keep', case)
+            if change == 'finished':
+                check(r.git('-C first/part config peer.finished') == b'yes', case)
+            r.git('-C first/part/deep/sub fsck --strict')
+        else:
+            # The first checkout itself publishes its index after the early gate.
+            actual = state()
+            if phase == 'early':
+                check(saved[0][0] == actual[0] and saved[0][1][3:] == actual[1][3:], case)
+            else:
+                check(saved == [actual], (stable, case, 'disputed inputs changed'))
+            if change == 'attach':
+                check(r.git('-C first/part symbolic-ref HEAD') == b'refs/heads/other', case)
+            if phase in ('early', 'register'):
+                check(not (admin/'modules/sub').exists(), case)
+            check(r.git('-C first/sibling rev-parse HEAD') == sibling, case)
+    check(not list(r.dot.rglob('*.lock')), case)
+    for args in ('', '-C first ', '-C first/part ', '-C first/sibling '):
+        r.git(args + 'fsck --strict')
+
+
+def incoming_chain_peers(base, trace, table, original):
+    seed = Repo(base/'seed', FORI, trace, table, seed=original)
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = original.env['GIT_DEFAULT_REF_FORMAT']
+    seed.git('-C first -c protocol.file.allow=always submodule update -q --init')
+    seed.git('-C first/sibling switch -q --detach HEAD^')
+    seed.git('-C first commit --allow-empty -qm previous')
+    for stable in (False, True):
+        for case in ('preflight', 'early-config', 'early-pointer', 'register-pin', 'register-outer',
+                     'register-attach', 'register-manifest', 'child-pin', 'child-outer', 'child-attach',
+                     'child-config', 'child-pointer', 'child-clean', 'later-finished', 'later-pin'):
+            incoming_chain_peer(base, trace, table, seed, stable, case)
+
+
 def chain_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
@@ -2656,6 +2756,7 @@ def chain_peers(base, trace, table):
         seed.git(args + ' -c protocol.file.allow=always submodule add -q --name ' + path.split('/')[-1] + ' ' +
                  shlex.quote(str(seed.base/name)) + ' ' + path)
         seed.git(args + ' commit -qm register')
+    incoming_chain_peers(base/'incoming', trace, table, seed)
     seed.git('-c protocol.file.allow=always submodule update --init --recursive -q')
     paths = ('first', 'first/part', 'first/part/deep/sub', 'first/sibling')
     for path in paths[2:]:

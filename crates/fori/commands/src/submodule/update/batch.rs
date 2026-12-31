@@ -165,6 +165,9 @@ impl<H: HashKind> Checkout<H> {
         self.name = b"HEAD".to_vec();
         self.index = Stamp::get(path)?;
         self.check(&child.repo, &child.overrides, Some(target))?;
+        if pins.is_empty() {
+            return Ok(self);
+        }
         let image = crate::stage::Snapshot::<H>::read(path)?;
         let mut cursor = image.index.cursor();
         for (path, target) in pins {

@@ -930,20 +930,12 @@ impl<H: HashKind> Fresh<H> {
         top: &Path,
         (policy, references): (clone::modules::Policy, &clone::modules::References),
         (target, init): (Id<H>, bool),
-        verify: &dyn Fn() -> Result<()>,
+        verify: &dyn Fn(&Repository) -> Result<()>,
     ) -> Result<()> {
-        verify()?;
+        verify(&ctx.repo)?;
         let mut parent = Parent::update(ctx)?;
         Self::check_checkout(ctx, target)?;
-        let check = |repo: &Repository| {
-            verify()?;
-            let head = revision::head::<H>(&repo.layout)?;
-            if head.id != Some(target) || head.name != b"HEAD" {
-                return Err(Error::invalid("recursive parent changed before submodule checkout"));
-            }
-            Ok(())
-        };
-        let mut guard = super::InitGuard { parent: &mut parent, verify: &check };
+        let mut guard = super::InitGuard { parent: &mut parent, verify };
         guard.check(&ctx.repo)?;
         if init {
             let cwd = std::mem::replace(&mut ctx.cwd, top.to_owned());
@@ -1095,7 +1087,14 @@ impl<H: HashKind> Fresh<H> {
                 top,
                 (policy, references),
                 (self.target, true),
-                &check_parent,
+                &|repo| {
+                    check_parent()?;
+                    let head = revision::head::<H>(&repo.layout)?;
+                    if head.id != Some(self.target) || head.name != b"HEAD" {
+                        return Err(Error::invalid("recursive parent changed before submodule checkout"));
+                    }
+                    Ok(())
+                },
             )?;
         }
         Ok(())

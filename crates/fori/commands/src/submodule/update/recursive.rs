@@ -43,7 +43,7 @@ pub(super) struct Scope<H: HashKind> {
 
 #[derive(Default)]
 pub(super) struct Descendants<H: HashKind> {
-    pub(super) incoming: Option<Incoming<H>>,
+    pub(super) incoming: std::collections::BTreeMap<usize, Incoming<H>>,
     pub(super) populated: Vec<super::Move<H>>,
     pub(super) branches: std::collections::BTreeMap<usize, Branch<H>>,
 }
@@ -186,6 +186,7 @@ pub(super) fn plan<H: HashKind>(
     let mut requests = Vec::new();
     let mut register = false;
     let mut populated = Vec::new();
+    let mut incoming = std::collections::BTreeMap::new();
     let mut branches = std::collections::BTreeMap::new();
     let mut pins = Vec::new();
     // The incoming tree is not authoritative for existing gitfiles.
@@ -279,12 +280,13 @@ pub(super) fn plan<H: HashKind>(
         } else if nested {
             drop(store);
             if let Some(tree) = plan(&leaf, head, target, options, top, depth + 1, position)? {
-                if !options.force && head == target && tree.populated.is_empty() {
+                if !options.force && head == target && tree.populated.is_empty() && tree.incoming.is_empty() {
                     continue;
                 }
                 if tree.populated.iter().any(|m| matches!(m.target, super::Destination::Blocked)) {
                     super::recurse_failure(&display)?;
                 }
+                incoming.extend(tree.incoming);
                 branches.extend(tree.branches);
                 children = tree.populated;
                 super::Destination::Local(target)
@@ -304,7 +306,7 @@ pub(super) fn plan<H: HashKind>(
         populated.extend(children);
     }
     current.finish()?;
-    if !requests.is_empty() && (start != 0 || !populated.is_empty()) {
+    if !requests.is_empty() && !populated.is_empty() {
         return Err(Error::unsupported("mixed nested checkout order"));
     }
     let requests =
@@ -318,12 +320,10 @@ pub(super) fn plan<H: HashKind>(
     if !populated.is_empty() {
         branches.insert(start, Branch { end: start + 1 + populated.len(), pins, manifest });
     }
-    let incoming = if fresh.is_empty() {
-        None
-    } else {
+    if !fresh.is_empty() {
         let mut config = super::Parent::configs(&ctx.repo.layout)?;
         config.watch_pointer(ctx)?;
-        Some(Incoming { clones: fresh, config, manifest, register })
-    };
+        incoming.insert(start, Incoming { clones: fresh, config, manifest, register });
+    }
     Ok(Some(Descendants { incoming, populated, branches }))
 }
