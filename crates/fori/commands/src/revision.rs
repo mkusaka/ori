@@ -421,14 +421,14 @@ fn peel<H: HashKind>(
     expression: Option<&[u8]>,
     want: &[u8],
     buf: &mut Vec<u8>,
-    on_commit: &mut impl FnMut() -> Result<()>,
+    on_commit: &mut impl FnMut(Id<H>) -> Result<()>,
 ) -> Result<Id<H>> {
     for _ in 0..64 {
         // The replacement supplies bytes, not the name printed for ^0.
         let physical = replacements.resolve(id)?;
         let kind = objects.read(&physical, buf)?;
         if kind == ObjectKind::Commit {
-            on_commit()?;
+            on_commit(id)?;
         }
         if want == b"object" || kind.name().as_bytes() == want {
             return Ok(id);
@@ -470,7 +470,7 @@ fn parent<H: HashKind>(
     id: Id<H>,
     n: usize,
     buf: &mut Vec<u8>,
-    on_commit: &mut impl FnMut() -> Result<()>,
+    on_commit: &mut impl FnMut(Id<H>) -> Result<()>,
 ) -> Result<Id<H>> {
     let id = peel(objects, replacements, id, None, b"commit", buf, on_commit)?;
     let Some(index) = n.checked_sub(1) else { return Ok(id) };
@@ -773,7 +773,29 @@ fn resolve_using<H: HashKind>(
     arg: &[u8],
     hint: Hint,
     report: bool,
+    source: Source<'_, H>,
+) -> Result<Revision<H>> {
+    resolve_tracking(ctx, arg, hint, report, source, None)
+}
+
+// An excluded annotated tag marks parents through commits already parsed by
+// other arguments, including intermediate steps in a first-parent expression.
+pub(super) fn reflog_object<H: HashKind>(
+    ctx: &Context<'_>,
+    arg: &[u8],
+    objects: &ObjectStore<H>,
+    parsed: Option<&mut std::collections::HashSet<Id<H>>>,
+) -> Result<Revision<H>> {
+    resolve_tracking(ctx, arg, Hint::Any, false, Source::Display(objects, Logs::Listing), parsed)
+}
+
+fn resolve_tracking<H: HashKind>(
+    ctx: &Context<'_>,
+    arg: &[u8],
+    hint: Hint,
+    report: bool,
     mut source: Source<'_, H>,
+    mut parsed: Option<&mut std::collections::HashSet<Id<H>>>,
 ) -> Result<Revision<H>> {
     let (spec, path) = split_path(arg);
     if spec.is_empty() {
@@ -810,7 +832,10 @@ fn resolve_using<H: HashKind>(
     };
     let mut buf = Vec::new();
     let report_peel = report || matches!(source, Source::Parse(..));
-    let mut on_commit = || {
+    let mut on_commit = |id| {
+        if let Some(set) = &mut parsed {
+            set.insert(id);
+        }
         if let Source::Parse(loaded, _, _) = &mut source
             && !**loaded
         {
@@ -827,7 +852,7 @@ fn resolve_using<H: HashKind>(
             suffix = rest;
             let expression = if report_peel { spec.strip_suffix(suffix) } else { None };
             rev.id = if let Some(pattern) = want.strip_prefix(b"/") {
-                let tip = peel(objects, &replacements, rev.id, expression, b"commit", &mut buf, &mut || Ok(()))?;
+                let tip = peel(objects, &replacements, rev.id, expression, b"commit", &mut buf, &mut |_| Ok(()))?;
                 search(ctx, objects, Some(tip), pattern)?
             } else {
                 peel(objects, &replacements, rev.id, expression, want, &mut buf, &mut on_commit)?
@@ -868,7 +893,7 @@ fn resolve_using<H: HashKind>(
     }
     if let Some(path) = path {
         let path = revision_path(ctx, path)?;
-        rev.id = peel(objects, &replacements, rev.id, None, b"tree", &mut buf, &mut || Ok(()))?;
+        rev.id = peel(objects, &replacements, rev.id, None, b"tree", &mut buf, &mut |_| Ok(()))?;
         let mut parts = path.split(|b| *b == b'/').peekable();
         while let Some(part) = parts.next() {
             if part.is_empty() {

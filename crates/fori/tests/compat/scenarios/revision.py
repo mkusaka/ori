@@ -1551,6 +1551,109 @@ def reflog_tag_missing(r):
             yield step('log', '-g', '--format=%gD:%s', name)
 
 
+def excluded_tags(r, deep=False):
+    checkout_marks(r)
+    if deep:
+        for i in range(10):
+            r.setup('commit', '--allow-empty', '-qm', f'row-{i}')
+        r.setup('tag', '-a', 'middle', '-m', 'middle', 'main~4')
+    r.setup('tag', '-a', 'tip', '-m', 'tip', 'main')
+    r.setup('tag', '-a', 'side', '-m', 'side', 'topic')
+
+
+def tagged_walks(*queries):
+    for args in queries:
+        yield step('log', '-g', '--format=%gD|%s', *args)
+        yield step('reflog', 'show', '--format=%gd|%s', *args)
+        yield step('rev-list', '-g', '--count', *args)
+
+
+def reflog_tag_ranges(r):
+    excluded_tags(r)
+    yield from tagged_walks(('tip..HEAD',), ('--not', 'HEAD..tip'), ('side..main',),
+                            ('tip..topic',), ('tip..HEAD@{1}',), ('tip..tip',))
+
+
+def reflog_tag_exclusions(r):
+    excluded_tags(r)
+    r.setup('tag', '-a', 'outer', '-m', 'nested', 'tip')
+    r.setup('tag', '-a', 'tree', '-m', 'tree', 'main^{tree}')
+    yield from tagged_walks(('HEAD', '^tip'), ('^side', 'HEAD'), ('HEAD', '^outer'),
+                            ('HEAD', '^tree'), ('--not', 'tip', '--not', 'HEAD'))
+
+
+def reflog_tag_groups(r):
+    excluded_tags(r)
+    yield from tagged_walks(('HEAD', '--not', '--tags'), ('--branches', '^side'),
+                            ('--all', '^tip'), ('HEAD', '--not', '--exclude=side', '--tags'))
+
+
+def reflog_tag_frontier(r):
+    excluded_tags(r, deep=True)
+    # Only the pending tags participate in limit_list; the log is not a walk tip.
+    yield from tagged_walks(('tip..HEAD',), ('middle..HEAD',), ('HEAD', '^tip', '--skip=2'),
+                            ('HEAD', '^tip', 'side'), ('HEAD', '^middle', '^tip'))
+
+
+def reflog_tag_preparsed(r):
+    excluded_tags(r, deep=True)
+    for name in ('HEAD~9', 'HEAD^^^^^^', 'HEAD@{6}', 'HEAD~7^{tree}'):
+        yield step('log', '-g', '--format=%gd:%s', '^tip', name, 'HEAD')
+        yield step('rev-list', '-g', '--count', 'HEAD', name, '^tip')
+
+
+def reflog_tag_no_walk(r):
+    excluded_tags(r, deep=True)
+    yield from tagged_walks(('--no-walk', 'tip..HEAD'), ('tip..HEAD', '--no-walk'),
+                            ('HEAD', '^tip', '--no-walk=unsorted'), ('HEAD', '^tip', '--no-walk', '--do-walk'),
+                            ('HEAD', '^tip', '--no-walk=bad'))
+
+
+def reflog_tag_limit_order(r):
+    excluded_tags(r, deep=True)
+    for args in (('-2',), ('-n', '2'), ('-n2',), ('--max-count=2',), ('--skip=2',)):
+        yield step('log', '-g', '--format=%gd:%s', 'HEAD', '^tip', '--no-walk', *args)
+        yield step('reflog', 'show', '--format=%gd:%s', 'HEAD', '^tip', *args, '--no-walk')
+
+
+def reflog_tag_merge(r):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    for ref in ('HEAD^^', 'HEAD^', 'HEAD^2', 'HEAD'):
+        r.setup('update-ref', 'refs/heads/rows', ref)
+    r.setup('tag', '-a', 'merge', '-m', 'merge', 'HEAD')
+    yield from tagged_walks(('rows', '^merge'), ('rows', '^merge', '--first-parent'),
+                            ('merge..rows', '--exclude-first-parent-only'), ('rows', '^merge', '--no-walk'))
+
+
+def reflog_tag_gaps(r):
+    excluded_tags(r, deep=True)
+    with missing_loose(r, 'main~4'):
+        yield from tagged_walks(('HEAD', '^middle'), ('middle..HEAD',), ('--not', 'HEAD..middle'),
+                                ('HEAD', '^tip'), ('HEAD', 'middle'))
+    with missing_loose(r, 'middle'):
+        yield from tagged_walks(('middle..HEAD',), ('HEAD', '^middle'))
+
+
+def reflog_tag_clock(r):
+    excluded_tags(r)
+    for stamp, branch, ref in ((50, 'a', 'topic'), (10, 'a', 'main'), (30, 'b', 'topic')):
+        r.env['GIT_COMMITTER_DATE'] = f'@17000000{stamp} +0000'
+        r.setup('update-ref', f'refs/heads/{branch}', ref)
+    # A hidden commit consumes its heap turn before the older physical record.
+    yield from tagged_walks(('a', 'b', '^tip'), ('a', 'b', '^tip', '-1'), ('a', 'b', '^tip', '--skip=1'))
+    # The seed file named a requires an explicit end of revisions.
+    yield from tagged_walks(('a', 'b', '^tip', '--'), ('-1', 'a', 'b', '^tip', '--'),
+                            ('--skip=1', 'a', 'b', '^tip', '--'))
+
+
+def reflog_tag_filenames(r):
+    excluded_tags(r)
+    r.write('tip', b'file\n')
+    r.write('topic@{0}', b'file\n')
+    yield from tagged_walks(('HEAD', '^tip'), ('tip..HEAD',), ('topic@{0}',), ('topic@{0}', '--'))
+
+
 def reflog_tag_order(r):
     seed(r)
     # A hidden tag between commits must not delay its older, later-dated neighbor.
@@ -4478,6 +4581,17 @@ cases = {
     'revision.reflog-tag-entries': reflog_tag_entries,
     'revision.reflog-tag-selectors': reflog_tag_selectors,
     'revision.reflog-tag-order': reflog_tag_order,
+    'revision.reflog-tag-ranges': reflog_tag_ranges,
+    'revision.reflog-tag-exclusions': reflog_tag_exclusions,
+    'revision.reflog-tag-groups': reflog_tag_groups,
+    'revision.reflog-tag-frontier': reflog_tag_frontier,
+    'revision.reflog-tag-preparsed': reflog_tag_preparsed,
+    'revision.reflog-tag-no-walk': reflog_tag_no_walk,
+    'revision.reflog-tag-limit-order': reflog_tag_limit_order,
+    'revision.reflog-tag-merge': reflog_tag_merge,
+    'revision.reflog-tag-gaps': reflog_tag_gaps,
+    'revision.reflog-tag-clock': reflog_tag_clock,
+    'revision.reflog-tag-filenames': reflog_tag_filenames,
     'revision.reflog-tag-missing': reflog_tag_missing,
     'revision.signature-pgp-capture': signature_pgp_capture,
     'revision.signature-x509-capture': signature_x509_capture,

@@ -60,7 +60,7 @@ impl Hint {
                     None,
                     if matches!(self, Self::Treeish) { b"tree" } else { b"commit" },
                     &mut Vec::new(),
-                    &mut || Ok(()),
+                    &mut |_| Ok(()),
                 )
                 .is_ok(),
                 _ => false,
