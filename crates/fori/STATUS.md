@@ -84,6 +84,10 @@ The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet
 
 ## Command safety checks
 
+The [Linux ARM comparisons at `a65dd5d7`](https://github.com/mkusaka/ori/actions/runs/52895728447) joined two native parts per format. Each joined report contained all 9,930 scenarios without a failed or different row. Each still reported two unverified progress refusals. Files had two unsupported scenarios; reftable had three unsupported and two unexercised. The configured browser check matched both exit codes in all four formats. Only the SHA-1 reftable Git self-comparison completed; the other three reached the 60-minute limit without reports.
+
+The [overlap job at the same commit](https://github.com/mkusaka/ori/actions/runs/52895728447/job/163768037345) stopped at the same first-link replacement assertion as `db738f20`. The other 48 checkpoint logs passed review. They do not establish that rollback succeeded.
+
 In the [scheduled Linux ARM comparisons at `db738f20`](https://github.com/mkusaka/ori/actions/runs/52887954442), each of the three complete native reports had one difference among 9,453 scenarios. At step 2 of `tools.web-unavailable`, Git returned 126 for the non-executable reader and fori returned 1. Both repository checks passed. The SHA-1 files job reached the 60-minute limit without publishing a report.
 
 The [Linux ARM overlap job at `db738f20`](https://github.com/mkusaka/ori/actions/runs/52887954442/job/163743418582) stopped in the branch rollback test. Replacing the first linked table now stops publication before the test can inject an error on the second link. The job did not verify that rollback or the remaining branch controls. The separate damage report covered 2,288 repositories and 13,728 commands.
@@ -140,6 +144,8 @@ These are the checks for each repair, not a claim that every configuration passe
 On macOS arm64, focused checks on the tree based on `4c12982f` passed all three overlap pairs, the journal retirement test and the torn-log check. Across both hashes and both reference backends, `fetch.promised-blob`, `fetch.unpromised-blob`, `switch.operation-refs` and `checkout.autostash` matched state and exit status with clean `fsck`. The last three differed in human-readable messages.
 
 ## Implementation and checks
+
+The first 31 of 105 shares in the [full proof run at `814e2c43`](https://github.com/mkusaka/ori/actions/runs/52806571785) returned the expected results for 103 proofs and 550 negative controls. The plan contains 398 proofs and 1,961 controls. The 31 reports alone do not establish the full result.
 
 `38f5fa50` compares `HEAD` under its lock when switching and adds signature fields to reference formats. The [stopped-writer cases](refs/tests/stopped.py) check for a competing `HEAD` update during switch, branch rename and worktree creation.
 

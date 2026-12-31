@@ -61,6 +61,26 @@ class CompatibilityJobs(unittest.TestCase):
         self.assertIn('if-no-files-found: error', publish)
         self.assertNotIn('continue-on-error', self.shared + jobs)
 
+    def test_git_controls_keep_independent_parts_and_self_review(self):
+        parts, join = WORKFLOW.split('\n  self-comparison:\n')[1].split('\n  controls:\n')[0].split('\n  self-join:\n')
+        self.assertIn('part: [1, 2]', parts)
+        self.assertIn('FORI_PART: ${{ matrix.part }}', parts)
+        self.assertIn('FORI="$FORI_GIT" bash crates/fori/ci/compare.sh', parts)
+        self.assertIn('name: upstream-self-${{ matrix.kind }}-part-${{ matrix.part }}', parts)
+        self.assertNotIn('FORI_NAMES_STRESS', parts)
+        self.assertIn('needs: self-comparison', join)
+        self.assertIn('runs-on: *self-runner', join)
+        self.assertIn('!cancelled()', join)
+        self.assertIn('--timings --self-test', join)
+        self.assertIn('--join "$RUNNER_TEMP/part-1/run.json" "$RUNNER_TEMP/part-2/run.json"', join)
+        for part in (1, 2):
+            self.assertIn('name: upstream-self-${{ matrix.kind }}-part-' + str(part), join)
+        self.assertIn('name: upstream-self-${{ matrix.kind }}\n', join)
+        for job in (parts, join):
+            self.assertIn('kind: *compat-kinds', job)
+            self.assertIn('if-no-files-found: error', job)
+            self.assertNotIn('continue-on-error', job)
+
     def test_native_arm_has_two_distinct_artifacts_and_a_complete_format_gate(self):
         primary, rest = WORKFLOW.split('\n  compat:\n')[1].split('\n  compat-macos:\n')
         mac, rest = rest.split('\n  compat-arm:\n')

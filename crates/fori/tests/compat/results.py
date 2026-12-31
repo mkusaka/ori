@@ -105,7 +105,7 @@ def review(rows, kind, pattern='', *, self_test=False, part=0):
         counts[result] += 1
         if result in ('failed', 'different'):
             continue  # A failed fixture may not have reached both checks.
-        if split and name == 'names.config-edits' and n != (4000 if kind == 'sha1-files' else 8):
+        if split and name == 'names.config-edits' and n != (4000 if kind == 'sha1-files' and not self_test else 8):
             raise ValueError('wrong configuration stress count')
         if result == 'not exercised':
             if not files_only_gap(kind, name):
@@ -217,11 +217,11 @@ if __name__ == '__main__':
     parser.add_argument('--self-test', action='store_true')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--part', type=int, choices=(0, 1, 2), default=0)
-    mode.add_argument('--join', nargs=2, type=Path, help='check both native parts and write the complete panel')
+    mode.add_argument('--join', nargs=2, type=Path, help='check both comparison parts and write the complete panel')
     parser.add_argument('--timings', action='store_true', help='require and summarize scenario worker intervals')
     args = parser.parse_args()
-    if (args.part or args.join) and (args.filter or args.self_test or not args.timings):
-        parser.error('parts require an unfiltered timed native panel')
+    if (args.part or args.join) and (args.filter or not args.timings):
+        parser.error('parts require an unfiltered timed panel')
     rows = join(args.join) if args.join else load(args.path)
     status = review(rows, args.kind, args.filter, self_test=args.self_test, part=args.part)
     if args.timings:

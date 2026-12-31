@@ -12,7 +12,7 @@ For a rename timestamp difference, run `python3 -B crates/fori/tests/compat/cont
 
 Before running the mixed I/O tests, check both binaries in one invocation from `crates/fori`: `cargo check --locked -p fori -p fori-net --bins --features fori-net/plain-http`. Separate builds missed a type error in `prune` that appeared only with the combined dependency graph. This checks types, not the Linux release link or the runtime interception of writes.
 
-For a [split native Linux ARM comparison](ci/README.md#join-native-linux-arm-comparisons), save both part archives and the joined report per format. Check the whole registry, not the sum of two counts. A missing part is incomplete even when the other part passes.
+For a [split Git self-comparison](ci/README.md#join-git-self-comparisons) or a [split native Linux ARM comparison](ci/README.md#join-native-linux-arm-comparisons), save both part archives and the joined report per format. Check the whole registry, not the sum of two counts. A missing part is incomplete even when the other part passes.
 
 For the direct `fori` workflow on `main`, add `--main` to the saved comparison or overlap review. Do not use `--against-self` there: the workflow skips that control on `main`. A failed writer log still leaves the independent damage report available for diagnosis, not a passing overlap result.
 
@@ -78,6 +78,8 @@ To audit a single comparison artifact, check out the tested revision and use its
 Check each [hash and reference combination](tests/compat/run.py). See [BUILD.md](BUILD.md) for the HTTP and TLS helpers and dynamic builds for Linux interposition. Run Clippy and focused tests for affected packages. Leave long mixed runs and benchmarks to CI.
 
 ## CI backlog
+
+For [full main Proofs runs](ci/README.md#check-a-full-main-proofs-run), use `python3 -B crates/fori/ci/proof_results.py RUN_ID --head COMMIT` on the tested checkout. Distinguish a queued share, a failed trial, a missing upload and a missing local ZIP before deciding what needs another run.
 
 Start with [finished jobs and their commits](STATUS.md#finished-ci-evidence). Check each job, not just the overall run. Match the commit, system, repository format, seed and test selection before comparing results.
 

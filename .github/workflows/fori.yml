@@ -845,12 +845,14 @@ jobs:
       contents: read
     # Shows that the comparison itself is right; it does not depend on fori.
     if: github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main'
+    name: self-comparison (${{ matrix.kind }}) part ${{ matrix.part }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        kind: [sha1-files, sha1-reftable, sha256-files, sha256-reftable]
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && (vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM) || 'ubuntu-24.04-arm' }}
+        kind: *compat-kinds
+        part: [1, 2]
+    runs-on: &self-runner ${{ (github.event_name == 'push' || github.event_name == 'schedule') && (vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM) || 'ubuntu-24.04-arm' }}
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -858,13 +860,53 @@ jobs:
         with:
           mode: controls
       - id: compare
+        env:
+          FORI_PART: ${{ matrix.part }}
         run: FORI="$FORI_GIT" bash crates/fori/ci/compare.sh run '${{ matrix.kind }}'
       - if: ${{ !cancelled() && steps.compare.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: upstream-self-${{ matrix.kind }}
+          name: upstream-self-${{ matrix.kind }}-part-${{ matrix.part }}
           if-no-files-found: error
           path: ${{ steps.compare.outputs.report }}
+  self-join:
+    permissions:
+      contents: read
+    needs: self-comparison
+    if: ${{ !cancelled() && needs.self-comparison.result != 'skipped' }}
+    name: self-comparison (${{ matrix.kind }})
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: *compat-kinds
+    runs-on: *self-runner
+    steps:
+      - *checkout
+      - name: Download comparison part 1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: upstream-self-${{ matrix.kind }}-part-1
+          path: ${{ runner.temp }}/part-1
+      - name: Download comparison part 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: upstream-self-${{ matrix.kind }}-part-2
+          path: ${{ runner.temp }}/part-2
+      - name: Join Git comparison parts
+        id: join
+        shell: bash
+        run: |
+          report=$(mktemp -d "$RUNNER_TEMP/self.XXXXXXXX")/run.json
+          echo "report=$report" >> "$GITHUB_OUTPUT"
+          python3 -B crates/fori/tests/compat/results.py "$report" '${{ matrix.kind }}' --timings --self-test \
+            --join "$RUNNER_TEMP/part-1/run.json" "$RUNNER_TEMP/part-2/run.json" >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() && steps.join.outputs.report != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-self-${{ matrix.kind }}
+          path: ${{ steps.join.outputs.report }}
+          if-no-files-found: error
   controls:
     permissions:
       contents: read

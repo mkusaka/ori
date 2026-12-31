@@ -137,6 +137,47 @@ class SavedCheck(unittest.TestCase):
             checks.check_parts(self.directory, jobs, artifacts, self.artifact['name'], self.job['name'],
                                KIND, rows, successful=True)
 
+    def test_git_parts_bind_original_self_jobs_and_keep_one_configuration_seed(self):
+        names = [HG, 'patches.algorithms', 'names.config-edits']
+        checks.results.cases.update(dict.fromkeys(names))
+        name, owner, commands = checks.assignment('self', KIND)
+        rows = [self.row | dict(scenario=n, part=run.comparison_part(KIND, n),
+                                steps=8 if n == 'names.config-edits' else 6,
+                                timing=dict(workers=1, start_ns=i, elapsed_ns=1)) for i, n in enumerate(names)]
+        rows.sort(key=lambda row: row['part'])
+        jobs, artifacts = [], []
+        for part in (1, 2, 0):
+            steps = (['Run ./crates/fori/ci', *commands] if part else
+                     ['Download comparison part 1', 'Download comparison part 2', 'Join Git comparison parts'])
+            jobs.append(self.job | dict(id=12+part, name=owner + (f' part {part}' if part else ''),
+                                        steps=[dict(name=s, conclusion='success') for s in (*steps, UPLOAD)]))
+            label = name + (f'-part-{part}' if part else '')
+            path = self.directory / (label + '.zip')
+            with ZipFile(path, 'w') as archive:
+                archive.writestr('run.json', json.dumps([row for row in rows if not part or row['part'] == part]))
+            artifacts.append(self.artifact | dict(id=34+part, name=label, size_in_bytes=path.stat().st_size,
+                                                  digest='sha256:' + sha256(path.read_bytes()).hexdigest()))
+
+        def audit():
+            for key, items in [('jobs', jobs), ('artifacts', artifacts)]:
+                (self.directory / (key + '.json')).write_text(json.dumps({'total_count': len(items), key: items}))
+            checks.audit(self.directory, HEAD, 'self', KIND)
+
+        audit()
+        self.assertEqual(self.output.getvalue().count('Worker pool:'), 2)
+        for index in (0, 1):
+            with patch.dict(jobs[index]['steps'][1], name=self.steps[1]), self.assertRaisesRegex(ValueError, 'setup'):
+                audit()
+            with patch.dict(artifacts[index], name='wrong-part'), self.assertRaisesRegex(ValueError, 'one artifact'):
+                audit()
+        with patch.dict(jobs[-1]['steps'][2], name='Join native comparison parts'), self.assertRaises(ValueError):
+            audit()
+        config = next(row for row in rows if row['scenario'] == 'names.config-edits')
+        with patch.dict(config, steps=4000), self.assertRaisesRegex(ValueError, 'wrong configuration stress count'):
+            checks.results.review(rows, KIND, self_test=True)
+        with patch.dict(config, result='not supported'), self.assertRaisesRegex(ValueError, 'unexpected refusal'):
+            checks.results.review(rows, KIND, self_test=True)
+
     def test_only_secondary_arm_sample_builds_without_restoring_clients(self):
         kind = 'sha256-reftable'
         name, owner, steps = checks.assignment(ARM, kind)

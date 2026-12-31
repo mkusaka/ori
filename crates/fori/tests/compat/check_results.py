@@ -107,15 +107,19 @@ def check_parts(directory, jobs, manifest, name, owner, kind, rows, *, successfu
     offset = 0
     # Only the extra ARM sample on an x64-primary run builds clients in the job.
     x64 = owner.replace('ubuntu-24.04-arm', 'ubuntu-24.04')
-    sample = kind == 'sha256-reftable' and any(j['name'] == x64 for j in jobs)
-    setup = ['Run ./crates/fori/ci']
-    if not sample:
-        setup.append('Run bash crates/fori/ci/compat_clients.sh restore')
+    control = name.startswith('upstream-self-')
+    sample = not control and kind == 'sha256-reftable' and any(j['name'] == x64 for j in jobs)
+    phases = ['Run ./crates/fori/ci']
+    if control:
+        phases.extend(assignment('self', kind)[2])
+    else:
+        if not sample:
+            phases.append('Run bash crates/fori/ci/compat_clients.sh restore')
+        phases.extend(['Refuse compatibility-format writers before touching state or stdin',
+                       f"Run bash crates/fori/ci/compare.sh run '{kind}'"])
     for part in (1, 2):
         shard = f'{name}-part-{part}'
-        job, artifact = evidence(jobs, manifest, shard, f'{owner} part {part}', [
-            *setup, 'Refuse compatibility-format writers before touching state or stdin',
-            f"Run bash crates/fori/ci/compare.sh run '{kind}'"])
+        job, artifact = evidence(jobs, manifest, shard, f'{owner} part {part}', phases)
         if sample and any(s['name'] == 'Run bash crates/fori/ci/compat_clients.sh restore' for s in job['steps']):
             raise ValueError(f'{shard}: unexpected restoration for ARM sample')
         if successful and job['conclusion'] != 'success':
@@ -496,9 +500,10 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
     name, owner, phases = assignment(platform, kind)
     if jobs and jobs[0]['workflow_name'] == 'fori':
         owner = owner.removeprefix('ci / ')
-    split = platform == 'ubuntu-24.04-arm' and kind and any(j['name'].startswith(owner + ' part ') for j in jobs)
+    split = platform in ('self', 'ubuntu-24.04-arm') and kind and any(j['name'].startswith(owner + ' part ') for j in jobs)
     if split:
-        phases = ['Download comparison part 1', 'Download comparison part 2', 'Join native comparison parts']
+        client = 'Git' if platform == 'self' else 'native'
+        phases = ['Download comparison part 1', 'Download comparison part 2', f'Join {client} comparison parts']
     if require_helper_times:
         phases[1:1] = HELPER_STEPS
     job, artifact = evidence(jobs, manifest, name, owner, phases)

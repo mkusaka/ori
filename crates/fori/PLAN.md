@@ -2,6 +2,8 @@
 
 [DESIGN.md](DESIGN.md#goal-fixed) sets the goal. [STATUS.md](STATUS.md) separates measurements from later changes.
 
+For the latest full main proofs, [check every share](ci/README.md#check-a-full-main-proofs-run) and the aggregate at the same commit. A partial count with no unexpected results does not cover queued proofs or their negative controls.
+
 Recheck `ordinary.advice-color-default-config` in both SHA-256 reftable comparisons. Require both steps, matching cached change and modification times after `mv`, and clean final checks. The `rename-ctime` and `rename-mtime` controls must detect a one-nanosecond error even within a single second.
 
 Recheck `submodule.status-index-flags` against Git and against the candidate on both reftable hashes. Require all eight steps and both strict fscks, not just a matching checkout. Check the other registered child scenarios for changed URLs or physical table layouts.
@@ -28,7 +30,7 @@ Before adding Linux helper scenarios, check the two step durations separately wi
 
 Check the configured browser regressions with `--require-reader-exits --against-self` on Linux. Compare the missing and denied paths separately and require the later executable to return 17. Only require `--require-table-replacement` once the stopped branch test prints the separate rollback receipt. The seven-line log cannot distinguish a refusal after the first link from an injected failure on the second.
 
-Check both native Linux ARM parts and their joined totals per format. Require every registered scenario exactly once, including 4,000 configuration steps on SHA-1 files. Measure the two worker pools separately before adjusting the split.
+Check both Git self-comparison parts and both native Linux ARM parts and their joined totals per format. Keep the eight-command Git configuration control separate from the native stress run. Require every registered scenario exactly once, including 4,000 configuration steps on SHA-1 files. Measure the two worker pools separately before adjusting the split.
 
 Check the [five diff usage scenarios](tests/compat/README.md#verify-a-saved-branch-check) against Git itself and the native client in all formats. Require all 58 exit-129 diagnostics to match byte for byte, including the short option errors. For Linux ARM archives, use `ubuntu-24.04-arm all --against-self --require-diff-usage` to check all eight assignments. A failed Git control leaves that format unverified even if the native job passed. Verify malformed Hg dates separately on native GNU Linux; Git self-comparisons cannot establish unchanged candidate state.
 

@@ -4,6 +4,33 @@ A failed job with no failed step is **not** a passing comparison. Keep the
 run red until all required results have been collected. Do not retry a test
 failure merely because another job lost contact.
 
+## Check a full main Proofs run
+
+Use the tested checkout, including its `compat/verify/costs.tsv`. Save the
+complete, paginated jobs and artifacts responses as `jobs.json` and
+`artifacts.json` under a directory named for the run ID. Keep the original
+`results-N.zip` archives there. The log uploads must be listed, but there
+is no need to download every prover log.
+
+```sh
+python3 -B crates/fori/ci/proof_results.py "$run" --head "$head"
+```
+
+Use the full commit ID from the run listing, not a branch tip. This checks
+original main runs of `Proofs`, not selected IDs or pull request subsets.
+It uses the tested planner to assign the proofs and negative controls to
+shares. It checks the trial and both publication steps, the archive digest,
+size and member name, and every result's assignment. Two shares cannot
+exchange items even if their combined totals still match.
+
+`assigned` counts verified inventories, not successful proof verdicts.
+The last line from `count.py` covers **only those inventories**. The reader
+also requires both header jobs, the plan, every share and the aggregate
+`All items, each with a result` to finish successfully. A missing upload,
+an uncached ZIP, a rejected control or an unfinished job keeps the exit
+nonzero. Refresh stale snapshots before requesting any rerun. A missing
+local ZIP is not evidence of a failed upload. No prover is run locally.
+
 ## Reconcile queue snapshots before counting demand
 
 A saved jobs response can still say `queued` after the run finished or was
@@ -213,8 +240,8 @@ Keep upstream self-comparisons separate; those do not depend on native clients.
 ### Join native Linux ARM comparisons
 
 Each format runs in two jobs on the same machine type. The single ARM
-sample when x64 is primary also splits. Git controls, macOS and native x64
-keep their existing inventories. The first part starts `patches.algorithms`;
+sample when x64 is primary also splits. Native macOS and native x64 stay
+whole. The first part starts `patches.algorithms`;
 the second starts `names.config-edits`. This keeps the two longest SHA-1
 files campaigns apart. That format assigns the other names evenly by a
 stable checksum. The others give the first part 48 of 100 buckets because
@@ -232,6 +259,23 @@ Use a new output path. A missing, repeated or misplaced scenario prevents
 publication. A complete comparison with differences publishes diagnostics
 and fails. The joined artifact keeps the original format name. Check each
 part's clock separately; start times on different runners cannot be compared.
+
+### Join Git self-comparisons
+
+The independent Linux Git controls use the same two parts per format.
+Each job runs Git on both sides. The SHA-1 files control still runs one
+eight-command configuration seed, not the native 500-seed campaign. Keep
+both `upstream-self-KIND-part-N` artifacts as well as `upstream-self-KIND`.
+Use `--self-test` for each part and for the join. For example:
+
+```sh
+python3 -B crates/fori/tests/compat/results.py run.json sha1-files --self-test --timings \
+  --join part-1/run.json part-2/run.json
+```
+
+A native result cannot fill a gap in the Git control. A missing part, a
+repeated scenario, an unsupported command or a replay refusal invalidates
+the control. Never combine worker clocks or reports from different runs.
 
 ### Diagnose long comparison steps
 
