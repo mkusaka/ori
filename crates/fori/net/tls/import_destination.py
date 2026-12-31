@@ -61,7 +61,7 @@ def invalid_destinations(root, client, fmt, env, setup, invoke):
         assert (root/'calls').read_bytes() == b'capabilities\n', case
     print(fmt, 'eight conflicting or non-private sets refused at capabilities', flush=True)
     for kind, case in [('whole', 'nested'), ('lock', 'lock'), ('at', 'at'), ('slash', 'plain'),
-                       ('whole', 'overflow'), ('budget', 'limit')]:
+                       ('partial', 'overflow'), ('budget', 'limit')]:
         for name in INVALID.get(case, []):
             setup('check-ref-format', name)
         result, calls = invoke(client, kind+'-'+case, [])
