@@ -31,7 +31,7 @@ pub struct Scan {
 // rejects a leading symlink before using two-component statat. Older systems
 // fall back to opening each directory with O_NOFOLLOW.
 #[cfg(target_os = "macos")]
-fn nofollow_any() -> Option<AtFlags> {
+pub(crate) fn nofollow_any() -> Option<AtFlags> {
     static CHECK: std::sync::OnceLock<Option<AtFlags>> = std::sync::OnceLock::new();
     *CHECK.get_or_init(|| {
         let flags = AtFlags::from_bits_retain(0x0800) | AtFlags::SYMLINK_NOFOLLOW;

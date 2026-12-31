@@ -135,3 +135,4 @@ watch/src/tests.rs fs::create_dir*2 fs::create_dir_all*4 fs::hard_link fs::remov
 work/src/checkout/execute.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::mkdirat*2 fs::symlinkat fs::unlinkat*4
 work/src/checkout/preimages.rs fs::linkat fs::mkdirat fs::renameat_with*3 fs::unlinkat*3
 work/src/checkout/tests.rs fs::create_dir*3 fs::create_dir_all fs::remove_dir fs::remove_dir_all fs::remove_file*3 fs::write*6 import:symlink symlink*2
+work/src/tracked/tests.rs fs::create_dir_all fs::remove_dir_all fs::symlink fs::write symlink*3

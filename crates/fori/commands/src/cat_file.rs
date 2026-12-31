@@ -538,18 +538,79 @@ struct Answers<'a, H: HashKind> {
     reader: fori_odb::Reader<'a, H>,
     replacements: &'a fori_history::Overrides<H>,
     bytes: Vec<u8>,
+    /// Bytes of all answers so far, to judge whether bodies repay workers.
+    sent: u64,
+}
+
+/// Bodies of requests that have already arrived, read and verified by workers.
+struct Ahead<'a, H: HashKind> {
+    workers: Vec<(fori_odb::Reader<'a, H>, fori_odb::Batch<H>)>,
+    ids: Vec<(Id<H>, Id<H>)>,
+}
+impl<'a, H: HashKind> Ahead<'a, H> {
+    /// Collect the complete lines of the input that are full object names.
+    /// Never wait for more input: a client may want this answer first.
+    fn collect(&mut self, input: &[u8], end: u8, replacements: &fori_history::Overrides<H>) -> Result<usize> {
+        self.ids.clear();
+        let mut used = 0;
+        for line in input.split_inclusive(|&b| b == end) {
+            let Some(id) = line.strip_suffix(&[end]).and_then(Id::<H>::from_hex) else { break };
+            // A missing object is reported as it was spelled.
+            if !line.starts_with(id.hex().as_str().as_bytes()) {
+                break;
+            }
+            self.ids.push((id, replacements.resolve(id)?));
+            used += line.len();
+        }
+        Ok(used)
+    }
+    /// Emit in request order. Anything but a verified body is left to the
+    /// ordinary request, at its own turn.
+    fn answer(
+        &mut self,
+        store: &'a ObjectStore<H>,
+        mut emit: impl FnMut(Id<H>, Option<(ObjectKind, &[u8])>) -> Result<()>,
+    ) -> Result<()> {
+        self.workers.resize_with(fori_core::threads(4), || (store.reader(), fori_odb::Batch::new(4 << 20)));
+        let size = self.ids.len().div_ceil(self.workers.len());
+        std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for (ids, worker) in self.ids.chunks(size).zip(&mut self.workers) {
+                let read = move || {
+                    let worker = worker;
+                    let (reader, batch) = (&mut worker.0, &mut worker.1);
+                    let actual: Vec<_> = ids.iter().map(|(_, actual)| *actual).collect();
+                    (ids, reader.read_into(&actual, batch))
+                };
+                let task = std::thread::Builder::new().spawn_scoped(scope, read);
+                tasks.push(task.map_err(|e| Error::io("start object reader", "batch", e))?);
+            }
+            for task in tasks {
+                let (ids, bodies) = task.join().map_err(|_| Error::invalid("object reader failed"))?;
+                for ((id, _), body) in ids.iter().zip(bodies) {
+                    emit(
+                        *id,
+                        if let Ok(fori_odb::Body::Bytes(kind, data)) = body { Some((kind, data)) } else { None },
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 // Keep a normal answer together, but stream large blobs.
 struct Answer<'a> {
     bytes: &'a mut Vec<u8>,
+    sent: &'a mut u64,
     out: &'a mut dyn Write,
 }
 impl Write for Answer<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        *self.sent += buf.len() as u64;
         if self.bytes.len().saturating_add(buf.len()) > 128 * 1024 {
             self.flush()?;
-            return self.out.write(buf);
+            return self.out.write_all(buf).map(|()| buf.len());
         }
         self.bytes.extend_from_slice(buf);
         Ok(buf.len())
@@ -564,7 +625,7 @@ impl Batch<'_> {
     fn process<H: HashKind>(&mut self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
         let replacements = if self.all { Default::default() } else { crate::ranges::replacements(ctx)? };
         let mut answers =
-            Answers { index: None, reader: store.reader(), replacements: &replacements, bytes: Vec::new() };
+            Answers { index: None, reader: store.reader(), replacements: &replacements, bytes: Vec::new(), sent: 0 };
         if self.all {
             let contents = self.mode == Mode::Contents;
             let header = contents
@@ -581,7 +642,7 @@ impl Batch<'_> {
                 let projection = if names_only {
                     None
                 } else {
-                    let Err(err) = self.emit(ctx, store, (id, None, b""), b"", contents, &mut answers) else {
+                    let Err(err) = self.emit(ctx, store, (id, None, b""), b"", (contents, None), &mut answers) else {
                         continue;
                     };
                     // A failed check has emitted no bytes. Never append a missing
@@ -622,11 +683,37 @@ impl Batch<'_> {
             }
             return Ok(());
         }
-        let mut stdin = io::stdin().lock();
+        let mut stdin = io::BufReader::new(io::stdin().lock());
         let mut input = Vec::new();
         let mut queued = Vec::new();
         let mut specs = Vec::new();
+        let mut ahead = Ahead { workers: Vec::new(), ids: Vec::new() };
+        let plain = self.mode == Mode::Contents
+            && self.filter.is_none()
+            && !self.textconv
+            && !self.mapping.active()
+            && !self.format.contains(&Field::Rest);
+        let mut count = 0;
         loop {
+            // Starting workers costs as much as reading some hundred kilobytes.
+            if plain && count >= 32 && answers.sent / count >= 4096 {
+                let used = ahead.collect(stdin.buffer(), self.input, &replacements)?;
+                if ahead.ids.len() >= 32 {
+                    count += ahead.ids.len() as u64;
+                    ahead.answer(store, |id, body| {
+                        if body.is_some() {
+                            self.emit(ctx, store, (id, None, b""), b"", (true, body), &mut answers)?;
+                        } else {
+                            let request = Request::Local { contents: true };
+                            self.request(ctx, store, id.hex().as_str().as_bytes(), request, &mut answers)?;
+                        }
+                        if self.buffer { Ok(()) } else { ctx.out.flush().map_err(output_error) }
+                    })?;
+                    stdin.consume(used);
+                    continue;
+                }
+            }
+            count += 1;
             input.clear();
             let eof = stdin.read_until(self.input, &mut input).map_err(|e| Error::io("read", "stdin", e))? == 0;
             if input.last() == Some(&self.input) {
@@ -743,7 +830,7 @@ impl Batch<'_> {
         };
         let missing = match id {
             None => true,
-            Some(id) => match self.emit(ctx, store, (id, mode, spec), rest, contents, answers) {
+            Some(id) => match self.emit(ctx, store, (id, mode, spec), rest, (contents, None), answers) {
                 Ok(()) => false,
                 Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
                     // Another process may have added an alternate since this long-running
@@ -760,8 +847,9 @@ impl Batch<'_> {
                                 reader: fresh.reader(),
                                 replacements: answers.replacements,
                                 bytes: Vec::new(),
+                                sent: 0,
                             };
-                            match self.emit(ctx, &fresh, (id, mode, spec), rest, contents, &mut retry) {
+                            match self.emit(ctx, &fresh, (id, mode, spec), rest, (contents, None), &mut retry) {
                                 Ok(()) => return Ok(()),
                                 Err(e) if matches!(e.reason(), Reason::Missing(_)) => (),
                                 Err(e) => return Err(e),
@@ -786,10 +874,10 @@ impl Batch<'_> {
         store: &ObjectStore<H>,
         (id, mode, spec): (Id<H>, Option<u32>, &[u8]),
         rest: &[u8],
-        contents: bool,
+        (contents, body): (bool, Option<(ObjectKind, &[u8])>),
         answers: &mut Answers<'_, H>,
     ) -> Result<()> {
-        let Answers { reader, replacements, bytes, .. } = answers;
+        let Answers { reader, replacements, bytes, sent, .. } = answers;
         let actual = replacements.resolve(id)?;
         let mut header = None;
         if let Some(filter) = &self.filter {
@@ -813,7 +901,7 @@ impl Batch<'_> {
                 None
             };
         bytes.clear();
-        let mut answer = Answer { bytes, out: ctx.out };
+        let mut answer = Answer { bytes, sent, out: ctx.out };
         let prefix = |out: &mut Answer<'_>, kind: ObjectKind, size: u64| -> Result<()> {
             let line = &mut *out.bytes;
             let storage = if self.format.contains(&Field::Disk) || self.format.contains(&Field::Base) {
@@ -860,7 +948,10 @@ impl Batch<'_> {
             header = Some((kind, size));
         }
         if contents {
-            if let Some(data) = converted {
+            if let Some((kind, data)) = body {
+                prefix(&mut answer, kind, data.len() as u64)?;
+                answer.write_all(data).map_err(output_error)?;
+            } else if let Some(data) = converted {
                 prefix(&mut answer, ObjectKind::Blob, reader.header(&actual)?.1)?;
                 answer.write_all(&data).map_err(output_error)?;
             } else {

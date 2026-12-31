@@ -8,6 +8,9 @@ use rustix::{
 };
 use std::thread;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStat {
     pub stat: StatData,
@@ -116,6 +119,18 @@ pub(crate) struct Parents {
 }
 impl Parents {
     pub(crate) fn stat(&mut self, root: &OwnedFd, path: &[u8]) -> Result<Option<FileStat>> {
+        // Opening a directory costs as much as many lookups on APFS. The kernel
+        // can refuse links in the whole path; then the walk below decides.
+        #[cfg(target_os = "macos")]
+        if let Some(flags) = crate::scan::nofollow_any() {
+            RepoPath::new(path)?;
+            match statat(root, path, flags) {
+                Ok(s) => return Ok(Some(s.into())),
+                Err(Errno::NOENT | Errno::NOTDIR) => return Ok(None),
+                Err(Errno::LOOP) => (),
+                Err(e) => return Err(Error::io("lstat", crate::scan::path(path), e.into())),
+            }
+        }
         let Self { prefix, parents } = self;
         while !path.starts_with(prefix) {
             let (len, _) = parents.pop().ok_or_else(bad)?;
