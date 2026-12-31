@@ -83,6 +83,28 @@ impl<'a> Registrations<'a> {
     }
 }
 
+fn ignored_advice(mut path: &[u8]) {
+    if let Some(rest) = path.strip_prefix(b"./") {
+        path = rest;
+        while let Some(rest) = path.strip_prefix(b"/") {
+            path = rest;
+        }
+    }
+    let message = [
+        b"The '".as_slice(),
+        path,
+        b"' hook was ignored because it's not set as executable.\n",
+        b"You can disable this warning with `git config set advice.ignoredHook false`.",
+    ]
+    .concat();
+    let mut err = io::stderr().lock();
+    for line in message.split(|&b| b == b'\n') {
+        let _ = err.write_all(if line.is_empty() { b"hint:" } else { b"hint: " });
+        let _ = err.write_all(line);
+        let _ = err.write_all(b"\n");
+    }
+}
+
 pub struct Hooks<'a> {
     directory: Option<PathBuf>,
     advice: Option<&'a Repository>,
@@ -454,37 +476,45 @@ impl<'a> Hooks<'a> {
         }
         self.traditional(name)
     }
-    /// Lookup for `hook list`, even when the event is disabled.
     pub fn traditional(&self, name: &str) -> Option<PathBuf> {
+        self.lookup(name, false).ok().flatten()
+    }
+    /// `hook list` does not load the default advice settings used by `hook run`.
+    pub fn listed(&self, name: &str) -> Result<bool> {
+        Ok(self.lookup(name, true)?.is_some())
+    }
+    fn lookup(&self, name: &str, listing: bool) -> Result<Option<PathBuf>> {
+        let Some(directory) = &self.directory else { return Ok(None) };
         if !Self::valid_name(name) {
-            return None;
+            return Ok(None);
         }
-        let p = self.directory.as_ref()?.join(name);
+        let p = directory.join(name);
         if !p.is_file() {
-            return None;
+            return Ok(None);
         }
         match accessat(CWD, &p, Access::EXEC_OK, AtFlags::empty()) {
-            Ok(()) => return Some(p),
+            Ok(()) => return Ok(Some(p)),
             Err(rustix::io::Errno::ACCESS) => (),
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         }
         // Several phases can look up the same hook during one transaction.
-        let repo = self.advice?;
-        if repo.config.boolean("advice.ignoredhook", true).unwrap_or(true)
-            && repo.hook_warnings.ignored.lock().ok()?.insert(name.to_owned())
+        let Some(repo) = self.advice else { return Ok(None) };
+        if crate::env_bool("GIT_ADVICE", true)?
+            && (listing || repo.config.boolean("advice.ignoredhook", true).unwrap_or(true))
+            && repo.hook_warnings.ignored.lock().is_ok_and(|mut names| names.insert(name.to_owned()))
         {
+            // Git substitutes the configured directory before the slash in hooks/<name>.
             let path = match repo.config.path("core.hookspath").ok().flatten() {
-                Some(dir) => dir.join(name),
+                Some(dir) => [dir.as_os_str().as_bytes(), b"/", name.as_bytes()].concat(),
                 None => p
                     .strip_prefix(repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir))
                     .unwrap_or(&p)
-                    .to_owned(),
+                    .as_os_str()
+                    .as_bytes()
+                    .to_vec(),
             };
-            eprintln!(
-                "hint: The '{}' hook was ignored because it's not set as executable.\nhint: You can disable this warning with `git config set advice.ignoredHook false`.",
-                path.display()
-            );
+            ignored_advice(&path);
         }
-        None
+        Ok(None)
     }
 }

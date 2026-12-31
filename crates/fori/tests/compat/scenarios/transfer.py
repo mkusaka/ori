@@ -9873,6 +9873,76 @@ def hook_reopen_input(r, replace):
         assert not (r.root/'second').exists()
 
 
+def hook_input_path(r, case):
+    if case.startswith('outside'):
+        r.cwd = r.base
+    root = r.cwd
+    r.write('part', b'payload\0line\n')
+    prefix = []
+    if case == 'nested':
+        r.write('sub/part/input', b'wrong input\n')
+        prefix = ['-C', 'sub']
+    path = 'part/input'
+    if case.endswith('loop'):
+        path = 'loop'
+        (root/path).symlink_to(path)
+    elif case == 'long':
+        path = 'x'*275
+    elif case == 'slash':
+        path = 'part/'
+    elif case == 'relative':
+        path = './part//input'
+    elif case == 'quoted':
+        path = "part/a 'file'"
+    elif case == 'reopen':
+        r.write('feed/input', b'first payload\n')
+        path = 'feed/input'
+        prefix.extend(['-c', 'hook.first.event=pre-push', '-c',
+                       'hook.first.command=cat >first && rm feed/input && rmdir feed && touch feed'])
+    if case == 'traditional':
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\necho launched >seen\n').chmod(0o755)
+    elif case not in ('missing', 'ignore'):
+        prefix.extend(['-c', 'hook.reader.event=pre-push', '-c', 'hook.reader.parallel=true',
+                       '-c', 'hook.reader.command=echo launched >seen; cat >>seen'])
+    if case == 'disabled':
+        prefix.extend(['-c', 'hook.reader.enabled=false'])
+    flags = ['-j2' if case.startswith('parallel') or case == 'outside-loop' else '-j1']
+    flags.extend(['--to-stdin', path] if case == 'separate' else ['--to-stdin='+path])
+    if case == 'ignore':
+        flags.append('--ignore-missing')
+    if case in ('reset', 'replace'):
+        flags.append('--no-to-stdin' if case == 'reset' else '--to-stdin=part')
+    yield step(*prefix, 'hook', 'run', *flags, 'pre-push')
+    if case == 'reopen':
+        assert (root/'first').read_bytes() == b'first payload\n' and (root/'feed').is_file()
+    if case in ('reset', 'replace'):
+        assert (root/'seen').read_bytes() == b'launched\n'+(b'payload\0line\n' if case == 'replace' else b'')
+    else:
+        assert not (root/'seen').exists()
+    r.cwd = r.root
+
+
+def hook_ignored_path(r, case):
+    directory = {'dot': './team', 'slashes': './//team/', 'trailing': 'team//',
+                 'newline': 'team\nhooks', 'blank': 'team\n\nhooks'}.get(case, 'team')
+    r.write(directory+'/pre-push', b'#!/bin/sh\ntouch seen\n').chmod(0o644)
+    if case in ('quiet', 'off', 'enabled'):
+        r.env['GIT_ADVICE'] = {'quiet': '0', 'off': 'off', 'enabled': 'yes'}[case]
+    prefix = ['-c', 'core.hooksPath='+directory]
+    if case in ('enabled', 'run-disabled'):
+        prefix.extend(['-c', 'advice.ignoredHook=false'])
+    if case in ('invalid', 'absent'):
+        r.env['GIT_ADVICE'] = 'bad'
+        prefix.extend(['-c', 'hook.reader.event=pre-push', '-c', 'hook.reader.command=touch seen'])
+        if case == 'absent':
+            (r.root/directory/'pre-push').unlink()
+    if case in ('quiet', 'newline', 'run-disabled'):
+        yield step(*prefix, 'hook', 'run', '--ignore-missing', 'pre-push')
+    else:
+        yield step(*prefix, 'hook', 'list', 'pre-push')
+    assert not (r.root/'seen').exists()
+
+
 def hook_empty_input(r, case):
     outside = case.startswith('outside')
     if outside:
@@ -18216,6 +18286,36 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'hook.parallel': hook_parallel,
          'hook.config-jobs': hook_config_jobs,
          'hook.job-options': hook_job_options,
+         'hook.input-path-component': lambda r: hook_input_path(r, 'component'),
+         'hook.input-path-outside': lambda r: hook_input_path(r, 'outside'),
+         'hook.input-path-outside-loop': lambda r: hook_input_path(r, 'outside-loop'),
+         'hook.input-path-loop': lambda r: hook_input_path(r, 'loop'),
+         'hook.input-path-parallel': lambda r: hook_input_path(r, 'parallel'),
+         'hook.input-path-parallel-loop': lambda r: hook_input_path(r, 'parallel-loop'),
+         'hook.input-path-traditional': lambda r: hook_input_path(r, 'traditional'),
+         'hook.input-path-relative': lambda r: hook_input_path(r, 'relative'),
+         'hook.input-path-slash': lambda r: hook_input_path(r, 'slash'),
+         'hook.input-path-long': lambda r: hook_input_path(r, 'long'),
+         'hook.input-path-quoted': lambda r: hook_input_path(r, 'quoted'),
+         'hook.input-path-separate': lambda r: hook_input_path(r, 'separate'),
+         'hook.input-path-nested': lambda r: hook_input_path(r, 'nested'),
+         'hook.input-path-reopen': lambda r: hook_input_path(r, 'reopen'),
+         'hook.input-path-missing': lambda r: hook_input_path(r, 'missing'),
+         'hook.input-path-ignore': lambda r: hook_input_path(r, 'ignore'),
+         'hook.input-path-disabled': lambda r: hook_input_path(r, 'disabled'),
+         'hook.input-path-reset': lambda r: hook_input_path(r, 'reset'),
+         'hook.input-path-replace': lambda r: hook_input_path(r, 'replace'),
+         'hook.ignored-path-dot': lambda r: hook_ignored_path(r, 'dot'),
+         'hook.ignored-path-slashes': lambda r: hook_ignored_path(r, 'slashes'),
+         'hook.ignored-path-trailing': lambda r: hook_ignored_path(r, 'trailing'),
+         'hook.ignored-path-newline': lambda r: hook_ignored_path(r, 'newline'),
+         'hook.ignored-path-blank': lambda r: hook_ignored_path(r, 'blank'),
+         'hook.ignored-path-quiet': lambda r: hook_ignored_path(r, 'quiet'),
+         'hook.ignored-path-off': lambda r: hook_ignored_path(r, 'off'),
+         'hook.ignored-path-enabled': lambda r: hook_ignored_path(r, 'enabled'),
+         'hook.ignored-path-run-disabled': lambda r: hook_ignored_path(r, 'run-disabled'),
+         'hook.ignored-path-invalid': lambda r: hook_ignored_path(r, 'invalid'),
+         'hook.ignored-path-absent': lambda r: hook_ignored_path(r, 'absent'),
          'hook.reopen-delete': lambda r: hook_reopen_input(r, False),
          'hook.reopen-replace': lambda r: hook_reopen_input(r, True),
          'hook.empty-input-not-found': lambda r: hook_empty_input(r, 'not-found'),

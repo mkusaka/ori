@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from run import Repo
+from scenarios import cases as scenarios
 from scenarios.transfer import hook_group_warnings, upstream_peer
 
 
@@ -171,6 +172,56 @@ def groups(git, candidate, kind):
     print(kind, checks, 'exact group and fan-out hook diagnostics')
 
 
+def paths(git, candidate, kind):
+    # These comparisons must not normalize the dispatch directory or decode stderr.
+    checks = 0
+    for name, setup in scenarios.items():
+        if not name.startswith(('hook.input-path-', 'hook.ignored-path-')):
+            continue
+        results = []
+        for tool in (git, candidate):
+            with TemporaryDirectory() as directory:
+                r = Repo(Path(directory), git, kind)
+                steps = setup(r)
+                args, data = next(steps)
+                results.append(r.call(tool, args, data))
+                assert next(steps, None) is None
+        expected, actual = results
+        assert expected == actual, (name, expected, actual)
+        code, out, err = actual
+        controls = ('-reset', '-replace', '-missing', '-ignore', '-disabled')
+        if name.startswith('hook.input-path-') and not name.endswith(controls):
+            assert code == 128 and not out and err.startswith(b"fatal: could not open '"), (name, actual)
+        if name.startswith('hook.ignored-path-'):
+            # Only run loads default advice settings. Both commands honor GIT_ADVICE.
+            case = name.removeprefix('hook.ignored-path-')
+            hints = {'quiet': 0, 'off': 0, 'run-disabled': 0, 'invalid': 0, 'absent': 0,
+                     'newline': 3, 'blank': 4}.get(case, 2)
+            assert err.count(b'hint:') == hints, (name, actual)
+            if case == 'invalid':
+                assert code == 128 and not out and b'GIT_ADVICE' in err, actual
+            elif case == 'absent':
+                assert actual == (0, b'reader\n', b''), actual
+        checks += 1
+    assert checks == 30, checks
+
+    # Missing byte names need not be creatable on the host filesystem.
+    with TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        for cwd in (r.root, r.base):
+            r.cwd = cwd
+            for jobs in ('-j1', '-j2'):
+                for path in (b'missing-\xff', b"./missing 'file'\xfe", b'gone\n\xff'):
+                    args = ['-c', 'hook.reader.event=pre-push', '-c', 'hook.reader.parallel=true',
+                            '-c', 'hook.reader.command=touch seen', 'hook', 'run', jobs,
+                            b'--to-stdin='+path, 'pre-push']
+                    expected, actual = (r.call(tool, args) for tool in (git, candidate))
+                    assert expected == actual and actual[:2] == (128, b''), (path, expected, actual)
+                    assert path in actual[2] and not (r.cwd/'seen').exists(), (path, actual)
+                    checks += 1
+    print(kind, checks, 'exact hook path diagnostics')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path)
@@ -179,8 +230,11 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--warnings', action='store_true')
     mode.add_argument('--groups', action='store_true')
+    mode.add_argument('--paths', action='store_true')
     args = parser.parse_args()
-    if args.groups:
+    if args.paths:
+        paths(args.upstream.resolve(), args.fori.resolve(), args.kind)
+    elif args.groups:
         groups(args.upstream.resolve(), args.fori.resolve(), args.kind)
     elif args.warnings:
         warnings(args.upstream.resolve(), args.fori.resolve(), args.kind)

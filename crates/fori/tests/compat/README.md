@@ -327,6 +327,8 @@ With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here f
 
 Use `--filter '^hook\.(empty-input-|number-)'` for paired scenarios. Empty input filenames must not start configured or traditional commands. Missing and disabled hooks still skip the open, and a later reset or valid replacement wins.
 
+Compare `--filter '^hook\.(input|ignored)-path-'` for hook input failures and ignored executable advice. Run `python3 -B tests/compat/hook_jobs.py --paths --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `sha256-reftable`. These 42 literal comparisons per format cover the filename and OS error on stderr, including missing non-UTF-8 names, reopening after an earlier hook changed the path, and hint prefixes on blank lines in a configured hooks directory.
+
 Compare `--filter '^hook\.group-warning-'` for repeated and nested remote members, multiple URLs, vetoes and changing hook executability. Run `python3 -B tests/compat/hook_jobs.py --groups --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `sha256-reftable`. The 22 literal comparisons per kind include the tracking job limit check. Ignored-hook advice must follow the actual lookup, not the earlier count of possible jobs.
 
 Compare `--filter '^hook\.warning-'` to check warning order alongside actual tracking updates, transaction feeds, aborts, and hooks removed or replaced between phases. Use `python3 -B tests/compat/hook_jobs.py --warnings --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `sha256-reftable`. The 39 comparisons per kind check the full output of push, push without verification, tracked send-pack and explicit hook runs, including duplicate declarations and non-UTF-8 configuration bytes.

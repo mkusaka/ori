@@ -257,23 +257,25 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
             Site::Outside(ctx) => ctx.cwd.join(path),
         }
     });
-    let (outcome, status) = match site {
+    let result = match site {
         Site::Repository(ctx) => ctx.hook_status(Hook::Explicit(event, arguments, input.as_deref())),
         Site::Outside(ctx) => ctx.explicit_hook(event, arguments, input.as_deref()),
+    };
+    // Report the supplied filename, not the absolute path used for dispatch.
+    if let (Some(name), Err(error)) = (file, &result)
+        && let fori_core::Reason::Io { action: "open", path, source } = error.reason()
+        && input.as_ref() == Some(path)
+    {
+        let text = source.to_string();
+        let reason = text.split_once(" (os error ").map_or(text.as_str(), |(s, _)| s);
+        let mut err = io::stderr().lock();
+        err.write_all(b"fatal: could not open '")
+            .and_then(|_| err.write_all(name.as_bytes()))
+            .and_then(|_| writeln!(err, "' for reading: {reason}"))
+            .map_err(crate::output_error)?;
+        return Ok(ExitStatus::Fatal);
     }
-    .map_err(|error| {
-        // Report the supplied filename, not the absolute path used for dispatch.
-        if let Some(name) = file
-            && let fori_core::Reason::Io { action: "open", path, source } = error.reason()
-            && input.as_ref() == Some(path)
-            && error.is_not_found()
-        {
-            let text = source.to_string();
-            let reason = text.split_once(" (os error ").map_or(text.as_str(), |(s, _)| s);
-            return Error::invalid(format!("could not open '{}' for reading: {reason}", name.to_string_lossy()));
-        }
-        error
-    })?;
+    let (outcome, status) = result?;
     if outcome == Outcome::Absent && !ignore {
         let _ = writeln!(io::stderr(), "error: cannot find a hook named {name}");
         return Ok(ExitStatus::Failure);
@@ -284,6 +286,7 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
 fn list(hooks: Hooks<'_>, out: &mut dyn Write, event: &str, show_scope: bool, end: u8) -> Result<ExitStatus> {
     use crate::output_error;
     use fori_repo::Scope;
+    let traditional = hooks.listed(event)?;
     let mut found = false;
     let disabled = hooks.event_disabled(event);
     let mut emit = |name: &[u8], scope: Option<Scope>| -> Result<()> {
@@ -309,7 +312,7 @@ fn list(hooks: Hooks<'_>, out: &mut dyn Write, event: &str, show_scope: bool, en
     for (name, scope) in hooks.names(event) {
         emit(name, Some(scope))?;
     }
-    if hooks.traditional(event).is_some() {
+    if traditional {
         emit(b"hook from hookdir", None)?;
     }
     if !found {
