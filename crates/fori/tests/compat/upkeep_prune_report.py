@@ -68,6 +68,14 @@ def publish(r, case, oid):
         check(r.git('rev-parse refs/tags/peer@{1}') == oid.encode(), 'missing log root')
     elif case == 'index':
         r.git('update-index --add --cacheinfo 100644,' + oid + ',peer')
+    elif case == 'draft':
+        r.env['GIT_INDEX_FILE'] = str(r.dot / 'index.lock')
+        try:
+            r.git('update-index --add --cacheinfo 100644,' + oid + ',peer')
+        finally:
+            del r.env['GIT_INDEX_FILE']
+    elif case == 'replacement':
+        r.git('update-index --assume-unchanged one')
     elif case == 'linked':
         r.git('worktree add -q --detach ../linked')
         r.git('-C ../linked update-index --add --cacheinfo 100644,' + oid + ',peer')
@@ -127,7 +135,10 @@ def blocked(r, case, ids):
         if other:
             check(r.git('cat-file blob ' + other) == b'independent peer', 'lost unrelated object')
     else:
-        check(status == 128 and (b'reachability changed' in err or b'shallow boundary changed' in err), (case, status))
+        if case == 'draft':
+            check(status == 128 and b'index is locked' in err, (case, status, err))
+        else:
+            check(status == 128 and (b'reachability changed' in err or b'shallow boundary changed' in err), (case, status))
         check(inventory(r.dot) == before, (case, 'changed peer or removed part of the plan'))
         for tool in (GIT, FORI):
             p = r.run('cat-file -t ' + oid, exe=tool)
@@ -183,7 +194,7 @@ def run(base, kind, native):
         loose(seed, oid.decode()).unlink()
     ids = ids[:small]
     for case in ('stable', 'unrelated', 'log', 'index', 'linked', 'tree', 'operation', 'pack', 'unindexed',
-                 'fresh', 'keep', 'shallow', 'sequencer'):
+                 'fresh', 'keep', 'shallow', 'sequencer', 'draft', 'replacement'):
         blocked(Repo(base / case, FORI, {}, table, seed=seed), case, ids)
 
 

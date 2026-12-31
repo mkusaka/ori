@@ -992,6 +992,31 @@ pub(super) fn recent<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> 
     Ok(ids)
 }
 
+// A writer can have stored blobs that only its unpublished index mentions.
+// Don't parse its draft: it can still be empty or partially written.
+fn index_generations(ctx: &Context<'_>) -> Result<Vec<(PathBuf, Option<Stamp>)>> {
+    let layout = &ctx.repo.layout;
+    let mut paths = fsck::worktrees(layout)?;
+    for path in &mut paths {
+        path.push("index");
+    }
+    paths.push(layout.index_file.clone());
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+        .into_iter()
+        .map(|path| {
+            let mut lock = path.as_os_str().to_owned();
+            lock.push(".lock");
+            if Stamp::get(Path::new(&lock))?.is_some() {
+                return Err(Error::invalid("cannot prune while an index is locked"));
+            }
+            let stamp = Stamp::get(&path)?;
+            Ok((path, stamp))
+        })
+        .collect()
+}
+
 // Bound GC's later loose scan to the files present before repacking, plus
 // copies GC itself had to materialize. In particular, --prune=now must not
 // sweep new loose objects written during an expensive pack construction.
@@ -1008,6 +1033,7 @@ impl<H: HashKind> Horizon<H> {
     pub(super) fn capture(ctx: &Context<'_>, expiry: u64, archive: Option<PathBuf>) -> Result<Self> {
         let mut result = Self { archive, ..Self::empty() };
         if expiry != 0 {
+            index_generations(ctx)?;
             count_objects::loose_files::<H>(&ctx.repo.layout.objects_dir, |path, id| {
                 if let Some(id) = id
                     && let Some(stamp) = Stamp::get(path)?
@@ -1124,6 +1150,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     if opts.expiry == 0 {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
+    let indexes = (!opts.dry).then(|| index_generations(ctx)).transpose()?;
     let mut loose = false;
     let mut possible = HashMap::new();
     let mut ordered = Vec::new();
@@ -1253,6 +1280,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     } else {
         None
     };
+    if !order.is_empty() && indexes.as_ref() != Some(&index_generations(ctx)?) {
+        return Err(Error::invalid("index reachability changed during prune"));
+    }
     let mut touched = prune_packed::Touched::default();
     for slot in order {
         let &(id, stamp, _) = victims.get(slot).ok_or_else(bad_plan)?;
