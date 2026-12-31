@@ -757,7 +757,7 @@ def combined_options(repo, client):
 
 
 def remerge_options(repo, client):
-    from scenarios.patches import resolve_merge
+    from scenarios.patches import requests, resolve_merge
     resolve_merge(repo)
     repo.write('.gitattributes', b'a diff=probe\n')
     repo.setup('config', 'diff.probe.textconv', 'echo converted >&2; cat')
@@ -769,6 +769,18 @@ def remerge_options(repo, client):
                   ['--remerge-diff', '-B']):
         code, out, err = repo.call(client, ['diff-tree', *flags, '-p', 'HEAD', '--', 'a'], b'literal\n')
         assert code in (128, 129) and not out and b'converted' not in err and repo.state(raw=True) == before
+    merge, left, right = (repo.setup('rev-parse', name).strip().decode() for name in ('HEAD', 'HEAD^', 'HEAD^2'))
+    data = requests('literal', merge, ' '.join((merge, right, left)), merge)
+    for flags in (['--textconv'], ['--ext-diff'], ['--output=saved'], ['--output', 'new'], ['-C', '-C'], ['-B']):
+        args = ['diff-tree', '--stdin', '--diff-merges=r', '-p', *flags]
+        code, out, err = repo.call(client, args, data)
+        assert code == 128 and not out and b'converted' not in err and repo.state(raw=True) == before
+    for flags in (['--no-textconv'], ['--diff-filter=U'], ['-R', '--format=%s']):
+        args = ['diff-tree', '--stdin', '--remerge-diff', '-p', *flags, '--', 'a']
+        expected = repo.call(repo.git, args, data)
+        assert expected[0] == 0 and expected[1].count(b'remerge CONFLICT') == 3 and not expected[2]
+        before = repo.state(raw=True)
+        assert repo.call(client, args, data) == expected and repo.state(raw=True) == before
     for flags in (['--diff-merges=r', '--no-textconv', '--format=%s'], ['--remerge-diff', '--textconv'],
                   ['--remerge-diff', '--no-textconv', '-R']):
         args = ['diff-tree', *flags, '-p', 'HEAD', '--', 'a']

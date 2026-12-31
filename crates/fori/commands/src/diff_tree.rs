@@ -520,7 +520,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         if paths.needs_attributes() || dest.is_some() || !opts.anchors.is_empty() {
             return Err(Error::unsupported("combined diff options"));
         }
-        opts.prepare_combined();
+        opts.prepare_quick();
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
         return match ctx.repo.layout.format {
             Format::Sha1 => diff.multi::<Sha1>(ctx, &revs),
@@ -561,7 +561,7 @@ enum Header<H: HashKind> {
     Pretty { bytes: Vec<u8>, separator: bool, gap: &'static [u8], term: Option<u8> },
 }
 
-struct Output<'a, H: HashKind> {
+struct Output<'a, 'w, H: HashKind> {
     store: &'a ObjectStore<H>,
     opts: &'a Options,
     paths: &'a Pathspec,
@@ -569,7 +569,7 @@ struct Output<'a, H: HashKind> {
     links: Option<gitlinks::Links<'a>>,
     queue: Queue<H>,
     render: Render,
-    out: &'a mut dyn Write,
+    out: &'w mut dyn Write,
     header: Option<Header<H>>,
     changed: bool,
 }
@@ -599,7 +599,7 @@ impl Options {
         })
     }
 }
-impl<H: HashKind> Output<'_, H> {
+impl<H: HashKind> Output<'_, '_, H> {
     fn push(&mut self, c: Change<'_, H>) -> Result<()> {
         self.push_with_attrs(c, None)
     }
@@ -811,6 +811,20 @@ impl<H: HashKind> Output<'_, H> {
         Ok(self.receipt())
     }
 
+    fn accept_tree_pair(&self) -> bool {
+        // A quick tree walk stops before pickaxe and rotation, not after them.
+        self.queue.pairs.is_empty() || !self.opts.quick || self.opts.statuses.active() || self.opts.content_filter()
+    }
+
+    fn begin_comparison(&mut self) -> bool {
+        // Quick mode tests the previous result before walking the next tree.
+        let skip = self.opts.quick && !self.opts.statuses.active() && self.changed;
+        if !self.opts.content_filter() {
+            self.changed = false;
+        }
+        !skip
+    }
+
     fn flush_request(&mut self) -> Result<()> {
         // Discarding a failed --pickaxe-all selection can replace the renderer.
         let checked = self.render.check_failed;
@@ -984,7 +998,7 @@ impl<H: HashKind> Queue<H> {
     }
 }
 
-impl<H: HashKind> Output<'_, H> {
+impl<H: HashKind> Output<'_, '_, H> {
     // Render an already selected queue. Combined stats still need these pairs
     // afterwards for the intersection with the remaining parents.
     fn emit(&mut self) -> Result<()> {
@@ -1508,12 +1522,12 @@ pub(crate) struct LogDiff {
     high: bool,
 }
 impl LogDiff {
-    fn output<'a, H: HashKind>(
+    fn output<'a, 'w, H: HashKind>(
         &'a self,
         store: &'a ObjectStore<H>,
         minimum: usize,
-        out: &'a mut dyn Write,
-    ) -> Output<'a, H> {
+        out: &'w mut dyn Write,
+    ) -> Output<'a, 'w, H> {
         Output {
             store,
             opts: &self.opts,

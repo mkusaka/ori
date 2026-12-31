@@ -1784,6 +1784,86 @@ def resolve_merge(r):
     r.write('order', b'z\nf\n')
 
 
+def remerge_history(r):
+    resolve_merge(r)
+    merge, left, right, base = (r.setup('rev-parse', name).strip().decode()
+                                for name in ('HEAD', 'HEAD^', 'HEAD^2', 'HEAD^^'))
+    clean = detection_commit(r, dict(a=b'left\n', f=b'left\n', z=b'base\n'), left, base)
+    return merge, left, right, clean
+
+
+def stream_remerge(r):
+    merge, left, _, clean = remerge_history(r)
+    for mode in (('--remerge-diff',), ('--diff-merges=r',), ('--diff-merges', 'remerge'),
+                 ('-m', '--remerge-diff'), ('--remerge-diff', '--dd')):
+        for flags in (('-p',), ('--stat', '-p'), ('--raw', '-z'), ('--name-status', '--exit-code')):
+            yield step('diff-tree', '--stdin', *mode, *flags, data=requests(merge, 'literal', clean, left, merge))
+
+
+def stream_remerge_parents(r):
+    merge, left, right, clean = remerge_history(r)
+    for parents in ((right, left), (left,), (left, right, clean), (left, clean)):
+        data = requests(merge, ' '.join((merge, *parents)), merge, ' '.join((merge, left, right)), merge)
+        for flags in (('--parents', '-p'), ('--format=%P', '--stat'), ('--pretty=medium', '-p'),
+                      ('--always', '--format=%s', '-s'), ('--check', '--exit-code')):
+            yield step('diff-tree', '--stdin', '--diff-merges=r', *flags, data=data)
+
+
+def stream_remerge_headings(r):
+    merge, left, right, clean = remerge_history(r)
+    octopus = detection_commit(r, dict(a=b'final\n'), left, right, clean)
+    r.setup('notes', 'add', '-m', 'resolution', merge)
+    for fmt in ('--pretty=email', '--pretty=short', '--format=%s%n%N', '--format=format:%s', '--format='):
+        for flags in (('-p',), ('--raw', '-z'), ('--stat', '-p'), ('-s',)):
+            yield step('diff-tree', '--stdin', '--remerge-diff', '--notes', '--line-prefix=|', fmt, *flags,
+                       data=requests(merge, 'literal', left, octopus, clean, merge))
+
+
+def stream_remerge_results(r):
+    merge, left, right, clean = remerge_history(r)
+    bad = detection_commit(r, dict(a=b'bad  \n', f=b'final\n'), left, right)
+    for sequence in ((merge, clean), (clean, merge), (merge, merge), (merge, bad, left, clean), (bad, clean, merge)):
+        for flags in (('--quiet',), ('--check', '--exit-code'), ('-s', '--exit-code'),
+                      ('--exit-code', '--name-status'), ('-w', '--exit-code', '--stat', '-p')):
+            yield step('diff-tree', '--stdin', '--diff-merges=remerge', *flags, data=requests(*sequence))
+
+
+def stream_remerge_selection(r):
+    merge, left, _, clean = remerge_history(r)
+    for search in (('-Gfinal',), ('-Sabsent',), ('-Sresolved', '--pickaxe-all'), ('--find-object=HEAD:g',),
+                   ('--diff-filter=M',), ('--diff-filter=U',)):
+        for flags in (('--stat', '-p'), ('--raw', '-p', '-z'), ('--name-status',), ('-p', '--format=%s')):
+            yield step('diff-tree', '--stdin', '--remerge-diff', '--exit-code', *search, *flags,
+                       data=requests(merge, left, clean, merge))
+
+
+def stream_remerge_order(r):
+    merge, left, _, clean = remerge_history(r)
+    for order in ('--rotate-to=f', '--skip-to=g', '-Oorder'):
+        for flags in (('--raw', '-p', '-z'), ('--stat', '-p'), ('-R', '--color=always', '-p')):
+            for initial in ((), ('HEAD',)):
+                yield step('diff-tree', '--stdin', '--remerge-diff', order, *flags, *initial,
+                           data=requests(merge, left, clean, merge))
+
+
+def stream_remerge_initial(r):
+    merge, left, _, clean = remerge_history(r)
+    pair = ' '.join(r.setup('rev-parse', name).strip().decode() for name in ('HEAD^{tree}', 'HEAD^^{tree}'))
+    for initial in (('HEAD',), ('HEAD^',), ('HEAD^', 'HEAD'), ('HEAD^..HEAD',), ('--', 'a'), ('--', 'absent')):
+        for flags in (('--pretty=medium', '-p'), ('--raw', '-z'), ('--check', '--exit-code'), ('--quiet',)):
+            yield step('diff-tree', '--stdin', '--diff-merges=r', *flags, *initial,
+                       data=requests(merge, pair, clean, left, merge))
+
+
+def stream_quick_selection(r):
+    merge, left, _, _ = remerge_history(r)
+    for mode in ('--remerge-diff', '-m', '--dd'):
+        for flags in (('-Gfinal',), ('-Gfinal', '-w'), ('-Gfinal', '--diff-filter=M'), ('-Sadded',),
+                      ('--find-object=HEAD:g',), ('-Sresolved',), ('-Gfinal', '-M')):
+            data = requests(merge + ' ' + left, merge) if mode == '--remerge-diff' else requests(merge)
+            yield step('diff-tree', '--stdin', mode, '--quiet', *flags, data=data)
+
+
 def remerge_modes(r):
     resolve_merge(r)
     for mode in (('--diff-merges=r',), ('--diff-merges', 'remerge'), ('-m', '--remerge-diff'),
@@ -7351,6 +7431,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.separate-octopus': separate_octopus,
          'patches.stream-parent-modes': stream_parent_modes,
          'patches.separate-late-miss': separate_late_miss,
+         'patches.stream-remerge': stream_remerge,
+         'patches.stream-remerge-parents': stream_remerge_parents,
+         'patches.stream-remerge-headings': stream_remerge_headings,
+         'patches.stream-remerge-results': stream_remerge_results,
+         'patches.stream-remerge-selection': stream_remerge_selection,
+         'patches.stream-remerge-order': stream_remerge_order,
+         'patches.stream-remerge-initial': stream_remerge_initial,
+         'patches.stream-quick-selection': stream_quick_selection,
          'patches.remerge-modes': remerge_modes,
          'patches.remerge-headings': remerge_headings,
          'patches.remerge-selection': remerge_selection,

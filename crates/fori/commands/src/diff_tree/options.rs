@@ -457,7 +457,7 @@ impl Options {
     pub(super) fn write_output(&self, out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
         write_prefixed(out, bytes, &self.line_prefix)
     }
-    pub(super) fn prepare_combined(&mut self) {
+    pub(super) fn prepare_quick(&mut self) {
         // Quick comparisons disable rename detection; -s only suppresses output.
         if self.quick {
             self.detection = Detection::Off;

@@ -234,7 +234,6 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
         Mode::Off => (),
         Mode::Separate | Mode::First => flags.insert(0, "-m".into()),
         Mode::Combined { dense, .. } => flags.insert(0, if dense { "--cc" } else { "-c" }.into()),
-        Mode::Remerge if invocation.stdin => return Err(Error::unsupported("diff-tree --stdin with remerge")),
         Mode::Remerge => flags.insert(0, "--remerge-diff".into()),
     }
     // A merge-base request compares two trees without a commit heading.
@@ -326,9 +325,10 @@ fn render<H: HashKind>(
     }
     fmt.colour = opts.colour.clone();
     opts.combined_paths = all_paths;
-    if opts.combined_tree || opts.remerge {
-        opts.prepare_combined();
+    if opts.remerge && stdin && (opts.harder || opts.break_rewrites) {
+        return Err(Error::unsupported("remerge with transformed sources"));
     }
+    opts.prepare_quick();
     opts.stream = stdin;
     opts.record_prefix = !opts.line_prefix.is_empty();
     let limit = opts.walk_limit.insert(Default::default()).clone();
@@ -358,38 +358,27 @@ fn render<H: HashKind>(
     } else {
         None
     };
-    // Reconstruct only a direct two-parent commit, before lending stdout to the renderer.
     let mut parent_data = Vec::new();
     let mut raw = Vec::new();
     let mut initial_commit = None;
-    let mut reconstruction = None;
     if let [id] = pending.as_slice() {
         let (id, kind) = peel(&store, *id, Peel::Tags, &mut parent_data)?;
         if kind == ObjectKind::Commit {
             initial_commit = Some(id);
-            store.read(&id, &mut raw)?;
-            if opts.remerge {
-                let commit = Commit::<H>::parse(&raw)?;
-                if commit.parents().take(3).count() == 2 {
-                    reconstruction = Some(diff.reconstruct(ctx, &store, &commit)?);
-                }
-            }
         } else {
             eprintln!("error: object {id} is a {}, not a commit", kind.name());
         }
     }
     let mut output = diff.output(&store, opts.width(), ctx.out);
     output.links = Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree));
-    let mut compare = |output: &mut Output<'_, H>, before, after| -> Result<()> {
-        // tree-diff.c checks the previous quick result before visiting entries.
-        // Each actual diffcore flush then replaces the exit status.
-        let skip = opts.quick && !opts.statuses.active() && output.changed;
-        // Content comparisons accumulate found_changes, even across empty queues.
-        if !opts.content_filter() {
-            output.changed = false;
-        }
-        if !skip {
-            let emit = |c: fori_diff::Change<'_, H>| output.tree_entry(c, AttrWalk::DiffTree, source.as_mut());
+    let mut compare = |output: &mut Output<'_, '_, H>, before, after| -> Result<()> {
+        if output.begin_comparison() {
+            let emit = |c: fori_diff::Change<'_, H>| {
+                if output.accept_tree_pair() {
+                    output.tree_entry(c, AttrWalk::DiffTree, source.as_mut())?;
+                }
+                Ok(())
+            };
             if opts.recursive {
                 opts.walk(&trees, before, Some(after), emit)?;
             } else {
@@ -459,14 +448,10 @@ fn render<H: HashKind>(
             let Some(rest) = rest.strip_suffix(b"\n") else { continue };
             (id, rest)
         };
-        let kind = if positional.is_some() {
-            ObjectKind::Commit
-        } else {
-            match store.read(&id, &mut raw) {
-                Ok(kind) => kind,
-                Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
-                Err(err) => return Err(err),
-            }
+        let kind = match store.read(&id, &mut raw) {
+            Ok(kind) => kind,
+            Err(err) if positional.is_none() && matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
+            Err(err) => return Err(err),
         };
         match kind {
             ObjectKind::Commit => {
@@ -541,11 +526,27 @@ fn render<H: HashKind>(
                 let merge = list.peek().is_some();
                 let mut shown = false;
                 if merge && opts.remerge {
-                    output.header = Some(header(None)?);
-                    if let Some(plan) = reconstruction.take() {
-                        output.remerge(plan, commit.tree)?;
+                    if let (Some(a), Some(b), None) = (first, list.next(), list.next()) {
+                        // Release stdout while the private merge borrows the whole context.
+                        let Output { store, opts, paths, batches, links, queue, render, changed, .. } = output;
+                        let plan = diff.reconstruct(ctx, store, [a, b])?;
+                        output = Output {
+                            store,
+                            opts,
+                            paths,
+                            batches,
+                            links,
+                            queue,
+                            render,
+                            changed,
+                            out: ctx.out,
+                            header: Some(header(None)?),
+                        };
+                        output.queue_remerge(plan, commit.tree)?;
+                        output.flush_request()?;
                         shown = output.header.is_none();
                     } else {
+                        output.header = Some(header(None)?);
                         output.heading(false)?;
                         output
                             .out

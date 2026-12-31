@@ -48,7 +48,7 @@ pub(super) fn show<H: HashKind>(
     // Combined output retains the merge heading even when no path survives.
     let combined = opts.combined_tree;
     if combined {
-        opts.prepare_combined();
+        opts.prepare_quick();
     }
     let prefix = opts.line_prefix.clone();
     let mut keep_heading = combined;

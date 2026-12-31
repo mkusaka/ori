@@ -38,9 +38,14 @@ impl LogDiff {
         commit: &Commit<'_, H>,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        let plan = self.reconstruct(ctx, store, commit)?;
+        let mut parents = commit.parents();
+        let (Some(a), Some(b), None) = (parents.next(), parents.next(), parents.next()) else {
+            return Err(Error::unsupported("octopus remerge"));
+        };
+        let plan = self.reconstruct(ctx, store, [a, b])?;
         let mut output = self.output(store, minimum, out);
-        output.remerge(plan, commit.tree)?;
+        output.queue_remerge(plan, commit.tree)?;
+        output.flush()?;
         Ok(output.render.selected)
     }
 
@@ -48,12 +53,8 @@ impl LogDiff {
         &self,
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
-        commit: &Commit<'_, H>,
+        [a, b]: [Id<H>; 2],
     ) -> Result<Reconstruction<H>> {
-        let mut parents = commit.parents();
-        let (Some(a), Some(b), None) = (parents.next(), parents.next(), parents.next()) else {
-            return Err(Error::unsupported("octopus remerge"));
-        };
         if self.opts.harder
             || self.opts.break_rewrites
             || self.opts.reverse && self.opts.drivers.as_ref().is_some_and(|d| d.has_program())
@@ -79,25 +80,34 @@ impl LogDiff {
     }
 }
 
-impl<H: HashKind> Output<'_, H> {
-    pub(super) fn remerge(
+impl<H: HashKind> Output<'_, '_, H> {
+    pub(super) fn queue_remerge(
         &mut self,
         Reconstruction { merged, left, right }: Reconstruction<H>,
         tree: Id<H>,
     ) -> Result<()> {
         let mut plan = merged.plan;
-        // Keep every synthetic object private to this comparison.
-        for (id, data) in std::mem::take(&mut plan.blobs) {
-            self.queue.remember(id, &data);
-        }
-        // Quick mode stops queuing before pickaxe and rotation, not after them.
-        let quick = self.opts.quick && !self.opts.statuses.active() && !self.opts.content_filter();
-        tree_to_tree_with_limit(&Trees(&plan, self.store), Some(merged.root), Some(tree), self.opts.max_depth, |c| {
-            if (!quick || self.queue.pairs.is_empty()) && self.paths.matches(c.path, None)? {
-                self.queue.add(c, self.opts.reverse);
+        // Even when quick mode skips the tree walk, conflict notifications can select a heading.
+        if self.begin_comparison() {
+            tree_to_tree_with_limit(
+                &Trees(&plan, self.store),
+                Some(merged.root),
+                Some(tree),
+                self.opts.max_depth,
+                |c| {
+                    if self.accept_tree_pair() && self.paths.matches(c.path, None)? {
+                        self.queue.add(c, self.opts.reverse);
+                    }
+                    Ok(())
+                },
+            )?;
+            // Empty selections can bypass queue cleanup in flush.
+            if !self.queue.pairs.is_empty() {
+                for (id, data) in std::mem::take(&mut plan.blobs) {
+                    self.queue.remember(id, &data);
+                }
             }
-            Ok(())
-        })?;
+        }
         for message in std::mem::take(&mut plan.messages) {
             let Some(path) = message.paths.first() else { return Err(Error::corrupt("empty merge message")) };
             if !self.paths.matches(path, None)? || message.kind == fori_diff::merge::Kind::AutoMerging {
@@ -116,7 +126,7 @@ impl<H: HashKind> Output<'_, H> {
         // A pathspec without matching conflict messages needs no such pass.
         self.render.remerge_order =
             self.opts.patch && (self.paths.patterns().next().is_none() || !self.render.conflicts.is_empty());
-        self.flush()
+        Ok(())
     }
 
     pub(super) fn conflict_headers(&mut self) -> Result<()> {

@@ -109,7 +109,7 @@ pub(super) struct Refresh<H: HashKind> {
 // The tree/index walk omits unchanged paths. Merge its exceptions with the
 // ordered tracked slots, retaining tree-only deletions between slots.
 pub(super) fn compare<H: HashKind>(
-    output: &mut Output<'_, H>,
+    output: &mut Output<'_, '_, H>,
     repo: &Repository,
     overrides: &[std::ffi::OsString],
     policy: StatOptions,

@@ -165,6 +165,8 @@ impl Render {
     // Retain the text workspace and scratch buffers, not decisions or totals
     // from an earlier diff-tree --stdin comparison.
     pub(super) fn next_request(&mut self) {
+        self.conflicts.clear();
+        self.remerge_order = false;
         self.stats = Stats::default();
         self.directories = Default::default();
         self.omitted.clear();
