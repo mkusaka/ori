@@ -14,6 +14,33 @@ use std::{
     ops::Range,
 };
 
+// Keep tombstones out of the live scan when successive children prune
+// disjoint tag sets. Neither view is a substitute for publication CAS.
+#[derive(Default)]
+pub(crate) struct PlannedTags<H: HashKind> {
+    live: std::collections::BTreeMap<Vec<u8>, Id<H>>,
+    deleted: HashSet<Vec<u8>>,
+}
+
+impl<H: HashKind> PlannedTags<H> {
+    pub(crate) fn record(&mut self, name: &[u8], id: Option<Id<H>>) {
+        if !name.starts_with(b"refs/tags/") {
+            return;
+        }
+        if let Some(id) = id {
+            self.deleted.remove(name);
+            self.live.insert(name.to_vec(), id);
+        } else {
+            self.live.remove(name);
+            self.deleted.insert(name.to_vec());
+        }
+    }
+
+    pub(crate) fn expected(&self, name: &[u8], original: Option<Id<H>>) -> Option<Id<H>> {
+        if self.deleted.contains(name) { None } else { self.live.get(name).copied().or(original) }
+    }
+}
+
 // Only a fixed namespace can be checked before expanding a wildcard. Reject
 // case aliases of repository state even when running on a case-sensitive disk.
 fn custom_namespace(dst: &[u8]) -> bool {
@@ -215,6 +242,16 @@ impl<H: HashKind> Listing<H> {
         specs: &[Spec<'_>],
         scope: Prune,
     ) -> Result<Vec<(Vec<u8>, Id<H>)>> {
+        self.stale_with_tags(refs, specs, scope, None)
+    }
+
+    pub(crate) fn stale_with_tags(
+        &self,
+        refs: &dyn fori_refs::RefStore<H>,
+        specs: &[Spec<'_>],
+        scope: Prune,
+        tags: Option<&PlannedTags<H>>,
+    ) -> Result<Vec<(Vec<u8>, Id<H>)>> {
         let advertised: HashSet<_> = self.tips().map(|tip| tip.name).collect();
         let mut inverse = Vec::new();
         for spec in specs {
@@ -244,22 +281,35 @@ impl<H: HashKind> Listing<H> {
         }
         let mut stale = Vec::new();
         let mut source = Vec::new();
-        crate::ranges::ref_pages(refs, b"refs/", |page| {
-            'local: for row in page.rows().filter(|row| row.symbolic.is_none()) {
-                let mut tracked = false;
-                for spec in inverse.iter().filter(|spec| spec.matches(row.name)) {
-                    spec.expand(row.name, &mut source)?;
-                    if excluded(specs, &source) || advertised.contains(source.as_slice()) {
-                        continue 'local;
-                    }
-                    tracked = true;
+        let tags = tags.filter(|_| inverse.iter().any(|s| s.source.starts_with(b"refs/tags/")));
+        let mut consider = |name: &[u8], id| -> Result<()> {
+            let mut tracked = false;
+            for spec in inverse.iter().filter(|spec| spec.matches(name)) {
+                spec.expand(name, &mut source)?;
+                if excluded(specs, &source) || advertised.contains(source.as_slice()) {
+                    return Ok(());
                 }
-                if tracked {
-                    stale.push((row.name.to_vec(), row.id));
+                tracked = true;
+            }
+            if tracked {
+                stale.push((name.to_vec(), id));
+            }
+            Ok(())
+        };
+        crate::ranges::ref_pages(refs, b"refs/", |page| {
+            for row in page.rows().filter(|row| row.symbolic.is_none()) {
+                if !tags.is_some_and(|tags| tags.deleted.contains(row.name) || tags.live.contains_key(row.name)) {
+                    consider(row.name, row.id)?;
                 }
             }
             Ok(())
         })?;
+        if let Some(tags) = tags.filter(|tags| !tags.live.is_empty()) {
+            for (name, id) in &tags.live {
+                consider(name, *id)?;
+            }
+            stale.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
         Ok(stale)
     }
 

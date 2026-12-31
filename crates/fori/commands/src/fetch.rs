@@ -1159,7 +1159,8 @@ fn fetch<H: HashKind>(
         err
     };
     let plan = selection.map_err(map_error)?;
-    let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head).map_err(map_error)?;
+    let mut rows =
+        updates::prepare(ctx, &*refs, &plan, &observed, None, opts.force, opts.update_head).map_err(map_error)?;
     let connectivity = if opts.depth.is_none() && opts.filter.is_none() && !opts.existing_promises && !rows.is_empty() {
         crate::rev_list::FetchCheck::prepare(ctx, &*refs)?
     } else {
@@ -1168,7 +1169,7 @@ fn fetch<H: HashKind>(
     // Git odb/source-inmemory.c: an empty tree is already available to
     // FETCH_HEAD. Do not materialize it just because it was named by ID.
     let empty_tree = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
-    let stale = stale_refs(ctx, &*refs, &list, &opts, &specs, &configured)?;
+    let stale = stale_refs(ctx, &*refs, &list, &opts, &specs, &configured, None)?;
     if let Some(policy) = &mut follow {
         policy.plan_prune(remote.name, &stale)?;
     }
@@ -1298,7 +1299,7 @@ fn fetch<H: HashKind>(
     if plan.follow_tags {
         let active = if specs.is_empty() { &configured } else { &specs };
         backfill = plan.backfill(&list, active, &store)?;
-        let extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
+        let extra = updates::prepare(ctx, &*refs, &backfill, &observed, None, false, opts.update_head)?;
         if !extra.is_empty() {
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
             if let Some(session) = opts.tag_session(ctx, remote, &store, &ids)? {
@@ -1672,6 +1673,7 @@ fn stale_refs<H: HashKind>(
     opts: &Options,
     specs: &[Spec<'_>],
     configured: &[Spec<'_>],
+    tags: Option<&transfer::map::PlannedTags<H>>,
 ) -> Result<Vec<(Vec<u8>, Id<H>)>> {
     if opts.prune != Some(true) {
         return Ok(Vec::new());
@@ -1680,7 +1682,7 @@ fn stale_refs<H: HashKind>(
         explicit: !specs.is_empty() && (configured.is_empty() || opts.empty_refmap),
         empty_refmap: opts.empty_refmap,
     };
-    let stale = list.stale(refs, if specs.is_empty() { configured } else { specs }, scope)?;
+    let stale = list.stale_with_tags(refs, if specs.is_empty() { configured } else { specs }, scope, tags)?;
     updates::check_prune(ctx, refs, stale.iter().map(|(name, _)| name.as_slice()))?;
     Ok(stale)
 }

@@ -5319,6 +5319,86 @@ def staged_successor(r, mode, version='2', *, partial=False, shallow=False):
     r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
 
 
+def staged_tag_prune(r, mode, version='2'):
+    clone_source(r)
+    c = ('-C', '../client')
+    dot = r.base/'client/.git'
+    for path in ('../client', '../peer'):
+        r.setup('init', '-qb', 'main', path)
+        r.setup('-C', path, 'fetch', '-qu', '../repo', 'main:main')
+    (dot/'modules').mkdir()
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('tag', 'a')
+    r.setup('tag', '-a', '-m', 'annotation', 'b')
+    annotation = r.setup('rev-parse', 'b').strip()
+    if mode in ('gone', 'again', 'existing', 'old-back', 'old-auto', 'packed'):
+        r.setup(*c, 'tag', 'a')
+        r.setup(*c, 'tag', 'stale')
+        if mode == 'packed':
+            r.setup(*c, 'pack-refs', '--all')
+    empty_first = mode in ('gone', 'again', 'old-back', 'old-auto')
+    restore = mode in ('auto-back', 'old-back', 'old-auto')
+    peers = [('one', '../peer' if empty_first else '../repo'), ('two', '../peer')]
+    if restore or mode in ('again', 'third'):
+        peers.append(('three', '../repo' if restore else '../peer'))
+    for name, url in peers:
+        r.setup(*c, 'remote', 'add', name, url)
+    flags = ['--prune']
+    if mode in ('auto', 'auto-back', 'old-auto', 'rename', 'exclude'):
+        r.setup(*c, 'config', 'remote.two.pruneTags', 'true')
+    else:
+        flags.append('--prune-tags')
+    if mode == 'exclude':
+        r.setup(*c, 'config', '--add', 'remote.two.fetch', '^refs/tags/a')
+    if mode == 'rename':
+        r.setup(*c, 'config', 'remote.one.tagOpt', '--no-tags')
+        r.setup(*c, 'config', '--add', 'remote.one.fetch', 'refs/tags/a:refs/tags/copy')
+    if mode in ('same', 'other'):
+        r.setup('-C', '../peer', 'tag', 'a' if mode == 'same' else 'x')
+    if mode == 'many':
+        r.setup('tag', 'c')
+        r.setup('tag', 'd')
+    if mode in ('dry-run', 'no-write-fetch-head', 'append'):
+        flags.append('--'+mode)
+    if mode != 'report':
+        flags.append('-q')
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    config = (dot/'config').read_bytes()
+    yield step(*c, '-c', 'protocol.version='+version, 'fetch', '--jobs=1', '--no-auto-maintenance',
+               *flags, '--multiple', *(name for name, _ in peers))
+    assert (dot/'config').read_bytes() == config
+    expected = [b'a', b'b'] if restore else [b'a'] if mode in ('same', 'exclude') else [b'x'] if mode == 'other' else []
+    assert r.setup(*c, 'tag', '-l').splitlines() == expected
+    if restore:
+        assert r.setup(*c, 'rev-parse', 'refs/tags/b').strip() == annotation
+    if mode == 'dry-run':
+        assert not r.setup(*c, 'for-each-ref', 'refs/remotes')
+    else:
+        for name, _ in peers:
+            assert r.setup(*c, 'rev-parse', name+'/main').strip() == base
+    if mode in ('dry-run', 'no-write-fetch-head'):
+        assert receipt.read_bytes() == b'previous\n'
+    else:
+        lines = receipt.read_bytes().splitlines()
+        if mode == 'append':
+            assert lines.pop(0) == b'previous'
+        # Pruning a tag does not erase the earlier child's receipt.
+        first = [] if empty_first else [base] if mode == 'rename' else [base, annotation]
+        if mode == 'many':
+            first += [base, base]
+        ids = [base, *first, base]
+        if mode in ('same', 'other'):
+            ids.append(base)
+        if len(peers) == 3:
+            ids.append(base)
+        if restore:
+            ids += [base, annotation]
+        assert [line.split(b'\t')[0] for line in lines] == ids, (mode, lines)
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def staged_alias_tags(r, mode, version='2'):
     clone_source(r)
     c = ('-C', '../client')
@@ -17345,6 +17425,25 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.interior-dry': lambda r: staged_interior(r, 'dry'),
          'fetch.interior-noop': lambda r: staged_interior(r, 'noop'),
          'fetch.interior-repair': lambda r: staged_interior(r, 'repair'),
+         'fetch.serial-prune-new': lambda r: staged_tag_prune(r, 'new'),
+         'fetch.serial-prune-gone': lambda r: staged_tag_prune(r, 'gone'),
+         'fetch.serial-prune-again': lambda r: staged_tag_prune(r, 'again', '0'),
+         'fetch.serial-prune-existing': lambda r: staged_tag_prune(r, 'existing'),
+         'fetch.serial-prune-packed': lambda r: staged_tag_prune(r, 'packed'),
+         'fetch.serial-prune-same': lambda r: staged_tag_prune(r, 'same'),
+         'fetch.serial-prune-other': lambda r: staged_tag_prune(r, 'other'),
+         'fetch.serial-prune-auto': lambda r: staged_tag_prune(r, 'auto', '1'),
+         'fetch.serial-prune-auto-back': lambda r: staged_tag_prune(r, 'auto-back'),
+         'fetch.serial-prune-rename': lambda r: staged_tag_prune(r, 'rename'),
+         'fetch.serial-prune-exclude': lambda r: staged_tag_prune(r, 'exclude'),
+         'fetch.serial-prune-many': lambda r: staged_tag_prune(r, 'many'),
+         'fetch.serial-prune-dry': lambda r: staged_tag_prune(r, 'dry-run'),
+         'fetch.serial-prune-third': lambda r: staged_tag_prune(r, 'third'),
+         'fetch.serial-prune-no-head': lambda r: staged_tag_prune(r, 'no-write-fetch-head'),
+         'fetch.serial-prune-append': lambda r: staged_tag_prune(r, 'append'),
+         'fetch.serial-prune-report': lambda r: staged_tag_prune(r, 'report'),
+         'fetch.serial-prune-old-back': lambda r: staged_tag_prune(r, 'old-back'),
+         'fetch.serial-prune-old-auto': lambda r: staged_tag_prune(r, 'old-auto'),
          'fetch.serial-tag-tip': lambda r: staged_alias_tags(r, 'tip'),
          'fetch.serial-tag-light': lambda r: staged_alias_tags(r, 'light', '0'),
          'fetch.serial-tag-backfill': lambda r: staged_alias_tags(r, 'backfill'),

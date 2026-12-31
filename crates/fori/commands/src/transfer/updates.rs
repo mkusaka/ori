@@ -107,6 +107,7 @@ pub(crate) fn prepare<'a, H: HashKind>(
     refs: &dyn RefStore<H>,
     plan: &'a Plan<'_, H>,
     observed: &HashMap<Vec<u8>, Id<H>>,
+    tags: Option<&super::map::PlannedTags<H>>,
     force: bool,
     update_head: bool,
 ) -> Result<Vec<Mapped<'a, H>>> {
@@ -162,7 +163,15 @@ pub(crate) fn prepare<'a, H: HashKind>(
         complete_destinations(&page, next)?.rows().map(|r| (r.name, (r.id, r.symbolic.is_some()))).collect();
     let mut explicit_symref = false;
     rows.retain_mut(|row| {
-        let Some(&(id, symbolic)) = row.dest.and_then(|name| old.get(name.as_bytes())) else { return true };
+        let Some(name) = row.dest.map(RefName::as_bytes) else { return true };
+        let mut current = old.get(name).copied();
+        if let Some(tags) = tags
+            && name.starts_with(b"refs/tags/")
+            && !matches!(current, Some((_, true)))
+        {
+            current = tags.expected(name, current.map(|(id, _)| id)).map(|id| (id, false));
+        }
+        let Some((id, symbolic)) = current else { return true };
         if row.entry == Entry::AutoTag {
             return false;
         }

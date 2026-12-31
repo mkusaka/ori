@@ -1548,6 +1548,96 @@ exec git-upload-pack ../source
         print(algo, 'staged successor' if successor else 'staged mixed tags', mode, 'PASS', flush=True)
 
 
+def staged_tag_prune(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    for mode in ('disconnect', 'identical', 'different', 'replace', 'symbolic', 'locked'):
+        root = base/mode
+        r = overlap.Repo(root, cli, trace, table, algorithm=algo)
+        r.git('clone -q --no-local . ../source')
+        r.git('clone -q --no-local . ../empty')
+        r.git('-C ../source tag release')
+        tip = r.git('rev-parse HEAD')
+        other = r.git('rev-parse HEAD^')
+        r.git('remote add one ../source')
+        r.git('remote add two two:src')
+        (r.dot/'modules').mkdir()
+        receipt = r.dot/'FETCH_HEAD'
+        receipt.write_bytes(b'previous\n')
+        config = (r.dot/'config').read_bytes()
+        before = r.git('for-each-ref')
+        ssh = root/'ssh'
+        ssh.write_text('''#!/bin/sh
+set -eu
+test "$1" = two
+test "$(cat .git/FETCH_HEAD)" = previous
+test -z "$(git for-each-ref refs/tags refs/remotes)"
+touch ../private
+case "$CHANGE" in
+    disconnect) exit 1 ;;
+    identical) git tag release HEAD ;;
+    different) git tag release HEAD^ ;;
+esac
+exec git-upload-pack ../empty
+''')
+        ssh.chmod(0o755)
+        r.env.update(GIT_SSH=str(ssh.resolve()), GIT_SSH_VARIANT='simple', CHANGE=mode)
+        if mode in ('replace', 'symbolic'):
+            # Change the tag after its creation, before the next child's prune.
+            hook = r.dot/'hooks/reference-transaction'
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text('''#!/bin/sh
+set -eu
+if test "$1" = committed && grep -q 'refs/remotes/one/main$'; then
+    if test "$CHANGE" = replace; then
+        git -c core.hooksPath=/dev/null update-ref refs/tags/release HEAD^ HEAD
+    else
+        git -c core.hooksPath=/dev/null symbolic-ref refs/tags/release refs/heads/main
+    fi
+    touch ../changed
+fi
+''')
+            hook.chmod(0o755)
+        cmd = 'fetch -q --jobs=1 --prune --prune-tags --multiple one two'
+        if mode == 'locked':
+            # No incoming branch edit: the stale deletion alone needs the lock.
+            r.git('tag stale')
+            r.git('update-ref refs/remotes/one/main HEAD')
+            r.git('remote set-url one ../empty')
+            lock = r.dot/('reftable/tables.list.lock' if table else 'refs/tags/stale.lock')
+            lock.write_bytes(b'peer\n')
+            inode = lock.stat().st_ino
+            result = r.run(cmd.removesuffix(' two'), exe=cli)
+            assert result.returncode and b'locked submodule fetch reference' in result.stderr, result
+            assert receipt.read_bytes() == b'previous\n' and r.git('rev-parse stale') == tip
+            assert lock.stat().st_ino == inode and lock.read_bytes() == b'peer\n'
+            lock.unlink()
+            assert not r.run(cmd.removesuffix(' two'), exe=cli).returncode and not r.git('tag -l')
+            r.git('--no-lazy-fetch fsck --full --strict')
+            print(algo, 'staged tag prune locked retry PASS', flush=True)
+            continue
+        result = r.run(cmd, exe=cli)
+        assert (root/'private').exists(), result
+        assert (r.dot/'config').read_bytes() == config
+        assert not list(r.dot.rglob('*.lock')) and not list(r.dot.rglob('*.keep'))
+        assert r.git('rev-parse main') == tip
+        assert result.returncode and not r.git('for-each-ref refs/remotes/two'), result
+        if mode == 'disconnect':
+            assert receipt.read_bytes() == b'previous\n' and r.git('for-each-ref') == before
+            r.env['CHANGE'] = 'retry'
+            result = r.run(cmd, exe=cli)
+            assert not result.returncode and not r.git('tag -l'), result
+            assert r.git('rev-parse one/main') == r.git('rev-parse two/main') == tip
+            assert [line.split(b'\t')[0] for line in receipt.read_bytes().splitlines()] == [tip]*3
+        else:
+            assert r.git('rev-parse refs/tags/release') == (other if mode in ('different', 'replace') else tip)
+            if mode in ('replace', 'symbolic'):
+                assert (root/'changed').exists() and r.git('rev-parse one/main') == tip
+            if mode == 'symbolic':
+                assert r.git('symbolic-ref refs/tags/release') == b'refs/heads/main'
+        r.git('--no-lazy-fetch fsck --full --strict')
+        print(algo, 'staged tag prune', mode, 'PASS', flush=True)
+
+
 def staged_pair_retry(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -2024,6 +2114,7 @@ def check(base, cli):
         staged_alias_boundary(base/('alias-boundary'+str(table)), cli, trace, table)
         staged_alias_promises(base/('alias-promises'+str(table)), cli, trace, table)
         staged_pair_retry(base/('pair'+str(table)), cli, trace, table)
+        staged_tag_prune(base/('tag-prune'+str(table)), cli, trace, table)
         staged_mixed_tags(base/('mixed-tags'+str(table)), cli, trace, table)
         staged_mixed_tags(base/('successor'+str(table)), cli, trace, table, successor=True)
         family_preflight(base/('family'+str(table)), cli, trace, table)

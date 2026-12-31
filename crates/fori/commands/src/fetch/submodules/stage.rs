@@ -57,6 +57,7 @@ pub(crate) struct Pending<H: HashKind> {
     scratch: Arc<Claimed>,
     reused: bool,
     can_offer: bool,
+    serial: bool,
     shallow: Option<transfer::shallow::Boundary<H>>,
     packs: Vec<ReceivedPack<H>>,
     rows: Vec<Row<H>>,
@@ -75,7 +76,7 @@ pub(crate) struct Pending<H: HashKind> {
 // two stores for local reads, never a chain of dependent alternates.
 #[derive(Default)]
 pub(super) struct Serial<H: HashKind> {
-    tags: HashSet<Vec<u8>>,
+    tags: transfer::map::PlannedTags<H>,
     producer: Option<Producer<H>>,
 }
 
@@ -131,13 +132,13 @@ impl<H: HashKind> Serial<H> {
     pub(super) fn remember(&mut self, plan: &Pending<H>) {
         if !plan.opts.dry_run {
             for (name, _) in &plan.stale {
-                self.tags.remove(name);
+                self.tags.record(name, None);
             }
             for row in &plan.rows {
                 if let Some(name) = &row.dest
-                    && name.starts_with(b"refs/tags/")
+                    && row.action != Action::Same
                 {
-                    self.tags.insert(name.clone());
+                    self.tags.record(name, Some(row.new));
                 }
             }
         }
@@ -167,7 +168,12 @@ impl<H: HashKind> Serial<H> {
     }
 }
 
-fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<'_, H>]) -> Result<()> {
+fn check_writes<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: &Options,
+    rows: &[Decided<'_, H>],
+    stale: &[(Vec<u8>, Id<H>)],
+) -> Result<()> {
     if opts.dry_run {
         return Ok(());
     }
@@ -191,22 +197,20 @@ fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<
             Ok(_) => Err(Error::invalid("locked submodule fetch reference")),
         }
     };
+    let updates =
+        rows.iter().filter(|row| row.action != Action::Same).filter_map(|row| row.dest.map(RefName::as_bytes));
+    let mut writes = updates.chain(stale.iter().map(|(name, _)| name.as_slice()));
     if layout.ref_storage == fori_repo::RefStorage::Reftable {
-        if rows.iter().any(|row| row.action != Action::Same && row.dest.is_some()) {
+        if writes.next().is_some() {
             unlocked(&layout.common_dir.join("reftable/tables.list.lock"))?;
         }
         return Ok(());
     }
-    for row in rows {
-        if row.action == Action::Same {
-            continue;
-        }
-        if let Some(dest) = row.dest {
-            use std::os::unix::ffi::OsStrExt;
-            let lock = [dest.as_bytes(), b".lock"].concat();
-            let path = layout.common_dir.join(std::ffi::OsStr::from_bytes(&lock));
-            unlocked(&path)?;
-        }
+    for name in writes {
+        use std::os::unix::ffi::OsStrExt;
+        let lock = [RefName::qualified(name)?.as_bytes(), b".lock"].concat();
+        let path = layout.common_dir.join(std::ffi::OsStr::from_bytes(&lock));
+        unlocked(&path)?;
     }
     Ok(())
 }
@@ -295,22 +299,16 @@ pub(super) fn prepare<H: HashKind>(
     // Select tags against both stores even if the transfer needs a new pack.
     let view = candidate.as_ref().map_or(&store, |(_, store)| store);
     let plan = opts.plan(&list, remote, &specs, &configured, view, &mut session)?;
-    // find_non_local_tags skips names, not target IDs. Explicit mappings
-    // still require their own receipt and update checks.
-    let skip_planned = |rows: &mut Vec<updates::Mapped<'_, H>>| {
-        if let Some(s) = serial
-            && !s.tags.is_empty()
-        {
-            rows.retain(|row| row.entry != Entry::AutoTag || !s.tags.contains(row.source));
-        }
-    };
-    let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
-    skip_planned(&mut rows);
-    let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured)?;
+    let tags = serial.map(|s| &s.tags);
+    let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, tags, opts.force, opts.update_head)?;
+    let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured, tags)?;
     if let Some(policy) = &mut follow {
         policy.plan_prune(remote.name, &stale)?;
     }
-    if stale.iter().any(|(name, id)| observed.get(name) != Some(id)) {
+    if stale.iter().any(|(name, id)| {
+        let original = observed.get(name).copied();
+        tags.map_or(original, |tags| tags.expected(name, original)) != Some(*id)
+    }) {
         return Err(Error::invalid("tracking reference changed during transfer"));
     }
     let prune_widths = super::super::prune_widths(ctx, &store, &opts, &stale, &rows)?;
@@ -421,8 +419,7 @@ pub(super) fn prepare<H: HashKind>(
     let backfill;
     if plan.follow_tags && !local {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
-        let mut extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
-        skip_planned(&mut extra);
+        let extra = updates::prepare(ctx, &*refs, &backfill, &observed, tags, false, opts.update_head)?;
         if !extra.is_empty() {
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
             if let Some(session) = opts.tag_session(ctx, remote, &store, &ids)? {
@@ -511,7 +508,7 @@ pub(super) fn prepare<H: HashKind>(
     if rows.iter().any(|r| r.action == Action::Reject) {
         return Err(Error::invalid("recursive fetch update rejected"));
     }
-    check_writes(ctx, &opts, &rows)?;
+    check_writes(ctx, &opts, &rows, &stale)?;
     let widths = super::super::display_widths(ctx, &store, &opts, &rows)?;
     let head = follow.and_then(|policy| Some((policy, list.unique_head()?.to_vec())));
     let mut children = children(ctx, &store, tips, shallow.as_ref(), &opts, depth)?;
@@ -609,6 +606,7 @@ pub(super) fn prepare<H: HashKind>(
     Ok(Some(Pending {
         replay,
         can_offer: negotiate,
+        serial: serial.is_some(),
         opts,
         scratch: Arc::new(scratch),
         reused: local || mixed.is_some(),
@@ -743,6 +741,8 @@ impl<H: HashKind> Pending<H> {
         for row in &mut rows {
             if let Some(name) = row.dest
                 && row.action != Action::Same
+                // Later prunes rely on this creation, not a peer's identical tag.
+                && !(self.serial && name.as_bytes().starts_with(b"refs/tags/"))
                 && refs.resolve(name)?.id == Some(row.new)
             {
                 row.action = Action::Same;
