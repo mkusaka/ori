@@ -204,7 +204,8 @@ jobs:
     needs: compat-linux-tools
     if: *full
     name: &compat-name compat (${{ matrix.os }}, ${{ matrix.kind }}, ${{ matrix.main }})${{ matrix.part != 0 && format(' part {0}', matrix.part) || '' }}
-    timeout-minutes: 60
+    # The unsplit x64 panels take 49 to more than 60 minutes.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
