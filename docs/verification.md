@@ -3325,8 +3325,8 @@ and consumes exactly the appended bytes.
 The source must satisfy F127's row encoding relation with matching marks,
 valid stages, NUL-free paths and the stated header and search contracts.
 The harness assumes exact predecessor equality, supplied boundary flags
-and clipping, uses an image starting at zero, and projects source offsets
-with an identity callback. It does not establish canonical encoding for
+and clipping. Its standalone decoder starts at zero and the offset callback
+is the identity. It does not establish canonical encoding for
 arbitrary accepted indexes, verify the enclosing emitter or prove rollback
 after offset overflow. The regression keeps a restart but changes its
 strip from one byte to two, moves two other boundaries, and checks both
@@ -3368,14 +3368,14 @@ F127's output history, `write` advances through F129 windows until the
 source range is exhausted. The output ordinal counts the preceding rows
 plus the rows consumed from this range. After the first window the last
 source path is also the output predecessor, even across a restart. Only
-the initial path comparison is supplied.
+the initial path comparison is supplied by the caller.
 
 `extend` adds every returned mark and field to the same history. A window
 can add a record only at its first row. A block can span several windows
 or begin in the preceding output. On success the old bytes and marks are
 preserved, the mark count increases by exactly the range length, and the
 history covers the resulting bytes and IEOT pairs. An offset failure in
-this adapter implies the transient output length plus the source row cut
+this adapter implies the transient image length plus the source row cut
 exceeds the 32-bit limit; this is not an exact size test or rollback proof.
 
 `check` writes a prefix with F127, appends a raw suffix, then runs F127's
@@ -3383,7 +3383,7 @@ sequential reader over both in one pass. It checks every mark and restart
 record and leaves the supplied extension bytes unread. The output row
 sequence must match the selected source range at the indicated ordinals.
 F129's source conditions and F127's path and reader contracts apply; the
-image begins at zero with a supplied 12-byte header. The checked loop is
+standalone check starts at zero with a supplied 12-byte header. The loop is
 an adapter, not the capturing closure in `emit.rs` or a proof of splice
 planning. The regression compares a shifted staged range after two changed
 rows with a full v3-to-v4 conversion, including the final short block.
@@ -3409,7 +3409,7 @@ This requires a valid plan partition with in-bounds raw ranges, a 32-bit
 count, valid stages and NUL-free paths, F129's encoded source, a supplied
 12-byte header and F127's reader contracts. It does not prove edit-to-plan
 construction, native slice equality internals, the capturing emitter
-closure, failure rollback or extension contents. The regression alternates
+closure or extension contents. F135 checks in-memory rollback. The regression alternates
 changed stages, deletions and raw ranges, including a two-byte strip after
 a long insertion, and checks all rows against plan lookup and explicit
 expected paths, stages and modes.
@@ -3440,6 +3440,38 @@ replay does not depend on its result. This does not check how path edits
 become sorted cuts, choose racy paths, or validate the edits. The regression
 covers a directory deletion spanning several smudges, two replacement
 stages, and an insertion immediately before a surviving smudge.
+
+### F133–F135 — append a mixed v4 image, read its IEOT and roll back errors (F70/F60)
+
+F133 generalizes the F132 path to an arbitrary caller buffer. `raw_rows.rs`
+uses production `output::mark` and `output::position` relative to the saved
+origin, including after a first-row rewrite. `raw_range::rebase` proves the
+absolute field ranges and the same history on the DIRC suffix equivalent.
+The prefix through the supplied header survives raw and changed pieces,
+even when an offset fails after some bytes have already been written.
+
+F134 connects F127's row history to F121/F122 without assuming an offset
+vector or copy lengths. `appended_rows::blocks` advances the block proof
+one field at a time using the actual marks and pairs. `records::write`
+frames these pairs or emits nothing if the table is disabled. The sequential
+reader records each observed position from its cursor, without seeking to
+the marks. At the returned suffix, `inspect` decodes the IEOT length and
+passes exactly that payload and the observed positions to the production
+`table::read` adapter. The result contains precisely the restart ordinals.
+The remaining supplied bytes are unchanged. This checks the generated
+record at the row cut, not selection among duplicate extensions.
+
+F135 calls production `output::finish` with the original append position.
+Row offset failure, an oversized IEOT payload, or a supplied late error
+restores all caller bytes and returns no marks. On success the buffer
+remains intact and the complete mark vector is returned. A late error can
+follow any supplied partial suffix. Earlier failures take precedence.
+The regression appends after another index, forces invalid TREE data after
+IEOT emission, then retries and checks both the prefix and the new table.
+
+F132's input and reader contracts still apply. This is an in-memory result
+for the checked adapter, not a proof of the full `emit.rs` closure, actual
+extension or checksum failures, process interruption or filesystem writes.
 
 ## Properties
 

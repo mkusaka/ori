@@ -58,7 +58,10 @@ proof fn extend(rows: Seq<Entry>, empty: &[u8], width: usize, bytes: Seq<u8>, da
     assert(history(rows, empty, width, 0, out, at, all.drop_last(), prior(pairs, width, i)));
     assert(previous(part, j, prev) == previous(rows, i, empty));
     assert(part[j] == rows[i]);
-    assert(encoded(out, at, end, part[j], previous(part, j, prev), true, j == 0 && starts(width, first)));
+    assert(encoded(out, at, end, part[j], previous(part, j, prev), true, j == 0 && starts(width, first))) by {
+        reveal(raw_selection::fields);
+        assert(actual[j] < stop(actual, out.len() as int, j));
+    }
     push(rows, empty, width, out, actual[j], end, all.drop_last(), prior(pairs, width, i), pairs);
     assert(all.drop_last().push(actual[j]) =~= all);
 }
@@ -83,22 +86,44 @@ proof fn part(rows: Seq<Entry>, from: usize, end: usize, image: Seq<Entry>, firs
     assert(range[next - from - 1] == rows[next - 1]);
 }
 
+// Move between absolute byte ranges and the same history on the DIRC suffix.
+proof fn rebase(rows: Seq<Entry>, empty: &[u8], width: usize, origin: usize, out: Seq<u8>,
+    end: int, marks: Seq<u32>, pairs: Seq<u8>)
+    requires origin <= out.len(),
+    ensures history(rows, empty, width, origin, out, end, marks, pairs) ==
+        history(rows, empty, width, 0, out.skip(origin as int), end-origin, marks, pairs),
+    decreases marks.len(),
+{
+    reveal_with_fuel(history, 2);
+    if marks.len() == 0 || marks.len() > rows.len() { return; }
+    let i = marks.len()-1;
+    let at = origin + marks[i];
+    let name = at + super::row::width(rows[i].id@, rows[i].flags);
+    rebase(rows, empty, width, origin, out, at, marks.drop_last(), prior(pairs, width, i));
+    if at < name <= end <= out.len() {
+        let image = out.skip(origin as int);
+        assert(image.subrange(at-origin, name-origin) =~= out.subrange(at, name));
+        assert(image.subrange(name-origin, end-origin) =~= out.subrange(name, end));
+    }
+}
+
 // The input prefix may already contain converted or changed rows. The
 // first comparison is supplied; every later predecessor comes from this piece.
 pub(super) fn write<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_starts: &[usize],
-    empty: &'a [u8], from: usize, end: usize, image: &[Entry<'a>], width: usize, same: bool,
+    empty: &'a [u8], from: usize, end: usize, image: &[Entry<'a>], width: usize, same: bool, origin: usize,
     out: &mut Vec<u8>, marks: &mut Vec<u32>, pairs: &mut Vec<u8>) -> (ok: bool)
     requires source(bytes@, rows@, offsets@, cut, old_starts@, empty),
         matches(rows@, from, end, image@, old(marks).len()),
-        history(image@, empty, width, 0, old(out)@, old(out).len() as int, old(marks)@, old(pairs)@),
+        origin <= old(out).len(),
+        history(image@, empty, width, origin, old(out)@, old(out).len() as int, old(marks)@, old(pairs)@),
         same == (previous(rows@, from as int, empty)@ == previous(image@, old(marks).len() as int, empty)@),
-    ensures ok ==> {
-        &&& final(marks).len() == old(marks).len() + (end - from)
-        &&& final(out).len() >= old(out).len() && final(out)@.take(old(out).len() as int) == old(out)@
-        &&& final(marks)@.take(old(marks).len() as int) == old(marks)@
-        &&& history(image@, empty, width, 0, final(out)@, final(out).len() as int, final(marks)@, final(pairs)@)
-    },
-        !ok ==> final(out).len() + cut > u32::MAX,
+    ensures final(out).len() >= old(out).len(), final(out)@.take(old(out).len() as int) == old(out)@,
+        ok ==> {
+            &&& final(marks).len() == old(marks).len() + (end - from)
+            &&& final(marks)@.take(old(marks).len() as int) == old(marks)@
+            &&& history(image@, empty, width, origin, final(out)@, final(out).len() as int, final(marks)@, final(pairs)@)
+        },
+        !ok ==> final(out).len() - origin + cut > u32::MAX,
 {
     let first = marks.len();
     let mut prev = if first == 0 { empty } else { image[first-1].path };
@@ -111,27 +136,33 @@ pub(super) fn write<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: 
             first == old(marks).len(), marks.len() == first + (pos - from),
             out.len() >= old(out).len(), out@.take(old(out).len() as int) == old(out)@,
             marks@.take(first as int) == old(marks)@,
-            history(image@, empty, width, 0, out@, out.len() as int, marks@, pairs@),
+            origin <= old(out).len(), history(image@, empty, width, origin, out@, out.len() as int, marks@, pairs@),
             prev == previous(image@, marks.len() as int, empty),
             (pos > from || same) == (previous(rows@, pos as int, empty)@ == prev@),
         decreases end - pos,
     {
-        if out.len() > u32::MAX as usize { return false; }
+        if out.len() - origin > u32::MAX as usize { return false; }
         let ordinal = first + (pos - from);
-        let ghost before = out@;
+        proof { rebase(image@, empty, width, origin, out@, out.len() as int, marks@, pairs@); }
+        let ghost before = out@.skip(origin as int);
         let ghost prior_marks = marks@;
         let ghost data = pairs@;
         let Some((next, added)) = raw_selection::check(bytes, rows, offsets, cut, old_starts,
-            empty, pos, end, ordinal, image.len(), width, prev, pos > from || same, out, pairs)
-            else { return false };
+            empty, pos, end, ordinal, image.len(), width, prev, pos > from || same, origin, out, pairs)
+            else {
+                assert(out@.take(old(out).len() as int) =~= old(out)@);
+                return false;
+            };
         marks.extend_from_slice(&added);
         proof {
             part(rows@, from, end, image@, first, pos, next);
-            extend(image@, empty, width, before, data, prior_marks, out@, pairs@, added@, added.len() as int);
+            let suffix = out@.skip(origin as int);
+            extend(image@, empty, width, before, data, prior_marks, suffix, pairs@, added@, added.len() as int);
             assert(added@.take(added.len() as int) =~= added@);
-            assert(stop(added@, out.len() as int, added.len() - 1) == out.len());
+            assert(stop(added@, out.len()-origin, added.len() - 1) == out.len()-origin);
             assert(marks@ =~= prior_marks + added@);
-            assert(history(image@, empty, width, 0, out@, out.len() as int, marks@, pairs@));
+            assert(history(image@, empty, width, 0, suffix, out.len()-origin, marks@, pairs@));
+            rebase(image@, empty, width, origin, out@, out.len() as int, marks@, pairs@);
             assert(out@.take(old(out).len() as int) =~= old(out)@);
             assert(marks@.take(first as int) =~= old(marks)@);
         }
@@ -160,7 +191,7 @@ fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_
     let width = block::width(image.len(), requested);
     let Some((mut out, mut marks, mut pairs)) = super::restart_rows::check(image, header, 0, width, empty, first)
         else { return };
-    if !write(bytes, rows, offsets, cut, old_starts, empty, from, end, image, width, same,
+    if !write(bytes, rows, offsets, cut, old_starts, empty, from, end, image, width, same, 0,
         &mut out, &mut marks, &mut pairs) { return; }
     let ghost last = out.len() as int;
     let ghost body = out@;
@@ -168,7 +199,7 @@ fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_
     assert(out@.take(last) =~= body);
     proof { preserve(image@, empty, width, 0, body, last, marks@, pairs@, out@); }
     let tail = replay(&out, image, image.len(), empty, 0, width, Ghost(last), Ghost(marks@),
-        Ghost(pairs@), decode, find);
+        Ghost(pairs@), &mut Vec::new(), decode, find);
     assert(tail@ =~= extensions@);
 }
 }

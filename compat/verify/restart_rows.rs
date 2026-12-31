@@ -76,27 +76,32 @@ proof fn append(rows: Seq<Entry>, empty: &[u8], width: usize, base: usize,
 // rows first, then compares its cursor with the recorded position.
 pub(super) fn replay<'a>(disk: &'a [u8], rows: &[Entry], n: usize, empty: &[u8], base: usize, width: usize,
     Ghost(end): Ghost<int>, Ghost(marks): Ghost<Seq<u32>>, Ghost(data): Ghost<Seq<u8>>,
-    decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy)
+    positions: &mut Vec<u32>, decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy)
     -> (tail: &'a [u8])
-    requires base + 12 <= disk.len(), n == marks.len() <= rows.len() <= u32::MAX, clean(rows@),
+    requires old(positions).len() == 0, base + 12 <= disk.len(), n == marks.len() <= rows.len() <= u32::MAX, clean(rows@),
         history(rows@, empty, width, base, disk@, end, marks, data),
         forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].stage <= 3,
         forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
         forall|a: [u8; 4], v: u32| #[trigger] decode.ensures((a,), v) ==> v == stat_words::be(a@, 0),
         forall|s: &[u8]| #[trigger] find.requires((s,)),
         forall|s: &[u8], v: Option<usize>| #[trigger] find.ensures((s,), v) ==> compressed::first(s@, v),
-    ensures tail@ == disk@.skip(end), base + 12 <= end <= disk.len(),
+    ensures tail@ == disk@.skip(end), base + 12 <= end <= disk.len(), final(positions)@ == marks,
     decreases n,
 {
     reveal_with_fuel(history, 2);
-    if n == 0 { return &disk[base + 12..]; }
+    if n == 0 {
+        assert(positions@ =~= marks);
+        return &disk[base + 12..];
+    }
     let i = n - 1;
     let ghost start = base + marks[i as int];
     let ghost before = prior(data, width, i as int);
     let cursor = replay(disk, rows, i, empty, base, width, Ghost(start), Ghost(marks.drop_last()),
-        Ghost(before), decode, find);
+        Ghost(before), positions, decode, find);
     let observed = output::position(base, disk.len() - cursor.len());
     assert(observed == marks[i as int]);
+    positions.push(observed as u32);
+    assert(positions@ =~= marks);
     let e = &rows[i];
     let prev = if i == 0 { empty } else { rows[i-1].path };
     let restart = width > 0 && i % width == 0;
@@ -189,7 +194,7 @@ fn complete(rows: &[Entry], out: Vec<u8>, base: usize, requested: usize, extensi
     assert(out@.take(end) =~= bytes);
     proof { preserve(rows@, empty, width, base, bytes, end, marks@, pairs@, out@); }
     let rest = replay(&out, rows, rows.len(), empty, base, width, Ghost(end), Ghost(marks@),
-        Ghost(pairs@), decode, find);
+        Ghost(pairs@), &mut Vec::new(), decode, find);
     assert(rest@ =~= extensions@);
 }
 }

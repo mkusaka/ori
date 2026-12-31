@@ -1819,6 +1819,9 @@ PROOFS = [
         ("build", INDEX_CUTS, "cut.range.end, cut.smudge)", "cut.range.end, false)", "invariant not satisfied at end of loop body"),
         ("build", INDEX_CUTS, "next = after;", "next = cut.range.end;", "invariant not satisfied at end of loop body"),
         ("check", "compat/verify/cut_rows.rs", "cuts::build(edits, rows.len(), extended)", "cuts::build(&[], rows.len(), extended)", "assertion failed"),
+        ("copy", "compat/verify/raw_rows.rs", "output::position(origin, out.len())", "output::position(0, out.len())", "postcondition not satisfied"),
+        ("write", INDEX_RECORDS, "if !data.is_empty()", "if true", "postcondition not satisfied"),
+        ("finish", INDEX_OUTPUT, "out.truncate(start)", "out.truncate(0)", "postcondition not satisfied"),
     ]),
     ("F75", "verus", "compat/verify/fori_arena.rs", set(), [
         ("expand", INDEX_ARENA, "let start = names.len();", "let start = 0usize;", "postcondition not satisfied"),

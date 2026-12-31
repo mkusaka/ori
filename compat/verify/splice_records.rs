@@ -25,7 +25,7 @@ pub(super) open spec fn chain(offsets: Seq<u32>, width: usize, data: Seq<u8>, en
     }
 }
 
-spec fn boundary(width: usize, count: int, n: int) -> int {
+pub(super) open spec fn boundary(width: usize, count: int, n: int) -> int {
     if width == 0 || n % (width as int) == 0 { n }
     else {
         let stop = n + width - n % (width as int);
@@ -33,12 +33,12 @@ spec fn boundary(width: usize, count: int, n: int) -> int {
     }
 }
 
-spec fn built(offsets: Seq<u32>, width: usize, data: Seq<u8>, n: int) -> bool {
+pub(super) open spec fn built(offsets: Seq<u32>, width: usize, data: Seq<u8>, n: int) -> bool {
     if width == 0 { data.len() == 0 }
     else { chain(offsets, width, data, boundary(width, offsets.len() as int, n)) }
 }
 
-proof fn advance(offsets: Seq<u32>, width: usize, start: usize, len: usize,
+pub(super) proof fn advance(offsets: Seq<u32>, width: usize, start: usize, len: usize,
     before: Seq<u8>, after: Seq<u8>)
     requires built(offsets, width, before, start as int), offsets.len() <= u32::MAX,
         0 < len, start + len <= offsets.len(),

@@ -2274,6 +2274,44 @@ fn relocated_offsets_stop_at_the_first_unrepresentable_row() {
 }
 
 #[test]
+fn mixed_v4_append_rolls_back_after_records_and_can_retry_at_the_same_origin() -> Result<()> {
+    let paths = ["dir/a", "dir/b", "dir/c", "dir/d", "dir/e", "dir/f", "dir/g"];
+    let rows = paths.map(|name| (name.as_bytes(), 0));
+    let seed = Index::<Sha1>::parse(encoded(4, &rows)?)?;
+    let mut puts = Vec::new();
+    for i in 0..rows.len() {
+        let id = Id::from_bytes(&[i as u8 + 1; Sha1::LEN]).ok_or_else(bad)?;
+        puts.push(Edit::Put(Entry { id, ..seed.row(i)? }));
+    }
+    let mut bytes = Vec::new();
+    seed.splice(&puts, &Default::default())?.with_acceleration(true, 3).write(None, &mut bytes)?;
+    let original = Index::<Sha1>::parse(bytes)?;
+    let edits = [Edit::Remove(b"dir/a"), Edit::Put(Entry { path: b"dir/b-long", ..original.row(1)? })];
+    let plan = original.splice(&edits, &Default::default())?.with_acceleration(true, 3);
+    let prefix = original.as_bytes();
+    let mut out = prefix.to_vec();
+    // A non-null index reaches TREE validation only after writing the row and IEOT bytes.
+    assert!(plan.write_with_offsets(Some(b"invalid"), &mut out).is_err());
+    assert_eq!(out, prefix);
+    assert!(plan.write(Some(b"invalid"), &mut out).is_err());
+    assert_eq!(out, prefix);
+    let marks = plan.write_with_offsets(None, &mut out)?;
+    let index = Index::<Sha1>::parse(out.split_off(prefix.len()))?;
+    assert_eq!(out, prefix);
+    index.verify_checksum()?;
+    assert_eq!(marks.len(), 7);
+    assert_eq!(marks[0], 12);
+    assert_eq!(index.blocks()?, [0, 3, 6]);
+    let words = [1, marks[0], 3, marks[3], 3, marks[6], 1].map(u32::to_be_bytes);
+    assert_eq!(index.extension(b"IEOT"), Some(words.as_flattened()));
+    for (i, mark) in marks.into_iter().enumerate() {
+        assert_eq!(index.offset(i)?, mark as usize);
+        assert_eq!(index.row(i)?, plan.entry(i)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn truncated_last_run_rolls_back_the_whole_appended_image() -> Result<()> {
     let mut index = Index::<Sha1>::parse(encoded(2, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0)])?)?;
     let options = WriteOptions { allow_null: true, ..Default::default() };
@@ -2823,9 +2861,10 @@ fn mixed_v4_pieces_use_the_last_emitted_path_at_every_join() -> Result<()> {
         Edit::Put(Entry { mode: 0o100755, ..original.row(9)? }),
     ];
     let plan = original.splice(&edits, &options)?.with_acceleration(true, 3);
-    let mut out = Vec::new();
+    let mut out = b"DIRC\0IEOT".to_vec();
     let marks = plan.write_with_offsets(None, &mut out)?;
-    let index = Index::<Sha1>::parse(out)?;
+    let index = Index::<Sha1>::parse(out.split_off(9))?;
+    assert_eq!(out, b"DIRC\0IEOT");
     index.verify_checksum()?;
     assert_eq!(index.blocks()?, [0, 4, 8]);
     let paths: &[&[u8]] =
@@ -2930,6 +2969,8 @@ fn raw_restarts_clip_uneven_source_blocks_without_shortening_output_records() ->
         index.verify_checksum()?;
         assert_eq!(index.blocks()?, if requested == 0 { vec![] } else { vec![0, 3, 6] });
         assert_eq!(marks.len(), rows.len());
+        let words = [1, marks[0], 3, marks[3], 3, marks[6], 2].map(u32::to_be_bytes);
+        assert_eq!(index.extension(b"IEOT"), (requested != 0).then_some(words.as_flattened()));
         for (i, mark) in marks.into_iter().enumerate() {
             assert_eq!(index.offset(i)?, mark as usize);
             assert_eq!(index.row(i)?, plain.row(i)?);

@@ -159,7 +159,8 @@ proof fn agree(rows: Seq<Entry>, pieces: Seq<Piece<Entry>>, image: Seq<Entry>, n
 }
 
 fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_starts: &[usize],
-    empty: &'a [u8], edits: &[Cut<Entry<'a>>], requested: usize, header: Vec<u8>, extensions: &[u8],
+    empty: &'a [u8], edits: &[Cut<Entry<'a>>], requested: usize, out: &mut Vec<u8>,
+    header: &[u8], extensions: &[u8], late: Result<(), usize>,
     extended: impl Fn(&Source<Entry<'a>>) -> bool,
     decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy)
     requires source(bytes@, rows@, offsets@, cut, old_starts@, empty),
@@ -170,6 +171,7 @@ fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_
         forall|a: [u8; 4], v: u32| #[trigger] decode.ensures((a,), v) ==> v == stat_words::be(a@, 0),
         forall|s: &[u8]| #[trigger] find.requires((s,)),
         forall|s: &[u8], v: Option<usize>| #[trigger] find.ensures((s,), v) ==> compressed::first(s@, v),
+    ensures late is Err || expected(rows@, edits@).len() > u32::MAX ==> final(out)@ == old(out)@,
 {
     let (pieces, count, _) = cuts::build(edits, rows.len(), extended).unwrap();
     proof {
@@ -180,8 +182,9 @@ fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_
         assert(count == expected(rows@, edits@).len());
     }
     if count > u32::MAX as usize { return; }
-    let image = mixed_rows::check(bytes, rows, offsets, cut, old_starts, empty, &pieces, count,
-        requested, header, extensions, decode, find);
+    let (image, result) = mixed_rows::check(bytes, rows, offsets, cut, old_starts, empty, &pieces, count,
+        requested, out, header, extensions, late, decode, find);
+    assert(result is Err ==> out@ == old(out)@);
     proof {
         agree(rows@, pieces@, image@, pieces.len() as int);
         assert(pieces@.take(pieces.len() as int) =~= pieces@);

@@ -1,6 +1,6 @@
 //! F131: project a v4 splice plan and replay one history across all pieces.
-use super::{block, compressed, expanded_rows::{Entry, clean}, plan::{self, Piece, Source},
-    raw_range, raw_selection::source, restart_rows::{history, one, preserve, replay}, stat_words, visit};
+use super::{appended_rows::{Failure, finish, seal}, block, compressed, expanded_rows::{Entry, clean}, plan::{self, Piece, Source},
+    raw_range, raw_selection::source, restart_rows::{history, one}, stat_words, visit};
 use vstd::prelude::*;
 
 verus! {
@@ -195,20 +195,18 @@ fn same(a: &[u8], b: &[u8]) -> (yes: bool)
     true
 }
 
-pub(super) fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_starts: &[usize],
-    empty: &'a [u8], pieces: &[Piece<Entry<'a>>], count: usize, requested: usize,
-    mut out: Vec<u8>, extensions: &[u8], decode: impl Fn([u8; 4]) -> u32 + Copy,
-    find: impl Fn(&[u8]) -> Option<usize> + Copy) -> (result: Vec<Entry<'a>>)
+fn emit<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_starts: &[usize],
+    empty: &'a [u8], pieces: &[Piece<Entry<'a>>], count: usize, width: usize, image: &[Entry<'a>],
+    origin: usize, out: &mut Vec<u8>) -> (r: Option<(Vec<u32>, Vec<u8>)>)
     requires source(bytes@, rows@, offsets@, cut, old_starts@, empty),
-        valid(rows@, pieces@, count), out.len() == 12,
-        forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
-        forall|a: [u8; 4], v: u32| #[trigger] decode.ensures((a,), v) ==> v == stat_words::be(a@, 0),
-        forall|s: &[u8]| #[trigger] find.requires((s,)),
-        forall|s: &[u8], v: Option<usize>| #[trigger] find.ensures((s,), v) ==> compressed::first(s@, v),
-    ensures result.len() == count, projected(rows@, pieces@, result@, pieces.len() as int),
+        valid(rows@, pieces@, count), old(out).len() == origin + 12, image.len() == count,
+        projected(rows@, pieces@, image@, pieces.len() as int),
+    ensures old(out).len() <= final(out).len(), final(out)@.take(old(out).len() as int) == old(out)@,
+        r is None ==> final(out).len() - origin + cut > u32::MAX,
+        r is Some ==> r->Some_0.0.len() == count &&
+            history(image@, empty, width, origin, final(out)@, final(out).len() as int, r->Some_0.0@, r->Some_0.1@),
 {
-    let image = project(rows, pieces, count);
-    let width = block::width(count, requested);
+    assert(out@.take(old(out).len() as int) =~= old(out)@);
     let mut marks = Vec::new();
     let mut pairs = Vec::new();
     let mut i = 0usize;
@@ -220,8 +218,9 @@ pub(super) fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: 
         invariant i <= pieces.len(), valid(rows@, pieces@, count), image.len() == count,
             projected(rows@, pieces@, image@, pieces.len() as int),
             source(bytes@, rows@, offsets@, cut, old_starts@, empty),
-            marks.len() == next(pieces@, count, i as int), out.len() >= 12,
-            history(image@, empty, width, 0, out@, out.len() as int, marks@, pairs@),
+            marks.len() == next(pieces@, count, i as int), out.len() >= old(out).len() == origin + 12,
+            out@.take(old(out).len() as int) == old(out)@,
+            history(image@, empty, width, origin, out@, out.len() as int, marks@, pairs@),
         decreases pieces.len() - i,
     {
         let p = &pieces[i];
@@ -236,29 +235,57 @@ pub(super) fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: 
                 let prev = if p.first == 0 { empty } else { image[p.first-1].path };
                 let equal = same(prior, prev);
                 if !raw_range::write(bytes, rows, offsets, cut, old_starts, empty, r.start, r.end,
-                    &image, width, equal, &mut out, &mut marks, &mut pairs) {
-                    assert(out.len() + cut > u32::MAX);
-                    return image;
+                    image, width, equal, origin, out, &mut marks, &mut pairs) {
+                    assert(out@.take(old(out).len() as int) =~= old(out)@);
+                    return None;
                 }
             },
             Source::Changed(e) => {
                 assert(image@[p.first as int] == *e);
-                if !one(&image, 0, width, empty, &mut out, &mut marks, &mut pairs) {
-                    assert(out.len() > u32::MAX);
-                    return image;
+                if !one(image, origin, width, empty, out, &mut marks, &mut pairs) {
+                    return None;
                 }
             },
         }
+        assert(out@.take(old(out).len() as int) =~= old(out)@);
         i += 1;
     }
-    let ghost last = out.len() as int;
+    Some((marks, pairs))
+}
+
+pub(super) fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_starts: &[usize],
+    empty: &'a [u8], pieces: &[Piece<Entry<'a>>], count: usize, requested: usize,
+    out: &mut Vec<u8>, header: &[u8], extensions: &[u8], late: Result<(), usize>,
+    decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy)
+    -> (result: (Vec<Entry<'a>>, Result<Vec<u32>, Failure>))
+    requires source(bytes@, rows@, offsets@, cut, old_starts@, empty),
+        valid(rows@, pieces@, count), header.len() == 12,
+        forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
+        forall|a: [u8; 4], v: u32| #[trigger] decode.ensures((a,), v) ==> v == stat_words::be(a@, 0),
+        forall|s: &[u8]| #[trigger] find.requires((s,)),
+        forall|s: &[u8], v: Option<usize>| #[trigger] find.ensures((s,), v) ==> compressed::first(s@, v),
+    ensures result.0.len() == count, projected(rows@, pieces@, result.0@, pieces.len() as int),
+        result.1 is Err ==> final(out)@ == old(out)@,
+        result.1 is Ok ==> result.1->Ok_0.len() == count && late is Ok &&
+            final(out)@.take(old(out).len()+12) == old(out)@ + header@ &&
+            final(out)@.skip(final(out).len()-extensions.len()) == extensions@,
+        result.1 is Err && result.1->Err_0 is Late ==> late == Err(result.1->Err_0->Late_0),
+{
+    let image = project(rows, pieces, count);
+    let width = block::width(count, requested);
+    let origin = out.len();
+    out.extend_from_slice(header);
+    assert(out@ =~= old(out)@ + header@);
+    let Some((marks, pairs)) = emit(bytes, rows, offsets, cut, old_starts, empty, pieces, count, width,
+        &image, origin, out) else {
+        assert(out@.take(origin as int) =~= old(out)@);
+        return (image, finish(out, origin, Vec::new(), Err(Failure::Offset)));
+    };
     let ghost body = out@;
-    out.extend_from_slice(extensions);
-    assert(out@.take(last) =~= body);
-    proof { preserve(image@, empty, width, 0, body, last, marks@, pairs@, out@); }
-    let tail = replay(&out, &image, count, empty, 0, width, Ghost(last), Ghost(marks@),
-        Ghost(pairs@), decode, find);
-    assert(tail@ =~= extensions@);
-    image
+    assert(body.take(origin+12) == old(out)@ + header@);
+    let status = seal(out, origin, &image, empty, width, requested, &marks, &pairs, extensions, late, decode, find);
+    assert(out@.take(origin+12) =~= body.take(origin+12));
+    assert(out@.take(origin as int) =~= old(out)@);
+    (image, finish(out, origin, marks, status))
 }
 }
