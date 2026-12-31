@@ -89,6 +89,8 @@ def serve(mode):
                         names.append(cmd[7:])
                     cmd = read()
                 key = b','.join(sorted(names)).replace(b'/', b'_').decode()
+                if deferred and mode == 'only-tag':
+                    key = 'wrong-tag'
                 if deferred and mode in ('foreign', 'public-extra', 'missing-main', 'shift', 'shift-old'):
                     key = 'shift' if mode == 'shift-old' else mode
                 if mode == 'extra':
@@ -127,6 +129,7 @@ def check(root, client, fmt):
         (root/key).write_bytes(export(*refs))
 
     full = export(*all_refs)
+    (root/'wrong-tag').write_bytes(export(MAIN, ALIAS, BASE).replace(PRIVATE+b'tags/base', PRIVATE+b'tags/other'))
     (root/'foreign').write_bytes(full.replace(PRIVATE+b'heads/alias', PRIVATE+b'heads/other'))
     setup('-C', 'source', 'update-ref', 'refs/extra/public', new)
     (root/'public-extra').write_bytes(export(*all_refs, 'refs/extra/public'))
@@ -211,7 +214,7 @@ def check(root, client, fmt):
         return
 
     for mode in ('invalid', 'duplicate', 'absent', 'tag-only'):
-        result, names = invoke(client, mode, [])
+        result, names = invoke(client, mode, ['--no-tags'] if mode == 'tag-only' else [])
         assert result.returncode == 128 and not names and not copy.exists(), (mode, names, result.stderr[:180])
     for mode in ('absent', 'unknown', 'tag-only', 'extra', 'substitute', 'public', 'missing', 'mismatch', 'cut', 'late'):
         flags = [] if mode in ('missing', 'mismatch') else ['--single-branch']

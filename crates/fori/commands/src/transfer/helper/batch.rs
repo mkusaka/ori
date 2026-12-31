@@ -339,7 +339,18 @@ impl Batch {
                     let matching = refs.iter().filter_map(|r| {
                         (r.symref.is_none() && r.hex.eq_ignore_ascii_case(&tip.hex)).then_some(r.name.as_slice())
                     });
-                    crate::transfer::guess_head(config, matching)
+                    let branch = crate::transfer::guess_head(config, matching);
+                    if branch.is_none()
+                        && !maps_head
+                        && matches!(selection, Some(Snapshot::All { skip_tags: false, .. }))
+                        && refs.iter().any(|r| {
+                            r.name.starts_with(b"refs/tags/")
+                                && (r.hex.is_empty() || r.hex.eq_ignore_ascii_case(&tip.hex))
+                        })
+                    {
+                        deferred = Some((*config, tip));
+                    }
+                    branch
                 }
             }
             _ => None,
@@ -469,8 +480,10 @@ impl Batch {
             if mapped {
                 name.clone_from(&branch.name);
             }
-            if deferred.is_some_and(|(_, tip)| id.eq_ignore_ascii_case(&tip.hex)) && name.starts_with(b"refs/heads/") {
-                matches.insert(branch.name.as_slice());
+            if deferred.is_some_and(|(_, tip)| id.eq_ignore_ascii_case(&tip.hex)) {
+                if name.starts_with(b"refs/heads/") {
+                    matches.insert(branch.name.as_slice());
+                }
                 target.get_or_insert_with(|| id.clone());
             } else if Some(name.as_slice()) == checkout {
                 target = Some(id.clone());
@@ -486,8 +499,11 @@ impl Batch {
         } else {
             head
         };
-        if mapped_head.is_some() && head.is_none() {
-            // A verified direct HEAD without a matching branch stays detached.
+        if head.is_none() && (mapped_head.is_some() || deferred.is_some()) {
+            // An imported tag can supply the detached tip, never a tracking branch.
+            if mapped_head.is_none() {
+                source.header.refs.push((b"HEAD".to_vec(), target.ok_or_else(mismatch)?));
+            }
             source.helper_refspecs = private;
         } else {
             let checkout = checkout.or(head).ok_or_else(mismatch)?;
