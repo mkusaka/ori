@@ -300,6 +300,7 @@ def check_retry(base, trace, kind):
         check_branch_resets(base/'branch-resets', kind)
         check_spine_resets(base/'spine-resets', kind)
         check_reset_targets(base/'reset-targets', kind)
+        check_graph_reload(base/'graph-reload', kind)
         check_root_checkpoint(base/'root-checkpoint', kind)
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
@@ -1706,6 +1707,102 @@ def check_root_checkpoint(base, kind):
             if stage != 'continue':
                 assert r.setup('rev-parse', 'HEAD') == original
             r.setup('fsck', '--strict')
+
+
+def check_graph_reload(base, kind):
+    from scenarios.sequence import reset_program, merge_spine
+    # A todo edit or an amendment forces a fresh plan even if the reset row was untouched.
+    for event in ('amend', 'append', 'reword'):
+        for tag in (False, True):
+            r = Repo(base/event/str(tag), TOOLS[0], kind)
+            key = 'v1' if tag else 'topic'
+            ref = 'refs/tags/v1' if tag else 'refs/heads/topic'
+            move = '"$TEST_GIT" update-ref '+ref+' extra'
+            change = ('echo noop >>.git/rebase-merge/git-rebase-todo' if event == 'append' else
+                      '"$TEST_GIT" commit -q --amend -m revised')
+            action = 'reword extra' if event == 'reword' else 'exec '+move+' && '+change
+            reset_program(r, action+'\nreset '+key)
+            r.env.update(TEST_GIT=str(r.git), GIT_EDITOR=move+' && echo revised >>"$1"; :')
+            old = r.setup('rev-parse', 'main')
+            original = r.setup('rev-parse', ref).strip().decode()
+            target = r.setup('rev-parse', 'topic')
+            code, _, err = r.call(TOOLS[1], ['rebase', '-ir', 'HEAD'])
+            assert code == 128 and b'rebase reset target changed' in err, (event, key, err)
+            journal = r.root/'.git/rebase-merge'
+            assert (journal/'git-rebase-todo').read_bytes().splitlines()[0] == b'reset '+key.encode()
+            assert (journal/'end').read_bytes() == b'2\n' and (journal/'msgnum').read_bytes() == b'1\n'
+            assert r.setup('rev-parse', 'main') == old and r.setup('rev-parse', ref) == r.setup('rev-parse', 'extra')
+            assert r.setup('rev-parse', 'HEAD') != r.setup('rev-parse', 'extra')
+            assert not r.setup('diff', '--cached', '--name-status') and not r.setup('diff', '--name-status')
+            r.setup('update-ref', ref, original)
+            code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+            assert code == 0 and not journal.exists() and r.setup('rev-parse', 'main') == target, err
+            r.setup('fsck', '--full', '--strict')
+
+    for event, change in {
+        'move': '"$TEST_GIT" update-ref refs/rewritten/onto other',
+        'delete': '"$TEST_GIT" update-ref -d refs/rewritten/onto',
+        'cleanup': 'cp .git/rebase-merge/refs-to-delete tmp && mv tmp .git/rebase-merge/refs-to-delete',
+        'reservation': 'echo peer >.git/rebase-merge/update-refs',
+    }.items():
+        r = Repo(base/event, TOOLS[0], kind)
+        merge_spine(r)
+        old = r.setup('rev-parse', 'main', 'topic', 'other')
+        editor = 'sed "/topic/s/^pick /reword /" "$1" >new && mv new "$1"; :'
+        r.env.update(TEST_GIT=str(r.git), GIT_SEQUENCE_EDITOR=editor, GIT_COMMITTER_DATE='1700001000 +0000',
+                     GIT_EDITOR='cp .git/rebase-merge/update-refs .git/saved && '+change+' && echo edited >>"$1"; :')
+        code, _, err = r.call(TOOLS[1], ['rebase', '-ir', '--update-refs', 'start'])
+        expected = {'cleanup': b'refs-to-delete changed during reword', 'reservation': b'update-refs changed'}.get(
+            event, b'label changed during reword')
+        assert code == 128 and expected in err, (event, err)
+        journal = r.root/'.git/rebase-merge'
+        assert (journal/'done').read_bytes().splitlines()[-1].startswith(b'reword ')
+        assert (journal/'git-rebase-todo').read_bytes().startswith(b'update-ref refs/heads/topic\n')
+        assert r.setup('rev-parse', 'main', 'topic', 'other') == old
+        if event == 'reservation':
+            assert (journal/'update-refs').read_bytes() == b'peer\n'
+            (journal/'update-refs').write_bytes((r.root/'.git/saved').read_bytes())
+        if event == 'cleanup':
+            assert (journal/'refs-to-delete').read_bytes() == b'refs/rewritten/onto\n'
+        if event in ('move', 'delete'):
+            if event == 'move':
+                assert r.setup('rev-parse', 'refs/rewritten/onto') == r.setup('rev-parse', 'other')
+            else:
+                assert not r.setup('for-each-ref', 'refs/rewritten/onto')
+            r.setup('update-ref', 'refs/rewritten/onto', 'start')
+        assert r.call(TOOLS[1], ['rebase', '--abort'])[0] == 0
+        assert not journal.exists() and r.setup('rev-parse', 'HEAD', 'topic', 'other') == old
+        r.setup('fsck', '--full', '--strict')
+
+
+    # The final merge was already editable. A peer's cleanup list must survive even with only a pick left.
+    for event in ('replace', 'write', 'redirect'):
+        r = Repo(base/'tail'/event, TOOLS[0], kind)
+        merge_spine(r)
+        r.write('last', b'last\n')
+        r.setup('add', 'last')
+        r.setup('commit', '-qm', 'last')
+        original = r.setup('rev-parse', 'main')
+        editor = 'sed "/second/s/^merge -C/merge -c/" "$1" >new && mv new "$1"; :'
+        action = {'replace': 'cp "$p" tmp && mv tmp "$p"', 'write': 'echo peer >"$p"',
+                  'redirect': '"$TEST_GIT" update-ref refs/rewritten/onto topic'}[event]
+        r.env.update(GIT_SEQUENCE_EDITOR=editor, TEST_GIT=str(r.git), GIT_COMMITTER_DATE='1700001000 +0000',
+                     GIT_EDITOR='p=.git/rebase-merge/refs-to-delete; cp "$p" .git/saved && '+action+' && echo edited >>"$1"; :')
+        code, _, err = r.call(TOOLS[1], ['rebase', '-ir', 'start'])
+        reason = b'label changed' if event == 'redirect' else b'refs-to-delete changed'
+        assert code == 128 and reason+b' during reword' in err and b'Successfully rebased' not in err, err
+        journal = r.root/'.git/rebase-merge'
+        assert r.setup('rev-parse', 'main') == original
+        assert (journal/'git-rebase-todo').read_bytes().startswith(b'pick '+original.strip()+b' ')
+        saved = (r.root/'.git/saved').read_bytes()
+        assert (journal/'refs-to-delete').read_bytes() == (b'peer\n' if event == 'write' else saved)
+        if event == 'redirect':
+            assert r.setup('rev-parse', 'refs/rewritten/onto') == r.setup('rev-parse', 'topic')
+            r.setup('update-ref', 'refs/rewritten/onto', 'start')
+        (journal/'refs-to-delete').write_bytes(saved)
+        assert r.call(TOOLS[1], ['rebase', '--abort'])[0] == 0 and not journal.exists()
+        assert r.setup('rev-parse', 'HEAD') == original
+        r.setup('fsck', '--full', '--strict')
 
 
 def check_reset_targets(base, kind):

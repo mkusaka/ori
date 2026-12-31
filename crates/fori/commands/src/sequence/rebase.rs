@@ -831,7 +831,7 @@ fn prepare<H: HashKind>(
             tip = hash_object(ObjectKind::Commit, &body)?;
             Outcome::Commit(tip, body)
         };
-        dynamic |= mode == fold::Mode::Reword || mode.edits_fold();
+        dynamic |= (mode == fold::Mode::Reword && links.is_empty()) || mode.edits_fold();
         picks.push(Pick { source, mode, plan: step, commit });
     }
     fold::combine(machine.objects, &mut picks, crate::config::editor::comment(ctx)?)?;
@@ -2077,6 +2077,42 @@ fn update<H: HashKind>(
     refs::publish(ctx, refs, &[edit], false)
 }
 
+// A callback may amend the detached tip, but cannot transfer ownership of the graph.
+struct GraphReceipt<H: HashKind> {
+    cleanup: Option<Stamp>,
+    root: Option<Receipt<H>>,
+}
+
+impl<H: HashKind> GraphReceipt<H> {
+    fn capture(ctx: &Context<'_>, sentinel: Option<Id<H>>) -> Result<Self> {
+        let cleanup = Stamp::get(&ctx.repo.layout.git_dir.join("rebase-merge/refs-to-delete"))?;
+        Ok(Self { cleanup, root: Receipt::root(ctx, sentinel)? })
+    }
+
+    fn check(
+        self,
+        ctx: &Context<'_>,
+        refs: &dyn RefStore<H>,
+        head: Id<H>,
+        labels: &topology::Labels<H>,
+        updates: &updates::Updates<H>,
+        action: &str,
+    ) -> Result<()> {
+        check_checkout(refs, b"HEAD", head)?;
+        let now = Self::capture(ctx, self.root.map(|r| r.id))?;
+        for (file, changed) in [("refs-to-delete", self.cleanup != now.cleanup), ("squash-onto", self.root != now.root)]
+        {
+            if changed {
+                return Err(Error::invalid(format!(
+                    "{file} changed during {action}; inspect the journal before recovering"
+                )));
+            }
+        }
+        labels.check(refs, action)?;
+        updates.check(ctx)
+    }
+}
+
 // An editor or exec can add a draft writer. An unused non-file is not an error,
 // but never grant permission to replace it if a later row does need a draft.
 fn optional_draft(ctx: &Context<'_>) -> Result<Option<Stamp>> {
@@ -2400,6 +2436,7 @@ impl<H: HashKind> Chain<H> {
         let mut refresh_draft = false;
         let mut cursor = completed;
         let mut reload_from = None;
+        let mut graph = journal.has_labels();
         loop {
             // Both exec and a message editor can edit the live todo, even
             // when it was empty. Check before deciding the sequence is done.
@@ -2414,7 +2451,15 @@ impl<H: HashKind> Chain<H> {
                         }
                     })?
             {
+                // A changed HEAD or todo must not silently repin a pending external reset.
+                for (key, target) in &replacement.chain.resets {
+                    if self.resets.get(key).is_some_and(|old| old != target) {
+                        return Err(Error::invalid("rebase reset target changed; inspect the remaining todo"));
+                    }
+                }
                 journal = replacement.journal;
+                graph = journal.has_labels();
+                journal.begin(ctx)?;
                 updates.prepare(ctx, refs, &journal, &[])?;
                 updates.save(ctx)?;
                 visible = replacement.chain.start.tree;
@@ -2523,9 +2568,7 @@ impl<H: HashKind> Chain<H> {
                         state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
                     }
                     let command = fields.next().map(<[u8]>::trim_ascii_start);
-                    let cleanup = ctx.repo.layout.git_dir.join("rebase-merge/refs-to-delete");
-                    let prior_cleanup = Stamp::get(&cleanup)?;
-                    let checkpoint = Receipt::root(ctx, self.sentinel)?;
+                    let checkpoint = GraphReceipt::capture(ctx, self.sentinel)?;
                     let next = match edit::observe(ctx, machine, head, command, request.quiet)? {
                         std::ops::ControlFlow::Break(ExitStatus::Failure) if request.reschedule => {
                             return journal.retry(ctx, pos);
@@ -2533,20 +2576,7 @@ impl<H: HashKind> Chain<H> {
                         std::ops::ControlFlow::Break(status) => return Ok(status),
                         std::ops::ControlFlow::Continue(id) => id,
                     };
-                    // Exec may amend the detached tip, but not redirect the next checkout or fork.
-                    check_checkout(refs, b"HEAD", next)?;
-                    if Stamp::get(&cleanup)? != prior_cleanup {
-                        return Err(Error::invalid(
-                            "refs-to-delete changed during exec; inspect the journal before recovering",
-                        ));
-                    }
-                    if Receipt::root(ctx, self.sentinel)? != checkpoint {
-                        return Err(Error::invalid(
-                            "squash-onto changed during exec; inspect the journal before recovering",
-                        ));
-                    }
-                    labels.check(refs)?;
-                    updates.check(ctx)?;
+                    checkpoint.check(ctx, refs, next, &labels, &updates, "exec")?;
                     reload_from = Some(head);
                     refresh_draft = true;
                     head = next;
@@ -2721,9 +2751,11 @@ impl<H: HashKind> Chain<H> {
             let reword = pick.mode == fold::Mode::Reword
                 || (pick.mode == fold::Mode::Merge
                     && matches!(line.split(u8::is_ascii_whitespace).nth(1), Some(b"-c")));
+            let graph_edit = graph && reword;
             let subject = || line.splitn(3, |b| *b == b' ').nth(2).unwrap_or_default();
             let mut amend = |ctx: &mut Context<'_>, head: Id<H>, squash: Option<&[u8]>| {
                 let at = continue_pick::Position { branch, onto, journal: &journal, completed: number };
+                let checkpoint = GraphReceipt::capture(ctx, self.sentinel)?;
                 let edited = continue_pick::Resolution::amend(
                     ctx,
                     machine,
@@ -2735,6 +2767,7 @@ impl<H: HashKind> Chain<H> {
                 if let Some(new) = edited {
                     refresh_draft = true;
                     notes.amended(ctx, refs, objects, format!("{head} {new}\n").as_bytes());
+                    checkpoint.check(ctx, refs, new, &labels, &updates, if reword { "reword" } else { "fold" })?;
                 } else if reword && !matches!(pick.commit, Outcome::FastForward) {
                     if !rewritten.is_empty() {
                         state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
@@ -2760,7 +2793,7 @@ impl<H: HashKind> Chain<H> {
                 reload_from = match edited {
                     Some(id) if reword && revision::tree(objects, id, &mut Vec::new())? != visible => Some(head),
                     // Even a no-op editor may follow a prepare hook that changed the planned parent.
-                    _ if pick.mode == fold::Mode::Merge => Some(planned.unwrap_or(head)),
+                    _ if graph_edit => Some(planned.unwrap_or(head)),
                     _ => edited,
                 };
                 Ok::<_, Error>(edited)
@@ -2792,7 +2825,9 @@ impl<H: HashKind> Chain<H> {
                         return Ok(ExitStatus::Failure);
                     };
                     head = id;
-                    Self::relink(picks.as_mut_slice(), head)?;
+                    if !graph_edit {
+                        Self::relink(picks.as_mut_slice(), head)?;
+                    }
                 }
                 if editing {
                     return stop(ctx, head, &rewritten);
@@ -2960,7 +2995,6 @@ impl<H: HashKind> Chain<H> {
                 if reword {
                     let Some(edited) = amend(ctx, head, None)? else { return Ok(ExitStatus::Failure) };
                     head = edited;
-                    Self::relink(picks.as_mut_slice(), head)?;
                 } else if !picks.as_slice().is_empty() {
                     reload_from = planned;
                 }
@@ -3001,7 +3035,9 @@ impl<H: HashKind> Chain<H> {
                 if reword {
                     let Some(id) = amend(ctx, head, None)? else { return Ok(ExitStatus::Failure) };
                     head = id;
-                    Self::relink(picks.as_mut_slice(), head)?;
+                    if !graph_edit {
+                        Self::relink(picks.as_mut_slice(), head)?;
+                    }
                 } else if request.commit_hook {
                     reload_from = Some(if next_folds { id } else { planned.unwrap_or(id) });
                 }

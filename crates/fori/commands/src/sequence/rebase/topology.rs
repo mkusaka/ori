@@ -36,7 +36,7 @@ fn direct_joins(journal: &Journal) -> Result<Vec<Link<'_>>> {
         let mut words = journal.line(i)?.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
         match words.next() {
             Some(b"noop" | b"exec" | b"x" | b"drop" | b"d" | b"break" | b"b" | b"update-ref" | b"u") => continue,
-            Some(b"pick" | b"p") if !tail => {
+            Some(b"pick" | b"p" | b"reword" | b"r") if !tail => {
                 links.push(Link { parent: links.len(), external: None, merge: None });
             }
             Some(b"merge" | b"m") if !tail => {
@@ -114,7 +114,6 @@ pub(super) fn links<'a, H: HashKind>(
         && ctx.repo.config.boolean("core.ignorecase", false)?;
     let mut links: Vec<Link> = Vec::new();
     let mut point: usize = 0;
-    let mut edited_join = false;
     let mut external = None;
     // Recover ancestry from done, but obtain the already published tips
     // from their labels, not the pre-rebase object names in done.
@@ -136,11 +135,6 @@ pub(super) fn links<'a, H: HashKind>(
         let mut words = journal.line(i)?.split(u8::is_ascii_whitespace).filter(|x| !x.is_empty());
         let mut arg = || words.next().ok_or_else(|| Error::invalid("missing rebase argument"));
         let op = arg()?;
-        // An amendment changes the parent of each subsequent pick. The
-        // linear relinker cannot follow a second fork or join.
-        if edited_join && matches!(op, b"reset" | b"t" | b"merge" | b"m") {
-            return Err(Error::unsupported("branching after an edited merge"));
-        }
         let merge = match op {
             b"label" | b"l" => {
                 let key = arg()?;
@@ -206,8 +200,7 @@ pub(super) fn links<'a, H: HashKind>(
             }
             b"merge" | b"m" => {
                 match arg()? {
-                    b"-C" => (),
-                    b"-c" => edited_join = true,
+                    b"-C" | b"-c" => (),
                     _ => return Err(Error::unsupported("merge without original message")),
                 }
                 arg()?;
@@ -238,7 +231,7 @@ pub(super) fn links<'a, H: HashKind>(
                     Some(Join::Slots { base: a, other })
                 }
             }
-            b"pick" | b"p" | b"edit" | b"e" => None,
+            b"pick" | b"p" | b"edit" | b"e" | b"reword" | b"r" => None,
             b"noop" | b"drop" | b"d" | b"update-ref" | b"u" | b"exec" | b"x" | b"break" | b"b" => continue,
             _ => return Err(Error::unsupported("observed rebase graph")),
         };
@@ -302,11 +295,13 @@ impl<H: HashKind> Labels<H> {
         self.list.push((full, head));
         state::state(ctx, "rebase-merge/refs-to-delete", &self.remove)
     }
-    pub(super) fn check(&self, store: &dyn RefStore<H>) -> Result<()> {
+    pub(super) fn check(&self, store: &dyn RefStore<H>, action: &str) -> Result<()> {
         for (full, id) in &self.list {
             if !matches!(store.read(RefName::new(full)?)?, Some(fori_refs::Target::Direct(actual, _)) if actual == *id)
             {
-                return Err(Error::invalid("rebase label changed during exec; inspect the journal before recovering"));
+                return Err(Error::invalid(format!(
+                    "rebase label changed during {action}; inspect the journal before recovering"
+                )));
             }
         }
         Ok(())

@@ -5949,6 +5949,81 @@ def rebase_merge_spine(r):
     assert r.setup('log', '--first-parent', '-2', '--format=%B').count(b'edited') == 2
 
 
+def graph_reword(mode):
+    def run(r):
+        merge_spine(r)
+        args = ['rebase', '-ir', 'start']
+        if mode in ('root', 'root-side', 'branch-point'):
+            args[-1] = '--root'
+            r.setup('mktree', data=b'')
+        if mode in ('force', 'hook', 'force-side', 'forced-tail'):
+            args.append('-f')
+        if mode in ('tail', 'forced-tail'):
+            r.write('last', b'last\n')
+            r.setup('add', 'last')
+            r.setup('commit', '-qm', 'last')
+        if mode == 'signed':
+            args.append('--signoff')
+        if mode in ('update', 'side-update'):
+            r.setup('branch', 'middle', 'HEAD^')
+            args.append('--update-refs')
+        if mode == 'hook':
+            r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\necho hook >>"$1"\n').chmod(0o755)
+        if mode == 'exec':
+            args += ['-x', 'echo ran >>.git/calls']
+        script = '/first/s/^merge -C/merge -c/'
+        if mode in ('both', 'pause', 'abort'):
+            script = 's/^merge -C/merge -c/'
+        if mode in ('side', 'hook', 'force-side', 'side-update', 'side-pause', 'side-abort', 'side-same'):
+            script = 's/^pick /reword /'
+        if mode in ('one-side', 'root-side', 'short', 'custom', 'stage'):
+            script = '/topic/s/^pick /reword /'
+        if mode == 'branch-point':
+            script = '/base/s/^pick /reword /'
+        if mode == 'short':
+            r.setup('config', 'rebase.abbreviateCommands', 'true')
+            script = '/topic/s/^p /r /'
+        if mode == 'custom':
+            r.setup('config', 'core.commentString', '//')
+        if mode == 'stage':
+            r.env['TEST_GIT'] = str(r.git)
+            r.write('.git/hooks/pre-commit', b'#!/bin/sh\necho staged >topic && "$TEST_GIT" add topic\n').chmod(0o755)
+        editor = f'sed "{script}" "$1" >new && mv new "$1"; :'
+        paused = mode.endswith(('pause', 'abort'))
+        if paused:
+            verb = 'reword' if mode.startswith('side') else 'merge'
+            editor += f'''; awk '{{print}} /^{verb}/ && ++n==1 {{print "break"}}' "$1" >new && mv new "$1"; :'''
+        r.env.update(GIT_SEQUENCE_EDITOR=editor, GIT_EDITOR='echo edited >>"$1"; :')
+        if mode not in ('same', 'side-same'):
+            r.env['GIT_COMMITTER_DATE'] = '1700001000 +0000'
+        if mode in ('noop', 'same', 'side-same'):
+            r.env['GIT_EDITOR'] = ':'
+        old = r.setup('rev-parse', 'HEAD')
+        yield step(*args)
+        directory = r.root/'.git/rebase-merge'
+        if paused:
+            assert directory.exists() and r.setup('rev-parse', 'main') == old
+            yield step('rebase', '--abort' if mode.endswith('abort') else '--continue')
+        assert not directory.exists() and not r.setup('for-each-ref', 'refs/rewritten')
+        if mode.endswith('abort') or mode in ('same', 'side-same'):
+            assert r.setup('rev-parse', 'HEAD') == old
+            return
+        tip = 'HEAD^' if mode in ('tail', 'forced-tail') else 'HEAD'
+        if mode != 'noop':
+            count = 2 if mode in ('both', 'pause', 'side', 'hook', 'force-side', 'side-update', 'side-pause') else 1
+            assert r.setup('log', '--format=%B', 'HEAD').count(b'edited') == count
+        if mode in ('update', 'side-update'):
+            assert r.setup('rev-parse', 'middle', 'topic', 'other') == r.setup('rev-parse', tip+'^', tip+'^^2', tip+'^2')
+        if mode in ('one-side', 'short', 'custom', 'stage'):
+            assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'other')
+            assert r.setup('rev-parse', 'HEAD^^2') != r.setup('rev-parse', 'topic')
+        if mode == 'stage':
+            assert r.setup('show', 'HEAD:topic') == b'staged\n'
+        if mode == 'exec':
+            assert (r.root/'.git/calls').read_bytes() == b'ran\n'*4
+    return run
+
+
 def generated_labels(mode):
     def run(r):
         shared = mode in ('point', 'point-limit')
@@ -7879,6 +7954,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.rebase-resolution-reset-'+k: resolution_reset(k)
             for k in ('onto', 'external', 'original', 'alias', 'second', 'linear')},
          'sequence.rebase-merge-spine': rebase_merge_spine,
+         **{'sequence.graph-reword-'+m: graph_reword(m) for m in (
+             'first', 'both', 'pause', 'abort', 'noop', 'same', 'side-same', 'force', 'signed', 'update', 'exec',
+             'side', 'one-side', 'force-side', 'side-update', 'side-pause', 'side-abort', 'tail', 'forced-tail',
+             'root', 'root-side', 'branch-point', 'short', 'custom', 'stage', 'hook')},
          **{'sequence.rebase-generated-'+k: generated_labels(k) for k in (
              'point', 'point-limit', 'path', 'dash', 'reserved', 'hash', 'punct', 'limit', 'long', 'invalid',
              'exact', 'split', 'zero', 'negative', 'quote', 'pull', 'title', 'empty', 'collision', 'prefix',

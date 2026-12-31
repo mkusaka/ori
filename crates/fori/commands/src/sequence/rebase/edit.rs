@@ -120,7 +120,6 @@ pub(super) fn reload<H: HashKind>(
         super::fold::resume(machine.objects, head, b"", &mut chain.picks, crate::config::editor::comment(ctx)?)?;
     }
     super::merge::preflight::target(ctx, machine.objects, tree, chain.end.tree, Some(&chain.pending))?;
-    journal.begin(ctx)?;
     Ok(Some(Replacement { journal, chain }))
 }
 
