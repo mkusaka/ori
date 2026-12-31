@@ -9520,6 +9520,41 @@ def pull_orphan_index(r):
     assert not (r.root/'.git/FETCH_HEAD').exists()
 
 
+def initial_pull_source(r, signed):
+    if signed:
+        from .sequence import signature_inputs, signature_object
+        signature_inputs(r)
+    r.write('incoming', b'initial content\n')
+    r.setup('add', 'incoming')
+    r.setup('commit', '-qm', 'source')
+    if signed:
+        r.setup('branch', 'source', signature_object(r, 'verified'))
+    else:
+        r.setup('branch', 'source')
+    r.setup('switch', '-q', '--orphan', 'empty')
+    return r.setup('rev-parse', 'source').strip()
+
+
+def initial_pull_hooks(r, explicit=False, signed=False):
+    tip = initial_pull_source(r, signed)
+    r.write('.git/hooks/post-index-change', b'''#!/bin/sh
+set -e
+git symbolic-ref HEAD >>.git/seen
+git rev-parse -q --verify HEAD >>.git/seen || echo absent >>.git/seen
+''').chmod(0o755)
+    verify = ['--verify-signatures'] if signed else []
+    yield step('pull', '-q', '--ff-only', *verify, '.', 'source:empty' if explicit else 'source')
+    assert (r.root/'.git/seen').read_bytes() == b'refs/heads/empty\n'+(tip if explicit else b'absent')+b'\n'
+    if signed:
+        assert (r.root/'.git/calls').read_bytes() == b'verified\n'
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/empty\n'
+    assert r.setup('rev-parse', 'empty').strip() == tip
+    assert r.setup('reflog', '-1', '--format=%gs') == b'initial pull\n'
+    assert (r.root/'incoming').read_bytes() == b'initial content\n'
+    assert not r.setup('status', '--porcelain')
+    r.setup('--no-lazy-fetch', 'fsck', '--strict', '--full')
+
+
 def pull_into_unborn(r):
     r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../src')
     r.write('../src/tracked', b'new content\n')
@@ -18421,6 +18456,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.rewritten': pull_rewritten, 'pull.rewritten-ssh': lambda r: pull_rewritten(r, ssh=True),
          'pull.integrated-heads': pull_integrated_heads, 'pull.pending-after-fetch': pull_pending_after_fetch,
          'pull.verify-initial': pull_verify_initial,
+         'pull.initial-hook': initial_pull_hooks,
+         'pull.initial-hook-explicit': lambda r: initial_pull_hooks(r, explicit=True),
+         'pull.initial-hook-signed': lambda r: initial_pull_hooks(r, signed=True),
+         'pull.initial-hook-signed-explicit': lambda r: initial_pull_hooks(r, explicit=True, signed=True),
          'pull.unborn': lambda r: pull_changes(r, unborn=True), 'pull.unborn-destination': pull_into_unborn,
          'pull.unborn-ignored': lambda r: initial_obstruction(r, ignored=True), 'pull.unborn-untracked': initial_obstruction,
          'fetch.uploadpack': custom_upload,

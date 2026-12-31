@@ -525,9 +525,16 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         let physical =
             if opts.verify_initial { checked.verify_initial(ctx, &objects, next).map_err(after_fetch)? } else { next };
         let tree = revision::tree(&objects, physical, &mut Vec::new())?;
+        let verify = || check_head(ctx, &head.name, observed.id);
+        // Signature verification can run a program before checkout.
+        if opts.verify_initial {
+            verify()?;
+        }
         if !switch::initial_pull(ctx, &objects, tree)? {
             return Ok(ExitStatus::Failure);
         }
+        // post-index-change can redirect HEAD to a different unborn branch.
+        verify()?;
         let edit = Edit {
             name: RefName::new(b"HEAD")?,
             change: Change::Set(next),
@@ -535,7 +542,9 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             follow: Follow::Dereference,
             message: b"initial pull",
         };
-        refs::publish(ctx, &*refs::store::<H>(ctx)?, &[edit], false)?;
+        // The preparing hook runs before dereferencing HEAD. Missing or the
+        // same expected ID alone cannot identify the branch under lock.
+        refs::publish_with(ctx, &*refs::store::<H>(ctx)?, &[edit], false, verify)?;
         return Ok(ExitStatus::Success);
     };
     if update_current {

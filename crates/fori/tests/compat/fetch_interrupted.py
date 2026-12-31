@@ -2227,6 +2227,110 @@ fi
             print(algo, 'staged' if staged else 'ordinary', mode, 'pull peer and retry PASS', flush=True)
 
 
+def initial_pull_verifier(base, cli, table):
+    from run import Repo
+    from scenarios.transfer import initial_pull_source
+    kind = 'sha256-reftable' if table else 'sha1-files'
+    for explicit in (False, True):
+        r = Repo(base/str(explicit), overlap.GIT, kind)
+        tip = initial_pull_source(r, signed=True)
+        r.write('.git/switch', b'''#!/bin/sh
+set -e
+git symbolic-ref HEAD refs/heads/side
+exec ./.git/provider "$@"
+''').chmod(0o755)
+        r.setup('config', 'gpg.program', './.git/switch')
+        index = r.root/'.git/index'
+        before = index.read_bytes()
+        args = ['pull', '-q', '--verify-signatures', '--ff-only', '.', 'source:empty' if explicit else 'source']
+        status, _, err = r.call(cli, args)
+        assert status and b'HEAD changed during pull' in err, (status, err)
+        assert (r.root/'.git/calls').read_bytes() == b'verified\n'
+        assert index.read_bytes() == before and not (r.root/'incoming').exists()
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/side\n'
+        assert not r.setup('for-each-ref', 'refs/heads/side')
+        assert r.setup('for-each-ref', '--format=%(objectname)', 'refs/heads/empty').strip() == (tip if explicit else b'')
+        assert not list((r.root/'.git').rglob('*.lock'))
+        r.setup('config', 'gpg.program', './.git/provider')
+        r.setup('symbolic-ref', 'HEAD', 'refs/heads/empty')
+        if explicit:
+            # Fetch created the ref but no files were installed. Undo only that known creation.
+            r.setup('update-ref', '-d', 'refs/heads/empty', tip.decode())
+        status, _, err = r.call(cli, args)
+        assert not status and r.setup('rev-parse', 'HEAD').strip() == tip, err
+        assert (r.root/'incoming').read_bytes() == b'initial content\n'
+        assert (r.root/'.git/calls').read_bytes() == b'verified\nverified\n'
+        r.setup('--no-lazy-fetch', 'fsck', '--strict', '--full')
+        print(kind, 'explicit' if explicit else 'implicit', 'initial verifier peer and retry PASS', flush=True)
+
+
+def initial_pull_peer(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    for phase in ('post-index-change', 'reference-transaction'):
+        for mode in ('switch', 'redirect', 'same-tip', 'detach'):
+            root = base/phase/mode
+            r = overlap.Repo(root, cli, trace, table, algorithm=algo)
+            tip = r.git('rev-parse main')
+            tree = r.git('rev-parse main^{tree}')
+            r.git('switch -q --orphan empty')
+            explicit = mode in ('same-tip', 'detach')
+            if mode == 'same-tip':
+                r.git('branch side main')
+            change = 'symbolic-ref HEAD refs/heads/side'
+            if mode == 'redirect':
+                change = 'symbolic-ref refs/heads/empty refs/heads/side'
+            elif mode == 'detach':
+                change = 'update-ref --no-deref HEAD main'
+            hook = r.dot/'hooks'/phase
+            hook.parent.mkdir(exist_ok=True)
+            # Fetch may run an earlier transaction. Target only the initial HEAD edit.
+            guard = '''if test -f ../changed; then
+    echo "$1" >>../phases
+    exit 0
+fi
+test "$1" = preparing && grep -q ' HEAD$' || exit 0
+''' if phase == 'reference-transaction' else ''
+            hook.write_text(f'''#!/bin/sh
+set -e
+{guard}git -c core.hooksPath=/dev/null {change}
+touch ../changed
+''')
+            hook.chmod(0o755)
+            result = r.run('pull -q --ff-only . main'+(':empty' if explicit else ''), exe=cli)
+            assert (root/'changed').exists() and result.returncode, result
+            assert b'HEAD changed during pull' in result.stderr, result
+            if guard:
+                assert (root/'phases').read_bytes() == b'prepared\naborted\n'
+            hook.unlink()
+            assert r.git('write-tree') == tree and not r.git('diff-files --name-only')
+            assert (r.dot/'FETCH_HEAD').read_bytes().startswith(tip+b'\t\t')
+            assert r.git('rev-parse main') == tip
+            if mode == 'detach':
+                assert r.run('symbolic-ref -q HEAD').returncode == 1 and r.git('rev-parse HEAD') == tip
+            else:
+                assert r.git('symbolic-ref HEAD') == b'refs/heads/side'
+            if explicit:
+                assert r.git('rev-parse empty') == tip
+                assert b'initial pull' not in r.git('reflog --format=%gs HEAD').splitlines()
+                if mode == 'same-tip':
+                    assert r.git('rev-parse side') == tip
+            else:
+                assert not r.git('for-each-ref refs/heads/side')
+                assert r.run('rev-parse -q --verify refs/heads/empty').returncode == 1
+                if mode == 'redirect':
+                    assert r.git('symbolic-ref --no-recurse HEAD') == b'refs/heads/empty'
+                    r.git('symbolic-ref --delete refs/heads/empty')
+            assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+            # Checkout completed before the peer edit. Restore only the intended
+            # branch selection, never discard the installed files or staged work.
+            r.git('symbolic-ref HEAD refs/heads/empty')
+            retry = r.run('pull -q --ff-only . main', exe=cli)
+            assert not retry.returncode and r.git('rev-parse HEAD') == tip, retry
+            assert not r.git('status --porcelain')
+            r.git('--no-lazy-fetch fsck --strict --full')
+            print(algo, phase, mode, 'initial pull peer and retry PASS', flush=True)
+
+
 def shallow_pull_retry(base, cli, trace, table):
     r = overlap.Repo(base, cli, trace, table, algorithm='sha256' if table else 'sha1')
     r.git('clone -q . ../source')
@@ -2425,6 +2529,8 @@ def check(base, cli):
         staged_mixed_tags(base/('successor'+str(table)), cli, trace, table, successor=True)
         family_preflight(base/('family'+str(table)), cli, trace, table)
         competing_pull(base/('pull-peer'+str(table)), cli, trace, table)
+        initial_pull_peer(base/('initial-peer'+str(table)), cli, trace, table)
+        initial_pull_verifier(base/('initial-verifier'+str(table)), cli, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
         competing_tags(base/('tags'+str(table)), cli, trace, table)
