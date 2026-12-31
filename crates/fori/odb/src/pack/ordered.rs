@@ -160,6 +160,16 @@ fn plan(start: u64, following: &[u64]) -> (u64, Option<u64>) {
     (split, Some(end))
 }
 
+// Boundary checks need only the kind of a whole object. Through byte nine
+// the size uses at most 4 + 8 * 7 bits. Leave byte ten's overflow check,
+// split headers and all deltas to the full parser.
+fn blob_width(bytes: &[u8]) -> Option<usize> {
+    if bytes.first()? & 0x70 != 0x30 {
+        return None;
+    }
+    bytes.iter().take(super::SIZE_BYTES - 1).position(|b| b & 0x80 == 0).map(|i| i + 1)
+}
+
 pub(super) struct Scan<'a> {
     pub(super) work: Option<&'a Work>,
     region: Region<'a>,
@@ -169,6 +179,8 @@ pub(super) struct Scan<'a> {
     used: usize,
     last: u64,
     second: Option<u64>,
+    #[cfg(test)]
+    projected: usize,
     pub(super) calls: u64,
     pub(super) bytes: u64,
     deferred: Option<Vec<(u64, usize)>>,
@@ -185,6 +197,8 @@ impl<'a> Scan<'a> {
             used: 0,
             last: 0,
             second: None,
+            #[cfg(test)]
+            projected: 0,
             calls: 0,
             bytes: 0,
             deferred: None,
@@ -211,9 +225,7 @@ impl<'a> Scan<'a> {
                 if !(12..end).contains(&pos) {
                     return Err(invalid());
                 }
-                scan.position(pos, &positions[row + 1..]);
-                let work = scan.work;
-                *entry = boundary_entry(&mut scan, pos, true, &mut state, work, &lookup)?.into();
+                *entry = scan.requested(pos, &positions[row + 1..], &mut state, &lookup)?.into();
             }
             let Scan { calls, bytes, deferred, .. } = scan;
             let interval = timing.map(|(clock, start, work)| {
@@ -282,7 +294,28 @@ impl<'a> Scan<'a> {
         if skip < self.filled as u64 { &self.buffer[skip as usize..self.filled] } else { &[] }
     }
 
-    pub(super) fn position(&mut self, pos: u64, following: &[u64]) {
+    pub(super) fn requested<H: HashKind>(
+        &mut self,
+        pos: u64,
+        following: &[u64],
+        state: &mut Option<zlib_rs::Inflate>,
+        lookup: impl FnOnce(&Id<H>) -> fori_core::Result<u64>,
+    ) -> fori_core::Result<Link> {
+        self.position(pos, following);
+        // Inspect only returned bytes, never the unused capacity after a short read.
+        if let Some(width) = blob_width(&self.buffer[self.used..self.filled]) {
+            self.used += width;
+            #[cfg(test)]
+            {
+                self.projected += 1;
+            }
+            return Ok(Link::Whole(ObjectKind::Blob));
+        }
+        let work = self.work;
+        boundary_entry(self, pos, true, state, work, lookup)
+    }
+
+    fn position(&mut self, pos: u64, following: &[u64]) {
         let available = self.buffered_at(pos).len();
         if available != 0 {
             self.used = self.filled - available;
@@ -433,6 +466,8 @@ impl Sources {
     }
 }
 
+#[cfg(test)]
+mod blobs;
 #[cfg(test)]
 mod ranges;
 

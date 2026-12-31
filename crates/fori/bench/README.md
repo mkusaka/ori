@@ -348,6 +348,10 @@ checked in a sorted batch rather than by individual `stored_header` calls.
 batch, including delta bases. It can exceed the edge count (extra bases)
 or be smaller (repeated IDs). The scan resolves kinds without inflating
 bodies; requested deltas still require a valid compressed size prefix.
+A whole blob already in the ordered buffer needs only a type check and a
+size terminator within nine bytes. Split or longer headers go through the
+full parser, including the tenth-byte overflow check. Both paths count as
+one header. Neither proves that the body is readable.
 A failed batch retries ordinary checks. Those visits appear in
 `closure_objects`, but the abandoned batch is not counted as successful.
 These counters are not additive. Older rows without header counts are not

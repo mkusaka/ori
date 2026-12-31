@@ -639,6 +639,11 @@ fn blob_headers<H: HashKind>(
     let mut extra = HashMap::new();
     let mut state = None;
     for (row, &start) in offsets.iter().enumerate() {
+        // Workers have already checked these offsets and headers. Keep the
+        // slots intact: another chain may still need a whole blob as its base.
+        if entries.as_ref().is_some_and(|rows| rows[row].is_blob()) {
+            continue;
+        }
         let mut pos = start;
         let mut target = Some(row);
         loop {
@@ -673,8 +678,7 @@ fn blob_headers<H: HashKind>(
                     Break(_) => break,
                 }
             } else if pos == start {
-                scan.position(pos, &offsets[row + 1..]);
-                boundary_entry(&mut scan, pos, true, &mut state, work.as_ref(), lookup)?
+                scan.requested(pos, &offsets[row + 1..], &mut state, lookup)?
             } else {
                 // Borrow either side of the ordered cursor without moving it.
                 let prefix = scan.buffered_at(pos);

@@ -23,6 +23,10 @@ impl From<Link> for Slot {
 }
 
 impl Slot {
+    pub(in crate::pack) fn is_blob(self) -> bool {
+        matches!(self, Self::Whole(ObjectKind::Blob))
+    }
+
     #[cfg(test)]
     pub(super) fn unvisited(mut self) -> Link {
         self.visit(12, true).continue_value().expect("worker returned a visited row")
