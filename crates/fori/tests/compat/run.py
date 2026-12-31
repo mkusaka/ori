@@ -299,6 +299,10 @@ def run_steps(base, repos, candidate, scenario, row):
         if row.get('scenario') in ('tools.web-reader-lookup', 'tools.web-reader-search', 'tools.web-reader-later',
                                    'tools.web-unavailable', 'tools.web-status', 'tools.web-paths'):
             row.setdefault('reader_exits', []).append([output[0] for output in outputs])
+        if row.get('scenario') == 'transfer.disconnect' and number == 5:
+            row['disconnect_exits'] = [output[0] for output in outputs]
+            if min(row['disconnect_exits']) >= 0 and row['disconnect_exits'] != [128, 128]:
+                return 'different', f"{label} expected two exits 128, got {row['disconnect_exits']}"
         if row.get('scenario', '').startswith(('push.child-sign-', 'push.child-cap-')):
             row['child_push_exits'] = [output[0] for output in outputs]
         if row.get('scenario', '').startswith(('push.atomic-last-', 'push.atomic-urls-',

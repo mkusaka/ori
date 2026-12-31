@@ -477,6 +477,35 @@ logs, receipts, unsuccessful jobs or changed action messages); exit 2
 indicates invalid input. The logs are not signatures. Inspect trial results
 separately; a successful upload does not certify performance or safety.
 
+### Verify the Asked by tools measurements
+
+Use the checkout from the tested `fori-ci/bench-design-local-sha1-files-*`
+run. Save **all pages** of jobs and artifacts, not just the first hundred.
+The local DESIGN batch has 110 sample jobs across both platforms. Combine
+pages of each listing into one object with the original `total_count` and
+one `jobs` or `artifacts` array. Keep the original attempt's `logs.zip` and
+the 15 `raw-OS-N-local-SIZE.zip` files per platform (`N` from 1 through 5;
+`SIZE` is `small`, `go` or `linux`). Other shards are not needed here.
+
+```sh
+python3 crates/fori/ci/arm_handoffs.py design-tools DIRECTORY
+python3 crates/fori/ci/arm_handoffs.py design-tools-macos DIRECTORY
+```
+
+Both commands require hosted placement, successful measurement and handoff
+steps, and the returned client receipts. Each selected ZIP must contain the
+six warm operations for its fixture: `head`, `branch`, `for-each-ref`,
+`ls-files`, `batch` and `merge-base`. Check the planned start counts and 20
+positive paired wall times for each. Linux also measures `head` cold with
+one start. Neither that control nor `rev-list-count` replaces a warm row.
+
+Require `checked measurement inventories=15/15` and `handoffs=15/15` on
+**each** platform. These are coverage counts, not a speed verdict. A shard
+can contain unrelated operations, and a runner model can have fewer than
+five replicas even if all 15 ZIPs arrived. Do not pool different machines,
+cache conditions or storage formats. Use the [complete DESIGN report](../bench/README.md#complete-revision)
+for acceptance.
+
 ## Measure logs when a job snapshot lags behind
 
 Run `python3 crates/fori/ci/log_spans.py DIRECTORY` with a complete saved

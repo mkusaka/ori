@@ -61,7 +61,12 @@ def stopped_branches(lines, *, require_folded=False, require_replacement=False):
                 module, number, function = match.groups()
                 frames.append(f'{module}.py:{number} {function}')
         location = ' -> '.join(frames[-3:]) or 'unknown location'
-        raise AssertionError(f'stopped branch traceback: {location}')
+        # A later writer can fail after the five replacement controls have finished.
+        prefix = ''
+        if require_replacement:
+            seen = lines[:3] == [*expected, TABLE_REPLACEMENT] and lines.count(TABLE_REPLACEMENT) == 1
+            prefix = ' (table replacement receipt: ' + ('present' if seen else 'missing or invalid') + ')'
+        raise AssertionError(f'stopped branch traceback: {location}{prefix}')
     replacement = lines[2:3] == [TABLE_REPLACEMENT]
     if require_replacement:
         check(replacement, 'missing table replacement and second-link rollback controls')

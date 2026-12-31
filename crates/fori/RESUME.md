@@ -10,7 +10,7 @@ For the separate macOS gitcore comparison, run `python3 -B compat/upstream/mac_i
 
 ## Check the build and saved results
 
-For saved hour runs, [check the hosted handoffs](ci/README.md#check-hosted-arm-handoffs-offline) with `--require-samples` on each platform. A matching client hash alone cannot show that every planned operation finished. An older hour summary may label `rev-list --count` as Asked by tools. Treat it as a diagnostic only. Check the [DESIGN batch](bench/README.md#complete-revision) for that group.
+For saved hour runs, [check the hosted handoffs](ci/README.md#check-hosted-arm-handoffs-offline) with `--require-samples` on each platform. A matching client hash alone cannot show that every planned operation finished. An older hour summary may label `rev-list --count` as Asked by tools. Treat it as a diagnostic only. For that group, [verify the six tool measurements](ci/README.md#verify-the-asked-by-tools-measurements) on both platforms before reading the [DESIGN batch](bench/README.md#complete-revision) results.
 
 For a rename timestamp difference, run `python3 -B crates/fori/tests/compat/controls.py --upstream "$FORI_GIT"`. The paired runner waits past the cached change-time second before `mv` when the file's modification second still matches. It compares each index with its own worktree, including nanoseconds. Do not round timestamps or replace a stale value with a match.
 

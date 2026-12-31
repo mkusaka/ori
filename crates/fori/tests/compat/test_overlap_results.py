@@ -1241,6 +1241,22 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'unknown location'):
             stopped_branches(trace[:1] + trace[-2:])
 
+    def test_failed_branch_job_distinguishes_a_later_failure_from_missing_replacement(self):
+        marker = 'table replacement: early refusal, manifest guard, second-link EIO with peer and clean rollback'
+        linked = stopped()[:2]
+        trace = ['Traceback (most recent call last):',
+                 '  File "private/names_stopped.py", line 18, in branch_races', 'AssertionError: private']
+        for rows, state in ((linked + [marker] + trace, 'present'),
+                            (linked + [marker] + stopped()[2:] + trace, 'present'),
+                            (linked + trace, 'missing or invalid'),
+                            (linked + trace + [marker], 'missing or invalid'),
+                            (linked[::-1] + [marker] + trace, 'missing or invalid'),
+                            (linked + [marker, marker] + trace, 'missing or invalid')):
+            with self.assertRaises(AssertionError) as caught:
+                stopped_branches(rows, require_replacement=True)
+            self.assertEqual(str(caught.exception), 'stopped branch traceback: names_stopped.py:18 branch_races '
+                             f'(table replacement receipt: {state})')
+
     def test_table_replacement_requires_one_complete_third_receipt(self):
         marker = 'table replacement: early refusal, manifest guard, second-link EIO with peer and clean rollback'
         for folded in (False, True):

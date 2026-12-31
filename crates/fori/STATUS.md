@@ -84,6 +84,10 @@ The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet
 
 ## Command safety checks
 
+The [Linux Git self-comparisons at `85f6df3e`](https://github.com/mkusaka/ori/actions/runs/52907020122) completed all eight parts and four joins. The part jobs took 29m51s to 34m27s each. Each joined report matched its two source archives and covered 10,597 scenarios with no failed or different row. Both reftable formats had two unexercised cases. All four controls recorded exit 126 for the denied web reader. These are Git against Git, not native results.
+
+The [ARM overlap job](https://github.com/mkusaka/ori/actions/runs/52907020122/job/163805230280) recorded the early replacement, manifest and second-link rollback controls before a later `grown_stack` assertion failed. The peer's table survived, but the check expected a cleanup warning after the client had already refused the changed table during link publication. The rest of that stopped-branch schedule was not established.
+
 The [Linux ARM comparisons at `a65dd5d7`](https://github.com/mkusaka/ori/actions/runs/52895728447) joined two native parts per format. Each joined report contained all 9,930 scenarios without a failed or different row. Each still reported two unverified progress refusals. Files had two unsupported scenarios; reftable had three unsupported and two unexercised. The configured browser check matched both exit codes in all four formats. Only the SHA-1 reftable Git self-comparison completed; the other three reached the 60-minute limit without reports.
 
 The [overlap job at the same commit](https://github.com/mkusaka/ori/actions/runs/52895728447/job/163768037345) stopped at the same first-link replacement assertion as `db738f20`. The other 48 checkpoint logs passed review. They do not establish that rollback succeeded.

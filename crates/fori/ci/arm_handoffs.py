@@ -1,6 +1,7 @@
 """Check cached hosted ARM producer, restore and publication evidence, not trial verdicts."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import re
 import sys
@@ -18,9 +19,13 @@ CLI = 'target/aarch64-unknown-linux-gnu/release/fori'
 MAC_CLI = 'target/aarch64-apple-darwin/release/fori'
 RELEASE = 'upkeep-release-ARM64'
 # (shard suffix, fixture size) precede the potentially truncated operation list.
-HOUR = (('go', 'go'), ('linux', 'linux'))
-GROUPS = (('worktrees', 'small'), ('upkeep', 'small'))
-PANELS = {'hour': HOUR, 'hour-macos': HOUR, 'groups-hour': GROUPS, 'groups-hour-macos': GROUPS}
+HOUR = (('hour-go', 'go'), ('hour-linux', 'linux'))
+GROUPS = (('hour-worktrees', 'small'), ('hour-upkeep', 'small'))
+LOCAL = tuple((f'local-{size}', size) for size in ('small', 'go', 'linux'))
+TOOLS = ('design-tools', 'design-tools-macos')
+PANELS = {'hour': HOUR, 'hour-macos': HOUR, 'groups-hour': GROUPS, 'groups-hour-macos': GROUPS,
+          **dict.fromkeys(TOOLS, LOCAL)}
+TOOLS_BRANCH = 'fori-ci/bench-design-local-sha1-files-'
 UPKEEP_PAIRS = {
     f'storage and random (ubuntu-24.04-arm, {kind}, {start})':
         (f'storage ({kind})', f'random (ubuntu-24.04-arm, {start})')
@@ -40,8 +45,8 @@ def plan(panel):
         client = 'bench-client-macOS-ARM64' if mac else 'bench-client-Linux-ARM64'
         sample = 'sample-macos' if mac else 'sample'
         return ('macos-tools' if mac else 'linux-tools'), client, {
-            f'{sample} ({system}, {i}, 20, hour-{shard}, {size},':
-                (client, f'raw-{system}-{i}-hour-{shard}')
+            f'{sample} ({system}, {i}, 20, {shard}, {size},':
+                (client, f'raw-{system}-{i}-{shard}')
             for shard, size in PANELS[panel] for i in range(1, 6)}
     if panel != 'upkeep':
         raise ValueError('unknown panel')
@@ -91,7 +96,7 @@ def evidence(stream, run, head):
     return name, events, bool(end and bound and not errors)
 
 
-def hour_steps(job):
+def benchmark_steps(job):
     # Upload and binding can run even after the measurement failed.
     pack = 'Run bash crates/fori/ci/compat_clients.sh pack-bench'
     restore = 'Run bash crates/fori/ci/compat_clients.sh restore-bench'
@@ -127,6 +132,8 @@ def job_logs(root, run, head, jobs, panel, selected, *, require_hosted=False):
         key = name
         if panel in PANELS and name.startswith('sample-macos (' if panel.endswith('-macos') else 'sample ('):
             fields = name.split(',', 5)
+            if panel in TOOLS and len(fields) == 6 and not fields[3].strip().startswith('local-'):
+                continue  # Other DESIGN shards do not contain the tool commands.
             key = ','.join(fields[:5]) + ','
             if len(fields) != 6 or key not in selected:
                 raise ValueError(f'unexpected sample job: {name}')
@@ -160,8 +167,9 @@ def job_logs(root, run, head, jobs, panel, selected, *, require_hosted=False):
             raise ValueError(f'excess handoff markers: {name}')
         assigned = (job and job['status'] == 'completed' and job['conclusion'] == 'success'
                     and type(job.get('runner_id')) is int and job['runner_id'] > 0)
-        if assigned and panel in PANELS and not hour_steps(job):
-            print(f'{key} job={number} incomplete hour handoff steps')
+        if assigned and panel in PANELS and not benchmark_steps(job):
+            kind = 'tool' if panel in TOOLS else 'hour'
+            print(f'{key} job={number} incomplete {kind} handoff steps')
             assigned = False
         if require_hosted and assigned:
             label = 'macos-26' if panel.endswith('-macos') else 'ubuntu-24.04-arm'
@@ -173,7 +181,46 @@ def job_logs(root, run, head, jobs, panel, selected, *, require_hosted=False):
     return logs
 
 
+def tool_samples(target, samples):
+    import bench
+    import join
+
+    # Only these six warm operations count; Linux also records a separate cold HEAD control.
+    size = target.rsplit('-', 1)[1]
+    group = 'Asked by tools'
+    labels = join.design_operations()[group]
+    expected = {f'{size}/{op}/plain': starts for _, op, _, _, starts in bench.OPS if op in labels}
+    if target.startswith('raw-ubuntu-'):
+        expected[f'{size}/head/plain/cold'] = 1
+    rows = json.loads(samples)
+    cpu = join.machine(rows)[0]
+    if not cpu:
+        raise ValueError('missing CPU model')
+    for row in rows:
+        name = row['name']
+        if not isinstance(name, str):
+            raise ValueError('invalid tool operation name')
+        if name.partition('/')[2].partition('/')[0] not in labels:
+            continue
+        if (name not in expected or row['group'] != group or row['reference'] != 'plain'
+                or row['cold'] is not name.endswith('/cold') or row['state'] != 'ok'
+                or type(row['starts']) is not int or row['starts'] != expected.pop(name)
+                or not isinstance(row['pairs'], list) or len(row['pairs']) != 20):
+            raise ValueError(f'wrong or repeated tool measurement: {name}')
+        for pair in row['pairs']:
+            for side in 'ab':
+                duration = pair[side]['wall_ns']
+                if type(duration) not in (float, int) or not 0 < duration < float('inf'):
+                    raise ValueError(f'invalid tool duration: {name}')
+    if expected:
+        raise ValueError(f'missing tool measurements: {sorted(expected)}')
+    print(f'{target}: {len(labels)} warm tool operations, CPU={cpu}')
+
+
 def check_samples(target, samples, candidate):
+    if '-local-' in target:
+        tool_samples(target, samples)
+        return
     # The benchmark readers take paths. Only write the bounded, receipt-bound bytes.
     with TemporaryDirectory() as directory:
         path = Path(directory) / target / 'samples.json'
@@ -224,16 +271,23 @@ def check(root, panel, *, require_hosted=False, require_samples=False):
     if require_samples and panel == 'transfer':
         raise ValueError('transfer profiles are not timing samples')
     if require_hosted and panel == 'upkeep':
-        raise ValueError('hosted placement requires an hour or transfer panel')
+        raise ValueError('hosted placement requires an hour or transfer panel, or DESIGN tools')
     run, head, jobs = original_jobs(root)
     items = manifest(root / 'artifacts.json', run, head)
     producer, client, trials = plan(panel)
     cli = MAC_CLI if panel.endswith('-macos') else CLI
     if panel in PANELS:
         prefixes = ('raw-macos-26-' if panel.endswith('-macos') else 'raw-ubuntu-24.04-arm-',)
+        if panel in TOOLS:
+            branches = {job['head_branch'] for job in jobs.values()}
+            if (len(branches) != 1 or not re.fullmatch(TOOLS_BRANCH + r'.+', branches.pop())
+                    or any(job['workflow_name'] != 'fori bench' for job in jobs.values())):
+                raise ValueError('expected the SHA-1 files local DESIGN workflow')
+            require_samples = require_hosted = True
     else:
         prefixes = ('transfer-profile-',) if panel == 'transfer' else ('sample-', 'random-', 'storage-')
-    extra = {x for x in items if x.startswith(prefixes)} - {target for _, target in trials.values()}
+    extra = {x for x in items if x.startswith(prefixes) and (panel not in TOOLS or '-local-' in x)} - {
+        target for _, target in trials.values()}
     if extra:
         raise ValueError(f'unplanned results: {sorted(extra)}')
     print(f'run={run} head={head} panel={panel}')
@@ -317,7 +371,7 @@ if __name__ == '__main__':
     parser.add_argument('panel', choices=[*PANELS, 'transfer', 'upkeep'])
     parser.add_argument('directory', type=Path)
     parser.add_argument('--require-hosted', action='store_true',
-                        help='require hosted placement for the hour or transfer producer and all consumers')
+                        help='require hosted placement for the producer and consumers (automatic for DESIGN tools)')
     parser.add_argument('--require-samples', action='store_true',
                         help='check each timing ZIP against the tested benchmark schedule and row checks')
     args = parser.parse_args()

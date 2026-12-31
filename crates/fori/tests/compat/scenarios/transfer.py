@@ -12331,13 +12331,26 @@ def transfer_disconnect(r):
     for flag in ('--append', '--no-write-fetch-head', '--dry-run', '--atomic'):
         yield step('fetch', flag, '--upload-pack=../dead', '../peer')
         assert head.read_bytes() == (b'' if flag == '--atomic' else b'old head\n')
-    r.write('../advertise', b'#!/bin/sh\ngit-receive-pack --advertise-refs "$@"\nexit 17\n').chmod(0o755)
-    # Exceed the socket buffer. A peer that exits after the advertisement
-    # must not take the client down with SIGPIPE or trigger a second push.
+    # Close during the oversized pack, never between the command and its flush.
+    r.write('../advertise', b'''#!/usr/bin/env python3
+import subprocess, sys
+with open('../requests', 'ab') as log:
+    log.write(b'start ')
+subprocess.run(['git-receive-pack', '--advertise-refs', *sys.argv[1:]], check=True)
+reader = sys.stdin.buffer
+size = int(reader.read(4), 16)
+command = reader.read(size-4).split(b'\\0', 1)[0]
+with open('../requests', 'ab') as log:
+    log.write(command + reader.read(8))
+sys.exit(17)
+''').chmod(0o755)
     r.write('large', random.Random(42).randbytes(512 * 1024))
     r.setup('add', 'large')
     r.setup('commit', '-qm', 'large')
     yield step('push', '--receive-pack=../advertise', '../peer', 'main:lost')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    assert (r.root/'../requests').read_bytes() == b'start ' + b'0'*len(tip) + b' ' + tip + b' refs/heads/lost0000PACK'
+    assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/lost')
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
 
 

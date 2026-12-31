@@ -9,10 +9,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import warnings
 from zipfile import ZipFile
 
-from arm_handoffs import UPKEEP_PAIRS, check, check_samples, plan
+from arm_handoffs import TOOLS, UPKEEP_PAIRS, check, check_samples, plan
 from test_log_spans import HEAD, job, log
 
 
@@ -56,7 +57,8 @@ class Handoffs(unittest.TestCase):
         path = self.root / (name + '.zip')
         with ZipFile(path, 'w') as archive:
             if timing:
-                samples = json.dumps([dict(host=dict(candidate_sha256=candidate))]).encode()
+                rows = self.tool_rows(name) if self.panel in TOOLS else [dict(host=dict(candidate_sha256=candidate))]
+                samples = json.dumps(rows).encode()
                 receipt = dict(artifact=name, run='42', commit=HEAD, client=self.line.split()[1],
                                candidate_sha256=candidate, samples_sha256=hashlib.sha256(samples).hexdigest())
                 if change:
@@ -77,6 +79,10 @@ class Handoffs(unittest.TestCase):
     def record(self, name, events):
         number = len(self.jobs) + 1
         self.jobs.append(job(number, name))
+        if self.panel in TOOLS:
+            label = 'macos-26' if self.panel.endswith('-macos') else 'ubuntu-24.04-arm'
+            self.jobs[-1].update(labels=[label], runner_group_name='GitHub Actions', runner_group_id=0,
+                                 head_branch='fori-ci/bench-design-local-sha1-files-1', workflow_name='fori bench')
         if self.panel not in ('transfer', 'upkeep'):
             phases = (['Run bash crates/fori/ci/compat_clients.sh pack-bench'] if number == 1 else
                       ['Run actions/download-artifact@v8', 'Run bash crates/fori/ci/compat_clients.sh restore-bench',
@@ -93,6 +99,61 @@ class Handoffs(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             status = check(self.root, self.panel, require_hosted=require_hosted, require_samples=require_samples)
         return status, output.getvalue()
+
+    def tool_rows(self, name):
+        size = name.split('-')[-1]
+        host = dict(cpu='test', candidate_sha256=CANDIDATE)
+        pair = dict(a=dict(wall_ns=1), b=dict(wall_ns=2))
+        rows = [dict(name=f'{size}/{op}/plain', host=host, starts=starts, group='Asked by tools',
+                     state='ok', reference='plain', cold=False, pairs=[pair] * 20)
+                for op, starts in [('head', 10), ('branch', 5), ('for-each-ref', 5),
+                                   ('ls-files', 2), ('batch', 1), ('merge-base', 5)]]
+        if name.startswith('raw-ubuntu-'):
+            rows.append(rows[0] | dict(name=f'{size}/head/plain/cold', starts=1, cold=True))
+        rows.append(rows[0] | dict(name=f'{size}/rev-list-count/plain', starts=2))
+        return rows
+
+    def test_tool_handoffs_select_only_the_three_local_shards_per_replica(self):
+        import shards
+        for panel in TOOLS:
+            self.build(panel)
+            mac = panel.endswith('-macos')
+            system = 'macos-26' if mac else 'ubuntu-24.04-arm'
+            prefix = 'sample-macos' if mac else 'sample'
+            matrix = shards.design('local', 'sha1', 'files')
+            expected = {f"raw-{system}-{i}-{s['id']}" for s in matrix if 'batch' in s['ops'].split()
+                        for i in range(1, 6)}
+            self.assertEqual({a['name'] for a in self.items[1:]}, expected)
+            self.jobs.append(self.jobs[1] | dict(id=99, name=f'{prefix} ({system}, 1, 20, many, many, many)'))
+            self.artifact(f'raw-{system}-1-many')
+            status, text = self.run_check()
+            self.assertEqual(status, 0, text)
+            self.assertIn('checked measurement inventories=15/15', text)
+            self.assertIn('handoffs=15/15', text)
+            with patch.dict(self.jobs[1], runner_group_id=1):
+                self.assertEqual(self.run_check()[0], 1)
+            with patch.dict(self.jobs[1]['steps'][2], conclusion='skipped'):
+                self.assertIn('handoffs=14/15', self.run_check()[1])
+            with patch.dict(self.jobs[1], head_branch='fori-ci/bench-hour-1'), self.assertRaisesRegex(ValueError, 'DESIGN'):
+                self.run_check()
+            self.artifact(f'raw-{system}-6-local-go')
+            with self.assertRaisesRegex(ValueError, 'unplanned'):
+                self.run_check()
+
+    def test_diagnostics_and_cold_controls_cannot_fill_missing_tool_measurements(self):
+        for system in ('ubuntu-24.04-arm', 'macos-26'):
+            target = f'raw-{system}-1-local-go'
+            rows = self.tool_rows(target)
+            for i in range(len(rows) - 1):
+                for replacement in ([], [rows[i], rows[i]], [rows[-1]], [rows[i] | dict(state='failed')],
+                                    [rows[i] | dict(pairs=rows[i]['pairs'][:-1])], [rows[i] | dict(starts=True)],
+                                    [rows[i] | dict(cold=not rows[i]['cold'])], [rows[i] | dict(group='Looking')]):
+                    with self.assertRaises(ValueError):
+                        check_samples(target, json.dumps(rows[:i] + replacement + rows[i+1:]).encode(), CANDIDATE)
+            for change in (dict(name='linux/head/plain'), dict(host=dict(cpu='another')),
+                           dict(pairs=[dict(a=dict(wall_ns=0), b=dict(wall_ns=1))] * 20)):
+                with self.assertRaises(ValueError):
+                    check_samples(target, json.dumps([rows[0] | change, *rows[1:]]).encode(), CANDIDATE)
 
     def test_valid_hashes_and_receipts_do_not_prove_a_complete_trial(self):
         with self.assertRaisesRegex(ValueError, 'not timing samples'):

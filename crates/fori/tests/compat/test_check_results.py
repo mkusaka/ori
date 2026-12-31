@@ -827,6 +827,20 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'require a comparison job'):
             checks.audit(self.directory, HEAD, ARM, require_flush_exits=True)
 
+    def test_disconnect_requires_fatal_push_on_both_sides(self):
+        steps = [(('fetch',), b'')]*4 + [(('push',), b'')]
+        for exits, expected in (([128, 128], 'equal'), ([-13, 128], 'failed'), ([128, -13], 'failed'),
+                                ([1, 1], 'different'), ([128, 0], 'different'), ([0, 0], 'different')):
+            repos = [Mock(git='git'), Mock(git='git')]
+            for repo, status in zip(repos, exits):
+                repo.call.side_effect = [(1, b'', b'')]*4 + [(status, b'', b'')]
+                repo.normalize.side_effect = tuple
+            row = dict(scenario='transfer.disconnect')
+            with patch.object(run, 'paired_states', return_value=({}, {})):
+                result, _ = run.run_steps(self.directory.parent, repos, 'fori', lambda r: steps, row)
+            self.assertEqual(row['disconnect_exits'], exits)
+            self.assertEqual(result, expected)
+
     def test_push_exits_recorded_even_when_statuses_differ(self):
         for name in ('push.child-sign-only', 'push.child-cap-sign-veto', 'push.child-track-move',
                      'push.flush-ssh', 'send-pack.flush-exit', 'push.group-includes-mixed', 'push.group-sign-only',

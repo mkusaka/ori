@@ -317,6 +317,12 @@ class RestoredChecks(unittest.TestCase):
         self.assertIn('if: *release-ready\n        uses: actions/upload-artifact@', release)
         self.assertIn('path: *overlap-files', release)
 
+    def test_stopped_branches_have_more_time_only_on_mac(self):
+        step = self.overlap.split('      - name: Stop branch writers\n')[1].split('\n      - ')[0]
+        self.assertIn("timeout-minutes: ${{ runner.os == 'macOS' && 10 || 5 }}", step)
+        self.assertIn('shell: bash', step)
+        self.assertIn('names_stopped.py 2>&1 | tee names-stopped.txt', step)
+
     def test_linux_helpers_log_both_clients_in_order_and_propagate_each_failure(self):
         for title, name in (('import formats', 'import_format'), ('exports', 'helper_export')):
             script = self.command(self.overlap, f'Check helper {title} against Git and the native client')
