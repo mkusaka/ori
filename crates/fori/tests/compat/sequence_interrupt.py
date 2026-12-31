@@ -304,6 +304,7 @@ def check_retry(base, trace, kind):
         check_graph_worktree(base/'graph-worktree', kind)
         check_graph_ownership(base/'graph-ownership', kind)
         check_rebase_publication(base/'published-refs', kind)
+        check_label_history(base/'label-history', kind)
         check_root_checkpoint(base/'root-checkpoint', kind)
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
@@ -1712,6 +1713,86 @@ def check_root_checkpoint(base, kind):
             r.setup('fsck', '--strict')
 
 
+def check_label_history(base, kind):
+    from scenarios.sequence import merge_spine
+
+    def refuse(r, action, reason):
+        before = r.state(raw=True)
+        code, out, err = r.call(TOOLS[1], ['rebase', action])
+        assert code == 128 and not out and reason in err and b'Successfully rebased' not in err, (action, code, err)
+        assert r.state(raw=True) == before, (action, reason)
+
+    for action in ('--abort', '--quit', '--continue', '--skip'):
+        for event in ('extra', 'torn', 'pending', 'duplicate', 'initial', 'alias', 'missing'):
+            if event == 'missing' and action in ('--abort', '--quit'):
+                continue
+            r = Repo(base/action/event, TOOLS[0], kind)
+            divergence(r, False)
+            r.env.update(GIT_SEQUENCE_EDITOR='printf "%s\\n" "$PROGRAM" >"$1"; :',
+                         PROGRAM='label home\nlabel twin\nbreak\nreset home\npick main\nlabel future')
+            r.setup('rebase', '-ir', 'topic')
+            journal = r.root/'.git/rebase-merge'
+            path = journal/'refs-to-delete'
+            saved = path.read_bytes()
+            assert saved == b'refs/rewritten/home\nrefs/rewritten/twin\n'
+            peer = 'refs/rewritten/'+('future' if event == 'pending' else 'peer')
+            r.setup('update-ref', peer, 'main^')
+            target = r.setup('rev-parse', peer)
+            reason = b'cleanup ref has no completed label'
+            if event in ('extra', 'pending'):
+                path.write_bytes(saved+peer.encode()+b'\n')
+            elif event == 'torn':
+                path.write_bytes(saved+peer.encode())
+                reason = b'incomplete refs-to-delete'
+            elif event == 'duplicate':
+                path.write_bytes(saved+b'refs/rewritten/twin\n')
+                reason = b'duplicate rebase cleanup ref'
+            elif event == 'missing':
+                path.unlink()
+                reason = b'missing rebase label or cleanup entry'
+            else:
+                r.setup('update-ref', 'refs/rewritten/twin', 'main^')
+                if event == 'initial':
+                    r.setup('update-ref', 'refs/rewritten/home', 'main^')
+                reason = b'rebase label changed since it was recorded'
+            refuse(r, action, reason)
+            assert r.setup('rev-parse', peer) == target
+            # Restore only known fixture damage. Quit must never touch an unrelated or future label.
+            path.write_bytes(saved)
+            for label in ('home', 'twin'):
+                r.setup('update-ref', 'refs/rewritten/'+label, 'topic')
+            code, _, err = r.call(TOOLS[1], ['rebase', '--quit'])
+            assert code == 0 and not journal.exists() and r.setup('rev-parse', peer) == target, err
+            assert r.setup('for-each-ref', '--format=%(refname)', 'refs/rewritten/') == peer.encode()+b'\n'
+            r.setup('fsck', '--strict', '--full')
+
+        for mode, producer in (('git', TOOLS[0]), ('native', TOOLS[1]), ('updates', TOOLS[0])):
+            r = Repo(base/action/mode, TOOLS[0], kind)
+            merge_spine(r)
+            r.env.update(GIT_SEQUENCE_EDITOR='awk \'{print} /^label other/{print "break"}\' "$1" >tmp && mv tmp "$1"; :',
+                         GIT_COMMITTER_DATE='1700001000 +0000')
+            args = ['rebase', '-fir', 'start']
+            if mode == 'updates':
+                args.insert(2, '--update-refs')
+            code, _, err = r.call(producer, args)
+            assert code == 0, err
+            journal = r.root/'.git/rebase-merge'
+            label = 'refs/rewritten/topic'
+            tip = r.setup('rev-parse', label)
+            old = r.setup('rev-parse', 'topic')
+            assert tip != old and old.strip()+b' '+tip in (journal/'rewritten-list').read_bytes()
+            r.setup('update-ref', label, 'other')
+            refuse(r, action, b'rebase label disagrees with rewritten-list')
+            assert r.setup('rev-parse', label) == r.setup('rev-parse', 'other')
+            r.setup('update-ref', label, tip.strip().decode())
+            code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+            assert code == 0 and not journal.exists(), err
+            assert r.setup('rev-parse', 'main^^2') == tip and r.setup('show', 'main:topic') == b'topic\n'
+            assert r.setup('rev-parse', 'topic') == (tip if mode == 'updates' else old)
+            assert not r.setup('for-each-ref', 'refs/rewritten/') and not r.setup('status', '--short')
+            r.setup('fsck', '--strict', '--full')
+
+
 def check_rebase_publication(base, kind):
     from scenarios.sequence import merge_spine
 
@@ -1750,8 +1831,13 @@ def check_rebase_publication(base, kind):
                 'move': '"$TEST_GIT" update-ref refs/stash main',
                 'alias': '"$TEST_GIT" update-ref refs/heads/peer refs/stash && "$TEST_GIT" symbolic-ref refs/stash refs/heads/peer',
                 'redirect': redirect,
+                'expire': '"$TEST_GIT" -c core.hooksPath=/dev/null reflog expire --expire=all refs/stash',
+                'append': ('"$TEST_GIT" -c core.hooksPath=/dev/null reflog write refs/stash '
+                           '"$("$TEST_GIT" rev-parse refs/stash)" "$("$TEST_GIT" rev-parse main)" newer'),
                 'clean': ':',
             }.items():
+                if event in ('expire', 'append') and phase != 'cleanup':
+                    continue
                 r = Repo(base/backend/phase/event, TOOLS[0], kind)
                 divergence(r, True)
                 r.write('file', b'unsaved work\n')
@@ -1779,6 +1865,10 @@ def check_rebase_publication(base, kind):
                             assert r.call(r.git, ['show-ref', '--verify', '-q', 'refs/stash'])[0] == 1
                         elif event == 'move':
                             assert r.setup('rev-parse', 'refs/stash') == r.setup('rev-parse', 'main') != saved
+                        elif event in ('expire', 'append'):
+                            assert b'reflog changed' in err and r.setup('rev-parse', 'refs/stash') == saved
+                            latest = r.setup('reflog', '-1', '--format=%H', 'refs/stash')
+                            assert latest == (b'' if event == 'expire' else r.setup('rev-parse', 'main'))
                         else:
                             assert r.setup('symbolic-ref', 'refs/stash') == b'refs/heads/peer\n'
                             assert r.setup('rev-parse', 'peer') == saved

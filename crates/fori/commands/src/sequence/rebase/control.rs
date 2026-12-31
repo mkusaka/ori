@@ -238,6 +238,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     let refs = refs::store::<H>(ctx)?;
     let labels = if apply { super::topology::Labels::new() } else { super::topology::Labels::load(ctx, &*refs)? };
+    if matches!(command, b"--abort" | b"--quit") {
+        labels.check_removal(ctx)?;
+    }
     let verify = |ctx: &Context<'_>| {
         super::check_saved(ctx, apply, saved)?;
         match &mail {
@@ -249,11 +252,22 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         let published = || {
             if command == b"--quit"
                 && let Some(super::Receipt { id, .. }) = saved
-                && !matches!(refs.read(RefName::new(b"refs/stash")?)?, Some(fori_refs::Target::Direct(tip, _)) if tip == id)
             {
-                return Err(Error::invalid(format!(
-                    "refs/stash changed after saving autostash {id}; inspect the stash and rebase journal before recovery"
-                )));
+                // A label transaction can displace stash@{0} while leaving the direct tip intact.
+                let current = refs::store::<H>(ctx)?;
+                let name = RefName::new(b"refs/stash")?;
+                if !matches!(current.read(name)?, Some(fori_refs::Target::Direct(tip, _)) if tip == id)
+                    || !current
+                        .reflog_for_edit(name)?
+                        .checked_entries()
+                        .next_back()
+                        .transpose()?
+                        .is_some_and(|entry| entry.new == id)
+                {
+                    return Err(Error::invalid(format!(
+                        "refs/stash or its reflog changed after saving autostash {id}; inspect the stash and rebase journal before recovery"
+                    )));
+                }
             }
             if let Some((name, tip)) = checkout {
                 super::check_checkout(&*refs, name, tip)?;
@@ -263,6 +277,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         published()?;
         if !apply {
             labels.check_cleanup(ctx, "rebase cleanup")?;
+            labels.check_removal(ctx)?;
         }
         labels.finish(ctx, &*refs)?;
         super::check_saved(ctx, apply, saved)?;
@@ -501,6 +516,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     let ignore_date = read(&dir, "ignore_date")?.is_some();
     let done = read(&dir, "done")?;
+    labels.check_history(ctx, done.as_deref().unwrap_or_default(), true)?;
     let mut todo = match initial {
         Some(todo) => todo,
         None => required("git-rebase-todo")?,

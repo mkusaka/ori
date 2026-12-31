@@ -3212,6 +3212,31 @@ def rebase_apply_recover(control, start=False):
     return run
 
 
+def resumed_labels(mode):
+    def run(r):
+        divergence(r, False)
+        rows = {
+            'initial': 'label home\nlabel twin',
+            'short': 'l home\nl twin',
+            'pick': 'pick main\nlabel home\nlabel twin',
+            'reword': 'reword main\nlabel home\nlabel twin',
+            'exec': 'pick main\nexec git commit -q --amend -m revised\nlabel home\nlabel twin',
+            'reset': 'pick main\nreset topic\nlabel home\nlabel twin',
+            'abort': 'pick main\nlabel home\nlabel twin',
+            'quit': 'pick main\nlabel home\nlabel twin',
+        }[mode]
+        r.env.update(GIT_SEQUENCE_EDITOR='printf "%s\\n" "$PROGRAM" >"$1"; :',
+                     PROGRAM=rows+'\nbreak\nreset home\nreset twin', GIT_EDITOR='echo revised >"$1"; :')
+        r.setup('rebase', '-ir', 'topic')
+        tip = r.setup('rev-parse', 'refs/rewritten/home')
+        assert r.setup('rev-parse', 'refs/rewritten/twin') == tip
+        original = r.setup('rev-parse', 'main')
+        yield step('rebase', '--'+mode if mode in ('abort', 'quit') else '--continue')
+        assert r.setup('rev-parse', 'HEAD') == (original if mode == 'abort' else tip)
+        assert not r.setup('for-each-ref', 'refs/rewritten/')
+    return run
+
+
 def rebase_labels(control):
     def run(r):
         divergence(r, True)
@@ -7635,6 +7660,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-apply-skip': rebase_apply_recover('--skip'),
          'sequence.rebase-apply-continue': rebase_apply_recover('--continue'),
          'sequence.rebase-dots': rebase_dots, 'sequence.deferred': deferred,
+         **{'sequence.rebase-resumed-labels-'+k: resumed_labels(k) for k in (
+             'initial', 'short', 'pick', 'reword', 'exec', 'reset', 'abort', 'quit')},
          **{'sequence.rebase-labels-' + op: rebase_labels(op) for op in ('start', 'abort', 'quit', 'continue', 'skip', 'detached')},
          'sequence.rebase-graph': rebase_graph, 'sequence.rebase-graph-edit': lambda r: rebase_graph(r, True),
          **{'sequence.rebase-fork-resolve-' + pos: rebase_fork_resolve(pos) for pos in ('common', 'side', 'main')},

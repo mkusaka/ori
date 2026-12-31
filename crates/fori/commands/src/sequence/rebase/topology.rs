@@ -290,6 +290,9 @@ impl<H: HashKind> Labels<H> {
             return Ok(Self::new());
         }
         let (remove, stamp) = Self::read(ctx)?;
+        if !remove.is_empty() && !remove.ends_with(b"\n") {
+            return Err(Error::invalid("incomplete refs-to-delete; inspect the rebase labels"));
+        }
         let mut list = Vec::new();
         for full in remove.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
             if !full.starts_with(b"refs/rewritten/") {
@@ -302,6 +305,103 @@ impl<H: HashKind> Labels<H> {
             }
         }
         Ok(Self { list, remove, stamp: Some(stamp) })
+    }
+    // A cleanup entry alone does not authorize deleting an arbitrary refs/rewritten ref.
+    pub(super) fn check_history(&self, ctx: &Context<'_>, done: &[u8], replay: bool) -> Result<()> {
+        let mut pending = BTreeMap::new();
+        for (full, tip) in &self.list {
+            let key =
+                full.strip_prefix(b"refs/rewritten/").ok_or_else(|| Error::invalid("invalid rebase cleanup ref"))?;
+            if pending.insert(key, *tip).is_some() {
+                return Err(Error::invalid("duplicate rebase cleanup ref"));
+            }
+        }
+        let mut initial = true;
+        let mut expected = None;
+        let mut source = None;
+        let mut mapped = BTreeMap::new();
+        for line in done.split_inclusive(|&b| b == b'\n') {
+            let (op, key) = super::edit::word(line.trim_ascii());
+            match super::edit::command(op) {
+                Some(b"" | b"update-ref" | b"noop") => continue,
+                Some(b"label") => (),
+                command => {
+                    initial = false;
+                    expected = None;
+                    // An exec, edit stop or reset can put an unrelated commit under the next label.
+                    source = match command {
+                        Some(b"pick" | b"reword" | b"merge") if !pending.is_empty() => {
+                            super::missing::entry::<H>(line.trim_ascii()).map(|(id, _)| id)
+                        }
+                        _ => None,
+                    };
+                    continue;
+                }
+            }
+            let Some(tip) = pending.remove(key) else {
+                // Abort and quit may be resuming a partially completed cleanup.
+                if replay {
+                    return Err(Error::invalid(
+                        "missing rebase label or cleanup entry; inspect done and refs-to-delete",
+                    ));
+                }
+                continue;
+            };
+            if !line.ends_with(b"\n") {
+                return Err(Error::invalid("incomplete rebase label in done"));
+            }
+            if initial {
+                let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+                expected = Some(
+                    super::Receipt::<H>::load(&dir, "onto")?.ok_or_else(|| Error::invalid("missing rebase onto"))?.id,
+                );
+                initial = false;
+            }
+            // Consecutive labels name one checkout, even after a rewritten pick.
+            if expected.is_some_and(|id| id != tip) {
+                return Err(Error::invalid(
+                    "rebase label changed since it was recorded; inspect done and refs-to-delete",
+                ));
+            }
+            if let Some(old) = source.take() {
+                mapped.insert(old, (tip, None));
+            }
+            expected = Some(tip);
+        }
+        if !pending.is_empty() {
+            return Err(Error::invalid("rebase cleanup ref has no completed label; inspect done and refs-to-delete"));
+        }
+        // Ignore ambiguous mappings when a source was deliberately replayed more than once.
+        if !mapped.is_empty() {
+            let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+            let rewritten = crate::sequence::resume::read(&dir, "rewritten-list")?.unwrap_or_default();
+            for line in rewritten.split(|&b| b == b'\n') {
+                let (from, to) = super::edit::word(line.trim_ascii());
+                if let Some(old) = Id::<H>::from_hex(from)
+                    && let Some((_, seen)) = mapped.get_mut(&old)
+                {
+                    if seen.is_some() {
+                        mapped.remove(&old);
+                    } else {
+                        *seen = Some(Id::<H>::parse(to)?);
+                    }
+                }
+            }
+            if mapped.values().any(|(tip, seen)| seen.is_some_and(|id| id != *tip)) {
+                return Err(Error::invalid(
+                    "rebase label disagrees with rewritten-list; inspect the journal before recovering",
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn check_removal(&self, ctx: &Context<'_>) -> Result<()> {
+        if !self.list.is_empty() {
+            let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+            let done = crate::sequence::resume::read(&dir, "done")?.unwrap_or_default();
+            self.check_history(ctx, &done, false)?;
+        }
+        Ok(())
     }
     pub(super) fn check_cleanup(&self, ctx: &Context<'_>, action: &str) -> Result<()> {
         if Stamp::get(&ctx.repo.layout.git_dir.join(CLEANUP))? != self.stamp {

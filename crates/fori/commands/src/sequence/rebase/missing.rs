@@ -8,7 +8,7 @@ use std::collections::HashSet;
 // Git rebase-interactive.c: edit_todo_list_advice.
 pub(super) const ADVICE: &str = "You can fix this with 'git rebase --edit-todo' and then run 'git rebase --continue'.\nOr you can abort the rebase with 'git rebase --abort'.";
 
-fn entry<H: HashKind>(line: &[u8]) -> Option<(Id<H>, &[u8])> {
+pub(super) fn entry<H: HashKind>(line: &[u8]) -> Option<(Id<H>, &[u8])> {
     let (op, rest) = super::edit::word(line);
     let op = super::edit::command(op)?;
     let (mut name, mut subject) = super::edit::word(rest);
