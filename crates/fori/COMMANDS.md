@@ -134,6 +134,18 @@ For small filtered batches (at most 128 files and 8 MiB of retained output),
 recovery compares the actual filter response without running the helper again.
 These checks do not make worktree changes atomic with index or ref updates.
 
+### Filtered resets during stash push
+
+When `stash push` resets tracked files, a smudge filter can change `HEAD` or
+`refs/stash` after the stash was saved. For a nonrecursive filtered reset,
+fori keeps displaced inputs until it has checked the saved stash and the
+worktree outputs again. If either changed, the reset stops before index
+publication. Check the reported commit ID and any named saved originals
+before retrying: the stash slot may now refer to a different commit. A failed
+reset can also leave both the stash and your local edits intact. Untracked
+files removed by `-u` may need recovery from the saved commit's third parent.
+This does not undo filter side effects or cover a later path checkout.
+
 ### Optional path lists
 
 `checkout` and `restore` resolve tree sources before opening a path list.

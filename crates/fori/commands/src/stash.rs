@@ -1305,14 +1305,16 @@ fn create_inner<H: HashKind>(
         guard.release_submodule()?;
     }
     if reuse {
-        return reset::after_stash(ctx, Some(crate::switch::Scanned { snapshot, tracked: scan.tracked }));
+        return reset::after_stash(ctx, Some(crate::switch::Scanned { snapshot, tracked: scan.tracked }), &|ctx| {
+            verify_saved(ctx, stash)
+        });
     }
     paths = selected;
     if sparse && !paths.is_empty() {
         return crate::restore::reverse_stash(ctx, paths);
     }
     let status = if paths.is_empty() {
-        reset::after_stash::<H>(ctx, None)?
+        reset::after_stash::<H>(ctx, None, &|ctx| verify_saved(ctx, stash))?
     } else {
         crate::restore::checkout_paths(ctx, &["--no-overlay".into(), "HEAD".into()], &paths)?
     };

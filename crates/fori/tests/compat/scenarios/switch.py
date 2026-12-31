@@ -6829,6 +6829,36 @@ def stash_nested_untracked(r):
     assert (r.root / 'child/canary').read_bytes() == b'keep me\n'
 
 
+def stash_reset_filters(r, route):
+    for name in ('one', 'two'):
+        r.write(name, name.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('.git/info/attributes', b'two filter=view\n')
+    r.setup('config', 'filter.view.smudge', 'echo %f >>.git/calls; cat')
+    if route == 'clean':
+        r.setup('config', 'filter.view.clean', 'cat')
+    if route == 'staged':
+        r.write('one', b'staged\n')
+        r.setup('add', 'one')
+    args = ['stash', 'push', '-q']
+    if route == 'keep':
+        args.append('--keep-index')
+    if route == 'include':
+        args.append('-u')
+        r.write('extra', b'untracked\n')
+    with ExitStack() as held:
+        for name in ('one', 'two'):
+            held.enter_context(r.write(name, b'pending ' + name.encode() + b'\n').open('rb'))
+        yield step(*args)
+    assert (r.root/'.git/calls').read_bytes() == b'two\n'
+    assert not list((r.root/'.git').glob('.fori-stage-*'))
+    for name in ('one', 'two'):
+        assert (r.root/name).read_bytes() == name.encode() + b'\n'
+        assert r.setup('show', 'refs/stash:' + name) == b'pending ' + name.encode() + b'\n'
+    yield step('ls-files', '--stage', '-z')
+
+
 def stash_exchange(r):
     seed(r)
     yield step('stash', 'export', '--print')
@@ -11204,6 +11234,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'commit.verify-order': commit_verify,
          'commit.home-program': commit_program,
          'stash.exchange': stash_exchange, 'reset.patch-source': reset_patch_source,
+         **{f'reset.stash-filter-{route}': partial(stash_reset_filters, route=route)
+            for route in ('plain', 'clean', 'keep', 'staged', 'include')},
          **{f'{cmd}.patch-list-{case}': lambda r, cmd=cmd, case=case: patch_list_options(r, cmd, case)
             for cmd in ('checkout', 'restore', 'reset')
             for case in ('missing', 'detached', 'clear', 'empty', 'negated', 'nul', 'late', 'context', 'cluster',

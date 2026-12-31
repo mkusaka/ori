@@ -272,8 +272,10 @@ pub(super) fn worktree<H: HashKind>(
 pub(super) fn after_stash<H: HashKind>(
     ctx: &mut Context<'_>,
     scanned: Option<switch::Scanned<H>>,
+    verify: &dyn Fn(&Context<'_>) -> Result<()>,
 ) -> Result<ExitStatus> {
-    checked(ctx, &["--hard".into(), "-q".into()], None, scanned, switch::Operation::StashReset, None)
+    let stash = switch::StashReset { scanned, verify };
+    checked(ctx, &["--hard".into(), "-q".into()], None, Some(stash), switch::Operation::StashReset, None)
 }
 
 pub(crate) fn replay<H: HashKind>(
@@ -293,7 +295,7 @@ fn checked<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
     replay: Option<(Id<H>, Option<&[u8]>)>,
-    scanned: Option<switch::Scanned<H>>,
+    stash: Option<switch::StashReset<'_, H>>,
     hard_reset: switch::Operation,
     mut worktree: Option<&mut dyn FnMut(bool) -> Result<()>>,
 ) -> Result<ExitStatus> {
@@ -448,10 +450,15 @@ fn checked<H: HashKind>(
                 Kind::Hard => hard_reset,
                 _ => switch::Operation::Discard,
             };
-            let applied = match scanned {
-                Some(_) if opts.recurse => return Err(Error::unsupported("recursive stash reset")),
-                Some(scanned) => switch::discard_scanned(ctx, &objects, tree, scanned)?,
-                None if opts.recurse => switch::recursive_transition(ctx, &objects, from, tree, op)?,
+            let applied = match stash {
+                Some(s) if opts.recurse && s.scanned.is_some() => {
+                    return Err(Error::unsupported("recursive stash reset"));
+                }
+                _ if opts.recurse => switch::recursive_transition(ctx, &objects, from, tree, op)?,
+                Some(s) => {
+                    let branch = reference.as_deref().filter(|name| name.starts_with(b"refs/"));
+                    switch::discard_stash(ctx, &objects, tree, s, next.map(|id| (id, branch)))?
+                }
                 None if let Some(commit) = next => switch::transition_to_commit(
                     ctx,
                     &objects,

@@ -1114,7 +1114,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         } else {
             opts.recurse.then_some(nested::Phase::Root)
         },
-        observed: None,
+        stash: None,
         overlay: None,
         changes: report.then_some(&mut changes),
         destination: Some((target.id, target.branch.as_deref())),
@@ -1565,13 +1565,22 @@ pub(super) struct Scanned<H: HashKind> {
     pub(super) tracked: Vec<Option<fori_work::FileStat>>,
 }
 
-pub(super) fn discard_scanned<H: HashKind>(
+pub(super) struct StashReset<'a, H: HashKind> {
+    pub(super) scanned: Option<Scanned<H>>,
+    pub(super) verify: &'a dyn Fn(&Context<'_>) -> Result<()>,
+}
+
+pub(super) fn discard_stash<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     tree: Id<H>,
-    observed: Scanned<H>,
+    stash: StashReset<'_, H>,
+    destination: Option<(Id<H>, Option<&[u8]>)>,
 ) -> Result<bool> {
-    install(ctx, objects, None, tree, Operation::Discard, true, Extras { observed: Some(observed), ..Extras::EMPTY })
+    let scanned = stash.scanned.is_some();
+    let operation = if scanned { Operation::Discard } else { Operation::StashReset };
+    let destination = if scanned { None } else { destination };
+    install(ctx, objects, None, tree, operation, true, Extras { stash: Some(stash), destination, ..Extras::EMPTY })
 }
 
 #[derive(PartialEq, Eq)]
@@ -1583,7 +1592,7 @@ enum Retry {
 
 struct Extras<'a, H: HashKind> {
     recursion: Option<nested::Phase<'a>>,
-    observed: Option<Scanned<H>>,
+    stash: Option<StashReset<'a, H>>,
     overlay: Option<crate::merge::Overlay<'a, H>>,
     changes: Option<&'a mut Vec<u8>>,
     unresolved: Option<&'a mut Option<fori_index::Image<H>>>,
@@ -1596,7 +1605,7 @@ struct Extras<'a, H: HashKind> {
 impl<H: HashKind> Extras<'_, H> {
     const EMPTY: Self = Self {
         recursion: None,
-        observed: None,
+        stash: None,
         overlay: None,
         changes: None,
         unresolved: None,
@@ -1674,18 +1683,23 @@ fn install_checked<H: HashKind>(
         verify,
         retry,
         preserve_ignored,
-        observed,
+        stash,
     }: Extras<'_, H>,
     forward: Option<Forward<'_>>,
 ) -> Result<bool> {
     // Applying a clean mail updates only the affected entries. Unlike a
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
-    // Internal stash, replay and nested checkouts have separate recovery receipts.
+    let (observed, stash_check) = match stash {
+        Some(stash) => (stash.scanned, Some(stash.verify)),
+        None => (None, None),
+    };
+    // Internal replay and nested checkouts have separate recovery receipts.
     let read_tree =
         matches!(operation, Operation::UnpackOne | Operation::UnpackTwo | Operation::UnpackReset | Operation::Reapply);
     let unpack = recursion.is_none() && read_tree;
     let standalone = unpack
+        || stash_check.is_some()
         || recursion.is_none()
             && matches!(
                 operation,
@@ -2880,6 +2894,9 @@ fn install_checked<H: HashKind>(
         if let Some(verify) = verify {
             verify()?;
         }
+        if let Some(check) = stash_check {
+            check(ctx)?;
+        }
         // A clean filter or peer may have withdrawn permission to overwrite an ignored path.
         if !exclusions.is_empty() {
             let fresh = crate::sparse_checkout::current_repo(ctx)?;
@@ -2917,6 +2934,9 @@ fn install_checked<H: HashKind>(
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
+    // A smudge can invalidate the stash after earlier paths have been replaced.
+    // Keep plain stash reset's completed-output retry behavior.
+    let standalone = standalone && (stash_check.is_none() || prepared.has_filters());
     let local = standalone
         && !plan.removals.is_empty()
         && (unpack || discard || !exclusions.is_empty() || !directory_aliases.is_empty());
@@ -2925,7 +2945,11 @@ fn install_checked<H: HashKind>(
     let check_outputs = guarded.then(|| {
         covered.sort_unstable();
         prepared.remember_outputs();
-        crate::restore::output_check(&plan, &covered, false)
+        let outputs = crate::restore::output_check(&plan, &covered, false);
+        move |work: &Worktree, stats: &[_]| {
+            outputs(work, stats)?;
+            stash_check.map_or(Ok(()), |check| check(ctx))
+        }
     });
     let cleanup = prepared.checkout_cleanup(base, &plan, retain_restored, preimages.as_deref(), guarded || unpack);
     let check_index = unpack.then(|| checkout_index::index_guard(base));

@@ -3953,6 +3953,121 @@ def read_tree_conversion(base):
     r.git('fsck --strict')
 
 
+def filtered_stash_reset(base, trace, table):
+    from scenarios.switch import DELAY_DRIVER
+
+    for route in ('plain', 'staged', 'clean', 'keep', 'include', 'sparse', 'process'):
+        seed = Repo(base/route/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        if route == 'sparse':
+            (seed.root/'out').mkdir()
+            (seed.root/'out/item').write_bytes(b'outside\n')
+            seed.git('add out')
+            seed.git('commit -qm outside')
+            seed.git('sparse-checkout set --sparse-index in')
+            check(b'out/' in seed.git('ls-files --sparse').splitlines(), route)
+        if route == 'staged':
+            (seed.root/'one').write_bytes(b'staged\n')
+            seed.git('add one')
+        if route == 'include':
+            (seed.root/'extra').write_bytes(b'untracked\n')
+        if route == 'clean':
+            seed.git('config filter.view.clean cat')
+        (seed.dot/'info/attributes').write_bytes(b'two filter=view\n')
+        if route == 'process':
+            (seed.dot/'delay.py').write_bytes(DELAY_DRIVER)
+            seed.git(['config', 'filter.view.process', 'python3 .git/delay.py'])
+            seed.git('config filter.view.required true')
+        for name in ('one', 'two'):
+            (seed.root/name).write_bytes(b'pending ' + name.encode() + b'\n')
+        cmd = 'stash push -q' + {'keep': ' --keep-index', 'include': ' -u'}.get(route, '')
+        actions = {'delete': 'git update-ref -d refs/stash', 'replace': 'git update-ref refs/stash HEAD',
+                   'redirect': 'git symbolic-ref refs/stash refs/heads/other',
+                   'control': 'git update-ref refs/heads/unrelated HEAD'}
+        for case, action in actions.items():
+            r = Repo(base/route/case, FORI, trace, table, seed=seed)
+            old = r.oid()
+            if case == 'redirect':
+                r.git('branch other')
+            stage = r.git('ls-files -s')
+            files = [r.root/'one', r.root/'two']
+            original = [(p.stat(), p.read_bytes()) for p in files]
+            calls = r.dot/'calls'
+            ok = case == 'control'
+            if route == 'process':
+                def record():
+                    calls.write_text(r.oid('refs/stash') + '\n')
+                    check((r.root/'one').read_bytes() == b'one\n', case)
+
+                status = r.overlap(cmd, 'create two', action.removeprefix('git '), pause_candidate=True,
+                                   before_peer=record, held=['index.lock'], success=(ok, True))
+                check(not r.errors and status[1] == 0, (status, r.errors))
+                code, err = status[0], r.gated_stderr
+                protocol = (r.root/'protocol').read_bytes()
+                check(protocol.count(b'pathname=two\n') == 2 and protocol.count(b'command=list_available_blobs\n') == 2,
+                      protocol)
+            else:
+                driver = f'git rev-parse refs/stash >>.git/calls && {action} && cat'
+                r.git(['config', 'filter.view.smudge', driver])
+                p = r.run(cmd, exe=FORI)
+                code, err = p.returncode, p.stderr
+            check(code == (0 if ok else 128) and calls.exists(), (route, case, code, err))
+            saved, = calls.read_text().splitlines()
+            check(saved != old and r.oid(saved + '^') == old == r.oid(), (route, case))
+            check(r.git('show ' + saved + '^2:one') == (b'staged' if route == 'staged' else b'one'), case)
+            if route == 'include':
+                check(r.git('show ' + saved + '^3:extra') == b'untracked', case)
+            for path, (st, data) in zip(files, original):
+                check(r.git('show ' + saved + ':' + path.name) == data.rstrip(b'\n'), path)
+                if ok:
+                    check(path.read_bytes() == path.name.encode() + b'\n', path)
+                else:
+                    check(os.path.samestat(st, path.stat()) and path.read_bytes() == data, path)
+            if ok:
+                check(r.oid('refs/stash') == saved and r.oid('unrelated') == old, case)
+                check(r.git('reflog show --format=%H refs/stash') == saved.encode(), case)
+            else:
+                check(saved.encode() in err and r.git('ls-files -s') == stage, (route, case, err))
+                if case == 'delete':
+                    check(r.run('rev-parse --verify refs/stash').returncode != 0, case)
+                elif case == 'redirect':
+                    check(r.git('symbolic-ref refs/stash') == b'refs/heads/other' and r.oid('other') == old, case)
+                else:
+                    check(r.oid('refs/stash') == old, case)
+            check(not list(r.dot.glob('.fori-stage-*')), case)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+            print('filtered stash reset', table, route, case, 'PASS')
+
+
+def filtered_stash_faults(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    (seed.dot/'info/attributes').write_bytes(b'two filter=view\n')
+    seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z'])
+    for name in ('one', 'two'):
+        (seed.root/name).write_bytes(b'pending ' + name.encode() + b'\n')
+    args = [FORI, 'stash', 'push', '-q']
+    control = Repo(base/'control', FORI, trace, table, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'push-quiet')
+    check(not p.returncode and (control.root/'two').read_bytes() == b'TWO\n', p.stderr)
+    tip = control.oid('refs/stash')
+    for op, leaf in (('write', '.git/index.lock'), ('close', '.git/index.lock'), ('rename', '.git/index')):
+        site = next(s for s in reversed(sites) if s[0] == op and s[2] == leaf)
+        r = Repo(base/op, FORI, trace, table, seed=seed)
+        stage = r.git('ls-files -s')
+        original = {r.root/name: (r.root/name).stat() for name in ('one', 'two')}
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', (*site, errno.EIO), 'push-quiet')
+        check(p.returncode == 128 and tip.encode() in p.stderr, (site, p.stderr))
+        check(r.oid('refs/stash') == tip and r.oid() == seed.oid() and r.git('ls-files -s') == stage, site)
+        check(r.git('reflog show --format=%H refs/stash') == tip.encode(), site)
+        for path, st in original.items():
+            check(os.path.samestat(st, path.stat()) and path.read_bytes() == (seed.root/path.name).read_bytes(), site)
+            check(r.git('show ' + tip + ':' + path.name) == path.read_bytes().rstrip(b'\n'), site)
+        check((r.dot/'calls').read_bytes() == b'two\n' and not list(r.dot.glob('.fori-stage-*')), site)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+        print('filtered stash fault', table, site, 'PASS')
+
+
 def stash_reset(base, trace):
     seed = Repo(base/'seed', FORI, trace, True)
     (seed.root/'two').write_bytes(b'saved\n')
@@ -5242,6 +5357,9 @@ if __name__ == '__main__':
         print('merge addition retried without replacing an empty peer file')
         reset_cleanup(root/'reset', trace)
         print('reset cleanup distinguished failed and committed HEAD updates')
+        for table in (False, True):
+            filtered_stash_reset(root/f'filtered-stash-{table}', trace, table)
+            filtered_stash_faults(root/f'filtered-stash-faults-{table}', trace, table)
         stash_reset(root/'stash', trace)
         print('failed stash reset retained tracked output and the exact original stash on retry')
         staged_removal(root/'staged')
