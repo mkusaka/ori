@@ -781,6 +781,37 @@ impl<H: HashKind> ObjectStore<H> {
     }
 }
 
+/// Where a packed object goes. The decoder takes it unsized, so it is not
+/// compiled again for each caller's writer and prefix.
+trait Sink: Write {
+    fn prefix(&mut self, kind: ObjectKind, size: u64) -> Result<()>;
+}
+
+struct Prefixed<'a, W, P> {
+    out: &'a mut W,
+    prefix: P,
+}
+
+impl<W: Write, P> Write for Prefixed<'_, W, P> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.out.write(bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.out.write_all(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+impl<W: Write, P: FnMut(&mut W, ObjectKind, u64) -> Result<()>> Sink for Prefixed<'_, W, P> {
+    fn prefix(&mut self, kind: ObjectKind, size: u64) -> Result<()> {
+        (self.prefix)(self.out, kind, size)
+    }
+}
+
 /// One cursor per consumer. Pack windows and decompression buffers stay private.
 pub struct Reader<'a, H: HashKind> {
     pub(super) store: &'a ObjectStore<H>,
@@ -1189,16 +1220,16 @@ impl<H: HashKind> Reader<'_, H> {
         if !refresh && self.rejected_frame() {
             self.frames = Frames::Inspect;
         }
-        self.packed_except::<VERIFY, _>(id, refresh, None, output, prefix)
+        let mut sink = output.map(|out| Prefixed { out, prefix });
+        self.packed_except::<VERIFY>(id, refresh, None, sink.as_mut().map(|sink| sink as &mut dyn Sink))
     }
 
-    fn packed_except<const VERIFY: bool, W: Write>(
+    fn packed_except<'o, const VERIFY: bool>(
         &mut self,
         id: &Id<H>,
         refresh: bool,
         excluded: Option<&std::path::Path>,
-        mut output: Option<&mut W>,
-        mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
+        mut output: Option<&mut (dyn Sink + 'o)>,
     ) -> Result<Option<(ObjectKind, u64)>> {
         // Only reuse the index result, never a header or body. Preserve pack
         // search order, even if the header used a different display hint.
@@ -1310,9 +1341,9 @@ impl<H: HashKind> Reader<'_, H> {
                 return Err(beyond_end());
             }
             let mut started = false;
-            let mut emit = |out: &mut W, kind, size| {
+            let mut emit = |out: &mut (dyn Sink + 'o), kind: ObjectKind, size: u64| {
                 started = true;
-                prefix(out, kind, size)
+                out.prefix(kind, size)
             };
             let result = self.store.resolve::<VERIFY, false, _>(
                 (idx, opened, slot),
@@ -1341,9 +1372,9 @@ impl<H: HashKind> Reader<'_, H> {
                     (offset, id),
                     None,
                     output.as_deref_mut(),
-                    |out, kind, size| {
+                    |out: &mut (dyn Sink + 'o), kind: ObjectKind, size: u64| {
                         started = true;
-                        prefix(out, kind, size)
+                        out.prefix(kind, size)
                     },
                     &mut self.scratch,
                 );
@@ -1377,10 +1408,11 @@ impl<H: HashKind> ObjectStore<H> {
 
     fn other_pack(&self, base: &Id<H>, damaged: &Index<H>, bytes: &mut Vec<u8>) -> Result<Option<(ObjectKind, u64)>> {
         bytes.clear();
-        self.reader().packed_except::<true, _>(base, false, Some(&damaged.path), Some(bytes), |_, _, _| Ok(()))
+        let mut sink = Prefixed { out: bytes, prefix: |_: &mut Vec<u8>, _, _| Ok(()) };
+        self.reader().packed_except::<true>(base, false, Some(&damaged.path), Some(&mut sink))
     }
 
-    fn resolve<const VERIFY: bool, const RECOVER: bool, W: Write>(
+    fn resolve<const VERIFY: bool, const RECOVER: bool, W: Write + ?Sized>(
         &self,
         (idx, opened, slot): (&Index<H>, &OpenedPack, usize),
         (mut pos, id): (u64, &Id<H>),

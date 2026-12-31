@@ -40,7 +40,7 @@ pub fn tree_to_tree_with_directories<H: HashKind>(
     max_depth: usize,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
-    walk_selected::<_, _, true>(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), |_| true)
+    walk_selected(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), &|_| true, true)
 }
 
 /// Emit a changed directory as one entry when the caller stops descent.
@@ -53,7 +53,7 @@ pub fn tree_to_tree_bounded<H: HashKind>(
     descend: impl Fn(&[u8]) -> bool,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
-    walk_selected::<_, _, false>(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), descend)
+    walk_selected(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), &descend, false)
 }
 
 pub(super) type Buffers = (Vec<u8>, Vec<u8>);
@@ -89,11 +89,11 @@ impl Frame {
     fn visit<H: HashKind>(
         &mut self,
         path: &mut Vec<u8>,
-        emit: &mut impl FnMut(Change<'_, H>) -> Result<()>,
+        emit: &mut dyn FnMut(Change<'_, H>) -> Result<()>,
         display_duplicates: bool,
         visit_equal: bool,
         show_directories: bool,
-        descend: &impl Fn(&[u8]) -> bool,
+        descend: &dyn Fn(&[u8]) -> bool,
     ) -> Result<Option<Pair<H>>> {
         let mut left = self.left.resume(&self.buffers.0, display_duplicates)?;
         let mut right = self.right.resume(&self.buffers.1, display_duplicates)?;
@@ -188,17 +188,20 @@ pub(super) fn walk<H: HashKind, R: ReadTrees<H>>(
     max_depth: usize,
     pool: &mut Vec<Buffers>,
 ) -> Result<()> {
-    walk_selected::<_, _, false>(store, (old, new), path, emit, max_depth, pool, |_| true)
+    walk_selected(store, (old, new), path, emit, max_depth, pool, &|_| true, false)
 }
 
-fn walk_selected<H: HashKind, R: ReadTrees<H>, const DIRECTORIES: bool>(
+// Callbacks are trait objects: callers add tree sources, not copies of the walk.
+#[allow(clippy::too_many_arguments)]
+fn walk_selected<H: HashKind, R: ReadTrees<H>>(
     store: &R,
     (old, new): Pair<H>,
     path: &mut Vec<u8>,
-    emit: &mut impl FnMut(Change<'_, H>) -> Result<()>,
+    emit: &mut dyn FnMut(Change<'_, H>) -> Result<()>,
     max_depth: usize,
     pool: &mut Vec<Buffers>,
-    descend: impl Fn(&[u8]) -> bool,
+    descend: &dyn Fn(&[u8]) -> bool,
+    show_directories: bool,
 ) -> Result<()> {
     if old == new && (old.is_none() || !path.is_empty() || !store.visit_equal_leaves()) {
         return Ok(());
@@ -217,7 +220,7 @@ fn walk_selected<H: HashKind, R: ReadTrees<H>, const DIRECTORIES: bool>(
             stack.push(Frame::load(store, pair, path.len(), pool.pop().unwrap_or_default())?);
         }
         let Some(frame) = stack.last_mut() else { break };
-        next = frame.visit(path, emit, R::DISPLAY_DUPLICATES, store.visit_equal_leaves(), DIRECTORIES, &descend)?;
+        next = frame.visit(path, emit, R::DISPLAY_DUPLICATES, store.visit_equal_leaves(), show_directories, descend)?;
         if next.is_none() {
             pool.push(stack.pop().ok_or_else(bad)?.buffers);
         }

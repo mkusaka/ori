@@ -43,7 +43,7 @@ impl<H: HashKind> ObjectStore<H> {
     ) -> Result<ReceivedPack<H>> {
         let pack = PackOptions::default();
         let input = super::Input::Received(source, selected);
-        self.install_from(ids, &pack, options, input, 0, |_| Ok(None))?
+        self.install_from(ids, &pack, options, input, 0, &mut |_| Ok(None))?
             .map(RepackReceipt::into_pack)
             .ok_or_else(invalid)
     }
@@ -103,7 +103,7 @@ impl<H: HashKind> ObjectStore<H> {
         while let Some(batch) = pending.pop() {
             // Re-encode independently: a delta may lose its base at a cut.
             if limit != 0 && batch.len() > 1 {
-                let result = self.pack_ids(batch, &[], &Default::default(), pack, std::io::sink(), input)?;
+                let result = self.pack_ids(batch, &[], &Default::default(), pack, &mut std::io::sink(), input)?;
                 if result.bytes > limit {
                     if parts.len() + pending.len() + 2 > MAX_PARTS {
                         return Err(Error::unsupported("too many pinned repack outputs"));
@@ -129,7 +129,10 @@ impl<H: HashKind> ObjectStore<H> {
         limit: u64,
         ages: impl FnOnce(Id<H>) -> Result<Option<Vec<u8>>>,
     ) -> Result<Option<RepackReceipt<H>>> {
-        self.install_from(ids, pack, options, super::Input::Indexed(sources.0, sources.1), limit, ages)
+        let mut ages = Some(ages);
+        self.install_from(ids, pack, options, super::Input::Indexed(sources.0, sources.1), limit, &mut |id| {
+            ages.take().ok_or_else(invalid)?(id)
+        })
     }
 
     fn install_from(
@@ -139,7 +142,7 @@ impl<H: HashKind> ObjectStore<H> {
         options: &ReceiveOptions,
         sources: super::Input<'_, H>,
         limit: u64,
-        ages: impl FnOnce(Id<H>) -> Result<Option<Vec<u8>>>,
+        ages: &mut dyn FnMut(Id<H>) -> Result<Option<Vec<u8>>>,
     ) -> Result<Option<RepackReceipt<H>>> {
         if pack.thin
             || options.explicit_keep
@@ -172,8 +175,14 @@ impl<H: HashKind> ObjectStore<H> {
         let mut levels = [9, 1, 0].into_iter();
         let (temp, checksum, rows, path, before) = loop {
             let mut temp = self.pack_temp()?;
-            let sink = DraftWriter::with_capacity(65536, &mut temp);
-            let result = self.pack_ids(ids, &[], &Default::default(), encoding, sink, Some(sources))?;
+            let result = self.pack_ids(
+                ids,
+                &[],
+                &Default::default(),
+                encoding,
+                &mut DraftWriter::with_capacity(65536, &mut temp),
+                Some(sources),
+            )?;
             let rows = result.rows.filter(|rows| rows.len() == ids.len()).ok_or_else(invalid)?;
             let before = temp.file().metadata().map_err(|e| Error::io("stat", temp.path(), e))?;
             if limit != 0 && count > 1 && before.len() > limit {

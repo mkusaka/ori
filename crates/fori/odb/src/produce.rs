@@ -431,7 +431,8 @@ impl<H: HashKind> ObjectStore<H> {
         out: impl Write,
         owners: Option<&HashMap<Id<H>, Id<H>>>,
     ) -> Result<(Id<H>, PackStats<H>)> {
-        let result = self.pack_ids(ids, bases, names, options, out, owners.map(Input::Bitmap))?;
+        let mut out = out;
+        let result = self.pack_ids(ids, bases, names, options, &mut out, owners.map(Input::Bitmap))?;
         Ok((result.checksum, result.stats))
     }
     fn pack_ids(
@@ -440,7 +441,7 @@ impl<H: HashKind> ObjectStore<H> {
         bases: &[Id<H>],
         names: &HashMap<Id<H>, u32>,
         options: &PackOptions,
-        out: impl Write,
+        out: &mut dyn Write,
         input: Option<Input<'_, H>>,
     ) -> Result<Finished<H>> {
         let (prior, blobs) = match input {
@@ -688,7 +689,8 @@ impl<H: HashKind> ObjectStore<H> {
             return Err(Error::invalid("invalid compression level"));
         }
         drop(seen);
-        let mut out = Output::start(out, plan.len(), options.version_three)?;
+        let mut writer = out;
+        let mut out = Output::start(&mut writer as &mut dyn Write, plan.len(), options.version_three)?;
         self.produce(plan, &HashMap::new(), &HashMap::new(), options, &mut out)?;
         Ok(out.finish()?.checksum)
     }
