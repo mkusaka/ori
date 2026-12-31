@@ -74,6 +74,7 @@ const NAMES: &[&[u8]] = &[
 struct Query<'a, H: HashKind> {
     format: format::Format<'a>,
     sorts: Vec<Sort<'a>>,
+    default_sort: bool,
     count: usize,
     start_after: Option<&'a [u8]>,
     tests: Vec<(Test, Id<H>)>,
@@ -140,7 +141,40 @@ pub(super) fn colour_option(
     }
 }
 
+fn literal_prefix(pattern: &[u8]) -> &[u8] {
+    pattern.split(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')).next().unwrap_or_default()
+}
+
 impl<'a, H: HashKind> Query<'a, H> {
+    // Use one contiguous scan even for overlapping patterns. Root and case-folded
+    // queries enumerate everything before matching, including broken names.
+    fn pattern_prefix(&self) -> Option<&'a [u8]> {
+        if self.roots || self.ignore_case {
+            return None;
+        }
+        let mut prefixes = self.patterns.iter().map(|(pattern, _)| literal_prefix(pattern));
+        let mut common = prefixes.next()?;
+        for prefix in prefixes {
+            let len = common.iter().zip(prefix).take_while(|(a, b)| a == b).count();
+            common = common.get(..len)?;
+        }
+        common.starts_with(b"refs/").then_some(common)
+    }
+
+    // ref-filter can stop on the last matching row only in backend order.
+    fn iterative(&self) -> bool {
+        let ordered = match self.sorts.as_slice() {
+            [] => !self.default_sort || !self.ignore_case,
+            [sort] => {
+                !self.default_sort && !self.ignore_case && !sort.reverse && !sort.version && sort.atom.key == b"refname"
+            }
+            _ => false,
+        };
+        ordered
+            && !self.tests.iter().any(|(test, _)| matches!(test, Test::Merged | Test::Unmerged))
+            && !self.format.atoms().any(|a| matches!(a.key, b"ahead-behind" | b"is-base"))
+    }
+
     fn parse(
         args: &'a [OsString],
         mut colour: crate::colour::Palette,
@@ -304,6 +338,7 @@ impl<'a, H: HashKind> Query<'a, H> {
             ignore_case,
             points,
             sorts,
+            default_sort,
             count,
             start_after,
             tests,
@@ -455,6 +490,7 @@ impl<H: HashKind> RefFilters<H> {
             tests: self.tests,
             points: self.points,
             sorts,
+            default_sort: true,
             ignore_case: self.ignore_case,
             omit_empty: self.omit_empty,
             count: 0,
@@ -537,6 +573,8 @@ fn prepare<H: HashKind>(
             .map_err(|e| Error::io("read", "stdin", e))?;
         for line in input.split_inclusive(|&b| b == b'\n') {
             let pattern = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+            // strbuf_getline consumes the entire record; strvec_push copies a C string.
+            let pattern = pattern.split(|&b| b == 0).next().unwrap_or_default();
             query.patterns.push((pattern, Pattern::new(pattern, true, query.ignore_case)));
         }
     }
@@ -633,9 +671,49 @@ struct Row<'a, H: HashKind> {
     width: usize,
 }
 
-struct Reader<'a, H: HashKind> {
-    refs: &'a [RefRow<'a, H>],
+fn folded_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
+}
+
+struct ListedRefs<'a, H: HashKind> {
+    rows: &'a [RefRow<'a, H>],
+    prefix: &'a [u8],
     store: &'a dyn fori_refs::RefStore<H>,
+    files: bool,
+    loose_spellings: Option<Vec<&'a [u8]>>,
+}
+
+impl<H: HashKind> ListedRefs<'_, H> {
+    fn lookup(&mut self, name: &[u8]) -> Result<Option<Id<H>>> {
+        if name.starts_with(b"refs/") && name.starts_with(self.prefix) {
+            if let Ok(i) = self.rows.binary_search_by(|r| r.name.cmp(name)) {
+                return Ok(self.rows.get(i).map(|r| r.id));
+            }
+            if !self.files {
+                return Ok(None);
+            }
+            // Only a loose name can alias another spelling on disk. A loose
+            // symbolic ref may have obtained its ID from packed-refs.
+            let loose = self.loose_spellings.get_or_insert_with(|| {
+                let mut names: Vec<_> =
+                    self.rows.iter().filter(|r| !r.packed || r.symbolic.is_some()).map(|r| r.name).collect();
+                names.sort_unstable_by(|a, b| folded_cmp(a, b));
+                names
+            });
+            if loose.binary_search_by(|key| folded_cmp(key, name)).is_err() {
+                return Ok(None);
+            }
+        }
+        // Only the store can rule out case aliases and targets outside the scan.
+        match tracking::target_id(self.store, name) {
+            Err(e) if name.starts_with(b"refs/") && crate::refs::unresolved(&e) => Ok(None),
+            result => result,
+        }
+    }
+}
+
+struct Reader<'a, H: HashKind> {
+    refs: ListedRefs<'a, H>,
     head: &'a [u8],
     objects: Objects<'a, H>,
     scratch: Vec<u8>,
@@ -651,7 +729,6 @@ struct Reader<'a, H: HashKind> {
     descriptions: std::collections::BTreeMap<&'a [u8], crate::describe::Description<'a, H>>,
     worktrees: std::collections::BTreeMap<Vec<u8>, std::path::PathBuf>,
     strict: bool,
-    listed_prefix: &'a [u8],
 }
 
 impl<H: HashKind> Reader<'_, H> {
@@ -662,15 +739,10 @@ impl<H: HashKind> Reader<'_, H> {
         let rendered = match arg {
             b"" => name,
             b"short" => tracking::shorten(name, self.strict, &mut self.scratch, |candidate| {
-                if candidate.starts_with(b"refs/") && candidate.starts_with(self.listed_prefix) {
-                    Ok(self.refs.binary_search_by(|r| r.name.cmp(candidate)).is_ok())
-                } else {
-                    // A narrow branch listing omits tags and other potential collisions.
-                    match tracking::target_id(self.store, candidate) {
-                        Ok(id) => Ok(id.is_some()),
-                        Err(e) if e.is_not_found() || matches!(e.reason(), fori_core::Reason::Corrupt(_)) => Ok(false),
-                        Err(e) => Err(e),
-                    }
+                match self.refs.lookup(candidate) {
+                    Ok(id) => Ok(id.is_some()),
+                    Err(e) if e.is_not_found() || matches!(e.reason(), fori_core::Reason::Corrupt(_)) => Ok(false),
+                    Err(e) => Err(e),
                 }
             })?,
             _ => {
@@ -843,8 +915,11 @@ fn list<H: HashKind>(
     branches: Option<&crate::branch::List>,
 ) -> Result<ExitStatus> {
     let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
+    let iterative = branches.is_none() && q.tags.is_none() && q.iterative();
     let prefix = if q.roots {
         b"".as_slice()
+    } else if let Some(prefix) = q.pattern_prefix() {
+        prefix
     } else if q.tags.is_some()
         && !q
             .format
@@ -942,9 +1017,13 @@ fn list<H: HashKind>(
     };
     let mut reader = Reader {
         strict: ctx.repo.config.boolean("core.warnambiguousrefs", true)?,
-        listed_prefix: prefix,
-        refs: &names,
-        store: &*refs,
+        refs: ListedRefs {
+            prefix,
+            rows: &names,
+            loose_spellings: None,
+            files: ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files,
+            store: &*refs,
+        },
         head: detached
             .as_ref()
             .map_or_else(|| head.as_ref().map_or(&[][..], |h| h.name.as_slice()), |(_, label)| label.as_slice()),
@@ -996,21 +1075,28 @@ fn list<H: HashKind>(
     }
     // The backend reports names encountered during prefix enumeration, before
     // ref-filter applies the remainder of each wildcard expression.
-    for name in pages.iter().flat_map(RefPage::broken) {
-        if dangling.contains(name)
-            || branches.is_some_and(|b| !b.accepts(name))
-            || q.tags.is_some() && !name.starts_with(b"refs/tags/")
-            || !q.patterns.is_empty()
-                && !q.patterns.iter().any(|(p, _)| {
-                    let prefix = p.split(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')).next().unwrap_or_default();
-                    name.starts_with(prefix)
-                })
-        {
-            continue;
+    let mut broken = pages.iter().flat_map(RefPage::broken).peekable();
+    let mut warn_before = |limit: Option<&[u8]>| -> Result<()> {
+        while let Some(name) = broken.next_if(|name| limit.is_none_or(|end| *name < end)) {
+            if dangling.contains(name)
+                || q.start_after.is_some_and(|after| name <= after)
+                || branches.is_some_and(|b| !b.accepts(name))
+                || q.tags.is_some() && !name.starts_with(b"refs/tags/")
+                || !q.roots
+                    && !q.ignore_case
+                    && !q.patterns.is_empty()
+                    && !q.patterns.iter().any(|(p, _)| name.starts_with(literal_prefix(p)))
+            {
+                continue;
+            }
+            let issue = if RefName::new(name).is_ok() { "broken ref" } else { "ref with broken name" };
+            writeln!(std::io::stderr().lock(), "warning: ignoring {issue} {}", String::from_utf8_lossy(name))
+                .map_err(crate::output_error)?;
         }
-        let issue = if RefName::new(name).is_ok() { "broken ref" } else { "ref with broken name" };
-        writeln!(std::io::stderr().lock(), "warning: ignoring {issue} {}", String::from_utf8_lossy(name))
-            .map_err(crate::output_error)?;
+        Ok(())
+    };
+    if !iterative {
+        warn_before(None)?;
     }
     // Like ref-filter's gentle commit lookup, omit missing tips before
     // computing column widths. Plain listings need only the ref names.
@@ -1027,6 +1113,9 @@ fn list<H: HashKind>(
     });
     for reference in extra.iter().chain(&names) {
         let name = reference.name;
+        if iterative {
+            warn_before(Some(name))?;
+        }
         if q.start_after.is_some_and(|after| name <= after) {
             continue;
         }
@@ -1077,29 +1166,24 @@ fn list<H: HashKind>(
             }
         }
         rows.push(row);
-        if !find_base && !q.ignore_case && q.sorts.is_empty() && rows.len() == q.count {
+        if iterative && rows.len() == q.count {
             break;
         }
+    }
+    if iterative && (q.count == 0 || rows.len() < q.count) {
+        warn_before(None)?;
     }
     if find_base {
         reader.bases = base::select(ctx, &store, base_queries, &rows)?;
     }
     abbreviate(&reader.objects, &mut rows, &q)?;
     let by_name = |a: &Row<'_, H>, b: &Row<'_, H>| {
-        if q.ignore_case {
-            a.name
-                .iter()
-                .map(u8::to_ascii_lowercase)
-                .cmp(b.name.iter().map(u8::to_ascii_lowercase))
-                .then(a.name.cmp(b.name))
-        } else {
-            a.name.cmp(b.name)
-        }
+        if q.ignore_case { folded_cmp(a.name, b.name).then(a.name.cmp(b.name)) } else { a.name.cmp(b.name) }
     };
-    if q.ignore_case && q.sorts.is_empty() {
+    if q.ignore_case && q.sorts.is_empty() && (q.default_sort || branches.is_some()) {
         rows.sort_unstable_by(by_name);
     }
-    if !q.sorts.is_empty() {
+    if !iterative && !q.sorts.is_empty() {
         let mut suffixes = None;
         let mut keys = Vec::new();
         let mut arena = Vec::new();

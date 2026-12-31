@@ -620,7 +620,7 @@ impl<H: HashKind> Reader<'_, H> {
     ) -> Result<()> {
         let head;
         let (name, tip) = if name == b"refs/heads/HEAD" {
-            head = self.store.resolve(RefName::new(b"HEAD")?)?;
+            head = self.refs.store.resolve(RefName::new(b"HEAD")?)?;
             (head.name.as_slice(), head.id)
         } else {
             (name, Some(tip))
@@ -664,11 +664,7 @@ impl<H: HashKind> Reader<'_, H> {
             b"track" | b"track,nobracket" | b"trackshort" => {
                 let short = arg == b"trackshort";
                 let bracket = arg == b"track";
-                let id = if target.starts_with(b"refs/") {
-                    self.refs.binary_search_by(|r| r.name.cmp(target)).ok().map(|i| self.refs[i].id)
-                } else {
-                    target_id(self.store, target)?
-                };
+                let id = self.refs.lookup(target)?;
                 let upstream =
                     id.map(|id| crate::ranges::peel(self.objects.store, id, &mut self.scratch)).transpose()?.flatten();
                 let counts = if let Some((tip, upstream)) = tip.zip(upstream) {

@@ -975,6 +975,106 @@ def list_counts(r):
     yield step('for-each-ref', '--sort=bad', '--help-all')
 
 
+def list_scan_order(r):
+    seed(r)
+    r.setup('branch', 'Zed')
+    r.setup('branch', 'apple')
+    r.setup('tag', 'banana')
+    r.setup('tag', 'Zed')
+    fmt = '--format=%(refname)'
+    for cmd in (('for-each-ref',), ('refs', 'list')):
+        for options in (('--ignore-case',), ('--no-sort', '--ignore-case'),
+                        ('--no-sort', '--ignore-case', '--count=1'),
+                        ('--no-sort', '--ignore-case', '--sort=refname'),
+                        ('--no-sort', '--sort=refname:short', '--count=2'),
+                        ('--no-sort', '--sort=refname:lstrip=2'),
+                        ('--sort=refname:lstrip=2',), ('--no-sort', '--sort=-refname'),
+                        ('--no-sort', '--sort=refname:lstrip=2', '--merged=HEAD'),
+                        ('--no-sort', '--sort=refname:lstrip=2', '--contains=HEAD')):
+            yield step(*cmd, fmt, *options)
+        yield step(*cmd, '--no-sort', '--sort=refname:short', '--format=%(refname) %(ahead-behind:HEAD)')
+        yield step(*cmd, '--ignore-case', '--no-sort', fmt, 'REFS/HEADS/*')
+
+
+def list_scan_patterns(r):
+    seed(r)
+    r.setup('branch', 'team/work')
+    r.setup('branch', 'team/workshop')
+    r.setup('branch', 'team/other')
+    r.setup('tag', 'team/work')
+    r.setup('config', 'branch.team/work.remote', '.')
+    r.setup('config', 'branch.team/work.merge', 'refs/heads/main')
+    r.setup('pack-refs', '--all')
+    r.setup('symbolic-ref', 'refs/heads/team/link', 'refs/heads/main')
+    fmt = '--format=%(refname) %(refname:short) %(symref:short) %(upstream:short) %(HEAD)'
+    for patterns in [('refs/heads/team/work',), ('refs/heads/team',), ('refs/heads/team/',),
+                     ('refs/heads/team/w*', 'refs/heads/team/l?nk'), ('refs/heads/team/[lo]*',),
+                     (r'refs/heads/team/\work',), ('refs/heads/team/work*', 'refs/heads/team/work'),
+                     ('refs/tags/team', 'refs/heads/team/link'), ('refs/heads/ma', 'refs/heads/main'),
+                     ('refs/heads/*/work',), ('refs/heads/main',), ('refs/heads/**',)]:
+        yield step('for-each-ref', fmt, *patterns)
+    for data in [b'refs/heads/team/work\0ignored\n', b'refs/heads/team/link\0x\r\nrefs/heads/main',
+                 b'refs/heads/team/*\r\nrefs/heads/team/other\n', b'refs/tags/*\0\n', b'\0x\n']:
+        yield step('refs', 'list', fmt, '--stdin', data=data)
+    yield step('for-each-ref', fmt, '--ignore-case', 'REFS/HEADS/TEAM/W*')
+    yield step('for-each-ref', fmt, '--include-root-refs', 'HEAD', 'refs/heads/team/work')
+    counts = '--format=%(refname) %(upstream:track) %(upstream:trackshort) %(push:track)'
+    yield step('for-each-ref', counts, 'refs/heads/team/work')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    yield step('refs', 'list', counts, 'refs/heads/team/*')
+    r.setup('config', 'branch.team/work.merge', 'refs/heads/team/link')
+    yield step('for-each-ref', counts, 'refs/heads/team/work')
+    r.setup('config', 'branch.team/work.merge', 'refs/heads/missing')
+    yield step('refs', 'list', counts, 'refs/heads/team/work')
+
+
+def list_scan_collisions(r):
+    seed(r)
+    r.setup('branch', 'Team')
+    r.setup('branch', 'inner')
+    r.setup('tag', 'team')
+    r.setup('tag', 'INNER')
+    fmt = '--format=%(refname) %(refname:short) %(symref:short)'
+    # Let the host filesystem decide which loose spellings alias one another.
+    # Packed names compare bytewise, including targets of loose symbolic refs.
+    for state in ('loose', 'packed', 'symbolic'):
+        if state == 'packed':
+            r.setup('pack-refs', '--all')
+        elif state == 'symbolic':
+            r.setup('symbolic-ref', 'refs/tags/team', 'refs/heads/main')
+        yield step('for-each-ref', fmt)
+        yield step('for-each-ref', fmt, 'refs/heads/Team')
+        yield step('refs', 'list', '--ignore-case', fmt, 'refs/heads/*')
+        yield step('for-each-ref', '--sort=refname:short', fmt, 'refs/tags/*', 'refs/heads/*')
+        yield step('-c', 'core.ignoreCase=false', 'for-each-ref', fmt)
+        yield step('-c', 'core.warnAmbiguousRefs=false', 'for-each-ref', fmt)
+
+
+def list_scan_warnings(r):
+    seed(r)
+    r.setup('branch', 'a')
+    r.setup('branch', 't/x')
+    r.setup('tag', 'z')
+    fmt = '--format=%(refname)'
+    yield step('for-each-ref', fmt, '--count=1')
+    if (r.cwd / '.git/reftable').is_dir():
+        return
+    broken = [r.write('.git/refs/' + name, b'invalid\n') for name in ('heads/0', 'heads/b', 'heads/u', 'tags/a', 'tags/zz')]
+    for options in [('--count=1',), ('--count=2', '--exclude=refs/heads/a'), ('--count=1', '--sort=refname'),
+                    ('--count=1', '--no-sort', '--sort=refname'), ('--count=1', '--ignore-case'),
+                    ('--count=1', '--no-sort', '--ignore-case'), ('--count=1', '--points-at=HEAD'),
+                    ('--count=1', '--merged=HEAD'), ('--count=1', '--contains=HEAD'),
+                    ('--count=1', '--include-root-refs'), ('--include-root-refs', 'refs/heads/a'),
+                    ('--ignore-case', 'REFS/HEADS/A'), ('--start-after=refs/heads/u',),
+                    ('--start-after=refs/heads/main', '--count=1'), ('refs/heads/a', 'refs/tags/z*'),
+                    ('refs/heads/*x', 'refs/tags', '--count=1')]:
+        yield step('for-each-ref', fmt, *options)
+    yield step('refs', 'list', '--count=1', '--omit-empty', '--format=%(symref)')
+    yield step('refs', 'list', '--count=1', '--format=%(ahead-behind:HEAD)')
+    for path in broken:
+        path.unlink()
+
+
 def list_option_resets(r):
     seed(r)
     r.setup('tag', 'base')
@@ -4936,6 +5036,10 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.display-flags': display_flags,
          'names.list-format-errors': list_format_errors,
          'names.list-counts': list_counts,
+         'names.list-scan-order': list_scan_order,
+         'names.list-scan-patterns': list_scan_patterns,
+         'names.list-scan-collisions': list_scan_collisions,
+         'names.list-scan-warnings': list_scan_warnings,
          'names.list-option-resets': list_option_resets,
          'names.format-conditions': format_conditions,
          'names.format-alignment': format_alignment,
