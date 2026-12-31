@@ -224,6 +224,7 @@ pub(super) struct Options {
     pub default_abbrev: usize,
     pub full_index: bool,
     pub prefixes: Option<(&'static [u8], &'static [u8])>,
+    pub mnemonic: bool,
     pub source: Option<Vec<u8>>,
     pub destination: Option<Vec<u8>>,
     pub ellipsis: bool,
@@ -1205,6 +1206,7 @@ impl Options {
                 options.unified.context = n;
             }
         }
+        options.mnemonic = mnemonic;
         options.prefixes = if no_prefix {
             Some((b"", b""))
         } else if !mnemonic {

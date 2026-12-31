@@ -1784,6 +1784,89 @@ def resolve_merge(r):
     r.write('order', b'z\nf\n')
 
 
+def transformed_merge(r):
+    a, b, c, d, e = [(x.encode() + b'012345678\n') * 55 for x in 'abcde']
+    common = {'dir/src': a, 'dir/sub/old': b, 'top': c, 'swap': d, 'copy': e}
+    base = detection_commit(r, dict(common, conf=b'base\n'))
+    left = detection_commit(r, {**common, 'conf': a, 'dir/left': c}, base)
+    right = detection_commit(r, {**common, 'conf': b, 'dir/right': d}, base)
+    files = dict(common, conf=b'resolved\n', new=e, swap=c, top=d)
+    files.update({'dir/left': c, 'dir/right': d, 'dir/sub/add': a, 'dir/sub/old': e, 'dir/other': a + b'end\n'})
+    merge = detection_commit(r, files, left, right)
+    r.setup('reset', '--hard', merge)
+    return merge, left, right
+
+
+def remerge_directories(r):
+    merge, _, _ = transformed_merge(r)
+    for path in ('dir', 'dir/sub', 'dir/sub/add', 'dir/src', 'conf', 'new', 'none'):
+        for flags in (('--name-status',), ('-r', '--name-status'), ('-t', '--raw')):
+            yield step('diff-tree', '--remerge-diff', *flags, merge, '--', path)
+
+
+def remerge_sources(r):
+    merge, _, _ = transformed_merge(r)
+    for mode in (('-C', '-C'), ('--find-copies-harder',), ('-R', '-C', '-C')):
+        for flags in (('--name-status',), ('-r', '--name-status'), ('--summary',), ('-p',),
+                      ('-r', '--diff-filter=C', '--raw'), ('-r', '--relative=dir', '--name-status')):
+            yield step('diff-tree', '--diff-merges=r', *mode, *flags, merge)
+
+
+def remerge_source_paths(r):
+    merge, _, _ = transformed_merge(r)
+    for path in ('dir', 'dir/sub', 'dir/src', 'dir/sub/add', 'new', 'conf'):
+        for flags in (('-p',), ('--name-status',), ('-r', '--name-status')):
+            yield step('diff-tree', '--remerge-diff', '-C', '-C', *flags, merge, '--', path)
+
+
+def remerge_rewrites(r):
+    merge, _, _ = transformed_merge(r)
+    for mode in (('-B',), ('-B', '-M'), ('-B', '-C', '-C'), ('-R', '-B', '-M')):
+        for flags in (('-p',), ('--summary',), ('--numstat',), ('--stat', '-p'), ('-r', '--diff-filter=B', '--raw'),
+                      ('--diff-filter=U', '-p'), ('-p', '-Gresolved'), ('--color=always', '-p')):
+            yield step('diff-tree', '--remerge-diff', *mode, *flags, merge)
+
+
+def stream_remerge_sources(r):
+    merge, left, right = transformed_merge(r)
+    data = requests(merge, left, 'literal', ' '.join((merge, right, left)), merge)
+    for mode in (('-B', '-M'), ('-C', '-C'), ('-B', '-C', '-C'), ('-R', '-B', '-M')):
+        for flags in (('-t', '--name-status'), ('-p', '--format=%s'), ('--stat', '-p'), ('--exit-code', '--raw'),
+                      ('--quiet',), ('--summary', '--line-prefix=|')):
+            yield step('diff-tree', '--stdin', '--diff-merges=r', *mode, *flags, data=data)
+
+
+def remerge_directory_objects(r):
+    merge, left, _ = transformed_merge(r)
+    for name in ('HEAD:dir', 'HEAD:dir/sub', 'HEAD:dir/src', 'HEAD:conf'):
+        for flags in (('-p',), ('-r', '--raw'), ('--stat',), ('-C', '-C', '--name-status')):
+            yield step('diff-tree', '--stdin', '--remerge-diff', '--find-object=' + name, *flags,
+                       data=requests(merge, left, merge))
+
+
+def rewrite_destinations(r):
+    a, b = [(x + b'123456789\n') * 50 for x in (b'a', b'b')]
+    base = detection_commit(r, dict(a=a, b=b))
+    parent = detection_commit(r, dict(a=a, b=b), base)
+    merge = detection_commit(r, dict(a=a, b=a), parent, base)
+    r.setup('reset', '--hard', merge)
+    for cmd, *args in (('diff-tree', '-r', '--remerge-diff', 'HEAD'), ('diff-tree', '-r', 'HEAD^', 'HEAD'),
+                       ('diff', 'HEAD^', 'HEAD'), ('diff-index', '--cached', 'HEAD^'), ('diff', '--cached', 'HEAD^')):
+        for flags in (('--name-status',), ('--raw', '-z'), ('-p',), ('--summary',)):
+            yield step(cmd, '-B', '-C', '-C', *flags, *args)
+
+
+def rewrite_reverse_labels(r):
+    a, b = [(x + b'123456789\n') * 50 for x in (b'a', b'b')]
+    base = detection_commit(r, {'a b': a})
+    tip = detection_commit(r, {'a b': b}, base)
+    r.setup('reset', '--hard', tip)
+    for setting in ('true', 'false'):
+        for cmd, *args in (('diff-tree', '-p', 'HEAD'), ('diff', 'HEAD^', 'HEAD')):
+            for flags in ((), ('--src-prefix=X', '--dst-prefix=Y'), ('--no-prefix',), ('--line-prefix=|',)):
+                yield step('-c', 'diff.mnemonicPrefix=' + setting, cmd, '-B', '-R', *flags, *args)
+
+
 def remerge_history(r):
     resolve_merge(r)
     merge, left, right, base = (r.setup('rev-parse', name).strip().decode()
@@ -7603,6 +7686,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.separate-octopus': separate_octopus,
          'patches.stream-parent-modes': stream_parent_modes,
          'patches.separate-late-miss': separate_late_miss,
+         'patches.remerge-directories': remerge_directories,
+         'patches.remerge-sources': remerge_sources,
+         'patches.remerge-source-paths': remerge_source_paths,
+         'patches.remerge-rewrites': remerge_rewrites,
+         'patches.stream-remerge-sources': stream_remerge_sources,
+         'patches.remerge-directory-objects': remerge_directory_objects,
+         'patches.rewrite-destinations': rewrite_destinations,
+         'patches.rewrite-reverse-labels': rewrite_reverse_labels,
          'patches.stream-remerge': stream_remerge,
          'patches.stream-remerge-parents': stream_remerge_parents,
          'patches.stream-remerge-headings': stream_remerge_headings,

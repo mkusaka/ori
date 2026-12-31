@@ -818,24 +818,25 @@ def remerge_options(repo, client):
     before = repo.state(raw=True)
     for flags in (['--diff-merges=r', '--textconv', '--format=%s'], ['--diff-merges=remerge', '--output=saved'],
                   ['--remerge-diff', '--output=new'], ['--diff-merges', 'r', '--stdin'],
-                  ['--remerge-diff', '--stdin', '--textconv'], ['--diff-merges=r', '-C', '-C'],
-                  ['--remerge-diff', '-B']):
+                  ['--remerge-diff', '--stdin', '--textconv'], ['--diff-merges=r', '-C', '-C', '--textconv'],
+                  ['--remerge-diff', '-B', '--textconv']):
         code, out, err = repo.call(client, ['diff-tree', *flags, '-p', 'HEAD', '--', 'a'], b'literal\n')
         assert code in (128, 129) and not out and b'converted' not in err and repo.state(raw=True) == before
     merge, left, right = (repo.setup('rev-parse', name).strip().decode() for name in ('HEAD', 'HEAD^', 'HEAD^2'))
     data = requests('literal', merge, ' '.join((merge, right, left)), merge)
-    for flags in (['--textconv'], ['--ext-diff'], ['--output=saved'], ['--output', 'new'], ['-C', '-C'], ['-B']):
+    for flags in (['--textconv'], ['--ext-diff'], ['--output=saved'], ['--output', 'new'],
+                  ['-C', '-C', '--textconv'], ['-B', '--ext-diff'], ['-B', '-M', '--output=saved']):
         args = ['diff-tree', '--stdin', '--diff-merges=r', '-p', *flags]
         code, out, err = repo.call(client, args, data)
         assert code == 128 and not out and b'converted' not in err and repo.state(raw=True) == before
-    for flags in (['--no-textconv'], ['--diff-filter=U'], ['-R', '--format=%s']):
+    for flags in (['--no-textconv'], ['--diff-filter=U'], ['-R', '--format=%s'], ['-C', '-C'], ['-B']):
         args = ['diff-tree', '--stdin', '--remerge-diff', '-p', *flags, '--', 'a']
         expected = repo.call(repo.git, args, data)
         assert expected[0] == 0 and expected[1].count(b'remerge CONFLICT') == 3 and not expected[2]
         before = repo.state(raw=True)
         assert repo.call(client, args, data) == expected and repo.state(raw=True) == before
     for flags in (['--diff-merges=r', '--no-textconv', '--format=%s'], ['--remerge-diff', '--textconv'],
-                  ['--remerge-diff', '--no-textconv', '-R']):
+                  ['--remerge-diff', '--no-textconv', '-R'], ['--diff-merges=r', '-C', '-C'], ['--remerge-diff', '-B']):
         args = ['diff-tree', *flags, '-p', 'HEAD', '--', 'a']
         expected = repo.call(repo.git, args)
         assert expected[0] == 0 and b'remerge CONFLICT' in expected[1]
@@ -843,6 +844,22 @@ def remerge_options(repo, client):
         before = repo.state(raw=True)
         assert repo.call(client, args, b'literal\n') == expected and repo.state(raw=True) == before
     assert (repo.root / 'saved').read_bytes() == b'peer\n' and not (repo.root / 'new').exists()
+
+
+def private_remerge(repo, client):
+    from scenarios.patches import requests, transformed_merge
+    merge, left, right = transformed_merge(repo)
+    data = requests(merge, left, ' '.join((merge, right, left)), merge)
+    for flags, marker in ((['-C', '-C', '-r', '--name-status'], b'C100\tdir/src\tdir/sub/add'),
+                          (['-B', '-M', '-p'], b'dissimilarity index 100%'),
+                          (['-R', '-B', '-M', '-p'], b'remerge CONFLICT'),
+                          (['-t', '--name-status'], b'M\tdir\n')):
+        args = ['diff-tree', '--stdin', '--remerge-diff', *flags]
+        expected = repo.call(repo.git, args, data)
+        assert expected[0] == 0 and expected[1].count(marker) >= 3 and not expected[2]
+        # Include loose objects and temporary directories, not just refs and the index.
+        before = repo.state(raw=True)
+        assert repo.call(client, args, data) == expected and repo.state(raw=True) == before
 
 
 def stream_literals(repo, client):
@@ -1596,6 +1613,7 @@ if __name__ == '__main__':
         stage_filters(Repo(Path(directory) / 'stages', args.upstream, 'sha1-files'), client)
         combined_options(Repo(Path(directory) / 'combined-options', args.upstream, 'sha256-reftable'), client)
         remerge_options(Repo(Path(directory) / 'remerge-options', args.upstream, 'sha1-files'), client)
+        private_remerge(Repo(Path(directory) / 'private-remerge', args.upstream, 'sha256-reftable'), client)
         decorated_options(Repo(Path(directory) / 'decorated-options', args.upstream, 'sha256-reftable'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)

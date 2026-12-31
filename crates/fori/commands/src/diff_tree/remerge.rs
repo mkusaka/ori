@@ -4,7 +4,6 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_diff::{
     ReadTrees,
     merge::{Merged, Plan},
-    tree_to_tree_with_limit,
 };
 use fori_history::Commit;
 use fori_odb::ObjectStore;
@@ -55,9 +54,8 @@ impl LogDiff {
         store: &ObjectStore<H>,
         [a, b]: [Id<H>; 2],
     ) -> Result<Reconstruction<H>> {
-        if self.opts.harder
-            || self.opts.break_rewrites
-            || self.opts.reverse && self.opts.drivers.as_ref().is_some_and(|d| d.has_program())
+        if (self.opts.harder || self.opts.break_rewrites || self.opts.reverse)
+            && self.opts.drivers.as_ref().is_some_and(|d| d.has_program())
         {
             return Err(Error::unsupported("remerge with transformed sources"));
         }
@@ -89,18 +87,28 @@ impl<H: HashKind> Output<'_, '_, H> {
         let mut plan = merged.plan;
         // Even when quick mode skips the tree walk, conflict notifications can select a heading.
         if self.begin_comparison() {
-            tree_to_tree_with_limit(
-                &Trees(&plan, self.store),
-                Some(merged.root),
-                Some(tree),
-                self.opts.max_depth,
-                |c| {
-                    if self.accept_tree_pair() && self.paths.matches(c.path, None)? {
-                        self.queue.add(c, self.opts.reverse);
+            let trees = Trees(&plan, self.store);
+            let opts = self.opts;
+            let emit = |c: Change<'_, H>| {
+                if !self.accept_tree_pair() || !self.matches_entry(&c, None)? {
+                    return Ok(());
+                }
+                if c.before == c.after {
+                    if let Some(item) = c.before {
+                        self.queue.copy_source(c.path, item);
                     }
-                    Ok(())
-                },
-            )?;
+                } else {
+                    self.queue.add(c, opts.reverse);
+                }
+                Ok(())
+            };
+            if opts.recursive {
+                opts.walk(&trees, Some(merged.root), Some(tree), emit)?;
+                let source = if opts.reverse { tree } else { merged.root };
+                self.queue.unchanged(&trees, Some(source), |path| self.paths.matches(path, None), opts)?;
+            } else {
+                super::top_level(&trees, Some(merged.root), Some(tree), opts.top_sources(), emit)?;
+            }
             // Empty selections can bypass queue cleanup in flush.
             if !self.queue.pairs.is_empty() {
                 for (id, data) in std::mem::take(&mut plan.blobs) {

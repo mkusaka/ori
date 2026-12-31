@@ -657,7 +657,7 @@ impl<H: HashKind> Output<'_, '_, H> {
         }
         let tree = if self.opts.reverse { after.or(before) } else { before };
         self.queue.unchanged(
-            self.store,
+            &stage::Store(self.store),
             tree,
             |path| {
                 let attrs = match &mut source {
@@ -669,18 +669,22 @@ impl<H: HashKind> Output<'_, '_, H> {
             self.opts,
         )
     }
-    fn push_with_attrs(&mut self, c: Change<'_, H>, attrs: Option<&fori_repo::Resolved<'_>>) -> Result<()> {
-        let gitlink = c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000);
+    fn gitlink(c: &Change<'_, H>) -> bool {
+        c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000)
+    }
+    fn matches_entry(&self, c: &Change<'_, H>, attrs: Option<&fori_repo::Resolved<'_>>) -> Result<bool> {
         let directory = c.before.is_some_and(|i| i.mode == 0o040000) || c.after.is_some_and(|i| i.mode == 0o040000);
-        let matched = if (directory || gitlink) && attrs.is_none() {
-            self.paths.matches_directory(c.path, directory)?
+        if (directory || Self::gitlink(c)) && attrs.is_none() {
+            self.paths.matches_directory(c.path, directory)
         } else {
-            self.paths.matches(c.path, attrs)?
-        };
-        if !matched {
+            self.paths.matches(c.path, attrs)
+        }
+    }
+    fn push_with_attrs(&mut self, c: Change<'_, H>, attrs: Option<&fori_repo::Resolved<'_>>) -> Result<()> {
+        if !self.matches_entry(&c, attrs)? {
             return Ok(());
         }
-        self.push_matched(c, gitlink)
+        self.push_matched(c, Self::gitlink(&c))
     }
     fn push_matched(&mut self, c: Change<'_, H>, gitlink: bool) -> Result<()> {
         if gitlink
@@ -1488,7 +1492,7 @@ fn compare<H: HashKind>(
         } else if opts.recursive {
             opts.walk(&trees, before, after, emit)?;
         } else {
-            top_level(&store, before, after, opts.top_sources(), emit)?;
+            top_level(&trees, before, after, opts.top_sources(), emit)?;
         }
         output.unchanged(before, after, walk, source.as_mut())?;
     }
@@ -1939,7 +1943,7 @@ impl LogDiff {
                     Ok(())
                 })?;
                 // Each parent has its own copy sources, even for the same result path.
-                side.unchanged(store, Some(if reverse { tree } else { base }), includes, &self.opts)?;
+                side.unchanged(&stage::Store(store), Some(if reverse { tree } else { base }), includes, &self.opts)?;
                 side.detect_changes(store, &self.opts)?;
                 if let Some(batches) = &mut batches {
                     side.select_ordered(&self.opts, batches, request, true)?;
@@ -2120,7 +2124,7 @@ impl LogDiff {
             output.batches.reader = trees.take_reader()?;
         }
         output.queue.unchanged(
-            output.store,
+            &stage::Store(output.store),
             if self.opts.reverse { Some(tree) } else { before },
             |path| self.paths.matches(path, None),
             &self.opts,
@@ -2130,7 +2134,7 @@ impl LogDiff {
 }
 
 fn top_level<H: HashKind>(
-    store: &ObjectStore<H>,
+    store: &impl fori_diff::ReadTrees<H>,
     old: Option<Id<H>>,
     new: Option<Id<H>>,
     visit_equal: bool,
@@ -2139,10 +2143,10 @@ fn top_level<H: HashKind>(
     let mut a = Vec::new();
     let mut b = Vec::new();
     if let Some(id) = old {
-        store.read(&id, &mut a)?;
+        store.read_tree(id, &mut a)?;
     }
     if let Some(id) = new {
-        store.read(&id, &mut b)?;
+        store.read_tree(id, &mut b)?;
     }
     let mut left = TreeIter::<H>::new(&a);
     let mut right = TreeIter::<H>::new(&b);

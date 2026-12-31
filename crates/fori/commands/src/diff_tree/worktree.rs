@@ -526,7 +526,7 @@ pub(super) fn compare<H: HashKind>(
         let attrs = AttrWalk::Index.resolve(&mut source, output.paths, path)?;
         output.paths.matches(path, attrs.as_ref())
     };
-    output.queue.unchanged(output.store, tree, &mut includes, output.opts)?;
+    output.queue.unchanged(&stage::Store(output.store), tree, &mut includes, output.opts)?;
     // In a files-to-index comparison the unchanged tracked side is the
     // index minus the changed paths, including when deletions reverse to adds.
     if tree.is_none()

@@ -583,6 +583,10 @@ impl Render {
         }
         if p.status == b'M' && p.score != 0 {
             writeln!(out, "dissimilarity index {}%", p.score).map_err(output_error)?;
+            // Complete rewrites reverse the hunk labels only with mnemonic prefixes.
+            if opts.reverse && !opts.mnemonic && !matches!(stat, Stat::Binary { .. }) {
+                std::mem::swap(&mut self.a, &mut self.b);
+            }
         }
         if let Some(from) = file.from
             && matches!(p.status, b'C' | b'R')

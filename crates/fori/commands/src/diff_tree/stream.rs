@@ -323,9 +323,6 @@ fn render<H: HashKind>(
     }
     fmt.colour = opts.colour.clone();
     opts.combined_paths = all_paths;
-    if opts.remerge && stdin && (opts.harder || opts.break_rewrites) {
-        return Err(Error::unsupported("remerge with transformed sources"));
-    }
     opts.prepare_quick();
     opts.stream = stdin;
     opts.record_prefix = !opts.line_prefix.is_empty();
@@ -389,7 +386,7 @@ fn render<H: HashKind>(
             if opts.recursive {
                 opts.walk(&trees, before, Some(after), emit)?;
             } else {
-                top_level(&store, before, Some(after), opts.top_sources(), emit)?;
+                top_level(&trees, before, Some(after), opts.top_sources(), emit)?;
             }
             output.unchanged(before, Some(after), AttrWalk::DiffTree, source.as_mut())?;
             output.flush_request()?;

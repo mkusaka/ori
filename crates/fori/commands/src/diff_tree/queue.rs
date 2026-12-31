@@ -40,6 +40,14 @@ impl<H: HashKind> Pair<H> {
         self.from.is_none() && self.status == b'M' && self.old.mode & 0o170000 == 0o100000 && self.old.id != self.new.id
     }
 
+    fn break_candidate(&self) -> bool {
+        self.rewrite_candidate() || self.break_link()
+    }
+
+    fn break_link(&self) -> bool {
+        self.from.is_none() && self.status == b'T' && (self.old.mode == 0o120000 || self.new.mode == 0o120000)
+    }
+
     pub(super) fn rename_source(&self, mode: Detection) -> bool {
         self.status == b'D'
             || mode == Detection::Copies && self.old.mode != 0 && matches!(self.status, b'M' | b'T' | b'=' | b'U')
@@ -151,7 +159,7 @@ impl<H: HashKind> Queue<H> {
     /// They participate in scoring but never appear as output records.
     pub(super) fn unchanged(
         &mut self,
-        store: &ObjectStore<H>,
+        trees: &impl fori_diff::ReadTrees<H>,
         tree: Option<Id<H>>,
         includes: impl FnMut(&[u8]) -> Result<bool>,
         opts: &super::Options,
@@ -159,7 +167,7 @@ impl<H: HashKind> Queue<H> {
         if !opts.harder || opts.detection != Detection::Copies {
             return Ok(());
         }
-        self.copy_sources(&stage::Store(store), tree, includes, opts.max_depth)
+        self.collect_sources(trees, tree, includes, opts.max_depth, opts.break_rewrites)
     }
 
     pub(super) fn copy_source(&mut self, path: &[u8], item: Item<H>) {
@@ -181,10 +189,22 @@ impl<H: HashKind> Queue<H> {
         &mut self,
         trees: &impl fori_diff::ReadTrees<H>,
         tree: Option<Id<H>>,
-        mut includes: impl FnMut(&[u8]) -> Result<bool>,
+        includes: impl FnMut(&[u8]) -> Result<bool>,
         max_depth: usize,
     ) -> Result<()> {
-        if tree.is_none() || !self.pairs.iter().any(|p| p.status == b'A') {
+        self.collect_sources(trees, tree, includes, max_depth, false)
+    }
+
+    fn collect_sources(
+        &mut self,
+        trees: &impl fori_diff::ReadTrees<H>,
+        tree: Option<Id<H>>,
+        mut includes: impl FnMut(&[u8]) -> Result<bool>,
+        max_depth: usize,
+        rewrites: bool,
+    ) -> Result<()> {
+        // A later break can create an add even if every input path already existed.
+        if tree.is_none() || !self.pairs.iter().any(|p| p.status == b'A' || rewrites && p.break_candidate()) {
             return Ok(());
         }
         let mut changed = std::collections::HashSet::new();
@@ -211,7 +231,7 @@ impl<H: HashKind> Queue<H> {
         let (mut old, mut new) = (Vec::new(), Vec::new());
         let empty = Item { mode: 0, id: Id::null() };
         for mut p in std::mem::take(&mut self.pairs) {
-            let score = if p.from.is_none() && p.status == b'T' && (p.old.mode == 0o120000 || p.new.mode == 0o120000) {
+            let score = if p.break_link() {
                 Some(100)
             } else if p.rewrite_candidate() {
                 for (id, buf) in [(p.old.id, &mut old), (p.new.id, &mut new)] {
