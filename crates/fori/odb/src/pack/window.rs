@@ -23,6 +23,8 @@ pub(super) struct Scratch<H: HashKind> {
     pub(super) windows: Windows<H>,
     pub(super) state: Option<Inflate>,
     pub(super) tree_work: Option<Box<super::TreeWork>>,
+    pub(super) fsck: bool,
+    pub(super) failed_tree: Option<(Id<H>, Vec<u8>)>,
     pub(super) loose_path: std::path::PathBuf,
     pub(super) output: Vec<u8>,
     pub(super) delta: Vec<u8>,

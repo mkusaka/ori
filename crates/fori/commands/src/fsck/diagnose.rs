@@ -15,7 +15,12 @@ pub(super) fn location(ctx: &Context<'_>, path: &Path) -> PathBuf {
 
 // A malformed entry can stop the verifier before it reaches the trailer.
 // Diagnose the physical file, never a good duplicate in another pack.
-pub(super) fn pack<H: HashKind>(ctx: &Context<'_>, path: &Path) -> Result<()> {
+pub(super) fn pack<H: HashKind>(
+    ctx: &Context<'_>,
+    path: &Path,
+    store: &super::ObjectStore<H>,
+    inventory: &mut super::Inventory<H>,
+) -> Result<()> {
     let index = verify_pack::index::<H>(path)?;
     index.verify_checksum()?;
     let mut offsets = index.reverse()?.iter().peekable();
@@ -50,11 +55,20 @@ pub(super) fn pack<H: HashKind>(ctx: &Context<'_>, path: &Path) -> Result<()> {
     }
     let mut trailer = H::Bytes::default();
     file.read_exact(trailer.as_mut()).map_err(io)?;
-    if hash.finish().as_bytes() != trailer.as_ref() {
+    let damaged = hash.finish().as_bytes() != trailer.as_ref();
+    if damaged {
         let _ = writeln!(stderr().lock(), "error: {} pack checksum mismatch", display.display());
     }
     if index.checksum().as_bytes() != trailer.as_ref() {
         let _ = writeln!(stderr().lock(), "error: {} pack checksum does not match its index", display.display());
+    } else if damaged {
+        store.fsck_whole_entries(&index, (file, meta), |id, kind| match kind {
+            Ok(kind) => inventory.found(id, Some(kind)),
+            Err(err) => {
+                let damage = if err.is_hash_path_mismatch() { super::Damage::Hash } else { super::Damage::Decode };
+                super::lookup(&mut inventory.nodes, id).damaged = Some(damage);
+            }
+        })?;
     }
     Ok(())
 }

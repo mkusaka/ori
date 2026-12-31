@@ -545,11 +545,67 @@ impl<H: HashKind> ObjectStore<H> {
             complete: OnceLock::new(),
         })
     }
+    /// Recover diagnostic rows after full pack verification failed. Never an installation proof.
+    pub fn fsck_whole_entries(
+        &self,
+        index: &Index<H>,
+        (file, metadata): (File, fs::Metadata),
+        mut visit: impl FnMut(Id<H>, Result<ObjectKind>),
+    ) -> Result<()> {
+        index.verify_checksum()?;
+        index.verify_names()?;
+        let (end, stamp) = pack_end(&file, metadata, index, None, &Frames::Inspect)?;
+        let order = index.reverse()?;
+        if order.first().is_none_or(|row| row.0 != 12) || order.last().is_some_and(|row| row.0 >= end) {
+            return Err(invalid());
+        }
+        let mut opened = OpenedPack { file, end, stamp };
+        let mut scratch = Scratch { fsck: true, ..Default::default() };
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(order.len()).map_err(|_| invalid())?;
+        for (i, &(offset, row)) in order.iter().enumerate() {
+            let id = index.id(row)?;
+            opened.end = order.get(i + 1).map_or(end, |row| row.0);
+            // Keep the failure path linear: delta chains need the ordinary batch resolver.
+            let window = scratch.windows.slot(0)?;
+            window.bind(&opened.stamp);
+            let region = Region { file: &opened.file, pos: offset, end: opened.end };
+            let mut cursor = window.cursor(index.checksum, region);
+            let first =
+                cursor.fill_buf().map_err(|e| Error::io("read pack", &index.path, e))?.first().ok_or_else(invalid)?;
+            if matches!((first >> 4) & 7, 6 | 7) {
+                return Ok(());
+            }
+            let kind = match self.resolve::<true, false, _>(
+                (index, &opened, 0),
+                (offset, &id),
+                None,
+                Some(&mut io::sink()),
+                |_, _, _| Ok(()),
+                &mut scratch,
+            ) {
+                Ok((kind, _)) => Ok(kind),
+                Err(err) if matches!(err.reason(), fori_core::Reason::Corrupt(_)) => Err(err),
+                Err(err) => return Err(err),
+            };
+            rows.push((id, kind));
+        }
+        let after = fs::metadata(&index.path).map_err(|e| Error::io("stat pack", &index.path, e))?;
+        if PackStamp::from(after) != opened.stamp {
+            return Err(Error::invalid("pack changed during inspection"));
+        }
+        for (id, kind) in rows {
+            visit(id, kind);
+        }
+        Ok(())
+    }
+
     /// Look up objects for fsck without letting an unusable pack hide a healthy copy.
     /// Skipped indexes and pinned descriptors stay private to this reader.
     pub fn fsck_reader(&self) -> Reader<'_, H> {
         let mut reader = self.reader();
         reader.frames = Frames::Inspect;
+        reader.scratch.fsck = true;
         reader
     }
 
@@ -565,6 +621,7 @@ impl<H: HashKind> ObjectStore<H> {
             pin: true,
             lookup: Lookup::Ordinary,
             frames: Frames::Required,
+            failed_entry: false,
         }
     }
     pub(super) fn with_reader<T>(&self, f: impl FnOnce(&mut Reader<'_, H>) -> Result<T>) -> Result<T> {
@@ -588,6 +645,7 @@ pub struct Reader<'a, H: HashKind> {
     pin: bool,
     lookup: Lookup,
     frames: Frames,
+    failed_entry: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -944,6 +1002,19 @@ impl<H: HashKind> Reader<'_, H> {
         self.rejected_frame() && matches!(err.reason(), fori_core::Reason::Missing(_))
     }
 
+    /// An indexed entry failed decoding, as distinct from a rejected frame or a missing name.
+    pub fn corrupt_entry(&self, err: &Error) -> bool {
+        self.failed_entry && matches!(err.reason(), fori_core::Reason::Corrupt(_))
+    }
+
+    /// Already rejected bytes, for missing-link diagnostics only. Never object evidence.
+    pub fn take_failed_tree(&mut self, id: &Id<H>, err: &Error) -> Option<Vec<u8>> {
+        if !self.corrupt_entry(err) || !err.is_hash_path_mismatch() {
+            return None;
+        }
+        self.scratch.failed_tree.take().and_then(|(name, bytes)| (name == *id).then_some(bytes))
+    }
+
     pub(super) fn rejected_frame(&self) -> bool {
         matches!(self.frames, Frames::Rejected)
     }
@@ -959,6 +1030,10 @@ impl<H: HashKind> Reader<'_, H> {
         output: Option<&mut W>,
         prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<Option<(ObjectKind, u64)>> {
+        self.failed_entry = false;
+        if self.scratch.fsck {
+            self.scratch.failed_tree = None;
+        }
         if !refresh && self.rejected_frame() {
             self.frames = Frames::Inspect;
         }
@@ -1123,6 +1198,7 @@ impl<H: HashKind> Reader<'_, H> {
         if retired {
             self.catalog = None;
         }
+        self.failed_entry = failure.is_some() && !matches!(self.frames, Frames::Required);
         failure.map_or(Ok(None), Err)
     }
 }
@@ -1153,6 +1229,25 @@ impl<H: HashKind> ObjectStore<H> {
         prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
         scratch: &mut Scratch<H>,
     ) -> Result<(ObjectKind, u64)> {
+        // fsck distinguishes a decoded object under the wrong name from a failed unpack.
+        let mut verify_id = |actual: Id<H>, kind, bytes: Option<&[u8]>| {
+            if actual == *id {
+                Ok(())
+            } else if scratch.fsck {
+                if kind == ObjectKind::Tree
+                    && let Some(bytes) = bytes
+                    && bytes.len() <= super::loose::body_capacity(bytes.len() as u64)
+                {
+                    let mut tree = Vec::new();
+                    tree.try_reserve_exact(bytes.len()).map_err(|_| invalid())?;
+                    tree.extend_from_slice(bytes);
+                    scratch.failed_tree = Some((*id, tree));
+                }
+                Err(Error::hash_path_mismatch(actual))
+            } else {
+                Err(invalid())
+            }
+        };
         let window = scratch.windows.slot(slot)?;
         window.bind(&opened.stamp);
         let file = &opened.file;
@@ -1249,8 +1344,8 @@ impl<H: HashKind> ObjectStore<H> {
                             let start = sample.as_ref().map(|_| Instant::now());
                             let bytes = decoder.body(buf, size as usize).map_err(|_| invalid())?;
                             let decoded = start.map(|_| Instant::now());
-                            if VERIFY && hash_object::<H>(kind, bytes)? != *id {
-                                return Err(invalid());
+                            if VERIFY {
+                                verify_id(hash_object::<H>(kind, bytes)?, kind, Some(bytes))?;
                             }
                             let verified = start.map(|_| Instant::now());
                             let state = scratch.state.insert(decoder.state());
@@ -1286,9 +1381,10 @@ impl<H: HashKind> ObjectStore<H> {
                                 left = left.checked_sub(n as u64).ok_or_else(invalid)?;
                                 hash.update(&buf[..n]);
                             }
-                            if left != 0 || hash.finish()? != *id {
+                            if left != 0 {
                                 return Err(invalid());
                             }
+                            verify_id(hash.finish()?, kind, None)?;
                             let state = decoder.state();
                             let input = window.cursor(idx.checksum, Region { file, pos: start, end });
                             decoder = Decoder::reuse(input, state);
@@ -1364,8 +1460,8 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let data = &scratch.result;
         if let Some(out) = output {
-            if VERIFY && hash_object(kind, data)? != *id {
-                return Err(invalid());
+            if VERIFY {
+                verify_id(hash_object(kind, data)?, kind, Some(data))?;
             }
             prefix(out, kind, data.len() as u64)?;
             out.write_all(data).map_err(|e| Error::io("write object", &idx.path, e))?;

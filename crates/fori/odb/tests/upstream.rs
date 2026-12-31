@@ -547,6 +547,46 @@ fn packed_tree_header_never_authorizes_the_body() -> Test {
 }
 
 #[test]
+fn fsck_diagnostic_rows_require_one_pack_generation() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("fsck-rows")?;
+        let mut names = repo.git(&["hash-object", "-w", "--stdin"], b"first");
+        names.extend(repo.git(&["hash-object", "-w", "--stdin"], b"second"));
+        let sum = repo.git(&["pack-objects", "--window=0", ".git/objects/pack/pack"], &names);
+        let path = repo.objects().join(format!("pack/pack-{}.pack", std::str::from_utf8(&sum)?.trim()));
+        let raw = fs::read(path.with_extension("idx"))?;
+        let index = fori_odb::PackIndex::<H>::parse(path.clone(), raw.clone())?;
+        let order = index.reverse()?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let old = fori_odb::open_pack_file(&path)?;
+        let mut bytes = fs::read(&path)?;
+        fs::rename(&path, path.with_extension("old"))?;
+        let second = usize::try_from(order[1].0)?;
+        bytes[second + 1] ^= 1;
+        fs::write(&path, &bytes)?;
+        let mut rows = Vec::new();
+        let mut visit = |id, kind: fori_core::Result<ObjectKind>| rows.push((id, kind.ok()));
+        assert!(store.fsck_whole_entries(&index, old, &mut visit).is_err());
+        let mut bad = raw;
+        *bad.last_mut().ok_or("empty index")? ^= 1;
+        let broken = fori_odb::PackIndex::<H>::parse(path.clone(), bad)?;
+        assert!(store.fsck_whole_entries(&broken, fori_odb::open_pack_file(&path)?, &mut visit).is_err());
+        // A delta late in the pack must not expose the prefix as a complete diagnostic scan.
+        let header = bytes[second];
+        bytes[second] = 0x61;
+        fs::write(&path, &bytes)?;
+        store.fsck_whole_entries(&index, fori_odb::open_pack_file(&path)?, &mut visit)?;
+        bytes[second] = header;
+        fs::write(&path, &bytes)?;
+        store.fsck_whole_entries(&index, fori_odb::open_pack_file(&path)?, visit)?;
+        assert_eq!(rows, [(index.id(order[0].1)?, Some(ObjectKind::Blob)), (index.id(order[1].1)?, None)]);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn fsck_frame_rejection_is_local_to_one_lookup() -> Test {
     fn check<H: HashKind>() -> Test {
         let repo = Repo::new::<H>("fsck-frames")?;

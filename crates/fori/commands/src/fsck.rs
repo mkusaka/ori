@@ -274,12 +274,21 @@ pub(super) fn worktrees(layout: &Layout) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Damage {
+    Decode,
+    Hash,
+}
+
 #[derive(Default)]
 struct Node {
     ordinal: usize,
     kind: Option<ObjectKind>,
     missing_kind: Option<ObjectKind>,
     unknown: bool,
+    damaged: Option<Damage>,
+    unscanned: bool,
+    cache_tree: bool,
     present: bool,
     used: bool,
     reachable: bool,
@@ -517,7 +526,11 @@ impl<H: HashKind> Inventory<H> {
                         Err(err) => {
                             self.corrupt(err);
                             // An unreadable index can also prevent further diagnostics.
-                            let _ = diagnose::pack::<H>(ctx, &pack);
+                            if let Err(err) = diagnose::pack(ctx, &pack, store, self)
+                                && !matches!(err.reason(), fori_core::Reason::Corrupt(_))
+                            {
+                                self.corrupt(err);
+                            }
                         }
                     }
                 }
@@ -551,7 +564,7 @@ impl<H: HashKind> Inventory<H> {
         let mut bytes = Vec::new();
         for id in std::mem::take(&mut self.inspect_order) {
             if checker.is_none() {
-                if self.nodes.get(&id).is_some_and(|node| node.reachable) {
+                if self.nodes.get(&id).is_some_and(|node| node.reachable || node.damaged == Some(Damage::Hash)) {
                     continue;
                 }
                 match reader.header(&id) {
@@ -560,6 +573,7 @@ impl<H: HashKind> Inventory<H> {
                         continue;
                     }
                     Ok(_) => (),
+                    Err(err) if reader.corrupt_entry(&err) => return Err(err),
                     Err(err) if reader.missing_frame(&err) => {
                         // Connectivity enumerates index names, even when no frame supplies a type.
                         lookup(&mut self.nodes, id).unknown = true;
@@ -573,6 +587,7 @@ impl<H: HashKind> Inventory<H> {
             }
             let kind = match reader.read(&id, &mut bytes) {
                 Ok(kind) => kind,
+                Err(err) if checker.is_none() && reader.corrupt_entry(&err) => return Err(err),
                 Err(err) => {
                     self.corrupt(err);
                     continue;
@@ -675,8 +690,25 @@ impl<H: HashKind> Inventory<H> {
             if node.kind == Some(ObjectKind::Blob) {
                 continue;
             }
+            let mut diagnostic = false;
             let kind = match reader.read(&id, &mut data) {
                 Ok(kind) => kind,
+                Err(err) if reader.corrupt_entry(&err) && err.is_hash_path_mismatch() => {
+                    let _ = writeln!(stderr().lock(), "error: hash mismatch for {id}");
+                    self.errors |= if node.cache_tree { 8 } else { 2 };
+                    node.damaged = Some(Damage::Hash);
+                    if node.kind == Some(ObjectKind::Tag) && !lazy {
+                        node.reachable = false;
+                    }
+                    if lazy || !node.cache_tree {
+                        continue;
+                    }
+                    let Some(bytes) = reader.take_failed_tree(&id, &err) else { continue };
+                    data = bytes;
+                    diagnostic = true;
+                    ObjectKind::Tree
+                }
+                Err(err) if reader.corrupt_entry(&err) => return Err(err),
                 Err(err) => {
                     self.corrupt(err);
                     continue;
@@ -686,6 +718,10 @@ impl<H: HashKind> Inventory<H> {
                 self.errors |= 1;
             }
             node.kind = Some(kind);
+            // --no-full parses roots but only walks edges of physically inventoried objects.
+            if node.unscanned {
+                continue;
+            }
             children.clear();
             if let Err(err) =
                 links(kind, &data, shallow.contains(&id), |child, expected| children.push((child, expected)))
@@ -705,6 +741,10 @@ impl<H: HashKind> Inventory<H> {
             }
             for &(child, expected) in &children {
                 let node = lookup(&mut self.nodes, child);
+                // A rejected cache tree can explain a missing edge, never establish reachability.
+                if diagnostic && (node.present || node.promised) {
+                    continue;
+                }
                 if node.promised {
                     node.reachable = true;
                     continue;
@@ -715,7 +755,22 @@ impl<H: HashKind> Inventory<H> {
                     self.errors |= 2;
                 }
                 if lazy && !node.present && !node.reachable {
-                    node.present = store.contains(&child)?;
+                    // A link into an unscanned pack requires membership, not a recursive walk.
+                    match reader.header(&child) {
+                        Ok(_) => node.present = true,
+                        Err(err) if reader.corrupt_entry(&err) => continue,
+                        Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => (),
+                        Err(err) => return Err(err),
+                    }
+                    if node.present {
+                        node.reachable = true;
+                        continue;
+                    }
+                }
+                // A failed physical entry was diagnosed already. It is neither a usable
+                // object to traverse nor an absent name to report as a broken link.
+                if node.damaged.is_some() && !node.present {
+                    continue;
                 }
                 if !node.present && !node.reachable {
                     let mut line = format!("broken link from {:>7} ", kind.name()).into_bytes();
@@ -777,8 +832,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             }
         }
     }
-    // --no-full still walks links into packs and alternates, but does not
-    // enumerate their objects for dangling/unreachable reports.
+    // --no-full checks packed names on demand without giving them inventory membership.
     let lazy = !opts.full && !opts.connectivity;
     inventory.scan(ctx, &store, &opts)?;
     if !opts.connectivity {
@@ -847,8 +901,12 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         }
         if lazy && !node.present {
             node.present = store.contains(&id)?;
+            node.unscanned = node.present;
         }
         if !node.present {
+            if node.damaged == Some(Damage::Decode) && !matches!(source, Root::Log(..)) {
+                return Err(Error::corrupt(format!("packed object {id} is corrupt")));
+            }
             match source {
                 Root::Argument => {
                     let _ = writeln!(stderr().lock(), "error: invalid reference to {id}");
@@ -873,6 +931,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         if node.kind.is_none() {
             match reader.header(&id) {
                 Ok((kind, _)) => node.kind = Some(kind),
+                Err(err) if reader.corrupt_entry(&err) => return Err(err),
                 Err(err) if opts.connectivity && reader.missing_frame(&err) && matches!(source, Root::Log(..)) => {
                     // Reflog roots use inventory membership, not a successfully parsed tip.
                     node.used = true;
@@ -908,11 +967,31 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             } else {
                 index.strip_prefix(&ctx.cwd).unwrap_or(&index).as_os_str().as_bytes()
             };
+            let mut corrupt = None;
             index_roots::<H>(&store, dir, &index, |id, expected, source| {
+                if corrupt.is_some() {
+                    return;
+                }
                 let node = lookup(&mut inventory.nodes, id);
+                node.cache_tree |= matches!(source, IndexSource::CacheTree);
+                if !node.present
+                    && let Some(damage) = node.damaged
+                {
+                    if matches!(source, IndexSource::Entry(_)) {
+                        return;
+                    }
+                    if damage == Damage::Decode {
+                        corrupt = Some(Error::corrupt(format!("packed object {id} is corrupt")));
+                        return;
+                    }
+                }
                 if opts.connectivity && node.present && matches!(source, IndexSource::CacheTree) {
                     match reader.header(&id) {
                         Ok((kind, _)) => node.kind = Some(kind),
+                        Err(err) if reader.corrupt_entry(&err) => {
+                            corrupt = Some(err);
+                            return;
+                        }
                         Err(err) => {
                             let _ = writeln!(stderr().lock(), "error: invalid cache-tree {id}: {err}");
                             inventory.errors |= 8;
@@ -923,12 +1002,25 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                 if let Some(labels) = &mut inventory.labels {
                     labels.index(id, prefix, source);
                 }
-                if lazy
-                    && !node.present
-                    && let Ok((kind, _)) = reader.header(&id)
-                {
-                    node.kind = Some(kind);
-                    node.present = true;
+                if lazy && !node.present {
+                    match reader.header(&id) {
+                        Ok((kind, _)) => {
+                            node.kind = Some(kind);
+                            node.present = true;
+                            node.unscanned = true;
+                        }
+                        Err(err) if reader.corrupt_entry(&err) => {
+                            if !matches!(source, IndexSource::Entry(_)) {
+                                corrupt = Some(err);
+                            }
+                            return;
+                        }
+                        Err(err) if matches!(err.reason(), fori_core::Reason::Io { .. }) => {
+                            corrupt = Some(err);
+                            return;
+                        }
+                        Err(_) => (),
+                    }
                 }
                 if !node.present && node.promised {
                     return;
@@ -946,6 +1038,9 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                     roots.push(id);
                 }
             })?;
+            if let Some(err) = corrupt {
+                return Err(err);
+            }
         }
     }
     drop(reader);

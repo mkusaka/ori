@@ -4102,6 +4102,120 @@ def check_fsck_recovery(repo, tool, case):
     git('fsck', '--full', '--strict')
 
 
+def check_fsck_inventory(repo, tool, case):
+    mode = case.removeprefix('fsck-inventory-')
+    seed(repo)
+    git = repo.setup
+    head, tree, blob = git('rev-parse', 'HEAD', 'HEAD^{tree}', 'HEAD:a').splitlines()
+    selected = {'tip': [head], 'tree': [tree], 'both': [head, tree], 'loose': []}[mode.split('-')[0]]
+    if selected:
+        git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(selected) + b'\n')
+        git('prune-packed')
+    cache = mode.endswith('-cache')
+    if not cache:
+        (repo.root / '.git/index').unlink()
+    leaf = repo.root / '.git/objects' / blob[:2].decode() / blob[2:].decode()
+    for missing in (False, True):
+        if missing:
+            leaf.rename(repo.root / 'saved-blob')
+        before = verification_image(repo)
+        for flags in (['--no-full', '--no-reflogs'], ['--no-full'], ['--full'], ['--connectivity-only']):
+            args = ['fsck', *flags]
+            expected = repo.call(repo.git, args)
+            if flags[0] == '--no-full' and not cache and selected:
+                output = b''
+                if tree not in selected:
+                    output = b'dangling tree ' + tree + b'\n'
+                elif not missing:
+                    output = b'dangling blob ' + blob + b'\n'
+                assert expected[:2] == (2 if head in selected and len(flags) == 1 else 0, output), (mode, flags, expected)
+            elif flags[0] != '--no-full':
+                assert expected[0] == (2 if missing else 0), (mode, flags, expected)
+            actual = repo.call(tool, args)
+            assert actual[:2] == expected[:2], (mode, missing, flags, expected, actual)
+            assert verification_image(repo) == before
+    (repo.root / 'saved-blob').rename(leaf)
+    git('fsck', '--strict', '--full')
+
+
+def check_fsck_entry(repo, tool, case):
+    kind, mode = case.removeprefix('fsck-entry-').split('-')
+    seed(repo)
+    git = repo.setup
+    if kind == 'tag':
+        git('tag', '-a', 'release', '-m', 'annotated')
+    if mode == 'hash':
+        git('config', 'pack.compression', '0')
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    pack, = directory.glob('*.pack')
+    ids = {row.split()[1].decode(): row.split()[0] for row in git('cat-file', '--batch-all-objects', '--batch-check').splitlines()}
+    target = ids[kind]
+    offsets = {row.split()[1]: int(row.split()[0]) for row in git('show-index', data=pack.with_suffix('.idx').read_bytes()).splitlines()}
+    if mode in ('flat', 'layer', 'peer'):
+        git('multi-pack-index', 'write', *(['--incremental'] if mode == 'layer' else []))
+    if mode == 'peer':
+        alias = directory / ('pack-' + '1' * len(target) + '.pack')
+        for suffix in ('.pack', '.idx'):
+            shutil.copyfile(pack.with_suffix(suffix), alias.with_suffix(suffix))
+        os.utime(alias, (1700000000, 1700000000))
+    elif mode == 'loose':
+        data = git('cat-file', kind, target.decode())
+        loose = directory.parent / target[:2].decode() / target[2:].decode()
+        loose.parent.mkdir(exist_ok=True)
+        loose.write_bytes(zlib.compress(f'{kind} {len(data)}\0'.encode() + data))
+    elif mode == 'noindex':
+        (repo.root / '.git/index').unlink()
+    elif mode == 'orphan':
+        git('update-ref', '-d', 'refs/heads/main')
+        git('reflog', 'expire', '--expire=all', '--all')
+        (repo.root / '.git/index').unlink()
+    saved = repo.root / 'saved.pack'
+    pack.rename(saved)
+    raw = bytearray(saved.read_bytes())
+    offset = offsets[target]
+    assert 1 <= (raw[offset] >> 4) & 7 <= 4
+    if mode == 'type':
+        raw[offset] &= 0x8f
+    else:
+        while raw[offset] & 128:
+            offset += 1
+        if mode == 'hash':
+            start = offset + 1
+            decoder = zlib.decompressobj()
+            data = bytearray(decoder.decompress(raw[start:]))
+            data[-1] ^= 1
+            replacement = zlib.compress(data, 0)
+            assert decoder.eof and len(replacement) == len(raw) - start - len(decoder.unused_data)
+            raw[start:start + len(replacement)] = replacement
+        else:
+            raw[offset + (3 if mode == 'body' else 1)] ^= 1
+    pack.write_bytes(raw)
+    os.utime(pack, (1700000100, 1700000100))
+    before = verification_image(repo)
+    for flags in (['--full'], ['--full', '--strict'], ['--connectivity-only'], ['--no-full']):
+        args = ['fsck', *flags]
+        expected = repo.call(repo.git, args)
+        required = kind != 'blob' and mode not in ('peer', 'loose', 'orphan')
+        if mode == 'noindex' and kind == 'tree':
+            required = flags[0] == '--connectivity-only'
+        if mode == 'hash':
+            assert expected[0] != 128 and (expected[0] != 0 or kind == 'blob'), (case, flags, expected)
+        elif required or (mode == 'orphan' and kind != 'blob' and flags[0] == '--connectivity-only'):
+            assert expected[:2] == (128, b'') and target in expected[2], (case, flags, expected)
+        elif flags[0] == '--full':
+            assert expected[0] == 1, (case, flags, expected)
+        elif flags[0] == '--connectivity-only':
+            assert expected[0] == 0, (case, flags, expected)
+        actual = repo.call(tool, args)
+        assert actual[:2] == expected[:2], (case, flags, expected[:2], actual)
+        assert verification_image(repo) == before
+    pack.unlink()
+    saved.rename(pack)
+    git('fsck', '--strict', '--full')
+    candidate(repo, tool, 'fsck', '--strict', '--full')
+
+
 def check_fsck_frame(repo, tool, case):
     damage, source = case.removeprefix('fsck-frame-').split('-')
     seed(repo)
@@ -9942,6 +10056,10 @@ def main():
                     'resealed', 'loose', 'peer', 'layer-slot', 'layer-offset', 'v1', 'v2', 'wide', 'slot-overflow',
                     'disabled', 'slot-disabled', 'without-midx', 'truncated', 'frame', 'frame-peer', 'zero', 'layer-zero')),
                   *(f'fsck-recovery-{mode}' for mode in ('blob', 'empty', 'peer', 'unknown', 'commit')),
+                  *(f'fsck-entry-{kind}-{mode}' for kind in ('commit', 'tree', 'blob', 'tag')
+                    for mode in ('type', 'stream', 'body', 'flat', 'layer', 'loose', 'peer', 'hash')),
+                  *(f'fsck-entry-{kind}-{mode}' for kind in ('commit', 'tree', 'blob') for mode in ('orphan', 'noindex')),
+                  *(f'fsck-inventory-{mode}{suffix}' for mode in ('tip', 'tree', 'both', 'loose') for suffix in ('', '-cache')),
                   *(f'fsck-frame-{damage}-{source}' for damage in ('signature', 'version', 'count', 'short',
                     'append', 'trailer') for source in ('alone', 'sole', 'peer', 'flat', 'layer')),
                   *(f'fsck-frame-trailer-{source}' for source in ('older', 'disabled', 'loose')),
@@ -10420,6 +10538,10 @@ def main():
                 check_display_address(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-recovery-'):
                 check_fsck_recovery(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-inventory-'):
+                check_fsck_inventory(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-entry-'):
+                check_fsck_entry(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-frame-'):
                 check_fsck_frame(repo, args.fori.resolve(), case)
             elif case.startswith('midx-frame-'):
