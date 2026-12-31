@@ -20,6 +20,11 @@ pub struct PackedRefs<'a, H: HashKind>(Vec<PackedRef<'a, H>>);
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn line(input: &[u8]) -> Result<(&[u8], &[u8])> {
     let end = memchr::memchr(b'\n', input).ok_or_else(malformed)?;
     let (value, rest) = input.split_at(end);
@@ -61,6 +66,8 @@ impl Traits {
         input: &'a [u8],
         unexpected: impl Fn() -> Error,
     ) -> Result<(PackedRef<'a, H>, &'a [u8])> {
+        #[cfg(test)]
+        DECODED.set(DECODED.get() + 1);
         // Hex validation rejects embedded newlines. Search only the variable name on success.
         let width = H::LEN.checked_mul(2).ok_or_else(malformed)?;
         let (hex, rest) = input.split_at_checked(width).ok_or_else(&unexpected)?;
@@ -90,12 +97,23 @@ pub(crate) struct PointIndex {
 
 impl PointIndex {
     pub(crate) fn build<H: HashKind>(input: &[u8], common: &std::path::Path) -> Result<Self> {
+        Self::select::<H>(input, common, |_| true)
+    }
+
+    pub(crate) fn select<H: HashKind>(
+        input: &[u8],
+        common: &std::path::Path,
+        keep: impl Fn(&[u8]) -> bool,
+    ) -> Result<Self> {
         let mut names = Vec::new();
         let mut has_literals = false;
         PackedRefs::<H>::select(input, Some(common), |key| {
             // select visits validated names borrowed directly from this image in key order.
-            has_literals |= !key.as_bytes().starts_with(b"refs/");
-            names.push(key.as_bytes().as_ptr().addr() - input.as_ptr().addr());
+            let key = key.as_bytes();
+            if keep(key) {
+                has_literals |= !key.starts_with(b"refs/");
+                names.push(key.as_ptr().addr() - input.as_ptr().addr());
+            }
             false
         })?;
         Ok(Self { names, has_literals, traits: Traits::read(input)?.0 })
@@ -110,14 +128,38 @@ impl PointIndex {
         if !self.has_literals && !name.as_bytes().starts_with(b"refs/") {
             return Ok(None);
         }
-        let found = self.names.binary_search_by(|&offset| {
-            let tail = &input[offset..];
-            let end = memchr::memchr(b'\n', tail).unwrap_or(tail.len());
-            tail[..end].cmp(name.as_bytes())
-        });
+        let found = self.names.binary_search_by(|&offset| Self::name(input, offset).cmp(name.as_bytes()));
         let Ok(slot) = found else { return Ok(None) };
-        let start = self.names[slot].checked_sub(2 * H::LEN + 1).ok_or_else(malformed)?;
-        Ok(Some(self.traits.record(&input[start..], malformed)?.0))
+        self.record(input, self.names[slot]).map(Some)
+    }
+
+    fn name(input: &[u8], offset: usize) -> &[u8] {
+        let tail = &input[offset..];
+        &tail[..memchr::memchr(b'\n', tail).unwrap_or(tail.len())]
+    }
+
+    fn record<'a, H: HashKind>(&self, input: &'a [u8], offset: usize) -> Result<PackedRef<'a, H>> {
+        let start = offset.checked_sub(2 * H::LEN + 1).ok_or_else(malformed)?;
+        Ok(self.traits.record(&input[start..], malformed)?.0)
+    }
+
+    /// Seek by validated names rather than physical offsets: an unsorted file
+    /// can have its next logical row earlier in the byte image.
+    pub(crate) fn scan<'a, H: HashKind>(
+        &'a self,
+        input: &'a [u8],
+        prefix: &'a [u8],
+        after: Option<&[u8]>,
+    ) -> impl Iterator<Item = Result<PackedRef<'a, H>>> + 'a {
+        let start = self.names.partition_point(|&offset| {
+            let key = Self::name(input, offset);
+            key < prefix || after.is_some_and(|last| key <= last)
+        });
+        self.names[start..]
+            .iter()
+            .copied()
+            .take_while(move |&offset| Self::name(input, offset).starts_with(prefix))
+            .map(move |offset| self.record(input, offset))
     }
 }
 

@@ -10,10 +10,38 @@ use std::{
 };
 
 #[derive(Default)]
-struct Image {
+pub(super) struct Image {
     metadata: Option<fs::Metadata>,
     bytes: Vec<u8>,
     points: Option<PointIndex>,
+}
+
+impl Image {
+    pub(super) fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes, ..Self::default() }
+    }
+
+    // A single non-display query need not retain offsets for unrelated rows.
+    pub(super) fn scoped<H: HashKind>(
+        bytes: Vec<u8>,
+        common: &std::path::Path,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+    ) -> Result<Self> {
+        let points = PointIndex::select::<H>(&bytes, common, |key| {
+            key.starts_with(prefix) && after.is_none_or(|last| key > last)
+        })?;
+        Ok(Self { bytes, points: Some(points), metadata: None })
+    }
+
+    pub(super) fn indexed<H: HashKind>(&mut self, common: &std::path::Path) -> Result<(&[u8], &PointIndex)> {
+        let Self { bytes, points, .. } = self;
+        let index = match points {
+            Some(index) => index,
+            None => points.insert(PointIndex::build::<H>(bytes, common)?),
+        };
+        Ok((bytes, index))
+    }
 }
 
 struct Display<H: HashKind> {
@@ -74,16 +102,12 @@ impl<H: HashKind> Display<H> {
 
 impl<H: HashKind> RefStore<H> for Display<H> {
     fn read_batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
-        self.files.observe(query, page, || Ok(RefMut::map(self.packed()?, |i| i.bytes.as_mut_slice())))
+        self.files.observe(query, page, |_| self.packed())
     }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         self.files.read_with(name, || {
             let mut image = self.packed()?;
-            let Image { bytes, points, .. } = &mut *image;
-            let index = match points {
-                Some(index) => index,
-                None => points.insert(PointIndex::build::<H>(bytes, &self.files.common)?),
-            };
+            let (bytes, index) = image.indexed::<H>(&self.files.common)?;
             Ok(index.lookup(bytes, name)?.map(|r| Target::Direct(r.id, r.peel)))
         })
     }

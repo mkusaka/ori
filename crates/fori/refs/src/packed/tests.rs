@@ -37,6 +37,14 @@ fn check_records<H: HashKind>() -> Test {
             for prefix in [b"refs/replace/".as_slice(), b"refs/heads", b"refs/X", b""] {
                 let filtered = PackedRefs::<H>::select(bytes, None, |name| name.as_bytes().starts_with(prefix))?;
                 assert_eq!(filtered.scan(b"").collect::<Vec<_>>(), all.scan(prefix).collect::<Vec<_>>());
+                for after in [None, Some(b"refs/heads".as_slice()), Some(b"refs/heads/z"), Some(b"refs/tags/end")]
+                    .into_iter()
+                    .chain(expected.iter().map(|r| Some(r.name.as_bytes())))
+                {
+                    let rows = index.scan::<H>(bytes, prefix, after).collect::<Result<Vec<_>, _>>()?;
+                    let wanted = all.scan(prefix).filter(|r| after.is_none_or(|last| r.name.as_bytes() > last));
+                    assert!(rows.into_iter().eq(wanted));
+                }
             }
         }
     }
