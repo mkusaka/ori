@@ -97,6 +97,29 @@ pub(super) fn same_remote(config: &fori_repo::Config, branch: &[u8], destination
     destination == b"origin" || crate::transfer::config::ordered_names(config).all(|name| name == destination)
 }
 
+pub(super) fn missing_destination() -> Error {
+    // Git builtin/push.c: no implicit remote could be selected.
+    Error::invalid(
+        "No configured push destination.
+Either specify the URL from the command-line or configure a remote repository using
+
+    git remote add <name> <url>
+
+and then push using the remote name
+
+    git push <name>
+
+To push to multiple remotes at once, configure a remote group using
+
+    git config remotes.<groupname> \"<remote1> <remote2>\"
+
+and then push using the group name
+
+    git push <groupname>
+",
+    )
+}
+
 pub(super) fn check_destination(config: &fori_repo::Config, name: &[u8]) -> Result<()> {
     // A direct local path is recorded verbatim, not its rewritten URL. Never
     // persist an anonymous network address, credential or helper command.

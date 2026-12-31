@@ -15962,6 +15962,83 @@ def hook_reference_transaction(r, end):
         assert actual == (tip+b'\n' if end == 'commit' else b'')
 
 
+def push_current_receipt(r, case):
+    upstream_peer(r)
+    r.setup('send-pack', '../peer', 'main')
+    tip = r.setup('rev-parse', 'HEAD')
+    args = ['push']
+    if 'verbose' in case:
+        args.append('-v')
+    if 'porcelain' in case:
+        args.append('--porcelain')
+    if 'quiet' in case:
+        args.append('-q')
+    if 'dry' in case:
+        args.append('--dry-run')
+    if case == 'upstream':
+        args.append('-u')
+    if case == 'lease':
+        args.append('--force-with-lease')
+    if case == 'atomic':
+        args.append('--atomic')
+    refs = ['main']
+    if case in ('both-verbose', 'second-veto', 'mixed-verbose'):
+        r.setup('branch', 'topic')
+        refs.append('topic')
+        if case != 'mixed-verbose':
+            r.setup('send-pack', '../peer', 'topic')
+    if case == 'urls-verbose':
+        for _ in range(2):
+            r.setup('config', '--add', 'remote.origin.pushurl', '../peer')
+    if case == 'tags-verbose':
+        refs = ['--tags']
+    if 'veto' in case:
+        blocked = 'topic' if case == 'second-veto' else 'main'
+        phase = 'preparing' if case == 'preparing-veto' else 'prepared'
+        body = (f'#!/bin/sh\nif test "$1" = {phase} && grep -q " refs/remotes/origin/{blocked}$"; then\n'
+                '  echo veto >&2\n  exit 1\nfi\ncat >/dev/null\n')
+        r.write('.git/hooks/reference-transaction', body.encode()).chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >received\n').chmod(0o755)
+    yield step(*args, 'origin', *refs)
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == tip
+    assert (r.base/'peer/received').exists() == (case == 'mixed-verbose')
+    expected = [] if 'dry' in case or case == 'tags-verbose' else refs.copy()
+    if 'veto' in case:
+        expected.remove(blocked)
+    assert r.setup('for-each-ref', '--format=%(refname)', 'refs/remotes') == b''.join(
+        b'refs/remotes/origin/'+name.encode()+b'\n' for name in expected)
+    for name in expected:
+        assert r.setup('rev-parse', 'origin/'+name) == tip
+    if case == 'upstream':
+        assert r.setup('rev-parse', '@{u}') == tip
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def push_destination_error(r, case):
+    seed(r)
+    if case in ('ambiguous', 'multiple'):
+        for name in ('company', 'fork'):
+            r.setup('remote', 'add', name, '../'+name)
+    elif case in ('upstream', 'mismatch', 'detached', 'nothing'):
+        r.setup('remote', 'add', 'origin', '../peer')
+        if case == 'mismatch':
+            r.setup('config', 'branch.main.remote', 'origin')
+            r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+        elif case == 'detached':
+            r.setup('checkout', '-q', '--detach')
+        elif case == 'nothing':
+            r.setup('config', 'push.default', 'nothing')
+    if case == 'auto':
+        r.setup('config', 'push.autoSetupRemote', 'true')
+    r.write('receiver', b'#!/bin/sh\ntouch contacted\nexit 1\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch seen\n').chmod(0o755)
+    before = (r.root/'.git/config').read_bytes()
+    flags = {'none': [], 'all': ['--all'], 'multiple': ['--porcelain'], 'dry': ['-n']}.get(case, ['-v'])
+    yield step('push', '--exec=./receiver', *flags)
+    assert not (r.root/'contacted').exists() and not (r.root/'seen').exists()
+    assert (r.root/'.git/config').read_bytes() == before
+
+
 def push_tracking_veto(r):
     upstream_peer(r)
     hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\ntest "$1" != prepared\n')
@@ -18923,6 +19000,34 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.upstream-receipts': push_upstream_receipts,
          'push.quiet-receipts': push_quiet_receipts,
          'push.tracking-veto': push_tracking_veto,
+         'push.current-receipt-normal': lambda r: push_current_receipt(r, 'normal'),
+         'push.current-receipt-veto': lambda r: push_current_receipt(r, 'veto'),
+         'push.current-receipt-preparing-veto': lambda r: push_current_receipt(r, 'preparing-veto'),
+         'push.current-receipt-verbose-veto': lambda r: push_current_receipt(r, 'verbose-veto'),
+         'push.current-receipt-quiet-veto': lambda r: push_current_receipt(r, 'quiet-veto'),
+         'push.current-receipt-porcelain-veto': lambda r: push_current_receipt(r, 'porcelain-veto'),
+         'push.current-receipt-second-veto': lambda r: push_current_receipt(r, 'second-veto'),
+         'push.current-receipt-verbose': lambda r: push_current_receipt(r, 'verbose'),
+         'push.current-receipt-both-verbose': lambda r: push_current_receipt(r, 'both-verbose'),
+         'push.current-receipt-mixed-verbose': lambda r: push_current_receipt(r, 'mixed-verbose'),
+         'push.current-receipt-tags-verbose': lambda r: push_current_receipt(r, 'tags-verbose'),
+         'push.current-receipt-urls-verbose': lambda r: push_current_receipt(r, 'urls-verbose'),
+         'push.current-receipt-porcelain-verbose': lambda r: push_current_receipt(r, 'porcelain-verbose'),
+         'push.current-receipt-quiet': lambda r: push_current_receipt(r, 'quiet'),
+         'push.current-receipt-dry-verbose': lambda r: push_current_receipt(r, 'dry-verbose'),
+         'push.current-receipt-upstream': lambda r: push_current_receipt(r, 'upstream'),
+         'push.current-receipt-lease': lambda r: push_current_receipt(r, 'lease'),
+         'push.current-receipt-atomic': lambda r: push_current_receipt(r, 'atomic'),
+         'push.destination-error-none': lambda r: push_destination_error(r, 'none'),
+         'push.destination-error-all': lambda r: push_destination_error(r, 'all'),
+         'push.destination-error-auto': lambda r: push_destination_error(r, 'auto'),
+         'push.destination-error-dry': lambda r: push_destination_error(r, 'dry'),
+         'push.destination-error-ambiguous': lambda r: push_destination_error(r, 'ambiguous'),
+         'push.destination-error-multiple': lambda r: push_destination_error(r, 'multiple'),
+         'push.destination-error-upstream': lambda r: push_destination_error(r, 'upstream'),
+         'push.destination-error-mismatch': lambda r: push_destination_error(r, 'mismatch'),
+         'push.destination-error-detached': lambda r: push_destination_error(r, 'detached'),
+         'push.destination-error-nothing': lambda r: push_destination_error(r, 'nothing'),
          'push.reference-parallel': push_reference_parallel,
          'push.reference-preparing': lambda r: push_reference_phase(r, 'preparing'),
          'push.reference-prepared': lambda r: push_reference_phase(r, 'prepared'),

@@ -1,9 +1,11 @@
 """Check tracking conflicts and invalid reports after receiver publication."""
 import argparse
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from run import Repo
+from scenarios import cases as scenarios
 from scenarios.transfer import filter_receive_report, late_receiver, record_push_input, upstream_peer
 
 
@@ -153,14 +155,77 @@ def tracking_config(upstream, candidate, kind, case):
         assert not list(r.base.rglob('*.lock'))
 
 
+def current_receipts(git, candidate, kind):
+    count = 0
+    for name in scenarios:
+        if not name.startswith(('push.current-receipt-', 'push.destination-error-')):
+            continue
+        results = []
+        for tool in (git, candidate):
+            with TemporaryDirectory() as directory:
+                r = Repo(Path(directory), git, kind)
+                steps = scenarios[name](r)
+                args, data = next(steps)
+                results.append(r.call(tool, args, data))
+                assert next(steps, None) is None
+                assert not list(r.base.rglob('*.lock'))
+        expected, actual = results
+        assert expected == actual, (name, expected, actual)
+        code, out, err = actual
+        if name.startswith('push.destination-error-'):
+            assert code == 128 and not out and err.startswith(b'fatal:'), (name, actual)
+            assert b'Pushing to ' not in err
+        elif name.endswith('-veto'):
+            assert code == 128 and b'veto' in err and b'Done' not in out, (name, actual)
+            if 'porcelain' in name:
+                assert b'[up to date]' in out, actual
+        else:
+            assert code == 0, (name, actual)
+        if code or 'mixed' in name or 'quiet' in name or 'porcelain' in name:
+            assert b'Everything up-to-date' not in err, (name, actual)
+        else:
+            assert err.endswith(b'Everything up-to-date\n'), (name, actual)
+            assert err.count(b'Everything up-to-date') == (2 if 'urls' in name else 1)
+        count += 1
+    assert count == 28, count
+    print(kind, count, 'exact push completion and destination checks')
+
+    # Final bytes alone cannot prove the summary was withheld during the transaction.
+    for tool in (git, candidate):
+        with TemporaryDirectory() as directory:
+            r = Repo(Path(directory), git, kind)
+            upstream_peer(r)
+            r.setup('send-pack', '../peer', 'main')
+            r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+cat >/dev/null
+if grep -q 'Everything up-to-date' progress; then touch premature; fi
+echo "$1" >>phases
+''').chmod(0o755)
+            progress = r.root/'progress'
+            with progress.open('wb') as err:
+                result = subprocess.run([tool, 'push', 'origin', 'main'], cwd=r.root, env=r.env,
+                                        stdout=subprocess.PIPE, stderr=err, timeout=30)
+            assert result.returncode == 0 and not result.stdout, progress.read_bytes()
+            assert (r.root/'phases').read_bytes().splitlines() == [b'preparing', b'prepared', b'committed']
+            assert not (r.root/'premature').exists()
+            assert progress.read_bytes() == b'Everything up-to-date\n'
+            assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'main')
+    print(kind, 'withheld completion through committed tracking hook')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
     parser.add_argument('--kind', default='sha1-files')
-    parser.add_argument('--tracking-config', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--tracking-config', action='store_true')
+    mode.add_argument('--current-receipts', action='store_true')
     args = parser.parse_args()
     git, candidate = args.upstream.resolve(), args.fori.resolve()
+    if args.current_receipts:
+        current_receipts(git, candidate, args.kind)
+        raise SystemExit(0)
     if args.tracking_config:
         for case in ('missing', 'ref', 'unrelated', 'collision', 'reenabled', 'advance', 'delete', 'same',
                      'lease', 'upstream', 'mapping', 'mixed', 'atomic', 'send', 'send-ref', 'send-delete', 'send-mixed'):

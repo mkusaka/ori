@@ -801,7 +801,7 @@ fn push<'a, H: HashKind>(
         .and_then(|name| config.branch_values(name, b".pushremote").next_back().flatten())
         .or_else(|| config.get("remote.pushdefault"));
     let remote = config::remote_for_head(config, Some((layout, &head.name)), requested.or(override_name))?
-        .ok_or_else(|| Error::invalid("no remote configured"))?;
+        .ok_or_else(upstream::missing_destination)?;
     if opts.receive.is_none() {
         opts.receive = remote.service(config, b".receivepack")?;
     }
@@ -931,9 +931,6 @@ fn push_url<H: HashKind>(
     let leases = &opts.leases;
     let diagnostics = transfer::diagnostics::style(config);
     let advice = crate::colour::Palette::advice(&ctx.repo.config, false)?;
-    if opts.verbosity > 0 && !opts.preview && !opts.plumbing {
-        diagnostic(&[b"Pushing to ", &transfer::anonymize(url), b"\n"])?;
-    }
     let mut patterns = send::Patterns::default();
     if opts.tags {
         patterns.parse::<H>(b"refs/tags/*")?;
@@ -1037,6 +1034,9 @@ fn push_url<H: HashKind>(
     } else {
         None
     };
+    if opts.verbosity > 0 && !opts.preview && !opts.plumbing {
+        diagnostic(&[b"Pushing to ", &transfer::anonymize(url), b"\n"])?;
+    }
     if let Some(spec) = default_spec
         && !patterns.parse::<H>(spec)?
     {
@@ -1928,7 +1928,7 @@ fn push_url<H: HashKind>(
     let out = &mut receipts.output;
     // A local lock failure cannot undo a remote receipt. Keep the status
     // rows, but withhold Done until local bookkeeping succeeds.
-    let result = if let Some(status) = helper {
+    let mut result = if let Some(status) = helper {
         if out.is_empty() {
             *out = helper_output;
         } else {
@@ -1957,10 +1957,14 @@ fn push_url<H: HashKind>(
                     follow: Follow::Dereference,
                     message: b"update by push",
                 };
-                transfer::updates::publish_tracking(ctx, &*refs, &[edit], &[])?;
                 if opts.verbosity > 0 {
-                    eprintln!("updating local tracking ref '{}'", String::from_utf8_lossy(name.as_bytes()));
+                    // A failed progress write must not prevent the remaining tracking updates.
+                    result = result.and_then(|status| {
+                        diagnostic(&[b"updating local tracking ref '", name.as_bytes(), b"'\n"])?;
+                        Ok(status)
+                    });
                 }
+                transfer::updates::publish_tracking(ctx, &*refs, &[edit], &[])?;
             }
         }
     }
@@ -1981,6 +1985,8 @@ fn push_url<H: HashKind>(
     }
     if result == ExitStatus::Failure {
         failed_push(&opts, url)?;
+    } else if !opts.porcelain && !opts.quiet && rows.iter().all(|row| row.decision == Decision::Same) {
+        diagnostic(&[b"Everything up-to-date\n"])?;
     }
     let rejected = rows
         .iter()
@@ -2335,9 +2341,6 @@ fn report<H: HashKind>(
     if opts.porcelain {
         out.extend_from_slice(&data);
     } else {
-        if !header && !failure && !opts.quiet && !opts.plumbing {
-            data.extend_from_slice(b"Everything up-to-date\n");
-        }
         io::stderr().lock().write_all(&data).map_err(crate::output_error)?;
     }
     Ok(if failure { ExitStatus::Failure } else { ExitStatus::Success })
