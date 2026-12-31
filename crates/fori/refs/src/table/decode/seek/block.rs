@@ -309,6 +309,79 @@ pub(crate) fn reference(tag: usize) -> Option<Reference> {
     })
 }
 
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) enum Payload<'a> {
+    Delete,
+    Direct(&'a [u8]),
+    Peeled(&'a [u8], &'a [u8]),
+    Symbolic(&'a [u8]),
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret is Some <==> n <= (*old(data))@.len(),
+        ret is Some ==> (ret->Some_0)@ == (*old(data))@.take(n as int),
+        (*final(data))@ == if ret is Some { (*old(data))@.skip(n as int) } else { (*old(data))@ },
+))]
+#[inline]
+pub(crate) fn bytes<'a>(data: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (part, tail) = data.split_at_checked(n)?;
+    *data = tail;
+    Some(part)
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures match kind {
+        Reference::Delete => ret == Some(Payload::Delete) && *final(data) == *old(data),
+        Reference::Direct => {
+            let s = (*old(data))@;
+            &&& (ret is Some <==> width <= s.len())
+            &&& ret is Some ==> match ret->Some_0 {
+                Payload::Direct(id) => id@ == s.take(width as int), _ => false,
+            }
+            &&& (*final(data))@ == if width <= s.len() { s.skip(width as int) } else { s }
+        },
+        Reference::Peeled => {
+            let s = (*old(data))@;
+            &&& (ret is Some <==> 2*width <= s.len())
+            &&& ret is Some ==> match ret->Some_0 {
+                Payload::Peeled(id, peeled) => id@ == s.take(width as int) && peeled@ == s.subrange(width as int, 2*width),
+                _ => false,
+            }
+            &&& (*final(data))@ == if 2*width <= s.len() { s.skip(2*width) }
+                else if width <= s.len() { s.skip(width as int) } else { s }
+        },
+        Reference::Symbolic => {
+            let (n, rest) = length((*old(data))@);
+            &&& (ret is Some <==> n is Some && n->Some_0 <= rest.len())
+            &&& ret is Some ==> match ret->Some_0 {
+                Payload::Symbolic(name) => name@ == rest.take(n->Some_0 as int), _ => false,
+            }
+            &&& (*final(data))@ == if ret is Some { rest.skip(n->Some_0 as int) } else { rest }
+        },
+    },
+))]
+#[inline]
+pub(crate) fn payload<'a>(data: &mut &'a [u8], kind: Reference, width: usize) -> Option<Payload<'a>> {
+    Some(match kind {
+        Reference::Delete => Payload::Delete,
+        Reference::Direct => Payload::Direct(bytes(data, width)?),
+        Reference::Peeled => {
+            let id = bytes(data, width)?;
+            let peeled = bytes(data, width)?;
+            #[cfg(verus_only)]
+            proof! {
+                assert(peeled@ =~= (*old(data))@.subrange(width as int, 2*width));
+                assert((*data)@ =~= (*old(data))@.skip(2*width));
+            }
+            Payload::Peeled(id, peeled)
+        }
+        Reference::Symbolic => {
+            let n = len(data)?;
+            Payload::Symbolic(bytes(data, n)?)
+        }
+    })
+}
+
 #[cfg_attr(verus_only, verus_spec(ret =>
     requires child < *old(pos) ==> compare.requires(()),
     ensures

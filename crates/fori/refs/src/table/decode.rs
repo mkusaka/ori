@@ -1,5 +1,5 @@
 pub(super) mod seek;
-use self::seek::block::Reference;
+use self::seek::block::Payload;
 use super::Snapshot;
 use crate::{Peel, RefName, Target};
 use fori_core::{Error, HashKind, Id, Result};
@@ -12,9 +12,7 @@ fn bad() -> Error {
 struct Input<'a>(&'a [u8]);
 impl<'a> Input<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (part, tail) = self.0.split_at_checked(n).ok_or_else(bad)?;
-        self.0 = tail;
-        Ok(part)
+        seek::block::bytes(&mut self.0, n).ok_or_else(bad)
     }
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?.try_into().map_err(|_| bad())
@@ -40,6 +38,22 @@ impl<'a> Input<'a> {
     fn id<H: HashKind>(&mut self) -> Result<Id<H>> {
         Id::from_bytes(self.take(H::LEN)?).ok_or_else(bad)
     }
+    #[inline]
+    fn payload<H: HashKind>(&mut self, tag: usize) -> Result<Payload<'a>> {
+        let kind = seek::block::reference(tag).ok_or_else(bad)?;
+        seek::block::payload(&mut self.0, kind, H::LEN).ok_or_else(bad)
+    }
+}
+
+#[inline]
+fn target<H: HashKind>(payload: Payload<'_>) -> Result<Option<Target<H>>> {
+    let id = |s: &[u8]| Id::from_bytes(s).ok_or_else(bad);
+    Ok(match payload {
+        Payload::Delete => None,
+        Payload::Direct(value) => Some(Target::Direct(id(value)?, Peel::Unknown)),
+        Payload::Peeled(value, peeled) => Some(Target::Direct(id(value)?, Peel::Peeled(id(peeled)?))),
+        Payload::Symbolic(name) => Some(Target::Symbolic(RefName::stored(name)?.to_vec())),
+    })
 }
 
 fn log<H: HashKind>(data: &mut Input<'_>) -> Result<Vec<u8>> {
@@ -126,6 +140,42 @@ fn compressed_tombstone_removes_only_the_extended_key_at_the_last_update() -> Re
     Ok(())
 }
 
+#[test]
+fn restart_after_peeled_ids_consumes_the_symbolic_target_before_the_next_key() -> Result<()> {
+    use fori_core::Sha1;
+    let layout = Layout { blocks: Default::default(), object_len: 0, min: 7 };
+    let mut body = b"\0\x62refs/heads/a\0".to_vec();
+    body.extend_from_slice(&[1; 20]);
+    let interior = body.len() + 28;
+    let mut peeled = [2; 20];
+    peeled[0] = 0;
+    body.extend_from_slice(&peeled);
+    let restart = body.len() + 28;
+    body.extend_from_slice(b"\0\x63refs/heads/b\x01\x80\0");
+    let mut name = b"refs/heads/".to_vec();
+    name.resize(128, b'x');
+    body.extend_from_slice(&name);
+    body.extend_from_slice(b"\x0b\x09c\x02");
+    body.extend_from_slice(&[3; 20]);
+    for offset in [restart, interior] {
+        let mut payload = body.clone();
+        payload.extend_from_slice(&[0, 0, 28, 0, 0, offset as u8, 0, 2]);
+        let mut snapshot = Snapshot::<Sha1> { max: 9, ..Default::default() };
+        let result = snapshot.block(b'r', &payload, 28, &layout, &mut Vec::new());
+        if offset == interior {
+            assert!(result.is_err());
+            continue;
+        }
+        result?;
+        let id = |s: &[u8]| Id::from_bytes(s).ok_or_else(bad);
+        let get = |key: &[u8]| snapshot.refs.get(key).ok_or_else(bad);
+        assert_eq!(get(b"refs/heads/a")?, &(7, Target::Direct(id(&[1; 20])?, Peel::Peeled(id(&peeled)?))));
+        assert_eq!(get(b"refs/heads/b")?, &(8, Target::Symbolic(name.clone())));
+        assert_eq!(get(b"refs/heads/c")?, &(9, Target::Direct(id(&[3; 20])?, Peel::Unknown)));
+    }
+    Ok(())
+}
+
 struct Layout {
     blocks: std::collections::BTreeMap<u64, u8>,
     object_len: usize,
@@ -145,17 +195,12 @@ impl<H: HashKind> Snapshot<H> {
             b'r' => {
                 RefName::stored(key)?;
                 let index = seek::block::update(layout.min, self.max, data.var()?).ok_or_else(bad)?;
-                let target = match seek::block::reference(tag).ok_or_else(bad)? {
-                    Reference::Delete => {
-                        self.refs.remove(key);
-                        if let Some(dead) = &mut self.tombstones {
-                            dead.refs.insert(key.to_vec(), (index, None));
-                        }
-                        return Ok(());
+                let Some(target) = target(data.payload::<H>(tag)?)? else {
+                    self.refs.remove(key);
+                    if let Some(dead) = &mut self.tombstones {
+                        dead.refs.insert(key.to_vec(), (index, None));
                     }
-                    Reference::Direct => Target::Direct(data.id()?, Peel::Unknown),
-                    Reference::Peeled => Target::Direct(data.id()?, Peel::Peeled(data.id()?)),
-                    Reference::Symbolic => Target::Symbolic(RefName::stored(data.string()?)?.to_vec()),
+                    return Ok(());
                 };
                 self.refs.insert(key.to_vec(), (index, target));
             }

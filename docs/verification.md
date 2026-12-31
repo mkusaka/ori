@@ -3542,6 +3542,42 @@ A snapshot regression exercises the map with a compressed tombstone sharing
 128 bytes with a live key, and malformed variants. Controls drop the bias,
 invert the order check or treat a direct reference as a deletion.
 
+### F142–F144 — reftable targets and independent restart reads (F11 root)
+
+`compat/verify/reference_records.rs` connects F141 to F138 for reference
+blocks. It does not take record positions, prefix lengths or target sizes
+from a separate decoder. The caller supplies the block base, update bounds,
+initial key and object ID width.
+
+* F142: production `bytes` and `payload` in `refs/src/table/decode/seek/block.rs`
+  return borrowed slices. Deletions consume no bytes. Direct targets take one
+  ID and peeled targets take two, in value then peeled order. Symbolic targets
+  use a biased length followed by that many bytes. A short field leaves its
+  bytes unread; previous fields, including the first ID or the length, stay
+  consumed. Both readers use the same extraction before target conversion.
+* F143: `one` checks success and failure against the header, delta, tag and
+  available payload. On success it proves exact target bytes, update index,
+  reconstructed key and unread tail. `progress` proves the cursor advances
+  even on a deletion. `scan` measures each position from this cursor and
+  proves that a successful walk partitions all record bytes, in order, with
+  the previous decoded key carried into each following record.
+* F144: on a successful walk the measured positions and decoded prefixes
+  meet F138's trace conditions. The restart verifier checks those positions
+  against the trailer. For any listed restart, decoding again from its
+  measured position with an empty key recovers the same key and header and
+  leaves the cursor at the following record or the end of the records.
+  The strict order check succeeds because the restarted key is nonempty.
+
+The checked walk assumes representable block bounds and F141's comparison
+and stored-name contracts. It does not check ID conversion, symbolic name
+validity, display filtering or map updates. It checks restart alignment after
+reading the records, not the enclosing decoder's first-error order or partial
+state. The production readers do not allocate the harness's position vector.
+A snapshot test distinguishes the actual second restart from a zero byte in
+a peeled ID, then checks a 128-byte symbolic target followed by a compressed
+key. Controls exchange the two IDs, use ID width for a symbolic name, or
+restart at the beginning of the block instead of the selected record.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

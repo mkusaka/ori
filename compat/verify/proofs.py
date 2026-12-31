@@ -466,6 +466,11 @@ PROOFS = [
          "invariant not satisfied at end of loop body"),
         ("ordered", SEEK_BLOCK, "if !before(tail, suffix)", "if before(tail, suffix)", "postcondition not satisfied"),
         ("reference", SEEK_BLOCK, "1 => Reference::Direct,", "1 => Reference::Delete,", "postcondition not satisfied"),
+        ("payload", SEEK_BLOCK, "Payload::Peeled(id, peeled)\n", "Payload::Peeled(peeled, id)\n", "postcondition not satisfied"),
+        ("payload", SEEK_BLOCK, "Payload::Symbolic(bytes(data, n)?)", "Payload::Symbolic(bytes(data, width)?)",
+         "postcondition not satisfied"),
+        ("check", "compat/verify/reference_records.rs", "let mut cursor = &records[rows[i].0..];",
+         "let mut cursor = &records[0..];", "assertion failed"),
     ]),
     ("F12", "verus", "compat/verify/fori_cache.rs", set(), [
         ("invalidate", CACHE_DECISION, "    *valid = None;", "    let _ = valid;", "postcondition not satisfied"),

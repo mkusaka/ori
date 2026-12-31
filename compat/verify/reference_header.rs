@@ -5,7 +5,7 @@ use vstd::prelude::*;
 verus! {
 
 // The first byte alone distinguishes a zero prefix on a successful read.
-proof fn consumed(s: Seq<u8>, acc: int)
+pub(super) proof fn consumed(s: Seq<u8>, acc: int)
     requires 0 <= acc <= u64::MAX,
     ensures number(s, acc).0 is Some ==> {
         let (v, rest) = number(s, acc);
@@ -72,7 +72,7 @@ proof fn common(a: Seq<u8>, p: int, suffix: Seq<u8>)
     }
 }
 
-spec fn header(s: Seq<u8>, key: Seq<u8>) -> (Option<(Seq<u8>, usize)>, Seq<u8>) {
+pub(super) open spec fn header(s: Seq<u8>, key: Seq<u8>) -> (Option<(Seq<u8>, usize)>, Seq<u8>) {
     let (prefix, rest) = length(s);
     if prefix is None { (None, rest) } else {
         let (f, tail) = field(rest);
@@ -87,13 +87,14 @@ spec fn header(s: Seq<u8>, key: Seq<u8>) -> (Option<(Seq<u8>, usize)>, Seq<u8>) 
     }
 }
 
-fn key_step(data: &mut &[u8], key: &mut Vec<u8>) -> (tag: Option<usize>)
+fn key_step(data: &mut &[u8], key: &mut Vec<u8>) -> (tag: Option<(usize, usize)>)
     ensures ({
         let (h, tail) = header((*old(data))@, old(key)@);
         &&& (*final(data))@ == tail
         &&& match h {
             None => tag is None && final(key)@ == old(key)@,
-            Some((next, t)) => tag == Some(t) && final(key)@ == next && less(old(key)@, next),
+            Some((next, t)) => tag is Some && tag->Some_0.1 == t && final(key)@ == next &&
+                less(old(key)@, next) && length((*old(data))@).0 == Some(tag->Some_0.0),
         }
     }),
 {
@@ -106,26 +107,31 @@ fn key_step(data: &mut &[u8], key: &mut Vec<u8>) -> (tag: Option<usize>)
     proof { if prefix <= key.len() { common(key@, prefix as int, suffix@); } }
     if block::ordered(key, prefix, suffix, compare).is_err() { return None; }
     if prefix == 0 { assert(key@ =~= suffix@); }
-    Some(tag)
+    Some((prefix, tag))
 }
 
 // For a stored name, determine the reference action before reading a target.
-fn check(data: &mut &[u8], key: &mut Vec<u8>, min: u64, max: u64) -> (r: Option<(u64, Reference)>)
+pub(super) fn check(data: &mut &[u8], key: &mut Vec<u8>, min: u64, max: u64)
+    -> (r: Option<(usize, u64, Reference)>)
     ensures ({
         let (h, rest) = header((*old(data))@, old(key)@);
         let (delta, tail) = number(rest, 0);
         &&& (*final(data))@ == if h is Some { tail } else { rest }
         &&& (r is Some <==> h is Some && h->Some_0.1 <= 3 && delta is Some && min + delta->Some_0 <= max)
         &&& r is Some ==> {
-            &&& r->Some_0.0 == min + delta->Some_0
-            &&& (r->Some_0.1 is Delete <==> h->Some_0.1 == 0)
+            &&& length((*old(data))@).0 == Some(r->Some_0.0)
+            &&& r->Some_0.1 == min + delta->Some_0
+            &&& (r->Some_0.2 is Delete <==> h->Some_0.1 == 0)
+            &&& (r->Some_0.2 is Direct <==> h->Some_0.1 == 1)
+            &&& (r->Some_0.2 is Peeled <==> h->Some_0.1 == 2)
+            &&& (r->Some_0.2 is Symbolic <==> h->Some_0.1 == 3)
             &&& final(key)@ == h->Some_0.0 && less(old(key)@, final(key)@)
         }
     }),
 {
-    let tag = key_step(data, key)?;
+    let (prefix, tag) = key_step(data, key)?;
     let delta = block::var(data)?;
     let index = block::update(min, max, delta)?;
-    Some((index, block::reference(tag)?))
+    Some((prefix, index, block::reference(tag)?))
 }
 }

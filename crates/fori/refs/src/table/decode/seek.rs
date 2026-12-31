@@ -1,7 +1,7 @@
 //! A pinned table and a lending cursor. A lookup never inflates the log section.
 pub(super) mod block;
 mod pin;
-use super::{Input, Peel, RefName, Target, bad};
+use super::{Input, RefName, Target, bad};
 use fori_core::{Error, HashKind, Result};
 pub(in crate::table) use pin::Pins;
 use pin::Source;
@@ -212,17 +212,12 @@ impl<H: HashKind> Cursor<H> {
         } else {
             RefName::stored(&self.key)?;
             block::update(t.min, t.max, delta).ok_or_else(bad)?;
-            self.target = match block::reference(tag).ok_or_else(bad)? {
-                block::Reference::Delete => None,
-                block::Reference::Direct => Some(Target::Direct(input.id()?, Peel::Unknown)),
-                block::Reference::Peeled => Some(Target::Direct(input.id()?, Peel::Peeled(input.id()?))),
-                // A broken main HEAD must not mask another worktree's branch.
-                // Consume its framing but never expose the unrequested target.
-                block::Reference::Symbolic if matches!(kind, Record::DisplayOtherThanHead) && self.key == b"HEAD" => {
-                    input.string()?;
+            self.target = match input.payload::<H>(tag)? {
+                // Consume a broken main HEAD without exposing it in another worktree's display.
+                block::Payload::Symbolic(_) if matches!(kind, Record::DisplayOtherThanHead) && self.key == b"HEAD" => {
                     None
                 }
-                block::Reference::Symbolic => Some(Target::Symbolic(RefName::stored(input.string()?)?.to_vec())),
+                payload => super::target(payload)?,
             };
         }
         self.at = self.at.checked_add(bytes.len().checked_sub(input.0.len()).ok_or_else(bad)?).ok_or_else(bad)?;

@@ -5,9 +5,9 @@ use vstd::prelude::*;
 verus! {
 
 // Positions relative to the records slice, paired with decoded prefix lengths.
-type Row = (usize, usize);
+pub(super) type Row = (usize, usize);
 
-spec fn trace(records: Seq<u8>, rows: Seq<Row>, base: usize) -> bool {
+pub(super) open spec fn trace(records: Seq<u8>, rows: Seq<Row>, base: usize) -> bool {
     forall|i: int| 0 <= i < rows.len() ==> {
         let (pos, prefix) = #[trigger] rows[i];
         &&& pos < records.len() && base + pos <= usize::MAX
@@ -17,7 +17,7 @@ spec fn trace(records: Seq<u8>, rows: Seq<Row>, base: usize) -> bool {
 }
 
 // Every three-byte word must match a distinct zero-prefix record, in order.
-spec fn aligned(rows: Seq<Row>, offsets: Seq<u8>, base: usize) -> bool
+pub(super) open spec fn aligned(rows: Seq<Row>, offsets: Seq<u8>, base: usize) -> bool
     decreases rows.len(),
 {
     if offsets.len() == 0 { true }
@@ -67,7 +67,7 @@ fn walk(rows: &[Row], next: Option<usize>, tail: &[u8], base: usize,
 }
 
 // Find the record for an arbitrary trailer ordinal, not just the first two.
-fn locate(rows: &[Row], offsets: &[u8], base: usize, q: usize) -> (i: usize)
+pub(super) fn locate(rows: &[Row], offsets: &[u8], base: usize, q: usize) -> (i: usize)
     requires aligned(rows@, offsets@, base), 3*q + 3 <= offsets.len(),
     ensures i < rows.len(), rows@[i as int].1 == 0,
         base + rows@[i as int].0 == word(offsets@.skip(3*q)),
@@ -88,6 +88,19 @@ fn locate(rows: &[Row], offsets: &[u8], base: usize, q: usize) -> (i: usize)
     }
 }
 
+pub(super) fn verify(records: &[u8], offsets: &[u8], rows: &[Row], base: usize) -> (ok: bool)
+    requires trace(records@, rows@, base), offsets.len() >= 3, offsets.len() % 3 == 0,
+    ensures ok == (word(offsets@) == base && aligned(rows@, offsets@, base)),
+        ok ==> valid(records@, offsets@, base, None),
+{
+    let loaded = validate(records, offsets, base);
+    let (first, tail) = take(offsets).unwrap();
+    if first != base { return false; }
+    let full = walk(rows, Some(first), tail, base, Ghost(records@), Ghost(offsets@), Ghost(None));
+    assert(full ==> loaded is Some);
+    full
+}
+
 fn check(payload: &[u8], rows: &[Row], base: usize, q: usize, key: &mut Vec<u8>, suffix: &[u8])
     -> (accepted: bool)
     requires framed(payload@) ==> trace(payload@.take(payload.len()-2-3*count(payload@)), rows@, base),
@@ -99,11 +112,7 @@ fn check(payload: &[u8], rows: &[Row], base: usize, q: usize, key: &mut Vec<u8>,
         !accepted || q >= count(payload@) || suffix.len() > 65536 ==> final(key)@ == old(key)@,
 {
     let Some((records, offsets)) = frame(payload) else { return false };
-    let loaded = validate(records, offsets, base);
-    let (first, tail) = take(offsets).unwrap();
-    if first != base { return false; }
-    let full = walk(rows, Some(first), tail, base, Ghost(records@), Ghost(offsets@), Ghost(None));
-    assert(full ==> loaded is Some);
+    let full = verify(records, offsets, rows, base);
     if full && q < offsets.len() / 3 {
         let i = locate(rows, offsets, base, q);
         let rebuilt = super::block::rebuild(key, rows[i].1, suffix);

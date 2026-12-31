@@ -4,6 +4,7 @@
 mod block;
 mod restart_trailer;
 mod reference_header;
+mod reference_records;
 use std::cmp::Ordering;
 use vstd::prelude::*;
 
