@@ -3671,6 +3671,35 @@ I/O, diagnostic emission, CDAT validation, ancestry or object identity.
 Controls treat any view as complete, drop the terminal word and stop at
 an end equal to the parent position.
 
+### F154–F156 — parent admission and complete EDGE coverage (F148 root)
+
+`graph_admission.rs` uses `history/src/graph/parents.rs` alongside the
+F152 list decoder. `Layer::validate` and paged `Layer::entry` share the
+same field and position checks. Only full validation has a cursor across
+rows: a single paged lookup cannot detect a gap between other lists.
+
+* F154: `header` accepts two absent fields, or a direct first parent and
+  a second field that is absent, direct or an EDGE pointer. It excludes
+  reserved values and a second parent without a first. `invalid` rejects
+  positions at or beyond the layer end or equal to the current **global**
+  position. Earlier layers are legal, as are later rows in this layer.
+  `admit` checks these decisions for the two filtered fields and every
+  decoded extra parent, given the same readable list in either mode.
+* F155: `step` reads through the first marked word starting at the encoded
+  pointer. `advance` requires that pointer to equal the previous cursor,
+  then adds the consumed word count. Direct rows leave the cursor alone.
+* F156: `complete` checks the final cursor in bytes, including rejection
+  of partial trailing words. For a successful walk, `check` constructs a
+  sequence of consecutive list boundaries. Every EDGE word belongs to
+  exactly one pointer row and is a legal parent of that row.
+
+The walk is a verification adapter over the layer's ordered CDAT parent
+pairs and all complete EDGE words. It assumes representable layer bounds,
+not well-formed pointers or valid parent values. It does not verify fanout
+traversal, native iterator or byte conversion implementations, I/O, graph
+acyclicity or agreement with commit bodies. Controls admit an orphaned
+second field, compare a global parent with a local index, and skip a gap.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

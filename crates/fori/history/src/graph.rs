@@ -24,15 +24,13 @@ fn layer_name<H: HashKind>(line: &[u8]) -> Option<(Id<H>, String)> {
 }
 pub(crate) use bloom::BloomPath;
 pub use bloom::Filter;
+use parents::{HIGH, NONE};
 pub use write::{BloomWrite, GraphCheck, GraphImage};
 
 #[cfg(test)]
 thread_local! {
     static EDGE_WORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-const NONE: u32 = 0x7000_0000;
-const HIGH: u32 = 1 << 31;
 
 fn word(bytes: &[u8], index: usize) -> Option<u32> {
     Some(u32::from_be_bytes(*bytes.get(index.checked_mul(4)?..)?.first_chunk()?))
@@ -169,6 +167,10 @@ impl<H: HashKind> Entry<'_, H> {
         // entry() ends this slice at the first marked word.
         let extra = self.extra.as_chunks::<4>().0.iter().map(|b| parents::position(u32::from_be_bytes(*b)));
         direct.chain(extra).map(|p| p as usize)
+    }
+
+    fn has_invalid_parent(&self, layer: &Layer<H>, local: usize) -> bool {
+        self.parents().any(|p| parents::invalid(p, layer.start, local, layer.end))
     }
 }
 
@@ -309,28 +311,17 @@ impl<H: HashKind> Layer<H> {
                 }
                 previous = Some(id);
                 let entry = self.entry(i, !self.chunks.dates.is_empty())?;
-                if entry.first > NONE
-                    || (entry.first == NONE && entry.second != NONE)
-                    || (entry.second > NONE && entry.second < HIGH)
-                {
+                if !parents::header(entry.first, entry.second) {
                     return None;
                 }
-                if entry.second >= HIGH {
-                    if parents::position(entry.second) as usize != extra_cursor {
-                        return None;
-                    }
-                    extra_cursor = extra_cursor.checked_add(entry.extra.len() / 4)?;
-                }
-                if entry.parents().any(|p| p >= self.end || Some(p) == self.start.checked_add(i)) {
+                extra_cursor = parents::advance(extra_cursor, entry.second, entry.extra.len())?;
+                if entry.has_invalid_parent(self, i) {
                     return None;
                 }
             }
             cursor = end;
         }
-        if extra_cursor.checked_mul(4)? != self.chunks.extra.len() {
-            return None;
-        }
-        Some(())
+        parents::complete(extra_cursor, self.chunks.extra.len()).then_some(())
     }
 
     fn id(&self, local: usize) -> Option<&[u8]> {
@@ -404,10 +395,7 @@ impl<H: HashKind> Layer<H> {
         let extra = if second >= HIGH { self.extra_parents(parents::position(second) as usize)? } else { &[] };
         let entry = Entry { tree: Id::from_bytes(tree)?, time, generation, first: word(data, 0)?, second, extra };
         if matches!(self.bytes, Image::Paged(_))
-            && (entry.first > NONE
-                || (entry.first == NONE && second != NONE)
-                || (second > NONE && second < HIGH)
-                || entry.parents().any(|p| p >= self.end || Some(p) == self.start.checked_add(local)))
+            && (!parents::header(entry.first, second) || entry.has_invalid_parent(self, local))
         {
             return None;
         }

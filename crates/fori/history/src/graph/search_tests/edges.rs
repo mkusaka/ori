@@ -1,5 +1,5 @@
 use super::{Chunks, GETS, HashKind, Id, Image, Layer, Sha1, Sha256, Test, image};
-use crate::graph::{EDGE_WORDS, HIGH, pages::Pages};
+use crate::graph::{EDGE_WORDS, HIGH, NONE, pages::Pages};
 
 thread_local! {
     static WARNINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -152,6 +152,51 @@ fn only_complete_words_within_the_chunk_can_end_a_list() -> Test {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn full_scan_owns_each_edge_once_while_paged_reads_validate_one_row() -> Test {
+    fn fixture(middle: (u32, u32), pointer: u32, edges: &[u32], paged: bool) -> Test<Layer<Sha1>> {
+        let mut layer = super::layer::<Sha1>(1024, &[1, 2, 3], false)?;
+        let Image::Full(mut data) = layer.bytes else { return Err("expected full layer".into()) };
+        layer.start = 5;
+        layer.end = 8;
+        let start = data.len();
+        for (a, b) in [(0, HIGH), middle, (1, HIGH | pointer)] {
+            data.extend([0; 20]);
+            for word in [a, b, 4, 1] {
+                data.extend(word.to_be_bytes());
+            }
+        }
+        layer.chunks.data = start..data.len();
+        let start = data.len();
+        for edge in edges {
+            data.extend(edge.to_be_bytes());
+        }
+        layer.chunks.extra = start..data.len();
+        layer.bytes = image(data, paged)?;
+        Ok(layer)
+    }
+    let edges = [1, HIGH | 2, 3, HIGH | 4];
+    for middle in [(NONE, NONE), (0, NONE), (0, 1), (5, 7)] {
+        assert!(fixture(middle, 2, &edges, false)?.validate().is_some());
+        assert!(fixture(middle, 2, &edges, true)?.entry(1, false).is_some());
+    }
+    for middle in [(NONE, 1), (NONE, HIGH), (HIGH, NONE), (0, NONE + 1), (6, NONE), (1, 6), (8, 2)] {
+        assert!(fixture(middle, 2, &edges, false)?.validate().is_none());
+        assert!(fixture(middle, 2, &edges, true)?.entry(1, false).is_none());
+    }
+    for pointer in [0, 1, 3] {
+        assert!(fixture((0, NONE), pointer, &edges, false)?.validate().is_none());
+        assert!(fixture((0, NONE), pointer, &edges, true)?.entry(2, false).is_some());
+    }
+    let mut trailing = fixture((0, NONE), 2, &[1, HIGH | 2, 3, HIGH | 4, HIGH], false)?;
+    for _ in 0..4 {
+        assert!(trailing.validate().is_none());
+        trailing.chunks.extra.end -= 1;
+    }
+    assert!(trailing.validate().is_some());
     Ok(())
 }
 

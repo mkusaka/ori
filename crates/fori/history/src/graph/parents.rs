@@ -4,8 +4,22 @@ use std::ops::Range;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) const NONE: u32 = 0x7000_0000;
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) const HIGH: u32 = 0x8000_0000;
+
 #[cfg(verus_only)]
 verus! {
+    pub(super) open spec fn shape(first: u32, second: u32) -> bool {
+        ||| first == 0x7000_0000 && second == 0x7000_0000
+        ||| first < 0x7000_0000 && (second <= 0x7000_0000 || second >= 0x8000_0000)
+    }
+
+    pub(super) open spec fn legal(parent: int, start: int, local: int, end: int) -> bool {
+        parent < end && parent != start + local
+    }
+
     pub(super) open spec fn remaining(end: int, start: int) -> int {
         if end < start { 0 } else { (end-start)/4 }
     }
@@ -26,6 +40,48 @@ verus! {
     pub(super) open spec fn clear(s: Seq<[u8; 4]>, n: int) -> bool {
         forall|i: int| 0 <= i < n ==> !#[trigger] marked(s, i)
     }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret == shape(first, second),
+))]
+#[inline]
+pub(super) fn header(first: u32, second: u32) -> bool {
+    !(first > NONE || (first == NONE && second != NONE) || (second > NONE && second < HIGH))
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret == !legal(parent as int, start as int, local as int, end as int),
+))]
+#[inline]
+pub(super) fn invalid(parent: usize, start: usize, local: usize, end: usize) -> bool {
+    parent >= end || Some(parent) == start.checked_add(local)
+}
+
+// Only a complete layer scan can require consecutive ownership of EDGE words.
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures if second < 0x8000_0000 { ret == Some(cursor) } else {
+        &&& (ret is Some <==> second - 0x8000_0000 == cursor && cursor + bytes / 4 <= usize::MAX)
+        &&& ret is Some ==> ret->Some_0 == cursor + bytes / 4
+    },
+))]
+#[inline]
+pub(super) fn advance(cursor: usize, second: u32, bytes: usize) -> Option<usize> {
+    if second < HIGH {
+        return Some(cursor);
+    }
+    if position(second) as usize != cursor {
+        return None;
+    }
+    cursor.checked_add(bytes / 4)
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret == (4 * cursor == bytes),
+))]
+#[inline]
+pub(super) fn complete(cursor: usize, bytes: usize) -> bool {
+    cursor.checked_mul(4) == Some(bytes)
 }
 
 // The flag distinguishes a missing terminator from exhaustion of one page.

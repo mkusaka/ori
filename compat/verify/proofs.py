@@ -2197,6 +2197,9 @@ PROOFS = [
         ("view", GRAPH_PARENTS, "available == remaining", "true", "postcondition not satisfied"),
         ("list", GRAPH_PARENTS, "Some((i + 1) * 4)", "Some(i * 4)", "postcondition not satisfied"),
         ("before", GRAPH_PARENTS, "    end <= pos\n", "    end < pos\n", "postcondition not satisfied"),
+        ("header", GRAPH_PARENTS, "first == NONE && second != NONE", "first == NONE && second > NONE", "postcondition not satisfied"),
+        ("invalid", GRAPH_PARENTS, "Some(parent) == start.checked_add(local)", "parent == local", "postcondition not satisfied"),
+        ("advance", GRAPH_PARENTS, "position(second) as usize != cursor", "(position(second) as usize) < cursor", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

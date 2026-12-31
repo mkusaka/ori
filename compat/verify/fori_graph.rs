@@ -5,6 +5,7 @@ mod bounds;
 #[path = "../../crates/fori/history/src/graph/parents.rs"]
 mod parents;
 mod graph_edges;
+mod graph_admission;
 use vstd::prelude::*;
 use std::ops::Range;
 use bounds::{at, be, step, valid};
