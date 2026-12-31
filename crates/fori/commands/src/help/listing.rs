@@ -5,7 +5,7 @@ use fori_core::{Error, Reason, Result};
 use fori_repo::{Config, DiscoverOptions, Repository};
 use std::{collections::BTreeSet, env, ffi::OsString, io::Write, os::unix::ffi::OsStrExt, path::Path};
 
-pub(super) fn alias_name(key: &[u8]) -> Option<&[u8]> {
+fn alias_name(key: &[u8]) -> Option<&[u8]> {
     let raw = key.strip_prefix(b"alias.")?;
     Some(
         raw.strip_suffix(b".command")
@@ -88,6 +88,25 @@ fn scan(dir: &Path, names: &mut BTreeSet<Vec<u8>>, budget: &mut Budget) -> Resul
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct Commands {
+    pub main: BTreeSet<Vec<u8>>,
+    pub others: BTreeSet<Vec<u8>>,
+}
+
+pub(super) fn commands(base: &Path, exec: &Path, needs_path: bool, budget: &mut Budget) -> Result<Commands> {
+    let mut main = BUILTINS.split_ascii_whitespace().map(|s| s.as_bytes().to_vec()).collect();
+    scan(&base.join(exec), &mut main, budget)?;
+    let mut others = BTreeSet::new();
+    if needs_path && let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path).filter(|p| !p.as_os_str().is_empty() && p != exec) {
+            scan(&base.join(dir), &mut others, budget)?;
+        }
+        others.retain(|name| !main.contains(name));
+    }
+    Ok(Commands { main, others })
+}
+
 pub(crate) fn run(
     out: &mut dyn Write,
     mut spec: &[u8],
@@ -117,19 +136,12 @@ pub(crate) fn run(
         };
     }
     let mut budget = Budget::new(64 << 20);
-    let mut main = BTreeSet::new();
-    let mut others = BTreeSet::new();
-    if scan_main {
+    let Commands { main, others } = if scan_main {
         let exec = crate::options::executable_dir(exec_path)?;
-        main.extend(BUILTINS.split_ascii_whitespace().map(|s| s.as_bytes().to_vec()));
-        scan(&base.join(&exec), &mut main, &mut budget)?;
-        if needs_path && let Some(path) = env::var_os("PATH") {
-            for dir in env::split_paths(&path).filter(|p| !p.as_os_str().is_empty() && p != &exec) {
-                scan(&base.join(dir), &mut others, &mut budget)?;
-            }
-            others.retain(|name| !main.contains(name));
-        }
-    }
+        commands(&base, Path::new(&exec), needs_path, &mut budget)?
+    } else {
+        Commands::default()
+    };
     let mut names: Vec<&[u8]> = Vec::new();
     let mut cached_aliases = None;
     while !spec.is_empty() {

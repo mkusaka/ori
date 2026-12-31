@@ -44,6 +44,19 @@ impl Mode {
             .write(out)
             .map_err(output_error)
     }
+    pub(crate) fn print_help(self, names: &std::collections::BTreeSet<Vec<u8>>, out: &mut dyn Write) -> Result<()> {
+        // Help always uses columns; column.* only chooses their layout.
+        let lines: Vec<_> =
+            names.iter().map(|name| (name.as_slice(), crate::shortlog::wrap::columns(name, true))).collect();
+        let width = terminal_width().saturating_sub(2);
+        // Dense layout can try one grid per row for very wide terminals.
+        if self.dense && self.layout != Layout::Plain && lines.len() > 8192 {
+            return Err(Error::unsupported("oversized dense help listing"));
+        }
+        Table { lines: &lines, mode: self, indent: b"  ", nl: b"\n", padding: 2, width }
+            .write(out)
+            .map_err(output_error)
+    }
     pub(crate) fn enabled(self) -> bool {
         self.enabled
     }
