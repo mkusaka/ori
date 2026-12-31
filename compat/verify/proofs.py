@@ -2220,7 +2220,7 @@ PROOFS = [
         ("locate", GRAPH_SEARCH, "mid.checked_sub(base)?", "base.checked_sub(base)?", "assertion failed"),
         ("locate", GRAPH_SEARCH, "Ordering::Equal => return Some(mid)", "Ordering::Equal => return Some(low)", "postcondition not satisfied"),
         ("accept", GRAPH_SEARCH, "matches!(compare(prev, id), Ordering::Less)", "matches!(compare(prev, id), Ordering::Less | Ordering::Equal)", "postcondition not satisfied"),
-        ("validate", "compat/verify/fori_graph_search.rs", "previous = Some(id);", "previous = None;", "invariant not satisfied at end of loop body"),
+        ("validate", "compat/verify/graph_lookup.rs", "previous = Some(id);", "previous = None;", "invariant not satisfied at end of loop body"),
         ("window", "compat/verify/graph_views.rs", "bounds::window(&chunk,l..h,w,paged)", "bounds::window(&chunk,l..h,w,true)", "postcondition not satisfied"),
     ]),
     ("F163", "verus", "compat/verify/fori_graph_dates.rs", set(), [
@@ -2262,6 +2262,8 @@ PROOFS = [
         ("next_date", GRAPH_DATES, "parent.checked_add(1)?", "parent.checked_add(2)?", "postcondition not satisfied"),
         ("extend", GRAPH_PARENTS, "total.checked_add(count - 1)", "total.checked_add(count - 2)", "postcondition not satisfied"),
         ("suffix", "compat/verify/fori_graph_handoff.rs", "values.push(m);", "values.push(out[k]);", "assertion failed"),
+        ("locate", GRAPH_SEARCH, "Ordering::Equal => return Some(mid)", "Ordering::Equal => return None", "postcondition not satisfied"),
+        ("lookup", "compat/verify/fori_graph_handoff.rs", "values[values.len()-1-k]", "values[k]", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

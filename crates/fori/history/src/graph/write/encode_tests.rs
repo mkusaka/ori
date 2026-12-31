@@ -277,6 +277,39 @@ fn fresh_layer_checks_every_generation_across_both_edge_lists() -> Test {
 }
 
 #[test]
+fn lookup_selects_the_computed_generation_in_a_nonzero_bucket() -> Test {
+    let mut plan = plan::<Sha256>();
+    plan.rows.truncate(4);
+    plan.order.clear();
+    plan.edges = vec![1, 2, 3];
+    let key = |bucket, last| {
+        let mut bytes = [0; 32];
+        bytes[0] = bucket;
+        bytes[31] = last;
+        Id::<Sha256>::from_bytes(&bytes).expect("SHA-256 width")
+    };
+    let ids = [key(127, 9), key(255, 1), key(0, 1), key(127, 3)];
+    for (i, (row, id)) in plan.rows.iter_mut().zip(ids).enumerate() {
+        row.id = id;
+        row.time = if i == 3 { 1 << 34 } else { 1 };
+        row.parents = i..(i + 1).min(3);
+        row.generation = Generation::default();
+    }
+    plan.generations()?;
+    plan.sort_positions()?;
+    assert_eq!(plan.order, [2, 3, 0, 1]);
+    let graph = Graph::<Sha256>::parse(plan.encode(true, None)?.bytes).ok_or("layer")?;
+    for (i, (id, parent)) in ids.into_iter().zip([Some(3), Some(0), Some(1), None]).enumerate() {
+        let found = graph.find(id)?.ok_or("hit")?;
+        assert_eq!(found.generation, (1u64 << 34) + 3 - i as u64);
+        assert_eq!(found.parents().next(), parent);
+    }
+    assert!(graph.find(key(127, 6))?.is_none());
+    assert!(graph.find(key(128, 1))?.is_none());
+    Ok(())
+}
+
+#[test]
 fn optional_chunks_must_fill_their_own_ranges_exactly() {
     // Keep the row count fixed while substituting a row with more or
     // fewer extra parents or corrected-date overflow words.

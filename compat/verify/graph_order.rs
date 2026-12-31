@@ -1,5 +1,6 @@
 //! From adjacent OID checks to a strict comparison cut for an arbitrary key.
-use super::{compare, lex, row, search, sorted};
+use super::{row, search};
+use super::graph_lookup::{compare, lex, sorted};
 use std::cmp::Ordering;
 use vstd::prelude::*;
 
@@ -90,6 +91,6 @@ pub(super) proof fn found(ids: Seq<u8>, w: int, key: Seq<u8>, a: int, b: int, n:
     reflexive(key,0);
     assert(lex(row(ids,w,q),key,0) == Ordering::Equal);
     assert(hit && cut == q);
-    super::exact(ids,w,|s: Seq<u8>| lex(s,key,0),a,b,cut,hit);
+    super::graph_lookup::exact(ids,w,|s: Seq<u8>| lex(s,key,0),a,b,cut,hit);
 }
 }

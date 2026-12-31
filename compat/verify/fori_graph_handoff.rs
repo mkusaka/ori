@@ -6,6 +6,12 @@ mod bounds;
 mod parents;
 #[path = "../../crates/fori/history/src/graph/dates.rs"]
 mod dates;
+#[path = "../../crates/fori/history/src/graph/search.rs"]
+mod search;
+use search::row;
+mod graph_order;
+mod graph_views;
+mod graph_lookup;
 mod graph_path;
 mod graph_words;
 mod graph_overflow;
@@ -555,5 +561,88 @@ fn complete(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
     let out = image_dates(rows,stamps,order);
     let (values,words) = suffix(base,rows,stamps,ranges,raw,order,&out,0,0);
     Ok((out,values,words))
+}
+
+// F212: the OIDL image and the generation image use the same permutation.
+// No assumption about the order of discovery IDs or the queried rank.
+spec fn names(ids: Seq<Vec<u8>>, order: Seq<usize>, bytes: Seq<u8>, w: int) -> bool {
+    forall|k: usize| k < order.len() ==> #[trigger] row(bytes,w,k as int) == ids[order[k as int] as int]@
+}
+
+proof fn identify(ids: Seq<Vec<u8>>, order: Seq<usize>, bytes: Seq<u8>, key: Seq<u8>, hit: Option<usize>)
+    requires permutation(order,ids.len()), order.len() <= usize::MAX, names(ids,order,bytes,key.len() as int),
+        forall|k: usize| k < order.len() && #[trigger] row(bytes,key.len() as int,k as int) == key ==> hit == Some(k),
+        hit is Some ==> hit->Some_0 < order.len() && row(bytes,key.len() as int,hit->Some_0 as int) == key,
+    ensures forall|i: usize| i < ids.len() ==> ((#[trigger] ids[i as int])@ == key <==>
+        hit is Some && order[hit->Some_0 as int] == i),
+{
+    assert forall|i: usize| i < ids.len() implies ((#[trigger] ids[i as int])@ == key <==>
+        hit is Some && order[hit->Some_0 as int] == i) by {
+        assert(order.contains(i));
+        let k = choose|k: int| 0 <= k < order.len() && order[k] == i;
+        let q = k as usize;
+        assert(row(bytes,key.len() as int,q as int) == ids[i as int]@);
+        if ids[i as int]@ == key { assert(hit == Some(q)); }
+        if hit is Some { assert(row(bytes,key.len() as int,hit->Some_0 as int) == key); }
+    }
+}
+
+// F213: only a validated hit can select a decoded pair. The reverse
+// index belongs to the maxima stack, never to the generation vector.
+enum Lookup {
+    Rejected,
+    Miss,
+    Hit(usize,Generation,Generation),
+}
+
+fn lookup(f: &[u32], file: &[u8], origin: usize, bytes: &[u8], key: &[u8], paged: bool,
+    order: &[usize], out: &[Generation], values: &[Generation], Ghost(ids): Ghost<Seq<Vec<u8>>>)
+    -> (result: Lookup)
+    requires permutation(order@,ids.len()), out@.len() == values@.len() == order@.len(),
+        f@.len() == 256, f@[255] == order@.len(), key@.len() == 20 || key@.len() == 32,
+        graph_views::image(file@,origin,bytes@), bytes@.len() == f@[255]*key@.len(),
+        names(ids,order@,bytes@,key@.len() as int),
+    ensures result is Miss ==> forall|i: usize| i < ids.len() ==> (#[trigger] ids[i as int])@ != key@,
+        result is Hit ==> {
+            let k = result->Hit_0;
+            &&& k < order@.len()
+            &&& result->Hit_1 == out@[k as int]
+            &&& result->Hit_2 == values@[order@.len()-1-k]
+            &&& forall|i: usize| i < ids.len() ==> ((#[trigger] ids[i as int])@ == key@ <==> order@[k as int] == i)
+        },
+{
+    let Some(hit) = graph_lookup::check(f,file,origin,bytes,key,paged) else { return Lookup::Rejected; };
+    proof { identify(ids,order@,bytes@,key@,hit); }
+    match hit {
+        None => Lookup::Miss,
+        Some(k) => Lookup::Hit(k,out[k],values[values.len()-1-k]),
+    }
+}
+
+fn find(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64], ranges: &[Range<usize>],
+    raw: &[u32], order: &[usize], f: &[u32], file: &[u8], origin: usize, bytes: &[u8], key: &[u8],
+    paged: bool, Ghost(ids): Ghost<Seq<Vec<u8>>>) -> (result: Result<Lookup,graph_path::Failure>)
+    requires idle(base@), fresh(old(rows)@), permutation(order@,old(rows)@.len()),
+        old(rows)@.len() == stamps@.len() == ranges@.len() == ids.len(), valid(ranges@,raw@.len()),
+        base@.len()+order@.len() <= 0x7000_0000, 8*order@.len() <= usize::MAX,
+        fits(remaining(ranges@,order@,0) as int), f@.len() == 256, f@[255] == order@.len(),
+        key@.len() == 20 || key@.len() == 32, graph_views::image(file@,origin,bytes@),
+        bytes@.len() == f@[255]*key@.len(), names(ids,order@,bytes@,key@.len() as int),
+    ensures result is Err ==> exists|local: Seq<usize>|
+            #[trigger] graph_path::projected(raw@,base@.len() as int,local) &&
+            graph_path::evidence(result->Err_0,base@.len() as int,ranges@,raw@,local),
+        result is Ok ==> match result->Ok_0 {
+            Lookup::Rejected => true,
+            Lookup::Miss => forall|i: usize| i < ids.len() ==> (#[trigger] ids[i as int])@ != key@,
+            Lookup::Hit(k,g,m) => {
+                &&& k < order@.len()
+                &&& g == final(rows)@[order@[k as int] as int]
+                &&& checked(base@,final(rows)@,raw@,ranges@,stamps@,order@,k as int,m)
+                &&& forall|i: usize| i < ids.len() ==> ((#[trigger] ids[i as int])@ == key@ <==> order@[k as int] == i)
+            },
+        },
+{
+    let (out,values,_) = complete(base,rows,stamps,ranges,raw,order)?;
+    Ok(lookup(f,file,origin,bytes,key,paged,order,&out,&values,Ghost(ids)))
 }
 }

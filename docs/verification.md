@@ -4164,6 +4164,25 @@ rows, native sorting, byte conversion, I/O or resource availability. The
 recursive assembly is verification-only. Controls advance dates by two,
 undercount each indirect list and substitute the child for its maxima.
 
+### F211–F213 — generation selection by object ID (F157 and F199 roots)
+
+* F211: `graph_lookup::check` now proves the F157 result for every rank
+  in one call. Both roots share the fanout validation, production
+  `graph/search.rs` lookup and clipped OIDL view adapters.
+* F212: `identify` transfers the result through the output permutation.
+  After successful validation, a discovery ID matches the key exactly
+  when lookup selects its discovery index. A miss excludes all rows.
+* F213: `fori_graph_handoff::find` runs F210 and uses the resulting
+  generation and maxima vectors. A hit selects the forward generation
+  and reverse maxima at the same sorted rank, establishing the original
+  discovery row's parent bounds and recurrence without a supplied rank.
+
+This assumes an OIDL image of the discovery IDs in the same permutation,
+20- or 32-byte keys, matching lengths and F210's premises. The result is
+conditional on directory acceptance; it does not prove the native sort,
+OIDL emission, filesystem reads or lookup across several layers. Controls
+cover losing the predecessor, dropping a hit and reversing the wrong vector.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
