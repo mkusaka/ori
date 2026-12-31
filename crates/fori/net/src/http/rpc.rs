@@ -176,17 +176,17 @@ impl Rpc {
             .cookie_file(&base, path, settings.save_cookies)?
             .header_timeout(speed.as_ref().map(|s| s.window))
             .smart(service.unwrap_or(Service::Upload), version)
-            .authentication(
-                fill,
-                confirm,
-                settings.proactive.map(|basic| fill(if basic { b"Basic" } else { b"" })).transpose()?,
-            )
             .post_buffer(usize::try_from(settings.post_buffer).unwrap_or(usize::MAX))
             .tls(settings.tls)
             .resolve(&base, settings.resolve)?;
         client.bypassed = settings.bypassed;
         client.upgrade_proxy = settings.upgrade_proxy;
         client = client.configure(&base, &settings.proxy, &settings.headers)?;
+        // An explicit Authorization field, even a suppression, owns the entire exchange.
+        if !client.custom_authorization() {
+            let initial = settings.proactive.map(|basic| fill(if basic { b"Basic" } else { b"" })).transpose()?;
+            client = client.authentication(fill, confirm, initial);
+        }
         client.set_family(settings.family);
         client.retry = settings.retry;
         client.retry_trace = Some(retry_trace);

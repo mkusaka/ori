@@ -128,8 +128,17 @@ precedence. `http.sslVerify=false` or the presence of `GIT_SSL_NO_VERIFY`
 disables server authentication for the original origin, **not** a redirect
 to another origin. Leave verification enabled. Discovery can upgrade HTTP
 to HTTPS but never downgrade. Client identity, authorization, cookies and
-extra headers stay on the original origin. Use a plain HTTP proxy with
-CONNECT (`http.proxy`, `https_proxy` or `HTTPS_PROXY`).
+extra headers stay on the original origin.
+
+An explicit `http.extraHeader=Authorization: ...` replaces automatic
+origin authentication. `Authorization:` alone suppresses it. Neither case
+uses an origin credential helper, even with proactive authentication.
+An empty `http.extraHeader` resets the list and restores normal selection.
+`Accept-Encoding: identity` replaces the gzip default; `Accept-Encoding:`
+removes it. Git's explicit smart RPC media headers still apply.
+
+Use a plain HTTP proxy with CONNECT (`http.proxy`, `https_proxy` or
+`HTTPS_PROXY`).
 
 `no_proxy` takes precedence over `NO_PROXY`. Use comma-separated domain
 names, literal addresses or IPv4 ranges such as `192.0.2.0/24`. Address

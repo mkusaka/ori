@@ -628,6 +628,9 @@ where
             tls: None,
         }
     }
+    pub(crate) fn custom_authorization(&self) -> bool {
+        self.headers.contains_key("authorization")
+    }
     pub fn authentication(
         mut self,
         fill: fn(&[u8]) -> io::Result<Authorization>,
@@ -852,10 +855,34 @@ where
         let (_, sender, forward) = active.as_mut().ok_or_else(|| invalid("no HTTP connection"))?;
         let forward = *forward;
         let mut builder = Request::builder();
-        if matches!(op, Operation::Discovery) {
+        let original = self.origin.as_ref().is_some_and(|base| same(base, url));
+        let custom = |name: &str| original && self.headers.contains_key(name);
+        if original {
+            if !self.custom_authorization()
+                && let Some(auth) = &self.auth
+                && let Some(value) = auth.value.lock().await.as_ref()
+            {
+                builder = builder.header("authorization", &value.value);
+            }
+            if let Some(cookies) = &self.cookies {
+                let value = cookies.lock().await.header(url)?;
+                if !value.is_empty() {
+                    builder = builder.header("cookie", value);
+                }
+            }
+            // A name followed by a colon suppresses curl defaults without sending a blank field.
+            for (key, value) in &self.headers {
+                if !value.is_empty() {
+                    builder = builder.header(key, value);
+                }
+            }
+        }
+        if matches!(op, Operation::Discovery) && !custom("accept") {
             builder = builder.header("accept", "*/*");
         }
-        builder = builder.header("accept-encoding", "gzip");
+        if !custom("accept-encoding") {
+            builder = builder.header("accept-encoding", "gzip");
+        }
         if op.rpc() {
             builder = builder
                 .method("POST")
@@ -902,7 +929,7 @@ where
                 }
             }
         };
-        if !(self.headers.contains_key("accept-language") && self.origin.as_ref().is_some_and(|base| same(base, url)))
+        if !custom("accept-language")
             && let Some(lang) = language()
         {
             builder = builder.header("accept-language", lang);
@@ -917,22 +944,6 @@ where
         };
         if forward && let Some(value) = &self.proxy_login {
             builder = builder.header("proxy-authorization", value);
-        }
-        if self.origin.as_ref().is_some_and(|base| same(base, url)) {
-            if let Some(auth) = &self.auth
-                && let Some(value) = auth.value.lock().await.as_ref()
-            {
-                builder = builder.header("authorization", &value.value);
-            }
-            if let Some(cookies) = &self.cookies {
-                let value = cookies.lock().await.header(url)?;
-                if !value.is_empty() {
-                    builder = builder.header("cookie", value);
-                }
-            }
-            for (key, value) in &self.headers {
-                builder = builder.header(key, value);
-            }
         }
         let (length, body) = match op {
             Operation::Pack(file, size) => (*size, pack_body(file.clone(), *size)),
@@ -1136,7 +1147,7 @@ where
                         && status == 401
                         && let Some(auth) = &self.auth
                         && self.origin.as_ref().is_some_and(|origin| same(origin, &url))
-                        && !self.headers.contains_key("authorization")
+                        && !self.custom_authorization()
                     {
                         let mut value = auth.value.lock().await;
                         if value.as_ref().is_some_and(|old| !old.continues) {
