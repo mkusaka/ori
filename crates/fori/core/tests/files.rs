@@ -147,6 +147,38 @@ fn closed_private_name_is_retained_without_rename() -> Test {
 }
 
 #[test]
+fn direct_publication_requires_a_private_writer_at_close() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::env::temp_dir().join(format!("fori-private-publish-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let target = dir.join("target");
+    let peer = dir.join("peer");
+    for replace in [false, true] {
+        if replace {
+            fs::write(&target, b"original")?;
+        }
+        let mut temp = TempFile::new(&dir, FileMode::Normal)?;
+        temp.write_all(b"draft")?;
+        let path = temp.path().to_owned();
+        fs::hard_link(&path, &peer)?;
+        let result = if replace { temp.persist(&target) } else { temp.persist_new(&target) };
+        assert!(result.is_err());
+        assert_eq!(path.metadata()?.ino(), peer.metadata()?.ino());
+        assert_eq!(path.metadata()?.nlink(), 2);
+        assert_eq!(fs::read(&peer)?, b"draft");
+        if replace {
+            assert_eq!(fs::read(&target)?, b"original");
+        } else {
+            assert!(!target.exists());
+        }
+        fs::remove_file(path)?;
+        fs::remove_file(&peer)?;
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn closed_draft_rechecks_source_and_never_clobbers_destination() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-closed-{}", std::process::id()));
     fs::create_dir(&dir)?;

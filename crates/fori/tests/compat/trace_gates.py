@@ -24,6 +24,7 @@ from migration_drafts import check_migration_drafts
 from migration_switch import check_switch
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from path_overlap import trial
+from publication_drafts import check_publication_drafts
 from upkeep_linked import scenario
 from writers import prepare
 
@@ -195,6 +196,7 @@ if __name__ == '__main__':
         injections(base, trace)
         check_drafts(base / 'drafts', trace)
         check_collisions(base / 'install-collisions', trace)
+        check_publication_drafts(base / 'publication-drafts', trace)
         check_config_drafts(base / 'config-drafts', trace)
         check_migration_drafts(base / 'migration-drafts', trace)
         check_switch(base / 'migration-switch', trace)

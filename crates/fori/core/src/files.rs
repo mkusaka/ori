@@ -32,6 +32,11 @@ pub fn verify_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> Result
     pin_verified_file(path, expected, bytes).map(drop)
 }
 
+// Linking or renaming can change ctime and the link count, but not these fields.
+fn publication_stamp(m: &fs::Metadata) -> (u64, u64, u32, u64, i64, i64) {
+    (m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec())
+}
+
 /// Keep the verified inode alive across publication so a replacement cannot reuse its number.
 /// The read-only descriptor is positioned at the end of the verified bytes.
 pub fn pin_verified_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> Result<File> {
@@ -43,8 +48,7 @@ pub fn pin_verified_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> 
         return Err(changed());
     }
     let (mut file, start) = open_regular(path).map_err(inspect)?;
-    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec());
-    if start.len() != bytes.len() as u64 || stamp(&start) != stamp(expected) {
+    if start.len() != bytes.len() as u64 || publication_stamp(&start) != publication_stamp(expected) {
         return Err(changed());
     }
     let mut buf = [0; 16384];
@@ -56,7 +60,9 @@ pub fn pin_verified_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> 
     }
     // Linking or renaming a draft can change ctime before verification, but not during it.
     let end = path.symlink_metadata().map_err(inspect)?;
-    if stamp(&end) != stamp(&start) || (end.ctime(), end.ctime_nsec()) != (start.ctime(), start.ctime_nsec()) {
+    if publication_stamp(&end) != publication_stamp(&start)
+        || (end.ctime(), end.ctime_nsec()) != (start.ctime(), start.ctime_nsec())
+    {
         return Err(changed());
     }
     Ok(file)
@@ -416,6 +422,7 @@ pub struct Guard(Arc<Path>, u64);
 enum Publish {
     Replace,
     Link,
+    PrivateLink,
     Exclusive,
 }
 
@@ -443,8 +450,8 @@ impl Guard {
         if slot.get().moved() {
             return Err(Error::invalid(format!("lock directory moved: {}", self.path().display())));
         }
-        // Creating a hard link invalidates the seal before cleanup. Install sealed
-        // drafts exclusively in one step instead of accepting a changed generation.
+        // Sealed locks need one-step installation. A private temp instead checks
+        // the newly linked generation before removing its staging name.
         let how = if matches!(how, Publish::Link) && slot.get().sealed.is_some() { Publish::Exclusive } else { how };
         if matches!(how, Publish::Exclusive) && slot.get().editable {
             return Err(Error::invalid("cannot exclusively publish an editable lock"));
@@ -472,14 +479,21 @@ impl Guard {
                 renameat_with(CWD, self.path(), CWD, to, RenameFlags::NOREPLACE)
                     .map_err(|e| Error::io("rename to", to, e.into()))
             }
-            Publish::Link => fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e)),
+            Publish::Link | Publish::PrivateLink => fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e)),
         };
         // Drop must not retry a failed release against a different file.
         let mut draft = slot.remove();
         if let Err(error) = install {
             return Err(draft.failed_install(before, error));
         }
-        if matches!(how, Publish::Link) {
+        if matches!(how, Publish::PrivateLink) {
+            let linked = to.symlink_metadata().map_err(|e| Error::io("inspect linked draft", to, e))?;
+            if linked.nlink() != 2 || publication_stamp(&linked) != publication_stamp(&before) {
+                return Err(Error::invalid(format!("{} changed during link publication", to.display())));
+            }
+            *draft.sealed.as_deref_mut().ok_or_else(|| Error::invalid("missing private draft seal"))? = linked;
+        }
+        if matches!(how, Publish::Link | Publish::PrivateLink) {
             draft.editable = false; // Our own link now shares the original inode, not a hook replacement.
             draft.unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
         }
@@ -639,12 +653,46 @@ impl TempFile {
         released.and(closed)
     }
 
+    fn seal_and_close(
+        self,
+        message: &'static str,
+        accept: impl FnOnce(&fs::Metadata) -> bool,
+    ) -> Result<(Guard, fs::Metadata)> {
+        let stamp = {
+            let mut files = live();
+            let stamp = match self.file.metadata() {
+                Ok(stamp) => stamp,
+                Err(cause) => {
+                    // No trustworthy generation for cleanup. Still check the writer's close.
+                    files.remove(&self.guard.1);
+                    drop(files);
+                    let error = Error::io("inspect draft", self.path(), cause);
+                    if let Err(close) = self.close() {
+                        let _ = writeln!(io::stderr(), "warning: {close}");
+                    }
+                    return Err(error);
+                }
+            };
+            if stamp.nlink() != 1 || !accept(&stamp) {
+                // Disarm signal and drop cleanup before even a failing close can release the writer.
+                files.remove(&self.guard.1);
+                drop(files);
+                self.close()?;
+                return Err(Error::invalid(message));
+            }
+            let file = files.get_mut(&self.guard.1).ok_or_else(|| Error::invalid("unregistered draft"))?;
+            file.sealed = Some(Box::new(stamp.clone()));
+            stamp
+        };
+        Ok((self.close()?, stamp))
+    }
+
     pub fn persist(self, to: &Path) -> Result<()> {
-        self.close()?.publish(to, Publish::Replace)
+        self.seal_and_close("expected a private draft", |_| true)?.0.publish(to, Publish::Replace)
     }
 
     pub fn persist_new(self, to: &Path) -> Result<()> {
-        self.close()?.persist_new(to)
+        self.seal_and_close("expected a private draft", |_| true)?.0.publish(to, Publish::PrivateLink)
     }
 }
 
@@ -775,22 +823,9 @@ impl Lock {
         empty: bool,
         accept: impl FnOnce(&fs::Metadata) -> bool,
     ) -> Result<(ClosedLock, fs::Metadata)> {
-        let stamp = {
-            let mut files = live();
-            let stamp = self.file().metadata().map_err(|e| Error::io("inspect lock", self.path(), e))?;
-            if stamp.nlink() != 1 || (empty && stamp.len() != 0) || !accept(&stamp) {
-                // Disarm signal and drop cleanup before even a failing close can release the writer.
-                files.remove(&self.temp.guard.1);
-                drop(files);
-                self.close()?;
-                let message = if empty { "expected an empty private lock" } else { "expected a private lock" };
-                return Err(Error::invalid(message));
-            }
-            let file = files.get_mut(&self.temp.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
-            file.sealed = Some(Box::new(stamp.clone()));
-            stamp
-        };
-        Ok((self.close()?, stamp))
+        let message = if empty { "expected an empty private lock" } else { "expected a private lock" };
+        let (guard, stamp) = self.temp.seal_and_close(message, |m| (!empty || m.len() == 0) && accept(m))?;
+        Ok((ClosedLock { target: self.target, guard }, stamp))
     }
 
     pub fn commit(self) -> Result<()> {
