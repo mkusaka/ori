@@ -54,6 +54,28 @@ impl Checkout {
         })
     }
 
+    // The parent just detached. Accept the new index only if its scheduled
+    // gitlinks survived checkout hooks; retain every other preflight identity.
+    pub(super) fn detached<H: HashKind>(
+        mut self,
+        child: &Context<'_>,
+        target: Id<H>,
+        pins: &[(Vec<u8>, Id<H>)],
+    ) -> Result<Self> {
+        let path = &child.repo.layout.index_file;
+        self.name = b"HEAD".to_vec();
+        self.index = Stamp::get(path)?;
+        self.check(&child.repo, &child.overrides, Some(target))?;
+        let image = crate::stage::Snapshot::<H>::read(path)?;
+        let mut cursor = image.index.cursor();
+        for (path, target) in pins {
+            if !cursor.get(path, 0)?.is_some_and(|entry| entry.mode == 0o160000 && entry.id == *target) {
+                return Err(Error::invalid("recursive submodule pin changed during checkout"));
+            }
+        }
+        Ok(self)
+    }
+
     pub(super) fn check<H: HashKind>(
         &self,
         repo: &Repository,

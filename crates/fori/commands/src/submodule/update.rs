@@ -98,7 +98,7 @@ struct Plan<H: HashKind> {
     nested: Vec<Nested<H>>,
     descendants: Option<recursive::Descendants<H>>,
     warnings: Vec<u8>,
-    parents: Vec<Vec<u8>>,
+    parents: Vec<(Vec<u8>, recursive::Ancestor<H>)>,
 }
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Result<ExitStatus> {
@@ -508,7 +508,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     {
         return Err(Error::unsupported("multiple submodule strategy transitions"));
     }
-    let recursive::Descendants { mut fresh, populated } = plan.descendants.unwrap_or_default();
+    let recursive::Descendants { mut fresh, populated, pins, manifest } = plan.descendants.unwrap_or_default();
     let references = &plan.opts.references;
     initial.check_references(ctx, &plan.opts, &fresh)?;
     if plan.changes.is_empty() && !initial.needed() {
@@ -529,8 +529,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             {
                 recurse_failure(parent)?;
             }
-            for parent in &plan.parents {
-                recurse_failure(parent)?;
+            for (display, _) in &plan.parents {
+                recurse_failure(display)?;
             }
         }
         Ok(())
@@ -546,12 +546,24 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     let top = ctx.cwd.clone();
     let mut result = ExitStatus::Success;
     let mut listing = plan.opts.listing();
+    let mut moved_parent: Option<recursive::Ancestor<H>> = None;
     for (position, change) in changes.into_iter().enumerate() {
         let Move { repo, dir, head, checkout, target, display } = change;
         let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
         child.optional_locks = ctx.optional_locks;
         let verify = |repo: &Repository| {
             parent.check(&ctx.repo)?;
+            // Only the first transition and its leaves belong to this subtree.
+            if position <= leaves {
+                for (_, ancestor) in &plan.parents {
+                    ancestor.check(&ctx.overrides)?;
+                }
+                if let Some(ancestor) = &moved_parent {
+                    ancestor.check(&ctx.overrides)?;
+                } else if leaves != 0 {
+                    recursive::check_manifest(repo, manifest)?;
+                }
+            }
             checkout.check(repo, &ctx.overrides, head)
         };
         verify(&child.repo)?;
@@ -638,6 +650,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 .and_then(|()| child.out.write_all(&display))
                 .and_then(|()| writeln!(child.out, "': checked out '{target}'"))
                 .map_err(output_error)?;
+        }
+        if position == 0 && leaves != 0 {
+            let checkout = checkout.detached(&child, target, &pins)?;
+            moved_parent = Some(recursive::Ancestor { repo: child.repo, checkout, head: target, manifest });
+            continue;
         }
         if !fresh.is_empty() {
             Fresh::<H>::check_checkout(&child, target)?;
@@ -999,12 +1016,17 @@ impl<H: HashKind> Plan<H> {
                 let mut sink = io::sink();
                 let child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, &mut sink);
                 let first = self.changes.is_empty();
+                let checkout = batch::Checkout::capture(&child.repo, resolved.name)?;
+                let manifest = crate::prune_packed::Stamp::get(&child.root()?.join(".gitmodules"))?;
                 let mut pending = Initial::default();
                 if !self.visit(&child, &[], depth + 1, &mut pending)? {
                     recurse_failure(&display)?;
                     return Ok(false);
                 }
                 if pending.needed() {
+                    if !self.changes.is_empty() {
+                        return Err(Error::unsupported("mixed nested submodule initialization"));
+                    }
                     if self.nested.len() >= 32 || super::children::partial(&child.repo) {
                         return Err(Error::unsupported("too many or partial nested submodule parents"));
                     }
@@ -1021,9 +1043,9 @@ impl<H: HashKind> Plan<H> {
                         head: target,
                         initial: pending,
                     });
-                }
-                if first && !self.changes.is_empty() {
-                    self.parents.push(display);
+                } else if first && !self.changes.is_empty() {
+                    let ancestor = recursive::Ancestor { repo: child.repo, checkout, head: target, manifest };
+                    self.parents.push((display, ancestor));
                 }
             }
         }

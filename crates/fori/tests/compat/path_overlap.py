@@ -2296,6 +2296,135 @@ def retained_peers(base, trace, table):
         retained_pool_peer(base, trace, table, seed, 'fetch', change)
 
 
+def ancestor_peer(base, trace, table, seed, moving, case):
+    r = Repo(base/case, FORI, trace, table, seed=seed)
+    root = r.root/'middle'
+    admin = r.dot/'modules/parent'
+    leaf = root/'deep/sub'
+    child = admin/'modules/child'
+    old = r.git('-C middle/deep/sub rev-parse HEAD')
+    pin = r.git('rev-parse :middle')
+    target = r.git('-C middle rev-parse ' + pin.decode() + ':deep/sub')
+    check(old != target and not (leaf/'two').exists(), case)
+    command = 'submodule update --recursive middle'
+
+    def image(path):
+        return (path.stat().st_ino, path.read_bytes()) if path.exists() else None
+
+    def checkout():
+        return (image(child/'index'), image(leaf/'one'), image(leaf/'two'),
+                r.git('-C middle/deep/sub rev-parse HEAD'))
+
+    if case == 'parent-lock':
+        before = checkout(), image(admin/'index'), r.git('-C middle rev-parse HEAD')
+        result = r.overlap(command, 'after-create modules/parent/index.lock',
+                           '-C middle config -f .gitmodules submodule.child.update none', pause_candidate=True,
+                           held=['modules/parent/index.lock'], success=(False, True))
+        check(result == (128, 0) and not r.errors, (case, result, r.errors))
+        check(before == (checkout(), image(admin/'index'), r.git('-C middle rev-parse HEAD')), case)
+        check(r.git('-C middle config -f .gitmodules submodule.child.update') == b'none', case)
+    elif case.startswith('hook-'):
+        # A hook can reassign the gitlink between checkout of the parent and the leaf.
+        hook = admin/'hooks/post-checkout'
+        hook.parent.mkdir(exist_ok=True)
+        action = {'hook-pin': 'git update-index --cacheinfo 160000,' + old.decode() + ',deep/sub',
+                  'hook-config': 'git config submodule.child.update none',
+                  'hook-manifest': 'git config -f .gitmodules submodule.child.update none',
+                  'hook-attach': 'git symbolic-ref HEAD refs/heads/peer',
+                  'hook-unrelated': 'echo kept >local'}[case]
+        r.git('-C middle branch peer ' + pin.decode())
+        hook.write_text('#!/bin/sh\nset -e\n' + action + '\necho done >called\n')
+        hook.chmod(0o755)
+        before = checkout()
+        result = r.run(command, exe=FORI)
+        check((root/'called').read_bytes() == b'done\n' and r.git('-C middle rev-parse HEAD') == pin, case)
+        if case == 'hook-unrelated':
+            check(result.returncode == 0 and (root/'local').read_bytes() == b'kept\n' and checkout()[-1] == target, case)
+        else:
+            check(result.returncode == 128 and checkout() == before, (case, result.returncode, result.stderr))
+            if case == 'hook-pin':
+                check(r.git('-C middle rev-parse :deep/sub') == old, case)
+            elif case == 'hook-attach':
+                check(r.git('-C middle symbolic-ref HEAD') == b'refs/heads/peer', case)
+            else:
+                config = 'config -f .gitmodules' if case == 'hook-manifest' else 'config'
+                check(r.git('-C middle ' + config + ' submodule.child.update') == b'none', case)
+    else:
+        saved = []
+
+        def state():
+            return (checkout(), image(root/'.git'), image(admin/'index'), image(admin/'config'),
+                    image(root/'.gitmodules'), image(admin/'objects/info/alternates'), root.stat().st_ino,
+                    r.git('-C middle rev-parse HEAD'), r.run('-C middle symbolic-ref -q HEAD').stdout)
+
+        def edit():
+            check(r.git('-C middle rev-parse HEAD') == pin, case)
+            if case == 'pin':
+                r.git('-C middle update-index --cacheinfo 160000,' + old.decode() + ',deep/sub')
+            elif case == 'config':
+                r.git('-C middle config submodule.child.update none')
+            elif case == 'manifest':
+                r.git('-C middle config -f .gitmodules submodule.child.update none')
+            elif case == 'attach':
+                r.git('-C middle branch peer HEAD')
+                r.git('-C middle symbolic-ref HEAD refs/heads/peer')
+            elif case == 'pointer':
+                (root/'new').write_bytes((root/'.git').read_bytes())
+                (root/'new').replace(root/'.git')
+            elif case == 'alternate':
+                (admin/'objects/info/alternates').write_bytes((str(r.dot/'objects') + '\n').encode())
+            elif case == 'directory':
+                prior = r.root/'prior'
+                root.rename(prior)
+                root.mkdir()
+                for path in prior.iterdir():
+                    path.rename(root/path.name)
+            elif case == 'unrelated':
+                r.git('-C middle branch peer HEAD')
+            saved.append(state())
+
+        ok = case in ('unrelated', 'unchanged')
+        point = 'after-create modules/child/index.lock'
+        result = r.overlap(command, point, '-C middle rev-parse HEAD', receipt=edit, pause_candidate=True,
+                           held=['modules/parent/modules/child/index.lock'], success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (moving, case, result, r.errors))
+        if ok:
+            check(checkout()[-1] == target and (leaf/'two').is_file(), case)
+            if case == 'unrelated':
+                check(r.git('-C middle rev-parse peer') == pin, case)
+        else:
+            check(saved == [state()] and not (leaf/'two').exists(), (case, 'changed disputed subtree'))
+    check(not list(r.dot.rglob('*.lock')), case)
+    r.git('fsck --strict')
+    r.git('-C middle fsck --strict')
+    r.git('-C middle/deep/sub fsck --strict')
+
+
+def ancestor_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    backend = 'reftable' if table else 'files'
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = backend
+    seed.git('clone -q . ../leaf')
+    seed.git('clone -q . ../middle')
+    seed.git('-C ../middle -c protocol.file.allow=always submodule add -q --name child ' +
+             shlex.quote(str(seed.base/'leaf')) + ' deep/sub')
+    seed.git('-C ../middle commit -qm register')
+    seed.git('-c protocol.file.allow=always submodule add -q --name parent ../middle middle')
+    seed.git('commit -qm register')
+    seed.git('-c protocol.file.allow=always submodule update --init --recursive -q')
+    for path in ('middle', 'middle/deep/sub'):
+        check(seed.git('-C ' + path + ' rev-parse --show-ref-format') == backend.encode(), path)
+    seed.git('-C middle switch -q --detach')
+    seed.git('-C middle/deep/sub switch -q --detach HEAD^')
+    for moving in (False, True):
+        if moving:
+            seed.git('-C middle commit -qam older')
+            for case in ('parent-lock', 'hook-pin', 'hook-config', 'hook-manifest', 'hook-attach', 'hook-unrelated'):
+                ancestor_peer(base/'hooks', trace, table, seed, moving, case)
+        for case in ('pin', 'config', 'manifest', 'attach', 'pointer', 'alternate', 'directory', 'unrelated', 'unchanged'):
+            ancestor_peer(base/str(moving), trace, table, seed, moving, case)
+
+
 def populated_peer(base, trace, table, seed, mode, case):
     r = Repo(base/(mode + '-' + case), FORI, trace, table, seed=seed)
     root = r.root/'sub'
@@ -4394,6 +4523,7 @@ def main():
                 attached_peers(base/('attached-' + backend), trace, backend == 'reftable')
                 initial_peers(base/('initial-' + backend), trace, backend == 'reftable')
                 retained_peers(base/('retained-' + backend), trace, backend == 'reftable')
+                ancestor_peers(base/('ancestors-' + backend), trace, backend == 'reftable')
                 populated_peers(base/('populated-' + backend), trace, backend == 'reftable')
                 local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)

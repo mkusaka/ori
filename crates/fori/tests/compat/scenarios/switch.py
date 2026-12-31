@@ -8146,6 +8146,33 @@ def module_recursive_hook(r):
     assert (r.base / 'outer/middle/note').read_bytes() == b'ok\n'
 
 
+def module_recursive_ancestors(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    for parent, source, path in (('layer', 'repo', 'deep/middle'), ('outer', 'layer', 'first')):
+        r.setup('init', '-q', '../' + parent)
+        args = ('-C', '../' + parent)
+        r.setup(*args, *permit, 'submodule', 'add', '--name', 'nested', '../' + source, path)
+        r.setup(*args, 'commit', '-qm', 'parent')
+    outer = ('-C', '../outer')
+    r.setup(*outer, *permit, 'submodule', 'add', '../child', 'sibling')
+    r.setup(*outer, 'commit', '-qm', 'sibling')
+    r.setup(*outer, *permit, 'submodule', 'update', '--init', '--recursive')
+    leaf = 'first/deep/middle/sub'
+    pin = r.setup('rev-parse', ':sub')
+    for path in (leaf, 'sibling'):
+        r.setup(*outer, '-C', path, 'checkout', '-q', 'HEAD^')
+    # A finished subtree no longer controls the independent top-level sibling.
+    hook = r.write('../outer/.git/modules/nested/modules/nested/modules/sub/hooks/post-checkout',
+                   b'#!/bin/sh\necho "# finished" >>../.gitmodules\n')
+    hook.chmod(0o755)
+    yield step(*outer, 'submodule', 'update', '--recursive')
+    assert (r.base/'outer/first/deep/middle/.gitmodules').read_bytes().endswith(b'# finished\n')
+    for path in (leaf, 'sibling'):
+        assert r.setup(*outer, '-C', path, 'rev-parse', 'HEAD') == pin
+        r.setup(*outer, '-C', path, 'fsck', '--strict')
+
+
 def module_recursive_prefix_obstruction(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -8670,17 +8697,28 @@ def module_update_modes(r):
 
 
 def module_update_values(r):
+    import resource
     registered_child(r)
     r.setup('clone', '-q', '../repo', '../copy')
     pool = r.base / 'child'
-    yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update',
-               '-i', '-q', '-v', '--ref-storage-format=bad', '--ref-format', 'files',
-               '--jobs=bad', '-j1k', '--depth=bad', '--depth', '0',
-               '--reference', 'missing', '--reference=' + str(pool), '--', 'sub')
+    # Budget two descriptors per parallel clone slot. Always exercise the scaled
+    # job count on a real checkout that needs no parallel clones.
+    limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    jobs = '-j1k' if limit == resource.RLIM_INFINITY or limit >= 2048 else '-j0x2'
+    update = ('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update',
+              '-i', '-q', '-v', '--ref-storage-format=bad', '--ref-format', 'files', '--jobs=bad')
+    values = ('--depth=bad', '--depth', '0', '--reference', 'missing', '--reference=' + str(pool), '--', 'sub')
+    yield step(*update, jobs, *values)
     child = ('-C', '../copy/sub')
     assert r.setup(*child, 'rev-parse', '--show-ref-format') == b'files\n'
     assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
     alternate = r.base / 'copy/.git/modules/sub/objects/info/alternates'
+    assert alternate.read_text().splitlines() == [str(pool / '.git/objects')]
+    r.setup(*child, 'checkout', '-q', 'HEAD^')
+    assert r.setup(*child, 'rev-parse', 'HEAD') != r.setup('rev-parse', ':sub')
+    yield step(*update, '-j1k', *values)
+    assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+    assert (r.base/'copy/sub/a').read_bytes() == b'two'
     assert alternate.read_text().splitlines() == [str(pool / '.git/objects')]
 
 
@@ -9383,6 +9421,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.sibling-shallow': module_sibling_shallow,
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
+         'submodule.recursive-ancestors': module_recursive_ancestors,
          'submodule.recursive-prefix-obstruction': module_recursive_prefix_obstruction,
          'submodule.recursive-hook': module_recursive_hook,
          'submodule.missing-reference': module_missing_reference,

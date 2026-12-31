@@ -1,12 +1,39 @@
 //! Inspect incoming gitlinks before a parent checkout. New registrations
 //! require --init and a fully preflighted set of fresh destinations.
 use super::{Context, Error, Fresh, HashKind, Id, Request, Result, Selection, foreach, mapping, revision, switch};
-use crate::{stage, submodule::children};
+use crate::{prune_packed::Stamp, stage, submodule::children};
+use fori_repo::Repository;
+use std::ffi::OsString;
+
+// A leaf's pin belongs to its immediate parent, not the outer repository.
+pub(super) struct Ancestor<H: HashKind> {
+    pub(super) repo: Repository,
+    pub(super) checkout: super::batch::Checkout,
+    pub(super) head: Id<H>,
+    pub(super) manifest: Option<Stamp>,
+}
+
+impl<H: HashKind> Ancestor<H> {
+    pub(super) fn check(&self, overrides: &[OsString]) -> Result<()> {
+        self.checkout.check(&self.repo, overrides, Some(self.head))?;
+        check_manifest(&self.repo, self.manifest)
+    }
+}
+
+pub(super) fn check_manifest(repo: &Repository, expected: Option<Stamp>) -> Result<()> {
+    let root = repo.layout.worktree.as_ref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+    if Stamp::get(&root.join(".gitmodules"))? != expected {
+        return Err(Error::invalid("recursive submodule mapping changed"));
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 pub(super) struct Descendants<H: HashKind> {
     pub(super) fresh: Vec<Fresh<H>>,
     pub(super) populated: Vec<super::Move<H>>,
+    pub(super) pins: Vec<(Vec<u8>, Id<H>)>,
+    pub(super) manifest: Option<Stamp>,
 }
 
 pub(super) fn plan<H: HashKind>(
@@ -40,6 +67,7 @@ pub(super) fn plan<H: HashKind>(
         }
         Ok(())
     })?;
+    let manifest = Stamp::get(&ctx.root()?.join(".gitmodules"))?;
     let cfg = children::tree_manifest(&objects, new)?;
     let modules = mapping::by_path(&cfg)?;
     let selection = Selection::new(ctx, &[])?;
@@ -52,6 +80,7 @@ pub(super) fn plan<H: HashKind>(
     })?;
     let mut requests = Vec::new();
     let mut populated = Vec::new();
+    let mut pins = Vec::new();
     // The incoming tree is not authoritative for existing gitfiles.
     let mut current = children::WorktreeNames::default();
     for (path, target) in &links {
@@ -115,6 +144,7 @@ pub(super) fn plan<H: HashKind>(
         let head = resolved.id.ok_or_else(|| Error::unsupported("unborn submodule leaf"))?;
         if head != *target {
             // Batch preparation records local obstructions without aborting later siblings.
+            pins.push((path.clone(), *target));
             populated.push(super::Move {
                 checkout: super::batch::Checkout::capture(&leaf.repo, resolved.name)?,
                 repo: leaf.repo,
@@ -137,5 +167,5 @@ pub(super) fn plan<H: HashKind>(
     if changed && fresh.iter().any(Fresh::retained) {
         return Err(Error::unsupported("changing retained nested layout"));
     }
-    Ok(Some(Descendants { fresh, populated }))
+    Ok(Some(Descendants { fresh, populated, pins, manifest }))
 }
