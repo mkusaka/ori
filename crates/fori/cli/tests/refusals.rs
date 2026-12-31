@@ -3,6 +3,50 @@
 use std::{fs, io, process::Command};
 
 #[test]
+fn removal_rechecks_later_targets_after_clean_filters() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("fori-rm-preflight-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fori"))
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+    };
+    for name in ["a", "middle", "z"] {
+        fs::write(root.join(name), b"base\n")?;
+    }
+    for args in [&["init", "-q"][..], &["add", "."], &["commit", "-qm", "base"]] {
+        let result = run(args)?;
+        assert!(result.status.success(), "{:?}", result.stderr);
+    }
+    fs::write(root.join(".gitattributes"), b"z filter=sample\n")?;
+    let index = fs::read(root.join(".git/index"))?;
+    for missing in [false, true] {
+        if missing {
+            fs::remove_file(root.join("middle"))?;
+        }
+        let result =
+            run(&["-c", "filter.sample.clean=echo peer >new && mv new middle && cat", "rm", "a", "middle", "z"])?;
+        assert_eq!(result.status.code(), Some(128));
+        assert_eq!(result.stderr, b"fatal: file changed before removal\n");
+        assert_eq!(fs::read(root.join("middle"))?, b"peer\n");
+        for name in ["a", "z"] {
+            assert_eq!(fs::read(root.join(name))?, b"base\n");
+        }
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert!(!root.join(".git/index.lock").exists());
+    }
+    assert!(run(&["rm", "--cached", "middle"])?.status.success());
+    assert_eq!(fs::read(root.join("middle"))?, b"peer\n");
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn browser_path_does_not_feed_operands_to_shell_builtins() -> io::Result<()> {
     let root = std::env::temp_dir().join(format!("fori-browser-path-{}", std::process::id()));
     fs::create_dir(&root)?;

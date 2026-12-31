@@ -1,5 +1,7 @@
 //! Plan removals against one index image. Write the replacement before
 //! unlinking anything, and only publish it after the worktree phase.
+mod batch;
+
 use crate::{Context, ExitStatus, add, output_error, revision, stage::Snapshot, working};
 use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_repo::{PathMatch, Pathspec};
@@ -424,7 +426,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
         updates.push(entry.path, working::Action::Remove);
         let start = names.len();
         names.extend_from_slice(entry.path);
-        plan.push((start..names.len(), actual));
+        plan.push(batch::Target { name: start..names.len(), actual });
     }
     drop(cleaner);
     if !both.is_empty() || !cached.is_empty() || !local.is_empty() {
@@ -471,6 +473,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
             removal.publish(ctx, &objects, checked)?;
             return Ok(ExitStatus::Success);
         }
+        let mut partial = None;
         checked.publish_after(ctx, || {
             // A concurrent deinit can disconnect the checkout while we hold its index lock.
             if linked && fori_repo::Repository::resolve_child_git_dir(&root)?.as_ref() != Some(&ctx.repo.layout.git_dir)
@@ -478,31 +481,13 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
                 return Err(Error::invalid("worktree disconnected during cached removal"));
             }
             if !opts.cached {
-                // Git builtin/rm.c:403: a missing file is a successful removal.
-                // After the first success we must publish even if a later unlink fails.
-                for (i, (range, actual)) in plan.into_iter().enumerate() {
-                    if let Some(file) = actual {
-                        let name = names.get(range).ok_or_else(|| Error::corrupt("removal path"))?;
-                        let removed = crate::work_path::remove(&root, name, file, keep);
-                        if i == 0
-                            && let Err(err) = removed
-                        {
-                            if let fori_core::Reason::Io { action: "remove", source, .. } = err.reason() {
-                                let message = source.to_string();
-                                let reason =
-                                    message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
-                                return Err(Error::invalid(format!(
-                                    "git rm: '{}': {reason}",
-                                    String::from_utf8_lossy(name)
-                                )));
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
+                partial = batch::remove(&root, &names, &mut plan, keep)?;
             }
             Ok(())
         })?;
+        if let Some(err) = partial {
+            return Err(err);
+        }
     }
     Ok(ExitStatus::Success)
 }
