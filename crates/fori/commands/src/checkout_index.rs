@@ -892,13 +892,6 @@ impl<H: HashKind> Prepared<H> {
                 if reset.is_some() && !matches!(entry, Some(Ok(Some(_)))) {
                     continue;
                 }
-                if unchanged
-                    && let Some(data) =
-                        filtered.as_ref().and_then(|batch| batch.get(i)).or_else(|| outputs.as_ref()?.get(i)?.get())
-                {
-                    discard_filtered(work, path, stat, data);
-                    continue;
-                }
                 let (keep, restore) = match (entry, &merge) {
                     (Some(Ok(Some(e))), Some(proof)) => {
                         let restore = proof.get(i) == Some(&true);
@@ -916,6 +909,15 @@ impl<H: HashKind> Prepared<H> {
                     (Some(Err(_)), _) => (true, None),
                     _ => (false, None),
                 };
+                if unchanged
+                    && let Some(data) = filtered.as_ref().and_then(|batch| batch.get(i)).or_else(|| {
+                        // Streamed reset outputs follow the same missing-file policy as plain blobs.
+                        if keep { None } else { outputs.as_ref()?.get(i)?.get() }
+                    })
+                {
+                    discard_filtered(work, path, stat, data);
+                    continue;
+                }
                 discard(
                     work,
                     store.as_ref().filter(|_| unchanged && !external && !keep),

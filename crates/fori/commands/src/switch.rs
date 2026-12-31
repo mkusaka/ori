@@ -1983,6 +1983,7 @@ fn install_checked<H: HashKind>(
     let mut already_present = Vec::new();
     let mut dirty_outside = Vec::new();
     let mut retained_gitlinks = Vec::new();
+    let mut covered = Vec::new();
     let mut manual_skip = Vec::new();
     let mut displaced = Vec::new();
     let mut obstructions = Vec::new();
@@ -2524,6 +2525,7 @@ fn install_checked<H: HashKind>(
                     }
                     return Err(Error::unsupported("checkout into populated submodule"));
                 } else if next.is_none() {
+                    covered.push(state.path);
                     eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
                     Disk::Missing
                 } else {
@@ -2667,6 +2669,7 @@ fn install_checked<H: HashKind>(
     let mut directory_aliases = std::collections::BTreeMap::new();
     for (slot, parent, leaf) in blocked {
         let mut original = None;
+        let start = covered.len();
         // A directory may be opened through the target's spelling. Only
         // accept aliases of clean leaves actually scheduled for deletion.
         if leaf
@@ -2680,6 +2683,7 @@ fn install_checked<H: HashKind>(
                     return false;
                 }
                 let Some(prefix) = old.as_bytes().get(..parent.as_bytes().len()) else { return false };
+                covered.push(old);
                 *original.get_or_insert(prefix) == prefix
             })?
         {
@@ -2691,6 +2695,7 @@ fn install_checked<H: HashKind>(
                 Disk::VacatedDirectory;
             continue;
         }
+        covered.truncate(start);
         // A parent replaced by another file is also vacated before
         // checkout. Its new contents participate in ordered D/F collisions.
         if !directories.contains(parent.as_bytes())
@@ -2698,6 +2703,9 @@ fn install_checked<H: HashKind>(
             && (!leaf || deleted)
             && work.same_file(alias, parent)?
         {
+            if deleted {
+                covered.push(alias);
+            }
             if leaf {
                 // Only remove the old name. A second unlink could delete a
                 // replacement created between the two removals.
@@ -2912,7 +2920,14 @@ fn install_checked<H: HashKind>(
     let local = standalone
         && !plan.removals.is_empty()
         && (unpack || discard || !exclusions.is_empty() || !directory_aliases.is_empty());
-    let cleanup = prepared.checkout_cleanup(base, &plan, retain_restored, preimages.as_deref(), local || unpack);
+    // A populated gitlink can remain, and a folded rename covers the old name with the new output.
+    let guarded = local || standalone && discard && plan.removals.is_empty();
+    let check_outputs = guarded.then(|| {
+        covered.sort_unstable();
+        prepared.remember_outputs();
+        crate::restore::output_check(&plan, &covered, false)
+    });
+    let cleanup = prepared.checkout_cleanup(base, &plan, retain_restored, preimages.as_deref(), guarded || unpack);
     let check_index = unpack.then(|| checkout_index::index_guard(base));
     let after_unpack = || -> Result<()> {
         if let Some(check) = &check_index {
@@ -2984,6 +2999,9 @@ fn install_checked<H: HashKind>(
                     }
                     written = checkout_index::materialize(ctx, objects, prepared, &work, &retained)?;
                     after_unpack()?;
+                    if let Some(check) = check_outputs {
+                        check(&work, &written)?;
+                    }
                     Ok(retained
                         .files
                         .iter()
@@ -3094,7 +3112,7 @@ fn install_checked<H: HashKind>(
                 checked.prime(ctx, &target.cache)?;
             }
             after_unpack()?;
-            checked.publish(ctx)
+            checked.publish_after(ctx, || check_outputs.map_or(Ok(()), |check| check(&work, &stats)))
         })()
         .inspect_err(|_| cleanup(ctx, &work, &stats, None))
     });

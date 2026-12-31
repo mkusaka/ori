@@ -5587,6 +5587,43 @@ def blocked_groups(r, command, case, advice):
         assert os.path.samestat(identity, path.stat()) and path.read_bytes() == data
 
 
+def discard_outputs(r, command, kind):
+    for name in ('one', 'two', 'extra'):
+        r.write(name, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    if kind == 'module':
+        oid = r.setup('rev-parse', 'HEAD').strip().decode()
+        r.setup('update-index', '--add', '--cacheinfo', '160000', oid, 'module')
+        r.setup('commit', '-qm', 'module')
+    r.setup('switch', '-qc', 'target')
+    r.setup('rm', '-q', 'extra')
+    if kind == 'module':
+        r.setup('update-index', '--force-remove', 'module')
+    for name in ('one', 'two'):
+        r.write(name, name.encode() + b'\n')
+    r.setup('commit', '-qam', 'target')
+    r.setup('switch', '-q', 'main')
+    if kind == 'module':
+        r.write('module/local', b'kept\n')
+    else:
+        r.write('.git/info/attributes', b'one filter=view\ntwo filter=view\n')
+        r.setup('config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z')
+    with ExitStack() as held:
+        for name in ('one', 'two', 'extra'):
+            held.enter_context(r.write(name, b'unsaved edit\n').open('rb'))
+        yield step(*command.split(), 'target')
+    assert not (r.root/'extra').exists() and not list((r.root/'.git').glob('.fori-stage-*'))
+    for name in ('one', 'two'):
+        expected = name if kind == 'module' else name.upper()
+        assert (r.root/name).read_bytes() == expected.encode() + b'\n'
+    if kind == 'module':
+        assert (r.root/'module/local').read_bytes() == b'kept\n'
+    else:
+        assert (r.root/'.git/calls').read_bytes() == b'one\ntwo\n'
+    yield step('ls-files', '--stage', '-z')
+
+
 def forced_aliases(r, command):
     seed(r)
     r.setup('switch', '-qc', 'target')
@@ -11175,6 +11212,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.push': stash_push, 'stash.create': stash_create, 'stash.autostash': stash_autostash,
          'switch.removed-child': switch_removed_child,
          'switch.ignored-aliases': lambda r: forced_aliases(r, ('switch',)),
+         **{f'{command.split()[0]}.discard-outputs-{kind}': partial(discard_outputs, command=command, kind=kind)
+            for command in ('switch -f', 'checkout -f', 'reset --hard', 'read-tree --reset -u')
+            for kind in ('module', 'filter')},
          **{f'switch.discard-old-{case}-{int(preserve)}': pin_replaced(
              lambda r, case=case, preserve=preserve: discard_untracked(r, case, preserve))
             for case in ('file', 'ignored', 'link', 'directory', 'incoming', 'parent', 'directory-blocker')

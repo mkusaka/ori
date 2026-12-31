@@ -4460,6 +4460,9 @@ def reset_inputs(base, trace, kind):
     table = kind in ('delete', 'links', 'sparse')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = 'reset --hard HEAD^' if kind == 'delete' else 'reset --hard HEAD'
+    if kind == 'filtered-missing':
+        (seed.dot/'info/attributes').write_bytes(b'one filter=view\ntwo filter=view\n')
+        seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z'])
     if kind in ('blocker', 'sparse'):
         for name in ('nested/deep', 'outside'):
             d = seed.root/name
@@ -4480,7 +4483,7 @@ def reset_inputs(base, trace, kind):
         one, two = r.root/'one', r.root/'two'
         two.write_bytes(b'private two\n')
         paths = [two]
-        if kind == 'missing':
+        if kind in ('missing', 'filtered-missing'):
             one.unlink()
         elif kind == 'links':
             one.unlink()
@@ -4510,9 +4513,10 @@ def reset_inputs(base, trace, kind):
         return r, paths
 
     def verify(r):
-        check((r.root/'one').read_bytes() == b'one\n', kind)
+        filtered = kind == 'filtered-missing'
+        check((r.root/'one').read_bytes() == (b'ONE\n' if filtered else b'one\n'), kind)
         two = r.root/'two'
-        check(not two.exists() if kind == 'delete' else two.read_bytes() == b'two\n', kind)
+        check(not two.exists() if kind == 'delete' else two.read_bytes() == (b'TWO\n' if filtered else b'two\n'), kind)
         if kind == 'blocker':
             check((r.root/'nested/deep/file').read_bytes() == b'tracked\n', kind)
             check((r.root/'outside/file').read_bytes() == b'tracked\n' and not (r.root/'outside/deep').exists(), kind)
@@ -4571,9 +4575,12 @@ def transition_faults(trace, cmd, kind, prepare, verify, output=None):
             check((root/'empty').is_dir(), site)
         if cmd.startswith('read-tree -mu '):
             check(not (r.root/'z').exists(), site)
-        if kind == 'missing' and site[2] == '.git/index':
+        if kind in ('missing', 'filtered-missing') and site[2] == '.git/index':
             # Keep a completed restore if no original input existed to put back.
-            check((r.root/'one').read_bytes() == b'one\n', site)
+            if kind == 'filtered-missing':
+                check((r.root/'one').read_bytes() == b'ONE\n' and (r.dot/'calls').read_bytes() == b'one\ntwo\n', site)
+            else:
+                check((r.root/'one').read_bytes() == b'one\n', site)
         check(not list(r.dot.glob('.fori-stage-*')), (kind, site))
         writers.check_locks(r)
         r.git('fsck --strict')
@@ -4698,6 +4705,144 @@ def creation_guards(base, trace, table):
         writers.check_locks(r)
     r.git('fsck --strict')
     print('ambiguous creation guards', table, 'PASS')
+
+
+def discard_output_peers(base, trace, table):
+    commands = {'reset': 'reset --hard target', 'switch': 'switch -f target',
+                'checkout': 'checkout -f target', 'discard': 'switch --discard-changes target',
+                'read': 'read-tree --reset -u target'}
+    for sparse in (False, True):
+        seed = Repo(base/str(sparse)/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        if sparse:
+            (seed.root/'out').mkdir()
+            (seed.root/'out/file').write_bytes(b'outside\n')
+            seed.git('add out')
+            seed.git('commit -qm outside')
+            seed.git('sparse-checkout set --sparse-index in')
+        seed.git('switch -qc target')
+        for name in ('one', 'two'):
+            (seed.root/name).write_bytes(b'new ' + name.encode() + b'\n')
+        seed.git('commit -qam target')
+        target = seed.oid()
+        seed.git('switch -q main')
+        (seed.root/'extra').write_bytes(b'staged\n')
+        seed.git('add extra')
+        if sparse:
+            seed.git('commit -qm extra')
+            check(b'out/' in seed.git('ls-files --sparse').splitlines(), 'expected collapsed input')
+        seed.git('fsck --strict')
+        names = ('one', 'two', 'extra')
+        for name in names:
+            (seed.root/name).write_bytes(b'pending ' + name.encode() + b'\n')
+        (seed.dot/'info/attributes').write_bytes(b'one filter=view\ntwo filter=view\n')
+        seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z'])
+        seed.git('update-ref ORIG_HEAD HEAD')
+        for hook in ('post-index-change', 'post-checkout'):
+            path = seed.dot/'hooks'/hook
+            path.write_text(f'#!/bin/sh\necho {hook} >>.git/hit-hook\n')
+            path.chmod(0o755)
+        before = (seed.dot/'index').read_bytes()
+
+        def history(r):
+            return (r.oid(), r.oid('ORIG_HEAD'), r.git('symbolic-ref HEAD'),
+                    r.git('reflog --format=%H:%gs HEAD'), r.git('for-each-ref --format=%(refname):%(objectname)'))
+
+        prior = history(seed)
+
+        def prepare(key):
+            r = Repo(base/str(sparse)/key, FORI, trace, table, seed=seed)
+            return r, {name: (r.root/name).stat() for name in names}
+
+        def unchanged(r, old, disputed=None, attempted=False):
+            check((r.dot/'index').read_bytes() == before and history(r) == prior, r.root)
+            # Index publication notifies after a commit attempt, even on rename failure.
+            hook = r.dot/'hit-hook'
+            check(hook.read_bytes() == b'post-index-change\n' if attempted else not hook.exists(), r.root)
+            check((r.dot/'calls').read_bytes() == b'one\ntwo\n', r.root)
+            for name in names:
+                if name != disputed:
+                    path = r.root/name
+                    check(os.path.samestat(old[name], path.stat()), path)
+                    check(path.read_bytes() == (seed.root/name).read_bytes(), path)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+
+        def installed(r, kind):
+            check(r.oid() == (prior[0] if kind == 'read' else target), kind)
+            check(r.git('symbolic-ref --short HEAD') == (b'main' if kind in ('read', 'reset') else b'target'), kind)
+            check((r.root/'one').read_bytes() == b'NEW ONE\n' and (r.root/'two').read_bytes() == b'NEW TWO\n', kind)
+            check(not (r.root/'extra').exists() and not list(r.dot.glob('.fori-stage-*')), kind)
+            check((r.dot/'calls').read_bytes() == b'one\ntwo\n', kind)
+            if sparse:
+                check(b'out/' in r.git('ls-files --sparse').splitlines(), kind)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+
+        for kind, cmd in commands.items():
+            if sparse and kind not in ('reset', 'switch'):
+                continue
+            for case in ('edit', 'held', 'recreate', 'link', 'control'):
+                r, old = prepare(f'{kind}-{case}')
+                one, two, extra = (r.root/name for name in names)
+                peer = r.root/'peer'
+                with one.open('r+b', buffering=0) as editor:
+                    def edit():
+                        check(one.read_bytes() == b'NEW ONE\n' and not two.exists() and not extra.exists(), cmd)
+                        if case == 'held':
+                            editor.write(b'edited through descriptor\n')
+                        elif case == 'recreate':
+                            extra.write_bytes(b'peer creation\n')
+                        elif case == 'edit':
+                            one.write_bytes(b'peer edit\n')
+                        elif case == 'link':
+                            os.link(one, peer)
+                        else:
+                            peer.write_bytes(b'unrelated\n')
+
+                    ok = case == 'control'
+                    status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True, held=['index.lock'],
+                                       receipt=edit, success=(ok, True))
+                check(status == (0 if ok else 128, 0) and not r.errors, (cmd, case, status, r.errors, r.gated_stderr))
+                if ok:
+                    installed(r, kind)
+                    check(peer.read_bytes() == b'unrelated\n', cmd)
+                else:
+                    message = b'verify saved checkout input' if case == 'held' else b'changed before checkout publication'
+                    check(message in r.gated_stderr and b'Switched to' not in r.gated_stderr, r.gated_stderr)
+                    disputed = 'extra' if case == 'recreate' else 'one'
+                    unchanged(r, old, disputed)
+                    saved, = r.dot.glob('.fori-stage-*/*')
+                    check(os.fsencode(saved) in r.gated_stderr and os.path.samestat(old[disputed], saved.stat()), cmd)
+                    expected = b'edited through descriptor\n' if case == 'held' else (seed.root/disputed).read_bytes()
+                    check(saved.read_bytes() == expected, cmd)
+                    if case == 'recreate':
+                        check(extra.read_bytes() == b'peer creation\n', cmd)
+                    elif case == 'edit':
+                        check(one.read_bytes() == b'peer edit\n', cmd)
+                    elif case == 'link':
+                        check(peer.samefile(one) and one.read_bytes() == b'NEW ONE\n', cmd)
+                print('discard output peer', table, sparse, kind, case, 'PASS')
+
+            if kind not in ('reset', 'switch', 'read'):
+                continue
+            writer = 'reset-hard' if kind == 'reset' else 'switch'
+            control, _ = prepare(kind + '-reference')
+            args = argv(FORI, cmd)
+            p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, writer)
+            check(not p.returncode, p)
+            installed(control, kind)
+            for op, leaf in (('write', '.git/index.lock'), ('rename', '.git/index')):
+                site = next(s for s in sites if s[0] == op and s[2] == leaf)
+                r, old = prepare(f'{kind}-{op}')
+                full = op == 'write'
+                failure = (*site, errno.ENOSPC if full else errno.EIO)
+                p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', failure, writer, full=full)
+                check(p.returncode == 128 and not list(r.dot.glob('.fori-stage-*')), (site, p))
+                unchanged(r, old, attempted=op == 'rename')
+                (r.dot/'calls').unlink()
+                r.run(cmd, exe=FORI).check_returncode()
+                installed(r, kind)
+                print('discard output retry', table, sparse, kind, op, 'PASS')
 
 
 def forced_transition(base, trace, cmd, kind):
@@ -4970,6 +5115,7 @@ if __name__ == '__main__':
             filtered_index_inputs(root/f'filtered-index-{table}', trace, table)
             index_rule_peers(root/f'index-rules-{table}', trace, table)
             partial_checkout_inputs(root/f'partial-checkout-{table}', trace, table)
+            discard_output_peers(root/f'discard-outputs-{table}', trace, table)
             path_output_peers(root/f'output-peers-{table}', trace, table)
             structural_resolution_inputs(root/f'structural-resolution-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)
@@ -5017,6 +5163,7 @@ if __name__ == '__main__':
         path_inputs(root/'paths-hard', trace, 'hard')
         for kind in ('delete', 'missing', 'links', 'blocker', 'sparse', 'conflict', 'fifo'):
             reset_inputs(root/f'hard-{kind}', trace, kind)
+        reset_inputs(root/'hard-filtered-missing', trace, 'filtered-missing')
         print('Hard reset recovered local inputs before index publication and preserved disputed edits')
         for cmd, kind in (('switch -f target', 'parent'), ('checkout -f target', 'tree'),
                           ('switch --discard-changes target', 'ignored'), ('switch -f target', 'sparse'),

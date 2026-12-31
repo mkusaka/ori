@@ -121,6 +121,19 @@ rerun filters. If an output cannot be verified, inspect the reported paths
 and saved originals before retrying. The checkout path count follows index
 publication, so a rolled-back replacement is not reported as an update.
 
+### Interrupted branch changes and hard resets
+
+Before publishing a standalone forced checkout, discard switch or hard reset,
+fori checks installed files, planned deletions and saved originals. The same
+checks apply to read-tree updates that save displaced files. If another writer
+changes a file, fori stops rather than moving the branch or reporting success.
+Inspect any saved input named in the error before retrying. A hard reset can
+leave a previously missing file restored when it matches the old index entry.
+
+For small filtered batches (at most 128 files and 8 MiB of retained output),
+recovery compares the actual filter response without running the helper again.
+These checks do not make worktree changes atomic with index or ref updates.
+
 ### Optional path lists
 
 `checkout` and `restore` resolve tree sources before opening a path list.
