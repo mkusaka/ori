@@ -1,4 +1,5 @@
 //! Follow discovery slots through the permutation used for serialization.
+use super::graph_admission::{admit, admitted, parent};
 use super::parents::{self, HIGH, NONE, slot, sorted, translate};
 use vstd::prelude::*;
 
@@ -249,13 +250,90 @@ fn append(words: &mut Vec<[u8; 4]>, suffix: &[[u8; 4]])
     assert(suffix@.take(i as int) =~= suffix@);
 }
 
-fn round_trip(start: usize, n: usize, order: &[usize], edges: &[u32], cursor: usize,
-    suffix: &[[u8; 4]]) -> (r: (usize,Vec<u32>,Vec<[u8; 4]>))
-    requires permutation(order@,n as nat), start+n <= 0x7000_0000,
+// Self means the same discovery row, not the same numeric position
+// before and after sorting. Base parents cannot become local children.
+spec fn clean(start: usize, child: usize, src: Seq<u32>) -> bool {
+    forall|j: int| 0 <= j < src.len() ==> #[trigger] src[j] != start+child
+}
+
+proof fn endpoint(start: usize, order: Seq<usize>, k: int, src: u32, pos: u32)
+    requires permutation(order,order.len()), start+order.len() <= NONE,
+        0 <= k < order.len(), same(start,order,src,pos),
+    ensures parents::legal(pos as int,start as int,k,start+order.len()) == (src != start+order[k]),
+{
+    if pos >= start && pos-start != k {
+        assert(order[pos-start] != order[k]);
+    }
+}
+
+// Relate the reader's independently masked byte expression to the
+// translated vector. The first parent is never part of the EDGE slice.
+proof fn payload(p: Seq<u32>, words: Seq<[u8; 4]>, j: int)
+    requires 0 <= j < words.len() == extra(p.len() as int), emitted(p,words,j),
+        p[j+1] < NONE,
+    ensures parent(words[j]) == p[j+1],
+{
+    let w = words[j];
+    assert(value(w) % 0x8000_0000 == p[j+1]);
+    assert(parent(w) == value(w) % 0x8000_0000);
+}
+
+spec fn fields(p: Seq<u32>, r: (u32,u32), words: Seq<[u8; 4]>) -> bool {
+    &&& r.0 == if p.len() == 0 { 0x7000_0000int } else { p[0] as int }
+    &&& if p.len() < 2 { r.1 == NONE } else if p.len() == 2 { r.1 == p[1] } else { r.1 >= HIGH }
+    &&& words.len() == extra(p.len() as int)
+    &&& forall|j: int| 0 <= j < words.len() ==> #[trigger] emitted(p,words,j)
+}
+
+proof fn acceptance(start: usize, order: Seq<usize>, k: int, src: Seq<u32>, p: Seq<u32>,
+    r: (u32,u32), words: Seq<[u8; 4]>)
+    requires permutation(order,order.len()), start+order.len() <= NONE, 0 <= k < order.len(),
+        src.len() == p.len(), fields(p,r,words),
+        forall|j: int| 0 <= j < src.len() ==> #[trigger] same(start,order,src[j],p[j]),
+    ensures admitted(r,words,start as int,k,start+order.len()) == clean(start,order[k],src),
+{
+    let end = start+order.len();
+    if src.len() > 0 {
+        assert(same(start,order,src[0],p[0]));
+        endpoint(start,order,k,src[0],p[0]);
+    }
+    if src.len() == 2 {
+        assert(same(start,order,src[1],p[1]));
+        endpoint(start,order,k,src[1],p[1]);
+    }
+    assert(parents::shape(r.0,r.1));
+    if clean(start,order[k],src) {
+        assert(super::graph_admission::direct(r.0,start as int,k,end));
+        assert(super::graph_admission::direct(r.1,start as int,k,end));
+        assert forall|j: int| 0 <= j < words.len() implies
+            parents::legal(parent(#[trigger] words[j]),start as int,k,end) by {
+            endpoint(start,order,k,src[j+1],p[j+1]);
+            payload(p,words,j);
+        }
+    } else {
+        let j = choose|j: int| 0 <= j < src.len() && src[j] == start+order[k];
+        if j > 0 && src.len() > 2 {
+            assert(same(start,order,src[j],p[j]));
+            endpoint(start,order,k,src[j],p[j]);
+            payload(p,words,j-1);
+            assert(!parents::legal(parent(words[j-1]),start as int,k,end));
+        } else if j == 0 {
+            assert(!super::graph_admission::direct(r.0,start as int,k,end));
+        } else {
+            assert(!super::graph_admission::direct(r.1,start as int,k,end));
+        }
+        assert(!admitted(r,words,start as int,k,end));
+    }
+}
+
+fn round_trip(start: usize, n: usize, order: &[usize], k: usize, edges: &[u32], cursor: usize,
+    suffix: &[[u8; 4]]) -> (r: (usize,Vec<u32>,Vec<[u8; 4]>,bool))
+    requires permutation(order@,n as nat), k < n, start+n <= 0x7000_0000,
         forall|i: int| 0 <= i < edges@.len() ==> #[trigger] edges@[i] < start+n,
         cursor+extra(edges@.len() as int)+suffix@.len() < 0x8000_0000,
         4*(cursor+extra(edges@.len() as int)+suffix@.len()) <= usize::MAX,
     ensures r.0 == cursor+extra(edges@.len() as int), r.1@.len() == edges@.len(),
+        r.3 == clean(start,order@[k as int],edges@),
         r.2@.len() == extra(edges@.len() as int)+suffix@.len(),
         r.2@.skip(extra(edges@.len() as int)) == suffix@,
         forall|i: int| 0 <= i < extra(edges@.len() as int) ==> #[trigger] emitted(r.1@,r.2@,i),
@@ -290,7 +368,13 @@ fn round_trip(start: usize, n: usize, order: &[usize], edges: &[u32], cursor: us
     let used = if second >= HIGH { (out.len()-1)*4 } else { 0 };
     let next = parents::advance(cursor,second,used).unwrap();
     assert(next == end);
-    (next,out,words)
+    let (own,_) = words.split_at(used/4);
+    proof {
+        assert(own@ =~= prior);
+        acceptance(start,order@,k as int,edges@,p@,(first,second),own@);
+    }
+    let ok = admit((first,second),own,start,k,start+n);
+    (next,out,words,ok)
 }
 
 type Rows = Seq<Vec<u32>>;
@@ -446,21 +530,41 @@ spec fn valid_edges(start: usize, rows: Rows) -> bool {
         #[trigger] rows[i]@[j] < start+rows.len()
 }
 
+spec fn acceptable(start: usize, rows: Rows, order: Seq<usize>, i: int) -> bool {
+    clean(start,order[i],rows[order[i] as int]@)
+}
+
+// Assembly visits rows on return. An earlier rejection takes priority
+// over a later one, matching the forward reader's first failing ordinal.
+spec fn verdict(start: usize, rows: Rows, order: Seq<usize>, k: int, bad: Option<usize>) -> bool {
+    let stop = match bad { Some(i) => i as int, None => order.len() as int };
+    &&& k <= stop <= order.len()
+    &&& bad is Some ==> stop < order.len() && !acceptable(start,rows,order,stop)
+    &&& forall|i: int| k <= i < stop ==> #[trigger] acceptable(start,rows,order,i)
+}
+
+proof fn prepend(start: usize, rows: Rows, order: Seq<usize>, k: usize, later: Option<usize>, ok: bool)
+    requires k < order.len(), verdict(start,rows,order,k+1,later),
+        ok == acceptable(start,rows,order,k as int),
+    ensures verdict(start,rows,order,k as int,if ok { later } else { Some(k) }),
+{
+}
+
 // Compute cursors forward. Compose the byte witnesses on return so that
 // each list reader sees the real following lists, not a padded buffer.
 fn assemble(start: usize, rows: &[Vec<u32>], order: &[usize], total: usize, k: usize, cursor: usize)
-    -> (words: Vec<[u8; 4]>)
+    -> (result: (Vec<[u8; 4]>,Option<usize>))
     requires permutation(order@,rows@.len()), start+rows@.len() <= 0x7000_0000,
         valid_edges(start,rows@), k <= order@.len(), cursor == rank(rows@,order@,k as int),
         total == sum(rows@,order@), fits(total as int),
-    ensures cursor+words@.len() == total,
+    ensures cursor+result.0@.len() == total, verdict(start,rows@,order@,k as int,result.1),
         forall|i: int,w: int| k <= i < order@.len() && owns(rows@,order@,i,w) ==>
-            #[trigger] stored(start,rows@,order@,i,w,words@[w-cursor]),
+            #[trigger] stored(start,rows@,order@,i,w,result.0@[w-cursor]),
     decreases order@.len()-k,
 {
     if k == order.len() {
         assert(order@.take(k as int) =~= order@);
-        return Vec::new();
+        return (Vec::new(),None);
     }
     let row = &rows[order[k]];
     proof {
@@ -469,8 +573,8 @@ fn assemble(start: usize, rows: &[Vec<u32>], order: &[usize], total: usize, k: u
         assert(order@.take(order@.len() as int) =~= order@);
     }
     let end = parents::extend(cursor,row.len()).unwrap();
-    let tail = assemble(start,rows,order,total,k+1,end);
-    let (next,decoded,words) = round_trip(start,rows.len(),order,row,cursor,&tail);
+    let (tail,later) = assemble(start,rows,order,total,k+1,end);
+    let (next,decoded,words,ok) = round_trip(start,rows.len(),order,k,row,cursor,&tail);
     assert(next == end);
     assert forall|i: int,w: int| k <= i < order@.len() && owns(rows@,order@,i,w) implies
         #[trigger] stored(start,rows@,order@,i,w,words@[w-cursor]) by {
@@ -486,7 +590,8 @@ fn assemble(start: usize, rows: &[Vec<u32>], order: &[usize], total: usize, k: u
             assert(words@.skip(end-cursor)[w-end] == words@[w-cursor]);
         }
     }
-    words
+    proof { prepend(start,rows@,order@,k,later,ok); }
+    (words,if ok { later } else { Some(k) })
 }
 
 spec fn covered(start: usize, rows: Rows, order: Seq<usize>, w: int, x: [u8; 4]) -> bool {
@@ -495,12 +600,48 @@ spec fn covered(start: usize, rows: Rows, order: Seq<usize>, w: int, x: [u8; 4])
         forall|j: int| 0 <= j < order.len() && #[trigger] owns(rows,order,j,w) ==> j == i
 }
 
-fn layer(start: usize, rows: &[Vec<u32>], order: &[usize]) -> (out: Option<Vec<[u8; 4]>>)
+// State acceptance independently of sorted order, and exhibit the raw
+// slot of the offending discovery row when validation fails.
+spec fn no_self(start: usize, rows: Rows) -> bool {
+    forall|i: usize| i < rows.len() ==> #[trigger] clean(start,i,rows[i as int]@)
+}
+
+spec fn offending(start: usize, rows: Rows, child: usize, j: int) -> bool {
+    &&& child < rows.len()
+    &&& 0 <= j < rows[child as int]@.len()
+    &&& rows[child as int]@[j] == start+child
+}
+
+proof fn classification(start: usize, rows: Rows, order: Seq<usize>, bad: Option<usize>)
+    requires permutation(order,rows.len()), verdict(start,rows,order,0,bad),
+    ensures bad is None <==> no_self(start,rows),
+        bad is Some ==> exists|j: int| #[trigger] offending(start,rows,order[bad->Some_0 as int],j),
+{
+    if let Some(k) = bad {
+        let child = order[k as int];
+        let src = rows[child as int]@;
+        assert(!clean(start,child,src));
+        let j = choose|j: int| 0 <= j < src.len() && src[j] == start+child;
+        assert(offending(start,rows,child,j));
+    } else {
+        assert forall|i: usize| i < rows.len() implies #[trigger] clean(start,i,rows[i as int]@) by {
+            assert(order.contains(i));
+            let k = choose|k: int| 0 <= k < order.len() && order[k] == i;
+            assert(acceptable(start,rows,order,k));
+        }
+    }
+}
+
+fn layer(start: usize, rows: &[Vec<u32>], order: &[usize]) -> (out: Option<(Vec<[u8; 4]>,Option<usize>)>)
     requires permutation(order@,rows@.len()), start+rows@.len() <= 0x7000_0000, valid_edges(start,rows@),
     ensures out is Some <==> fits(sum(rows@,order@)),
-        out is Some ==> out->Some_0@.len() == sum(rows@,discovery(rows@.len())),
-        out is Some ==> forall|w: int| 0 <= w < out->Some_0@.len() ==>
-            #[trigger] covered(start,rows@,order@,w,out->Some_0@[w]),
+        out is Some ==> verdict(start,rows@,order@,0,out->Some_0.1),
+        out is Some ==> (out->Some_0.1 is None <==> no_self(start,rows@)),
+        out is Some && out->Some_0.1 is Some ==> exists|j: int|
+            #[trigger] offending(start,rows@,order@[out->Some_0.1->Some_0 as int],j),
+        out is Some ==> out->Some_0.0@.len() == sum(rows@,discovery(rows@.len())),
+        out is Some ==> forall|w: int| 0 <= w < out->Some_0.0@.len() ==>
+            #[trigger] covered(start,rows@,order@,w,out->Some_0.0@[w]),
 {
     proof {
         reorder(rows@,order@);
@@ -508,7 +649,8 @@ fn layer(start: usize, rows: &[Vec<u32>], order: &[usize]) -> (out: Option<Vec<[
         assert(rank(rows@,order@,0) == 0);
     }
     let total = size(rows)?;
-    let words = assemble(start,rows,order,total,0,0);
+    let (words,bad) = assemble(start,rows,order,total,0,0);
+    proof { classification(start,rows@,order@,bad); }
     let complete = parents::complete(total,words.len()*4);
     assert(complete);
     assert forall|w: int| 0 <= w < words@.len() implies
@@ -517,6 +659,6 @@ fn layer(start: usize, rows: &[Vec<u32>], order: &[usize]) -> (out: Option<Vec<[
         let i = owner(rows@,order@,order@.len() as int,w);
         assert(stored(start,rows@,order@,i,w,words@[w-0]));
     }
-    Some(words)
+    Some((words,bad))
 }
 }

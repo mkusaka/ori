@@ -4039,6 +4039,30 @@ whole-file allocation, native byte conversions or the enclosing writer.
 Controls count a direct first parent as extra, double the completion stride
 and repeat the first suffix word instead of preserving following lists.
 
+### F196–F198 — self-parent admission after sorting (F148 root)
+
+`graph_ordinals::layer` now returns a separate parent-validation verdict
+alongside the assembled EDGE words. Sizing failure remains distinct from
+rejection of a row. Under the F193–F195 bounds and permutation premises:
+
+* F196: `endpoint` proves the translated parent equals the global sorted
+  child position exactly when the source position named that same child
+  in discovery order. A base position can equal the child's local index
+  without being a self edge.
+* F197: `acceptance` relates the two CDAT fields and the independently
+  decoded EDGE bytes to every source slot. `round_trip` calls F154's
+  `graph_admission::admit` on the emitted fields and only the words read
+  for this row. It uses production `parents::header`, `position` and
+  `invalid`. A loopback rejects the row even at the tagged last word.
+* F198: `verdict` gives the least rejected output ordinal, if any.
+  `classification` proves that acceptance is equivalent to absence of
+  self edges in all discovery rows and supplies a source slot on failure.
+
+The proof concerns the parent checks for these generated fields, not all
+of `Layer::validate`, the order of I/O or general cycle detection. Inputs
+already have in-range parent positions. Controls omit the self check,
+retain the marker bit and ignore a current-row rejection.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

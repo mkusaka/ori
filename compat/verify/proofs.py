@@ -2211,6 +2211,9 @@ PROOFS = [
         ("extend", GRAPH_PARENTS, "total.checked_add(count - 1)", "total.checked_add(count)", "postcondition not satisfied"),
         ("complete", GRAPH_PARENTS, "cursor.checked_mul(4) == Some(bytes)", "cursor.checked_mul(8) == Some(bytes)", "postcondition not satisfied"),
         ("append", "compat/verify/graph_ordinals.rs", "words.push(suffix[i]);", "words.push(suffix[0]);", "assertion failed"),
+        ("invalid", GRAPH_PARENTS, "parent >= end || Some(parent) == start.checked_add(local)", "parent >= end", "postcondition not satisfied"),
+        ("position", GRAPH_PARENTS, "    word & 0x7fff_ffff\n", "    word\n", "postcondition not satisfied"),
+        ("assemble", "compat/verify/graph_ordinals.rs", "(words,if ok { later } else { Some(k) })", "(words,later)", "postcondition not satisfied"),
     ]),
     ("F157", "verus", "compat/verify/fori_graph_search.rs", set(), [
         ("bucket", GRAPH_SEARCH, "read(i - 1)? as usize", "read(i)? as usize", "postcondition not satisfied"),

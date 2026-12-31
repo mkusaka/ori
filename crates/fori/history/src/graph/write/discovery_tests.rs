@@ -78,6 +78,37 @@ fn sorted_parent_positions_preserve_base_and_repeated_discovery_slots() -> Test 
 }
 
 #[test]
+fn split_reader_rejects_self_parents_after_sorting_in_either_field_or_edge() -> Test {
+    let base = Graph::<Sha256>::parse(layer::<Sha256>(None, 101, 3)?).ok_or("base")?;
+    let mut plan = Plan { base: Some(&base), start: 3, rows: Vec::new(), edges: Vec::new(), order: Vec::new() };
+    let mut slots = HashMap::new();
+    for n in [30, 10, 20] {
+        plan.intern(&mut slots, id(n))?;
+    }
+    // Supply generations directly so even a self edge reaches the reader.
+    for row in &mut plan.rows {
+        row.generation = Generation { level: 1, date: 1 };
+    }
+    plan.sort_positions()?;
+    // Child 30 moves from global 3 to 5. Base 2 equals its sorted local
+    // index, and discovery slot 5 names another child, not itself.
+    assert_eq!(plan.position(3)?, 5);
+    for edges in [vec![2, 5], vec![2, 5, 4, 2]] {
+        plan.rows[0].parents = 0..edges.len();
+        plan.edges.clone_from(&edges);
+        let valid = plan.encode(false, None)?;
+        assert!(super::Layer::parse(valid.bytes, &base.layers).is_some());
+        for (i, &original) in edges.iter().enumerate() {
+            plan.edges[i] = 3;
+            let invalid = plan.encode(false, None)?;
+            assert!(super::Layer::parse(invalid.bytes, &base.layers).is_none(), "slot {i}");
+            plan.edges[i] = original;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn cached_positions_stay_global_and_local_to_one_discovery() -> Test {
     let mut graph = Graph::<Sha256>::parse(layer::<Sha256>(None, 101, 96)?).ok_or("base")?;
     let upper = layer(Some(&graph), 1, 96)?;

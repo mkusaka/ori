@@ -6,15 +6,15 @@ verus! {
 type Row = (u32, u32);
 type Word = [u8; 4];
 
-spec fn parent(w: Word) -> int {
+pub(super) open spec fn parent(w: Word) -> int {
     (w[0] as int % 128)*16777216 + w[1] as int*65536 + w[2] as int*256 + w[3] as int
 }
 
-spec fn direct(p: u32, start: int, i: int, end: int) -> bool {
+pub(super) open spec fn direct(p: u32, start: int, i: int, end: int) -> bool {
     p >= NONE || legal(p as int, start, i, end)
 }
 
-spec fn admitted(r: Row, words: Seq<Word>, start: int, i: int, end: int) -> bool {
+pub(super) open spec fn admitted(r: Row, words: Seq<Word>, start: int, i: int, end: int) -> bool {
     &&& shape(r.0, r.1)
     &&& direct(r.0, start, i, end) && direct(r.1, start, i, end)
     &&& forall|j: int| 0 <= j < words.len() ==> legal(parent(#[trigger] words[j]), start, i, end)
@@ -22,7 +22,7 @@ spec fn admitted(r: Row, words: Seq<Word>, start: int, i: int, end: int) -> bool
 
 // Witness the two filtered direct fields followed by the borrowed EDGE words.
 // Both validators use the same production header and position predicates.
-fn admit(r: Row, words: &[Word], start: usize, i: usize, end: usize) -> (ok: bool)
+pub(super) fn admit(r: Row, words: &[Word], start: usize, i: usize, end: usize) -> (ok: bool)
     ensures ok == admitted(r, words@, start as int, i as int, end as int),
 {
     if !parents::header(r.0, r.1) { return false; }
