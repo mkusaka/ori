@@ -361,7 +361,10 @@ def path_inputs(base, trace, kind):
 
         status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True,
                            held=['index.lock'], receipt=edit, success=(False, True))
-        check_index_stop(r, status, hit, peer_stat)
+        if kind == 'index' and case == 'editor':
+            check_early_stop(r, status, hit)
+        else:
+            check_index_stop(r, status, hit, peer_stat)
         saved = sorted(r.dot.glob('.fori-stage-*/*'))
         check(len(saved) == (1 if case == 'editor' else 2) and index.read_bytes() == before, case)
         check(os.path.samestat(old[0], saved[0].stat()) and saved[0].read_bytes() == b'unsaved first\n', case)
@@ -452,7 +455,10 @@ def streamed_filter_inputs(base, trace, table, delayed):
 
         status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True,
                            held=['index.lock'], receipt=edit, success=(False, True))
-        check_index_stop(r, status, hit, peer_stat)
+        if case == 'editor':
+            check_early_stop(r, status, hit)
+        else:
+            check_index_stop(r, status, hit, peer_stat)
         check(index.read_bytes() == before and b'Updated ' not in r.gated_stderr, case)
         saved = sorted(r.dot.glob('.fori-stage-*/*'))
         check(len(saved) == (1 if case == 'editor' else 2), r.gated_stderr)
@@ -467,6 +473,109 @@ def streamed_filter_inputs(base, trace, table, delayed):
         writers.check_locks(r)
         r.git('fsck --strict')
         print('streamed filter peer', table, delayed, case, 'PASS')
+
+
+def check_early_stop(r, status, hit):
+    # An editor dispute now stops publication before the armed index rename.
+    check(status == (128, 0) and not r.errors, (status, r.errors))
+    check(not hit.exists() and b"path 'one' changed before checkout publication" in r.gated_stderr, r.gated_stderr)
+
+
+def path_output_peers(base, trace, table):
+    from scenarios.switch import DELAY_DRIVER
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    (seed.root/'extra').write_bytes(b'staged\n')
+    seed.git('add extra')
+    for name in ('one', 'two', 'extra'):
+        (seed.root/name).write_bytes(b'unsaved ' + name.encode() + b'\n')
+    (seed.dot/'delay.py').write_bytes(DELAY_DRIVER)
+    seed.git(['config', 'filter.test.process', 'python3 .git/delay.py'])
+    seed.git('config filter.test.required true')
+    for route, cmd in [('checkout', 'checkout --no-overlay HEAD extra one two'),
+                       ('restore', 'restore -s HEAD -- extra one two'),
+                       ('both', 'restore -SW -- extra one two'), ('index', 'checkout one two')]:
+        for case in ('edit', 'replace', 'unlink', 'link', 'chmod', 'recreate', 'missing', 'close', 'control'):
+            if case == 'recreate' and route == 'index' or case == 'close' and route == 'restore':
+                continue
+            r = Repo(base/route/case, FORI, trace, table, seed=seed)
+            one, two, extra, peer = (r.root/name for name in ('one', 'two', 'extra', 'peer'))
+            delayed = route in ('checkout', 'restore')
+            if delayed:
+                (r.dot/'info/attributes').write_bytes(b'one filter=test\ntwo filter=test\n')
+            if case == 'missing':
+                one.unlink()
+                two.unlink()
+                extra.unlink()
+            originals = {p: (p.stat(), p.read_bytes()) for p in (one, two, extra) if p.exists()}
+            before = (r.dot/'index').read_bytes()
+            if case == 'close':
+                log, hit = r.base/'events', r.base/'injected'
+                log.touch()
+                r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='close',
+                               OV_IO_NTH='1', OV_IO_LEAF=str(r.dot/'index.lock'), OV_IO_ERR=str(errno.EIO))
+
+            def edit():
+                check(one.read_bytes() == b'one\n' and not two.exists(), (route, case))
+                if route != 'index':
+                    check(not extra.exists(), (route, case))
+                if case == 'replace':
+                    peer.write_bytes(b'replacement\n')
+                    peer.replace(one)
+                elif case == 'unlink':
+                    one.unlink()
+                elif case == 'link':
+                    os.link(one, peer)
+                elif case == 'chmod':
+                    one.chmod(0o755)
+                elif case == 'recreate':
+                    extra.write_bytes(b'peer creation\n')
+                elif case == 'control':
+                    peer.write_bytes(b'unrelated\n')
+                else:
+                    one.write_bytes(b'peer edit\n')
+
+            ok = case == 'control'
+            status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True,
+                               held=['index.lock'], receipt=edit, success=(ok, True))
+            check(status == (0 if ok else 128, 0) and not r.errors, (route, case, status, r.errors))
+            saved = list(r.dot.glob('.fori-stage-*/*'))
+            if ok:
+                check(not saved and peer.read_bytes() == b'unrelated\n', cmd)
+                check(one.read_bytes() == b'one\n' and two.read_bytes() == b'two\n', cmd)
+                check(extra.exists() == (route == 'index'), cmd)
+                check((b'Updated 2 paths' in r.gated_stderr) == cmd.startswith('checkout'), r.gated_stderr)
+            else:
+                check((r.dot/'index').read_bytes() == before and b'Updated ' not in r.gated_stderr, cmd)
+                disputed = extra if case == 'recreate' else one
+                if case == 'close':
+                    check(hit.is_dir(), 'missed index close fault')
+                else:
+                    expected = f"path '{disputed.name}' changed before checkout publication".encode()
+                    check(expected in r.gated_stderr, (cmd, case, r.gated_stderr))
+                if case == 'missing':
+                    check(not saved and not two.exists() and not extra.exists(), cmd)
+                else:
+                    original, = saved
+                    check(os.fsencode(original) in r.gated_stderr, r.gated_stderr)
+                    for path, (old, data) in originals.items():
+                        target = original if path == disputed else path
+                        check(os.path.samestat(old, target.stat()) and target.read_bytes() == data, (cmd, case, path))
+                if case == 'unlink':
+                    check(not one.exists(), cmd)
+                elif case == 'link':
+                    check(one.samefile(peer) and one.read_bytes() == b'one\n', cmd)
+                elif case == 'chmod':
+                    check(one.stat().st_mode & 0o777 == 0o755 and one.read_bytes() == b'one\n', cmd)
+                else:
+                    data = {'replace': b'replacement\n', 'recreate': b'peer creation\n'}.get(case, b'peer edit\n')
+                    check(disputed.read_bytes() == data, cmd)
+            if delayed:
+                protocol = (r.root/'protocol').read_bytes()
+                for name in (b'one', b'two'):
+                    check(protocol.count(b'pathname=' + name + b'\n') == 2, protocol)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+            print('path output peer', table, route, case, 'PASS')
 
 
 def check_index_stop(r, status, hit, peer_stat):
@@ -4222,6 +4331,7 @@ if __name__ == '__main__':
             patch_mode_stats(root/f'mode-stats-{table}', trace, table)
             for delayed in (False, True):
                 streamed_filter_inputs(root/f'streamed-{table}-{delayed}', trace, table, delayed)
+            path_output_peers(root/f'output-peers-{table}', trace, table)
             structural_resolution_inputs(root/f'structural-resolution-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)
             resolution_mode_preflight(root/f'resolution-mode-{table}', trace, table)

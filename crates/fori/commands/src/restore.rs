@@ -663,6 +663,64 @@ fn select<'a, H: HashKind>(
     Ok((!failed).then_some(paths))
 }
 
+// A later filter or index write may have given a peer time to replace an earlier output.
+fn output_check<H: HashKind>(
+    plan: &Plan<'_, H>,
+    retained: &[RepoPath<'_>],
+) -> impl FnOnce(&Worktree, &[StatData]) -> Result<()> + use<H> {
+    // Publication consumes the index that owns the path slices.
+    let mut names = Vec::new();
+    let mut checks = Vec::new();
+    for (slot, (path, item)) in plan.files.iter().enumerate() {
+        if item.mode != 0o160000 {
+            names.extend_from_slice(path.as_bytes());
+            checks.push((names.len(), Some(slot)));
+        }
+    }
+    for &(path, change) in &plan.edits {
+        if !matches!(change, Change::Replace(None)) || retained.binary_search(&path).is_ok() {
+            continue;
+        }
+        // In a file/directory transition the covering output was checked above.
+        let name = path.as_bytes();
+        if name.iter().enumerate().any(|(i, &byte)| {
+            byte == b'/'
+                && name
+                    .get(..i)
+                    .is_some_and(|parent| plan.files.binary_search_by_key(&parent, |(p, _)| p.as_bytes()).is_ok())
+        }) {
+            continue;
+        }
+        let mut prefix = name.to_vec();
+        prefix.push(b'/');
+        let slot = plan.files.partition_point(|(p, _)| p.as_bytes() < prefix.as_slice());
+        if !plan.files.get(slot).is_some_and(|(p, _)| p.as_bytes().starts_with(&prefix)) {
+            names.extend_from_slice(name);
+            checks.push((names.len(), None));
+        }
+    }
+    move |tree, stats| {
+        let mut probe = tree.candidates(true);
+        let mut start = 0;
+        for (end, slot) in checks {
+            let name = &names[start..end];
+            start = end;
+            let current = probe(RepoPath::new(name)?)?;
+            let valid = match slot {
+                Some(i) => current.is_some_and(|f| f.nlink == 1 && stats.get(i) == Some(&f.stat)),
+                None => current.is_none(),
+            };
+            if !valid {
+                return Err(Error::invalid(format!(
+                    "path '{}' changed before checkout publication",
+                    String::from_utf8_lossy(name)
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let policy = crate::effects::index::policy(ctx)?;
     let head = revision::head::<H>(&ctx.repo.layout)?.id;
@@ -820,6 +878,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let mut updates = Updates::for_image(base);
     let mut filters = fori_work::SmudgeFilters::default();
     let mut observed_files = Vec::new();
+    let mut retained = Vec::new();
     let mut missing = Vec::new();
     if let Some(tree) = &tree {
         let mut cursor = base.index.cursor();
@@ -948,6 +1007,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     if state.target.is_some() {
                         return Err(Error::unsupported("restore over populated submodule"));
                     }
+                    if nested.is_none() && !opts.reverse_stash {
+                        retained.push(state.path);
+                    }
                     Disk::Missing
                 } else {
                     let checked = disk(entry, file)?;
@@ -1012,6 +1074,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         Ok(())
     };
     let mut cleanup = None;
+    let mut check = None;
     let (lock, stats, status, updated) = if let Some(tree) = &mut tree {
         let mut prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
         if let Some(source) = path_source {
@@ -1035,13 +1098,24 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         if let Some(batch) = &mut nested {
             batch.apply(ctx, false)?;
         }
+        for path in &retained {
+            use std::io::Write;
+            let mut err = std::io::stderr().lock();
+            err.write_all(b"warning: unable to rmdir '")
+                .and_then(|()| err.write_all(path.as_bytes()))
+                .and_then(|()| err.write_all(b"': Directory not empty\n"))
+                .map_err(crate::output_error)?;
+        }
         let local = nested.is_none() && !opts.reverse_stash && can_save_inputs(&plan);
         if local {
             save_inputs(ctx, tree, &plan)?;
+        }
+        let guarded = local || nested.is_none() && !opts.reverse_stash && plan.removals.is_empty();
+        if guarded {
             prepared.remember_outputs();
         }
         if opts.staged || root.is_none() || local || plan.removals.is_empty() {
-            cleanup = Some(prepared.cleanup_paths(base, &plan, false, None, local));
+            cleanup = Some(prepared.cleanup_paths(base, &plan, false, None, guarded));
         }
         let (stats, status, updated) =
             checkout_index::materialize_paths(ctx, &objects, prepared, tree, &plan, Some(&mut filters)).inspect_err(
@@ -1052,7 +1126,11 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     }
                 },
             )?;
-        if status != ExitStatus::Success {
+        if status == ExitStatus::Success {
+            if guarded {
+                check = Some(output_check(&plan, &retained));
+            }
+        } else {
             // A missing blob or omitted response has no output to discard.
             tree.restore_unopened();
             if opts.staged || opts.stage != 0 || nested.is_some() {
@@ -1137,10 +1215,12 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         }
         Ok(())
     })();
+    let verify = || check.zip(tree.as_ref()).map_or(Ok(()), |(check, tree)| check(tree, &stats));
     let result = (|| {
         edits?;
         if !publish {
             // Worktree-only checkout still owns an index reservation.
+            verify()?;
             return lock.release_submodule();
         }
         let payload = if union {
@@ -1153,12 +1233,15 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let mut checked = lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?;
         if let Some(rules) = recollapse {
             checked.recollapse(ctx, rules)?;
-            checked.publish(ctx)
+            checked.publish_after(ctx, verify)
         } else if let Some(payload) = payload {
             checked.prime(ctx, &payload)?;
-            checked.publish_after(ctx, || pending.commit())
+            checked.publish_after(ctx, || {
+                verify()?;
+                pending.commit()
+            })
         } else {
-            checked.publish(ctx)
+            checked.publish_after(ctx, verify)
         }
     })()
     .inspect_err(|_| {

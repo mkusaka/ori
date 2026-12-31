@@ -69,7 +69,14 @@ Path checkout and restore pin the source ref and tree-ish for process filters
 when resolving the source, before reading a path list. The initial request
 and any delayed retry use the same metadata.
 
-For ordinary path checkout and restore with saved local files, recovery can
+Before publishing an ordinary path checkout or restore with saved local files
+or only new outputs, fori rechecks the installed file stats and link counts
+and checks that removed paths have not reappeared. For a worktree-only
+source restore this check precedes releasing the index lock. A detected
+change stops publication and leaves disputed paths for inspection. This
+check is not atomic with the final rename and does not cover partial results.
+
+For these operations, recovery can
 compare up to 8 MiB of filter output in batches of up to 128 files, including
 delayed responses. This does not limit successful checkouts. Recovery does not
 rerun filters. If an output cannot be verified, inspect the reported paths

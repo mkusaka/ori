@@ -5712,6 +5712,44 @@ def fallback_rules(r):
         yield step('read-tree', '--reset', '-u', 'HEAD')
 
 
+def path_output_shapes(r, command, shape):
+    r.write('one', b'one\n')
+    r.write('two', b'two\n')
+    if shape == 'directory':
+        r.write('item/sub/file', b'new child\n')
+    elif shape == 'file':
+        r.write('item', b'new file\n')
+    elif shape == 'link':
+        (r.root/'item').symlink_to('one')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    if shape == 'module':
+        oid = r.setup('rev-parse', 'HEAD').strip().decode()
+        r.setup('update-index', '--add', '--cacheinfo', '160000', oid, 'item')
+        r.write('item/local', b'keep\n')
+    else:
+        r.setup('rm', '-qr', 'item')
+        r.write('item/sub/file' if shape == 'file' else 'item', b'old\n')
+        r.setup('add', 'item')
+    r.write('one', b'pending one\n')
+    r.write('two', b'pending two\n')
+    with ExitStack() as held:
+        for name in ('one', 'two', 'item/sub/file' if shape == 'file' else 'item'):
+            if (r.root/name).is_file():
+                held.enter_context((r.root/name).open('rb'))
+        yield step(*command.split(), '--', 'item', 'one', 'two')
+    assert (r.root/'one').read_bytes() == b'one\n' and (r.root/'two').read_bytes() == b'two\n'
+    if shape == 'module':
+        assert (r.root/'item/local').read_bytes() == b'keep\n'
+    elif shape == 'directory':
+        assert (r.root/'item/sub/file').read_bytes() == b'new child\n'
+    elif shape == 'file':
+        assert (r.root/'item').read_bytes() == b'new file\n'
+    else:
+        assert os.readlink(r.root/'item') == 'one'
+    yield step('ls-files', '--stage', '-z')
+
+
 def path_filter_outputs(r, command, driver):
     names = ['one', 'two']
     for name in names:
@@ -10434,6 +10472,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
             for kind, command in [('index', 'checkout'), ('source', 'checkout HEAD'), ('quiet', 'checkout -q HEAD'),
                                   ('paths', 'checkout HEAD --'), ('work', 'restore --'), ('both', 'restore -SWs HEAD --')]
             for driver in ('smudge', 'delay')},
+         **{f'{command.split()[0]}.output-shape-{shape}': partial(path_output_shapes, command=command, shape=shape)
+            for command in ('checkout --no-overlay HEAD', 'restore -SW')
+            for shape in ('module', 'file', 'directory', 'link')},
          'checkout.partial': checkout_partial,
          'restore.missing-side': restore_missing_side, 'restore.replaced-blob': restore_replaced_blob,
          'add.missing-conflict': add_missing_conflict, 'reset.missing-literal': reset_missing_literal,
