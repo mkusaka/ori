@@ -322,11 +322,6 @@ impl Batch {
                 && (!matches!(s.source, b"refs/heads/*" | b"refs/tags/*")
                     || s.destination.is_some_and(|dst| !dst.ends_with(b"/*")))
         });
-        // Clone can reuse partial patterns directly when no source namespace has competing rules.
-        let expand_partial = partial
-            && [b"refs/heads/".as_slice(), b"refs/tags/"]
-                .iter()
-                .any(|prefix| specs.iter().filter(|s| s.source.starts_with(prefix)).nth(1).is_some());
         let mappings: HashMap<_, _> = specs.iter().map(|s| (s.source, s)).collect();
         let maps_head = mappings.contains_key(b"HEAD".as_slice());
         let head_only = maps_head && selected.as_deref() == Some(b"HEAD");
@@ -394,11 +389,14 @@ impl Batch {
             }
             let destination = if mapped {
                 let spec = if partial {
-                    // Partial patterns can overlap each other and literals in either order.
-                    if expand_partial && expected.len() == 128 {
+                    // Clone applies every match, but only requested names can need a literal winner.
+                    let mut matching = specs.iter().filter(|s| s.matches(&branch.name));
+                    let first = matching.next();
+                    overlap = overlap || matching.next().is_some();
+                    if overlap && expected.len() >= 128 {
                         return Err(Error::unsupported("large partial helper mapping"));
                     }
-                    specs.iter().find(|s| s.matches(&branch.name))
+                    first
                 } else {
                     let wildcard = if branch.name.starts_with(b"refs/tags/") {
                         b"refs/tags/*".as_slice()
@@ -440,7 +438,7 @@ impl Batch {
                 return Err(Error::invalid("conflicting private helper destinations"));
             }
         }
-        if expand_partial || overlap {
+        if overlap {
             // Clone applies all matching specs. Give it only the winners, with a bounded literal count.
             if expected.len() > 128 {
                 return Err(Error::unsupported("large overlapping helper mapping"));

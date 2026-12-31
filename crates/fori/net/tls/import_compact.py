@@ -35,7 +35,7 @@ def rows(kind, case):
     return names
 
 
-def serve(mode):
+def serve(mode, specs=SPECS, listing=rows):
     kind, case = mode.split('-', 1)
     root = Path(os.environ['HOME'])
     inp, out = sys.stdin.buffer, sys.stdout.buffer
@@ -49,7 +49,7 @@ def serve(mode):
         assert read() == b'capabilities'
         if case == 'fallback':
             out.write(b'connect\n')
-        for spec in SPECS[kind]:
+        for spec in specs[kind]:
             out.write((b'*' if case == 'required' else b'')+b'refspec '+spec+b'\n')
         out.write(b'import\noption\nobject-format\n\n')
         out.flush()
@@ -60,9 +60,9 @@ def serve(mode):
                 out.write(b'fallback\n')
             elif cmd == b'list':
                 old, new = (root/'ids').read_bytes().splitlines()
-                names = rows(kind, case)
+                names = listing(kind, case)
                 out.write(b':object-format '+os.environ['FORMAT'].encode()+b'\n')
-                if kind != 'both':
+                if HEAD not in names:
                     out.write(b'@'+names[0]+b' HEAD\n')
                 for name in names:
                     oid = old if name.startswith(TAGS) else new
@@ -86,14 +86,46 @@ def serve(mode):
             out.flush()
 
 
-def check(root, client, fmt):
+def prepare(root, client, fmt, driver, listing):
     git, env, setup, invoke, old, new = fixture(root, fmt)
-    env['DRIVER'] = str(Path(__file__).resolve())
+    env['DRIVER'] = str(Path(driver).resolve())
     copy = root/'copy'
     first = HEADS+b'team/pre0-ready'
     tag = TAGS+b'v1'
     setup('-C', 'source', 'update-ref', first, new)
     setup('-C', 'source', 'update-ref', tag, old)
+
+    def pair(kind, case, destinations, *flags):
+        states = []
+        names = [n for n in listing(kind, case) if case != 'heads' or not n.startswith(TAGS)]
+        for tool in (git, client):
+            result, calls = invoke(tool, kind+'-'+case, flags)
+            assert not result.returncode, (tool.name, kind, case, len(calls), result.stderr[:180])
+            assert calls == ([first]+names if tool == git and HEAD not in names else names), calls[:3]
+            private = setup('-C', 'copy', 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/private')
+            expected = sorted(destinations[n]+b' '+(old if n.startswith(TAGS) else new) for n in names)
+            assert private.splitlines() == expected, (kind, case, len(expected))
+            refs = setup('-C', 'copy', 'for-each-ref', '--format=%(refname) %(objectname) %(symref)')
+            head = setup('-C', 'copy', 'rev-parse', 'HEAD', '--abbrev-ref', 'HEAD')
+            assert head.splitlines() == [new, first[len(HEADS):]], head
+            config = setup('-C', 'copy', 'config', '--get-regexp', '^(remote\\.origin|branch)\\.')
+            assert PRIVATE not in config
+            if '--bare' not in flags and '--mirror' not in flags:
+                assert (copy/'data').read_bytes() == b'new\n' and not setup('-C', 'copy', 'status', '--porcelain')
+            setup('-C', 'copy', 'fsck', '--strict')
+            states.append((refs, head, sorted(config.splitlines()), result.stdout))
+            shutil.rmtree(copy)
+        assert states[0] == states[1], (kind, case, flags)
+        print(fmt, kind, case, len(names), flags, 'paired', flush=True)
+
+    return git, env, setup, invoke, old, pair
+
+
+def check(root, client, fmt):
+    git, env, setup, invoke, old, compare = prepare(root, client, fmt, __file__, rows)
+    copy = root/'copy'
+    first = HEADS+b'team/pre0-ready'
+    tag = TAGS+b'v1'
     for kind in ('source', 'destination', 'both'):
         branches = {'source': b'branches/%d', 'destination': b'line-team/pre%d-ready-tip', 'both': b'line-%d-tip'}
         tags = b'version-v%s/value' if kind == 'destination' else b'labels/%s'
@@ -124,27 +156,7 @@ def check(root, client, fmt):
             stream(case)
 
         def pair(case, *flags):
-            states = []
-            names = wanted(case)
-            for tool in (git, client):
-                result, calls = invoke(tool, kind+'-'+case, flags)
-                assert not result.returncode, (tool.name, kind, case, len(calls), result.stderr[:180])
-                assert calls == ([first]+names if tool == git and kind != 'both' else names), calls[:3]
-                private = setup('-C', 'copy', 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/private')
-                expected = sorted(destinations[n]+b' '+(old if n.startswith(TAGS) else new) for n in names)
-                assert private.splitlines() == expected, (kind, case, len(expected))
-                refs = setup('-C', 'copy', 'for-each-ref', '--format=%(refname) %(objectname) %(symref)')
-                head = setup('-C', 'copy', 'rev-parse', 'HEAD', '--abbrev-ref', 'HEAD')
-                assert head.splitlines() == [new, first[len(HEADS):]], head
-                config = setup('-C', 'copy', 'config', '--get-regexp', '^(remote\\.origin|branch)\\.')
-                assert PRIVATE not in config
-                if '--bare' not in flags and '--mirror' not in flags:
-                    assert (copy/'data').read_bytes() == b'new\n' and not setup('-C', 'copy', 'status', '--porcelain')
-                setup('-C', 'copy', 'fsck', '--strict')
-                states.append((refs, head, sorted(config.splitlines()), result.stdout))
-                shutil.rmtree(copy)
-            assert states[0] == states[1], (kind, case, flags)
-            print(fmt, kind, case, len(names), flags, 'paired', flush=True)
+            compare(kind, case, destinations, *flags)
 
         pair('plain')
         pair('boundary', '--bare')
