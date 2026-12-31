@@ -97,7 +97,6 @@ fn display<H: HashKind>(
     let mut merge_diff = None;
     let mut implicit_patch = false;
     let mut first_parent = stash_list;
-    let mut non_dense = false;
     let mut full_index = false;
     let mut abbreviate = !rev_list && (walk != Walk::Log || ctx.repo.config.boolean("log.abbrevcommit", false)?);
     let mut explicit_abbrev = false;
@@ -153,8 +152,8 @@ fn display<H: HashKind>(
                 if !rev_list =>
             {
                 implicit_patch = matches!(value, b"-c" | b"--cc");
-                merge_diff = Some(MergeDiff::Combined);
-                non_dense = matches!(value, b"-c" | b"--diff-merges=c" | b"--diff-merges=combined");
+                let dense = matches!(value, b"--cc" | b"--diff-merges=cc" | b"--diff-merges=dense-combined");
+                merge_diff = Some(MergeDiff::Combined { dense, all_paths: false });
             }
             b"--dd" | b"--diff-merges=1" | b"--diff-merges=first-parent" if !rev_list => {
                 implicit_patch = value == b"--dd";
@@ -283,7 +282,7 @@ fn display<H: HashKind>(
     }
     // Unlike -c, --cc and --dd, long merge formats alone do not request non-merge patches.
     let merges_only = !implicit_patch && diff_args.is_empty();
-    if matches!(merge_diff, Some(MergeDiff::First | MergeDiff::Combined)) && diff_args.is_empty() {
+    if matches!(merge_diff, Some(MergeDiff::First | MergeDiff::Combined { .. })) && diff_args.is_empty() {
         diff_args.push("-p".into());
     }
     // Only log (including stash list) defaults merge output to the first parent.
@@ -304,7 +303,9 @@ fn display<H: HashKind>(
         diff_args.extend(renames);
         diff_args.extend(diff_abbrev);
         diff_args.extend_from_slice(path_args);
-        let diff = super::LogDiff::parse(ctx, &diff_args)?.non_dense(non_dense).collect_rename_limit();
+        let diff = super::LogDiff::parse(ctx, &diff_args)?
+            .non_dense(matches!(merge_diff, MergeDiff::Combined { dense: false, .. }))
+            .collect_rename_limit();
         (!suppressed).then_some(diff)
     } else {
         None
@@ -444,32 +445,41 @@ fn display<H: HashKind>(
                 if matches!(walk, Walk::Stash { tag_tip: true }) && input == b"refs/stash" {
                     continue;
                 }
-                let previous;
-                let input = if input.starts_with(b"@{-") {
-                    previous = crate::refs::branch_name(ctx, input)?;
-                    previous.strip_prefix(b"refs/heads/").unwrap_or(&previous)
-                } else {
-                    input
-                };
-                let expanded;
-                let input = if let Some(end) = input.iter().position(|&c| c == b'}').map(|i| i + 1)
-                    && revision::upstream_selector(&input[..end])
-                {
-                    let name = revision::resolve::<H>(ctx, &input[..end])?
-                        .name
-                        .ok_or_else(|| Error::invalid("missing upstream"))?;
-                    let short = name
-                        .strip_prefix(b"refs/heads/")
-                        .or_else(|| name.strip_prefix(b"refs/remotes/"))
-                        .unwrap_or(&name);
-                    expanded = [short, &input[end..]].concat();
-                    &expanded
-                } else {
-                    input
-                };
-                let (requested, start, cutoff) = crate::reflog::selector(input, |date| {
+                let (spelling, start, cutoff) = crate::reflog::selector(input, |date| {
                     crate::rev_list::time(date).or_else(|_| crate::reflog::absolute_date(date))
                 })?;
+                let invalid = || {
+                    if path_args.is_empty() {
+                        revision::unknown_argument(input)
+                    } else {
+                        Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input)))
+                    }
+                };
+                let lookup_error = |err| if revision::is_missing(&err) { invalid() } else { err };
+                let expanded;
+                let requested = if revision::branch_mark(spelling) {
+                    let branch = revision::reflog::spelling(spelling);
+                    if branch.iter().any(|b| matches!(b, b':' | b'^' | b'~')) || revision::branch_mark(branch) {
+                        return Err(invalid());
+                    }
+                    let revision = revision::show_object(ctx, spelling, &store).map_err(lookup_error)?;
+                    expanded = revision.name.ok_or_else(invalid)?;
+                    crate::update_ref::shorten(refs, &expanded)?
+                } else if let Some(count) = spelling.strip_prefix(b"@{-").and_then(|s| s.strip_suffix(b"}")) {
+                    let index = revision::number(count).ok().and_then(|n| n.checked_sub(1)).ok_or_else(invalid)?;
+                    let prior = revision::reflog::previous(refs, index).map_err(lookup_error)?;
+                    if let Some(id) = fori_core::Id::<H>::from_hex(&prior) {
+                        if start.is_some() || cutoff.is_some() {
+                            return Err(invalid());
+                        }
+                        check(&prior, id)?;
+                        continue;
+                    }
+                    expanded = crate::refs::checked_branch(spelling, [b"refs/heads/".as_slice(), &prior].concat())?;
+                    expanded.strip_prefix(b"refs/heads/").ok_or_else(invalid)?
+                } else {
+                    spelling
+                };
                 let current;
                 let label = if requested.is_empty() {
                     current = refs.resolve(RefName::new(b"HEAD")?)?.name;
@@ -481,7 +491,8 @@ fn display<H: HashKind>(
                 };
                 let selector = start.map(Selector::decimal).or_else(|| cutoff.map(Selector::Time));
                 let (full, target, tip) = if !stash_list
-                    && let Some(found) = revision::reflog::lookup(ctx, refs, requested, selector.is_some(), true)?
+                    && let Some(found) =
+                        revision::reflog::lookup(ctx, refs, requested, spelling, selector.is_some(), true)?
                 {
                     (found.name, found.target, Some(found.id))
                 } else {
@@ -489,12 +500,8 @@ fn display<H: HashKind>(
                         crate::reflog::find(refs, label)?.ok_or_else(|| {
                             Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input)))
                         })?
-                    } else if selector.is_some() {
-                        return Err(if path_args.is_empty() {
-                            revision::unknown_argument(input)
-                        } else {
-                            Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input)))
-                        });
+                    } else if selector.is_some() || requested != spelling {
+                        return Err(invalid());
                     } else {
                         crate::reflog::resolve(refs, label)?
                     };
@@ -532,12 +539,21 @@ fn display<H: HashKind>(
                     if let Some(selector) = selector {
                         let selected = if follow && !own { &target } else { &full };
                         if let Some(log) = &log {
-                            id = selector.select_log(log, id, requested, selected, true)?;
+                            id = selector.select_log(log, id, spelling, selected, true)?;
                         } else if start != Some(0) {
                             return Err(revision::reflog::empty(selected));
                         }
                     }
-                    if !check(input, id)? {
+                    // The pending revision has an expanded branch, unlike the
+                    // spelling used to diagnose a failed selector above.
+                    let pending;
+                    let name = if requested == spelling {
+                        input
+                    } else {
+                        pending = [requested, &input[spelling.len()..]].concat();
+                        &pending
+                    };
+                    if !check(name, id)? {
                         continue;
                     }
                 }
@@ -783,7 +799,7 @@ fn display<H: HashKind>(
             let parent = parents.next();
             let merge = parents.next().is_some();
             let single = if merge { merge_diff == MergeDiff::First } else { !merges_only };
-            if merge && merge_diff == MergeDiff::Combined {
+            if merge && matches!(merge_diff, MergeDiff::Combined { .. }) {
                 diff.merge(&store, minimum, &entry.commit, &mut changes)?;
                 if has_heading {
                     separator = end;

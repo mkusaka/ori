@@ -16,12 +16,26 @@ impl<H: HashKind> Found<H> {
     }
 }
 
+pub(crate) fn previous<H: HashKind>(refs: &dyn RefStore<H>, index: usize) -> Result<Vec<u8>> {
+    if !refs.reflog_exists(RefName::new(b"HEAD")?)? {
+        return Err(missing());
+    }
+    crate::refs::previous_in(refs, index)?.ok_or_else(missing)
+}
+
+// Only the final @{...} can be the entry selector. Earlier marks belong
+// to the branch spelling used in ambiguity and cutoff diagnostics.
+pub(crate) fn spelling(input: &[u8]) -> &[u8] {
+    input.windows(2).rposition(|pair| pair == b"@{").map_or(input, |at| &input[..at])
+}
+
 // refs.c:repo_dwim_log counts only candidates with logs, including a
 // symbolic target's log. A bare @{...} instead selects HEAD's terminal ref.
 pub(crate) fn lookup<H: HashKind>(
     ctx: &crate::Context<'_>,
     refs: &dyn RefStore<H>,
     name: &[u8],
+    spelling: &[u8],
     require_log: bool,
     report: bool,
 ) -> Result<Option<Found<H>>> {
@@ -42,7 +56,7 @@ pub(crate) fn lookup<H: HashKind>(
             continue;
         }
         if found.is_some() {
-            eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(name));
+            eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(spelling));
             break;
         }
         found = Some(Found { name: full, id, target: target.name, own });

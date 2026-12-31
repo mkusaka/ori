@@ -485,6 +485,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                 let resolved = match expanded {
                     Ok(true) => continue,
                     Ok(false) => lookup.resolve(ctx, arg_spec, Hint::Any, !quiet),
+                    Err(e) if mark_failure(&e) => return Err(e),
                     Err(e) if verify && matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
                         Err(Error::invalid("Needed a single revision"))
                     }
@@ -501,7 +502,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                         // Prompt clients need the preceding repository facts even
                         // when HEAD is unborn. Never flush on an unsupported query.
                         ctx.out.write_all(&output).map_err(crate::output_error)?;
-                        if !quiet {
+                        if !quiet || mark_failure(&e) && nested_mark(arg_spec) {
                             return Err(e);
                         }
                         // Empty and exhausted reflogs are fatal even with -q, unlike missing names.
@@ -760,6 +761,26 @@ fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
     }
     let base = if prefixed { ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.cwd) } else { &ctx.cwd };
     std::fs::symlink_metadata(base.join(std::ffi::OsStr::from_bytes(arg))).is_ok()
+}
+
+fn mark_failure(error: &Error) -> bool {
+    matches!(error.reason(), fori_core::Reason::Invalid(msg)
+        if msg == "HEAD does not point to a branch"
+            || msg.starts_with("no such branch: '")
+            || msg.starts_with("no upstream configured for branch '")
+            || msg.starts_with("upstream branch '"))
+}
+
+// object-name.c:reinterpret and repo_dwim_log resolve their inner branch
+// mark without the outer verification's nonfatal dangling-mark option.
+fn nested_mark(spec: &[u8]) -> bool {
+    let (name, _) = revision::split_path(spec);
+    let end = name.iter().position(|b| matches!(b, b'^' | b'~')).unwrap_or(name.len());
+    let (base, suffix) = name.split_at(end);
+    base.starts_with(b"@{-")
+        || base.starts_with(b"@@{")
+        || revision::branch_mark(revision::reflog::spelling(base))
+        || !suffix.is_empty() && !suffix.starts_with(b"^{")
 }
 
 // Range expansions are immediate output, not candidates for --verify. Resolve

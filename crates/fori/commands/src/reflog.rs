@@ -196,8 +196,9 @@ pub(crate) fn selector(
     input: &[u8],
     date: impl FnOnce(&[u8]) -> Result<u64>,
 ) -> Result<(&[u8], Option<usize>, Option<u64>)> {
-    if let Some(pos) = input.windows(2).position(|part| part == b"@{") {
-        let (name, tail) = input.split_at(pos);
+    let name = revision::reflog::spelling(input);
+    if name.len() != input.len() && !(name.is_empty() && input.starts_with(b"@{-")) && !revision::branch_mark(input) {
+        let tail = &input[name.len()..];
         let index = tail
             .strip_prefix(b"@{")
             .and_then(|v| v.strip_suffix(b"}"))

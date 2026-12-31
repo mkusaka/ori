@@ -10,6 +10,7 @@ pub(crate) mod signatures;
 use crate::{
     Context, ExitStatus,
     diff_tree::LogDiff,
+    format_patch::Mode as MergeDiff,
     output_error,
     pretty::{Entry, Format},
     ranges,
@@ -78,6 +79,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 | b"--author"
                 | b"--committer"
                 | b"--glob"
+                | b"--diff-merges"
                 | b"--grep-reflog"
                 | b"--encoding"
         );
@@ -274,30 +276,12 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let mut minimum = None;
     let mut notes = notes::Options::default();
     let mut full_diff = false;
-    if let Some(value) = ctx.repo.config.get("log.diffmerges")
-        && !matches!(
-            value,
-            b"off"
-                | b"none"
-                | b"1"
-                | b"first-parent"
-                | b"separate"
-                | b"c"
-                | b"combined"
-                | b"cc"
-                | b"dense-combined"
-                | b"r"
-                | b"remerge"
-                | b"m"
-                | b"on"
-        )
-    {
-        return Err(Error::invalid("bad config variable 'log.diffmerges'"));
-    }
+    let default_merge =
+        MergeDiff::parse(ctx.repo.config.get("log.diffmerges").unwrap_or(b"separate"), MergeDiff::Separate)
+            .map_err(|_| Error::invalid("bad config variable 'log.diffmerges'"))?;
     let mut root = ctx.repo.config.boolean("log.showroot", true)?;
     let mut merge_diff = None;
     let mut per_parent = false;
-    let mut non_dense = false;
     let mut blob_textconv = false;
     let mut verify = ctx.repo.config.boolean("log.showsignature", false)?;
     let mut refs =
@@ -541,44 +525,13 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"--ignore-submodules=untracked"
             | b"--ignore-submodules=dirty"
             | b"--ignore-submodules=all" => diff.push(a.clone()),
-            b"-m" | b"--diff-merges=on" => {
+            _ if let Some(mode) = merge_option(arg, default_merge, || iter.next().map(|s| s.as_bytes())) => {
+                // diff-merges.c resets the implied patch on each mode change.
+                // Explicit output formats survive; only supply a missing default later.
+                let mode = mode?;
                 per_parent = arg == b"-m";
-                let configured = ctx.repo.config.get("log.diffmerges");
-                non_dense = matches!(configured, Some(b"c" | b"combined"));
-                merge_diff = match configured {
-                    Some(b"1" | b"first-parent") => Some(MergeDiff::First),
-                    Some(b"off" | b"none") => Some(MergeDiff::Off),
-                    Some(b"c" | b"combined" | b"cc" | b"dense-combined") => Some(MergeDiff::Combined),
-                    Some(b"r" | b"remerge") => Some(MergeDiff::Remerge),
-                    _ if !per_parent => Some(MergeDiff::Separate),
-                    _ => None,
-                };
-            }
-            b"-c"
-            | b"--cc"
-            | b"--diff-merges=c"
-            | b"--diff-merges=combined"
-            | b"--diff-merges=cc"
-            | b"--diff-merges=dense-combined" => {
-                non_dense = matches!(arg, b"-c" | b"--diff-merges=c" | b"--diff-merges=combined");
-                merge_diff = Some(MergeDiff::Combined);
-                implicit_patch |= matches!(arg, b"-c" | b"--cc");
-            }
-            b"--remerge-diff" | b"--diff-merges=remerge" | b"--diff-merges=r" => {
-                merge_diff = Some(MergeDiff::Remerge);
-                if arg == b"--remerge-diff" {
-                    output = true;
-                    diff.push("-p".into());
-                }
-            }
-            b"--diff-merges=separate" | b"--diff-merges=m" => merge_diff = Some(MergeDiff::Separate),
-            b"--no-diff-merges" | b"--diff-merges=off" | b"--diff-merges=none" => merge_diff = Some(MergeDiff::Off),
-            b"--dd" | b"--diff-merges=1" | b"--diff-merges=first-parent" => {
-                merge_diff = Some(MergeDiff::First);
-                if arg == b"--dd" {
-                    output = true;
-                    diff.push("-p".into());
-                }
+                implicit_patch = matches!(arg, b"-c" | b"--cc" | b"--dd" | b"--remerge-diff");
+                merge_diff = (!per_parent || mode != MergeDiff::Separate).then_some(mode);
             }
             b"--root" => root = true,
             b"--no-root" => root = false,
@@ -961,7 +914,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             Err(err) => return crate::diff_tree::option_error(err),
         };
         let parsed = match LogDiff::parse(ctx, &bound) {
-            Ok(diff) => diff.non_dense(non_dense).collect_rename_limit(),
+            Ok(diff) => diff
+                .non_dense(matches!(merge_diff, Some(MergeDiff::Combined { dense: false, .. })))
+                .collect_rename_limit(),
             Err(err) => return crate::diff_tree::option_error(err),
         };
         if !line_specs.is_empty() && (full_diff || parsed.has_stats()) {
@@ -988,7 +943,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         } else if per_parent {
             MergeDiff::Separate
         } else if show {
-            MergeDiff::Combined
+            MergeDiff::Combined { dense: true, all_paths: false }
         } else {
             MergeDiff::Off
         }),
@@ -1017,13 +972,27 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         fori_core::Format::Sha256 => print::<Sha256>(ctx, list, opts),
     }
 }
-#[derive(Clone, Copy, PartialEq)]
-enum MergeDiff {
-    Remerge,
-    Separate,
-    Off,
-    First,
-    Combined,
+fn merge_option<'a>(
+    arg: &[u8],
+    default: MergeDiff,
+    next: impl FnOnce() -> Option<&'a [u8]>,
+) -> Option<Result<MergeDiff>> {
+    let value = match arg {
+        b"-m" => return Some(Ok(default)),
+        b"-c" => b"c".as_slice(),
+        b"--cc" => b"cc",
+        b"--dd" => b"1",
+        b"--remerge-diff" => b"r",
+        b"--no-diff-merges" => b"off",
+        b"--diff-merges" => {
+            let Some(value) = next().filter(|s| *s != b"--") else {
+                return Some(Err(Error::invalid("Option '--diff-merges' requires a value")));
+            };
+            value
+        }
+        _ => arg.strip_prefix(b"--diff-merges=")?,
+    };
+    Some(MergeDiff::parse(value, default))
 }
 
 struct Options {
@@ -1752,7 +1721,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             let mut bases = parents(&commit, graft);
             let parent = bases.next();
             let merge = bases.next().is_some();
-            let combined = merge && opts.merge_diff == MergeDiff::Combined;
+            let combined = merge && matches!(opts.merge_diff, MergeDiff::Combined { .. });
             let prefix = if graph.is_none() && lines.is_none() { opts.graph.prefix.as_slice() } else { &[] };
             if let Some(diff) = &mut opts.diff {
                 if let Some(g) = &graph {

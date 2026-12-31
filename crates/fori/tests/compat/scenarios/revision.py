@@ -317,6 +317,114 @@ def selectors(r):
     yield step('rev-parse', 'topic@{0}')
 
 
+def checkout_marks(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'topic', '--track', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'topic')
+    r.setup('checkout', '-q', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', '--set-upstream-to=topic', 'main')
+    r.setup('config', 'push.default', 'upstream')
+
+
+def walk_marks(*names):
+    for name in names:
+        yield step('log', '-g', '--format=%gD|%gd|%s', name)
+        yield step('reflog', 'show', '--format=%gD:%gs', name)
+        yield step('rev-list', '-g', '--count', name)
+
+
+def prior_entries(r):
+    checkout_marks(r)
+    yield from walk_marks('@{-1}@{0}', '@{-2}@{1}', '@{-1}@{now}', '@{-1}@{100000001}')
+    yield step('log', '-g', '--format=%gD:%s', '@{-2}@{1}', '@{-1}', '@{-2}')
+
+
+def prior_tracking(r):
+    checkout_marks(r)
+    yield from walk_marks('@{-1}@{u}', '@{-1}@{upstream}@{1}', '@{-2}@{U}@{now}', '@{-1}@{push}@{1}')
+
+
+def push_entries(r):
+    checkout_marks(r)
+    yield from walk_marks('@{push}', 'topic@{P}', 'main@{push}@{1}', '@{p}@{now}')
+
+
+def tracking_cutoffs(r):
+    checkout_marks(r)
+    for name in ('@{-1}@{4}', '@{-2}@{u}@{4}', '@{-1}@{push}@{100000001}', '@@{u}@{4}'):
+        yield step('rev-parse', '--verify', name)
+        yield step('log', '-1', '--format=%s', name)
+        yield step('log', '-g', '--format=%gD:%s', name)
+        yield step('rev-list', '--count', name)
+
+
+def prior_collision(r):
+    checkout_marks(r)
+    r.setup('tag', '--create-reflog', 'topic', 'HEAD')
+    yield from walk_marks('@{-1}', '@{-1}@{1}', '@{u}', '@{upstream}@{1}')
+    yield step('rev-parse', '--verify', '@{-1}')
+    yield step('rev-parse', '--verify', '@{-1}@{1}')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'log', '-g', '--format=%gD:%s', '@{-1}')
+
+
+def remote_marks(r):
+    checkout_marks(r)
+    r.setup('config', 'remote.origin.url', '../other')
+    r.setup('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('update-ref', '--create-reflog', 'refs/remotes/origin/main', 'HEAD^')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    yield from walk_marks('@{p}', '@{-2}@{u}@{1}')
+    r.setup('branch', 'origin/main', 'HEAD^')
+    yield from walk_marks('@{upstream}', '@{push}@{1}')
+
+
+def prior_missing(r):
+    checkout_marks(r)
+    yield from walk_marks('@{-0}', '@{-3}', '@{-3}@{u}')
+    r.setup('branch', '-D', 'topic')
+    yield from walk_marks('@{-1}', '@{-1}@{0}', '@{u}')
+    yield step('log', '-g', '@{-1}@{1}', '--')
+
+
+def negative_marks(r):
+    checkout_marks(r)
+    for name in ('@{-1}', '@{-2}@{1}', '@{u}', '@{-1}@{push}@{1}', 'topic@{u}@{now}'):
+        yield step('log', '-g', '--not', name)
+        yield step('rev-list', '-g', '--count', '^' + name)
+
+
+def prior_detached(r):
+    checkout_marks(r)
+    r.setup('checkout', '--detach', '-q', 'HEAD^')
+    r.setup('checkout', '-q', 'main')
+    yield from walk_marks('@{-1}', '@{-1}@{1}', '@{-1}@{u}')
+    yield step('log', '-g', '--not', '@{-1}')
+    yield step('rev-parse', '--verify', '@{-1}@{upstream}@{1}')
+    yield step('rev-parse', '--verify', '-q', '@{-1}@{u}')
+
+
+def prior_dropped(r):
+    checkout_marks(r)
+    r.setup('reflog', 'drop', 'HEAD')
+    for name in ('@{-1}', '@{-1}@{1}', '@{-1}@{u}'):
+        yield step('rev-parse', '--verify', '-q', name)
+        yield step('log', '-g', name)
+        yield step('rev-list', '--count', name)
+
+
+def quiet_marks(r):
+    checkout_marks(r)
+    r.setup('branch', '--unset-upstream', 'main')
+    r.setup('branch', '--unset-upstream', 'topic')
+    for name in ('@{u}', 'HEAD@{u}', '@@{u}', '@{u}@{1}', '@{-1}@{u}', '@{-3}@{u}', 'missing@{u}@{1}',
+                 '@{u}^', '@{u}^{}', '@{u}~0', '@{u}..main', '@{u}^!', '@{u}^@'):
+        yield step('rev-parse', '--verify', '-q', name)
+    yield step('rev-parse', '--verify', '@{u}..main')
+
+
 def selector_reads(*names):
     for name in names:
         yield step('rev-parse', '--verify', name)
@@ -2029,6 +2137,41 @@ def signature_merge_parents(r):
             yield step(cmd, '-1', '-m', '--diff-filter=' + status, '--name-status', '--show-signature',
                        '--format=%s:%GG%GG', signed)
             yield step('hash-object', 'calls')
+
+
+def merge_formats(r, *options):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    for command in ('log', 'show'):
+        for args in options:
+            yield step(command, '-1', '--format=%s', *args, 'HEAD')
+
+
+def remerge_formats(r):
+    yield from merge_formats(r, ('--remerge-diff', '--stat'), ('--remerge-diff', '--raw'),
+                             ('--stat', '--remerge-diff'), ('--remerge-diff', '--numstat'),
+                             ('--remerge-diff', '--raw', '-p'), ('--stat', '-p', '--remerge-diff'))
+
+
+def first_parent_formats(r):
+    yield from merge_formats(r, ('--dd', '--stat'), ('--raw', '--dd'), ('--dd', '--shortstat'),
+                             ('--dd', '--summary'), ('--dd', '--stat', '-p'), ('--dd',))
+
+
+def merge_mode_order(r):
+    yield from merge_formats(r, ('--dd', '--diff-merges=r'), ('--remerge-diff', '-m'),
+                             ('-m', '--diff-merges=r'), ('--cc', '--remerge-diff', '--stat'))
+    for args in (('--dd', '--diff-merges=r'), ('-c', '--diff-merges=off'), ('--cc', '--diff-merges=m'),
+                 ('--remerge-diff', '--no-diff-merges'), ('--remerge-diff', '-m', '-p')):
+        yield step('log', '-1', '--format=%s', *args, 'HEAD^')
+
+
+def merge_mode_values(r):
+    yield from merge_formats(r, ('--diff-merges', 'remerge', '--stat'), ('--diff-merges', 'first-parent', '--raw'),
+                             ('--diff-merges', 'cc'), ('--diff-merges', 'off'))
+    for args in (('--diff-merges',), ('--diff-merges', '--'), ('--diff-merges', '-g'), ('--diff-merges=bad',)):
+        yield step('log', '-1', *args)
+    yield step('-c', 'log.diffMerges=first-parent', 'show', '--diff-merges=m', '--stat', 'HEAD')
 
 
 def merge_status_combined(r):
@@ -4119,6 +4262,17 @@ cases = {
     'revision.local-upstream': local_upstream,
     'revision.metadata-names': metadata_names,
     'revision.selectors': selectors,
+    'revision.mark-prior-entries': prior_entries,
+    'revision.mark-prior-tracking': prior_tracking,
+    'revision.mark-push-entries': push_entries,
+    'revision.mark-tracking-cutoffs': tracking_cutoffs,
+    'revision.mark-prior-collision': prior_collision,
+    'revision.mark-remote': remote_marks,
+    'revision.mark-prior-missing': prior_missing,
+    'revision.mark-negative': negative_marks,
+    'revision.mark-prior-detached': prior_detached,
+    'revision.mark-prior-dropped': prior_dropped,
+    'revision.mark-quiet': quiet_marks,
     'revision.selector-empty': selector_empty,
     'revision.selector-symbolic': selector_symbolic,
     'revision.selector-dropped': selector_dropped,
@@ -4140,6 +4294,10 @@ cases = {
     'revision.object-show': object_show,
     'revision.object-merges': object_merges,
     'revision.signature-merge-parents': signature_merge_parents,
+    'revision.merge-remerge-formats': remerge_formats,
+    'revision.merge-first-parent-formats': first_parent_formats,
+    'revision.merge-mode-order': merge_mode_order,
+    'revision.merge-mode-values': merge_mode_values,
     'revision.merge-status-combined': merge_status_combined,
     'revision.merge-status-parents': merge_status_parents,
     'revision.merge-status-implicit': merge_status_implicit,

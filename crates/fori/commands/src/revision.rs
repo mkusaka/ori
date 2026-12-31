@@ -146,10 +146,23 @@ pub(super) fn number(digits: &[u8]) -> Result<usize> {
     std::str::from_utf8(digits).ok().and_then(|s| s.parse().ok()).ok_or_else(missing)
 }
 
-pub(crate) fn upstream_selector(name: &[u8]) -> bool {
-    name.rsplit(|&c| c == b'@').next().is_some_and(|s| {
-        name.contains(&b'@') && (s.eq_ignore_ascii_case(b"{u}") || s.eq_ignore_ascii_case(b"{upstream}"))
+fn mark(name: &[u8], short: &[u8], long: &[u8]) -> bool {
+    name.iter().rposition(|&c| c == b'@').is_some_and(|at| {
+        let suffix = &name[at..];
+        suffix.eq_ignore_ascii_case(short) || suffix.eq_ignore_ascii_case(long)
     })
+}
+
+fn push_selector(name: &[u8]) -> bool {
+    mark(name, b"@{p}", b"@{push}")
+}
+
+pub(crate) fn upstream_selector(name: &[u8]) -> bool {
+    mark(name, b"@{u}", b"@{upstream}")
+}
+
+pub(crate) fn branch_mark(name: &[u8]) -> bool {
+    upstream_selector(name) || push_selector(name)
 }
 
 // The first DWIM rule tries the literal name. Do not read repository
@@ -186,6 +199,7 @@ fn base<H: HashKind>(
     if let Some(id) = Id::from_hex(name) {
         return Ok(Revision { id, name: None, mode: None });
     }
+    let original = name;
     let previous;
     let name = if let Some(rest) = name.strip_prefix(b"@{-") {
         let end = rest.iter().position(|&b| b == b'}').ok_or_else(missing)?;
@@ -195,8 +209,15 @@ fn base<H: HashKind>(
             return Err(missing());
         }
         let n = number(count)?.checked_sub(1).ok_or_else(missing)?;
-        let mut branch = crate::refs::previous::<H>(ctx, n)?.ok_or_else(missing)?;
+        let mut branch = if listing {
+            reflog::previous(&*refs::<H>(&ctx.repo.layout)?, n)?
+        } else {
+            crate::refs::previous::<H>(ctx, n)?.ok_or_else(missing)?
+        };
         if let Some(id) = Id::from_hex(&branch) {
+            if listing && (branch_mark(tail) || branch_mark(reflog::spelling(tail))) {
+                return Err(Error::invalid(format!("no such branch: '{id}'")));
+            }
             return if tail.is_empty() { Ok(Revision { id, name: None, mode: None }) } else { Err(missing()) };
         }
         branch.extend_from_slice(tail);
@@ -213,8 +234,8 @@ fn base<H: HashKind>(
         Some((parts.next()?, suffix))
     }) {
         let branch = branch.strip_suffix(b"@").ok_or_else(missing)?;
-        let push = suffix.eq_ignore_ascii_case(b"p") || suffix.eq_ignore_ascii_case(b"push");
-        if push || suffix.eq_ignore_ascii_case(b"u") || suffix.eq_ignore_ascii_case(b"upstream") {
+        let push = push_selector(name);
+        if push || upstream_selector(name) {
             let current;
             let branch = if matches!(branch, b"" | b"@" | b"HEAD") {
                 current = store.resolve(RefName::new(b"HEAD")?)?;
@@ -268,7 +289,8 @@ fn base<H: HashKind>(
                 }
                 let prior = base::<H>(ctx, branch, Hint::Any, false, source)?;
                 let full = prior.name.ok_or_else(missing)?;
-                let id = selector.select(&*store, prior.id, branch, RefName::new(&full)?, warn_reflog)?;
+                let label = if listing { reflog::spelling(original) } else { branch };
+                let id = selector.select(&*store, prior.id, label, RefName::new(&full)?, warn_reflog)?;
                 return Ok(Revision { id, name: None, mode: None });
             }
             (branch, Some(selector))
@@ -283,10 +305,11 @@ fn base<H: HashKind>(
     if let Some(selector) = log
         && listing
     {
-        let found = reflog::lookup(ctx, &*store, name, true, warn_reflog)?.ok_or_else(missing)?;
+        let label = reflog::spelling(original);
+        let found = reflog::lookup(ctx, &*store, name, label, true, warn_reflog)?.ok_or_else(missing)?;
         let id = if let Some(full) = found.log_name() {
             let entries = store.reflog(RefName::new(full)?)?;
-            selector.select_log(&entries, found.id, name, full, warn_reflog)?
+            selector.select_log(&entries, found.id, label, full, warn_reflog)?
         } else {
             selector.empty(found.id, &found.name)?
         };
@@ -344,7 +367,8 @@ fn base<H: HashKind>(
                         **ambiguous = true;
                     }
                     if report || warn && !matches!(source, Source::Parse(..)) {
-                        eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(name));
+                        let label = if listing { original } else { name };
+                        eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(label));
                     }
                     break;
                 }
