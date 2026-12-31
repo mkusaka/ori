@@ -148,10 +148,62 @@ struct Destination {
     // A same-name copy still needs its guard while replacing the log.
     hold: Option<Reservation>,
     retire_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
+    deletion: Option<DestinationDeletion>,
+    previous: Option<(PathBuf, Option<fs::Metadata>)>,
     nested: Option<Nested>,
 }
 
+// A forced rename has a second deletion transaction. Prepare both vetoes
+// before removing the source, not in a second, independently visible write.
+struct DestinationDeletion {
+    line: Vec<u8>,
+    packed: bool,
+}
+
+impl DestinationDeletion {
+    fn prepare<H: HashKind>(
+        dest: Edit<'_, H>,
+        packed: bool,
+        hook: &mut Option<&mut dyn TransactionHook>,
+    ) -> Result<Self> {
+        let mut line = Vec::new();
+        let deletion = Edit { expected: Expected::Any, change: Change::Delete, ..dest };
+        hook_line(&mut line, &deletion, dest.name.as_bytes());
+        let mut prepare = || {
+            notify(hook, Phase::Preparing, &line)?;
+            if packed {
+                notify(hook, Phase::Preparing, &line)?;
+                notify(hook, Phase::Prepared, &line)?;
+            } else {
+                abort_deletes(hook, &line);
+            }
+            notify(hook, Phase::Prepared, &line).inspect_err(|_| {
+                if packed {
+                    abort_deletes(hook, &line);
+                }
+            })
+        };
+        prepare().inspect_err(|_| abort_deletes(hook, &line))?;
+        Ok(Self { line, packed })
+    }
+
+    fn finish(&self, hook: &mut Option<&mut dyn TransactionHook>, packed: Phase, loose: Phase) {
+        if self.packed {
+            let _ = notify(hook, packed, &self.line);
+        }
+        let _ = notify(hook, loose, &self.line);
+    }
+}
+
 impl Destination {
+    fn check_previous(&self) -> Result<()> {
+        match &self.previous {
+            Some((path, Some(stamp))) => check_generation(path, stamp),
+            Some((path, None)) => expect_absent(path),
+            None => Ok(()),
+        }
+    }
+
     fn check_locks(&self) -> Result<()> {
         for (lock, owner) in self.reference.iter().chain(&self.hold) {
             check_reservation(lock, owner)?;
@@ -212,7 +264,7 @@ impl Destination {
             if let Some((reference, stamp)) = &self.reference {
                 check_draft(reference.path(), stamp)?;
             }
-            Ok(())
+            self.check_previous()
         };
         if let Err(error) = validate() {
             self.rollback(shared, installed);
@@ -481,6 +533,9 @@ pub struct Prepared<'a> {
 impl Drop for Prepared<'_> {
     fn drop(&mut self) {
         self.updates.clear();
+        if let Some(deletion) = self.destination.as_ref().and_then(|dest| dest.deletion.as_ref()) {
+            deletion.finish(&mut self.hook, Phase::Aborted, Phase::Aborted);
+        }
         if let Some(packed) = self.packed.take()
             && packed.replacement.is_some()
         {
@@ -618,8 +673,8 @@ pub(crate) fn check_draft(path: &Path, expected: &fs::Metadata) -> Result<()> {
 fn expect_absent(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io("inspect reflog", path, e)),
-        Ok(_) => Err(Error::invalid(format!("reflog appeared during reference update: {}", path.display()))),
+        Err(e) => Err(Error::io("inspect reference path", path, e)),
+        Ok(_) => Err(Error::invalid(format!("path appeared during reference update: {}", path.display()))),
     }
 }
 
@@ -939,6 +994,7 @@ impl Prepared<'_> {
         }
         if let Some(dest) = &self.destination {
             dest.check_locks()?;
+            dest.check_previous()?;
             if let Some((draft, _)) = &dest.restore {
                 check_draft(draft.file.path(), &draft.stamp)?;
             }
@@ -955,6 +1011,21 @@ impl Prepared<'_> {
             packed.guard.check(packed.replacement.as_ref())?;
         }
         let mut hook = self.hook.take();
+        let deletion = self.destination.as_mut().and_then(|dest| dest.deletion.take());
+        let result = self.finish(&mut hook);
+        if let Some(deletion) = deletion {
+            let (packed, loose) = match &result {
+                Ok(()) => (Phase::Committed, Phase::Committed),
+                // Late cleanup failure leaves the new loose tip authoritative.
+                Err(e) if e.is_ref_published() => (Phase::Aborted, Phase::Committed),
+                Err(_) => (Phase::Aborted, Phase::Aborted),
+            };
+            deletion.finish(&mut hook, packed, loose);
+        }
+        result
+    }
+
+    fn finish(&mut self, hook: &mut Option<&mut dyn TransactionHook>) -> Result<()> {
         for (log, _) in self.replay.drain(..) {
             log.commit()?;
             crate::published();
@@ -1045,7 +1116,7 @@ impl Prepared<'_> {
                 drop(log);
                 prune(&path, depth);
             }
-            let _ = notify(&mut hook, Phase::Committed, &packed.lines);
+            let _ = notify(hook, Phase::Committed, &packed.lines);
         }
         for item in &self.updates {
             if matches!(item.action, Action::Delete(_)) {
@@ -1078,7 +1149,7 @@ impl Prepared<'_> {
             }
         }
         self.packed = None;
-        let _ = notify(&mut hook, Phase::Committed, &self.lines);
+        let _ = notify(hook, Phase::Committed, &self.lines);
         if let Some(dest) = self.destination.take() {
             dest.publish(self.shared)?;
         }
@@ -1237,7 +1308,7 @@ impl<H: HashKind> Files<H> {
         } else {
             (None, None)
         };
-        // Only the old branch deletion is a transaction in the files backend.
+        // The destination write is not itself a transaction. Its deletion, if any, is separate.
         let mut prepared =
             self.prepare_inner(tx, usize::from(rename), None, (same && rename).then_some(id), source_lock)?;
         prepared.created = created;
@@ -1294,7 +1365,36 @@ impl<H: HashKind> Files<H> {
             let name = dest.name.as_bytes().to_vec();
             destination.retire_shadow = Some(Box::new(move || files.retire_shadow(name, &installed, &path, &expected)));
         }
-        prepared.destination = Some(Box::new(destination));
+        let destination = prepared.destination.insert(Box::new(destination));
+        if rename && !same {
+            // A hook can write through the loose lock, even after source deletion.
+            let path = self.path(dest.name, false)?;
+            if dest.expected == Expected::Missing {
+                destination.previous = Some((path, None));
+                return Ok(prepared);
+            }
+            let stamp = match path.symlink_metadata() {
+                Ok(stamp) => Some(stamp),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(Error::io("inspect branch destination", &path, e)),
+            };
+            destination.previous = Some((path, stamp));
+            let current = self.read(dest.name)?;
+            let direct = match current {
+                Some(Target::Direct(id, _)) => Some(id),
+                _ => None,
+            };
+            if !dest.expected.matches(current.as_ref(), direct) {
+                return Err(Error::invalid("destination changed during rename hook"));
+            }
+            if current.is_some() && prepared.hook.is_some() {
+                destination.deletion =
+                    Some(DestinationDeletion::prepare(dest, destination.retire_shadow.is_some(), &mut prepared.hook)?);
+                if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
+                    return Err(Error::invalid("source changed during rename hook"));
+                }
+            }
+        }
         Ok(prepared)
     }
 

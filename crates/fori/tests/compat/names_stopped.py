@@ -3078,6 +3078,95 @@ def overwrite_races(base, trace, table, algorithm):
         check(not list(r.dot.rglob('*.lock')), case)
 
 
+def destination_hooks(base, trace, algorithm):
+    for packed in (False, True):
+        phases = (['preparing', 'preparing', 'prepared', 'prepared'] if packed
+                  else ['preparing', 'aborted', 'prepared'])
+        cases = ['allow', 'source', 'target', 'late', 'install', 'new-prepared', 'new-committed']
+        if packed:
+            cases.append('cleanup')
+        cases.extend(i for i, phase in enumerate(phases, 1) if phase != 'aborted')
+        for case in cases:
+            r = Repo(base / str(packed) / str(case), FORI, trace, False, algorithm=algorithm)
+            if FORI == r.upstream:
+                return  # Native prepublication and rollback guarantees.
+            fresh = case in ('new-prepared', 'new-committed')
+            r.git('branch source')
+            if not fresh:
+                r.git('branch target HEAD~')
+            third = r.commit('third')
+            r.git('config branch.source.description preserve')
+            if packed:
+                r.git('pack-refs --all')
+            hook = r.dot / 'hooks/reference-transaction'
+            hook.write_text('''#!/bin/sh
+read old new ref || exit 1
+echo "$1 $old $new $ref" >>events
+if test "$ref" = refs/heads/target; then
+    echo "$1" >>dest
+    test "$(wc -l <dest)" -ne "$VETO" || exit 1
+    if test "$1" = prepared && test ! -e written; then
+        case "$PEER" in
+            source|target) echo "$TIP" >.git/refs/heads/"$PEER"; touch written ;;
+        esac
+    fi
+elif test "$ref" = refs/heads/source; then
+    case "$PEER:$1" in
+        late:committed|new-prepared:prepared|new-committed:committed) echo "$TIP" >.git/refs/heads/target ;;
+    esac
+fi
+exit 0
+''')
+            hook.chmod(0o755)
+            r.env.update(VETO=str(case if isinstance(case, int) else 0), PEER=str(case), TIP=third)
+            before = r.snapshot()
+            logs = r.dot / 'logs/refs/heads'
+            history = {p.name: p.read_bytes() for p in logs.iterdir()}
+            config = (r.dot / 'config').read_bytes()
+            command = 'branch -M source target'
+            if case in ('install', 'cleanup'):
+                events, hit = r.base / 'io', r.base / 'hit'
+                events.touch()
+                path = r.dot / ('packed-refs' if case == 'cleanup' else 'refs/heads/target')
+                with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='rename', OV_IO_LEAF=str(path),
+                                OV_IO_NTH='2' if case == 'cleanup' else '1', OV_IO_ERR=str(errno.EIO),
+                                OV_IO_HIT=str(hit)):
+                    p = r.run(command, exe=FORI)
+                check(hit.is_dir(), (case, p))
+            else:
+                p = r.run(command, exe=FORI)
+            check(p.returncode == (0 if case == 'allow' else 128) and not p.stdout, (case, p))
+            rows = [line.split() for line in (r.root / 'events').read_text().splitlines()]
+            zero = '0' * len(r.a)
+            target = [row for row in rows if row[-1] == 'refs/heads/target']
+            if fresh:
+                expected = []
+            elif isinstance(case, int):
+                expected = phases[:case] + ['aborted'] * (2 if packed and case == 4 else 1)
+                check(f"in '{phases[case - 1]}' phase".encode() in p.stderr, (case, p))
+            elif case == 'cleanup':
+                expected = phases + ['aborted', 'committed']
+            else:
+                expected = phases + ['committed' if case == 'allow' else 'aborted'] * (2 if packed else 1)
+            check(target == [[phase, zero, zero, 'refs/heads/target'] for phase in expected], (case, rows))
+            if case in ('allow', 'cleanup'):
+                check(r.oid('target') == r.b and not r.git('branch --list source'), case)
+                check(r.git('config branch.target.description') == b'preserve', case)
+            else:
+                check({p.name: p.read_bytes() for p in logs.iterdir()} == history, case)
+                check((r.dot / 'config').read_bytes() == config, case)
+                if fresh or case in ('source', 'target', 'late'):
+                    check(r.oid('source') == (third if case == 'source' else r.b), case)
+                    check(r.oid('target') == (r.a if case == 'source' else third), case)
+                else:
+                    check(before == r.snapshot(), (case, 'changed repository'))
+                if isinstance(case, int) or case in ('source', 'target'):
+                    check(all(row[0] != 'committed' for row in rows), (case, rows))
+            check(not list(r.dot.rglob('*.lock')) and not list(logs.parent.glob('.tmp-*-log')), case)
+            check(not (r.dot / 'packed-refs.new').exists() and not r.errors, (case, r.errors))
+            r.git('fsck --full --strict')
+
+
 def source_veto(base, trace, algorithm):
     for phase in ('preparing', 'prepared'):
         r = Repo(base / phase, FORI, trace, False, algorithm=algorithm)
@@ -3804,6 +3893,7 @@ if __name__ == '__main__':
                 paired_recovery(root / 'recovery' / algo / str(branch_first), injection, algo, branch_first)
             for case in ('append', 'expire', 'relock', 'compact'):
                 recovery_during_publication(root / 'saved' / algo / case, injection, algo, case)
+            destination_hooks(root / 'destination-hooks' / algo, injection, algo)
             source_veto(root / 'source-veto' / algo, injection, algo)
             for policy in ('normal', 'always', 'existing', 'packed'):
                 rewrite_retry(root / 'rewrite' / algo / policy, injection, algo, policy)

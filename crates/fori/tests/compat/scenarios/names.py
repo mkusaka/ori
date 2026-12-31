@@ -1948,6 +1948,35 @@ def relocation_veto(r, phase):
     yield step('config', '--get-regexp', '^branch[.]')
 
 
+def replacement_hooks(r):
+    seed(r)
+    r.setup('branch', 'packed')
+    r.setup('branch', 'shadow')
+    r.setup('pack-refs', '--all')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', '-f', 'shadow')
+    r.setup('branch', 'loose')
+    r.setup('branch', 'copy')
+    r.setup('symbolic-ref', 'refs/heads/dangling', 'refs/heads/unborn')
+    for name in ('packed', 'shadow', 'loose', 'dangling', 'copy', 'fresh'):
+        r.setup('branch', 'from-' + name)
+    r.setup('config', 'hook.observe.event', 'reference-transaction')
+    r.setup('config', 'hook.observe.command', './observe')
+    hook = r.write('observe', b'''#!/bin/sh
+while read old new ref; do
+    case "$ref" in
+        refs/heads/from-*) ;;
+        *) echo "$1 $old $new $ref" >>trace ;;
+    esac
+done
+''')
+    hook.chmod(0o755)
+    for name in ('packed', 'shadow', 'loose', 'dangling', 'copy', 'fresh'):
+        yield step('branch', '-C' if name == 'copy' else '-M', 'from-' + name, name)
+        yield step('reflog', 'show', '--format=%H:%gs', name)
+    yield step('show-ref', '--heads')
+
+
 def relocation_hooks(r):
     seed(r)
     hook = r.write('.git/hooks/reference-transaction',
@@ -5252,6 +5281,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.tag-modes': tag_modes, 'names.tag-display-switches': tag_display_switches,
          'names.tag-option-errors': tag_option_errors,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
+         'names.replacement-hooks': replacement_hooks,
          'names.relocate-destinations': relocate_destinations,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
          'names.mixed-verification': mixed_verification, 'names.verification-options': verification_options,
