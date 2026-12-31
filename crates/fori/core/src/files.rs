@@ -829,7 +829,11 @@ impl Lock {
     }
 
     pub fn commit(self) -> Result<()> {
-        self.close()?.commit()
+        // Only an explicit reseal may replace a protected reservation's generation.
+        if live().get(&self.temp.guard.1).is_some_and(|file| file.sealed.is_some()) {
+            return self.close()?.commit();
+        }
+        self.close_sealed()?.0.commit()
     }
 }
 

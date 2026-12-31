@@ -19,6 +19,7 @@ from hook_indexes import check_hook_indexes
 from index_preimages import check_indexes
 from install_collisions import check_collisions
 from journal_locks import check_journals
+from lock_commits import check_lock_commits
 from marker_reservations import check_reservations
 from migration_drafts import check_migration_drafts
 from migration_switch import check_switch
@@ -197,6 +198,7 @@ if __name__ == '__main__':
         check_drafts(base / 'drafts', trace)
         check_collisions(base / 'install-collisions', trace)
         check_publication_drafts(base / 'publication-drafts', trace)
+        check_lock_commits(base / 'direct-commits', trace)
         check_config_drafts(base / 'config-drafts', trace)
         check_migration_drafts(base / 'migration-drafts', trace)
         check_switch(base / 'migration-switch', trace)

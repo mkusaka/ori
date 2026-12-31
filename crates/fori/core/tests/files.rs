@@ -147,6 +147,59 @@ fn closed_private_name_is_retained_without_rename() -> Test {
 }
 
 #[test]
+fn direct_lock_commit_does_not_adopt_an_alias_or_reseal_a_reservation() -> Test {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("fori-direct-lock-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let target = dir.join("output");
+    fs::write(&target, b"previous")?;
+    let previous = target.metadata()?.ino();
+    let alias = dir.join("alias");
+    for change in ["alias", "edit", "mode", "replace"] {
+        let mut lock = Lock::take(&target, FileMode::Private)?;
+        let path = lock.path().to_owned();
+        if change == "alias" {
+            lock.write_all(b"candidate")?;
+            fs::hard_link(&path, &alias)?;
+        } else {
+            lock.protect_empty()?;
+            match change {
+                "edit" => fs::write(&path, b"peer")?,
+                "mode" => fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?,
+                _ => {
+                    fs::rename(&path, &alias)?;
+                    fs::write(&path, b"replacement")?;
+                }
+            }
+        }
+        let stamp = path.metadata()?;
+        let contents = fs::read(&path)?;
+        assert!(lock.commit().is_err(), "{change}");
+        assert_eq!(target.metadata()?.ino(), previous);
+        assert_eq!(fs::read(&target)?, b"previous");
+        let after = path.metadata()?;
+        assert_eq!((after.ino(), after.mode(), after.nlink()), (stamp.ino(), stamp.mode(), stamp.nlink()));
+        assert_eq!(fs::read(&path)?, contents);
+        if alias.exists() {
+            fs::remove_file(&alias)?;
+        }
+        fs::remove_file(path)?;
+    }
+    let empty = Lock::take(&target, FileMode::Private)?;
+    empty.protect_empty()?;
+    empty.commit()?;
+    assert!(fs::read(&target)?.is_empty());
+    let mut resumed = Lock::take(&target, FileMode::Private)?;
+    resumed.protect_empty()?;
+    resumed.resume_empty()?;
+    resumed.write_all(b"ready")?;
+    resumed.commit()?;
+    assert_eq!(fs::read(&target)?, b"ready");
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn direct_publication_requires_a_private_writer_at_close() -> Test {
     use std::os::unix::fs::MetadataExt;
     let dir = std::env::temp_dir().join(format!("fori-private-publish-{}", std::process::id()));
