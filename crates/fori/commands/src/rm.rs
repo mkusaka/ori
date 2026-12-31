@@ -225,6 +225,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
         objects.read(id, buf).map(|_| ())
     })?;
     let mut files: Vec<(fori_index::Entry<'_, H>, Option<fori_work::FileStat>, bool)> = Vec::new();
+    let mut reported = Vec::new();
     let mut seen = vec![None; words.len()];
     let mut skipped = vec![None; words.len()];
     let mut collapsed = false;
@@ -249,29 +250,37 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
             continue;
         }
         let link = entry.mode == 0o160000 && !opts.cached;
-        let forced_file = opts.force
-            && recollapse.is_none()
+        let conflict_file = recollapse.is_none()
             && !entry.flags.skip_worktree
-            && entry.mode & 0o170000 == 0o100000
-            && actual.is_some_and(|file| file.mode & 0o170000 == 0o100000);
+            && matches!(entry.mode & 0o170000, 0o100000 | 0o120000)
+            && (opts.cached || actual.is_some_and(|file| matches!(file.mode & 0o170000, 0o100000 | 0o120000)));
         if (link && (sparse || recollapse.is_some() || entry.flags.skip_worktree))
             || (entry.stage != 0
-                && (sparse || (actual.is_some() && !(link || forced_file || opts.cached && opts.force))))
+                && (sparse || (actual.is_some() && !(link || conflict_file || opts.cached && opts.force))))
             || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000 | 0o040000))
         {
             return Err(Error::unsupported("rm populated conflict, sparse or submodule path"));
         }
-        // A conflicted name needs one removal, not one per stage. Forced
-        // --cached never touches the worktree; splice saves the stages in REUC.
+        // One removal per conflicted name; splice saves all stages in REUC.
         if entry.stage != 0
             && let Some((prior, _, _)) = files.last().filter(|(prior, _, _)| prior.path == entry.path)
         {
             if !opts.cached && (prior.mode == 0o160000) != link {
                 return Err(Error::unsupported("mixed gitlink conflict"));
             }
+            if !opts.quiet && spec.matches_later_stage(entry.path, entry.mode == 0o160000, attrs.as_ref())? {
+                reported.push(entry.path);
+            }
             continue;
         }
-        if !opts.force && !entry.flags.intent_to_add && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
+        if !opts.quiet {
+            reported.push(entry.path);
+        }
+        if !opts.force
+            && entry.stage == 0
+            && !entry.flags.intent_to_add
+            && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000)
+        {
             source.cleaner.preflight(entry.path)?;
         }
         files.push((entry, *actual, false));
@@ -380,7 +389,9 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
     let mut names = Vec::new();
     let mut plan = Vec::with_capacity(files.len());
     for (entry, actual, staged) in files {
+        // Removing an unmerged file resolves it; no stage is a clean worktree baseline.
         if !opts.force
+            && entry.stage == 0
             && let Some(file) = actual
             // A directory replacing a tracked file is never a blob to hash.
             // The worktree phase uses unlinkat without REMOVEDIR, so a
@@ -443,12 +454,9 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
         }
         return Ok(ExitStatus::Failure);
     }
-    if !opts.quiet {
-        for (range, _) in &plan {
-            let name = names.get(range.clone()).ok_or_else(|| Error::corrupt("removal path"))?;
-            for part in [b"rm '".as_slice(), name, b"'\n"] {
-                ctx.out.write_all(part).map_err(output_error)?;
-            }
+    for name in reported {
+        for part in [b"rm '".as_slice(), name, b"'\n"] {
+            ctx.out.write_all(part).map_err(output_error)?;
         }
     }
     if !opts.dry {

@@ -681,6 +681,20 @@ impl Pathspec {
         }
         Ok(selected)
     }
+    /// After an exact literal hit, Git skips that argument on later stages of
+    /// the same selected path. Other positive arguments can still match it.
+    pub fn matches_later_stage(&self, path: &[u8], directory: bool, attrs: Option<&Resolved<'_>>) -> Result<bool> {
+        for item in &self.items {
+            if !item.magic.exclude
+                && let Some(kind) = item.match_kind(path, directory)
+                && (kind != PathMatch::Exact || item.pattern.is_some())
+                && item.attributes_match(attrs)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(self.only_negative)
+    }
     /// A partial selection below a collapsed row needs its logical entries.
     pub fn needs_expansion(&self, dir: &[u8]) -> bool {
         self.items.iter().any(|item| {
