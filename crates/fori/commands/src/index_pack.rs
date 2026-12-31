@@ -500,7 +500,7 @@ fn receive<H: HashKind>(
     };
     let status = |external| if mode.connected && external { ExitStatus::Failure } else { ExitStatus::Success };
     if let Some(verify) = mode.verify {
-        return received.inspect(mode.connected, |verified, external| {
+        return received.inspect(mode.connected, |verified, external, missing_modules| {
             progress(verified)?;
             let path = opts.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
             let index = crate::verify_pack::index::<H>(path)?;
@@ -512,6 +512,9 @@ fn receive<H: HashKind>(
                 verified.verify_index(&index).map_err(|e| Error::invalid(format!("index validation error: {e}")))?;
             if !matches!(verify, Verify::Quiet) {
                 crate::verify_pack::report(&mut out, &rows, matches!(verify, Verify::Summary)).map_err(output_error)?;
+            }
+            for id in missing_modules {
+                writeln!(out, "{id}").map_err(output_error)?;
             }
             Ok(status(external))
         });

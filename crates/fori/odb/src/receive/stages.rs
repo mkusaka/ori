@@ -80,21 +80,29 @@ impl<'a, H: HashKind> Received<'a, H> {
         tips: Option<&[fori_core::Id<H>]>,
         recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
     ) -> Result<Verified<'a, H>> {
-        self.verify_inner(None, links, tips, recover)
+        let mut checks = super::fsck::Checks { store: self.store, inspection: None, missing_modules: Vec::new() };
+        self.verify_inner(&mut checks, links, tips, recover)
     }
 
     /// Read-only pack inspection may skip structurally unusable duplicate packs.
     /// Keep the receipt borrowed: publication requires normal verification.
-    pub fn inspect<T>(self, connected: bool, report: impl FnOnce(&Verified<'a, H>, bool) -> Result<T>) -> Result<T> {
+    /// Report any missing .gitmodules IDs after index validation and statistics.
+    pub fn inspect<T>(
+        self,
+        connected: bool,
+        report: impl FnOnce(&Verified<'a, H>, bool, &[fori_core::Id<H>]) -> Result<T>,
+    ) -> Result<T> {
         let indexes = self.store.inspection_indexes()?;
         let mut links = InspectionLinks { store: self.store, indexes: indexes.clone(), external: false };
-        let verified = self.verify_inner(Some(&indexes), &mut links, connected.then_some(&[]), |_| Ok(None))?;
-        report(&verified, links.external)
+        let mut checks =
+            super::fsck::Checks { store: self.store, inspection: Some(&indexes), missing_modules: Vec::new() };
+        let verified = self.verify_inner(&mut checks, &mut links, connected.then_some(&[]), |_| Ok(None))?;
+        report(&verified, links.external, &checks.missing_modules)
     }
 
     fn verify_inner(
         mut self,
-        inspection: Option<&Catalog<H>>,
+        checks: &mut super::fsck::Checks<'_, H>,
         links: &mut impl Connectivity<H>,
         tips: Option<&[fori_core::Id<H>]>,
         recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
@@ -155,10 +163,10 @@ impl<'a, H: HashKind> Received<'a, H> {
         }
         let source = matches!(self.source, Source::Existing(_)).then_some(self.batch.checksum);
         let mut local =
-            resolver.check_existing(self.store, items, source, self.options.promisor.is_some(), inspection)?;
+            resolver.check_existing(self.store, items, source, self.options.promisor.is_some(), checks.inspection)?;
         let check_links = tips.is_some() || self.options.promisor.is_some();
         if check_links || self.options.strict || self.options.fsck_objects {
-            resolver.strict(items, links, &self.options, self.store, check_links, &mut local)?;
+            resolver.strict(items, links, &self.options, checks, check_links, &mut local)?;
         }
         if let Some(tips) = tips {
             let mut local = self.store.reader();

@@ -134,7 +134,14 @@ impl<H: HashKind> Inspection<H> {
         };
         match kind {
             ObjectKind::Commit => commit(bytes, policy, link),
-            ObjectKind::Tree => tree(bytes, policy, &mut self.files, link),
+            ObjectKind::Tree => tree(
+                bytes,
+                policy,
+                |id, file| {
+                    self.files.insert((id, file));
+                },
+                link,
+            ),
             ObjectKind::Tag => tag(bytes, policy, link),
             ObjectKind::Blob => Ok(()),
         }

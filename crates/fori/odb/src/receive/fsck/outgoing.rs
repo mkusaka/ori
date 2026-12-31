@@ -1,5 +1,5 @@
-//! Git probes outgoing links in oidset slot order. The first miss refreshes
-//! its pack list and makes subsequent incoming objects appear marked.
+//! Git collects outgoing links and queued .gitmodules checks in separate
+//! oidsets, both populated in object resolution order.
 
 use super::super::{Entry, Item, Resolver};
 use crate::oidset::{Link, OidSetOrder};

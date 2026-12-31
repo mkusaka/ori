@@ -3782,6 +3782,135 @@ def check_sidecar_input(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def check_verify_special(repo, tool, case):
+    kind, mode = case.removeprefix('verify-special-').split('-', 1)
+    modules = kind == 'modules'
+    name = b'.gitmodules' if modules else b'.gitattributes'
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    victim, = directory.glob('*.pack')
+    valid = b'[submodule "sub"]\npath = sub\n' if modules else b'a text\n'
+    bad = b'[submodule "sub"]\npath = -bad\n' if modules else b'x' * 2048 + b'\n'
+    invalid = mode in ('error', 'warn', 'skip', 'ignore', 'local-error')
+    data = bad if invalid else valid
+    blob = git('hash-object', '-w', '--stdin', data=data).strip()
+    if mode == 'wrong':
+        blob = git('rev-parse', 'HEAD^{tree}').strip()
+    raw = b'100644 ' + name + b'\0' + bytes.fromhex(blob.decode())
+    tree = git('hash-object', '-w', '--literally', '-t', 'tree', '--stdin', data=raw)
+    local = mode.startswith('local')
+    repo.write('tree.pack', git('pack-objects', '--stdout', data=tree + (blob + b'\n' if local else b'')))
+    git('index-pack', 'tree.pack')
+    if mode == 'frame':
+        # The unusable pack must actually advertise the requested blob.
+        git('pack-objects', '.git/objects/pack/pack', data=blob + b'\n')
+        victim, = [path for path in directory.glob('*.pack') if path != victim]
+    if not local and mode not in ('missing', 'loose'):
+        digest = git('pack-objects', '.git/objects/pack/pack', data=blob + b'\n' + git('rev-parse', 'HEAD')).strip().decode()
+        peer = directory / f'pack-{digest}.pack'
+        os.utime(peer, (1600000000, 1600000000))
+        if mode == 'alternate':
+            other = repo.root / 'other/pack'
+            other.mkdir(parents=True)
+            for path in directory.glob(peer.stem + '.*'):
+                path.rename(other / path.name)
+            (directory.parent / 'info/alternates').write_bytes(os.fsencode(other.parent) + b'\n')
+    for oid in (tree.strip(), blob):
+        if oid == blob and mode == 'loose':
+            continue
+        text = oid.decode()
+        (directory.parent / text[:2] / text[2:]).unlink(missing_ok=True)
+    os.utime(victim, (1650000000, 1650000000))
+    if mode != 'frame':
+        victim = victim.with_suffix('.idx')
+    saved = repo.root / 'saved'
+    victim.rename(saved)
+    if mode == 'directory':
+        victim.mkdir()
+        # Larger directories pass Git's minimum size check and require mmap.
+        if tool == repo.git and victim.stat().st_size >= 1024 + len(blob):
+            victim.rmdir()
+    if not victim.is_dir():
+        victim.write_bytes(b'bad')
+    setting = 'gitmodulesPath' if modules else 'gitattributesLineLength'
+    suffix = f'={setting}={mode}' if mode in ('warn', 'ignore') else ''
+    if mode == 'skip':
+        repo.write('skip', blob + b'\n')
+        suffix = '=skipList=skip'
+    before = verification_image(repo)
+    for option in ('--strict', '--fsck-objects'):
+        args = ['index-pack', '--verify', option + suffix, 'tree.pack']
+        code, out, err = repo.call(tool, args)
+        expected = 128 if mode in ('error', 'wrong', 'missing', 'local-error') else 0
+        reported = modules and mode == 'missing' and option == '--fsck-objects'
+        assert (code, out) == ((0, blob + b'\n') if reported else (expected, b'')), (mode, args, code, out, err)
+        if mode == 'warn':
+            assert setting.lower().encode() in err.lower(), err
+        if mode == 'ignore':
+            assert setting.lower().encode() not in err.lower(), err
+        assert verification_image(repo) == before
+    if tool != repo.git and mode == 'packed':
+        code, out, _ = repo.call(tool, ['index-pack', '--stdin', '--strict'], data=(repo.root / 'tree.pack').read_bytes())
+        assert code == 128 and not out and verification_image(repo) == before
+    if victim.is_dir():
+        victim.rmdir()
+    else:
+        victim.unlink()
+    saved.rename(victim)
+    git('fsck', '--strict', '--full')
+
+
+def check_verify_missing_modules(repo, tool, case):
+    mode = case.removeprefix('verify-modules-')
+    seed(repo)
+    git = repo.setup
+    blobs = [git('hash-object', '--stdin', data=f'item {i}'.encode()).strip() for i in range(12)]
+    trees = []
+    for i in (0, 1, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4):
+        rows = b'100644 blob ' + blobs[i] + b'\t.gitmodules\n'
+        rows += b'100644 blob ' + blobs[i] + f'\tfile-{len(trees)}\n'.encode()
+        trees.append(git('mktree', '--missing', data=rows))
+    if mode in ('delta', 'forward'):
+        bases = {1: 0, 2: 1, 3: 0, 4: 0, 6: 5, 7: 6, 8: 5}
+        order = list(range(len(trees)))
+        if mode == 'forward':
+            order[0], order[4] = 4, 0
+        data = literal_delta_pack(repo, [oid.strip() for oid in trees], order, bases, {2, 6, 8}, 'tree')
+    else:
+        data = git('pack-objects', '--window=0', '--stdout', data=b''.join(trees))
+    repo.write('trees.pack', data)
+    git('index-pack', 'trees.pack')
+    args = ['index-pack', '--threads=1', '--verify' if mode != 'stats' else '--verify-stat-only', '--fsck-objects']
+    expected = set(blobs)
+    if mode == 'mixed':
+        for i in (0, 2, 6, 8):
+            oid = git('hash-object', '-w', '--stdin', data=f'item {i}'.encode()).strip()
+            expected.remove(oid)
+    if mode == 'skip':
+        repo.write('skip', blobs[2] + b'\n')
+        args[-1] += '=skipList=skip'
+        expected.remove(blobs[2])
+    if mode in ('warn', 'ignore'):
+        args[-1] += '=gitmodulesMissing=' + mode
+        if mode == 'ignore':
+            expected.clear()
+    args.append('trees.pack')
+    before = verification_image(repo)
+    output = git(*args)
+    lines = output.splitlines()
+    if mode == 'stats':
+        assert lines.pop(0) == b'non delta: 14 objects'
+    assert len(lines) == len(expected) and set(lines) == expected
+    assert repo.call(tool, args)[:2] == (0, output)
+    assert verification_image(repo) == before
+    for oid in trees:
+        text = oid.strip().decode()
+        (repo.root / '.git/objects' / text[:2] / text[2:]).unlink()
+    git('fsck', '--strict', '--full')
+
+
 def check_verify_links(repo, tool, case):
     mode = case.removeprefix('verify-links-')
     seed(repo)
@@ -9287,6 +9416,10 @@ def main():
                   'sidecar-input-chain',
                   'sidecar-input-layer',
                   'sidecar-input-cat',
+                  *(f'verify-special-{kind}-{mode}' for kind in ('modules', 'attributes')
+                    for mode in ('packed', 'loose', 'alternate', 'frame', 'directory', 'missing', 'wrong', 'error',
+                                 'warn', 'ignore', 'skip', 'local', 'local-error')),
+                  *(f'verify-modules-{mode}' for mode in ('order', 'stats', 'skip', 'warn', 'ignore', 'mixed', 'delta', 'forward')),
                   'verify-links-packed',
                   'verify-links-alternate',
                   'verify-links-loose',
@@ -9743,6 +9876,10 @@ def main():
                 check_pack_input(repo, args.fori.resolve(), case)
             elif case.startswith('sidecar-input-'):
                 check_sidecar_input(repo, args.fori.resolve(), case)
+            elif case.startswith('verify-special-'):
+                check_verify_special(repo, args.fori.resolve(), case)
+            elif case.startswith('verify-modules-'):
+                check_verify_missing_modules(repo, args.fori.resolve(), case)
             elif case.startswith('verify-links-'):
                 check_verify_links(repo, args.fori.resolve(), case)
             elif case.startswith(('verify-duplicate-', 'verify-catalog-')):

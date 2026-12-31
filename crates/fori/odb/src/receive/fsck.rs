@@ -9,7 +9,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 pub use settings::FsckScope;
 use special::Special;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Write, stderr};
 type CheckModules = fn(&[u8], &Fsck) -> Result<()>;
 
@@ -362,7 +362,7 @@ fn tag<H: HashKind>(
 fn tree<H: HashKind>(
     mut data: &[u8],
     policy: &Report<'_, H>,
-    special: &mut BTreeSet<(Id<H>, Special)>,
+    mut special: impl FnMut(Id<H>, Special),
     mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
 ) -> Result<()> {
     let mut previous: Option<(&[u8], bool)> = None;
@@ -404,7 +404,7 @@ fn tree<H: HashKind>(
             _ => (),
         }
         if let Some(file) = names::classify(name, mode & 0o170000 == 0o120000, policy)? {
-            special.insert((id, file));
+            special(id, file);
         }
         let dir = mode & 0o170000 == 0o40000;
         if !names.insert(name) {
@@ -425,19 +425,26 @@ fn tree<H: HashKind>(
     Ok(())
 }
 
+pub(super) struct Checks<'a, H: HashKind> {
+    pub(super) store: &'a crate::ObjectStore<H>,
+    pub(super) inspection: Option<&'a crate::pack::Catalog<H>>,
+    pub(super) missing_modules: Vec<Id<H>>,
+}
+
 impl<H: HashKind> Resolver<'_, H> {
     pub(super) fn strict<C: Connectivity<H>>(
         &self,
         items: &[Item<H>],
         links: &mut C,
         options: &ReceiveOptions,
-        store: &crate::ObjectStore<H>,
+        checks: &mut Checks<'_, H>,
         fetch: bool,
         local: &mut [super::existing::CopyState],
     ) -> Result<()> {
         use super::existing::CopyState;
         let fsck = options.strict || options.fsck_objects;
-        let mut special = BTreeSet::new();
+        let store = checks.store;
+        let mut special = special::Files::new(checks.inspection.is_some() && fsck && !options.strict && !fetch);
         let suppressed = Fsck { suppress: true, ..Default::default() };
         // Even when all incoming objects exist, an external target can be missing.
         let mut external = BTreeMap::new();
@@ -515,7 +522,9 @@ impl<H: HashKind> Resolver<'_, H> {
             let mut link = |target, expected| check(links, kind, &id, delta, target, expected);
             let policy = &Report { policy, object: Some((&id, kind)), received: true };
             match kind {
-                ObjectKind::Tree => tree(&data, policy, &mut special, &mut link),
+                ObjectKind::Tree => {
+                    tree(&data, policy, |id, file| special.insert(id, file, delta, items.len()), &mut link)
+                }
                 ObjectKind::Commit => commit(&data, policy, &mut link),
                 ObjectKind::Tag => tag(&data, policy, &mut link),
                 ObjectKind::Blob => Ok(()),
@@ -528,7 +537,7 @@ impl<H: HashKind> Resolver<'_, H> {
             })?;
         }
         if fsck {
-            self.check_special(store, items, special, &options.fsck, options.promisor.is_some())?;
+            self.check_special(checks, items, special, &options.fsck, options.promisor.is_some())?;
         }
         if let Some(table) = &mut order
             && table.finish(self, items).is_none()

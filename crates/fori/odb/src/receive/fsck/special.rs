@@ -1,7 +1,7 @@
+use super::outgoing::Order;
 use super::{Fsck, HashKind, Id, Item, ObjectKind, Resolver, Result, invalid};
-use crate::ObjectStore;
 use fori_core::{Error, Reason};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 pub(super) enum Special {
@@ -42,17 +42,43 @@ impl Special {
         Ok(())
     }
 }
+pub(super) struct Files<H: HashKind> {
+    entries: BTreeMap<(Id<H>, Special), usize>,
+    report_modules: bool,
+    order: Option<Order>,
+}
+
+impl<H: HashKind> Files<H> {
+    pub(super) fn new(report_modules: bool) -> Self {
+        Self { entries: BTreeMap::new(), report_modules, order: report_modules.then(Order::default) }
+    }
+
+    pub(super) fn insert(&mut self, id: Id<H>, file: Special, delta: Option<usize>, count: usize) {
+        let next = self.entries.len();
+        let row = *self.entries.entry((id, file)).or_insert(next);
+        // Git iterates gitmodules_found, not a new set of just the missing IDs.
+        if file == Special::Modules
+            && let Some(order) = &mut self.order
+            && order.record(row, id.as_bytes(), delta, count).is_none()
+        {
+            self.order = None;
+        }
+    }
+}
+
 impl<H: HashKind> Resolver<'_, H> {
     pub(super) fn check_special(
         &self,
-        store: &ObjectStore<H>,
+        checks: &mut super::Checks<'_, H>,
         items: &[Item<H>],
-        files: BTreeSet<(Id<H>, Special)>,
+        files: Files<H>,
         policy: &Fsck,
         promisor: bool,
     ) -> Result<()> {
-        let mut loose = Vec::new();
-        for (id, special) in files {
+        let store = checks.store;
+        let mut bytes = Vec::new();
+        let mut missing = BTreeMap::new();
+        for ((id, special), row) in files.entries {
             if policy.skipped(&id) {
                 continue;
             }
@@ -66,17 +92,31 @@ impl<H: HashKind> Resolver<'_, H> {
                 if store.dirs().next().is_none() {
                     return Err(Error::invalid("cannot perform queued object checks outside of a repository"));
                 }
-                match store.read(&id, &mut loose) {
-                    Ok(ObjectKind::Blob) => special.check(policy, &loose)?,
+                let result = match checks.inspection {
+                    Some(indexes) => store.with_inspection_reader(indexes, |reader| reader.read(&id, &mut bytes)),
+                    None => store.read(&id, &mut bytes),
+                };
+                match result {
+                    Ok(ObjectKind::Blob) => special.check(policy, &bytes)?,
                     Ok(_) => special.wrong_kind(policy)?,
                     Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
-                        if !promisor {
+                        if files.report_modules && special == Special::Modules {
+                            if policy.level("gitmodulesmissing") != super::Level::Ignore {
+                                missing.insert(row, id);
+                            }
+                        } else if !promisor {
                             special.missing(policy)?;
                         }
                     }
                     Err(e) => return Err(e),
                 }
             }
+        }
+        if !missing.is_empty() {
+            let unsupported = || Error::unsupported("missing .gitmodules report order");
+            let mut order = files.order.ok_or_else(unsupported)?;
+            order.finish(self, items).ok_or_else(unsupported)?;
+            checks.missing_modules.extend(order.rows().filter_map(|row| missing.get(&row).copied()));
         }
         Ok(())
     }
