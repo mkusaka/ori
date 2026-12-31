@@ -78,6 +78,8 @@ impl<H: HashKind> Resolver<'_, H> {
         let store = checks.store;
         let mut bytes = Vec::new();
         let mut missing = BTreeMap::new();
+        let mut configured = checks.index_pack_promisor;
+        let mut promised = promisor;
         for ((id, special), row) in files.entries {
             if policy.skipped(&id) {
                 continue;
@@ -100,11 +102,19 @@ impl<H: HashKind> Resolver<'_, H> {
                     Ok(ObjectKind::Blob) => special.check(policy, &bytes)?,
                     Ok(_) => special.wrong_kind(policy)?,
                     Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
+                        // A new marker promises its direct children only in a partial repository.
+                        // Git consults remote configuration only on the first missing blob.
+                        if let Some(has_promisor) = configured.take() {
+                            promised = has_promisor()? && promisor;
+                        }
+                        if promised {
+                            continue;
+                        }
                         if files.report_modules && special == Special::Modules {
                             if policy.level("gitmodulesmissing") != super::Level::Ignore {
                                 missing.insert(row, id);
                             }
-                        } else if !promisor {
+                        } else {
                             special.missing(policy)?;
                         }
                     }

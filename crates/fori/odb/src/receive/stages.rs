@@ -80,8 +80,30 @@ impl<'a, H: HashKind> Received<'a, H> {
         tips: Option<&[fori_core::Id<H>]>,
         recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
     ) -> Result<Verified<'a, H>> {
-        let mut checks = super::fsck::Checks { store: self.store, inspection: None, missing_modules: Vec::new() };
+        let mut checks = super::fsck::Checks {
+            store: self.store,
+            inspection: None,
+            index_pack_promisor: None,
+            missing_modules: Vec::new(),
+        };
         self.verify_inner(&mut checks, links, tips, recover)
+    }
+
+    /// Direct index-pack reports missing .gitmodules after installation. Unlike
+    /// inspection, it must check collisions against the full writable catalog.
+    pub fn verify_for_index(
+        self,
+        links: &mut impl Connectivity<H>,
+        has_promisor: impl Fn() -> Result<bool>,
+    ) -> Result<(Verified<'a, H>, Vec<fori_core::Id<H>>)> {
+        let mut checks = super::fsck::Checks {
+            store: self.store,
+            inspection: None,
+            index_pack_promisor: Some(&has_promisor),
+            missing_modules: Vec::new(),
+        };
+        let verified = self.verify_inner(&mut checks, links, None, |_| Ok(None))?;
+        Ok((verified, checks.missing_modules))
     }
 
     /// Read-only pack inspection may skip structurally unusable duplicate packs.
@@ -94,8 +116,12 @@ impl<'a, H: HashKind> Received<'a, H> {
     ) -> Result<T> {
         let indexes = self.store.inspection_indexes()?;
         let mut links = InspectionLinks { store: self.store, indexes: indexes.clone(), external: false };
-        let mut checks =
-            super::fsck::Checks { store: self.store, inspection: Some(&indexes), missing_modules: Vec::new() };
+        let mut checks = super::fsck::Checks {
+            store: self.store,
+            inspection: Some(&indexes),
+            index_pack_promisor: None,
+            missing_modules: Vec::new(),
+        };
         let verified = self.verify_inner(&mut checks, &mut links, connected.then_some(&[]), |_| Ok(None))?;
         report(&verified, links.external, &checks.missing_modules)
     }

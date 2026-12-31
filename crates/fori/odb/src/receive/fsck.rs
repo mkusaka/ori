@@ -428,6 +428,7 @@ fn tree<H: HashKind>(
 pub(super) struct Checks<'a, H: HashKind> {
     pub(super) store: &'a crate::ObjectStore<H>,
     pub(super) inspection: Option<&'a crate::pack::Catalog<H>>,
+    pub(super) index_pack_promisor: Option<&'a dyn Fn() -> Result<bool>>,
     pub(super) missing_modules: Vec<Id<H>>,
 }
 
@@ -444,7 +445,8 @@ impl<H: HashKind> Resolver<'_, H> {
         use super::existing::CopyState;
         let fsck = options.strict || options.fsck_objects;
         let store = checks.store;
-        let mut special = special::Files::new(checks.inspection.is_some() && fsck && !options.strict && !fetch);
+        let report = checks.index_pack_promisor.is_some() || (checks.inspection.is_some() && !fetch);
+        let mut special = special::Files::new(report && fsck && !options.strict);
         let suppressed = Fsck { suppress: true, ..Default::default() };
         // Even when all incoming objects exist, an external target can be missing.
         let mut external = BTreeMap::new();

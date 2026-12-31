@@ -195,6 +195,15 @@ enum Location<'a, 'b> {
     Standalone(&'a mut crate::Standalone<'b>),
 }
 
+impl<'a> Location<'a, '_> {
+    fn output(self) -> &'a mut dyn io::Write {
+        match self {
+            Self::Repository(ctx) => ctx.out,
+            Self::Standalone(ctx) => ctx.out,
+        }
+    }
+}
+
 fn dispatch(location: Location<'_, '_>, args: &[OsString], shallow: Option<&std::path::Path>) -> Result<ExitStatus> {
     let (cwd, config, default_format) = match &location {
         Location::Repository(ctx) => (&ctx.cwd, &ctx.repo.config, ctx.repo.layout.format),
@@ -459,9 +468,9 @@ fn receive<H: HashKind>(
         Location::Repository(ctx) if opts.promisor.is_some() => local_cut(ctx)?,
         _ => BTreeSet::new(),
     };
-    let (store, mut out) = match location {
-        Location::Repository(ctx) => (ctx.objects::<H>()?, &mut *ctx.out),
-        Location::Standalone(ctx) => (fori_odb::ObjectStore::<H>::standalone()?, &mut *ctx.out),
+    let store = match &location {
+        Location::Repository(ctx) => ctx.objects::<H>()?,
+        Location::Standalone(_) => fori_odb::ObjectStore::<H>::standalone()?,
     };
     let boundary = match mode.shallow {
         Some(path) if stdin && !mode.connected => Some(crate::transfer::shallow::Boundary::<H>::from_file(path, None)?),
@@ -500,6 +509,7 @@ fn receive<H: HashKind>(
     };
     let status = |external| if mode.connected && external { ExitStatus::Failure } else { ExitStatus::Success };
     if let Some(verify) = mode.verify {
+        let mut out = location.output();
         return received.inspect(mode.connected, |verified, external, missing_modules| {
             progress(verified)?;
             let path = opts.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
@@ -527,12 +537,17 @@ fn receive<H: HashKind>(
         tag: false,
         local: Vec::new(),
     };
-    let verified = if let Some(boundary) = boundary {
-        received.verify(&mut boundary.links(&store))?
+    let (verified, missing_modules) = if let Some(boundary) = boundary {
+        (received.verify(&mut boundary.links(&store))?, Vec::new())
     } else if mode.connected {
-        received.verify_tips(&mut links, &[])?
+        (received.verify_tips(&mut links, &[])?, Vec::new())
+    } else if opts.fsck_objects && !opts.strict {
+        received.verify_for_index(&mut links, || match &location {
+            Location::Repository(ctx) => crate::fsck::has_promisor(ctx),
+            Location::Standalone(_) => Ok(false),
+        })?
     } else {
-        received.verify(&mut links)?
+        (received.verify(&mut links)?, Vec::new())
     };
     progress(&verified)?;
     let status = status(links.external);
@@ -545,10 +560,14 @@ fn receive<H: HashKind>(
     if let Some(guard) = result.guard {
         guard.persist();
     }
+    let out = location.output();
     if stdin {
         out.write_all(if result.kept { b"keep\t" } else { b"pack\t" }).map_err(output_error)?;
     }
     writeln!(out, "{}", result.checksum).map_err(output_error)?;
     out.write_all(&result.tail).map_err(output_error)?;
+    for id in missing_modules {
+        writeln!(out, "{id}").map_err(output_error)?;
+    }
     Ok(status)
 }

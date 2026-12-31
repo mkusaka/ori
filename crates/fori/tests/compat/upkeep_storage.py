@@ -3862,11 +3862,9 @@ def check_verify_special(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
-def check_verify_missing_modules(repo, tool, case):
-    mode = case.removeprefix('verify-modules-')
-    seed(repo)
+def missing_module_pack(repo, mode, contents):
     git = repo.setup
-    blobs = [git('hash-object', '--stdin', data=f'item {i}'.encode()).strip() for i in range(12)]
+    blobs = [git('hash-object', '--stdin', data=body).strip() for body in contents]
     trees = []
     for i in (0, 1, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4):
         rows = b'100644 blob ' + blobs[i] + b'\t.gitmodules\n'
@@ -3880,6 +3878,14 @@ def check_verify_missing_modules(repo, tool, case):
         data = literal_delta_pack(repo, [oid.strip() for oid in trees], order, bases, {2, 6, 8}, 'tree')
     else:
         data = git('pack-objects', '--window=0', '--stdout', data=b''.join(trees))
+    return data, blobs, trees
+
+
+def check_verify_missing_modules(repo, tool, case):
+    mode = case.removeprefix('verify-modules-')
+    seed(repo)
+    git = repo.setup
+    data, blobs, trees = missing_module_pack(repo, mode, [f'item {i}'.encode() for i in range(12)])
     repo.write('trees.pack', data)
     git('index-pack', 'trees.pack')
     args = ['index-pack', '--threads=1', '--verify' if mode != 'stats' else '--verify-stat-only', '--fsck-objects']
@@ -3909,6 +3915,116 @@ def check_verify_missing_modules(repo, tool, case):
         text = oid.strip().decode()
         (repo.root / '.git/objects' / text[:2] / text[2:]).unlink()
     git('fsck', '--strict', '--full')
+
+
+def check_index_modules(repo, tool, case):
+    mode = case.removeprefix('index-modules-')
+    seed(repo)
+    git = repo.setup
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    bodies = [f'[submodule "s{i}"]\npath = s{i}\n'.encode() for i in range(12)]
+    data, blobs, trees = missing_module_pack(repo, mode, bodies)
+    directory = repo.root / '.git/objects/pack'
+    for tree in trees:
+        text = tree.strip().decode()
+        (directory.parent / text[:2] / text[2:]).unlink()
+    if mode.startswith('attributes'):
+        tree = git('mktree', '--missing', data=b'100644 blob ' + blobs[0] + b'\t.gitattributes\n')
+        data = git('pack-objects', '--stdout', data=tree)
+        text = tree.strip().decode()
+        (directory.parent / text[:2] / text[2:]).unlink()
+    if mode in ('mixed', 'present', 'bad-config-present'):
+        for i in ((1, 3, 5, 9) if mode == 'mixed' else range(12)):
+            git('hash-object', '-w', '--stdin', data=bodies[i])
+    named = mode in ('file', 'custom', 'named')
+    stdin = mode not in ('file', 'custom')
+    keep = mode in ('keep', 'marked-keep', 'partial-keep', 'adopt')
+    marked = mode in ('marked', 'marked-keep', 'partial', 'partial-keep', 'bad-config', 'bad-config-present',
+                      'attributes-marked', 'attributes-partial')
+    partial = mode in ('partial', 'partial-keep', 'attributes-partial', 'remote')
+    flag = '--fsck-objects'
+    if mode in ('ignore', 'warn', 'error'):
+        flag += '=gitmodulesMissing=' + mode
+    if mode == 'attributes-ignore':
+        flag += '=gitattributesMissing=ignore'
+    if mode == 'skip':
+        repo.write('skip', blobs[4] + b'\n')
+        flag += '=skipList=skip'
+    # A separate read-only Git scan supplies the precise report order, without a published pack.
+    report = b''
+    if not mode.startswith('attributes') and not (partial and marked):
+        repo.write('oracle.pack', data)
+        git('index-pack', 'oracle.pack')
+        report = git('index-pack', '--threads=1', '--verify', flag, 'oracle.pack')
+        if mode in ('stdin', 'delta', 'forward'):
+            assert len(report.splitlines()) == 12 and set(report.splitlines()) == set(blobs)
+        for path in repo.root.glob('oracle.*'):
+            path.unlink()
+    if mode == 'adopt':
+        git('index-pack', '--stdin', data=data)
+    if mode == 'corrupt':
+        text = blobs[1].decode()
+        path = directory.parent / text[:2] / text[2:]
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'bad compressed object')
+    if partial or mode.startswith('bad-config'):
+        git('config', 'remote.origin.promisor', 'true' if partial else 'bad')
+    checksum = data[-hashlib.new(repo.algo).digest_size:].hex()
+    pack = repo.root / 'trees.pack' if named else directory / f'pack-{checksum}.pack'
+    args = ['index-pack', '--threads=1', flag]
+    if stdin:
+        args.append('--stdin')
+    else:
+        pack.write_bytes(data)
+    if keep:
+        args.append('--keep=report')
+    if marked:
+        args.append('--promisor=report')
+    if mode == 'custom':
+        args.extend(['-o', 'other.idx'])
+    if mode in ('strict', 'connected', 'fix', 'v1', 'end', 'no-rev'):
+        args.append({'strict': '--strict', 'connected': '--check-self-contained-and-connected', 'fix': '--fix-thin',
+                     'v1': '--index-version=1', 'end': '--report-end-of-input', 'no-rev': '--no-rev-index'}[mode])
+    if named:
+        args.append('trees.pack')
+    tail = b'tail\0\xff' if mode in ('tail', 'keep', 'end', 'named') else b''
+    before = verification_image(repo)
+    code, out, err = repo.call(tool, args, data=data + tail if stdin else b'')
+    if mode in ('strict', 'connected', 'corrupt', 'bad-config', 'bad-config-ordinary', 'attributes', 'attributes-marked'):
+        assert code == 128, (mode, code, out, err)
+        if tool != repo.git:
+            assert not out and verification_image(repo) == before
+        return
+    prefix = (b'keep\t' if keep else b'pack\t') if stdin else b''
+    expected = prefix + checksum.encode() + b'\n' + tail + report
+    assert (code, out) == (0, expected), (mode, code, out, expected, err)
+    if mode == 'end':
+        assert err == b'\0', err
+    if mode.startswith('bad-config') or partial:
+        git('config', '--unset', 'remote.origin.promisor')
+    assert pack.read_bytes() == data
+    if mode == 'custom':
+        assert not pack.with_suffix('.idx').exists() and not pack.with_suffix('.rev').exists()
+        for suffix in ('.idx', '.rev'):
+            (repo.root / ('other' + suffix)).rename(pack.with_suffix(suffix))
+    assert pack.with_suffix('.idx').is_file()
+    assert pack.with_suffix('.rev').exists() == (mode != 'no-rev')
+    if mode == 'v1':
+        assert not pack.with_suffix('.idx').read_bytes().startswith(b'\xfftOc')
+    if mode == 'adopt' and tool != repo.git:
+        assert all((path.stat().st_ino, path.read_bytes()) == image for path, image in before.items())
+    for ext, enabled in (('.keep', keep), ('.promisor', marked)):
+        path = pack.with_suffix(ext)
+        assert path.exists() == enabled
+        if enabled:
+            assert path.read_bytes() == b'report\n'
+    git('verify-pack', str(pack))
+    installed = {path: (path.stat().st_ino, path.read_bytes()) for path in pack.parent.glob(pack.stem + '.*')}
+    for body in bodies:
+        git('hash-object', '-w', '--stdin', data=body)
+    assert repo.call(tool, ['index-pack', '--verify', '--strict', str(pack)])[:2] == (0, b'')
+    assert all((path.stat().st_ino, path.read_bytes()) == image for path, image in installed.items())
+    git('fsck', '--full', '--strict')
 
 
 def check_verify_links(repo, tool, case):
@@ -9420,6 +9536,11 @@ def main():
                     for mode in ('packed', 'loose', 'alternate', 'frame', 'directory', 'missing', 'wrong', 'error',
                                  'warn', 'ignore', 'skip', 'local', 'local-error')),
                   *(f'verify-modules-{mode}' for mode in ('order', 'stats', 'skip', 'warn', 'ignore', 'mixed', 'delta', 'forward')),
+                  *(f'index-modules-{mode}' for mode in ('stdin', 'file', 'custom', 'named', 'tail', 'keep', 'fix',
+                    'end', 'v1', 'no-rev', 'warn', 'ignore', 'error', 'skip', 'present', 'mixed', 'delta', 'forward',
+                    'strict', 'connected', 'marked', 'marked-keep', 'partial', 'partial-keep', 'remote', 'bad-config',
+                    'bad-config-present', 'bad-config-ordinary', 'corrupt', 'adopt', 'attributes', 'attributes-marked',
+                    'attributes-partial', 'attributes-ignore')),
                   'verify-links-packed',
                   'verify-links-alternate',
                   'verify-links-loose',
@@ -9880,6 +10001,8 @@ def main():
                 check_verify_special(repo, args.fori.resolve(), case)
             elif case.startswith('verify-modules-'):
                 check_verify_missing_modules(repo, args.fori.resolve(), case)
+            elif case.startswith('index-modules-'):
+                check_index_modules(repo, args.fori.resolve(), case)
             elif case.startswith('verify-links-'):
                 check_verify_links(repo, args.fori.resolve(), case)
             elif case.startswith(('verify-duplicate-', 'verify-catalog-')):
