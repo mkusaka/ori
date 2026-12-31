@@ -107,6 +107,10 @@ impl<H: HashKind> RefStore<H> for Display<H> {
     fn display_pages(&self, prefix: &[u8], consume: &mut dyn FnMut(&mut RefPage<H>) -> Result<()>) -> Result<()> {
         self.files.listing(prefix, consume, |_| self.packed())
     }
+    fn read_for_update(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
+        self.files.check_update_path(name)?;
+        self.read(name)
+    }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         self.files.read_with(name, || {
             let mut image = self.packed()?;

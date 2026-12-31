@@ -1,6 +1,8 @@
 //! Resolve each command before accepting more input. Only names and values survive until prepare.
 use super::{Change, Context, Edit, Error, ExitStatus, Expected, Follow, HashKind, Options, RefName, Result, revision};
+use crate::refs::Destination;
 use fori_core::Id;
+use fori_refs::{RefStore, Scope};
 use std::borrow::Cow;
 mod stream;
 pub(super) use stream::run;
@@ -81,6 +83,8 @@ struct Pending<H: HashKind> {
     new: Option<Value<H>>,
     old: Option<Value<H>>,
     follow: Follow,
+    before: Option<Result<Destination<H>>>,
+    rejected: std::cell::Cell<bool>,
 }
 
 impl<H: HashKind> Pending<H> {
@@ -101,7 +105,13 @@ impl<H: HashKind> Pending<H> {
     }
 }
 
-fn parse<H: HashKind>(ctx: &Context<'_>, command: &[u8], mut fields: Fields<'_>, no_deref: bool) -> Result<Pending<H>> {
+fn parse<H: HashKind>(
+    ctx: &Context<'_>,
+    command: &[u8],
+    mut fields: Fields<'_>,
+    no_deref: bool,
+    reader: &dyn RefStore<H>,
+) -> Result<Pending<H>> {
     use Value::{Oid, Symbolic};
     let cmd = String::from_utf8_lossy(command);
     if matches!(command, b"symref-verify" | b"symref-delete") && !no_deref {
@@ -112,6 +122,11 @@ fn parse<H: HashKind>(ctx: &Context<'_>, command: &[u8], mut fields: Fields<'_>,
         return Err(Error::invalid(format!("{cmd}: missing <ref>")));
     }
     let reference = refname(&name)?;
+    let follow = if no_deref { Follow::NoDeref } else { Follow::Dereference };
+    // The caller may pause after this row, or a checkout can change while
+    // resolving its operands. Linked names need the validated worktree store.
+    let before = (!reference.is_pseudo() && !matches!(reference.split_scope().0, Scope::Linked(_)))
+        .then(|| Destination::read(reader, reference, follow));
     let label = String::from_utf8_lossy(&name);
     let resolve = |value: &[u8], field: &str| -> Result<Id<H>> {
         revision::resolve::<H>(ctx, value).map(|object| object.id).map_err(|err| {
@@ -212,8 +227,7 @@ fn parse<H: HashKind>(ctx: &Context<'_>, command: &[u8], mut fields: Fields<'_>,
     // A fatal destination error cannot be deferred until prepare, skipped by
     // abort, or treated as an individually rejectable batch object error.
     super::destination(reference, matches!(&new, Some(Oid(id)) if !id.is_null()))?;
-    let follow = if no_deref { Follow::NoDeref } else { Follow::Dereference };
-    Ok(Pending { name: name.into_owned().into_boxed_slice(), new, old, follow })
+    Ok(Pending { name: name.into_owned().into_boxed_slice(), new, old, follow, before, rejected: false.into() })
 }
 
 fn accepted<H: HashKind>(

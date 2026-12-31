@@ -537,10 +537,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
         self.presence(names, || self.packed())
     }
     fn read_for_update(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
-        if !crate::transaction::writable(name) {
-            return Err(Error::unsupported("updating special reference"));
-        }
-        crate::publish::check_path(&self.path(name, false)?, name, false)?;
+        self.check_update_path(name)?;
         self.read(name)
     }
 
@@ -552,6 +549,13 @@ impl<H: HashKind> RefStore<H> for Files<H> {
 }
 
 impl<H: HashKind> Files<H> {
+    fn check_update_path(&self, name: RefName<'_>) -> Result<()> {
+        if !crate::transaction::writable(name) {
+            return Err(Error::unsupported("updating special reference"));
+        }
+        crate::publish::check_path(&self.path(name, false)?, name, false)
+    }
+
     fn read_with(
         &self,
         name: RefName<'_>,

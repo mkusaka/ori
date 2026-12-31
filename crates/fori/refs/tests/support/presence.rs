@@ -115,6 +115,13 @@ fn display_pages_seek_and_revalidate_the_packed_image() -> Result<(), Box<dyn st
     assert!(page.rows().map(|r| r.name).eq(candidates.map(|key| key.as_bytes())));
     assert_eq!(DECODED.get(), 3);
 
+    let observed = store.read_for_update(first)?;
+    DECODED.set(0);
+    for name in candidates {
+        assert_eq!(store.read_for_update(name)?, observed);
+    }
+    assert_eq!(DECODED.get(), 3);
+
     // A loose shadow and an alias behind the cursor must not invalidate the packed index.
     fs::write(root.join("refs/heads/p513"), format!("{b}\n"))?;
     fs::write(root.join("refs/heads/z"), b"ref: refs/heads/p000\n")?;
@@ -125,6 +132,7 @@ fn display_pages_seek_and_revalidate_the_packed_image() -> Result<(), Box<dyn st
     let draft = root.join("new");
     fs::write(&draft, image.replace(&a, &b))?;
     fs::rename(&draft, &packed)?;
+    assert_ne!(store.read_for_update(first)?, observed);
     store.read_batch(tail, &mut page)?;
     assert_eq!(page.rows().count(), 4);
     assert!(page.rows().all(|r| r.id.hex().as_str() == b));
@@ -215,6 +223,9 @@ fn destination_reads_require_writer_paths() -> Result<(), Box<dyn std::error::Er
     std::os::unix::fs::symlink("heads", root.join("refs/redirect"))?;
     assert!(store.read_for_update(RefName::new(b"refs/redirect/topic")?).is_err());
     assert!(store.read_for_update(RefName::new(b"config")?).is_err());
+    let cached = store.for_display();
+    assert!(cached.read_for_update(RefName::new(b"refs/redirect/topic")?).is_err());
+    assert!(cached.read_for_update(RefName::new(b"config")?).is_err());
     fs::remove_dir_all(root)?;
     Ok(())
 }

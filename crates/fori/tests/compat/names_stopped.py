@@ -2032,6 +2032,101 @@ def namespace_peer(base, algorithm):
         r.git('fsck --full --strict')
 
 
+def stream_destination_peer(base, table, algorithm):
+    from select import select
+    import subprocess as sp
+    from overlap import TIMEOUT
+
+    seed = Repo(base / 'seed', FORI, {}, table, algorithm=algorithm)
+    for branch in ('twin', 'victim', 'topic'):
+        seed.git('branch ' + branch)
+    seed.git('symbolic-ref refs/heads/mid refs/heads/topic')
+    seed.git('symbolic-ref refs/heads/link refs/heads/mid')
+    seed.git('pack-refs --all')
+    redirect = 'symbolic-ref refs/heads/link refs/heads/twin'
+    move = 'update-ref -m peer refs/heads/topic HEAD~'
+    raw = b'option no-deref\nsymref-delete refs/heads/link\n'
+    cases = [
+        ('head', b'delete HEAD HEAD\n', 'checkout -q twin'),
+        ('verify', b'verify HEAD HEAD\n', 'checkout -q twin'),
+        ('alias', b'update refs/heads/link HEAD~ HEAD\n', redirect),
+        ('hop', b'delete refs/heads/link HEAD\n', 'symbolic-ref refs/heads/link refs/heads/topic'),
+        ('binary', b'delete refs/heads/link\0HEAD\0', redirect),
+        ('raw', raw, redirect),
+        ('batch', raw, 'update-ref --no-deref refs/heads/link HEAD'),
+        ('direct', b'delete refs/heads/topic\n', move),
+        ('packed', b'update refs/heads/topic HEAD\n', move),
+        ('absent', b'delete refs/heads/new\n', 'branch new'),
+        ('rejected', b'create refs/heads/topic HEAD\n', move),
+        ('unrelated', b'verify refs/heads/link HEAD\n', 'branch new'),
+        ('no-follow', b'option no-deref\nsymref-verify refs/heads/link refs/heads/mid\n', move),
+        ('abort', raw, redirect),
+    ]
+    if not table:
+        cases.append(('prepared', b'delete refs/heads/link HEAD\n', None))
+    for case, row, peer in cases:
+        positive = case in ('rejected', 'unrelated', 'no-follow', 'abort')
+        if FORI == seed.upstream and not positive:
+            continue  # Native protection against switching destinations mid-stream.
+        r = Repo(base / case, FORI, {}, table, seed=seed)
+        binary = case == 'binary'
+        end = b'\0' if binary else b'\n'
+        sibling = b'delete refs/heads/victim' + (b'\0' if binary else b' ') + b'HEAD' + end
+        args = [FORI, 'update-ref', '--stdin']
+        if binary:
+            args.append('-z')
+        if case in ('batch', 'rejected'):
+            args.append('--batch-updates')
+        if not positive:
+            hook = r.dot / 'hooks/reference-transaction'
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_bytes(b'#!/bin/sh\ncat >/dev/null\necho "$1" >>phases\n')
+            hook.chmod(0o755)
+
+        def state():
+            return (r.git('for-each-ref --format=%(refname):%(objectname):%(symref)'),
+                    r.git('symbolic-ref HEAD'), r.run('symbolic-ref -q --no-recurse refs/heads/link').stdout,
+                    r.git('reflog show --all --format=%gD:%H:%gs'))
+
+        with sp.Popen(args, cwd=r.root, env=r.env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
+            try:
+                marker = b'prepare' if case == 'prepared' else b'start'
+                p.stdin.write(sibling + row + marker + end)
+                check(select([p.stdout], [], [], TIMEOUT)[0] and p.stdout.readline() == marker + b': ok\n', case)
+                if peer:
+                    r.git('-c core.hooksPath=/dev/null ' + peer)
+                else:
+                    check((r.dot / 'refs/heads/link.lock').is_file(), case)
+                    (r.dot / 'refs/heads/link').write_bytes(b'ref: refs/heads/twin\n')
+                if case == 'packed':
+                    r.git('-c core.hooksPath=/dev/null pack-refs --all')
+                saved = state()
+                close = b'abort' if case == 'abort' else b'prepare' if case == 'alias' else b'commit'
+                out, err = p.communicate(close + end, timeout=TIMEOUT)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        if not positive:
+            check(p.returncode == 128 and not out and b'reference changed during update-ref input' in err,
+                  (case, p.returncode, out, err))
+            phases = (r.root / 'phases').read_bytes().splitlines()
+            check(b'prepared' in phases and phases[-1] == b'aborted' and b'committed' not in phases, (case, phases))
+            check(state() == saved and r.oid('victim') == r.b, case)
+        elif case == 'abort':
+            check((p.returncode, out, err) == (0, b'abort: ok\n', b'') and state() == saved, case)
+        else:
+            check(p.returncode == 0 and out.endswith(b'commit: ok\n'), (case, out, err))
+            check(r.run('show-ref --exists refs/heads/victim').returncode == 2, case)
+            if case == 'rejected':
+                check(out.startswith(b'rejected refs/heads/topic ') and r.oid('topic') == r.a, case)
+            elif case == 'unrelated':
+                check(r.oid('new') == r.b, case)
+            else:
+                check(r.oid('topic') == r.a, case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
 def stream_revision_peer(base, table, algorithm):
     import select
     import subprocess as sp
@@ -4248,6 +4343,7 @@ if __name__ == '__main__':
                     reservation_hooks(root / 'reservation-hooks' / algo, algo)
                     reservation_peer(root / 'reservation-peer' / algo, algo)
                     namespace_peer(root / 'namespace-peer' / algo, algo)
+                stream_destination_peer(root / f'stream-destination-peer-{tables}' / algo, tables, algo)
                 stream_revision_peer(root / f'stream-revision-{tables}' / algo, tables, algo)
                 description_peer(root / f'description-{tables}' / algo, tables, algo)
                 if not tables:

@@ -2,7 +2,36 @@ use super::{
     Change, Context, Edit, Error, ExitStatus, Expected, Fields, HashKind, Id, Options, Result, diagnostic, parse,
 };
 use crate::effects::{hooks::Hook, refs};
+use crate::refs::Destination;
+use fori_refs::{Phase, RefStore, Transaction, TransactionHook};
 use std::io::{self, BufRead, Write};
+
+// A rejected batch row has no locked destination. Keep the real hook's
+// rejection order and diagnostics, but exclude that slot from the guard.
+struct InputHook<'a, H: HashKind> {
+    inner: &'a mut dyn TransactionHook,
+    rows: &'a [super::Pending<H>],
+}
+
+impl<H: HashKind> TransactionHook for InputHook<'_, H> {
+    fn check_target(&self, slot: usize, name: &[u8]) -> Result<()> {
+        self.inner.check_target(slot, name)
+    }
+
+    fn reject(&mut self, slot: usize, name: &[u8], reason: &'static str, error: Error) -> Result<()> {
+        self.inner.reject(slot, name, reason, error)?;
+        self.rows.get(slot).ok_or_else(|| Error::invalid("unknown rejected edit"))?.rejected.set(true);
+        Ok(())
+    }
+
+    fn peeled(&self, slot: usize) -> Option<&[u8]> {
+        self.inner.peeled(slot)
+    }
+
+    fn run(&mut self, phase: Phase, input: &[u8]) -> Result<()> {
+        self.inner.run(phase, input)
+    }
+}
 
 // Recognize and frame the command before checking transaction state, but do not
 // interpret any arguments until the state permits it.
@@ -92,6 +121,15 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
         return super::super::usage_error(false);
     }
     let store = refs::store::<H>(ctx)?;
+    // Share a generation-checked packed index across rows. Only the writer
+    // store can prepare; the reader still enforces read_for_update paths.
+    let files = (ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files)
+        .then(|| refs::files::<H>(ctx).map(fori_refs::Files::for_display))
+        .transpose()?;
+    let reader: &dyn RefStore<H> = match &files {
+        Some(files) => files,
+        None => &*store,
+    };
     let logs = if options.create_log { fori_refs::LogPolicy::Always } else { refs::log_policy(ctx)? };
     let committer = ctx.repo.config.reflog_ident()?;
     // Never ask a fallback client to replay consumed pipe input.
@@ -133,7 +171,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                 }
                 Some((cmd, fields)) => {
                     // A subsequent start acknowledgement lets a peer change any named revision.
-                    let row = parse::<H>(ctx, cmd, fields, no_deref)?;
+                    let row = parse::<H>(ctx, cmd, fields, no_deref, reader)?;
                     no_deref = options.immediate;
                     if super::accepted(ctx, &mut objects, &row, options.batch, cmd == b"create", &mut output)? {
                         pending.push(row);
@@ -152,12 +190,38 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     reply(&mut output, "abort")?;
                 }
             } else {
+                // Linked paths can only be read through the validated worktree store.
+                let reader = linked.as_deref().unwrap_or(reader);
+                let mut linked_before = Vec::new();
+                if linked.is_some() {
+                    for edit in &edits {
+                        linked_before.push(Destination::read(reader, edit.name, edit.follow));
+                    }
+                }
+                let check = || {
+                    for (slot, (row, edit)) in pending.iter().zip(&edits).enumerate() {
+                        if row.rejected.get() {
+                            continue;
+                        }
+                        let before = row.before.as_ref().or_else(|| linked_before.get(slot));
+                        if !matches!(before, Some(Ok(old)) if *old == Destination::read(reader, edit.name, edit.follow)?)
+                        {
+                            return Err(Error::invalid("reference changed during update-ref input"));
+                        }
+                    }
+                    Ok(())
+                };
                 let mut proposal = refs::Move::checked(ctx, &edits, &committer, logs)
                     .map_err(|e| super::super::object_error(e, &edits))?;
-                if options.batch {
+                let mut hook;
+                let prepared = if options.batch {
                     proposal.allow_rejections();
-                }
-                let held = proposal.prepare(store).map_err(|error| {
+                    hook = InputHook { inner: proposal.pack_hook(), rows: &pending };
+                    store.prepare(Transaction { edits: &edits, committer: &committer, logs, hook: Some(&mut hook) })
+                } else {
+                    proposal.prepare(store)
+                };
+                let held = prepared.map_err(|error| {
                     // An explicit commit includes preparation; implicit EOF has no command prefix.
                     // Hook vetoes terminate the transaction directly, outside command diagnostics.
                     if !eof
@@ -169,6 +233,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                         error
                     }
                 })?;
+                check()?;
                 if command == b"prepare" {
                     reply(&mut output, "prepare")?;
                     command = match record(&mut input, options.nul, &mut line) {
@@ -188,6 +253,9 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                             return Err(error);
                         }
                     };
+                    if command == b"commit" {
+                        check()?;
+                    }
                 }
                 if command == b"abort" {
                     held.abort();
