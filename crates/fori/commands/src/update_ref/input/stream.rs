@@ -52,19 +52,6 @@ fn reply(out: &mut impl Write, command: &str) -> Result<()> {
     writeln!(out, "{command}: ok").and_then(|()| out.flush()).map_err(crate::output_error)
 }
 
-fn object_error<H: HashKind>(err: Error, edits: &[Edit<'_, H>]) -> Error {
-    if let fori_core::Reason::Missing(hex) = err.reason()
-        && let Some(edit) =
-            edits.iter().find(|e| matches!(e.change, super::Change::Set(id) if id.hex().as_str() == hex))
-    {
-        return Error::invalid(format!(
-            "trying to write ref '{}' with nonexistent object {hex}",
-            String::from_utf8_lossy(edit.name.as_bytes())
-        ));
-    }
-    err
-}
-
 pub(super) fn rejected<H: HashKind>(out: &mut impl Write, edit: &Edit<'_, H>, name: &[u8], reason: &str) -> Result<()> {
     // An absent OID is distinct from a supplied zero (notably verify vs delete).
     let zero = Id::<H>::null().hex();
@@ -165,8 +152,8 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     reply(&mut output, "abort")?;
                 }
             } else {
-                let mut proposal =
-                    refs::Move::checked(ctx, &edits, &committer, logs).map_err(|e| object_error(e, &edits))?;
+                let mut proposal = refs::Move::checked(ctx, &edits, &committer, logs)
+                    .map_err(|e| super::super::object_error(e, &edits))?;
                 if options.batch {
                     proposal.allow_rejections();
                 }

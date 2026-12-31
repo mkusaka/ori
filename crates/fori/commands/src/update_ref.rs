@@ -115,6 +115,11 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
         } else if let [b'-', flags @ ..] = arg
             && !flags.is_empty()
         {
+            // The declared long option is no-deref; -der is a short cluster.
+            if (sym || !flags.starts_with(b"d")) && crate::options::short_typo(arg, if sym { SYMBOLIC } else { DIRECT })
+            {
+                return Ok(ExitStatus::Usage);
+            }
             let mut flags = flags.iter();
             while let Some(&flag) = flags.next() {
                 match flag {
@@ -169,22 +174,27 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
     }
 }
 
+fn bad_name(name: &[u8]) -> Error {
+    Error::invalid(format!("refusing to update ref with bad name '{}'", String::from_utf8_lossy(name)))
+}
+
+// Git's transaction_refname_valid uses the safe-name rule for every row
+// without a nonzero new OID, including verifies and symbolic writes.
+fn destination(name: RefName<'_>, writes_oid: bool) -> Result<RefName<'_>> {
+    let bytes = name.as_bytes();
+    if name.is_pseudo() {
+        return Err(Error::invalid(format!("refusing to update pseudoref '{}'", String::from_utf8_lossy(bytes))));
+    }
+    if !writes_oid && !bytes.starts_with(b"refs/") && !bytes.iter().all(|b| b.is_ascii_uppercase() || *b == b'_') {
+        return Err(bad_name(bytes));
+    }
+    Ok(name)
+}
+
 // A linked worktree store already locks the private and shared stacks
 // together. Select it for the entire transaction, not one edit at a time.
 fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Result<Option<Box<dyn RefStore<H>>>> {
     use fori_refs::Scope;
-    // A deletion must not interpret arbitrary repository metadata as a loose ref.
-    if let Some(edit) = edits.iter().find(|edit| {
-        let name = edit.name.as_bytes();
-        matches!(edit.change, Change::Delete)
-            && !name.starts_with(b"refs/")
-            && !name.iter().all(|b| b.is_ascii_uppercase() || *b == b'_')
-    }) {
-        return Err(Error::invalid(format!(
-            "refusing to update ref with bad name '{}'",
-            String::from_utf8_lossy(edit.name.as_bytes())
-        )));
-    }
     let Some(id) = edits.iter().find_map(|edit| match edit.name.split_scope().0 {
         Scope::Linked(id) => Some(id),
         _ => None,
@@ -230,8 +240,6 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
         (false, [name, value, rest @ ..]) if rest.len() <= 1 => (*name, Some(*value), rest.first()),
         _ => return usage_error(false),
     };
-    let name = if opts.delete { RefName::for_deletion(name)? } else { RefName::new(name)? };
-    let refs = crate::effects::refs::store::<H>(ctx)?;
     let follow = if opts.immediate { Follow::NoDeref } else { Follow::Dereference };
     let resolve = |value: &[u8], kind: &str| {
         revision::resolve::<H>(ctx, value).map(|r| r.id).map_err(|e| {
@@ -262,15 +270,18 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
             }
         }
     };
-    let mut edit = Edit { name, expected, change, follow, message: opts.message };
-    let refs = match linked_store(ctx, std::slice::from_mut(&mut edit)) {
-        Ok(other) => other.unwrap_or(refs),
-        Err(error) if opts.delete && matches!(error.reason(), fori_core::Reason::Invalid(_)) => {
-            eprintln!("error: {error}");
-            return Ok(ExitStatus::Failure);
-        }
-        Err(error) => return Err(error),
+    let failed =
+        |error| Error::invalid(format!("update_ref failed for ref '{}': {error}", String::from_utf8_lossy(name)));
+    let writes_oid = matches!(change, Change::Set(_));
+    let checked = if writes_oid { RefName::new(name) } else { RefName::for_deletion(name) };
+    let name = match checked.map_err(|_| bad_name(name)).and_then(|n| destination(n, writes_oid)) {
+        Ok(name) => name,
+        Err(error) if opts.delete => return Ok(refusal(error)),
+        Err(error) => return Err(failed(error)),
     };
+    let refs = crate::effects::refs::store::<H>(ctx)?;
+    let mut edit = Edit { name, expected, change, follow, message: opts.message };
+    let refs = linked_store(ctx, std::slice::from_mut(&mut edit))?.unwrap_or(refs);
     match crate::effects::refs::publish_named(ctx, &*refs, edit, opts.create_log) {
         Err(e)
             if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
@@ -279,17 +290,40 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
             let name = String::from_utf8_lossy(name.as_bytes());
             Err(Error::invalid(format!("update_ref failed for ref '{name}': reftable: transaction failure: {e}")))
         }
-        Err(e) if opts.delete => {
-            eprintln!("error: {e}");
-            Ok(ExitStatus::Failure)
-        }
-        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "ref updates forbidden inside quarantine environment" || msg == "cannot lock references" || msg.starts_with("cannot lock ref '") || msg.contains("' exists; cannot create '")) =>
+        Err(e) if opts.delete => Ok(refusal(e)),
+        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => Err(failed(object_error(e, &[edit]))),
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "cannot update branch with non-commit object") =>
         {
-            let name = String::from_utf8_lossy(name.as_bytes());
-            Err(Error::invalid(format!("update_ref failed for ref '{name}': {e}")))
+            let Change::Set(id) = change else { return Err(e) };
+            Err(failed(non_commit(name.as_bytes(), id)))
+        }
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "ref updates forbidden inside quarantine environment" || msg == "cannot lock references" || msg.starts_with("cannot lock ref '") || msg.contains("' exists; cannot create '")) => {
+            Err(failed(e))
         }
         result => result.map(|()| ExitStatus::Success),
     }
+}
+
+fn object_error<H: HashKind>(err: Error, edits: &[Edit<'_, H>]) -> Error {
+    if let fori_core::Reason::Missing(hex) = err.reason()
+        && let Some(edit) = edits.iter().find(|e| matches!(e.change, Change::Set(id) if id.hex().as_str() == hex))
+    {
+        return nonexistent(edit.name.as_bytes(), hex);
+    }
+    err
+}
+
+fn nonexistent(name: &[u8], id: impl std::fmt::Display) -> Error {
+    Error::invalid(format!("trying to write ref '{}' with nonexistent object {id}", String::from_utf8_lossy(name)))
+}
+
+fn non_commit<H: HashKind>(name: &[u8], id: fori_core::Id<H>) -> Error {
+    Error::invalid(format!("trying to write non-commit object {id} to branch '{}'", String::from_utf8_lossy(name)))
+}
+
+fn refusal(error: Error) -> ExitStatus {
+    eprintln!("error: {error}");
+    ExitStatus::Failure
 }
 
 fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
@@ -309,8 +343,7 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
             error
         }
     };
-    let reference = RefName::new(name).map_err(lookup_error)?;
-    let (change, observed) = if let Some(target) = target {
+    let (reference, change, observed) = if let Some(target) = target {
         if name == b"HEAD" && !target.starts_with(b"refs/") {
             return Err(Error::invalid("Refusing to point HEAD outside of refs/"));
         }
@@ -321,8 +354,10 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
                 String::from_utf8_lossy(target)
             ))
         })?;
-        (Change::Symbolic(target), None)
+        let Ok(reference) = RefName::new(name) else { return Ok(refusal(bad_name(name))) };
+        (reference, Change::Symbolic(target), None)
     } else {
+        let reference = RefName::new(name).map_err(lookup_error)?;
         let dest = if opts.delete || opts.immediate {
             match refs.read(reference).map_err(lookup_error)? {
                 Some(Target::Symbolic(first)) => Some(first),
@@ -354,8 +389,11 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         if name == b"HEAD" {
             return Err(Error::invalid("deleting 'HEAD' is not allowed"));
         }
-        (Change::Delete, Some(Target::Symbolic(dest)))
+        (reference, Change::Delete, Some(Target::Symbolic(dest)))
     };
+    if let Err(error) = destination(reference, false) {
+        return Ok(refusal(error));
+    }
     let edit =
         Edit { name: reference, expected: Expected::Any, change, follow: Follow::NoDeref, message: opts.message };
     // Keep the hook's null old ID, but never delete a peer's replacement.
@@ -367,10 +405,7 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     };
     match result {
         Ok(()) => Ok(ExitStatus::Success),
-        Err(e) => {
-            eprintln!("error: {e}");
-            Ok(ExitStatus::Failure)
-        }
+        Err(e) => Ok(refusal(e)),
     }
 }
 

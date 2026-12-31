@@ -1734,6 +1734,40 @@ def stream_hook_peer(base, table, algorithm):
     r.git('fsck --full --strict')
 
 
+def stream_destination_error(base, table, algorithm):
+    import subprocess as sp
+    from overlap import TIMEOUT
+
+    r = Repo(base, FORI, {}, table, algorithm=algorithm)
+    r.git('branch victim')
+    hook = r.dot / 'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b'#!/bin/sh\necho "$1" >>../phases\ncat >/dev/null\n')
+    hook.chmod(0o755)
+    before = r.git('reflog show --format=%H:%gs victim')
+    for flags in ([], ['--batch-updates']):
+        for row, reason in [(b'verify lower\n', b"ref with bad name 'lower'"),
+                            (b'symref-create lower refs/heads/main\n', b"ref with bad name 'lower'"),
+                            (b'update FETCH_HEAD\0HEAD\0\0', b"pseudoref 'FETCH_HEAD'")]:
+            binary = b'\0' in row
+            args = [FORI, 'update-ref', '--stdin', *flags] + (['-z'] if binary else [])
+            with sp.Popen(args, cwd=r.root, env=r.env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+                try:
+                    p.stdin.write((b'delete refs/heads/victim\0HEAD\0' if binary else b'delete refs/heads/victim HEAD\n') + row)
+                    p.stdin.flush()
+                    # A fatal row must terminate without EOF or a second control record.
+                    status = p.wait(timeout=TIMEOUT)
+                    out, err = p.communicate()
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+            check((status, out, err) == (128, b'', b'fatal: refusing to update ' + reason + b'\n'),
+                  (row, flags, status, out, err))
+            check(not (base / 'phases').exists() and not list(r.dot.rglob('*.lock')), row)
+            check(r.oid('victim') == r.b and r.git('reflog show --format=%H:%gs victim') == before, row)
+    r.git('fsck --full --strict')
+
+
 def stream_rejection_phase(base, table, algorithm):
     from select import select
     import subprocess as sp
@@ -3619,6 +3653,7 @@ if __name__ == '__main__':
         for algo in ('sha1', 'sha256'):
             for tables in (False, True):
                 stream_hook_peer(root / f'stream-hook-{tables}' / algo, tables, algo)
+                stream_destination_error(root / f'stream-destination-{tables}' / algo, tables, algo)
                 stream_rejection_phase(root / f'stream-rejection-{tables}' / algo, tables, algo)
                 if not tables:
                     reservation_hooks(root / 'reservation-hooks' / algo, algo)

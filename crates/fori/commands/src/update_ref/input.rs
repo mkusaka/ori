@@ -111,7 +111,7 @@ fn parse<H: HashKind>(ctx: &Context<'_>, command: &[u8], mut fields: Fields<'_>,
     if name.is_empty() {
         return Err(Error::invalid(format!("{cmd}: missing <ref>")));
     }
-    refname(&name)?;
+    let reference = refname(&name)?;
     let label = String::from_utf8_lossy(&name);
     let resolve = |value: &[u8], field: &str| -> Result<Id<H>> {
         revision::resolve::<H>(ctx, value).map(|object| object.id).map_err(|err| {
@@ -209,6 +209,9 @@ fn parse<H: HashKind>(ctx: &Context<'_>, command: &[u8], mut fields: Fields<'_>,
     if !complete {
         return Err(Error::invalid(format!("{cmd} {label}: extra input: {}", diagnostic(fields.tail))));
     }
+    // A fatal destination error cannot be deferred until prepare, skipped by
+    // abort, or treated as an individually rejectable batch object error.
+    super::destination(reference, matches!(&new, Some(Oid(id)) if !id.is_null()))?;
     let follow = if no_deref { Follow::NoDeref } else { Follow::Dereference };
     Ok(Pending { name: name.into_owned().into_boxed_slice(), new, old, follow })
 }
@@ -226,26 +229,23 @@ fn accepted<H: HashKind>(
         return Ok(true);
     }
     let name = row.name.as_ref();
-    let label = String::from_utf8_lossy(name);
     // Reject bad inputs even if the next command aborts. Move still checks at publication.
     let store = match objects {
         Some(store) => store,
         None => objects.insert(ctx.objects::<H>()?),
     };
     let reason = match store.header(id) {
-        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
-            format!("trying to write ref '{label}' with nonexistent object {id}")
-        }
+        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => super::nonexistent(name, id),
         Err(e) => return Err(e),
         Ok((kind, _))
             if kind != fori_core::ObjectKind::Commit && (name == b"HEAD" || name.starts_with(b"refs/heads/")) =>
         {
-            format!("trying to write non-commit object {id} to branch '{label}'")
+            super::non_commit(name, *id)
         }
         Ok(_) => return Ok(true),
     };
     if !batch {
-        return Err(Error::invalid(reason));
+        return Err(reason);
     }
     eprintln!("error: {reason}");
     let mut edit = row.edit(b"")?;

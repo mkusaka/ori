@@ -4302,6 +4302,65 @@ def transaction_recorder(r, configured=False):
     r.write(path, b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\ntest ! -f "veto-$1"\n').chmod(0o755)
 
 
+def stream_destinations(r):
+    transaction_recorder(r)
+    zero = b'0' * len(r.setup('rev-parse', 'HEAD').strip())
+    delete = b'delete refs/heads/topic HEAD\n'
+    for flags in ((), ('--batch-updates',)):
+        args = ('update-ref', '--stdin', *flags)
+        for row in (b'verify lower', b'verify UPPER1', b'verify main-worktree/HEAD HEAD',
+                    b'delete lower', b'update lower ' + zero, b'symref-create lower refs/heads/main',
+                    b'symref-update lower refs/heads/main', b'option no-deref\nsymref-delete lower',
+                    b'option no-deref\nsymref-verify lower', b'create FETCH_HEAD HEAD',
+                    b'update MERGE_HEAD HEAD^{tree}', b'verify FETCH_HEAD', b'delete MERGE_HEAD'):
+            yield step(*args, data=delete + row + b'\n')
+        for row in (b'verify lower\nabort\n', b'update FETCH_HEAD HEAD\nprepare\ncommit\n',
+                    b'update MERGE_HEAD absent\n', b'verify lower HEAD extra\n',
+                    b'symref-create lower bad..name\n', b'update FETCH_HEAD HEAD missing\n'):
+            yield step(*args, data=b'start\n' + delete + row)
+        yield step(*args, '-z', data=b'delete refs/heads/topic\0HEAD\0verify lower\0\0commit\0')
+        yield step(*args, '-z', data=b'create MERGE_HEAD\0HEAD\0abort\0')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    yield step('update-ref', '--stdin', data=b'verify refs/heads/topic HEAD\nverify ORIG_HEAD\n')
+    yield step('show-ref')
+
+
+def update_destinations(r):
+    transaction_recorder(r)
+    size = len(r.setup('rev-parse', 'HEAD').strip())
+    bad = 'refs/heads/bad..name'
+    for args in [(bad, 'HEAD'), (bad, 'missing'), (bad, 'HEAD', 'missing'), (bad, '0' * size),
+                 ('refs/heads/probe.lock', 'HEAD'), ('-d', 'bad..name'), ('-d', 'lower'),
+                 ('lower', '0' * size), ('FETCH_HEAD', 'HEAD'), ('-d', 'MERGE_HEAD'),
+                 ('MERGE_HEAD', 'HEAD^{tree}'), ('FETCH_HEAD', 'missing'),
+                 ('refs/heads/new', 'f' * size), ('refs/heads/topic', 'HEAD^{tree}', 'HEAD~'),
+                 ('HEAD', 'HEAD^{tree}'), ('refs/tags/missing', 'f' * size)]:
+        yield step('update-ref', *args)
+    for name in ('lower', 'ROOT1', 'FETCH_HEAD', 'MERGE_HEAD'):
+        yield step('symbolic-ref', name, 'refs/heads/main')
+    yield step('symbolic-ref', bad, bad)
+    yield step('symbolic-ref', 'lower', bad)
+    if not (r.cwd / '.git/reftable').is_dir():
+        path = r.write('.git/' + bad, r.setup('rev-parse', 'HEAD'))
+        yield step('update-ref', bad, '0' * size, 'HEAD~')
+        assert path.read_bytes() == r.setup('rev-parse', 'HEAD')
+        yield step('update-ref', bad, '0' * size, 'HEAD')
+        assert not path.exists()
+    yield step('update-ref', 'refs/tags/tree', 'HEAD^{tree}')
+    yield step('symbolic-ref', 'refs/heads/lower', 'refs/heads/topic')
+    yield step('symbolic-ref', '-d', 'refs/heads/lower')
+    yield step('show-ref')
+
+
+def update_typos(r):
+    seed(r)
+    for opt in ('-quiet', '-delete', '-del', '-short', '-recurse', '-no-quiet', '-sh'):
+        yield step('symbolic-ref', opt, 'HEAD')
+    for opt in ('-stdin', '-cre', '-create-reflog', '-batch-updates', '-no-deref', '-der', '-deref'):
+        yield step('update-ref', opt, 'refs/heads/main')
+    yield step('show-ref', '--verify', 'refs/heads/main')
+
+
 def batch_hook_rows(r):
     transaction_recorder(r)
     args = ('update-ref', '--stdin', '--batch-updates')
@@ -5067,6 +5126,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.symref-conflicts': symref_conflicts,
          'names.symbolic-options': symbolic_options,
          'names.update-options': update_options,
+         'names.stream-destinations': stream_destinations,
+         'names.update-destinations': update_destinations,
+         'names.update-typos': update_typos,
          'names.stream-fields': stream_fields, 'names.stream-controls': stream_controls,
          'names.batch-hook-rows': batch_hook_rows,
          'names.stream-hook-order': stream_hook_order,
