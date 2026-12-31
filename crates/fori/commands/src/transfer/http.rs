@@ -103,6 +103,7 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
     }
     let mut wildcard = None;
     let mut agent = None;
+    let mut retain_session = true;
     for (_, key, value) in config.entries() {
         let Some(rest) = key.strip_prefix(b"http.") else { continue };
         let mut parts = rest.rsplitn(2, |&c| c == b'.');
@@ -118,6 +119,14 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
         }
         best.insert(name, score);
         let required = || value.ok_or_else(|| Error::invalid("HTTP setting needs a value"));
+        let number = || {
+            fori_repo::checked_config_integer(value.unwrap_or_default())
+                .and_then(|n| i32::try_from(n).map_err(|_| fori_repo::ConfigNumberError::OutOfRange))
+                .map_err(|why| {
+                    let name = String::from_utf8_lossy(name);
+                    Error::invalid(format!("bad numeric config value for 'http.{name}': {}", why.reason()))
+                })
+        };
         match name {
             b"followredirects" => {
                 prefs.follow = match value {
@@ -126,9 +135,14 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
                     _ => 0,
                 }
             }
-            b"maxretries" => prefs.retry.attempts = retry_number(required()?)?,
-            b"retryafter" => prefs.retry.after = retry_number(required()?)?,
-            b"maxretrytime" => prefs.retry.limit = retry_number(required()?)?,
+            // One serial RPC slot meets every positive ceiling; Git defaults nonpositive ceilings.
+            b"maxrequests" => {
+                number()?;
+            }
+            b"minsessions" => retain_session = number()? > 0,
+            b"maxretries" => prefs.retry.attempts = number()?.max(0) as u32,
+            b"retryafter" => prefs.retry.after = number()?.max(0) as u32,
+            b"maxretrytime" => prefs.retry.limit = number()?.max(0) as u32,
             b"retrystatuscodes" => prefs.retry.status_codes(required()?),
             b"postbuffer" => prefs.post_buffer = config_integer(required()?)?.max(65520) as u64,
             b"useragent" => agent = Some(required()?),
@@ -163,8 +177,8 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
                 prefs.cookie_file = value.into_owned();
             }
             b"savecookies" => prefs.save_cookies = config_boolean(value)?,
-            b"lowspeedlimit" => prefs.speed = config_integer(required()?)?.max(0) as u64,
-            b"lowspeedtime" => prefs.seconds = config_integer(required()?)?.max(0) as u64,
+            b"lowspeedlimit" => prefs.speed = number()?.max(0) as u64,
+            b"lowspeedtime" => prefs.seconds = number()?.max(0) as u64,
             b"proactiveauth" => {
                 prefs.proactive = match required()? {
                     b"basic" => Some(true),
@@ -190,6 +204,9 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
             n if n.starts_with(b"ssl") => tls.set(n, value)?,
             _ => return Err(Error::unsupported(format!("http.{}", String::from_utf8_lossy(name)))),
         }
+    }
+    if !retain_session {
+        return Err(Error::unsupported("nonpositive http.minSessions"));
     }
     let override_agent = env::var_os("GIT_HTTP_USER_AGENT");
     if let Some(value) = override_agent.as_deref().map(OsStrExt::as_bytes).or(agent)

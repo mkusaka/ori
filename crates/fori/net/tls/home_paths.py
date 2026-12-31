@@ -23,7 +23,7 @@ class Origin(backend.Peer):
     do_POST = do_GET
 
 
-def check(root, client):
+def prepare(root):
     home = root/'user home'
     home.mkdir()
     keys = home/'trust store'
@@ -32,7 +32,7 @@ def check(root, client):
     sp.run(['openssl', 'rehash', 'roots'], cwd=keys, check=True, capture_output=True)
     backend.root = root
     backend.mode = 'normal'
-    backend.git = git = Path(os.environ['FORI_GIT']).resolve()
+    backend.git = Path(os.environ['FORI_GIT']).resolve()
     backend.base = dict(PATH=os.environ['PATH'], HOME=str(home), GIT_CONFIG_NOSYSTEM='1', LC_ALL='C',
                         GIT_TERMINAL_PROMPT='0', GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.invalid',
                         GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.invalid')
@@ -48,6 +48,12 @@ def check(root, client):
     setup('-C', 'src', 'commit', '-qam', 'next')
     setup('-C', 'src', 'push', '-q', '../peer.git', 'main')
     tip = setup('-C', 'src', 'rev-parse', 'HEAD')
+    return home, keys, first, tip
+
+
+def check(root, client):
+    home, keys, first, tip = prepare(root)
+    git, setup = backend.git, backend.setup
     cookie = 'sid='+secrets.token_hex(12)
     jar = home/'.gitcookies'
     jar.write_text('# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/peer.git\tTRUE\t0\t'+cookie.replace('=', '\t')+'\n')

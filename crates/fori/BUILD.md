@@ -77,6 +77,18 @@ The fixture uses OpenSSL with `req -addext`, `pgrep` and `ps`. It creates
 disposable certificates and keys and uses Git's own `http-backend` locally.
 Only CI checks the public repository against the system trust store.
 
+### HTTP request limits
+
+Smart HTTP and HTTPS process one request at a time per worker. Setting
+`http.maxRequests=1` therefore needs no extra throttling. Larger limits
+and `GIT_HTTP_MAX_REQUESTS` do not enable parallel requests. A positive
+`http.minSessions` keeps one reusable session; nonpositive values are
+unsupported. A session can reconnect if the server closes a connection.
+
+Use signed 32-bit integers for these two settings, `http.lowSpeedLimit`,
+`http.lowSpeedTime`, `http.maxRetries`, `http.retryAfter` and
+`http.maxRetryTime`. The limit applies after scaling suffixes such as `k`.
+
 ### HTTPS settings
 
 `clone`, `fetch`, `ls-remote`, `push` and `remote-http` downloads verify the
