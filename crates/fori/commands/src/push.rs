@@ -1330,6 +1330,33 @@ fn push_url<H: HashKind>(
             expectations.insert(name, Expectation { old, tracking });
         }
     }
+    // apply_push_cas checks the filtered advertisement in receiver order,
+    // even for tracking leases that will not authorize an outgoing command.
+    let mut integrated = HashSet::new();
+    if includes && leases.uses_tracking() && !observed.is_empty() {
+        for (name, old) in destinations() {
+            if old.is_null() || !name.starts_with(b"refs/") {
+                continue;
+            }
+            let needed = expectations.get(name).and_then(|lease| lease.tracking.as_deref());
+            let local = if let Some(local) = needed {
+                RefName::qualified(local)?
+            } else {
+                if opts.preview || !leases.tracks(name) {
+                    continue;
+                }
+                let Some(local) = tracking_name(&fetch, name, &mut scratch)? else { continue };
+                if !observed.contains_key(local.as_bytes()) {
+                    continue;
+                }
+                local
+            };
+            let walk = needed.map(|_| &mut history);
+            if send::includes(&*refs, &store, walk, name, local, old, !opts.preview)? && needed.is_some() {
+                integrated.insert(name);
+            }
+        }
+    }
     let stale = stale_leases(&*refs, expectations.values(), false)?;
     let mut rows = Vec::with_capacity(plan.rows.len());
     for candidate in &plan.rows {
@@ -1344,11 +1371,7 @@ fn push_url<H: HashKind>(
             && stale.contains(local.as_bytes())
         {
             Decision::Reject(b"stale info")
-        } else if includes
-            && !old.is_null()
-            && let Some(local) = check
-            && !send::includes(&*refs, &store, &mut history, name, local, old)?
-        {
+        } else if includes && !old.is_null() && check.is_some() && !integrated.contains(name) {
             Decision::Reject(b"remote ref updated since checkout")
         } else {
             send::decide(&mut history, &store, &change, bases.binary_search(&old).is_ok(), force, expected)?
@@ -1679,7 +1702,7 @@ fn push_url<H: HashKind>(
                 let mut fresh = graph()?;
                 for (change, local) in checks {
                     let tracking = RefName::qualified(local)?;
-                    if !send::includes(&*refs, &store, &mut fresh, change.name, tracking, change.old)? {
+                    if !send::includes(&*refs, &store, Some(&mut fresh), change.name, tracking, change.old, false)? {
                         return Err(Error::invalid("tracking lease lost integration evidence during push"));
                     }
                 }

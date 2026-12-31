@@ -615,7 +615,7 @@ impl<H: HashKind> Plan<H> {
             let commit = match peeled.entry(row.id) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    *entry.insert(optional_commit(store, row.id, &mut buf)?)
+                    *entry.insert(optional_commit(store, row.id, &mut buf, false)?)
                 }
             };
             // A lightweight tag already names the commit itself.
@@ -633,7 +633,7 @@ impl<H: HashKind> Plan<H> {
         for id in tips.into_values() {
             if !id.is_null()
                 && unique.insert(id)
-                && let Some(commit) = optional_commit(store, id, &mut buf)?
+                && let Some(commit) = optional_commit(store, id, &mut buf, false)?
             {
                 roots.push(commit);
             }
@@ -967,21 +967,30 @@ impl<'a, H: HashKind> Leases<'a, H> {
         self.all || self.named.values().any(|(_, lease)| matches!(lease, Lease::Tracking))
     }
 
+    fn selected(&self, name: &[u8]) -> Option<&Lease<H>> {
+        // Invert the ref expansion rules: the first CLI match wins, not the most specific.
+        revision::REF_RULES
+            .iter()
+            .filter_map(|&(prefix, suffix)| self.named.get(name.strip_prefix(prefix)?.strip_suffix(suffix)?))
+            .min_by_key(|(order, _)| *order)
+            .map(|(_, lease)| lease)
+            .or(self.all.then_some(&Lease::Tracking))
+    }
+
+    pub(crate) fn tracks(&self, name: &[u8]) -> bool {
+        matches!(self.selected(name), Some(Lease::Tracking))
+    }
+
     pub(crate) fn expected<'r>(
         &self,
         observed: &HashMap<Vec<u8>, Id<H>>,
         name: &[u8],
         tracking: Option<RefName<'r>>,
     ) -> (Option<Id<H>>, Option<RefName<'r>>) {
-        // Invert the ref expansion rules: the first CLI match wins, not the most specific.
-        let selected = revision::REF_RULES
-            .iter()
-            .filter_map(|&(prefix, suffix)| self.named.get(name.strip_prefix(prefix)?.strip_suffix(suffix)?))
-            .min_by_key(|(order, _)| *order);
-        match selected {
-            Some((_, Lease::Exact(id))) => (Some(*id), None),
-            None if !self.all => (None, None),
-            _ => {
+        match self.selected(name) {
+            Some(Lease::Exact(id)) => (Some(*id), None),
+            None => (None, None),
+            Some(Lease::Tracking) => {
                 // A fetch during discovery must not grant permission to overwrite its new tip.
                 let initial = tracking.and_then(|local| observed.get(local.as_bytes()).copied());
                 (Some(initial.unwrap_or_else(Id::null)), tracking)
@@ -1011,15 +1020,33 @@ fn tracking_lease_pins_tip_or_absence_but_not_explicit_expectations() -> Result<
     let exact = Leases { all: false, named: HashMap::from([(b"main".as_slice(), (0, Lease::Exact(Id::null())))]) };
     assert!(!exact.uses_tracking());
     assert_eq!(exact.expected(&snapshot, name, Some(local)), (Some(Id::null()), None));
+    let mut mixed = Leases { all: true, ..exact };
+    mixed.named.insert(name, (1, Lease::Tracking));
+    assert!(!mixed.tracks(name));
+    assert_eq!(mixed.expected(&snapshot, name, Some(local)), (Some(Id::null()), None));
+    assert!(mixed.tracks(b"refs/heads/other"));
     Ok(())
 }
 
 // Missing optional evidence cannot justify a lease or an implicit tag.
 // Required updates still go through the normal object and pack checks.
-fn optional_commit<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
-    match crate::ranges::peel(store, id, buf) {
+fn optional_commit<H: HashKind>(
+    store: &ObjectStore<H>,
+    id: Id<H>,
+    buf: &mut Vec<u8>,
+    diagnose: bool,
+) -> Result<Option<Id<H>>> {
+    match fori_history::peel(store, id, fori_history::Peel::Tags, buf) {
+        Ok((tip, ObjectKind::Commit)) => Ok(Some(tip)),
+        Ok((_, kind)) => {
+            // lookup_commit_reference reports the original ID but the peeled type.
+            if diagnose {
+                eprintln!("error: object {id} is a {}, not a commit", kind.name());
+            }
+            Ok(None)
+        }
         Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => Ok(None),
-        result => result,
+        Err(e) => Err(e),
     }
 }
 
@@ -1028,17 +1055,18 @@ fn optional_commit<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec
 pub(crate) fn includes<H: HashKind>(
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
-    history: &mut History<'_, H>,
+    history: Option<&mut History<'_, H>>,
     name: &[u8],
     tracking: RefName<'_>,
     old: Id<H>,
+    diagnose: bool,
 ) -> Result<bool> {
+    let mut scratch = Vec::new();
+    let Some(remote) = optional_commit(store, old, &mut scratch, diagnose)? else { return Ok(false) };
     let local = RefName::qualified(name)?;
     if !refs.reflog_exists(local)? {
         return Ok(false);
     }
-    let mut scratch = Vec::new();
-    let Some(remote) = optional_commit(store, old, &mut scratch)? else { return Ok(false) };
     let since = if refs.reflog_exists(tracking)? {
         refs.reflog(tracking)?.entries().next_back().map_or(0, |e| e.timestamp)
     } else {
@@ -1046,19 +1074,23 @@ pub(crate) fn includes<H: HashKind>(
     };
     let mut tips = Vec::new();
     for entry in refs.reflog(local)?.entries().rev() {
+        // Only a direct OID match ends the scan. A tag pointing at the
+        // commit contributes ancestry but does not hide earlier diagnostics.
+        if entry.new == remote {
+            return Ok(true);
+        }
         if !entry.new.is_null()
-            && let Some(tip) = optional_commit(store, entry.new, &mut scratch)?
+            && let Some(tip) = optional_commit(store, entry.new, &mut scratch, diagnose)?
+            && history.is_some()
         {
-            if tip == remote {
-                return Ok(true);
-            }
             tips.push(tip);
         }
         if entry.timestamp < since {
             break;
         }
     }
-    // Walk shared history once rather than revisiting it for every reflog entry.
+    // Unselected refs need the diagnostics, not a reachability walk.
+    let Some(history) = history else { return Ok(false) };
     let target = history.position(remote)?;
     Ok(history.ancestors(&tips, Some(target))?.contains(&target))
 }

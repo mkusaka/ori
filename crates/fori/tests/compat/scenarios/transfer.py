@@ -10874,6 +10874,107 @@ def push_includes_object(r, tag):
     assert r.setup('rev-parse', 'origin/topic') == expected
 
 
+def push_includes_diagnostics(r, case):
+    upstream_peer(r)
+    r.setup('config', 'remote.origin.fetch', '+refs/mail/*:refs/remotes/origin/*')
+    r.setup('config', 'core.logAllRefUpdates', 'always')
+    r.setup('branch', 'base')
+    dest = 'refs/mail/topic'
+    track = 'refs/remotes/origin/topic'
+    source = 'base' if case.startswith('local-') else 'HEAD:a'
+    if case in ('tree', 'tag-tree'):
+        source = 'HEAD^{tree}'
+    if case.startswith('tag-'):
+        r.setup('tag', '-am', 'object', 'object', source)
+        source = 'object'
+    old = r.setup('rev-parse', source)
+    r.setup('push', '-q', 'origin', source+':'+dest)
+    if case != 'no-log':
+        r.setup('update-ref', dest, source)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    flags = ['--force-with-lease', '--force-if-includes']
+    specs = ['main:'+dest]
+    target = 'origin'
+    if case.startswith('local-'):
+        if case == 'local-cutoff':
+            r.env['GIT_COMMITTER_DATE'] = '1050000000 +0000'
+        if case == 'local-tag':
+            r.setup('tag', '-am', 'object', 'object', 'HEAD:a')
+        r.setup('update-ref', dest, 'object' if case == 'local-tag' else 'HEAD:a')
+        if case == 'local-two':
+            r.setup('update-ref', dest, 'HEAD^{tree}')
+        elif case == 'local-direct':
+            r.setup('update-ref', dest, 'base')
+        elif case == 'local-ancestor':
+            r.setup('update-ref', dest, 'main')
+        elif case == 'local-peeled':
+            r.setup('tag', '-am', 'marked', 'marked', 'base')
+            r.setup('update-ref', dest, 'marked')
+        elif case == 'local-delete':
+            specs = [':'+dest]
+        elif case == 'local-mixed':
+            specs.append('main:refs/mail/new')
+        elif case == 'local-expired':
+            r.setup('reflog', 'expire', '--expire=all', dest)
+            r.setup('update-ref', dest, 'HEAD^{tree}')
+    elif case == 'stale':
+        r.setup('update-ref', track, 'base')
+    elif case == 'missing':
+        r.setup('update-ref', '-d', track)
+    elif case == 'current':
+        specs = [source+':'+dest]
+    elif case == 'force':
+        flags.append('--force')
+    elif case == 'plus':
+        specs = ['+'+specs[0]]
+    elif case == 'exact':
+        flags.insert(0, '--force-with-lease='+dest+':'+old.strip().decode())
+    elif case == 'disabled':
+        flags.append('--no-force-if-includes')
+    elif case in ('unselected', 'excluded', 'other-lease'):
+        specs = ['main:refs/mail/new']
+        if case == 'excluded':
+            specs.append('^'+dest)
+        elif case == 'other-lease':
+            flags[0] = '--force-with-lease=refs/mail/new'
+    elif case == 'multi':
+        # Deliberately request the tree before the blob. The receiver advertises it last.
+        r.setup('push', '-q', 'origin', 'HEAD^{tree}:refs/mail/z')
+        specs.insert(0, 'main:refs/mail/z')
+    elif case == 'group':
+        flags[0] = '--force-with-lease='+dest
+        r.setup('config', 'remotes.pair', 'origin origin')
+        target = 'pair'
+    elif case == 'urls':
+        for _ in range(2):
+            r.setup('config', '--add', 'remote.origin.pushurl', '../peer')
+    elif case == 'dry':
+        flags.append('--dry-run')
+    elif case == 'quiet':
+        flags.append('--quiet')
+    hook = b'#!/bin/sh\necho "$1" >>events\ncat >>feed\n'
+    r.write('.git/hooks/pre-push', hook+(b'exit 1\n' if case == 'veto' else b'')).chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >>input\n').chmod(0o755)
+    yield step('push', '--porcelain', *flags, target, *specs)
+    assert (r.root/'events').read_bytes() == b'origin\n'*(2 if case in ('group', 'urls') else 1)
+    accepted = case in ('force', 'plus', 'exact', 'disabled') or (
+        case.startswith('local-') and case not in ('local-cutoff', 'local-expired'))
+    main = r.setup('rev-parse', 'main')
+    tip = b'' if case == 'local-delete' else main if accepted else old
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)', dest) == tip
+    received = r.root/'../peer/input'
+    expected = []
+    if accepted:
+        expected.append(old.strip()+b' '+(tip.strip() or b'0'*len(old.strip()))+b' '+dest.encode())
+    if case in ('local-mixed', 'unselected', 'excluded', 'other-lease'):
+        expected.append(b'0'*len(old.strip())+b' '+main.strip()+b' refs/mail/new')
+    if expected:
+        assert received.read_bytes().splitlines() == expected
+    else:
+        assert not received.exists()
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
 def push_tag_advance(r):
     upstream_peer(r)
     dest = 'refs/mail/topic'
@@ -17298,6 +17399,35 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.includes-tag': lambda r: push_includes_object(r, True),
          'push.tag-advance': push_tag_advance,
          'push.includes-blob': lambda r: push_includes_object(r, False),
+         'push.includes-diag-tree': lambda r: push_includes_diagnostics(r, 'tree'),
+         'push.includes-diag-tag-blob': lambda r: push_includes_diagnostics(r, 'tag-blob'),
+         'push.includes-diag-tag-tree': lambda r: push_includes_diagnostics(r, 'tag-tree'),
+         'push.includes-diag-no-log': lambda r: push_includes_diagnostics(r, 'no-log'),
+         'push.includes-diag-stale': lambda r: push_includes_diagnostics(r, 'stale'),
+         'push.includes-diag-missing': lambda r: push_includes_diagnostics(r, 'missing'),
+         'push.includes-diag-current': lambda r: push_includes_diagnostics(r, 'current'),
+         'push.includes-diag-force': lambda r: push_includes_diagnostics(r, 'force'),
+         'push.includes-diag-plus': lambda r: push_includes_diagnostics(r, 'plus'),
+         'push.includes-diag-exact': lambda r: push_includes_diagnostics(r, 'exact'),
+         'push.includes-diag-disabled': lambda r: push_includes_diagnostics(r, 'disabled'),
+         'push.includes-diag-unselected': lambda r: push_includes_diagnostics(r, 'unselected'),
+         'push.includes-diag-excluded': lambda r: push_includes_diagnostics(r, 'excluded'),
+         'push.includes-diag-other-lease': lambda r: push_includes_diagnostics(r, 'other-lease'),
+         'push.includes-diag-multi': lambda r: push_includes_diagnostics(r, 'multi'),
+         'push.includes-diag-group': lambda r: push_includes_diagnostics(r, 'group'),
+         'push.includes-diag-urls': lambda r: push_includes_diagnostics(r, 'urls'),
+         'push.includes-diag-dry': lambda r: push_includes_diagnostics(r, 'dry'),
+         'push.includes-diag-quiet': lambda r: push_includes_diagnostics(r, 'quiet'),
+         'push.includes-diag-veto': lambda r: push_includes_diagnostics(r, 'veto'),
+         'push.includes-diag-local-two': lambda r: push_includes_diagnostics(r, 'local-two'),
+         'push.includes-diag-local-tag': lambda r: push_includes_diagnostics(r, 'local-tag'),
+         'push.includes-diag-local-cutoff': lambda r: push_includes_diagnostics(r, 'local-cutoff'),
+         'push.includes-diag-local-direct': lambda r: push_includes_diagnostics(r, 'local-direct'),
+         'push.includes-diag-local-ancestor': lambda r: push_includes_diagnostics(r, 'local-ancestor'),
+         'push.includes-diag-local-peeled': lambda r: push_includes_diagnostics(r, 'local-peeled'),
+         'push.includes-diag-local-delete': lambda r: push_includes_diagnostics(r, 'local-delete'),
+         'push.includes-diag-local-mixed': lambda r: push_includes_diagnostics(r, 'local-mixed'),
+         'push.includes-diag-local-expired': lambda r: push_includes_diagnostics(r, 'local-expired'),
          'push.long-values': push_long_values,
          'push.long-verify': push_long_verify,
          'push.long-ambiguous': lambda r: push_long_ambiguous(r, False),
