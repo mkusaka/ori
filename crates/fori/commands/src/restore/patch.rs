@@ -615,6 +615,17 @@ impl Destination {
     fn forward(self) -> bool {
         matches!(self, Self::Apply | Self::ApplyWork | Self::ApplyBoth)
     }
+    fn mode_prompt(self) -> &'static str {
+        match self {
+            Self::Index => "Unstage mode change",
+            Self::Apply => "Apply mode change to index",
+            Self::Work => "Discard mode change from worktree",
+            Self::ApplyWork => "Apply mode change to worktree",
+            Self::Both => "Discard mode change from index and worktree",
+            Self::ApplyBoth => "Apply mode change to index and worktree",
+            Self::Stash => "Stash mode change",
+        }
+    }
     fn prompt(self, added: bool, deleted: bool) -> &'static str {
         match (self, added, deleted) {
             (Self::Stash, _, true) => "Stash deletion",
@@ -1109,8 +1120,15 @@ fn collect<H: HashKind>(
         {
             return Err(Error::unsupported("materialized interactive sparse path"));
         }
+        let mode_change = old.zip(new).is_some_and(|(a, b)| a.mode != b.mode);
         if old.into_iter().chain(new).any(|v| !matches!(v.mode, 0o100644 | 0o100755))
-            || old.zip(new).is_some_and(|(a, b)| a.mode != b.mode)
+            || mode_change
+                && (destination == Destination::Stash
+                    || unmerged
+                    || skipped
+                    || intent
+                    || work.is_some() && cleaner.would_convert(name)?
+                    || matches!(destination, Destination::Both | Destination::ApplyBoth) && new != index)
         {
             return Err(Error::unsupported("interactive mode change"));
         }
@@ -1134,6 +1152,11 @@ fn collect<H: HashKind>(
             let binary = binary_change(ctx, attrs.get(b"diff"), &before, &after)?;
             (binary, style.map(|s| s.resolve(attrs.get(b"whitespace"))).transpose()?)
         };
+        // Identical blobs have no binary patch, only the executable-bit decision.
+        let binary = binary && !(mode_change && before == after);
+        if mode_change && binary {
+            return Err(Error::unsupported("interactive binary content and mode change"));
+        }
         if binary && destination != Destination::Stash {
             // Only a deletion in the displayed direction has a selectable binary hunk.
             let (from, to) = if destination.forward() { (new, old) } else { (old, new) };
@@ -1146,7 +1169,7 @@ fn collect<H: HashKind>(
             {
                 return Err(Error::unsupported("driver-filtered interactive binary deletion"));
             }
-        } else if binary || before == after && (!structural || destination == Destination::Stash) {
+        } else if binary || before == after && !mode_change && (!structural || destination == Destination::Stash) {
             return Err(Error::unsupported("interactive binary or empty change"));
         }
         let index = if !matches!(destination, Destination::Both | Destination::ApplyBoth) {
@@ -1443,7 +1466,7 @@ impl CheckoutEdit<'_> {
             index_failure(self.path, None)?;
             return Ok(false);
         }
-        let lines = memchr::memchr_iter(b'\n', self.header).count();
+        let lines = memchr::memchr_iter(b'\n', self.header).count() + 2 * usize::from(pieces.mode_selected());
         let mut errors = WhitespaceErrors::default();
         errors.append(&self.rules, (b"<stdin>", lines), &hunks, self.forward, blank, self.all)?;
         let policy = self.rules.whitespace;
@@ -1502,6 +1525,9 @@ fn interact<H: HashKind>(
             if let (Some(item), None) = (before, after) {
                 writeln!(header, "deleted file mode {:o}", item.mode).map_err(output_error)?;
             }
+            if old == new {
+                return Ok((header, false));
+            }
             header.extend_from_slice(b"index ");
             let (old_hex, new_hex) = (old.hex(), new.hex());
             let left = revision::abbreviated(objects, old, &old_hex, minimum)?;
@@ -1509,7 +1535,9 @@ fn interact<H: HashKind>(
             header.extend_from_slice(left);
             header.extend_from_slice(b"..");
             header.extend_from_slice(right);
-            if let (Some(item), Some(_)) = (before, after) {
+            if let (Some(item), Some(other)) = (before, after)
+                && item.mode == other.mode
+            {
                 write!(header, " {:o}", item.mode).map_err(output_error)?;
             }
             header.push(b'\n');
@@ -1543,8 +1571,17 @@ fn interact<H: HashKind>(
             workspace.unified(&file.before, &file.after, unified, &mut patch)?;
             Body::Text
         };
+        let mode = file
+            .old
+            .zip(file.new)
+            .filter(|(a, b)| a.mode != b.mode)
+            .map(|(a, b)| format!("old mode {:o}\nnew mode {:o}\n", a.mode, b.mode).into_bytes());
+        if mode.is_some() && !patch.is_empty() && paint.has_filter() {
+            return Err(Error::unsupported("interactive filtered content and mode change"));
+        }
         let mut pieces =
-            Pieces::new(&patch, None, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
+            Pieces::new(&patch, mode, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
+        pieces.set_mode_prompt(destination.mode_prompt());
         if !paint.has_filter() {
             pieces.decorate(ctx, paint, &mut header)?;
         }
@@ -1707,7 +1744,7 @@ fn interact<H: HashKind>(
                 short_binary_error(path, !both)?;
             }
             finish_attempt(ctx)?;
-        } else if !hunks.is_empty() || matches!(body, Body::Empty) && pieces.any_selected() {
+        } else if pieces.mode_selected() || !hunks.is_empty() || matches!(body, Body::Empty) && pieces.any_selected() {
             if matches!(destination, Destination::ApplyBoth | Destination::Both)
                 && file.stat.is_none()
                 && file.old.is_some()
@@ -1728,7 +1765,7 @@ fn interact<H: HashKind>(
                 .map_err(|_| Error::invalid("patch does not apply"))?;
             let mut errors = WhitespaceErrors::default();
             if destination != Destination::Stash {
-                let lines = memchr::memchr_iter(b'\n', &header).count();
+                let lines = memchr::memchr_iter(b'\n', &header).count() + 2 * usize::from(pieces.mode_selected());
                 errors.append(&rules, (b"<stdin>", lines), &hunks, forward, blank, all)?;
             }
             // Combined mode checks both destinations first; only explicit policies diagnose checks.
@@ -1754,7 +1791,9 @@ fn interact<H: HashKind>(
             let mode = if target.is_none() && data.is_empty() {
                 0
             } else {
-                file.old.or(file.new).ok_or_else(|| Error::invalid("missing patch mode"))?.mode
+                let current = if forward { file.old } else { file.new };
+                let selected = if pieces.mode_selected() { target } else { current.or(target) };
+                selected.ok_or_else(|| Error::invalid("missing patch mode"))?.mode
             };
             let saved = if destination == Destination::Stash && file.new.is_some() {
                 Some(

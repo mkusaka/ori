@@ -608,6 +608,64 @@ def patch_named_addition(r, command, empty):
         assert r.setup('show', ':' + name) == body
 
 
+PATCH_MODES = {
+    'work': ('checkout', '-p'), 'source': ('restore', '-ps', 'prior'),
+    'both': ('checkout', '-p', 'HEAD'), 'apply': ('restore', '-SWps', 'prior'),
+    'index': ('reset', '-p'), 'stage': ('restore', '-Sps', 'prior'),
+}
+
+
+def patch_mode(route, case):
+    def scenario(r):
+        args = PATCH_MODES[route]
+        work = route not in ('index', 'stage')
+        staged = route not in ('work', 'source')
+        mixed = case in ('mode', 'text', 'all', 'skip')
+        old, new = (0o755, 0o644) if case == 'down' else (0o644, 0o755)
+        base = {'binary': b'base\0bytes', 'empty': b''}.get(case, b'base\n')
+        r.setup('config', 'core.filemode', 'true')
+        path = r.write('a', base)
+        sibling = r.write('two', b'sibling\n')
+        path.chmod(old)
+        for p in (path, sibling):
+            os.utime(p, (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'prior')
+        path.chmod(new)
+        if mixed:
+            path.write_bytes(b'edit\n')
+        sibling.write_bytes(b'local\n')
+        for p in (path, sibling):
+            os.utime(p, (1577880010,) * 2)
+        if staged:
+            r.setup('add', '.')
+        take_mode = case not in ('reject', 'text', 'skip')
+        take_text = case in ('text', 'all')
+        answers = b'y\n' if take_mode else b'n\n'
+        if mixed:
+            answers += b'y\n' if take_text else b'n\n'
+        options = []
+        if case == 'filter':
+            options = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=tee .git/display']
+        with path.open('rb') as original, sibling.open('rb'):
+            yield step(*options, *args, '--', 'a', 'two', data=answers + b'y\n')
+            assert os.path.samestat(os.fstat(original.fileno()), path.stat()) == (not work or not (take_mode or take_text))
+            assert path.stat().st_mode & 0o777 == (old if work and take_mode else new)
+            assert path.read_bytes() == (b'edit\n' if mixed and not (work and take_text) else base)
+            assert sibling.read_bytes() == (b'sibling\n' if work else b'local\n')
+            expected = old if not staged or take_mode else new
+            assert r.setup('ls-files', '-s', 'a').startswith(f'100{expected:o} '.encode())
+            assert r.setup('show', ':a') == (b'edit\n' if staged and mixed and not take_text else base)
+            assert r.setup('show', ':two') == b'sibling\n'
+            if case == 'filter':
+                display = (r.root/'.git/display').read_bytes()
+                assert display.count(b'old mode ') == display.count(b'new mode ') == 1
+            assert not (r.root/'.git/index.lock').exists()
+            yield step('status', '--porcelain=v2', '-z')
+    return scenario
+
+
 def converted_binary(command, conversion, case):
     def scenario(r):
         rule = {'crlf': 'text eol=crlf', 'ident': 'ident', 'wide': 'working-tree-encoding=UTF-16LE',
@@ -9679,6 +9737,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-names-manual': patch_names(cmd, 'manual') for cmd in ('checkout', 'reset')},
          **{f'{cmd}.patch-names-{case}': (lambda r, cmd=cmd, case=case: patch_named_addition(r, cmd, case == 'empty'))
             for cmd in ('checkout', 'restore', 'reset') for case in ('empty', 'addition')},
+         **{f'{args[0]}.patch-mode-{route}-{case}': patch_mode(route, case)
+            for route, args in PATCH_MODES.items()
+            for case in ('up', 'down', 'binary', 'empty', 'reject', 'mode', 'text', 'all', 'skip', 'filter')},
          **{f'{cmd}.patch-converted-binary-{conversion}-{case}': converted_binary(cmd, conversion, case)
             for cmd in ('checkout', 'restore')
             for conversion in ('crlf', 'ident', 'latin', 'wide', 'smudge', 'copy', 'smudge-crlf', 'copy-wide')

@@ -104,6 +104,7 @@ pub(crate) struct Pieces {
     hunks: Vec<Piece>,
     current: usize,
     mode: bool,
+    mode_prompt: &'static str,
     prompt: &'static str,
     editable: bool,
     paint: Paint,
@@ -143,6 +144,7 @@ impl Pieces {
             hunks,
             current: 0,
             mode: has_mode,
+            mode_prompt: "Stage mode change",
             prompt,
             editable: editable && !header_only,
             paint: Paint::default(),
@@ -229,6 +231,9 @@ impl Pieces {
     }
     pub(crate) fn any_selected(&self) -> bool {
         self.hunks.iter().any(|p| p.answer == Some(true))
+    }
+    pub(crate) fn set_mode_prompt(&mut self, prompt: &'static str) {
+        self.mode_prompt = prompt;
     }
     pub(crate) fn mode_selected(&self) -> bool {
         self.mode && self.hunks.first().is_some_and(|p| p.answer == Some(true))
@@ -451,7 +456,7 @@ impl Pieces {
                 }
                 options.push_str("p,P,");
             }
-            let prompt = if mode { "Stage mode change" } else { self.prompt };
+            let prompt = if mode { self.mode_prompt } else { self.prompt };
             let was = match piece.answer {
                 Some(true) => " (was: y)",
                 Some(false) => " (was: n)",

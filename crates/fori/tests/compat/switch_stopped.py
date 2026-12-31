@@ -782,6 +782,50 @@ def patch_name_peers(base, trace):
             r.git('fsck --strict')
 
 
+def patch_mode_peers(base, trace):
+    for table in (False, True):
+        for case in ('chmod', 'replace', 'index'):
+            r = Repo(base/str(table)/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            r.git('config core.filemode true')
+            one, two = r.root/'one', r.root/'two'
+            one.chmod(0o755)
+            two.write_bytes(b'unsaved edit\n')
+            r.git('add one two')
+            saved = two.stat()
+            if case == 'index':
+                r.git('update-index --chmod=-x one')
+                peer = (r.dot/'index').read_bytes()
+                r.git('add one')
+            before = (r.dot/'index').read_bytes()
+            receipts = []
+
+            def change():
+                check((r.dot/'index').read_bytes() == before and one.stat().st_mode & 0o100, case)
+                if case == 'chmod':
+                    one.chmod(0o644)
+                elif case == 'replace':
+                    replacement = r.root/'replacement'
+                    replacement.write_bytes(b'peer bytes\n')
+                    replacement.chmod(0o755)
+                    replacement.replace(one)
+                else:
+                    (r.dot/'peer').write_bytes(peer)
+                    (r.dot/'peer').replace(r.dot/'index')
+                receipts.append((one.stat(), one.read_bytes(), (r.dot/'index').read_bytes()))
+
+            r.overlap('checkout -p HEAD -- one two', 'after-create index.lock', 'rev-parse HEAD',
+                      stdin=b'y\ny\n', pause_candidate=True, held=['index.lock'], receipt=change,
+                      success=(False, True), expected_status=128)
+            check(not r.errors and len(receipts) == 1, r.errors)
+            stat, data, index = receipts[0]
+            check(os.path.samestat(stat, one.stat()) and stat.st_mode == one.stat().st_mode, case)
+            check(one.read_bytes() == data and (r.dot/'index').read_bytes() == index, case)
+            check(os.path.samestat(saved, two.stat()) and two.read_bytes() == b'unsaved edit\n', case)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
+            r.git('fsck --strict')
+            print('patch mode peer', table, case, 'PASS')
+
+
 def binary_deletion_peers(base, trace):
     for table in (False, True):
         for command, forward, combined in (('checkout -p', False, False), ('restore -ps HEAD^0', True, False),
@@ -1466,6 +1510,7 @@ def main():
         patch_name_peers(root/'patch-names', trace)
         print('Interactive patch labels distinguished escaped names while preserving peer edits')
         binary_patch_peers(root/'binary-patch', trace)
+        patch_mode_peers(root/'patch-mode', trace)
         binary_deletion_peers(root/'binary-deletion', trace)
         print('Interactive patches left peer replacements of skipped binary files intact')
         corrected_patch_peers(root/'corrected-patch', trace)

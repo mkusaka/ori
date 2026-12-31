@@ -13,7 +13,7 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 def path_inputs(base, trace, kind):
     table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both',
-                     'force-tree', 'checkout-source-list', 'cleared-source-list', 'patch-resolution-both')
+                     'force-tree', 'checkout-source-list', 'cleared-source-list', 'patch-resolution-both', 'patch-mode-both')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     names = ('one', 'two')
     if kind == 'patch-names':
@@ -44,6 +44,8 @@ def path_inputs(base, trace, kind):
            'patch-side': 'checkout -qf2p --no-force -- one two',
            'patch-style': 'restore --conflict diff3 --no-merge -W3p -- one two',
            'patch-manual': 'checkout -p one --no-auto-advance two',
+           'patch-mode': 'checkout -p -- one two',
+           'patch-mode-both': 'restore -SWp -- one two',
            'patch-binary': 'restore -p -- one picture two',
            'patch-binary-delete': '-c core.abbrev=no restore -ps HEAD^0 -- one two',
            'patch-binary-both': '-c core.abbrev=no checkout -p HEAD^0 -- one two',
@@ -57,6 +59,7 @@ def path_inputs(base, trace, kind):
     writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
+               'patch-mode': b'y\ny\n', 'patch-mode-both': b'y\ny\ny\n',
                'patch-binary': b'y\ny\n', 'patch-binary-delete': b'y\ny\n',
                'patch-binary-both': b'y\ny\n', 'patch-binary-fallback': b'y\ny\ny\n',
                'patch-binary-wide': b'y\ny\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
@@ -129,6 +132,13 @@ def path_inputs(base, trace, kind):
             os.link(a, b)
         else:
             b.write_bytes(b'unsaved second\n')
+        if kind.startswith('patch-mode'):
+            r.git('config core.filemode true')
+            if kind == 'patch-mode':
+                a.write_bytes(b'one\n')
+            a.chmod(0o755)
+            if kind == 'patch-mode-both':
+                r.git('add one two')
         return r, (a, b)
 
     control, outputs = prepare('control')
@@ -149,6 +159,9 @@ def path_inputs(base, trace, kind):
         ending = b'\r\n' if kind in ('index', 'hard') else b'\n'
         check([path.read_bytes() for path in outputs] == [b'one' + ending, b'two' + ending], cmd)
     first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
+    if kind.startswith('patch-mode'):
+        check(b'Discard mode change' in p.stdout and not outputs[0].stat().st_mode & 0o111, p)
+        check(control.git('ls-files -s one').startswith(b'100644 ') and control.git('show :one') == b'one', cmd)
     # A mixed batch retires the replacement before the pure deletion.
     order = ('1', '0') if binary_delete else ('0', '1')
     check((first[2], second[2]) == order, sites)
@@ -161,7 +174,7 @@ def path_inputs(base, trace, kind):
         check([control.git('show :' + name) for name in names] == [b'one', b'two'], cmd)
     if kind.startswith('patch-resolution-'):
         check(control.git('ls-files -u') == stages and not control.git('ls-files --resolve-undo'), cmd)
-    if binary_delete or kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names',
+    if binary_delete or kind in ('patch', 'patch-mode', 'patch-mode-both', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names',
                                  'patch-list', 'patch-selection', 'patch-side', 'patch-style',
                                  'patch-resolution-work', 'patch-resolution-both'):
         # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
@@ -184,6 +197,8 @@ def path_inputs(base, trace, kind):
         for path, (stat, data) in zip(paths, original):
             check(os.path.samestat(stat, path.stat()) and stat.st_nlink == path.stat().st_nlink, (cmd, site, path))
             check(path.read_bytes() == data, (cmd, site, path))
+            if kind.startswith('patch-mode'):
+                check(path.stat().st_mode == stat.st_mode, (cmd, site, path))
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), (cmd, site))
         if identity:
             check(os.path.samestat(identity, retained.stat()) and retained.read_bytes() == b'unsaved addition\n', site)
@@ -194,6 +209,8 @@ def path_inputs(base, trace, kind):
             check(r.git(f'show :{retained.name}') == b'staged addition', site)
         for path, output in zip(paths, outputs):
             check(path.read_bytes() == output.read_bytes() if output.exists() else not path.exists(), (cmd, site, path))
+            if kind.startswith('patch-mode'):
+                check(path.stat().st_mode == output.stat().st_mode, (cmd, site, path))
         r.git('fsck --strict')
 
     if kind == 'hard':
@@ -904,6 +921,43 @@ def restore_selection_preflight(base, trace, table):
             check(not list(r.dot.glob('.fori-stage-*')), cmd)
             writers.check_locks(r)
     r.git('fsck --strict')
+
+
+def patch_mode_preflight(base, trace, table):
+    for case in ('binary', 'converted', 'filtered', 'unstaged', 'divergent'):
+        r = Repo(base/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        r.git('config core.filemode true')
+        one, two = r.root/'one', r.root/'two'
+        one.write_bytes(b'unsaved sibling\n')
+        two.chmod(0o755)
+        if case == 'converted':
+            (r.dot/'info/attributes').write_bytes(b'two text eol=crlf\n')
+        elif case == 'binary':
+            two.write_bytes(b'changed\0bytes')
+        elif case == 'filtered':
+            two.write_bytes(b'changed text\n')
+        elif case == 'divergent':
+            two.write_bytes(b'pending\n')
+            r.git('add two')
+            two.write_bytes(b'two\n')
+        args = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=tee .git/seen', 'checkout', '-p']
+        if case in ('unstaged', 'divergent'):
+            args.append('HEAD')
+        before = (r.dot/'index').read_bytes()
+        originals = [(p, p.stat(), p.read_bytes()) for p in (one, two)]
+        answers = r.root/'answers'
+        answers.write_bytes(b'y\n' * 4)
+        with answers.open('rb') as stream:
+            p = subprocess.run(argv(FORI, [*args, '--', 'one', 'two']), cwd=r.root, env=r.env,
+                               stdin=stream, capture_output=True)
+            check(p.returncode == 128 and b'mode change' in p.stderr and not p.stdout and stream.tell() == 0, p)
+        check(not (r.dot/'seen').exists() and (r.dot/'index').read_bytes() == before, case)
+        for path, stat, data in originals:
+            check(os.path.samestat(stat, path.stat()) and stat.st_mode == path.stat().st_mode, case)
+            check(path.read_bytes() == data, case)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+    print('patch mode preflight', table, 'PASS unread answers')
 
 
 def resolution_preflight(base, trace, table):
@@ -3380,6 +3434,7 @@ if __name__ == '__main__':
             discard_deleted(root/f'discard-deleted-{table}', trace, table)
         for table in (False, True):
             restore_selection_preflight(root/f'restore-selection-{table}', trace, table)
+            patch_mode_preflight(root/f'mode-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)
             patch_list_preflight(root/f'patch-list-{table}', trace, table)
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
@@ -3411,7 +3466,8 @@ if __name__ == '__main__':
                      'cleared-source-list', 'missing-source-list',
                      'patch-selection', 'patch-side', 'patch-style', 'patch-resolution-work', 'patch-resolution-both',
                      'overlay-work', 'overlay-both', 'patch-unlock',
-                     'patch-options', 'patch-list', 'patch-manual', 'patch-binary', 'patch-binary-delete',
+                     'patch-options', 'patch-list', 'patch-manual', 'patch-mode', 'patch-mode-both',
+                     'patch-binary', 'patch-binary-delete',
                      'patch-binary-both', 'patch-binary-fallback', 'patch-binary-wide',
                      'patch-names'):
             path_inputs(root/f'paths-{kind}', trace, kind)
