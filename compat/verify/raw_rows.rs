@@ -274,6 +274,8 @@ pub(super) fn splice(origin: usize, out: &mut Vec<u8>, source: &[u8], rows: &[En
 }
 
 // Decode from the append point. Marks witness the cursor, never steer it.
+// A separate solver: after a refuted splice the shared one exceeds its limit here.
+#[verifier::spinoff_prover]
 fn check(mut out: Vec<u8>, source: &[u8], rows: &[Entry], positions: &[u32], to: usize,
     first: usize, prior: &[u8], prev: &[u8], same: bool, was: bool, restart: bool,
     decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy)
