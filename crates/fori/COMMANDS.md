@@ -57,10 +57,13 @@ including pending conflict resolutions. `checkout -p <tree>` and
 only to the worktree. For regular files, this includes executable-bit
 changes. A text hunk and a mode change can be selected independently.
 A mode change with binary content requires full object IDs to apply both.
-The conflict stages stay intact. Index-only patches
+Replacing or removing a pending resolution leaves the conflict stages intact.
+When the worktree file is missing, accepting its creation with both destinations
+selected also stages the new file and records the prior stages for resolve-undo.
+Worktree-only creation leaves the conflict unresolved. Index-only patches
 (`reset -p`, `restore -p --staged`) skip unresolved paths, as do worktree
-patches without a tree. Interactive tree comparisons still refuse additions,
-deletions and nonregular stages on unresolved paths.
+patches without a tree. Interactive tree comparisons still refuse nonregular
+stages on unresolved paths.
 
 ### Optional path lists
 

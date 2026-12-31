@@ -1576,13 +1576,62 @@ def resolution_mode_preflight(base, trace, table):
         print('resolution mode preflight', table, case, 'PASS unread answers')
 
 
+def structural_resolution_inputs(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    ours, theirs = seed.oid(':one'), seed.oid(':two')
+    seed.git('update-index --force-remove one')
+    for name in ('one', 'three'):
+        seed.git('update-index --index-info', f'100644 {ours} 2\t{name}\n100755 {theirs} 3\t{name}\n'.encode())
+    (seed.root/'one').unlink()
+    (seed.root/'three').write_bytes(b'pending removal\n')
+    (seed.root/'two').write_bytes(b'unsaved sibling\n')
+    before = (seed.dot/'index').read_bytes()
+    cmd = 'restore -SWps HEAD^0 -- one three two' if table else 'checkout -p HEAD -- one three two'
+    args, answers = argv(FORI, cmd), b'y\n' * 5
+    reference = Repo(base/'reference', GIT, trace, table, seed=seed)
+    expected = reference.run(cmd, answers, exe=GIT)
+    check(not expected.returncode and expected.stdout.count(b'one: needs merge') == 1, expected)
+    check(reference.git('ls-files --resolve-undo') == seed.git('ls-files -u one'), cmd)
+    check(reference.git('ls-files -u') == seed.git('ls-files -u three'), cmd)
+
+    def restored(r, p):
+        check(not p.returncode and (p.stdout, p.stderr) == (expected.stdout, expected.stderr), p)
+        check((r.root/'one').read_bytes() == b'one\n' and not (r.root/'three').exists(), cmd)
+        check((r.root/'two').read_bytes() == b'two\n', cmd)
+        check(r.git('ls-files -s --resolve-undo') == reference.git('ls-files -s --resolve-undo'), cmd)
+        check(not list(r.dot.glob('.fori-stage-*')), cmd)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    control = Repo(base/'control', FORI, trace, table, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    restored(control, p)
+    for n, (op, leaf) in enumerate((('rename', '1'), ('write', 'one'), ('close', 'two'),
+                                    ('write', '.git/index.lock'), ('close', '.git/index.lock'),
+                                    ('rename', '.git/index'))):
+        site = next(s for s in sites if s[0] == op and s[2] == leaf)
+        r = Repo(base/str(n), FORI, trace, table, seed=seed)
+        originals = [(path, path.stat(), path.read_bytes()) for path in (r.root/'two', r.root/'three')]
+        full = op == 'write'
+        failure = (*site, errno.ENOSPC if full else errno.EIO)
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, failure, 'restore', full=full)
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p))
+        check(not (r.root/'one').exists() and not list(r.dot.glob('.fori-stage-*')), site)
+        for path, prior, data in originals:
+            check(os.path.samestat(prior, path.stat()) and path.read_bytes() == data, site)
+        writers.check_locks(r)
+        restored(r, r.run(cmd, answers, exe=FORI))
+        print('structural resolution retry', table, op, leaf, 'PASS')
+
+
 def resolution_preflight(base, trace, table):
     # An unsupported later conflict must not consume the earlier sibling's answer.
     for name in ('two', 'untracked'):
         r = Repo(base/name, FORI, trace, table, algorithm='sha256' if table else 'sha1')
         ours, theirs = r.oid(':one'), r.oid(':two')
         r.git('update-index --force-remove ' + name)
-        r.git('update-index --index-info', f'100644 {ours} 2\t{name}\n100644 {theirs} 3\t{name}\n'.encode())
+        stages = f'100644 {ours} 2\t{name}\n100644 {theirs} 3\t{name}\n'
+        r.git('update-index --index-info', stages.encode())
         conflict, sibling = r.root/name, r.root/'one'
         if name == 'two':
             conflict.unlink()
@@ -1590,16 +1639,33 @@ def resolution_preflight(base, trace, table):
             conflict.write_bytes(b'pending resolution\n')
         sibling.write_bytes(b'unsaved sibling\n')
         original = sibling.stat()
+        commands = ('checkout -p HEAD', 'restore -ps HEAD', 'restore -SWp')
+        for n, command in enumerate(commands):
+            cmd = command + ' -- one ' + name
+            results = []
+            for side, exe in enumerate((GIT, FORI)):
+                trial = Repo(base/f'{name}-{n}-{side}', exe, trace, table, seed=r)
+                p = trial.run(cmd, b'y\n' * 4, exe=exe)
+                check(not p.returncode and (trial.root/'one').read_bytes() == b'one\n', p)
+                path = trial.root/name
+                check(path.read_bytes() == b'two\n' if name == 'two' else not path.exists(), cmd)
+                results.append((p.stdout, p.stderr, trial.git('ls-files -s --resolve-undo')))
+                writers.check_locks(trial)
+                trial.git('fsck --strict')
+            check(results[0] == results[1], (cmd, results))
+        # A nonregular base still requires refusal before prompting about the sibling.
+        r.git('update-index --force-remove ' + name)
+        r.git('update-index --index-info', (f'120000 {ours} 1\t{name}\n' + stages).encode())
         index = r.dot/'index'
         before = index.read_bytes()
         answers = r.root/'answers'
         answers.write_bytes(b'y\n' * 4)
-        for command in ('checkout -p HEAD', 'restore -ps HEAD', 'restore -SWp'):
+        for command in commands:
             cmd = command + ' -- one ' + name
             with answers.open('rb') as stream:
                 p = subprocess.run(argv(FORI, cmd), cwd=r.root, env=r.env, stdin=stream, capture_output=True)
                 check(p.returncode == 128 and not p.stdout and stream.tell() == 0, (cmd, p))
-                check(b'interactive unmerged addition or deletion' in p.stderr, p.stderr)
+                check(b'interactive unmerged mode change' in p.stderr, p.stderr)
             check(index.read_bytes() == before and os.path.samestat(original, sibling.stat()), cmd)
             check(sibling.read_bytes() == b'unsaved sibling\n', cmd)
             check(not conflict.exists() if name == 'two' else conflict.read_bytes() == b'pending resolution\n', cmd)
@@ -4060,6 +4126,7 @@ if __name__ == '__main__':
             patch_mode_smudge_peers(root/f'mode-smudge-{table}', trace, table)
             patch_mode_smudge_stats(root/f'mode-smudge-stats-{table}', trace, table)
             patch_mode_stats(root/f'mode-stats-{table}', trace, table)
+            structural_resolution_inputs(root/f'structural-resolution-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)
             resolution_mode_preflight(root/f'resolution-mode-{table}', trace, table)
             patch_list_preflight(root/f'patch-list-{table}', trace, table)

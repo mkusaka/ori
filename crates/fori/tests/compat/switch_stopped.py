@@ -782,6 +782,58 @@ def patch_name_peers(base, trace):
             r.git('fsck --strict')
 
 
+def structural_resolution_peers(base, trace):
+    for table in (False, True):
+        for case in ('create', 'remove', 'resolve', 'rules'):
+            r = Repo(base/str(table)/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            one, two, three = (r.root/name for name in ('one', 'two', 'three'))
+            index = r.dot/'index'
+            ours, theirs = r.oid(':one'), r.oid(':two')
+            one.write_bytes(b'peer resolution\n')
+            r.git('add one')
+            resolved = index.read_bytes()
+            r.git('update-index --force-remove one')
+            for name in ('one', 'three'):
+                stages = f'100644 {ours} 2\t{name}\n100755 {theirs} 3\t{name}\n'
+                r.git('update-index --index-info', stages.encode())
+            before = index.read_bytes()
+            one.unlink()
+            two.write_bytes(b'unsaved sibling\n')
+            three.write_bytes(b'pending deletion\n')
+            sibling = two.stat()
+            receipts = []
+
+            def change():
+                check(index.read_bytes() == before and not one.exists(), case)
+                if case == 'create':
+                    one.write_bytes(b'peer creation\n')
+                elif case == 'remove':
+                    replacement = r.root/'replacement'
+                    replacement.write_bytes(b'peer replacement\n')
+                    replacement.replace(three)
+                elif case == 'resolve':
+                    (r.dot/'peer').write_bytes(resolved)
+                    (r.dot/'peer').replace(index)
+                else:
+                    (r.dot/'info/attributes').write_bytes(b'three text eol=lf\n')
+                receipts.append([(path, path.stat(), path.read_bytes()) for path in (one, three, index) if path.exists()])
+
+            cmd = 'restore -SWps HEAD^0' if table else 'checkout -p HEAD'
+            r.overlap(cmd + ' -- one three two', 'after-create index.lock', 'rev-parse HEAD',
+                      stdin=b'y\n' * 5, pause_candidate=True, held=['index.lock'], receipt=change,
+                      success=(False, True), expected_status=128)
+            check(not r.errors and len(receipts) == 1, r.errors)
+            check(one.exists() == (case == 'create'), case)
+            for path, prior, data in receipts[0]:
+                check(os.path.samestat(prior, path.stat()) and path.read_bytes() == data, case)
+            if case == 'rules':
+                check((r.dot/'info/attributes').read_bytes() == b'three text eol=lf\n', case)
+            check(os.path.samestat(sibling, two.stat()) and two.read_bytes() == b'unsaved sibling\n', case)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
+            r.git('fsck --strict')
+            print('structural resolution peer', table, case, 'PASS')
+
+
 def resolution_mode_peers(base, trace):
     for table in (False, True):
         for binary in (False, True):
@@ -1591,6 +1643,7 @@ def main():
         patch_name_peers(root/'patch-names', trace)
         print('Interactive patch labels distinguished escaped names while preserving peer edits')
         binary_patch_peers(root/'binary-patch', trace)
+        structural_resolution_peers(root/'structural-resolution', trace)
         resolution_mode_peers(root/'resolution-mode', trace)
         patch_mode_peers(root/'patch-mode', trace)
         binary_deletion_peers(root/'binary-deletion', trace)

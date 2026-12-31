@@ -1165,9 +1165,6 @@ fn collect<H: HashKind>(
             objects.read(&new.id, &mut after)?;
         }
         let structural = old.is_none() != new.is_none();
-        if unmerged && structural {
-            return Err(Error::unsupported("interactive unmerged addition or deletion"));
-        }
         let (binary, whitespace) = if destination == Destination::Stash {
             (is_binary(&before) || is_binary(&after), None)
         } else {
@@ -1195,7 +1192,8 @@ fn collect<H: HashKind>(
         let index = if !matches!(destination, Destination::Both | Destination::ApplyBoth) {
             IndexCheck::NotNeeded
         } else if unmerged {
-            IndexCheck::Unmerged
+            // Creating a file needs no stage-zero preimage. A removal still needs one.
+            if new.is_none() { IndexCheck::NotNeeded } else { IndexCheck::Unmerged }
         } else if binary
             && new.is_none()
             && let Some(entry) = index
@@ -1590,9 +1588,33 @@ fn interact<H: HashKind>(
     let all = option == Some(b"error-all");
     let both = matches!(destination, Destination::Both | Destination::ApplyBoth);
     let check_policy = if explicit { whitespace } else { Whitespace::Ignore };
-    let finish_attempt = |ctx: &mut Context<'_>| -> Result<()> {
+    // Installation is deferred until every answer is known. Git refreshes after each file.
+    let mut pending = None;
+    let mut finish_attempt = |ctx: &mut Context<'_>, applied: Option<&Replacement<H>>| -> Result<()> {
         if let Some(index) = refresh {
-            crate::stage::needs_merge(ctx.out, index)?;
+            if let Some(choice) = applied.filter(|c| both && !c.work_only && c.before.is_none()) {
+                if pending.is_none() {
+                    pending = Some(
+                        index
+                            .conflicts()
+                            .map(|slot| index.path(slot))
+                            .collect::<Result<std::collections::BTreeSet<_>>>()?,
+                    );
+                }
+                if let Some(paths) = &mut pending {
+                    paths.remove(choice.name.as_slice());
+                }
+            }
+            if let Some(paths) = &pending {
+                for path in paths {
+                    ctx.out
+                        .write_all(path)
+                        .and_then(|()| ctx.out.write_all(b": needs merge\n"))
+                        .map_err(output_error)?;
+                }
+            } else {
+                crate::stage::needs_merge(ctx.out, index)?;
+            }
         }
         if !manual {
             ctx.line(b"")?;
@@ -1821,7 +1843,7 @@ fn interact<H: HashKind>(
         {
             let fallback = both && file.binary_fallback(full, forward)?;
             if fallback && !worktree_fallback(ctx, &mut input, &paint)? {
-                finish_attempt(ctx)?;
+                finish_attempt(ctx, None)?;
                 if quit {
                     break;
                 }
@@ -1860,7 +1882,7 @@ fn interact<H: HashKind>(
             } else {
                 short_binary_error(path, !both)?;
             }
-            finish_attempt(ctx)?;
+            finish_attempt(ctx, if full { choices.last() } else { None })?;
         } else if pieces.mode_selected() || !hunks.is_empty() || matches!(body, Body::Empty) && pieces.any_selected() {
             if matches!(destination, Destination::ApplyBoth | Destination::Both)
                 && file.stat.is_none()
@@ -1898,7 +1920,7 @@ fn interact<H: HashKind>(
                         eprintln!("error: 'git apply' failed");
                     }
                 }
-                finish_attempt(ctx)?;
+                finish_attempt(ctx, None)?;
                 if quit {
                     break;
                 }
@@ -1960,7 +1982,7 @@ fn interact<H: HashKind>(
                 work_only = true;
             }
             if fallback && !worktree_fallback(ctx, &mut input, &paint)? {
-                finish_attempt(ctx)?;
+                finish_attempt(ctx, None)?;
                 if quit {
                     break;
                 }
@@ -1989,7 +2011,7 @@ fn interact<H: HashKind>(
                 index_mode,
                 index_data,
             });
-            finish_attempt(ctx)?;
+            finish_attempt(ctx, choices.last())?;
         } else if !manual {
             ctx.line(b"")?;
         }

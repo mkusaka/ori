@@ -3692,6 +3692,59 @@ TREE_CONFLICTS = {
 }
 
 
+def patch_resolution_structure(r, command, kind, create, case):
+    binary = case in ('binary', 'short')
+    original = b'pending\0bytes\n' if binary else b'' if case == 'empty' else b'pending resolution\n'
+    a = r.write('a', original)
+    a.chmod(0o755 if case == 'exec' else 0o644)
+    b = r.write('b', b'second\n')
+    os.utime(b, (1577880000,) * 2)
+    r.setup('add', 'b')
+    if create:
+        r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    r.setup('tag', 'prior')
+    ours = r.setup('hash-object', '-w', '--stdin', data=b'ours\n').strip()
+    theirs = r.setup('rev-parse', ':b').strip()
+    r.setup('update-index', '--force-remove', 'a')
+    r.setup('update-index', '--index-info', data=b'100644 ' + ours + b' 2\ta\n100755 ' + theirs + b' 3\ta\n')
+    stages = r.setup('ls-files', '-u')
+    assert len(stages.splitlines()) == 2
+    disk = original
+    if case in ('wide', 'crlf'):
+        attr = 'working-tree-encoding=UTF-16LE' if case == 'wide' else 'text eol=crlf'
+        r.write('.git/info/attributes', f'a {attr}\n'.encode())
+        disk = original.decode().encode('utf-16le') if case == 'wide' else original.replace(b'\n', b'\r\n')
+        a.write_bytes(disk)
+    if create:
+        a.unlink()
+    b.write_bytes(b'unsaved sibling\n')
+    answers = {'skip': b'n\n', 'decline': b'y\nn\n'}.get(case, b'') + b'y\n' * 5
+    flags = ['-c', 'core.abbrev=no'] if case == 'binary' else []
+    # A binary addition in the displayed direction has no selectable hunk.
+    skipped = binary and create == kind.endswith('source')
+    accepted = not skipped and case not in ('skip', 'decline', 'short')
+    with ExitStack() as held:
+        held.enter_context(b.open('rb'))
+        if not create:
+            old = a.stat()
+            held.enter_context(a.open('rb'))
+        yield step(*flags, *command.split(), '--', 'a', 'b', data=answers)
+        if create == accepted:
+            assert a.read_bytes() == disk and bool(a.stat().st_mode & 0o100) == (case == 'exec')
+            if not create:
+                assert os.path.samestat(old, a.stat())
+        else:
+            assert not a.exists()
+        assert b.read_bytes() == b'second\n' and r.setup('show', ':b') == b'second\n'
+        if create and accepted and kind.startswith('both'):
+            assert not r.setup('ls-files', '-u') and r.setup('show', ':a') == original
+            assert r.setup('ls-files', '--resolve-undo') == stages
+        else:
+            assert r.setup('ls-files', '-u') == stages and not r.setup('ls-files', '--resolve-undo')
+        yield step('ls-files', '--stage', '--resolve-undo', '-z')
+
+
 def patch_resolution_mode(r, command, case):
     binary = case in ('binary', 'short', 'binary-decline')
     down = case == 'down'
@@ -10201,6 +10254,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-conflict-{case}': patch_conflict(cmd, case, flags, accept)
             for cmd, extra in PATCH_CONFLICT_EXTRA.items()
             for case, (flags, accept) in (PATCH_CONFLICT | extra).items()},
+         **{f'{command.split()[0]}.patch-conflict-{action}-{kind}-{case}': partial(
+                patch_resolution_structure, command=command, kind=kind, create=action == 'create', case=case)
+            for command, kind in TREE_CONFLICTS.items() if not kind.startswith('index')
+            for action in ('create', 'remove')
+            for case in ('take', 'skip', 'exec', 'empty', 'binary', 'short', 'wide', 'crlf', 'decline')
+            if case != 'decline' or action == 'remove' and kind.startswith('both')},
          **{f'{command.split()[0]}.patch-conflict-mode-{kind}-{case}': partial(
                 patch_resolution_mode, command=command, case=case)
             for command, kind in TREE_CONFLICTS.items() if not kind.startswith('index')
