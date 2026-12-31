@@ -74,6 +74,10 @@ pub(super) struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
+    pub(super) fn conversion_diagnostic(&self, value: Option<&[u8]>) -> bool {
+        self.color || self.kind == Some(Kind::Expiry) || self.kind == Some(Kind::Path) && value.is_none()
+    }
+
     pub(super) fn parse(args: &'a [OsString]) -> Result<Option<(Action, Self)>> {
         use Action::*;
         let mut args = args.iter().map(|s| s.as_bytes()).peekable();
@@ -264,16 +268,21 @@ impl<'a> Args<'a> {
             }
         }
         if urlmatch {
+            if opts.only_names {
+                eprintln!("error: --name-only is only applicable to --list or --get-regexp");
+                return Ok(None);
+            }
+            if opts.origin {
+                eprintln!("error: --show-origin is only applicable to --get, --get-all, --get-regexp, and --list");
+                return Ok(None);
+            }
             if opts.operands.len() != 2 {
                 return Ok(None);
             }
             opts.url = opts.operands.pop();
         }
-        if opts.url.is_some() {
-            if action != Get || opts.regexp || opts.all || opts.pattern.is_some() || opts.fixed {
-                return Ok(None);
-            }
-            opts.names = opts.operands.first().is_some_and(|key| !key.contains(&b'.'));
+        if modern && opts.url.is_some() && opts.fixed && opts.pattern.is_none() {
+            return Err(Error::invalid("--fixed-value only applies with 'value-pattern'"));
         }
         if opts.default.is_some() && (action != Get || opts.all || opts.url.is_some()) {
             if modern {
@@ -281,6 +290,22 @@ impl<'a> Args<'a> {
             }
             eprintln!("error: --default is only applicable to --get");
             return Ok(None);
+        }
+        if opts.url.is_some() {
+            if action != Get {
+                return Ok(None);
+            }
+            if modern && (opts.regexp || opts.all || opts.pattern.is_some()) {
+                return Err(Error::invalid("--url= cannot be used with --all, --regexp or --value"));
+            }
+            if opts.fixed {
+                eprintln!("error: --fixed-value only applies with 'value-pattern'");
+                return Ok(None);
+            }
+            if opts.pattern.is_some() {
+                return Ok(None);
+            }
+            opts.names = opts.operands.first().is_some_and(|key| !key.contains(&b'.'));
         }
         let count = match action {
             Set | Rename => 2,

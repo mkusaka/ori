@@ -119,7 +119,7 @@ pub(super) fn run(
             continue;
         }
         let Row::Value(rendered) = output.render(Some(source), name, value).map_err(|error| {
-            if args.color || args.kind == Some(Kind::Expiry) || args.kind == Some(Kind::Path) && value.is_none() {
+            if args.conversion_diagnostic(value) {
                 output.conversion_error(config, index, source, error)
             } else {
                 error
