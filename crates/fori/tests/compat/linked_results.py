@@ -104,7 +104,7 @@ def inspect(rows, kind):
     return passed, failed
 
 
-def review(lines, kind):
+def review(lines, kind, *, platform=None):
     rows = []
 
     def collect():
@@ -114,7 +114,7 @@ def review(lines, kind):
                 rows.append(line)
             yield line
 
-    baselines, _, other = read_log(collect(), kind)
+    baselines, _, other = read_log(collect(), kind, platform=platform)
     if 'update-ref' not in baselines:
         require(not rows and not any(s.startswith('update-ref baseline ') for s in other),
                 'linked trials without a successful update-ref baseline')
@@ -129,7 +129,7 @@ def audit(directory, platform):
         if system != platform or kind not in KINDS:
             continue
         try:
-            result = review(lines, kind)
+            result = review(lines, kind, platform=platform)
         except ValueError as exc:
             print(name, kind, 'incomplete:', exc)
             ok = False

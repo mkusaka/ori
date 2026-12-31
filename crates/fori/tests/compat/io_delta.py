@@ -68,6 +68,76 @@ PUBLISHED = 'verified exact published transaction and pending compaction '
 MERGE = 'verified pending merge reference only '
 HEAD = 'verified committed HEAD and maintenance-only recovery '
 FILTER = 'verified filter pair before retry '
+FILTER_CLASS = 'filter-branch published with its backup'
+FILTER_PRIVATE = FILTER_CLASS + ', no Git counterpart '
+# These are the fixture's rewritten topic and original backup, not interchangeable tips.
+FILTER_TIPS = {
+    'sha1-reftable': ('02ca6acbc589fd61e83bace050d9555445d3c607', '24fe3b6cd18b4e352023249704df3ee5c4c15b6d'),
+    'sha256-reftable': ('5c9acbfa97c5970d47a56eb9362157fb39982a450121eb7ad985ade3166c6d87',
+                        '842cc351fdc6122ecc3e2d14164f11faad8f5b5037005e542968f35ed41b6b3c'),
+}
+
+
+def filter_trace(platform):
+    """Native targets in publication order, with Git ordinals only for mapped late faults."""
+    write, close, unlock = (13, 7, 9) if platform == 'macos-26' else (17, 23, 25)
+    tmp = '.git/reftable/tmp'
+    listing = '.git/reftable/tables.list'
+    lock = listing + '.lock'
+
+    def table(first, last):
+        return f'.git/reftable/0x{first:012x}-0x{last:012x}-#.ref'
+
+    for n in range(1, 8):
+        yield 'write', n, tmp if n < 3 else lock, None
+    yield 'close', 1, lock, None
+    for n in (1, 2):
+        yield 'close', n, tmp, None
+        yield 'link', n, table(n + 5, n + 5), None
+    yield 'rename', 1, listing, None
+    for first, last in ((6, 6), (5, 5), (1, 4)):
+        yield 'close', 1, table(first, last) + '.lock', 1
+    yield 'close', 7, lock, close
+    yield 'write', 8, tmp, None
+    for n in range(9, 13):
+        yield 'write', n, lock, write
+    yield 'close', 8, lock, unlock
+    yield 'close', 3, tmp, None
+    yield 'link', 3, table(1, 6), None
+    yield 'rename', 2, listing, 5
+    yield 'close', 10, lock, None
+
+
+def filter_evidence(platform, kind):
+    tip, backup = FILTER_TIPS[kind]
+    head = f"{{'HEAD': '{tip[:10]}'}}"
+    for full in (True, False):
+        for index, (op, n, path, git) in enumerate(filter_trace(platform)):
+            if full and op != 'write':
+                continue
+            for mode, error in ([('full disk', 28)] if full else [('ENOSPC', 28), ('EIO', 5)]):
+                site = op, n, path, error
+                if full:
+                    yield f'full disk filter-branch fori {site} before status 128 {head}'
+                if index < 13:
+                    yield f'verified filter unchanged before retry {site}'
+                    yield f'PASS retry state filter-branch {site}'
+                    if full:
+                        yield f'full disk filter-branch fori {site} after status 0 {head}'
+                    yield f'verified site filter-branch {mode} {site}'
+                    continue
+                phase = 'guard' if op == 'close' and n == 10 else 'compact'
+                yield f'{FILTER}{phase} {site} {tip} {backup}'
+                if full:
+                    yield f'full disk filter-branch fori {site} after status 1 {head}'
+                if git is None:
+                    yield f'{FILTER_PRIVATE}{mode} {site} status 128 retry 1 recovery 0 fsck clean'
+                else:
+                    peer = op, git, path, error
+                    if full:
+                        yield f'full disk filter-branch Git {peer} before status 1 {head}'
+                        yield f'full disk filter-branch Git {peer} after status 0 {head}'
+                    yield f'{FILTER_CLASS} {mode} {site} Git {peer} status 128/1 retry 1/0 recovery 0 fsck clean'
 
 
 def pending_compaction(markers, writer, site):
@@ -195,7 +265,8 @@ def trailer_receipts(mode, site, receipts):
         raise ValueError(f'missing or incorrect trailer publication evidence: {site}')
 
 
-def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=None, driver=None, late_counts=None):
+def read_log(lines, kind, *, platform=None, require_targets=False, late=None, pairs=None, gc=None, driver=None,
+             late_counts=None, require_filter=False):
     baselines = {}
     targets = {}
     refused = set()
@@ -212,6 +283,9 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
     gc_events = gc_prefix = None
     driver_markers = [] if driver is None else driver
     driver_sites = set()
+    filter_rows = filter_evidence(platform, kind) if kind in FILTER_TIPS and platform in SYSTEMS else iter(())
+    filter_error = None
+    filter_classes = 0
     gc_classes = {}
     classified = {}
     disk = []
@@ -222,6 +296,14 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
         summary = SUMMARY.fullmatch(line)
         if summary:
             continue
+        if line.startswith(('verified filter ', 'full disk filter-branch ', 'PASS retry state filter-branch ',
+                            'verified site filter-branch ', FILTER_CLASS, 'late counterpart filter-branch ',
+                            'verified late Git retry filter-branch ', 'filter-branch late retry counts ')):
+            # Compare in order, but leave historical failure logs readable without a classification.
+            if filter_error is None:
+                wanted = next(filter_rows, None)
+                if line != wanted or 'filter-branch' not in expected:
+                    filter_error = f'wrong filter recovery evidence: expected {wanted}, got {line[:256]}'
         if line.startswith(('checked trailer prefix ', 'PASS retry state trailers-in-place ', TRAILER_DISK)):
             if len(trailers) == 4 or 'trailers-in-place' not in expected:
                 raise ValueError('unexpected trailer publication evidence')
@@ -357,6 +439,17 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
                 raise ValueError('wrong classified GC site, status or counterpart')
             classified[writer, mode, site] = gc_prefix
             outcome = CLASSIFIED if label == GC_STOP else 'classified: ' + label.rstrip()
+        elif line.startswith(FILTER_CLASS):
+            prefix = FILTER_PRIVATE if line.startswith(FILTER_PRIVATE) else FILTER_CLASS + ' '
+            match = SITE.match('filter-branch ' + line[len(prefix):])
+            if not match or kind not in FILTER_TIPS or 'filter-branch' not in targets or receipts:
+                raise ValueError('unexpected classified filter site')
+            filter_classes += 1
+            if prefix == FILTER_PRIVATE:
+                phase = 'already compact' if match[3].startswith("('close', 10,") else 'pending compaction'
+                outcome = 'classified: filter backup without Git counterpart, ' + phase
+            else:
+                outcome = 'classified: filter backup retained, Git retry succeeded'
         elif line.startswith(DRIVER):
             match = SITE.match('merge-driver full disk ' + line[len(DRIVER):])
             key = match.groups()[:3] if match else None
@@ -412,6 +505,13 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
         raise ValueError('trailing trailer evidence')
     if receipts or paired.keys() - reported.keys():
         raise ValueError('incomplete late retry evidence')
+    if filter_classes or (require_filter and kind in FILTER_TIPS and 'filter-branch' in baselines):
+        if filter_classes != 33 or 'filter-branch' in reported:
+            raise ValueError('incomplete classified filter schedule or unexpected late counts')
+        if filter_error:
+            raise ValueError(filter_error)
+        if next(filter_rows, None) or expected['filter-branch'] != 66:
+            raise ValueError('incomplete filter recovery evidence')
     if driver_sites:
         if driver_sites != dict(driver_pairs()).keys() or 'merge-driver' not in reported:
             raise ValueError('missing classified driver sites or counts')
@@ -436,8 +536,8 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
     if any(n > failed_sites[writer] for writer, n in reported.items()):
         raise ValueError('late failures exceed ordinary failures')
     count, planned, passed, failed, stopped = map(int, summary.groups('0'))
-    if stopped != len(classified) + len(driver_sites):
-        raise ValueError('inconsistent classified GC or driver total')
+    if stopped != len(classified) + len(driver_sites) + filter_classes:
+        raise ValueError('inconsistent classified GC, driver or filter total')
     successes = sum(value == 'passed' for value in sites.values())
     if targets or gc or driver or (require_targets and baselines):
         if targets.keys() != baselines.keys() or not expected:
@@ -512,7 +612,7 @@ def writer_plan(platform):
 
 
 def load(directory, *, require_targets=False, require_plan=None, late=None, pairs=None, gc=None, require_gc=False,
-         driver=None, require_driver=False):
+         driver=None, require_driver=False, require_filter=False):
     selected = set()
     outcomes = {}
     other = []
@@ -524,7 +624,8 @@ def load(directory, *, require_targets=False, require_plan=None, late=None, pair
         markers = []
         driver_markers = []
         try:
-            writers, sites, extra = read_log(lines, kind, require_targets=require_targets or assigned,
+            writers, sites, extra = read_log(lines, kind, platform=system, require_filter=require_filter and assigned,
+                                            require_targets=require_targets or assigned,
                                             late=local, pairs=peers, gc=markers, driver=driver_markers)
         except ValueError as exc:
             # A failed control can truncate just one format. Keep its sibling's
@@ -608,7 +709,10 @@ def main():
     parser.add_argument('--details', action='store_true', help='print every site as JSON, including new positives')
     parser.add_argument('--require-gc-recovery', action='store_true', help='require separate GC controls in the AFTER plan')
     parser.add_argument('--require-driver-recovery', action='store_true', help='require full-disk driver controls in AFTER')
+    parser.add_argument('--require-filter-recovery', action='store_true', help='require the paired backup schedule in AFTER')
     args = parser.parse_args()
+    if args.require_filter_recovery and not args.require_plan:
+        parser.error('--require-filter-recovery needs --require-plan')
     if args.require_driver_recovery and not args.require_plan:
         parser.error('--require-driver-recovery needs --require-plan')
     if args.require_gc_recovery and not args.require_plan:
@@ -619,7 +723,8 @@ def main():
     gc = set()
     driver = set()
     after = load(args.after, require_targets=args.require_targets, require_plan=args.require_plan, late=late, pairs=pairs,
-                 gc=gc, require_gc=args.require_gc_recovery, driver=driver, require_driver=args.require_driver_recovery)
+                 gc=gc, require_gc=args.require_gc_recovery, driver=driver, require_driver=args.require_driver_recovery,
+                 require_filter=args.require_filter_recovery)
     for platform, kind in sorted(driver):
         print('after', platform, kind, 'driver output preserved at 3 full-disk sites; not equality')
     for platform, kind in sorted(gc):

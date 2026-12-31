@@ -11,7 +11,7 @@ KINDS = ('sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable')
 RECEIPT = 'verified clone tracking '
 
 
-def review(lines, kind, batches):
+def review(lines, kind, batches, *, platform=None):
     targets = {}
     receipts = []
 
@@ -32,7 +32,7 @@ def review(lines, kind, batches):
         if pending:
             raise ValueError(f'{kind}: misplaced clone tracking receipt')
 
-    _, sites, _ = io_delta.read_log(collect(), kind, require_targets=True)
+    _, sites, _ = io_delta.read_log(collect(), kind, platform=platform, require_targets=True)
     expected = {}
     selected = {}
     for writer, data in targets.items():
@@ -67,7 +67,7 @@ def inventory(directory, platform, batches):
     for name, system, kind, lines in io_delta.logs(directory):
         if system != platform:
             continue
-        for writer, passed in review(lines, kind, batches).items():
+        for writer, passed in review(lines, kind, batches, platform=platform).items():
             if (kind, writer) in found:
                 raise ValueError(f'{name}: duplicate {kind} {writer}')
             found[kind, writer] = passed

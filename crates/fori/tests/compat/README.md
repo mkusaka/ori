@@ -266,6 +266,21 @@ Run `python3 -B trace_gates.py` here with dynamic `FORI_GIT` and `FORI` clients.
 
 An error moving the first manifest must preserve the initial stack. Holding an input lock lets the ref update succeed but prevents compaction. That gives an independent `[1-3,4]` image, including both reflogs, for every error during automatic compaction. Each such failure must exit 128 with that exact image; only `pack-refs --auto` may then restore the uninterrupted `[1-4]` image. The probes cover ENOSPC and EIO at each late operation plus persistent ENOSPC at each late write. They do not contribute to ordinary writer counts or excuse a failed command retry.
 
+## Check saved filter recovery
+
+Add `--require-filter-recovery` to `io_delta.py BEFORE AFTER --require-plan PLATFORM` for the new reftable schedule. Without the flag, historical failures remain readable. Any new classification still requires all 66 trials, even without the flag. Use the platform of the assigned archive, not the computer reading it.
+
+Require 33 unchanged images before publication, each with a matching successful retry. For each of the other 33 trials, verify the rewritten tip and backup in order. The native command failed with 128, retry refused with 1, and the recovery check recorded 0 and clean fsck. These are **not passes**. They contribute to the writer summary, not the late retry counts.
+
+| Native site | Git on Linux | Git on macOS | Trials |
+| --- | --- | --- | ---: |
+| List lock writes 9–12 | Write 17 | Write 13 | 12 |
+| List lock closes 7 and 8 | Closes 23 and 25 | Closes 7 and 9 | 4 |
+| First lock close for each member 6, 5 and 1–4 | Same member | Same member | 6 |
+| List rename 2 | Rename 5 | Rename 5 | 2 |
+
+For those 24 pairs, Git failed with 1 and retried with 0. Require both full-disk images for each client on the mapped persistent writes. Nine sites lack a Git counterpart: temporary write 8, temporary close 3 and link 3 of member 1–6 left compaction pending (seven trials); list lock close 10 found an already compact stack (two trials). Require only the native images for persistent write 8. A missing peer is not a successful Git retry.
+
 ## Review paired filter-branch publication
 
 For the reftable `filter-branch` fixture, require the full 27-site schedule and the actual operation prefix through each injected hit. The first 13 sites prepare a rewrite and a backup for one manifest installation. Failure here must preserve the original files and generations, then succeed on a disposable retry. The next 13 sites compact only the rewrite prefix. The final list close guards an already compacted stack.

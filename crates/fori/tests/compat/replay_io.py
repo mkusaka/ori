@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 
-from io_delta import DRIVER, GC_CLASSES, SUMMARY, member as log_lines, read_log
+from io_delta import DRIVER, FILTER_CLASS, GC_CLASSES, SUMMARY, member as log_lines, read_log
 from mixed_jobs import io_jobs
 
 
@@ -85,7 +85,7 @@ def receipts(path, row, *, retirements=None, stream=None, timings=None):
                     if line.startswith(GC_VERDICTS):
                         has_gc = True
                         classified += 1
-                    elif line.startswith(DRIVER.encode()):
+                    elif line.startswith((DRIVER.encode(), FILTER_CLASS.encode())):
                         classified += 1
                     if not line.startswith(b'I/O writers '):
                         continue
@@ -99,14 +99,14 @@ def receipts(path, row, *, retirements=None, stream=None, timings=None):
                 raise ValueError(f'{path.name}: expected one {kind} summary')
             count, planned, passed, failures, stopped = result
             if stopped != classified or classified > planned - passed:
-                raise ValueError(f'{path.name}: inconsistent classified GC or driver counts')
+                raise ValueError(f'{path.name}: inconsistent classified GC, driver or filter counts')
             if classified:
                 rows = log_lines(archive, member.filename)
                 if has_gc:
                     import gc_results
-                    gc_results.review(rows, kind)
+                    gc_results.review(rows, kind, platform=row.get('os'))
                 else:
-                    read_log(rows, kind, require_targets=True)
+                    read_log(rows, kind, platform=row.get('os'), require_targets=True)
                 totals['classified'] += classified
             if (count != len(writers) or not planned or not len(seen) <= passed <= planned
                     or failures < failed + retirement_failures):

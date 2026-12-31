@@ -57,7 +57,7 @@ def git_site(text, event, error, peers):
         raise ValueError(f'missing or shifted Git counterpart for {event}')
 
 
-def review(lines, kind):
+def review(lines, kind, *, platform=None):
     receipts = {}
     targets = []
 
@@ -82,7 +82,7 @@ def review(lines, kind):
             raise ValueError('trailing push receipts')
 
     pairs = {}
-    writers, sites, _ = io_delta.read_log(collect(), kind, require_targets=True, pairs=pairs)
+    writers, sites, _ = io_delta.read_log(collect(), kind, platform=platform, require_targets=True, pairs=pairs)
     if 'push' not in writers:
         return None
     data, = targets
@@ -151,7 +151,7 @@ def audit(directory, platform):
         if system != platform:
             continue
         try:
-            counts = review(lines, kind)
+            counts = review(lines, kind, platform=platform)
             if counts is None:
                 continue
             if (name, kind) not in remaining:

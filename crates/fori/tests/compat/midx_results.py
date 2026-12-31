@@ -32,7 +32,7 @@ def schedule():
                     yield f'verified MIDX {WRITER} {case} {label}'
 
 
-def review(lines, kind):
+def review(lines, kind, *, platform=None):
     expected = iter(schedule())
     received = passed = other = 0
     planned = False
@@ -57,7 +57,7 @@ def review(lines, kind):
                 passed = int(summary[3])
             yield line
 
-    baselines, sites, _ = read_log(collect(), kind)
+    baselines, sites, _ = read_log(collect(), kind, platform=platform)
     if WRITER not in baselines:
         if received:
             raise ValueError('MIDX receipts without repack-rollup baseline')
@@ -78,7 +78,7 @@ def audit(directory, platform):
         if system != platform:
             continue
         try:
-            if not review(lines, kind):
+            if not review(lines, kind, platform=platform):
                 continue
         except ValueError as exc:
             print(name, kind, 'invalid:', exc)

@@ -107,6 +107,145 @@ def driver_log(kind, *, classify=False):
     return markers + ['Driver recovery counts preserved 3'], lines
 
 
+def filter_log(kind, platform):
+    from retry_tables import filter_schedule
+    from io_delta import FILTER_TIPS
+
+    trace = filter_schedule()
+    lines = [f"filter-branch {kind} baseline {{'write': 12, 'close': 10, 'link': 3, 'rename': 2}}",
+             'site targets filter-branch ' + json.dumps(list(trace)), 'site trials filter-branch 66']
+    new, old = FILTER_TIPS[kind]
+    head = {'HEAD': new[:10]}
+    peers = {('rename', 2): 5, ('close', 1): 1}
+    if platform == 'macos-26':
+        peers.update({('close', 7): 7, ('close', 8): 9})
+        write = 13
+    else:
+        peers.update({('close', 7): 23, ('close', 8): 25})
+        write = 17
+    for mode, error in [('full disk', 28), ('ordinary', None)]:
+        for (op, n, path), phase in trace.items():
+            if error and op != 'write':
+                continue
+            for label, errno in ([(mode, error)] if error else [('ENOSPC', 28), ('EIO', 5)]):
+                site = op, n, path, errno
+                if error:
+                    lines.append(f'full disk filter-branch fori {site} before status 128 {head}')
+                if phase == 'rewrite':
+                    lines += [f'verified filter unchanged before retry {site}', f'PASS retry state filter-branch {site}']
+                    if error:
+                        lines.append(f'full disk filter-branch fori {site} after status 0 {head}')
+                    lines.append(f'verified site filter-branch {label} {site}')
+                    continue
+                lines.append(f'verified filter pair before retry {phase} {site} {new} {old}')
+                if error:
+                    lines.append(f'full disk filter-branch fori {site} after status 1 {head}')
+                ordinal = write if op == 'write' and n >= 9 else peers.get((op, n))
+                title = 'filter-branch published with its backup'
+                if ordinal:
+                    peer = op, ordinal, path, errno
+                    if error:
+                        lines += [f'full disk filter-branch Git {peer} before status 1 {head}',
+                                  f'full disk filter-branch Git {peer} after status 0 {head}']
+                    lines.append(f'{title} {label} {site} Git {peer} status 128/1 retry 1/0 recovery 0 fsck clean')
+                else:
+                    lines.append(f'{title}, no Git counterpart {label} {site} status 128 retry 1 recovery 0 fsck clean')
+    return lines + ['I/O writers 1 planned 66 passed 33 failures 0 classified 33']
+
+
+class FilterRecovery(unittest.TestCase):
+    def test_platform_and_hash_bound_even_when_summary_balances(self):
+        from replay_io import receipts as replay
+
+        for kind in ('sha1-reftable', 'sha256-reftable'):
+            for system in SYSTEMS:
+                lines = filter_log(kind, system)
+                pairs = {}
+                _, sites, other = read_log(lines, kind, platform=system, require_filter=True, pairs=pairs)
+                self.assertFalse(pairs or other)
+                for suffix, count in [('passed', 33), ('Git retry succeeded', 24), ('pending compaction', 7),
+                                      ('already compact', 2)]:
+                    self.assertEqual(sum(value.endswith(suffix) for value in sites.values()), count)
+                with TemporaryDirectory() as tmp:
+                    path = Path(tmp)/f'writer-errors-{system}-12.zip'
+                    with ZipFile(path, 'w') as archive:
+                        archive.writestr(kind + '.log', '\n'.join(lines))
+                    row = dict(shard=12, writers=kind + ' filter-branch', os=system)
+                    counts = replay(path, row)
+                    self.assertEqual((counts['passed'], counts['classified'], counts['failures']), (33, 33, 0))
+                    self.assertFalse(load(Path(tmp))[2])
+                    wrong = ARM if system == 'macos-26' else 'macos-26'
+                    with self.assertRaisesRegex(ValueError, 'filter recovery'):
+                        replay(path, dict(row, os=wrong))
+                    path.rename(Path(tmp)/f'writer-errors-{wrong}-12.zip')
+                    self.assertIn('filter recovery', load(Path(tmp))[2][0][-1])
+                with self.assertRaises(ValueError):
+                    read_log(lines, kind)
+                with self.assertRaises(ValueError):
+                    read_log([s.replace(kind, 'sha1-files') for s in lines], 'sha1-files', platform=system)
+
+    def test_each_image_retry_and_verdict_is_required_once_in_order(self):
+        kind = 'sha1-reftable'
+        lines = filter_log(kind, ARM)
+        for i in range(3, len(lines) - 1):
+            for replacement in ([], [lines[i]] * 2, [lines[i + 1], lines[i]]):
+                skip = 2 if replacement and replacement[0] != lines[i] else 1
+                with self.subTest(index=i), self.assertRaises(ValueError):
+                    read_log(lines[:i] + replacement + lines[i+skip:], kind, platform=ARM)
+
+    def test_wrong_peers_tips_phases_and_success_claims_are_not_evidence(self):
+        kind = 'sha256-reftable'
+        lines = filter_log(kind, ARM)
+        for old, new in [('status 128/1', 'status 128/0'), ('retry 1/0', 'retry 0/0'),
+                         ('recovery 0', 'recovery 1'), ('fsck clean', 'fsck failed'), ('guard', 'compact'),
+                         ('5c9acbfa97', 'aaaaaaaaaa'), ('842cc351fd', 'bbbbbbbbbb'),
+                         ("Git ('close', 25", "Git ('close', 23"), ("Git ('rename', 5", "Git ('rename', 2"),
+                         ('no Git counterpart', 'Git counterpart'), ('passed 33', 'passed 66'),
+                         ('after status 1', 'after status 0')]:
+            changed = [line.replace(old, new) for line in lines]
+            self.assertNotEqual(lines, changed)
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                read_log(changed, kind, platform=ARM)
+        for extra in ["filter-branch late retry counts {'verified': 1}", 'late counterpart filter-branch',
+                      'PASS retry state filter-branch unexpected']:
+            with self.assertRaises(ValueError):
+                read_log(lines[:-1] + [extra, lines[-1]], kind, platform=ARM)
+
+    def test_driver_and_filter_classifications_do_not_hide_a_failure_or_turn_green(self):
+        from replay_io import receipts as replay
+
+        kind = 'sha1-reftable'
+        markers, ordinary = driver_log(kind, classify=True)
+        lines = markers + ordinary[:-1] + filter_log(kind, ARM)[:-1]
+        lines.append('I/O writers 2 planned 123 passed 87 failures 0 classified 36')
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / f'writer-errors-{ARM}-4.zip'
+            row = dict(os=ARM, shard=4, writers=kind + ' merge-driver filter-branch')
+            with ZipFile(path, 'w') as archive:
+                archive.writestr(kind + '.log', '\n'.join(lines))
+                archive.writestr('durability.log', 'separate evidence')
+            totals = replay(path, row)
+            self.assertEqual((totals['planned'], totals['passed'], totals['classified']), (123, 87, 36))
+            plan = {(path.name, kind): {'merge-driver', 'filter-branch'}}
+            args = ['io_delta', str(root), str(root), '--require-plan', ARM, '--require-filter-recovery',
+                    '--require-driver-recovery']
+            with patch('io_delta.writer_plan', return_value=plan), patch('sys.argv', args), redirect_stdout(StringIO()) as out:
+                self.assertEqual(main(), 1)
+            self.assertIn("'still classified': 36", out.getvalue())
+            self.assertNotIn('invalid log', out.getvalue())
+        lines[-1] = 'I/O writers 2 planned 123 passed 87 failures 0 classified 33'
+        with self.assertRaisesRegex(ValueError, 'inconsistent classified'):
+            read_log(lines, kind, platform=ARM)
+
+    def test_legacy_logs_are_not_proof_of_the_new_schedule(self):
+        kind = 'sha1-reftable'
+        lines = [s.replace(KIND, kind) for s in receipts('filter-branch')]
+        self.assertEqual(len(read_log(lines, kind, platform=ARM)[1]), 3)
+        with self.assertRaisesRegex(ValueError, 'incomplete classified filter'):
+            read_log(lines, kind, platform=ARM, require_filter=True)
+
+
 class Inventory(unittest.TestCase):
     def test_driver_classifications_need_ordinary_and_supplemental_receipts(self):
         from replay_io import receipts

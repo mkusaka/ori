@@ -40,7 +40,7 @@ def expected(writer, kind):
             yield f'verified site {writer} {mode} {site}'
 
 
-def review(lines, kind):
+def review(lines, kind, *, platform=None):
     rows = defaultdict(list)
     direct = set()
     labels = ('checked mail body ', 'checked mail prefix ', 'PASS retry state ', 'verified site ', 'site trials ',
@@ -58,7 +58,7 @@ def review(lines, kind):
                     rows[writer].append(line)
             yield line
 
-    baselines, _, _ = read_log(collect(), kind)
+    baselines, _, _ = read_log(collect(), kind, platform=platform)
     if (rows.keys() | direct) - baselines:
         raise ValueError('mail evidence without a matching baseline')
     for writer in sorted(rows):
@@ -81,7 +81,7 @@ def audit(directory, platform):
         if system != platform:
             continue
         try:
-            results = list(review(lines, kind))
+            results = list(review(lines, kind, platform=platform))
         except ValueError as exc:
             print(name, kind, 'invalid:', exc)
             valid = False

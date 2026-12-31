@@ -12,6 +12,10 @@ After an interrupted rebase, cherry-pick or revert, save local edits and inspect
 
 [Writer faults at `5fe10be4`](https://github.com/mkusaka/ori/actions/runs/52727690646) exposed another problem on Linux ARM. In the first four shards, `rebase --continue` refused to return to the original branch after seven faults in each of the four formats at `rebase-merge/msgnum` or its lock. The fast-forward had completed the only `noop` but lacked the counter. Both reftable formats still had 44 GC differences each. The separate GC recovery check stopped before its first trial because the trace lacked Git's server information writes.
 
+[Another macOS writer job at `7cc28933`](https://github.com/mkusaka/ori/actions/runs/52811262243/job/163572007010) passed 1,564 of 1,567 SHA-256 reftable trials and all 933 SHA-1 files trials. With a persistent full disk, merge-driver writes 17–19 left a changed worktree file. The log did not verify the driver's output or establish that only table compaction remained.
+
+[macOS at `7cc28933`](https://github.com/mkusaka/ori/actions/runs/52811262243/job/163572007080) passed 1,821 of 1,854 trials on SHA-1 reftable and all 1,208 on SHA-1 files. All 33 reftable failures involved `filter-branch` refusing to overwrite its backup on retry. Compaction was pending in 31 cases and complete in two. Only 24 faults had matching Git sites. Git's list-lock write was number 13 on macOS and 17 on Linux ARM. These failures are not evidence that recovery succeeded.
+
 [Linux ARM at `7cc28933`](https://github.com/mkusaka/ori/actions/runs/52811262243) passed 30,621 of 30,831 writer trials across six shards and all 284 durability checks. Compared with `7c2a8d96`, the eight pack close checks below now pass. For each hash, 67 GC writes, 33 filter retries, three merge-driver writes and two linked restores still failed. In both linked restore orders the named backup allowed offline recovery, but the two stacks did not change atomically.
 
 [Linux ARM shard 0 at `7cc28933`](https://github.com/mkusaka/ori/actions/runs/52811262243/job/163489332089) recorded all 189 GC publication prefixes for SHA-1 reftable. Pack closes 20 and 21 passed with both ENOSPC and EIO. Of 2,984 writer trials, 2,917 passed. The remaining 67 were GC writes: 25 first-state differences, 36 earlier stops and six faults without a matching Git write. The shard also recorded 2,148 of 2,148 passing SHA-256 files trials. The same run's shard 1 archive recorded all 189 prefixes and the same four passing close checks for SHA-256 reftable. It recorded 2,933 of 3,000 passing trials with the same 67 GC write failures, and 2,130 of 2,130 passing SHA-1 files trials.
@@ -73,6 +77,8 @@ A local Git 2.98.0 self-comparison reproduced this split. Equal-length clone pat
 The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
 
 ## Command safety checks
+
+The [Linux ARM overlap job at `3620bcea`](https://github.com/mkusaka/ori/actions/runs/52858892703/job/163645735439) passed 387 writer pairs, 248 path checkpoints and 24 failed push previews. The five helper clone selection logs covered 154 Git and 176 native pairs. These checks did not exercise the later exact-mapping schedules.
 
 At [`b4aaf4d9`](https://github.com/mkusaka/ori/actions/runs/52763673285), each Linux ARM format ran 4,685 scenarios. All four still differed on the two cherry-pick continuations below. All four also printed an extra `|` before the first patch line for `diff-tree --line-prefix=| --format= -p`. The other six differences involved cached timestamps after interactive checkout or restore with intent-to-add entries. Git compared with itself also showed timestamp differences in three formats. The cancelled macOS jobs did not verify case folding.
 

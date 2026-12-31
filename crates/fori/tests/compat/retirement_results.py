@@ -144,7 +144,7 @@ def check(writer, kind, rows):
         raise ValueError('extra retirement receipt')
 
 
-def review(lines, kind):
+def review(lines, kind, *, platform=None):
     receipts = defaultdict(list)
 
     def collect():
@@ -166,7 +166,7 @@ def review(lines, kind):
                 receipts['import-checkpoint'].append(line)
             yield line
 
-    baselines, _, failures = read_log(collect(), kind)
+    baselines, _, failures = read_log(collect(), kind, platform=platform)
     failed = set()
     for row in failures:
         if row.startswith('merge-driver retirement '):
@@ -199,7 +199,7 @@ def audit(directory, platform):
         if system != platform:
             continue
         try:
-            results = review(lines, kind)
+            results = review(lines, kind, platform=platform)
         except ValueError as exc:
             print(name, kind, 'invalid:', exc)
             valid = False

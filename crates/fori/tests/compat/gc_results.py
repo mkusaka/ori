@@ -107,7 +107,7 @@ def compare(events, verdicts, evidence, totals, *, report_kind=None):
     return sum(counts.values()), paired, failures, classified
 
 
-def review(lines, kind, *, report_closes=False):
+def review(lines, kind, *, platform=None, report_closes=False):
     targets, markers, evidence, totals = [], [], {}, {}
 
     def collect():
@@ -133,7 +133,8 @@ def review(lines, kind, *, report_closes=False):
         if pending:
             raise ValueError('trailing GC publication evidence')
 
-    writers, sites, _ = io_delta.read_log(collect(), kind, require_targets=True, gc=markers, late_counts=totals)
+    writers, sites, _ = io_delta.read_log(collect(), kind, platform=platform, require_targets=True,
+                                         gc=markers, late_counts=totals)
     if 'gc-full' not in writers:
         raise ValueError('missing GC baseline')
     raw, = targets
@@ -199,7 +200,7 @@ def audit(directory, platform, head=None):
             continue
         remaining.remove((name, kind))
         try:
-            prefixes, pairs, failures, classified = review(lines, kind, report_closes=True)
+            prefixes, pairs, failures, classified = review(lines, kind, platform=platform, report_closes=True)
             print(name, kind, 'prefixes', prefixes, 'paired retries', pairs, 'ordinary failures', failures,
                   'classified non-passes', classified)
             valid &= failures == classified == 0
