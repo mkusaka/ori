@@ -35,21 +35,26 @@ fn worktree(root: &Path) -> Option<Vec<u8>> {
     (u64::try_from(n).ok()? == metadata.len()).then_some(data)
 }
 
-fn bare<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Option<Vec<u8>>> {
+fn bare<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    overrides: &fori_history::Overrides<H>,
+) -> Result<Option<Vec<u8>>> {
     let head = match crate::ranges::commit(ctx, store, b"HEAD") {
         Ok(id) => id,
         Err(e) if matches!(e.reason(), Reason::Invalid(_) | Reason::Missing(_)) => return Ok(None),
         Err(e) => return Err(e),
     };
     let mut data = Vec::new();
-    let tree = crate::revision::tree(store, head, &mut data)?;
-    let Some(file) = super::super::trace::lookup(&mut store.reader(), tree, DEFAULT.as_bytes(), &mut data)? else {
+    let tree = crate::revision::tree(store, overrides.resolve(head)?, &mut data)?;
+    let Some(file) = super::super::trace::lookup(&mut store.reader(), overrides, tree, DEFAULT.as_bytes(), &mut data)?
+    else {
         return Ok(None);
     };
     if file.mode & 0o170000 != 0o100000 {
         return Ok(None);
     }
-    let blob = file.id;
+    let blob = overrides.resolve(file.id)?;
     match store.header(&blob) {
         Ok((ObjectKind::Blob, size)) if size >= LIMIT => {
             eprintln!("warning: ignoring overly large ignore-revs blob 'HEAD:{DEFAULT}'");
@@ -94,6 +99,7 @@ fn parse<H: HashKind>(store: &ObjectStore<H>, ids: &mut HashSet<Id<H>>, data: &[
 pub(super) fn load<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
+    overrides: &fori_history::Overrides<H>,
     names: &[std::ffi::OsString],
     ids: &mut HashSet<Id<H>>,
 ) -> Result<()> {
@@ -104,7 +110,7 @@ pub(super) fn load<H: HashKind>(
     if start.is_none() {
         let data = match &ctx.repo.layout.worktree {
             Some(root) => worktree(root),
-            None => bare(ctx, store)?,
+            None => bare(ctx, store, overrides)?,
         };
         if let Some(data) = data {
             parse(store, ids, &data)?;

@@ -458,15 +458,42 @@ fn single<H: HashKind>(
     }
     let replacements = crate::ranges::replacements(ctx)?;
     let mut id = replacements.resolve(logical)?;
-    let refreshed;
-    let store = if op == b"-p"
-        && crate::submodule::children::partial(&ctx.repo)
-        && crate::transfer::promisor::ensure(ctx, store, vec![id])?
-    {
-        refreshed = ctx.objects::<H>()?;
-        &refreshed
-    } else {
-        store
+    let want = ObjectKind::from_name(op);
+    if want.is_none() && !matches!(op, b"-p" | b"-t" | b"-s") {
+        return Ok(ExitStatus::Usage);
+    }
+    let partial = crate::submodule::children::partial(&ctx.repo);
+    let mut refreshed = None;
+    let mut data = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    // A local tag or commit can still point to an omitted blob or tree.
+    let store = loop {
+        if partial && crate::transfer::promisor::ensure(ctx, refreshed.as_ref().unwrap_or(store), vec![id])? {
+            refreshed = Some(ctx.objects::<H>()?);
+        }
+        let current = refreshed.as_ref().unwrap_or(store);
+        let Some(want) = want else { break current };
+        if !visited.insert(id) {
+            return Err(Error::corrupt("cyclic object replacement"));
+        }
+        let kind = current.header(&id)?.0;
+        if kind == want {
+            break current;
+        }
+        if kind == ObjectKind::Tag {
+            current.read(&id, &mut data)?;
+            id = Id::parse(
+                data.split(|b| *b == b'\n')
+                    .next()
+                    .and_then(|l| l.strip_prefix(b"object "))
+                    .ok_or_else(|| Error::corrupt("bad tag"))?,
+            )?;
+        } else if want == ObjectKind::Tree && kind == ObjectKind::Commit {
+            id = revision::tree(current, id, &mut data)?;
+        } else {
+            return Err(Error::invalid("unexpected object type"));
+        }
+        id = replacements.resolve(id)?;
     };
     let mapped = |ctx: &mut Context<'_>, id: Id<H>| -> Result<bool> {
         if !mapping.active() || !mapping.maps(store.header(&id)?.0) {
@@ -496,36 +523,10 @@ fn single<H: HashKind>(
             store.stream(&id, &mut ctx.out)?;
         }
         _ => {
-            let Some(want) = ObjectKind::from_name(op) else { return Ok(ExitStatus::Usage) };
-            let mut data = Vec::new();
-            let mut visited = std::collections::HashSet::new();
-            loop {
-                if !visited.insert(id) {
-                    return Err(Error::corrupt("cyclic object replacement"));
-                }
-                let kind = store.header(&id)?.0;
-                if kind == want {
-                    break;
-                }
-                if kind == ObjectKind::Tag {
-                    store.read(&id, &mut data)?;
-                    id = Id::parse(
-                        data.split(|b| *b == b'\n')
-                            .next()
-                            .and_then(|l| l.strip_prefix(b"object "))
-                            .ok_or_else(|| Error::corrupt("bad tag"))?,
-                    )?;
-                } else if want == ObjectKind::Tree && kind == ObjectKind::Commit {
-                    id = revision::tree(store, id, &mut data)?;
-                } else {
-                    return Err(Error::invalid("unexpected object type"));
-                }
-                id = replacements.resolve(id)?;
-            }
             if !mapped(ctx, id)? {
                 // As in --batch, verify packed bodies before output.
                 store.reader().display(&id, &mut ctx.out, |_, actual, _| {
-                    if actual == want { Ok(()) } else { Err(Error::invalid("unexpected object type")) }
+                    if Some(actual) == want { Ok(()) } else { Err(Error::invalid("unexpected object type")) }
                 })?;
             }
         }

@@ -469,6 +469,11 @@ impl<'a, H: HashKind> History<'a, H> {
         (0..).zip(&self.names.ids).filter_map(|(i, &id)| self.loaded(Position(i)).then_some(id))
     }
 
+    /// Use the same replacement snapshot for related object reads outside the walk.
+    pub fn overrides(&self) -> &Overrides<H> {
+        &self.overrides
+    }
+
     /// Keep the ancestry snapshot when switching from a graph walk to physical log order.
     pub fn into_overrides(self) -> Overrides<H> {
         self.overrides

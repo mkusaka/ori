@@ -1,7 +1,7 @@
 use crate::{Context, blame, output_error, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::text::{Edit, Workspace};
-use fori_history::Commit;
+use fori_history::{Commit, Overrides};
 use fori_odb::ObjectStore;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -19,9 +19,9 @@ pub(super) struct Trace<H: HashKind> {
     diff: super::LogDiff,
 }
 
-fn blob<H: HashKind>(store: &ObjectStore<H>, id: Id<H>) -> Result<Vec<u8>> {
+fn blob<H: HashKind>(store: &ObjectStore<H>, overrides: &Overrides<H>, id: Id<H>) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    if store.read(&id, &mut data)? != ObjectKind::Blob {
+    if store.read(&overrides.resolve(id)?, &mut data)? != ObjectKind::Blob {
         return Err(Error::corrupt("expected line history blob"));
     }
     Ok(data)
@@ -31,6 +31,7 @@ impl<H: HashKind> Trace<H> {
     pub(super) fn start(
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
+        overrides: &Overrides<H>,
         (tip, tree): (Id<H>, Id<H>),
         specs: Vec<Vec<u8>>,
         minimum: usize,
@@ -50,10 +51,10 @@ impl<H: HashKind> Trace<H> {
         let mut scratch = Vec::new();
         let mut files = Files::new();
         for (path, ranges) in grouped {
-            let item = blame::lookup(&mut store.reader(), tree, &path, &mut scratch)?.ok_or_else(|| {
+            let item = blame::lookup(&mut store.reader(), overrides, tree, &path, &mut scratch)?.ok_or_else(|| {
                 Error::invalid(format!("There is no path {} in the commit", String::from_utf8_lossy(&path)))
             })?;
-            let spans = blame::line_ranges(ctx, store, &path, ranges, &blob(store, item.id)?)?;
+            let spans = blame::line_ranges(ctx, store, &path, ranges, &blob(store, overrides, item.id)?)?;
             files.insert(path, spans);
         }
         Ok(Self {
@@ -107,7 +108,7 @@ impl<H: HashKind> Trace<H> {
         store: &ObjectStore<H>,
         id: Id<H>,
         commit: &Commit<'_, H>,
-        overrides: &fori_history::Overrides<H>,
+        overrides: &Overrides<H>,
         first: bool,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
@@ -129,24 +130,27 @@ impl<H: HashKind> Trace<H> {
             let mut patch = Vec::new();
             let mut touched = false;
             for (path, spans) in &files {
-                let item = blame::lookup(&mut reader, commit.tree, path, &mut scratch)?
+                let item = blame::lookup(&mut reader, overrides, commit.tree, path, &mut scratch)?
                     .ok_or_else(|| Error::corrupt("lost line history path"))?;
                 let mut name = path.clone();
-                let mut before =
-                    if let Some(tree) = base { blame::lookup(&mut reader, tree, path, &mut scratch)? } else { None };
+                let mut before = if let Some(tree) = base {
+                    blame::lookup(&mut reader, overrides, tree, path, &mut scratch)?
+                } else {
+                    None
+                };
                 if before.is_some_and(|f| f.id == item.id) {
                     prior.entry(name).or_default().extend_from_slice(spans);
                     continue;
                 }
-                let new = blob(store, item.id)?;
+                let new = blob(store, overrides, item.id)?;
                 if before.is_none()
                     && let Some(tree) = base
-                    && let Some((from, old)) = blame::renamed(store, tree, commit.tree, path, item.id, &new)?
+                    && let Some((from, old)) = blame::renamed(store, overrides, tree, commit.tree, path, item.id, &new)?
                 {
                     name = from.to_vec();
                     before = Some(fori_diff::Item { id: old, mode: item.mode });
                 }
-                let old = before.map(|f| blob(store, f.id)).transpose()?.unwrap_or_default();
+                let old = before.map(|f| blob(store, overrides, f.id)).transpose()?.unwrap_or_default();
                 let (options, reverse) = self.diff.line_options();
                 let edits = self.workspace.diff(&old, &new, options);
                 let mut body = Vec::new();

@@ -1515,14 +1515,14 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             list.walk.order = fori_history::Order::Topo;
         }
         let diff = opts.diff.take().ok_or_else(|| Error::invalid("missing line diff"))?;
-        let tree = if let Some(history) = &mut history {
+        let (tree, overrides) = if let Some(history) = &mut history {
             let pos = history.position(*tip)?;
-            history.get(pos)?.tree
+            (history.get(pos)?.tree, history.overrides())
         } else {
             let map = replacements.as_ref().ok_or_else(|| Error::invalid("missing line history"))?;
-            revision::tree(&store, map.resolve(*tip)?, &mut Vec::new())?
+            (revision::tree(&store, map.resolve(*tip)?, &mut Vec::new())?, map)
         };
-        let mut trace = lines::Trace::start(ctx, &store, (*tip, tree), opts.line_specs, minimum, diff)?;
+        let mut trace = lines::Trace::start(ctx, &store, overrides, (*tip, tree), opts.line_specs, minimum, diff)?;
         if (opts.fmt.show_parents || opts.graph.enabled)
             && let Some(history) = &mut history
         {

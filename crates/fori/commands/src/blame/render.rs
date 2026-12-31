@@ -30,6 +30,7 @@ fn identity(out: &mut Vec<u8>, role: &str, p: &Person<'_>) -> Result<()> {
 
 fn info<H: HashKind>(
     store: &mut fori_odb::Reader<'_, H>,
+    overrides: &fori_history::Overrides<H>,
     id: Id<H>,
     raw: &mut Vec<u8>,
     converted: &mut Vec<u8>,
@@ -62,7 +63,7 @@ fn info<H: HashKind>(
             Some(arg) => arg.as_bytes(),
         });
         raw.push(b'\n');
-    } else if store.read(&id, raw)? != ObjectKind::Commit {
+    } else if store.read(&overrides.resolve(id)?, raw)? != ObjectKind::Commit {
         return Err(Error::corrupt("expected blame commit"));
     }
     // Recode commit metadata as a unit. Blamed file content stays byte-for-byte intact.
@@ -192,10 +193,11 @@ pub(super) fn render<H: HashKind>(
     ctx: &crate::Context<'_>,
     store: &ObjectStore<H>,
     opts: &Options,
-    path: &[u8],
+    overrides: &fori_history::Overrides<H>,
     data: &[u8],
     mut credits: Vec<Credit<H>>,
 ) -> Result<Vec<u8>> {
+    let path = opts.path.as_slice();
     if opts.mode != Mode::Incremental {
         credits.sort_unstable_by_key(|c| c.span.final_line);
         credits.dedup_by(|right, left| {
@@ -225,7 +227,7 @@ pub(super) fn render<H: HashKind>(
         use std::collections::hash_map::Entry;
         match authors.entry(c.id) {
             Entry::Vacant(slot) => {
-                let meta = info(&mut reader, c.id, &mut raw, &mut converted, opts, &format)?;
+                let meta = info(&mut reader, overrides, c.id, &mut raw, &mut converted, opts, &format)?;
                 widths.name = widths.name.max(meta.who.len());
                 slot.insert((meta, Some(c.path.as_ref())));
             }

@@ -11,7 +11,7 @@ use fori_diff::{
     text::{self, Workspace, rename},
     tree_to_tree,
 };
-use fori_history::{History, Position};
+use fori_history::{History, Overrides, Position};
 use fori_odb::{ObjectStore, Reader};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -64,6 +64,15 @@ pub(super) struct Credit<H: HashKind> {
     pub span: Span,
 }
 
+// Resolve at read time: rename and copy detection still compare logical IDs.
+pub(super) struct Trees<'a, H: HashKind>(pub &'a ObjectStore<H>, pub &'a Overrides<H>);
+
+impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        Store(self.0).read_tree(self.1.resolve(id)?, out)
+    }
+}
+
 fn read<H: HashKind>(store: &mut Reader<'_, H>, id: Id<H>, kind: ObjectKind, data: &mut Vec<u8>) -> Result<()> {
     data.clear();
     if store.read(&id, data)? != kind {
@@ -79,9 +88,11 @@ pub(super) type Promisor<'a, 'c, 's, H> = (&'a crate::Context<'c>, &'s ObjectSto
 pub(super) fn blob<'s, H: HashKind>(
     reader: &mut Reader<'s, H>,
     lazy: Option<Promisor<'_, '_, 's, H>>,
+    overrides: &Overrides<H>,
     id: Id<H>,
     data: &mut Vec<u8>,
 ) -> Result<()> {
+    let id = overrides.resolve(id)?;
     match read(reader, id, ObjectKind::Blob, data) {
         Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => {
             let Some((ctx, store)) = lazy else { return Err(error) };
@@ -99,13 +110,14 @@ pub(super) fn blob<'s, H: HashKind>(
 
 pub(crate) fn lookup<H: HashKind>(
     store: &mut Reader<'_, H>,
+    overrides: &Overrides<H>,
     mut tree: Id<H>,
     path: &[u8],
     data: &mut Vec<u8>,
 ) -> Result<Option<fori_diff::Item<H>>> {
     let mut parts = path.split(|&b| b == b'/').peekable();
     while let Some(part) = parts.next() {
-        read(store, tree, ObjectKind::Tree, data)?;
+        read(store, overrides.resolve(tree)?, ObjectKind::Tree, data)?;
         let mut matched = None;
         for entry in TreeIter::<H>::new(data) {
             let entry = entry?;
@@ -137,13 +149,14 @@ pub(super) struct Base<H: HashKind> {
 pub(super) fn start<'s, H: HashKind>(
     store: &mut Reader<'s, H>,
     lazy: Option<Promisor<'_, '_, 's, H>>,
+    overrides: &Overrides<H>,
     position: Position,
     tree: Id<H>,
     path: &[u8],
 ) -> Result<Option<Base<H>>> {
     let mut data = Vec::new();
-    let Some(item) = lookup(store, tree, path, &mut data)? else { return Ok(None) };
-    blob(store, lazy, item.id, &mut data)?;
+    let Some(item) = lookup(store, overrides, tree, path, &mut data)? else { return Ok(None) };
+    blob(store, lazy, overrides, item.id, &mut data)?;
     Ok(Some(Base { position, blob: item.id, mode: item.mode, data: Some(data), renamed: None }))
 }
 
@@ -151,6 +164,7 @@ type Renamed<H> = (Rc<[u8]>, Id<H>);
 
 pub(crate) fn renamed<H: HashKind>(
     store: &ObjectStore<H>,
+    overrides: &Overrides<H>,
     old: Id<H>,
     new: Id<H>,
     path: &[u8],
@@ -158,7 +172,7 @@ pub(crate) fn renamed<H: HashKind>(
     data: &[u8],
 ) -> Result<Option<Renamed<H>>> {
     let mut deleted = Vec::new();
-    tree_to_tree(&Store(store), Some(old), Some(new), |change| {
+    tree_to_tree(&Trees(store, overrides), Some(old), Some(new), |change| {
         if let (Some(file), None) = (change.before, change.after)
             && file.mode & 0o170000 == 0o100000
         {
@@ -166,14 +180,15 @@ pub(crate) fn renamed<H: HashKind>(
         }
         Ok(())
     })?;
-    select_rename(store, &deleted, path, blob, data)
+    select_rename(store, overrides, &deleted, path, blob, data)
 }
 
 fn select_rename<H: HashKind>(
     store: &ObjectStore<H>,
+    overrides: &Overrides<H>,
     deleted: &[(Vec<u8>, fori_diff::Item<H>)],
     path: &[u8],
-    blob: Id<H>,
+    target_id: Id<H>,
     data: &[u8],
 ) -> Result<Option<Renamed<H>>> {
     if deleted.is_empty() {
@@ -181,14 +196,14 @@ fn select_rename<H: HashKind>(
     }
     let sources: Vec<_> =
         deleted.iter().map(|(path, file)| rename::File { path, id: file.id, mode: file.mode }).collect();
-    let dest = [rename::File { path, id: blob, mode: 0o100644 }];
+    let dest = [rename::File { path, id: target_id, mode: 0o100644 }];
     let mut scratch = Vec::new();
     let mut reader = store.reader();
     let mut signature = None;
     let mut error = None;
     let matches = rename::select(&sources, &dest, 0, 1000, |i, _| {
         let Some(file) = sources.get(i) else { return 0 };
-        if let Err(e) = read(&mut reader, file.id, ObjectKind::Blob, &mut scratch) {
+        if let Err(e) = blob(&mut reader, None, overrides, file.id, &mut scratch) {
             error = Some(e);
             return 0;
         }
@@ -281,7 +296,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
             if old == tree {
                 return Ok((false, vec![Origin { position, ..origin.clone() }]));
             }
-            if let Some(item) = lookup(&mut self.reader, old, &origin.path, scratch)? {
+            if let Some(item) = lookup(&mut self.reader, self.history.overrides(), old, &origin.path, scratch)? {
                 if item.mode & 0o170000 != origin.mode & 0o170000 {
                     continue;
                 }
@@ -295,7 +310,9 @@ impl<'s, H: HashKind> Trace<'s, H> {
             }
         }
         for (position, old) in missing {
-            if let Some((path, blob)) = renamed(self.store, old, tree, &origin.path, origin.blob, data)? {
+            if let Some((path, blob)) =
+                renamed(self.store, self.history.overrides(), old, tree, &origin.path, origin.blob, data)?
+            {
                 let next = Origin { position, path, blob, mode: origin.mode };
                 if blob == origin.blob {
                     return Ok((false, vec![next]));
@@ -309,7 +326,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
     fn enqueue_copy(&mut self, queue: &mut Vec<Job<H>>, origin: Origin<H>, span: Span) -> Result<()> {
         let time = self.history.get(origin.position)?.time;
         let mut bytes = Vec::new();
-        read(&mut self.reader, origin.blob, ObjectKind::Blob, &mut bytes)?;
+        blob(&mut self.reader, None, self.history.overrides(), origin.blob, &mut bytes)?;
         self.opts.convert(&origin.path, &mut bytes, origin.mode, origin.blob)?;
         enqueue(queue, Job { origin, lines: vec![span], data: Some(bytes), time });
         Ok(())
@@ -333,7 +350,15 @@ impl<'s, H: HashKind> Trace<'s, H> {
         // The uncommitted image is a synthetic merge. Pass the remaining
         // intervals to each parent before crediting any conflict markers.
         let mut previous = None;
-        let exact = bases.iter().position(|base| base.data.as_deref().is_none_or(|body| body == data));
+        // Git blame.c:pass_blame transfers an identical working blob before
+        // comparing its bytes with any replacement content.
+        let image_id = (self.history.overrides().has_replacements() && bases.iter().any(|b| b.data.is_some()))
+            .then(|| fori_core::hash_object(ObjectKind::Blob, data))
+            .transpose()?;
+        let exact = bases
+            .iter()
+            .position(|base| Some(base.blob) == image_id)
+            .or_else(|| bases.iter().position(|base| base.data.as_deref().is_none_or(|body| body == data)));
         for base in bases.into_iter().skip(exact.unwrap_or(0)) {
             if lines.is_empty() {
                 break;
@@ -392,7 +417,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
                     (std::mem::take(&mut job.lines), job.data.take())
                 } else {
                     let mut body = Vec::new();
-                    blob(&mut self.reader, lazy, parent.blob, &mut body)?;
+                    blob(&mut self.reader, lazy, self.history.overrides(), parent.blob, &mut body)?;
                     self.opts.convert(&parent.path, &mut body, parent.mode, parent.blob)?;
                     let current = job.data.as_deref().unwrap_or(data);
                     let appended =

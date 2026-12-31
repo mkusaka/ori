@@ -243,8 +243,9 @@ impl Options {
         if opts.revision.is_none() && ctx.repo.layout.worktree.is_none() && opts.contents.is_none() && !opts.reverse {
             opts.revision = Some(b"HEAD".to_vec());
         }
-        if opts.contents.is_some() && opts.revision.is_some() && (!opts.annotate || opts.reverse) {
-            return Err(Error::invalid("contents with final revision"));
+        if opts.contents.is_some() && opts.reverse {
+            // Diagnostic from Git blame.c:setup_scoreboard.
+            return Err(Error::invalid("--contents and --reverse do not blend well."));
         }
         if path.starts_with(b"/") {
             return Err(Error::unsupported("absolute blame path"));
@@ -420,8 +421,41 @@ fn find_line(
     Err(Error::invalid("no match for line range pattern"))
 }
 
+fn contents(ctx: &Context<'_>, source: &std::ffi::OsStr) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    if source == "-" {
+        std::io::stdin().lock().read_to_end(&mut data).map_err(|e| Error::io("read", "stdin", e))?;
+    } else {
+        use rustix::fs::{Mode, OFlags, open};
+        let path = ctx.cwd.join(source);
+        let fd = open(&path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map_err(|e| {
+            if e == rustix::io::Errno::NOENT {
+                Error::invalid(format!("Cannot stat '{}': No such file or directory", source.to_string_lossy()))
+            } else {
+                Error::io("open", &path, e.into())
+            }
+        })?;
+        let file = std::fs::File::from(fd);
+        let stat = file.metadata().map_err(|e| Error::io("stat", &path, e))?;
+        if !stat.is_file() {
+            return Err(Error::invalid(format!("unsupported file type {}", source.to_string_lossy())));
+        }
+        file.take(stat.len().saturating_add(1)).read_to_end(&mut data).map_err(|e| Error::io("read", &path, e))?;
+        if data.len() as u64 != stat.len() {
+            return Err(Error::invalid("blame input changed during read"));
+        }
+    }
+    Ok(data)
+}
+
 fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) -> Result<Vec<u8>> {
     let path = opts.path.as_slice();
+    if let Some(source) = &opts.contents
+        && ctx.repo.layout.worktree.is_none()
+    {
+        return contents(ctx, source);
+    }
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id: &Id<H>, data| {
         if store.read(id, data)? != ObjectKind::Blob {
@@ -429,6 +463,20 @@ fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Optio
         }
         Ok(())
     })?;
+    if let Some(source) = &opts.contents {
+        let mut bytes = contents(ctx, source)?;
+        // Git blame.c:fake_working_tree_commit converts the target, not the input filename.
+        cleaner.convert_indexed_if(path, &mut bytes, |attrs| {
+            if let fori_repo::Attribute::Value(name) = attrs.get(b"filter")
+                && let Some(driver) = ctx.repo.policies()?.conversion.driver(name)
+                && (driver.clean.is_some() || driver.process.is_some() || driver.required)
+            {
+                return Err(Error::unsupported("blame worktree filter"));
+            }
+            Ok(true)
+        })?;
+        return Ok(bytes);
+    }
     // Diagnostic from Git blame.c:fake_working_tree_commit.
     let stat = cleaner.stat(path)?.ok_or_else(|| {
         Error::invalid(format!("Cannot lstat '{}': No such file or directory", String::from_utf8_lossy(path)))
@@ -518,14 +566,16 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let reverse = end.map(|tip| trace::Reverse::build(&mut history, position, tip, opts.first)).transpose()?;
     let tree = history.get(position)?.tree;
     let mut reader = store.reader();
-    let ignored = ignore::resolve(ctx, &store, &opts)?;
+    let ignored = ignore::resolve(ctx, &store, history.overrides(), &opts)?;
     // Pattern ranges, copy sources and worktree filters can still refuse.
     // Do not publish a promisor pack before those checks.
     let lazy =
         (opts.revision.is_some() && opts.contents.is_none() && opts.ranges.is_empty() && opts.move_score.is_none())
             .then_some((&*ctx, &store));
-    let mut bases: Vec<_> = trace::start(&mut reader, lazy, position, tree, &opts.path)?.into_iter().collect();
-    if opts.revision.is_none() && !opts.first {
+    let mut bases: Vec<_> =
+        trace::start(&mut reader, lazy, history.overrides(), position, tree, &opts.path)?.into_iter().collect();
+    let synthetic = opts.revision.is_none() || opts.contents.is_some();
+    if synthetic && !opts.first {
         let path = ctx.repo.layout.git_dir.join("MERGE_HEAD");
         let raw = match std::fs::read(&path) {
             Ok(raw) => raw,
@@ -535,14 +585,15 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         for line in raw.split_inclusive(|&b| b == b'\n') {
             let id = Id::<H>::from_hex(line.trim_ascii_end()).ok_or_else(|| Error::invalid("invalid MERGE_HEAD"))?;
             let parent = history.position(id)?;
-            if let Some(base) = trace::start(&mut reader, None, parent, history.get(parent)?.tree, &opts.path)? {
+            let tree = history.get(parent)?.tree;
+            if let Some(base) = trace::start(&mut reader, None, history.overrides(), parent, tree, &opts.path)? {
                 bases.push(base);
             }
         }
     }
     let mut staged_index = None;
     if bases.is_empty() {
-        if opts.revision.is_some() {
+        if !synthetic {
             return Err(Error::invalid("missing blame path"));
         }
         let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index;
@@ -551,21 +602,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         }
         staged_index = Some(index);
     }
-    let modified = if let Some(source) = &opts.contents {
-        if source == "-" {
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut buf)
-                .map_err(|e| Error::io("read", "stdin", e))?;
-            Some(buf)
-        } else {
-            let path = ctx.cwd.join(source);
-            Some(std::fs::read(&path).map_err(|e| Error::io("read", path, e))?)
-        }
-    } else if opts.revision.is_none() {
-        Some(worktree(ctx, &store, &opts)?)
-    } else {
-        None
-    };
+    let modified = synthetic.then(|| worktree(ctx, &store, &opts)).transpose()?;
     for base in &mut bases {
         if let Some(data) = &mut base.data {
             opts.convert(&opts.path, data, base.mode, base.blob)?;
@@ -595,7 +632,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     // now be faulted in without publishing a pack for a refused request.
     let lazy = lazy.or_else(|| opts.drivers.is_none().then_some((&*ctx, &store)));
     let credits = trace.run(lazy, bases, &sources, final_data, lines, image.as_ref())?;
-    let output = render::render(ctx, &store, &opts, &opts.path, final_data, credits)?;
+    let output = render::render(ctx, &store, &opts, trace.history.overrides(), final_data, credits)?;
     if let Some((start, total)) = progress
         && total != 0
         && crate::maintenance::show_progress(start)

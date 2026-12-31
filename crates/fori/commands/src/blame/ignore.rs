@@ -7,10 +7,11 @@ mod files;
 pub(super) fn resolve<H: HashKind>(
     ctx: &crate::Context<'_>,
     store: &fori_odb::ObjectStore<H>,
+    overrides: &fori_history::Overrides<H>,
     opts: &super::Options,
 ) -> Result<HashSet<Id<H>>> {
     let mut ids = HashSet::new();
-    files::load(ctx, store, &opts.ignore_files, &mut ids)?;
+    files::load(ctx, store, overrides, &opts.ignore_files, &mut ids)?;
     for rev in &opts.ignore {
         let invalid = || Error::invalid(format!("cannot find revision {} to ignore", String::from_utf8_lossy(rev)));
         if rev.is_empty() {

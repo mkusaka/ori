@@ -1851,6 +1851,157 @@ def comparison_replace_root(r):
     yield step('--no-replace-objects', 'log', '-g', '-1', '--format=%H:%P', 'HEAD')
 
 
+def blame_images(r):
+    seed(r)
+    for body, subject in ((b'first\nsecond\nthird\n', 'original'), (b'first\nchanged\nthird\n', 'middle'),
+                          (b'first\nchanged\nlast\n', 'final')):
+        r.write('dir/code', body)
+        r.setup('add', 'dir/code')
+        r.setup('commit', '-qm', subject)
+
+
+def blame_history(path='dir/code'):
+    for mode in ((), ('--porcelain',), ('--line-porcelain',), ('--incremental',), ('-M', '-C'), ('-L1,2',)):
+        yield step('blame', *mode, 'HEAD', '--', path)
+    yield step('blame', '--porcelain', 'HEAD^^..HEAD', '--', path)
+    yield step('blame', '-s', '--', path)
+    yield step('--no-replace-objects', 'blame', '--porcelain', 'HEAD', '--', path)
+    yield step('-c', 'core.useReplaceRefs=false', 'blame', 'HEAD', '--', path)
+    yield step('log', '-L1,3:' + path)
+    yield step('log', '--parents', '--format=%h:%p:%s', '-L2,2:' + path)
+    yield step('log', '--no-patch', '--format=%s', '-L3,3:' + path)
+
+
+def blame_commit(r):
+    blame_images(r)
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    r.env['GIT_AUTHOR_NAME'] = 'Revised'
+    new = r.setup('commit-tree', tree, '-p', 'HEAD^', '-m', 'corrected').strip().decode()
+    r.setup('replace', 'HEAD', new)
+    yield from blame_history()
+    yield step('annotate', 'HEAD', '--', 'dir/code')
+    r.setup('replace', 'HEAD^', 'HEAD^^')
+    yield step('blame', '--line-porcelain', 'HEAD', '--', 'dir/code')
+    yield step('blame', '--reverse', 'HEAD^..HEAD', '--', 'dir/code')
+
+
+def replace_code(r):
+    new = r.setup('hash-object', '-w', '--stdin', data=b'first\nsecond\nreplaced\nextra\n').strip().decode()
+    r.setup('replace', 'HEAD:dir/code', new)
+    return new
+
+
+def blame_blob(r):
+    blame_images(r)
+    new = replace_code(r)
+    yield from blame_history()
+    yield step('log', '-L4,4:dir/code')
+    # A clean worktree matches the logical ID before a content comparison.
+    yield step('blame', '--porcelain', '--', 'dir/code')
+    yield step('blame', '--contents', '-', 'HEAD', '--', 'dir/code', data=b'first\nchanged\nlast\n')
+    r.setup('replace', new, 'HEAD^^:dir/code')
+    yield from blame_history()
+
+
+def blame_parent_blob(r):
+    blame_images(r)
+    r.setup('replace', 'HEAD^:dir/code', 'HEAD:dir/code')
+    yield from blame_history()
+    yield step('blame', '--reverse', 'HEAD^^..HEAD', '--', 'dir/code')
+
+
+def blame_tree(r):
+    blame_images(r)
+    r.setup('replace', 'HEAD^{tree}', 'HEAD^^^{tree}')
+    yield from blame_history()
+
+
+def blame_subtree(r):
+    blame_images(r)
+    r.setup('replace', 'HEAD:dir', 'HEAD^^:dir')
+    yield from blame_history()
+    r.setup('replace', '-d', 'HEAD:dir')
+    r.setup('replace', 'HEAD^:dir', 'HEAD:dir')
+    yield from blame_history()
+
+
+def blame_sources(r):
+    blame_images(r)
+    replace_code(r)
+    r.setup('mv', 'dir/code', 'renamed')
+    yield step('blame', '-sf', '--', 'renamed')
+    r.setup('commit', '-qm', 'move')
+    yield from blame_history('renamed')
+    r.write('copy', b'second\nreplaced\nextra\n')
+    r.setup('add', 'copy')
+    yield step('blame', '-sf', '-C', '-C1', '--', 'copy')
+    r.setup('commit', '-qm', 'copy')
+    yield step('blame', '-sf', '-C', '-C1', 'HEAD', '--', 'copy')
+
+
+def blame_similarity(r):
+    blame_images(r)
+    replace_code(r)
+    # Only the replacement is similar enough to identify this rename.
+    image = b'first\nsecond\nreplaced\nextra\nmore\n'
+    r.setup('mv', 'dir/code', 'renamed')
+    r.write('renamed', image)
+    r.setup('add', 'renamed')
+    yield step('blame', '-sf', '--', 'renamed')
+    yield step('blame', '-s', '--contents', '-', 'HEAD', '--', 'renamed', data=image)
+    r.setup('commit', '-qm', 'move and edit')
+    yield step('blame', '--line-porcelain', 'HEAD', '--', 'renamed')
+    yield step('blame', '-sf', '-C1', 'HEAD', '--', 'renamed')
+    yield step('log', '-L2,3:renamed')
+
+
+def blame_bare_ignore(r):
+    blame_images(r)
+    name = '.git-blame-ignore-revs'
+    r.write(name, b'# none\n')
+    r.setup('add', name)
+    r.setup('commit', '-qm', 'ignore list')
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
+    r.setup('clone', '-q', '--bare', '--ref-format=' + refs, '.', '../bare')
+    r.setup('-C', '../bare', 'remote', 'set-url', 'origin', '../repo')
+    r.cwd = r.base / 'bare'
+    ignored = r.setup('rev-parse', 'HEAD^')
+    new = r.setup('hash-object', '-w', '--stdin', data=ignored).strip().decode()
+    r.setup('replace', 'HEAD:' + name, new)
+    yield step('blame', '--porcelain', 'HEAD', '--', 'dir/code')
+    yield step('--no-replace-objects', 'blame', '--porcelain', 'HEAD', '--', 'dir/code')
+    for flags in ((), ('--no-replace-objects',)):
+        yield step(*flags, '-c', 'blame.markUnblamableLines=true', 'blame', '--line-porcelain', 'HEAD', '--', 'dir/code')
+    r.cwd = r.root
+
+
+def blame_contents(r):
+    blame_images(r)
+    image = b'first\nsecond\nthird\n'
+    r.write('input', image)
+    for rev in ('HEAD', 'HEAD^', 'HEAD^^', 'HEAD~3', 'HEAD^..HEAD'):
+        yield step('blame', '-s', '--contents', '-', rev, '--', 'dir/code', data=image)
+        yield step('blame', '-s', '--contents=input', rev, '--', 'dir/code')
+    yield step('blame', '--porcelain', '--contents', 'input', 'HEAD^^', '--', 'dir/code')
+    yield step('blame', '-s', '--contents', '-', '--reverse', 'HEAD', '--', 'dir/code', data=image)
+    yield step('blame', '-s', '--contents', '-', 'HEAD', '--', 'missing', data=image)
+    yield step('blame', '--contents', 'absent', 'HEAD', '--', 'dir/code')
+    yield step('blame', '--contents', '.', 'HEAD', '--', 'dir/code')
+
+
+def blame_contents_conversion(r):
+    blame_images(r)
+    image = b'first\r\nsecond\r\nthird\r\n'
+    r.write('.gitattributes', b'dir/code text\ninput -text\n')
+    r.write('input', image)
+    for args in ((), ('HEAD^',), ('HEAD^^',)):
+        yield step('blame', '-s', '--contents', '-', *args, '--', 'dir/code', data=image)
+        yield step('blame', '-s', '--contents', 'input', *args, '--', 'dir/code')
+    yield step('blame', '-s', '-L2,2', '--contents', '-', 'HEAD^^', '--', 'dir/code', data=image)
+    r.write('.gitattributes', b'dir/code text filter=unconfigured\n')
+    yield step('blame', '-s', '--contents', '-', 'HEAD^^', '--', 'dir/code', data=image)
+
+
 def comparison_lines(r):
     comparison_merge(r)
     r.setup('replace', 'HEAD^^', 'topic')
@@ -4275,6 +4426,42 @@ def promised(r):
     yield step('-C', '../partial', 'cat-file', 'blob', oid)
 
 
+def partial_cat(r, op, name):
+    seed(r)
+    r.write('data', b'next\n')
+    r.setup('add', 'data')
+    r.setup('commit', '-qm', 'next')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    tree = op == 'tree'
+    target = r.setup('rev-parse', 'HEAD^{tree}' if tree else 'HEAD:data').strip().decode()
+    unrelated = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
+    dest = '../partial'
+    at = ('-C', dest)
+    r.setup('clone', '-qn', '--no-tags', '--ref-format=' + refs, '--filter=' + ('tree:0' if tree else 'blob:none'),
+            r.root.as_uri(), dest)
+    if name == 'tag':
+        # Install just the tag. Updating a ref could fetch its target during setup.
+        r.setup('tag', '-am', 'file', 'file', target)
+        raw = r.setup('cat-file', 'tag', 'file')
+        name = r.setup(*at, 'hash-object', '-t', 'tag', '-w', '--stdin', data=raw).strip().decode()
+    missing = b'?' + target.encode()
+    assert missing in r.setup(*at, 'rev-list', '--objects', '--missing=print', 'HEAD').splitlines()
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    yield step(*at, 'cat-file', '-e', target)
+    del r.env['GIT_NO_LAZY_FETCH']
+    yield step(*at, 'cat-file', op, name or target)
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    yield step(*at, 'cat-file', '-e', target)
+    yield step(*at, 'cat-file', '-e', unrelated)
+    objects = r.setup(*at, 'rev-list', '--objects', '--missing=print', 'HEAD').splitlines()
+    assert missing not in objects and b'?' + unrelated.encode() in objects
+    assert not (r.base / 'partial/.git/FETCH_HEAD').exists()
+    r.setup(*at, 'fsck', '--full', '--strict')
+    del r.env['GIT_NO_LAZY_FETCH']
+
+
 def partial_readers(r):
     seed(r)
     old = r.setup('rev-parse', 'HEAD:a').strip()
@@ -4836,6 +5023,13 @@ cases = {
     'revision.grep-depth': grep_depth,
     'revision.grep-object-modes': grep_object_modes,
     'revision.partial-readers': partial_readers,
+    'revision.partial-cat-path': lambda r: partial_cat(r, 'blob', 'HEAD:data'),
+    'revision.partial-cat-id': lambda r: partial_cat(r, 'blob', None),
+    'revision.partial-cat-tag': lambda r: partial_cat(r, 'blob', 'tag'),
+    'revision.partial-cat-tree': lambda r: partial_cat(r, 'tree', 'HEAD'),
+    'revision.partial-cat-type': lambda r: partial_cat(r, '-t', None),
+    'revision.partial-cat-size': lambda r: partial_cat(r, '-s', None),
+    'revision.partial-cat-pretty': lambda r: partial_cat(r, '-p', None),
     'revision.offline-objects': offline_objects,
     'revision.promisor-boundary': promisor_boundary,
     'revision.promisor-gaps': promisor_gaps,
@@ -5001,6 +5195,16 @@ cases = {
     'revision.comparison-replace-graft': comparison_replace_graft,
     'revision.comparison-replace-root': comparison_replace_root,
     'revision.comparison-lines': comparison_lines,
+    'revision.blame-commit': blame_commit,
+    'revision.blame-blob': blame_blob,
+    'revision.blame-parent-blob': blame_parent_blob,
+    'revision.blame-tree': blame_tree,
+    'revision.blame-subtree': blame_subtree,
+    'revision.blame-sources': blame_sources,
+    'revision.blame-similarity': blame_similarity,
+    'revision.blame-bare-ignore': blame_bare_ignore,
+    'revision.blame-contents': blame_contents,
+    'revision.blame-contents-conversion': blame_contents_conversion,
     'revision.comparison-paths': comparison_paths,
     'revision.comparison-side-paths': comparison_side_paths,
     'revision.comparison-first-edges': comparison_first_edges,

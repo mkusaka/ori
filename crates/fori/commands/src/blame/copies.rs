@@ -1,9 +1,8 @@
 //! Compare only the runs left after every ordinary parent has had its turn.
 use super::{
     spans::{self, Span},
-    trace::{Origin, Trace},
+    trace::{Origin, Trace, Trees},
 };
-use crate::stage::Store;
 use fori_core::{Error, HashKind, Result};
 use fori_diff::{text::Workspace, tree_to_tree};
 use std::rc::Rc;
@@ -66,7 +65,8 @@ impl<'s, H: HashKind> Trace<'s, H> {
                 self.opts.copy_level >= 3 || (self.opts.copy_level >= 2 && same.is_none_or(|p| p.path != target.path));
             let old = self.history.get(position)?.tree;
             let mut files = Vec::new();
-            tree_to_tree(&Store(self.store), Some(old), (!harder).then_some(tree), |change| {
+            let trees = Trees(self.store, self.history.overrides());
+            tree_to_tree(&trees, Some(old), (!harder).then_some(tree), |change| {
                 if let Some(file) = change.before
                     && file.mode & 0o170000 == 0o100000
                     && same.is_none_or(|p| p.path.as_ref() != change.path)
@@ -97,7 +97,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
             let mut best: Option<Winner<H>> = None;
             if score(fragment) > threshold {
                 for origin in candidates {
-                    super::trace::blob(&mut self.reader, lazy, origin.blob, &mut bytes)?;
+                    super::trace::blob(&mut self.reader, lazy, self.history.overrides(), origin.blob, &mut bytes)?;
                     self.opts.convert(&origin.path, &mut bytes, origin.mode, origin.blob)?;
                     let edits = workspace.diff(&bytes, fragment, self.opts.diff());
                     let local = Span { source: 0..span.source.len(), ..span };
