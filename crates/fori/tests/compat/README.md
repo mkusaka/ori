@@ -463,7 +463,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 44 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 45 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Before the local sibling checks, require 23 retained submodule peer receipts per backend, including the unchanged controls for initialization, connection, checkout and fetch. The producer prints `False` for files and `True` for reftable. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -575,6 +575,8 @@ The scripts check the receiver's raw Trace2 exit. For the late failures, require
 On Linux, `push-signing.txt` requires eight ordered SHA-1 files receipts from `push_signing.py` with OpenSSH `ssh-keygen`. Check parent signing in `check` and `on-demand`, independent child keys in `on-demand` and `only`, and stale coverage after a signed child update. The last three controls must block a changed child policy, provider and capability. The live probe checks certificates and repository state; the archive records completion, not the private keys.
 
 `push-groups.txt` requires four ordered `push_signing.py --groups` receipts: SHA-1 files then SHA-256 reftable, each with `true` and `if-asked`. A conflict at the second member must stop the candidate before either member runs a hook or signer. Verify both receivers' certificates on fresh pushes. These checks do not substitute for the group exit comparisons.
+
+`push-leases.txt` contains 48 candidate-only checks: SHA-1 files then SHA-256 reftable, each with 12 default `push_leases.py` cases followed by 12 `--sources` cases. A pre-push hook or custom receiver changes the inputs before the second destination runs. Require the later stale rejection, exact peer and tracking tips, the unrelated creation in mixed batches, and no later creation in the atomic case. A fresh grant is a separate push. These controls complement, not replace, the 14 paired `push.lease-source-*` comparisons.
 
 A separate Linux step runs `push_signing.py --capability-refusals` and saves `push-capabilities.txt`. Require SHA-1 files then SHA-256 reftable, each with six signing and six push-option refusals in order: `repair`, `tracking`, `urls`, `parent-urls`, `sibling`, `nested`. A failed first format must not hide the second. Neither log substitutes for the other, and neither is required for macOS overlap.
 
@@ -758,8 +760,17 @@ saved metadata, not your local source tree. The native matrix may finish
 before the other platform has any assigned jobs. This check requires its
 own named trial and publish steps, the planned Mac pairings, matching ZIP
 digests, exact per-format baseline order and trial totals. It excludes the
-standalone x64 volume and does not certify durability or the other platform.
-Run the full assignment check as well once all metadata is available.
+standalone x64 volume and the other platform. Run the full assignment check
+as well once all metadata is available.
+
+For shards 0–5 the platform reader checks the [durability partitions](#review-durability-traces)
+inside the same verified ZIP. `durability=284/284` counts complete partitions;
+`assigned=284/284` also requires a completed, assigned job with a completed
+trial and successful publication. A failed writer can retain its complete
+durability evidence, but not a successful handoff. A traceback or interrupted
+partition contributes no rows. The ordinary trial and retirement totals remain
+visible even when the partition is invalid. A missing or duplicate member
+is an inventory error.
 
 The 36 retirement selections are nine writers in four formats per platform.
 The report counts distinct `verified retirement` lines, not ordinary retry
@@ -774,9 +785,10 @@ exit 2 indicates invalid or mismatched inputs.
 
 Run `python3 replay_io.py DIRECTORY` here on the tested revision with the
 24 Mac ZIP files from one attempt. It checks log names, baseline order and
-writer totals against that revision's plan. Exit 1 requests review of failed
-baselines or trials; exit 2 indicates missing or inconsistent evidence.
-Exit 0 does not certify the durability policies, job outcomes or artifact
+writer totals against that revision's plan. Both Mac replay and ARM workload
+replay require the exact durability rows before using the archive. Exit 1
+requests review of failed baselines or trials; exit 2 indicates missing or
+inconsistent evidence. Mac replay does not verify job outcomes or artifact
 provenance. Check those separately, along with Linux and volume results.
 
 Inspect `writer-errors-ubuntu-24.04-volume` separately from the numbered writer archives. `volume.log` covers kernel ENOSPC and `blobs.log` covers add, commit and stash. Each step uses a fresh private loop filesystem. A failed step leaves the job red but does not suppress later trials after successful setup. Require all four outcomes and actual recovery records; a partial archive is not a pass. Keep the volume checks on CI machines, not a local worktree or a shared filesystem.

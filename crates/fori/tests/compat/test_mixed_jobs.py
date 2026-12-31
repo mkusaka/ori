@@ -20,6 +20,7 @@ from mixed_jobs import KINDS, MAC_IO_SECONDS, SEQUENCE_COST, mac_io_pairs, nativ
 from replay_effects import replay as replay_effects, trials as effect_trials
 from replay_arm_io import replay as replay_arm_io
 from replay_io import replay as replay_io
+from test_durability_results import sample as durability_sample
 from replay_series import replay, timings
 
 
@@ -630,7 +631,7 @@ class PairedWriterJobs(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing'):
                 replay_io(root)
 
-            def write(log, durability='pass'):
+            def write(log, durability=durability_sample(3)):
                 with ZipFile(root / 'writer-errors-macos-26-3.zip', 'w') as archive:
                     archive.writestr('sha1-files.log', log)
                     archive.writestr('durability.log', durability)
@@ -650,9 +651,10 @@ class PairedWriterJobs(unittest.TestCase):
                 write(bad)
                 with self.assertRaises(ValueError):
                     replay_io(root)
-            write(good, '')
-            with self.assertRaisesRegex(ValueError, 'durability'):
-                replay_io(root)
+            for bad in (b'', b'pass', durability_sample(2), durability_sample(3)[:-1]):
+                write(good, bad)
+                with self.assertRaisesRegex(ValueError, 'durability'):
+                    replay_io(root)
 
     def test_failed_shard_and_upload_do_not_gate_the_second_on_job_success(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()

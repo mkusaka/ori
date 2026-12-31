@@ -15,7 +15,7 @@ from overlap_results import (CASES, audit, export_branches, export_options, expo
                              import_direct_head, import_local_revision, import_namespaces, import_private, import_revision,
                              import_selected, import_tag_checkout, import_tags, import_unknown, import_unresolved_head,
                              interruptions, pairs, paths,
-                             push_capabilities, push_groups, push_signing, receive_close, recursive_clone, reference_pairs, ssh_push,
+                             push_capabilities, push_groups, push_leases, push_signing, receive_close, recursive_clone, reference_pairs, ssh_push,
                              stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops, retained_peers
@@ -682,6 +682,15 @@ sha256-reftable true blocked conflicting group signing and verified both certifi
 sha256-reftable if-asked blocked conflicting group signing and verified both certificates'''.splitlines()
 
 
+def lease_rows():
+    first = ['grant', 'delete', 'absent', 'create', 'advance', 'source', 'reflog', 'mixed', 'urls', 'atomic',
+             'custom', 'custom-urls']
+    sources = ['prune', 'source', 'rename', 'excluded', 'mixed', 'head', 'revision', 'pattern', 'appear',
+               'matching', 'current', 'atomic']
+    return [f'{kind} {case} kept later lease bound to preflight'
+            for kind in ('sha1-files', 'sha256-reftable') for case in first + ['custom-' + s for s in sources]]
+
+
 def preview_rows():
     changes = 'repair tracking urls parent-urls sibling nested'.split()
     return [f'{group} {change} kept failed preview binding'
@@ -1000,6 +1009,18 @@ class Evidence(unittest.TestCase):
                 with self.subTest(i=i, replacement=replacement), self.assertRaisesRegex(AssertionError, 'signing'):
                     push_signing(SIGNING[:i] + replacement + SIGNING[i+1:])
 
+    def test_later_leases_require_every_format_and_both_receiver_schedules(self):
+        rows = lease_rows()
+        self.assertEqual(len(rows), 48)
+        push_leases(rows)
+        for i, line in enumerate(rows):
+            for replacement in ([], [line, line], [rows[(i + 24) % 48]]):
+                with self.subTest(i=i, replacement=replacement), self.assertRaisesRegex(AssertionError, 'lease'):
+                    push_leases(rows[:i] + replacement + rows[i+1:])
+        for wrong in (rows[12:24] + rows[:12] + rows[24:], rows[:24]*2, rows + ['Traceback']):
+            with self.assertRaisesRegex(AssertionError, 'lease'):
+                push_leases(wrong)
+
     def test_group_signing_requires_both_policies_and_certificates_for_each_format(self):
         push_groups(GROUPS)
         for i, row in enumerate(GROUPS):
@@ -1283,6 +1304,7 @@ class Evidence(unittest.TestCase):
                     'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows(),
                     'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING, 'push-capabilities.txt': preview_rows(),
                     'ssh-push.txt': ssh_rows(), 'receive-close.txt': receiver_rows(), 'push-groups.txt': GROUPS,
+                    'push-leases.txt': lease_rows(),
                     'import-unknown.txt': unknown_rows(), 'import-revision.txt': revision_rows(),
                     'import-local-revision.txt': revision_rows(local=True), 'import-direct-head.txt': direct_rows(),
                     'import-unresolved-head.txt': unresolved_rows(), 'import-guess.txt': guess_rows(),
@@ -1314,7 +1336,7 @@ class Evidence(unittest.TestCase):
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
                          'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt',
-                         'ssh-push.txt', 'receive-close.txt', 'push-groups.txt',
+                         'ssh-push.txt', 'receive-close.txt', 'push-groups.txt', 'push-leases.txt',
                          'import-unknown.txt', 'import-revision.txt', 'import-local-revision.txt', 'import-direct-head.txt',
                          'import-unresolved-head.txt', 'import-guess.txt', 'import-exact.txt', 'import-exact-set.txt',
                          'import-exact-default.txt', 'import-mixed.txt', 'import-exact-guess.txt', 'export-shared.txt',

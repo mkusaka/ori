@@ -13,6 +13,7 @@ from zipfile import ZipFile, ZipInfo
 from io_assignments import VOLUME_CHECKS
 from mixed_jobs import io_jobs
 from replay_arm_io import replay
+from test_durability_results import sample
 
 
 HEAD = 'a' * 40
@@ -55,7 +56,7 @@ class SplitQueues(unittest.TestCase):
             status = replay(self.root, split_head=head, with_workload=workload)
         return status, output.getvalue()
 
-    def pack(self, *, offsets=(0, 2, 6), change=None, rows=None):
+    def pack(self, *, offsets=(0, 2, 6), change=None, rows=None, durability=sample):
         platform = 'ubuntu-24.04-arm'
         artifacts = []
         for row in rows if rows is not None else io_jobs(platform):
@@ -66,7 +67,7 @@ class SplitQueues(unittest.TestCase):
             start = datetime.strptime(trial['started_at'], '%Y-%m-%dT%H:%M:%SZ')
             name = f'writer-errors-{platform}-{shard}'
             path = self.root / (name + '.zip')
-            members = [('durability.log', 'PASS')]
+            members = [('durability.log', durability(shard))]
             for group in row['writers'].splitlines():
                 kind, *writers = group.split()
                 lines = [f'{writer} {kind} baseline {{}}' for writer in writers]
@@ -84,6 +85,11 @@ class SplitQueues(unittest.TestCase):
                                   digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
         self.manifest = self.root / 'artifacts.json'
         self.manifest.write_text(json.dumps(dict(total_count=6, artifacts=artifacts[::-1])))
+
+    def test_failed_durability_is_not_a_shorter_workload(self):
+        self.pack(durability=lambda shard: sample(shard) if shard else b'Traceback\n')
+        with self.assertRaisesRegex(ValueError, 'invalid durability evidence: unexpected row 1'):
+            self.report(workload=True)
 
     def test_workload_uses_verified_plan_order_and_planned_not_passed(self):
         self.jobs[-1]['conclusion'] = self.jobs[-1]['steps'][0]['conclusion'] = 'failure'

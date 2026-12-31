@@ -42,7 +42,7 @@ Check path writers against each live baseline. A contiguous prefix of checkpoint
 
 For commands that consume standard input before writing a named file, hold the pipe open after the first read. Edit, replace or create the destination before EOF and check that the peer's bytes survive. Test both option orders and implicit standard input.
 
-Check all six durability partitions on each platform. Require the exact policy and method sequence, not just a nonempty log. Inspect the live trace on a mismatch: a flush must follow the final write and precede publication. Keep these results separate from interrupted writes and failed retries.
+Check all six durability partitions on each platform. Require the exact policy and method sequence, not just a nonempty log. Recheck the [failed commit trace](https://github.com/mkusaka/ori/actions/runs/52869671843/job/163682160855): the native client must finish and install the message draft after the index and before the commit object. Keep Git's publication sequence separate. Inspect the live trace on a mismatch: a flush must follow the final write and precede publication. Keep these results separate from interrupted writes and failed retries.
 
 For paired reftable updates, test both orders of publication. Check each damaged member and the second list draft after the first rename. Keep the failed restore separate from the failed removal of a backup after both lists have moved. Never replay a partial update just to see whether it completes.
 

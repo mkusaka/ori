@@ -11,6 +11,7 @@ from zipfile import ZipFile
 from io_assignments import MAC_MATRIX, assignments, zip_evidence
 from io_platform import RETIREMENTS, audit, schedule
 from replay_io import receipts
+from test_durability_results import sample
 
 
 HEAD = 'a' * 40
@@ -26,7 +27,7 @@ class Platform(unittest.TestCase):
         self.jobs = {}
         self.artifacts = []
 
-    def build(self, platform, change=None):
+    def build(self, platform, change=None, *, durability=sample):
         for name, (row, owner, _) in schedule(platform).items():
             job = self.jobs.setdefault(owner, dict(id=len(self.jobs) + 1, name=owner, run_id=9,
                 run_attempt=1, head_sha=HEAD, runner_id=7, status='completed', conclusion='success', steps=[]))
@@ -39,7 +40,7 @@ class Platform(unittest.TestCase):
             path = self.root / (name + '.zip')
             with ZipFile(path, 'w') as archive:
                 if row['shard'] < 6:
-                    archive.writestr('durability.log', 'separate controls')
+                    archive.writestr('durability.log', durability(row['shard']))
                 for group in row['writers'].splitlines():
                     kind, *writers = group.split()
                     lines = []
@@ -74,6 +75,64 @@ class Platform(unittest.TestCase):
             head_sha=HEAD, runner_id=None, labels=[], status='completed', conclusion='cancelled',
             steps=[], created_at=stamp, started_at=stamp, completed_at=stamp)
         return self.jobs[MAC_MATRIX]
+
+    def test_complete_writer_totals_cannot_replace_failed_commit_publication(self):
+        self.build(ARM, durability=lambda i: sample(i) if i else b'Traceback\nRuntimeError: unexpected publication\n')
+        status, text = self.report()
+        self.assertEqual(status, 1)
+        self.assertIn('unexpected row 1; expected PASS durability -all default', text)
+        self.assertIn('successful-handoffs=5/6', text)
+        self.assertIn('failures=0 retirement-markers=36/36', text)
+        self.assertIn('durability=236/284 assigned=236/284', text)
+        self.assertNotIn('RuntimeError', text)
+
+    def test_mac_peer_cannot_supply_another_partition_or_borrow_linux_rows(self):
+        self.build(ARM)
+        self.build(MAC, durability=lambda i: sample(4 if i == 5 else i))
+        status, text = self.report(MAC)
+        self.assertEqual(status, 1)
+        self.assertIn('writer-errors-macos-26-5.zip: unexpected row 1', text)
+        self.assertIn('successful-handoffs=23/24', text)
+        self.assertIn('durability=240/284 assigned=240/284', text)
+        status, text = self.report(ARM)
+        self.assertEqual(status, 0)
+        self.assertIn('durability=284/284 assigned=284/284', text)
+
+    def test_published_failed_writer_retains_valid_durability_but_not_success(self):
+        self.build(ARM)
+        job = self.jobs[f'writer errors {ARM} 0']
+        job['conclusion'] = job['steps'][0]['conclusion'] = 'failure'
+        status, text = self.report()
+        self.assertEqual(status, 1)
+        self.assertIn('successful-handoffs=5/6', text)
+        self.assertIn('durability=284/284 assigned=284/284', text)
+        job['steps'][1]['conclusion'] = 'failure'
+        self.assertIn('durability=284/284 assigned=236/284', self.report()[1])
+
+    def test_durability_assignment_needs_integer_identities_before_grouping(self):
+        self.build(ARM)
+        job = self.jobs[f'writer errors {ARM} 0']
+        artifact = self.artifacts[0]
+        for row, key, value in [(job, 'run_attempt', True), (job, 'run_attempt', 1.0),
+                                (job, 'run_id', 9.0), (job, 'id', False), (artifact, 'id', -1),
+                                (artifact['workflow_run'], 'id', 9.0)]:
+            original = row[key]
+            row[key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self.report()
+            row[key] = original
+
+    def test_archive_without_a_completed_trial_is_not_assigned_durability(self):
+        self.build(ARM)
+        job = self.jobs[f'writer errors {ARM} 0']
+        for change in [dict(runner_id=x) for x in (None, False, True, 0, -1, '7')] + [
+                dict(status='in_progress'), dict(conclusion='cancelled'), dict(steps=job['steps'][1:]),
+                dict(steps=[job['steps'][0] | dict(conclusion='failure'), job['steps'][1]])]:
+            with self.subTest(change=change):
+                self.jobs[job['name']] = job | change
+                status, text = self.report()
+                self.assertEqual(status, 1)
+                self.assertIn('durability=284/284 assigned=236/284', text)
 
     def test_unexpanded_cancelled_mac_does_not_erase_arm_or_fill_any_mac_slot(self):
         self.build(ARM)

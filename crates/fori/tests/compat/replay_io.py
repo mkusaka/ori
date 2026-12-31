@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 
+from durability_results import SHARDS, partition
 from io_delta import DRIVER, FILTER_CLASS, GC_CLASSES, SUMMARY, member as log_lines, read_log
 from mixed_jobs import io_jobs
 
@@ -28,21 +29,25 @@ def marker(line, path, kind, assigned, seen, counts):
     counts[kind, writer, fields[0].decode()] += 1
 
 
-def receipts(path, row, *, retirements=None, stream=None, timings=None):
+def receipts(path, row, *, retirements=None, stream=None, timings=None, durability_errors=None):
     groups = [line.split() for line in row['writers'].splitlines()]
     expected = [kind + '.log' for kind, *_ in groups]
-    if row['shard'] < 6:
+    if row['shard'] < SHARDS:
         expected.append('durability.log')
     totals = Counter()
     with ZipFile(path if stream is None else stream) as archive:
         if sorted(archive.namelist()) != sorted(expected):
             raise ValueError(f'{path.name}: wrong log inventory, expected {expected}')
-        if row['shard'] < 6:
-            durability = archive.getinfo('durability.log')
-            if not durability.file_size:
-                raise ValueError(f'{path.name}: empty durability evidence')
+        if row['shard'] < SHARDS:
+            try:
+                totals['durability'] = partition(archive, row['shard'])
+            except ValueError as error:
+                # Platform review can still report independent ordinary trials from a red job.
+                if durability_errors is None:
+                    raise ValueError(f'{path.name}: invalid durability evidence: {error}') from error
+                durability_errors.append(f'{path.name}: {error}')
             if timings is not None:
-                timings['durability'] = durability.date_time
+                timings['durability'] = archive.getinfo('durability.log').date_time
         for kind, *writers in groups:
             member = archive.getinfo(kind + '.log')
             if member.file_size > 128 << 20:
@@ -129,7 +134,7 @@ def replay(directory):
     print(f"{len(rows)} archives, {totals['writers']} writer selections, "
           f"{totals['baseline_failures']} failed baselines, "
           f"{totals['passed']}/{totals['planned']} trials passed, {totals['failures']} failures, "
-          f"{totals['classified']} classified non-passes")
+          f"{totals['classified']} classified non-passes, {totals['durability']} durability rows")
     return int(bool(totals['failures']) or totals['passed'] != totals['planned'])
 
 

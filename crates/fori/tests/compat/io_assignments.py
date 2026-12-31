@@ -96,6 +96,10 @@ def owners(jobs):
 
 def inputs(directory):
     jobs = snapshot(directory, 'jobs')
+    # Validate before grouping: True and 1.0 compare equal to the original attempt number.
+    if any(type(job[key]) is not int or job[key] <= 0
+           for job in jobs for key in ('id', 'run_id', 'run_attempt')):
+        raise ValueError('need positive job and run IDs and an original attempt')
     identities = {(job['run_id'], job['run_attempt'], job['head_sha']) for job in jobs}
     if len(identities) != 1:
         raise ValueError('need one run, head and attempt')
@@ -117,7 +121,8 @@ def archives(directory, run, head, jobs):
         if not name.startswith('writer-errors-'):
             continue
         source = artifact['workflow_run']
-        if source['id'] != run or source['head_sha'] != head or name in artifacts:
+        if (type(artifact['id']) is not int or artifact['id'] <= 0 or type(source['id']) is not int
+                or source['id'] != run or source['head_sha'] != head or name in artifacts):
             raise ValueError(f'{name}: wrong run, head or duplicate artifact')
         artifacts[name] = artifact
     files = {path.stem: path for path in directory.glob('writer-errors-*.zip')}

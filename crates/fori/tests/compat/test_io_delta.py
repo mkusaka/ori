@@ -11,6 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from io_delta import changes, load, main, read_log, writer_plan
 from mixed_jobs import KINDS, SYSTEMS
+from test_durability_results import sample as durability_sample
 from writers import IO_WRITERS
 import io_errors
 
@@ -224,7 +225,7 @@ class FilterRecovery(unittest.TestCase):
             row = dict(os=ARM, shard=4, writers=kind + ' merge-driver filter-branch')
             with ZipFile(path, 'w') as archive:
                 archive.writestr(kind + '.log', '\n'.join(lines))
-                archive.writestr('durability.log', 'separate evidence')
+                archive.writestr('durability.log', durability_sample(row['shard']))
             totals = replay(path, row)
             self.assertEqual((totals['planned'], totals['passed'], totals['classified']), (123, 87, 36))
             plan = {(path.name, kind): {'merge-driver', 'filter-branch'}}

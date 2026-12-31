@@ -41,7 +41,7 @@ class InterruptLog(unittest.TestCase):
                      'import-format', 'helper-export', 'helper-archive', 'push-signing'):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
-        for name in ('push-capabilities.txt', 'push-groups.txt'):
+        for name in ('push-capabilities.txt', 'push-groups.txt', 'push-leases.txt'):
             self.assertIn(f'tee -a {name}', before)
             self.assertEqual(inventory.count(name), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
@@ -92,8 +92,16 @@ python3() { printf '%s\\n' "$@"; echo 'signing failed' >&2; return 128; }
                              'signing failed'])
 
     def test_failed_preview_keeps_both_formats_and_refuses_partial_success(self):
+        self.check_push_step('Check failed recursive push previews', 'push_signing',
+                             [('push-capabilities.txt', '--capability-refusals'), ('push-groups.txt', '--groups')])
+
+    def test_later_lease_controls_keep_both_modes_after_a_failed_producer_or_tee(self):
+        self.check_push_step('Check later push leases', 'push_leases',
+                             [('push-leases.txt', ''), ('push-leases.txt', '--sources')])
+
+    def check_push_step(self, title, producer, modes):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
-        step = workflow.split('- name: Check failed recursive push previews')[1].split('- name:')[0]
+        step = workflow.split('- name: ' + title)[1].split('- name:')[0]
         self.assertIn('if: *checkpoints', step)
         self.assertIn('shell: bash', step)
         script = dedent(step.split('run: |')[1])
@@ -102,11 +110,11 @@ FORI='native client'
 python3() { printf '%s\\n' "$@" >&2; [[ $8:$9 != "$fail" ]]; }
 tee() { command tee "$@" && [[ $2 != "$fail" ]]; }
 '''
-        modes = {'push-capabilities.txt': '--capability-refusals', 'push-groups.txt': '--groups'}
         kinds = ('sha1-files', 'sha256-reftable')
-        failures = [f'{kind}:{flag}' for kind in kinds for flag in modes.values()]
+        logs = {name for name, _ in modes}
+        failures = [f'{kind}:{flag}' for kind in kinds for _, flag in modes]
         for os_name, fail, code in [('macOS', '', 0), ('Linux', '', 0),
-                                    *(('Linux', fault, 1) for fault in [*failures, *modes])]:
+                                    *(('Linux', fault, 1) for fault in [*failures, *logs])]:
             with tempfile.TemporaryDirectory() as tmp:
                 command = stub + f'RUNNER_OS={os_name}\nfail={fail}\n' + script
                 result = subprocess.run(['bash', '-eo', 'pipefail', '-c', command], cwd=tmp,
@@ -115,13 +123,13 @@ tee() { command tee "$@" && [[ $2 != "$fail" ]]; }
                 if os_name == 'macOS':
                     self.assertFalse(list(Path(tmp).iterdir()))
                     continue
-                args = ['-Bu', 'crates/fori/tests/compat/push_signing.py', '--upstream', 'oracle client',
+                args = ['-Bu', f'crates/fori/tests/compat/{producer}.py', '--upstream', 'oracle client',
                         '--fori', 'native client', '--kind']
-                for name, flag in modes.items():
-                    self.assertEqual((Path(tmp)/name).read_text().splitlines(),
-                                     [arg for kind in kinds for arg in (*args, kind, flag)])
-                self.assertEqual(result.stdout.decode().splitlines(),
-                                 [arg for kind in kinds for flag in modes.values() for arg in (*args, kind, flag)])
+                calls = [(name, [*args, kind] + ([flag] if flag else [])) for kind in kinds for name, flag in modes]
+                for log in logs:
+                    self.assertEqual((Path(tmp)/log).read_text().splitlines(),
+                                     [arg for name, call in calls if name == log for arg in call])
+                self.assertEqual(result.stdout.decode().splitlines(), [arg for _, call in calls for arg in call])
 
     def test_archive_helper_runs_both_clients_independently(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()

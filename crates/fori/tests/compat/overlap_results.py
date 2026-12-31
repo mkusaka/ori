@@ -798,6 +798,16 @@ def push_signing(lines):
     return 'sha1-files parent and child signatures, stale coverage and three child preflight refusals'
 
 
+def push_leases(lines):
+    cases = ('grant delete absent create advance source reflog mixed urls atomic custom custom-urls '
+             'custom-prune custom-source custom-rename custom-excluded custom-mixed custom-head '
+             'custom-revision custom-pattern custom-appear custom-matching custom-current custom-atomic')
+    expected = [f'{kind} {case} kept later lease bound to preflight'
+                for kind in ('sha1-files', 'sha256-reftable') for case in cases.split()]
+    check(lines == expected, 'missing or unexpected later push lease receipts')
+    return '24 lease and 24 custom source changes kept later leases bound to preflight'
+
+
 def push_groups(lines):
     expected = [f'{kind} {policy} blocked conflicting group signing and verified both certificates'
                 for kind in ('sha1-files', 'sha256-reftable') for policy in ('true', 'if-asked')]
@@ -860,6 +870,7 @@ def audit(path, runner_os='Linux', *, require_folded=False):
         reviews.update({'ssh-push.txt': ssh_push, 'receive-close.txt': receive_close,
                         'push-signing.txt': push_signing, 'push-capabilities.txt': push_capabilities,
                         'push-groups.txt': push_groups,
+                        'push-leases.txt': push_leases,
                         'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
                         'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,

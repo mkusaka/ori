@@ -14,6 +14,7 @@ GROUPS = ('default', 'none', 'objects', 'derived-metadata', 'committed', 'added'
 COMPONENTS = ('loose-object', 'pack', 'pack-metadata', 'commit-graph', 'index', 'reference')
 MASKS = 1 << len(COMPONENTS)
 SHARDS = 6
+TOTAL = (MASKS + len(GROUPS)) * len(METHODS)
 
 
 def policy(number):
@@ -44,6 +45,22 @@ def review(lines, shard):
     return count
 
 
+def partition(archive, shard):
+    copies = archive.namelist().count('durability.log')
+    if shard >= SHARDS:
+        if copies:
+            raise ValueError('unexpected durability partition')
+        return 0
+    if copies != 1:
+        raise ValueError('expected one durability.log')
+    try:
+        with archive.open('durability.log') as stream:
+            # Bound even the first line of a damaged compressed log.
+            return review(iter(lambda: stream.readline(256), b''), shard)
+    except (BadZipFile, EOFError, RuntimeError, zlib.error) as error:
+        raise ValueError('unreadable durability.log') from error
+
+
 def audit(directory, platform):
     verified = {}
     errors = []
@@ -62,16 +79,7 @@ def audit(directory, platform):
             continue
         try:
             with ZipFile(path) as archive:
-                copies = archive.namelist().count('durability.log')
-                if shard >= SHARDS:
-                    if copies:
-                        raise ValueError('unexpected durability partition')
-                    continue
-                if copies != 1:
-                    raise ValueError('expected one durability.log')
-                with archive.open('durability.log') as stream:
-                    # Read only a bounded line, even for a damaged compressed log.
-                    verified[shard] = review(iter(lambda: stream.readline(256), b''), shard)
+                verified[shard] = partition(archive, shard)
         except (BadZipFile, EOFError, OSError, ValueError, RuntimeError, zlib.error) as exc:
             errors.append(f'{path.name}: {exc}')
     for shard in range(SHARDS):
@@ -79,8 +87,7 @@ def audit(directory, platform):
             errors.append(f'{platform}: unverified durability shard {shard}')
     for error in errors:
         print(error)
-    total = (MASKS + len(GROUPS)) * len(METHODS)
-    print(f'{platform}: {sum(verified.values())}/{total} durability rows in complete partitions')
+    print(f'{platform}: {sum(verified.values())}/{TOTAL} durability rows in complete partitions')
     return not errors
 
 

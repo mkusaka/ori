@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile
 
+from durability_results import TOTAL as DURABILITY_ROWS
 from io_assignments import inputs, zip_evidence
 from mixed_jobs import KINDS, SYSTEMS, io_jobs, mac_io_pairs
 from replay_io import receipts
@@ -64,7 +65,7 @@ def audit(directory, platform, expected_head):
             raise ValueError('wrong numbered Linux platform')
     print(f'run={run} attempt={attempt} head={head} platform={platform}')
     totals = Counter()
-    archived = successful = covered = 0
+    archived = successful = covered = assigned_rows = 0
     for name, (row, owner, selections) in plan.items():
         job, phases = owners.get(name, ({}, None))
         if job and job['name'] != owner:
@@ -79,15 +80,23 @@ def audit(directory, platform, expected_head):
                   f'{evidence} state={state} trial={trial} publish={publish}')
             if stream is None:
                 continue
-            counts = receipts(files[name], row, retirements=markers, stream=stream)
+            errors = []
+            counts = receipts(files[name], row, retirements=markers, stream=stream, durability_errors=errors)
+            for error in errors:
+                print(f'  invalid durability partition: {error}')
             unexpected = {(kind, writer) for kind, writer, _ in markers} - set(selections)
             if unexpected:
                 raise ValueError(f'{name}: unassigned retirement markers {sorted(unexpected)}')
             totals.update(counts)
             archived += 1
-            if (job.get('runner_id') and job['status'] == 'completed' and state == 'success'
-                    and trial == publish == 'success'):
-                successful += 1
+            if (not errors and type(job.get('runner_id')) is int and job['runner_id'] > 0
+                    and job['status'] == 'completed' and publish == 'success'):
+                # A failed writer can publish a complete, independently verified durability log.
+                if state == trial == 'success':
+                    successful += 1
+                    assigned_rows += counts['durability']
+                elif state == 'failure' and trial in ('success', 'failure'):
+                    assigned_rows += counts['durability']
         for kind, writer in selections:
             verified = markers[kind, writer, 'verified']
             failed = markers[kind, writer, 'FAIL']
@@ -102,7 +111,8 @@ def audit(directory, platform, expected_head):
     print(f'archives={archived}/{len(plan)} successful-handoffs={successful}/{len(plan)} '
           f"writers={totals['writers']} trials={totals['passed']}/{totals['planned']} "
           f"failures={totals['failures']} retirement-markers={covered}/{required} classified={totals['classified']}")
-    return int(successful != len(plan) or covered != required or bool(totals['failures'])
+    print(f"durability={totals['durability']}/{DURABILITY_ROWS} assigned={assigned_rows}/{DURABILITY_ROWS}")
+    return int(assigned_rows != DURABILITY_ROWS or successful != len(plan) or covered != required or bool(totals['failures'])
                or totals['passed'] != totals['planned'])
 
 
