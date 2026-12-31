@@ -270,6 +270,8 @@ def run_steps(base, repos, candidate, scenario, row):
         code,out,err = outputs[1]
         if row.get('scenario', '').startswith(('push.child-sign-', 'push.child-cap-')):
             row['child_push_exits'] = [output[0] for output in outputs]
+        if row.get('scenario', '').startswith(('push.group-includes-', 'push.group-sign-')):
+            row['group_push_exits'] = [output[0] for output in outputs]
         if row.get('scenario', '').startswith(('push.flush-', 'send-pack.flush-')):
             row['flush_exits'] = [output[0] for output in outputs]
         if row.get('scenario') in DIFF_USAGE_CASES:

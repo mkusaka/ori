@@ -80,6 +80,8 @@ The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet
 
 ## Command safety checks
 
+The [Linux ARM overlap job at `dae8bdba`](https://github.com/mkusaka/ori/actions/runs/52868991712/job/163679887748) passed 387 pairs, 248 path checkpoints, 113 transport interruptions and 1,360 reference orders. Its 38 checkpoint logs included 80 Git and 92 native pairs for implicit helper selection, 46 and 56 for one exact mapping, and 30 and 36 for explicit selection from a set. The five folded-name checks were skipped because the names were distinct. Separately, 13,140 read commands on 2,190 damaged repositories produced no crashes or hangs and 356 exit-class differences.
+
 The [Linux ARM overlap job at `3620bcea`](https://github.com/mkusaka/ori/actions/runs/52858892703/job/163645735439) passed 387 writer pairs, 248 path checkpoints and 24 failed push previews. The five helper clone selection logs covered 154 Git and 176 native pairs. These checks did not exercise the later exact-mapping schedules.
 
 The same job ran 13,134 read commands on 2,189 damaged repositories without a crash or hang. Exit classes still differed 354 times: Git succeeded and fori failed 286 times, while fori succeeded and Git failed 68 times. Of the 68 fori-only successes, 18 were `multi-pack-index verify` on damaged pack files and eight were `cat-file` on damaged object storage. The crash check does not establish that both clients reject the same damaged input. For example, seed `5500080` also reproduced the `multi-pack-index verify` difference locally with Git 2.98.0 and the client at `273a68f5`: Git reported an error and fori succeeded.

@@ -41,14 +41,15 @@ class InterruptLog(unittest.TestCase):
                      'import-format', 'helper-export', 'helper-archive', 'push-signing'):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
-        self.assertIn('tee -a push-capabilities.txt', before)
-        self.assertEqual(inventory.count('push-capabilities.txt'), 1)
+        for name in ('push-capabilities.txt', 'push-groups.txt'):
+            self.assertIn(f'tee -a {name}', before)
+            self.assertEqual(inventory.count(name), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
         for name in ('helper-options', 'helper-ref-bytes', 'export-branches', 'import-selected',
                      'import-default', 'import-branches', 'import-duplex', 'import-tags', 'import-private', 'import-namespaces',
                      'import-tag-checkout', 'import-bare', 'import-unknown', 'import-revision',
                      'import-local-revision', 'import-direct-head', 'import-unresolved-head', 'import-guess',
-                     'import-exact', 'import-exact-set', 'import-exact-default', 'import-mixed',
+                     'import-exact', 'import-exact-set', 'import-exact-default', 'import-mixed', 'import-exact-guess',
                      'export-shared', 'helper-push-options', 'export-options', 'ssh-push', 'receive-close'):
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertTrue(after.startswith(' --runner-os "$RUNNER_OS"'))
@@ -98,24 +99,29 @@ python3() { printf '%s\\n' "$@"; echo 'signing failed' >&2; return 128; }
         script = dedent(step.split('run: |')[1])
         stub = '''FORI_GIT='oracle client'
 FORI='native client'
-python3() { printf '%s\\n' "$@" >&2; [[ $8 != "$fail" ]]; }
+python3() { printf '%s\\n' "$@" >&2; [[ $8:$9 != "$fail" ]]; }
+tee() { command tee "$@" && [[ $2 != "$fail" ]]; }
 '''
-        for os_name, fail, code in [('macOS', '', 0), ('Linux', '', 0), ('Linux', 'sha1-files', 1),
-                                    ('Linux', 'sha256-reftable', 1)]:
+        modes = {'push-capabilities.txt': '--capability-refusals', 'push-groups.txt': '--groups'}
+        kinds = ('sha1-files', 'sha256-reftable')
+        failures = [f'{kind}:{flag}' for kind in kinds for flag in modes.values()]
+        for os_name, fail, code in [('macOS', '', 0), ('Linux', '', 0),
+                                    *(('Linux', fault, 1) for fault in [*failures, *modes])]:
             with tempfile.TemporaryDirectory() as tmp:
                 command = stub + f'RUNNER_OS={os_name}\nfail={fail}\n' + script
                 result = subprocess.run(['bash', '-eo', 'pipefail', '-c', command], cwd=tmp,
                                         capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, code)
-                log = Path(tmp)/'push-capabilities.txt'
                 if os_name == 'macOS':
-                    self.assertFalse(log.exists())
+                    self.assertFalse(list(Path(tmp).iterdir()))
                     continue
                 args = ['-Bu', 'crates/fori/tests/compat/push_signing.py', '--upstream', 'oracle client',
                         '--fori', 'native client', '--kind']
-                self.assertEqual(log.read_text().splitlines(), args + ['sha1-files', '--capability-refusals']
-                                 + args + ['sha256-reftable', '--capability-refusals'])
-                self.assertEqual(log.read_bytes(), result.stdout)
+                for name, flag in modes.items():
+                    self.assertEqual((Path(tmp)/name).read_text().splitlines(),
+                                     [arg for kind in kinds for arg in (*args, kind, flag)])
+                self.assertEqual(result.stdout.decode().splitlines(),
+                                 [arg for kind in kinds for flag in modes.values() for arg in (*args, kind, flag)])
 
     def test_archive_helper_runs_both_clients_independently(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()

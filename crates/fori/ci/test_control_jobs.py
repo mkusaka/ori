@@ -303,12 +303,13 @@ class RestoredChecks(unittest.TestCase):
                   'import_default', 'import_branches', 'import_duplex', 'import_tags', 'import_private',
                   'import_namespaces', 'import_tag_checkout', 'import_bare', 'import_unknown', 'import_revision',
                   'import_local_revision', 'import_direct_head', 'import_unresolved_head', 'import_guess',
-                  'import_exact', 'import_exact_set', 'import_exact_default', 'import_mixed', 'export_shared',
-                  'helper_push_options', 'export_options')
+                  'import_exact', 'import_exact_set', 'import_exact_default', 'import_mixed', 'import_exact_guess',
+                  'export_shared', 'helper_push_options', 'export_options')
         for failed, client in [('helper_options', 'oracle'), ('helper_options', 'candidate'),
                                ('import_revision', 'oracle'), ('import_unresolved_head', 'candidate'),
                                ('import_guess', 'oracle'), ('import_exact_set', 'candidate'),
                                ('import_exact_default', 'candidate'), ('import_mixed', 'oracle'),
+                               ('import_exact_guess', 'oracle'), ('import_exact_guess', 'candidate'),
                                ('export_options', 'candidate'), ('', None)]:
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 prefix = 'cd "$WORK"\n' + stub

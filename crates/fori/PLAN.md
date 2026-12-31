@@ -12,6 +12,8 @@ Check explicit helper clone selections on Linux with unknown, direct and danglin
 
 Verify commandless pushes in all four formats with `--require-flush-exits`. Compare the receiver's raw exit with `push` and `send-pack` separately. For a failure after a real update, require evidence that the receiver kept the new tip before checking the retry.
 
+Verify remote group lease and signing policy in all four formats with `--require-group-push`. A failed mixed batch can still publish the unrelated ref. Check the receiving and tracking refs in addition to the exit. Require the four Linux group signing controls separately.
+
 Verify recursive push signing and capability exits in all four formats with `--require-child-push`. Check Linux overlap separately for eight signing receipts and 24 failed previews. A parent hook repairing the receiver must not authorize a send in the same invocation.
 
 Check the [five diff usage scenarios](tests/compat/README.md#verify-a-saved-branch-check) against Git itself and the native client in all formats. Require all 58 exit-129 diagnostics to match byte for byte, including the short option errors. For Linux ARM archives, use `ubuntu-24.04-arm all --against-self --require-diff-usage` to check all eight assignments. A failed Git control leaves that format unverified even if the native job passed. Verify malformed Hg dates separately on native GNU Linux; Git self-comparisons cannot establish unchanged candidate state.

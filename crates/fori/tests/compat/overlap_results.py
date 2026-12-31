@@ -680,6 +680,24 @@ def import_exact_default(lines):
     return helper_pairs(lines, pairs, guards, retry=None)
 
 
+def import_exact_guess(lines):
+    pairs = []
+    for mapping in ('exact', 'branches', 'tags'):
+        pairs.extend(f"{mapping} {case} {default} b'refs/heads/{branch}' {flags}" for case, default, branch, flags in (
+            ('plain', 'main', 'main', ()), ('plain', 'other', 'alias', ('--single-branch',)),
+            ('reverse', 'other', 'main', ('--no-tags',)), ('old', 'main', 'topic', ('--single-branch', '--bare')),
+            ('mixed', 'main', 'alias', ('--single-branch',)), ('unknown', 'other', 'alias', ('--ref-format=reftable',))))
+    pairs.extend(["one plain other b'refs/heads/main' ()", "one plain main b'refs/heads/main' ('--single-branch',)",
+                  "exact mixed main b'refs/heads/main' ()", "exact shift main b'refs/heads/alias' ()",
+                  "exact unknown main b'refs/heads/main' ('-b', 'topic')", "exact fallback alias b'refs/heads/alias' ('--mirror',)"])
+    guards = ['fifteen invalid selections or streams refused without publication or replay']
+    for backend in ('files', 'reftable'):
+        for case, flags in [('plain', ('--single-branch',)), ('unknown', ())]:
+            args = (*flags, '--ref-format=' + backend)
+            guards.extend([f'{backend} {case} private peer retained', f"exact {case} main b'refs/heads/main' {args} paired"])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
 def import_mixed(lines):
     selections = ['plain ()', "reverse ('--mirror',)", "unused ('--bare',)", "unknown ('--ref-format=reftable',)",
                   "required ('--no-tags',)", "fallback ('--single-branch',)",
@@ -780,6 +798,13 @@ def push_signing(lines):
     return 'sha1-files parent and child signatures, stale coverage and three child preflight refusals'
 
 
+def push_groups(lines):
+    expected = [f'{kind} {policy} blocked conflicting group signing and verified both certificates'
+                for kind in ('sha1-files', 'sha256-reftable') for policy in ('true', 'if-asked')]
+    check(lines == expected, 'missing or unexpected group signing receipts')
+    return 'four signing conflicts blocked before either member, both certificates verified on fresh pushes'
+
+
 def push_capabilities(lines):
     expected = [f'{kind} {feature} {change} kept failed preview binding'
                 for kind in ('sha1-files', 'sha256-reftable')
@@ -834,6 +859,7 @@ def audit(path, runner_os='Linux', *, require_folded=False):
     if runner_os == 'Linux':
         reviews.update({'ssh-push.txt': ssh_push, 'receive-close.txt': receive_close,
                         'push-signing.txt': push_signing, 'push-capabilities.txt': push_capabilities,
+                        'push-groups.txt': push_groups,
                         'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
                         'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,
@@ -846,6 +872,7 @@ def audit(path, runner_os='Linux', *, require_folded=False):
                         'import-unresolved-head.txt': import_unresolved_head, 'import-guess.txt': import_guess,
                         'import-exact.txt': import_exact, 'import-exact-set.txt': import_exact_set,
                         'import-exact-default.txt': import_exact_default, 'import-mixed.txt': import_mixed,
+                        'import-exact-guess.txt': import_exact_guess,
                         'export-shared.txt': export_shared, 'helper-push-options.txt': helper_push_options,
                         'export-options.txt': export_options})
     failures = []

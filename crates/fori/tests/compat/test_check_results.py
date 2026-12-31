@@ -365,6 +365,42 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'require a comparison job'):
             checks.audit(self.directory, HEAD, ARM, require_child_push=True)
 
+    def test_group_policy_requires_the_actual_exit_for_each_lease_and_signing_case(self):
+        names = [name for name in run.cases if name.startswith(('push.group-includes-', 'push.group-sign-'))]
+        self.assertEqual(len(names), 29)
+        self.assertEqual(sum(name.startswith('push.group-includes-') for name in names), 15)
+        success = {'includes-integrated', 'includes-integrated-delete', 'includes-off', 'includes-exact',
+                   'includes-one', 'includes-single', 'sign-optional', 'sign-positive', 'sign-only',
+                   'sign-off', 'sign-one', 'sign-single'}
+        rows = []
+        for i, name in enumerate(names, 1):
+            status = int(name.removeprefix('push.group-') not in success)
+            rows.append(self.row | dict(scenario=name, steps=1, group_push_exits=[status, status],
+                                        timing=dict(workers=1, start_ns=i, elapsed_ns=1)))
+        for i, row in enumerate(rows):
+            status = row['group_push_exits'][0]
+            wrong = 1 - status
+            for exits in (None, [status], [status, wrong], [wrong, status], [wrong, wrong], [128, 128],
+                          [bool(status), bool(status)]):
+                with self.subTest(name=row['scenario'], exits=exits), self.assertRaisesRegex(ValueError, 'paired exit'):
+                    checks.group_push(rows[:i] + [row | dict(group_push_exits=exits)] + rows[i+1:])
+            with self.assertRaisesRegex(ValueError, row['scenario']):
+                checks.group_push(rows[:i] + rows[i+1:])
+        with patch.dict(checks.results.cases, {name: None for name in names}):
+            rows[0]['result'] = 'equal, other wording'
+            self.save_pair(rows, rows)
+            self.audit(require_group_push=True, against_self=True)
+            self.assertEqual(self.output.getvalue().count('Remote groups:'), 2)
+            old = deepcopy(rows)
+            del old[0]['group_push_exits']
+            for native, control in ((rows, old), (old, rows)):
+                self.save_pair(native, control)
+                self.audit(against_self=True)
+                with self.assertRaisesRegex(ValueError, 'expected paired exit'):
+                    self.audit(require_group_push=True, against_self=True)
+        with self.assertRaisesRegex(ValueError, 'require a comparison job'):
+            checks.audit(self.directory, HEAD, ARM, require_group_push=True)
+
     def test_flush_panel_separates_unused_parent_and_plumbing_on_both_clients(self):
         names = [name for name in run.cases if name.startswith(('push.flush-', 'send-pack.flush-'))]
         self.assertEqual(len(names), 13)
@@ -397,7 +433,8 @@ class SavedCheck(unittest.TestCase):
 
     def test_push_exits_recorded_even_when_statuses_differ(self):
         for name in ('push.child-sign-only', 'push.child-cap-sign-veto', 'push.child-track-move',
-                     'push.flush-ssh', 'send-pack.flush-exit'):
+                     'push.flush-ssh', 'send-pack.flush-exit', 'push.group-includes-mixed', 'push.group-sign-only',
+                     'push.group-unrelated'):
             repos = [Mock(git='git'), Mock(git='git')]
             for repo, status in zip(repos, (1, 128)):
                 repo.call.return_value = (status, b'', b'')
@@ -409,6 +446,8 @@ class SavedCheck(unittest.TestCase):
             child = name in ('push.child-sign-only', 'push.child-cap-sign-veto')
             self.assertEqual(row.get('child_push_exits'), [1, 128] if child else None)
             self.assertEqual(row.get('flush_exits'), [1, 128] if '.flush-' in name else None)
+            grouped = name in ('push.group-includes-mixed', 'push.group-sign-only')
+            self.assertEqual(row.get('group_push_exits'), [1, 128] if grouped else None)
 
     def usage_rows(self):
         rows = []

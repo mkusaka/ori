@@ -10,12 +10,12 @@ from overlap import Repo, compare
 from names_pairs import PAIRS
 from overlap_results import (CASES, audit, export_branches, export_options, export_shared, folded,
                              helper_archive, helper_exports, helper_imports, helper_push_options, import_exact,
-                             import_exact_default, import_exact_set, import_guess, import_mixed,
+                             import_exact_default, import_exact_guess, import_exact_set, import_guess, import_mixed,
                              helper_options, helper_ref_bytes, import_bare, import_branches, import_default, import_duplex,
                              import_direct_head, import_local_revision, import_namespaces, import_private, import_revision,
                              import_selected, import_tag_checkout, import_tags, import_unknown, import_unresolved_head,
                              interruptions, pairs, paths,
-                             push_capabilities, push_signing, receive_close, recursive_clone, reference_pairs, ssh_push,
+                             push_capabilities, push_groups, push_signing, receive_close, recursive_clone, reference_pairs, ssh_push,
                              stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops, retained_peers
@@ -287,6 +287,24 @@ plain ('--single-branch', '--no-tags')""".splitlines()
         'reftable [] private peer retained before checkout', "plain ('--ref-format=reftable',) paired",
         "reftable ['--single-branch'] private peer retained before checkout",
         "plain ('--single-branch', '--ref-format=reftable') paired"])
+
+
+def exact_guess_rows():
+    common = ["plain main b'refs/heads/main' ()", "plain other b'refs/heads/alias' ('--single-branch',)",
+              "reverse other b'refs/heads/main' ('--no-tags',)", "old main b'refs/heads/topic' ('--single-branch', '--bare')",
+              "mixed main b'refs/heads/alias' ('--single-branch',)", "unknown other b'refs/heads/alias' ('--ref-format=reftable',)"]
+    pairs = [kind + ' ' + line for kind in ('exact', 'branches', 'tags') for line in common]
+    pairs.extend(["one plain other b'refs/heads/main' ()", "one plain main b'refs/heads/main' ('--single-branch',)",
+                  "exact mixed main b'refs/heads/main' ()", "exact shift main b'refs/heads/alias' ()",
+                  "exact unknown main b'refs/heads/main' ('-b', 'topic')", "exact fallback alias b'refs/heads/alias' ('--mirror',)"])
+    return selection_log(pairs, [
+        'fifteen invalid selections or streams refused without publication or replay',
+        'files plain private peer retained',
+        "exact plain main b'refs/heads/main' ('--single-branch', '--ref-format=files') paired",
+        'files unknown private peer retained', "exact unknown main b'refs/heads/main' ('--ref-format=files',) paired",
+        'reftable plain private peer retained',
+        "exact plain main b'refs/heads/main' ('--single-branch', '--ref-format=reftable') paired",
+        'reftable unknown private peer retained', "exact unknown main b'refs/heads/main' ('--ref-format=reftable',) paired"])
 
 
 def mixed_rows():
@@ -658,6 +676,12 @@ ssh real update paired'''.splitlines()
     return rows
 
 
+GROUPS = '''sha1-files true blocked conflicting group signing and verified both certificates
+sha1-files if-asked blocked conflicting group signing and verified both certificates
+sha256-reftable true blocked conflicting group signing and verified both certificates
+sha256-reftable if-asked blocked conflicting group signing and verified both certificates'''.splitlines()
+
+
 def preview_rows():
     changes = 'repair tracking urls parent-urls sibling nested'.split()
     return [f'{group} {change} kept failed preview binding'
@@ -780,6 +804,7 @@ class Evidence(unittest.TestCase):
                                      (import_exact, exact_rows(), (46, 56)), (import_exact_set, exact_set_rows(), (30, 36)),
                                      (import_exact_default, exact_default_rows(), (40, 50)),
                                      (import_mixed, mixed_rows(), (52, 60)),
+                                     (import_exact_guess, exact_guess_rows(), (48, 56)),
                                      (helper_push_options, push_option_rows(), (20, 22)),
                                      (export_options, push_option_rows(export=True), (16, 18))]:
             self.assertIn(f'{counts[0]} Git and {counts[1]} native pairs', review(rows))
@@ -795,6 +820,17 @@ class Evidence(unittest.TestCase):
                          ('fifteen incomplete', 'fourteen incomplete')]:
             with self.subTest(old=old), self.assertRaises(AssertionError):
                 import_exact_default([row.replace(old, new) for row in rows])
+
+    def test_direct_head_guess_requires_the_selected_branch_and_matching_peer_retry(self):
+        rows = exact_guess_rows()
+        for old, new in [('heads/alias', 'heads/main'), ('reverse other', 'reverse main'), ('tags mixed', 'exact mixed'),
+                         ('unknown private', 'plain private'), ('fifteen invalid', 'fourteen invalid')]:
+            with self.subTest(old=old), self.assertRaises(AssertionError):
+                import_exact_guess([row.replace(old, new) for row in rows])
+        index = rows.index('sha256 files plain private peer retained')
+        rows[index+1], rows[index+3] = rows[index+3], rows[index+1]
+        with self.assertRaisesRegex(AssertionError, f'helper line {index+2} of 114'):
+            import_exact_guess(rows)
 
     def test_mixed_mappings_need_refusals_and_peer_retries_in_their_own_group(self):
         rows = mixed_rows()
@@ -963,6 +999,17 @@ class Evidence(unittest.TestCase):
             for replacement in ([], [row, row], [row.replace('sha1-files', 'sha256-reftable')], [SIGNING[i-1]]):
                 with self.subTest(i=i, replacement=replacement), self.assertRaisesRegex(AssertionError, 'signing'):
                     push_signing(SIGNING[:i] + replacement + SIGNING[i+1:])
+
+    def test_group_signing_requires_both_policies_and_certificates_for_each_format(self):
+        push_groups(GROUPS)
+        for i, row in enumerate(GROUPS):
+            for replacement in ([], [row, row], [GROUPS[i-1]], [row.replace('both', 'one')],
+                                [row.replace('blocked', 'allowed')], [SIGNING[0]]):
+                with self.subTest(i=i, replacement=replacement), self.assertRaisesRegex(AssertionError, 'group signing'):
+                    push_groups(GROUPS[:i] + replacement + GROUPS[i+1:])
+        for wrong in (GROUPS[::-1], GROUPS[:2] * 2, GROUPS + ['Traceback'], preview_rows()):
+            with self.assertRaisesRegex(AssertionError, 'group signing'):
+                push_groups(wrong)
 
     def test_push_previews_require_each_feature_change_and_kind_in_order(self):
         rows = preview_rows()
@@ -1235,12 +1282,13 @@ class Evidence(unittest.TestCase):
                     'import-private.txt': private_rows(), 'import-namespaces.txt': private_rows(tags=True),
                     'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows(),
                     'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING, 'push-capabilities.txt': preview_rows(),
-                    'ssh-push.txt': ssh_rows(), 'receive-close.txt': receiver_rows(),
+                    'ssh-push.txt': ssh_rows(), 'receive-close.txt': receiver_rows(), 'push-groups.txt': GROUPS,
                     'import-unknown.txt': unknown_rows(), 'import-revision.txt': revision_rows(),
                     'import-local-revision.txt': revision_rows(local=True), 'import-direct-head.txt': direct_rows(),
                     'import-unresolved-head.txt': unresolved_rows(), 'import-guess.txt': guess_rows(),
                     'import-exact.txt': exact_rows(), 'import-exact-set.txt': exact_set_rows(),
                     'import-exact-default.txt': exact_default_rows(), 'import-mixed.txt': mixed_rows(),
+                    'import-exact-guess.txt': exact_guess_rows(),
                     'export-shared.txt': shared_rows(), 'helper-push-options.txt': push_option_rows(),
                     'export-options.txt': push_option_rows(export=True)}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
@@ -1266,10 +1314,10 @@ class Evidence(unittest.TestCase):
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
                          'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt',
-                         'ssh-push.txt', 'receive-close.txt',
+                         'ssh-push.txt', 'receive-close.txt', 'push-groups.txt',
                          'import-unknown.txt', 'import-revision.txt', 'import-local-revision.txt', 'import-direct-head.txt',
                          'import-unresolved-head.txt', 'import-guess.txt', 'import-exact.txt', 'import-exact-set.txt',
-                         'import-exact-default.txt', 'import-mixed.txt', 'export-shared.txt',
+                         'import-exact-default.txt', 'import-mixed.txt', 'import-exact-guess.txt', 'export-shared.txt',
                          'helper-push-options.txt', 'export-options.txt'):
                 (root/name).unlink()
                 with self.assertRaisesRegex(AssertionError, name + ':'):

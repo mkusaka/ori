@@ -419,6 +419,7 @@ jobs:
             import-exact-set.txt
             import-exact-default.txt
             import-mixed.txt
+            import-exact-guess.txt
             export-shared.txt
             helper-push-options.txt
             export-options.txt
@@ -426,6 +427,7 @@ jobs:
             receive-close.txt
             push-signing.txt
             push-capabilities.txt
+            push-groups.txt
             helper-archive.txt
             damaged.txt
             damaged.jsonl
@@ -556,7 +558,7 @@ jobs:
                          import_branches import_duplex import_tags import_private import_namespaces import_tag_checkout \
                          import_bare import_unknown import_revision import_local_revision import_direct_head \
                          import_unresolved_head import_guess import_exact import_exact_set import_exact_default \
-                         import_mixed export_shared helper_push_options export_options; do
+                         import_mixed import_exact_guess export_shared helper_push_options export_options; do
               log=${suite//_/-}.txt
               for client in "$FORI_GIT" "$FORI"; do
                 python3 -Bu "crates/fori/net/tls/$suite.py" "$client" 2>&1 | tee -a "$log" || result=1
@@ -587,7 +589,7 @@ jobs:
           if [[ $RUNNER_OS == Linux ]]; then
             python3 -Bu crates/fori/tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files 2>&1 | tee push-signing.txt
           fi
-      - name: Check failed recursive push previews after hook changes
+      - name: Check failed recursive push previews and group signing policy
         if: *checkpoints
         timeout-minutes: 5
         shell: bash
@@ -597,6 +599,8 @@ jobs:
             for kind in sha1-files sha256-reftable; do
               python3 -Bu crates/fori/tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" \
                 --kind "$kind" --capability-refusals 2>&1 | tee -a push-capabilities.txt || result=1
+              python3 -Bu crates/fori/tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" --groups 2>&1 | tee -a push-groups.txt || result=1
             done
             exit "$result"
           fi

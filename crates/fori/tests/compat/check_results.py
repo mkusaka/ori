@@ -175,6 +175,19 @@ def paired_exit(by_name, name, field, status):
         raise ValueError(f'{name}: expected paired exit {status}, got {exits}')
 
 
+def group_push(rows):
+    by_name = {row['scenario']: row for row in rows}
+    # A mixed lease rejection can still create the unrelated ref. The scenario checks both tips.
+    for policy, status, cases in (
+            ('includes', 0, 'integrated integrated-delete off exact one single'),
+            ('includes', 1, 'rewind advance delete dry mixed command positive reset nested'),
+            ('sign', 0, 'optional positive only off one single'),
+            ('sign', 1, 'required command negative reset veto dry custom-dry nested')):
+        for case in cases.split():
+            paired_exit(by_name, f'push.group-{policy}-{case}', 'group_push_exits', status)
+    print('Remote groups: 15 lease and 14 signing cases, 12 paired exits 0, 17 paired exits 1')
+
+
 def flush_exits(rows):
     by_name = {row['scenario']: row for row in rows}
     for suffix in 'same quiet verbose setup status ssh ssh-status dry dry-status unmatched veto'.split():
@@ -227,11 +240,13 @@ def compare_self(native, control, kind, *, require_usage):
 
 
 def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False,
-          against_self=False, require_child_push=False, require_flush_exits=False):
+          against_self=False, require_child_push=False, require_flush_exits=False, require_group_push=False):
     if against_self and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('Git control comparison needs a Linux native comparison')
     if require_folded and kind:
         raise ValueError('folded coverage requires an overlap job')
+    if require_group_push and not kind:
+        raise ValueError('group push exits require a comparison job')
     if require_flush_exits and not kind:
         raise ValueError('flush exits require a comparison job')
     if require_child_push and not kind:
@@ -250,7 +265,8 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
             try:
                 reports[target] = review_job(directory, jobs, manifest, target, panel, require_hg=require_hg,
                                              require_usage=require_usage, require_folded=require_folded,
-                                             require_child_push=require_child_push, require_flush_exits=require_flush_exits)
+                                             require_child_push=require_child_push, require_flush_exits=require_flush_exits,
+                                             require_group_push=require_group_push)
             except REVIEW_ERRORS as exc:
                 if kind != 'all':
                     raise
@@ -267,7 +283,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
 
 
 def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False,
-               require_child_push=False, require_flush_exits=False):
+               require_child_push=False, require_flush_exits=False, require_group_push=False):
     name, owner, phases = assignment(platform, kind)
     job, artifact = evidence(jobs, manifest, name, owner, phases)
     rows = None
@@ -292,6 +308,8 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                 child_push(rows)
             if require_flush_exits:
                 flush_exits(rows)
+            if require_group_push:
+                group_push(rows)
         else:
             overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux', require_folded=require_folded)
             damage_results.audit(stream)
@@ -312,6 +330,8 @@ if __name__ == '__main__':
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
     parser.add_argument('--require-child-push', action='store_true',
                         help='verify paired exit statuses for recursive signing and capability checks')
+    parser.add_argument('--require-group-push', action='store_true',
+                        help='verify paired exits for remote group lease and signing policy')
     parser.add_argument('--require-flush-exits', action='store_true',
                         help='verify paired push and send-pack exits after a commandless flush')
     parser.add_argument('--against-self', action='store_true',
@@ -320,6 +340,7 @@ if __name__ == '__main__':
     try:
         audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
               require_folded=args.require_folded, against_self=args.against_self,
-              require_child_push=args.require_child_push, require_flush_exits=args.require_flush_exits)
+              require_child_push=args.require_child_push, require_flush_exits=args.require_flush_exits,
+              require_group_push=args.require_group_push)
     except REVIEW_ERRORS as exc:
         parser.error(str(exc))
