@@ -2,7 +2,7 @@ mod parallel;
 use super::{
     options::{Names, Options},
     queue::{Pair, Queue, name},
-    render::{File, Render},
+    render::{File, Pass, Render},
 };
 use crate::output_error;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
@@ -97,7 +97,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
     // entire parent queue until pickaxe-all and all-or-none status are known.
     pub(super) fn select(&mut self, q: &mut Queue<H>, opts: &Options) -> Result<()> {
         let mut selection = Render::default();
-        selection.selecting = true;
+        selection.pass = Pass::Search;
         if !self.pairs(q, &q.pairs, opts, &mut selection, None)? {
             q.clear();
         } else if !selection.omitted.is_empty() {
@@ -118,6 +118,16 @@ impl<'a, H: HashKind> Batches<'a, H> {
         if workers > 1 && !out.remerge_order && out.conflicts.is_empty() {
             return parallel::render(self, q, opts, out, workers);
         }
+        // Git probes all raw records before converting any patch bodies. A helper
+        // can return different contents on the second call, even for one path.
+        if opts.patch && opts.names == Names::Raw && !opts.quiet && opts.conversion_probe() && opts.has_textconv() {
+            out.pass = Pass::Records;
+            let records = self.pairs(q, &q.pairs, opts, out, links)?;
+            out.pass = Pass::Patch;
+            let patches = self.pairs(q, &q.pairs, opts, out, links)?;
+            out.pass = Pass::All;
+            return Ok(patches || records && !opts.line_stats());
+        }
         self.pairs(q, &q.pairs, opts, out, links)
     }
 
@@ -129,13 +139,16 @@ impl<'a, H: HashKind> Batches<'a, H> {
         out: &mut Render,
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
-        let stop_on_change =
-            if out.selecting { opts.pickaxe_all } else { opts.quiet && opts.conversion_probe() && opts.has_textconv() };
+        let stop_on_change = if out.pass == Pass::Search {
+            opts.pickaxe_all
+        } else {
+            opts.quiet && opts.conversion_probe() && opts.has_textconv()
+        };
         let mut changed = false;
         let mut patches = Vec::new();
         // Probe each loose fanout directory once per queue slice, not once per body page.
         self.widths.clear();
-        if !out.selecting && (opts.patch && !opts.full_index || opts.names == Names::Raw && !opts.full_raw) {
+        if out.pass != Pass::Search && (opts.patch && !opts.full_index || opts.names == Names::Raw && !opts.full_raw) {
             self.ids.clear();
             for p in pairs {
                 self.ids.extend([p.old.id, p.new.id]);

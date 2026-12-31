@@ -477,12 +477,11 @@ impl Options {
     pub(super) fn content_filter(&self) -> bool {
         self.content_exit || !self.ignored.is_empty() || self.unified.diff.whitespace != Whitespace::Exact
     }
-    // Raw/name records and silent exit checks can require a patch comparison without emitting a patch.
+    // Record selection can require a patch comparison without emitting a patch.
     pub(super) fn conversion_probe(&self) -> bool {
         self.textconv
-            && !self.check
             && self.content_filter()
-            && if self.quiet { self.exit } else { self.names != Names::None }
+            && if self.quiet { self.exit } else { self.check || self.names != Names::None }
     }
     pub(super) fn has_textconv(&self) -> bool {
         self.drivers.as_ref().is_some_and(|d| d.has_textconv)

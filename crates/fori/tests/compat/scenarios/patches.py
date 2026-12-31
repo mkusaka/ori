@@ -6119,6 +6119,62 @@ def converted_stats(r):
             yield step('diff', '-p', form, *flags, 'HEAD^', 'HEAD', '--', 'a.*')
 
 
+def converted_records(r):
+    converted_history(r)
+    for flags in (('--exit-code',), ('-w',), ('-Ihit',), ('--no-textconv', '-w'), ('--no-ext-diff', '--exit-code')):
+        for form in (('--raw', '-p'), ('--patch-with-raw', '-z'), ('--raw', '--stat', '-p')):
+            yield step('diff', *form, *flags, 'HEAD^', 'HEAD', '--', 'a.*', 'b.*')
+
+
+def converted_record_order(r):
+    converted_history(r)
+    r.write('order', b'b.*\n')
+    for flags in (('-Oorder',), ('--skip-to=b.two',), ('--rotate-to=b.two',), ('--diff-filter=D',)):
+        for search in ((), ('-Ghit',), ('-Shit', '--pickaxe-all'), ('-Gabsent',)):
+            yield step('diff', '--raw', '-p', '-w', *flags, *search, 'HEAD^', 'HEAD', '--', 'a.*', 'b.*')
+
+
+def converted_record_moves(r):
+    converted_history(r)
+    for path in ('c.*', 'e.*', 'f.*', 'g.*', 'h.*'):
+        for flags in (('--exit-code',), ('-w', '-R'), ('-Gtwo', '-w'), ('-Stwo', '--exit-code')):
+            yield step('diff', '-M', '--raw', '-p', *flags, 'HEAD^', 'HEAD', '--', path)
+
+
+def converted_check(r):
+    converted_history(r)
+    for flags in ((), ('--exit-code',), ('-w',), ('-Ihit',), ('-Iabsent',), ('--no-textconv', '-w')):
+        for search in ((), ('-Shit',), ('-Ghit', '--pickaxe-all')):
+            yield step('diff', '--check', *flags, *search, 'HEAD^', 'HEAD', '--', 'a.*', 'b.*')
+
+
+def converted_check_views(r):
+    converted_history(r)
+    for program in ('echo same; :', 'echo header; tr a-z A-Z <', 'echo header; cat'):
+        r.setup('config', 'diff.one.textconv', 'echo probe >&2; ' + program)
+        for flags in (('--exit-code',), ('-Ihit',), ('-IHIT',), ('-Ghit', '-w'), ('-GHIT', '-w'),
+                      ('--stat', '-IHIT', '--exit-code'), ('--numstat', '-Ihit', '--exit-code')):
+            yield step('diff', '--check', *flags, 'HEAD^', 'HEAD', '--', 'a.*')
+
+
+def converted_filtered_stats(r):
+    converted_history(r)
+    r.setup('config', 'diff.one.textconv', 'echo probe >&2; tr a-z A-Z <')
+    for form in (('--stat',), ('--numstat',), ('--shortstat',)):
+        for output in (('--raw',), ('-p',), ('--raw', '-p')):
+            for pattern in ('-Ihit', '-IHIT', '-Iabsent'):
+                yield step('diff', '--exit-code', *form, *output, pattern, 'HEAD^', 'HEAD', '--', 'a.*')
+
+
+def converted_record_index(r):
+    converted_history(r)
+    for command in (('diff', '--cached'), ('diff-index', '--cached', '--textconv'), ('diff-tree', '--textconv')):
+        for flags in (('-w',), ('-Ihit',), ('-Ghit', '-w'), ('--no-textconv', '-w')):
+            for form in (('--raw', '-p'), ('--check',)):
+                yield step(*command, *form, *flags, 'HEAD^', *(['HEAD'] if command[0] == 'diff-tree' else []),
+                           '--', 'a.*', 'b.*')
+
+
 def converted_additions(r):
     converted_history(r)
     r.setup('config', 'diff.one.binary', 'true')
@@ -7668,6 +7724,13 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.converted-additions': converted_additions,
          'patches.converted-copies': converted_copies,
          'patches.converted-stats': converted_stats,
+         'patches.converted-records': converted_records,
+         'patches.converted-record-order': converted_record_order,
+         'patches.converted-record-moves': converted_record_moves,
+         'patches.converted-check': converted_check,
+         'patches.converted-check-views': converted_check_views,
+         'patches.converted-filtered-stats': converted_filtered_stats,
+         'patches.converted-record-index': converted_record_index,
          'patches.converted-order': converted_order,
          'patches.converted-probes': converted_probes,
          'patches.converted-plumbing': converted_plumbing,

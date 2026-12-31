@@ -912,6 +912,43 @@ def conversion_selection(repo, client):
         assert repo.state(raw=True) == before
 
 
+def conversion_passes(repo, client):
+    from scenarios.patches import converted_history
+    converted_history(repo)
+    args = ['diff', '--raw', '-p', '--exit-code']
+    tail = ['HEAD^', 'HEAD', '--', 'a.*']
+    count = 'echo call >>calls; n=$(wc -l <calls); '
+    # Show a change in only the record pass or only the patch pass.
+    for first, second in (('cat', 'echo same; :'), ('echo same; :', 'cat')):
+        program = count + f'if test "$n" -le 2; then {first} "$1"; else {second} "$1"; fi; :'
+        repo.setup('config', 'diff.one.textconv', program)
+        for flags in ([], ['--stat'], ['-Ihit']):
+            command = [*args, *flags, *tail]
+            repo.write('calls', b'')
+            expected = repo.call(repo.git, command)
+            assert (repo.cwd / 'calls').read_bytes() == b'call\n' * 4
+            if not flags:
+                assert expected[0] == 1 and expected[1].startswith(b':') == (first == 'cat')
+                assert (b'diff --git ' in expected[1]) == (second == 'cat')
+            repo.write('calls', b'')
+            assert repo.call(client, command) == expected
+            assert (repo.cwd / 'calls').read_bytes() == b'call\n' * 4
+    repo.write('saved', b'peer\n')
+    # Keep the failure counter outside the raw snapshot, including directory timestamps.
+    with tempfile.TemporaryDirectory() as directory:
+        calls = Path(directory) / 'calls'
+        repo.env['CONVERSION_CALLS'] = str(calls)
+        count = 'echo call >>"$CONVERSION_CALLS"; n=$(wc -l <"$CONVERSION_CALLS"); '
+        for fail in range(1, 5):
+            calls.write_bytes(b'')
+            repo.setup('config', 'diff.one.textconv', count + f'test "$n" -ne {fail} || exit 1; cat')
+            before = repo.state(raw=True)
+            assert repo.call(client, [*args, '--output=saved', *tail]) == (
+                128, b'', b'fatal: unable to read files to diff: a.one\n')
+            assert calls.read_bytes() == b'call\n' * fail
+            assert repo.state(raw=True) == before and (repo.cwd / 'saved').read_bytes() == b'peer\n'
+
+
 def check_attributes(repo, client):
     from scenarios.patches import check_history
     parent, tip = check_history(repo)
@@ -1670,6 +1707,7 @@ if __name__ == '__main__':
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         conversion_selection(Repo(Path(directory) / 'conversion-selection', args.upstream, 'sha256-reftable'), client)
+        conversion_passes(Repo(Path(directory) / 'conversion-passes', args.upstream, 'sha256-reftable'), client)
         check_attributes(Repo(Path(directory) / 'check-attributes', args.upstream, 'sha256-reftable'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)
         trailer_peers(Repo(Path(directory) / 'trailers', args.upstream, 'sha1-files'), client)

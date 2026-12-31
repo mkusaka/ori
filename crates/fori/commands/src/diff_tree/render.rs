@@ -11,6 +11,15 @@ use fori_diff::{
 };
 use std::io::Write;
 
+#[derive(Default, PartialEq)]
+pub(super) enum Pass {
+    #[default]
+    All,
+    Search,
+    Records,
+    Patch,
+}
+
 #[derive(Default)]
 pub(super) struct Render {
     pub conflicts: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
@@ -18,7 +27,7 @@ pub(super) struct Render {
     pub clipped: Option<Vec<u8>>,
     pub external_failed: bool,
     pub check_failed: bool,
-    pub(super) selecting: bool,
+    pub(super) pass: Pass,
     pub(super) preselected: bool,
     pub(super) request: super::Request,
     picked: bool,
@@ -235,6 +244,9 @@ impl Render {
         file: File<'_, H>,
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
+        let selecting = self.pass == Pass::Search;
+        let patch = opts.patch && self.pass != Pass::Records;
+        let names = opts.names != Names::None && self.pass != Pass::Patch;
         let mut rewritten;
         // A tree participates in raw output and summaries, but has no file
         // contents to check, convert, count or emit as a patch.
@@ -244,11 +256,12 @@ impl Render {
             }
             self.suppressed = true;
             let path = opts.display_path(file.path);
-            if !opts.content_filter() && !opts.quiet && opts.names != Names::None {
+            if !opts.content_filter() && !opts.quiet && names {
                 let from = file.from.map(|p| opts.display_path(p));
                 File { path, from, ..file }.names(opts, &mut self.raw)?;
             }
-            if let Some(settings) = opts.dirstat
+            if self.pass != Pass::Records
+                && let Some(settings) = opts.dirstat
                 && file.pair.old.id != file.pair.new.id
             {
                 self.directories.tree(settings, path);
@@ -273,7 +286,9 @@ impl Render {
         let raw = (file.old, file.new);
         let mut driver_binary = None;
         let (old, new);
-        let file = if let Some(drivers) = opts.drivers.as_ref().filter(|_| self.selecting || !opts.check) {
+        let file = if let Some(drivers) =
+            opts.drivers.as_ref().filter(|_| selecting || !opts.check || opts.conversion_probe())
+        {
             let mode = if p.old.mode == 0 { p.new.mode } else { p.old.mode };
             let choice = drivers.choose(file.from.unwrap_or(file.path), mode);
             if !opts.explicit_algorithm
@@ -281,15 +296,15 @@ impl Render {
             {
                 (unified.diff.algorithm, unified.diff.minimal) = algorithm;
             }
-            if !self.selecting
-                && opts.patch
+            if !selecting
+                && patch
                 && let Some(changed) =
                     choice.external(opts, &file, &mut self.patch).inspect_err(|_| self.external_failed = true)?
             {
                 return Ok(changed);
             }
-            if !self.selecting
-                && (opts.patch || opts.functions)
+            if !selecting
+                && (patch || opts.functions)
                 && let Some(driver) = choice.hunk_driver(&mut self.text)?
             {
                 unified.driver = driver;
@@ -309,9 +324,9 @@ impl Render {
             }
             // -G and patch generation test the unconverted sides before starting either helper.
             let blocked = !unified.force_text && ((!left && old_binary) || (!right && new_binary));
-            let count = self.selecting && matches!(opts.pickaxe, Some(super::pickaxe::Search::Occurrences { .. }));
-            let display = (opts.patch && !opts.quiet || opts.conversion_probe()) && !choice.external_command();
-            if (self.selecting || display) && (left || right) && (!blocked || count) {
+            let count = selecting && matches!(opts.pickaxe, Some(super::pickaxe::Search::Occurrences { .. }));
+            let display = (patch && !opts.quiet || opts.conversion_probe()) && !choice.external_command();
+            if (selecting || display) && (left || right) && (!blocked || count) {
                 old = choice.convert_blob(
                     file.from.unwrap_or(file.path),
                     file.old,
@@ -339,7 +354,7 @@ impl Render {
             && !self.preselected
         {
             let hit = search.matches(&mut self.text, file.old, file.new, unified.force_text, driver_binary)?;
-            if self.selecting {
+            if selecting {
                 if !hit && !opts.pickaxe_all {
                     self.omitted.insert(p.path.start);
                 }
@@ -362,7 +377,9 @@ impl Render {
         }
         let check = |render: &mut Self| {
             if !opts.quiet {
-                render.check_failed |= super::check::inspect(opts, &file, &mut render.text, &mut render.raw)?;
+                // Conversion can select a file, but whitespace diagnostics use the original postimage.
+                let original = File { old: raw.0, new: raw.1, ..file };
+                render.check_failed |= super::check::inspect(opts, &original, &mut render.text, &mut render.raw)?;
             }
             Ok(true)
         };
@@ -374,7 +391,7 @@ impl Render {
         // labels and statistics use the caller's requested prefix.
         let file = File { path: opts.display_path(file.path), from: file.from.map(|p| opts.display_path(p)), ..file };
         if notification {
-            if opts.patch && !opts.quiet {
+            if patch && !opts.quiet {
                 let start = self.patch.len();
                 self.patch(&file, opts, Stat::Text { added: 0, deleted: 0 })?;
                 if opts.colour.enabled() {
@@ -389,10 +406,10 @@ impl Render {
             return Ok(false);
         }
         if p.status == b'U' && !opts.quiet {
-            if opts.summary() {
+            if opts.summary() && self.pass != Pass::Records {
                 self.stats.record(opts, None, &file, false)?;
             }
-            if opts.patch {
+            if patch {
                 if opts.record_prefix {
                     self.continuations.push(self.patch.len());
                 }
@@ -400,7 +417,7 @@ impl Render {
                 self.patch.extend_from_slice(file.path);
                 self.patch.push(b'\n');
             }
-            if opts.names != Names::None {
+            if names {
                 file.names(opts, &mut self.raw)?;
             }
             return Ok(true);
@@ -413,6 +430,7 @@ impl Render {
         // have classified the file from its size alone.
         let size_only = large && (opts.binary_level.is_none() || opts.stat || opts.shortstat || opts.numstat);
         let binary = !unified.force_text && driver_binary.unwrap_or(size_only);
+        let ignore = |line: &[u8]| opts.ignored.iter().any(|re| re.is_match(line.strip_suffix(b"\n").unwrap_or(line)));
         let stat = if let Some(body) = self.clipped.take() {
             self.hunks = body;
             let mut added = 0;
@@ -433,43 +451,46 @@ impl Render {
         {
             Stat::Binary { old: file.old.len(), new: file.new.len() }
         } else if rewrite {
-            super::rewrite::render(file.old, file.new, opts.patch.then_some(&mut self.hunks), opts.irreversible)?
+            super::rewrite::render(file.old, file.new, patch.then_some(&mut self.hunks), opts.irreversible)?
         } else if opts.functions || !opts.ignored.is_empty() {
-            let ignore =
-                |line: &[u8]| opts.ignored.iter().any(|re| re.is_match(line.strip_suffix(b"\n").unwrap_or(line)));
             self.text.filtered(
                 file.old,
                 file.new,
                 unified,
-                opts.patch.then_some(&mut self.hunks),
+                patch.then_some(&mut self.hunks),
                 opts.functions,
                 if opts.ignored.is_empty() { None } else { Some(&ignore) },
             )?
-        } else if opts.patch
-            && let Some(words) = &opts.words
-        {
+        } else if patch && let Some(words) = &opts.words {
             words.unified(&mut self.text, &file, unified, &mut self.hunks)?
-        } else if opts.patch {
+        } else if patch {
             self.text.unified(file.old, file.new, unified, &mut self.hunks)?
         } else if opts.bodies() {
             self.text.stat(file.old, file.new, unified)?
         } else {
             Stat::Text { added: 0, deleted: 0 }
         };
-        let unchanged = stat == Stat::Text { added: 0, deleted: 0 } && p.status == b'M' && p.old.mode == p.new.mode;
-        let suppressed = unchanged && p.dirty == *b".." && (opts.bodies() || !opts.ignored.is_empty());
+        let unchanged = |counts| {
+            counts == (Stat::Text { added: 0, deleted: 0 })
+                && p.status == b'M'
+                && p.old.mode == p.new.mode
+                && p.dirty == *b".."
+        };
+        let suppressed = unchanged(stat) && (opts.bodies() || !opts.ignored.is_empty());
         self.suppressed |= suppressed;
-        let converted = !std::ptr::eq(raw.0, file.old) || !std::ptr::eq(raw.1, file.new);
-        // A converter can hide every hunk without hiding the unconverted diffstat.
-        let raw_stats = suppressed && converted && opts.line_stats() && !opts.quiet;
-        if !suppressed || !opts.content_filter() {
-            if opts.check {
-                return check(self);
-            }
-            if !opts.quiet && opts.names != Names::None {
-                file.names(opts, &mut self.raw)?;
-            }
+        let show_record = !suppressed || !opts.content_filter();
+        if opts.check {
+            return if show_record { check(self) } else { Ok(false) };
         }
+        if show_record && !opts.quiet && names {
+            file.names(opts, &mut self.raw)?;
+        }
+        if self.pass == Pass::Records {
+            return Ok(!suppressed);
+        }
+        let converted = !std::ptr::eq(raw.0, file.old) || !std::ptr::eq(raw.1, file.new);
+        // Diffstat replaces the record probe's change bit. Only a visible patch can add it back.
+        let raw_stats = converted && (suppressed || !patch) && opts.line_stats() && !opts.quiet;
         if suppressed && !raw_stats {
             return Ok(false);
         }
@@ -486,23 +507,27 @@ impl Render {
                 {
                     // Diffstat counts the original blobs, even with --text or textconv.
                     Stat::Binary { old: raw.0.len(), new: raw.1.len() }
+                } else if converted && !opts.ignored.is_empty() {
+                    self.text.filtered(raw.0, raw.1, unified, None, false, Some(&ignore))?
                 } else if converted {
                     self.text.stat(raw.0, raw.1, unified)?
                 } else {
                     stat
                 };
-                if let Some(settings) = opts.dirstat {
+                if !unchanged(counts)
+                    && let Some(settings) = opts.dirstat
+                {
                     let path = if opts.filesystem && p.new.mode == 0 { b"/dev/null" } else { file.path };
                     self.directories.record(settings, path, counts, raw.0, raw.1, opts.filesystem);
                 }
-                if opts.stat || opts.shortstat || opts.numstat {
+                if (opts.stat || opts.shortstat || opts.numstat) && !unchanged(counts) {
                     self.stats.record(opts, Some(counts), &file, unchanged_blob)?;
                 }
                 if raw_stats {
-                    return Ok(counts != Stat::Text { added: 0, deleted: 0 });
+                    return Ok(!unchanged(counts));
                 }
             }
-            if opts.patch {
+            if patch {
                 let start = self.patch.len();
                 let links = links.filter(|_| opts.submodule != super::options::Submodule::Short);
                 if p.old.mode != 0 && p.new.mode != 0 && p.old.mode & 0o170000 != p.new.mode & 0o170000 {
