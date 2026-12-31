@@ -17,9 +17,10 @@ fn default_on(name: &[u8], args: &[OsString]) -> bool {
     // Git git.c USE_PAGER and builtins that delay their choice until parsing.
     match name {
         b"log" | b"show" | b"shortlog" | b"range-diff" | b"blame" | b"annotate" => true,
-        b"reflog" => {
-            args.first().is_none_or(|a| !matches!(a.as_bytes(), b"expire" | b"delete" | b"drop" | b"write" | b"exists"))
-        }
+        b"reflog" => args.first().is_none_or(|a| {
+            !matches!(a.as_bytes(), b"expire" | b"delete" | b"drop" | b"write" | b"exists")
+                && !crate::help::subcommands::display_flag(a.as_bytes(), args.len() == 1)
+        }),
         b"branch" => {
             !has("--show-current")
                 && (args.is_empty()
@@ -32,6 +33,14 @@ fn default_on(name: &[u8], args: &[OsString]) -> bool {
         b"config" => true,
         _ => false,
     }
+}
+
+#[test]
+fn reflog_displays_do_not_page_by_default() {
+    for flag in ["-h", "--help-all", "--git-completion-helper", "--git-completion-helper-all"] {
+        assert!(!default_on(b"reflog", &[flag.into()]));
+    }
+    assert!(default_on(b"reflog", &["show".into()]));
 }
 
 pub(crate) fn program(config: &Config, selected: Option<&[u8]>) -> Option<OsString> {

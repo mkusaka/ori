@@ -105,6 +105,16 @@ pub(super) fn topic_commands(base: &Path, cwd: &Path, exec: &Path) -> Result<Com
     Ok(names)
 }
 
+pub(crate) fn setup(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<(Config, std::path::PathBuf)> {
+    match Repository::discover_with(cwd, options) {
+        Ok(repo) => Ok((repo.config, repo.layout.config_base(cwd).to_owned())),
+        Err(e) if matches!(e.reason(), Reason::Invalid(msg) if msg == "not a git repository" || msg == "invalid GIT_DIR") => {
+            Ok((Config::standalone(cwd, options.overrides)?, cwd.to_owned()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn run(
     out: &mut dyn Write,
     mut spec: &[u8],
@@ -118,21 +128,12 @@ pub(crate) fn run(
     let mut selectors = spec.split(|&b| b == b',');
     let needs_path = selectors.clone().any(|word| word == b"others");
     let scan_main = needs_path || selectors.clone().any(|word| word == b"main");
-    let mut base = cwd.to_owned();
-    let mut config = Config::default();
     // Git sets up the repository before resolving relative helper directories.
-    if scan_main || selectors.any(|word| matches!(word, b"alias" | b"config")) {
-        config = match Repository::discover_with(cwd, options) {
-            Ok(repo) => {
-                base = repo.layout.config_base(cwd).to_owned();
-                repo.config
-            }
-            Err(e) if matches!(e.reason(), Reason::Invalid(msg) if msg == "not a git repository") => {
-                Config::standalone(cwd, options.overrides)?
-            }
-            Err(e) => return Err(e),
-        };
-    }
+    let (config, base) = if scan_main || selectors.any(|word| matches!(word, b"alias" | b"config")) {
+        setup(cwd, options)?
+    } else {
+        (Config::default(), cwd.to_owned())
+    };
     let mut budget = Budget::new(64 << 20);
     let Commands { main, others } = if scan_main {
         let exec = crate::options::executable_dir(exec_path)?;

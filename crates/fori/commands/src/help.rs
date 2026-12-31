@@ -3,6 +3,7 @@ mod catalog;
 pub(super) mod listing;
 mod man;
 mod options;
+pub(super) mod subcommands;
 mod synopsis;
 mod topic;
 use crate::{Context, ExitStatus, Standalone, output_error};
@@ -132,7 +133,10 @@ pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
         match name {
             b"push" | b"send-pack" => crate::push::write_options(out, name == b"send-pack"),
             b"verify-tag" | b"verify-commit" => write_verify_options(out, name == b"verify-tag"),
-            _ => options::write(out, name),
+            _ => match subcommands::options(name) {
+                Some(options) => writeln!(out, "{options}"),
+                None => options::write(out, name),
+            },
         }
         .map_err(output_error)?;
         return Ok(ExitStatus::Success);

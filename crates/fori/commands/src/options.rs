@@ -323,6 +323,11 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 None => (),
             }
         }
+        // Early display commands must not look for a parent repository under --bare.
+        let display_options = || DiscoverOptions {
+            git_dir: options.git_dir.or_else(|| (bare && env::var_os("GIT_DIR").is_none()).then_some(cwd.as_path())),
+            ..options
+        };
         // Resolve help before an unknown command can run a dashed helper or shell alias.
         if !name.starts_with(b"-") && args.as_slice().first().is_some_and(|arg| arg == "--help") {
             let mut help =
@@ -335,7 +340,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
         match name {
             value if value.starts_with(b"--list-cmds=") => {
                 let spec = value.strip_prefix(b"--list-cmds=").unwrap_or_default();
-                return crate::help::listing::run(out, spec, &cwd, &options, exec_path);
+                return crate::help::listing::run(out, spec, &cwd, &display_options(), exec_path);
             }
             value if value.starts_with(b"--exec-path=") => {
                 exec_path = value.strip_prefix(b"--exec-path=").map(|v| OsStr::from_bytes(v).to_owned());
@@ -536,6 +541,12 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                     || crate::help::reserved_usage(name).is_some()
                     || COMMANDS.iter().any(|(key, _)| *key == name)) =>
             {
+                // A lone help flag makes repository setup gentle, not optional config validation.
+                if crate::help::subcommands::options(name).is_some() {
+                    let (config, base) = crate::help::listing::setup(&cwd, &display_options())?;
+                    let pager = crate::pager::select(&config, name, args.as_slice(), pagination, &base)?;
+                    return crate::pager::run(pager, out, |out| crate::help::usage(out, name));
+                }
                 return crate::help::usage(out, name);
             }
             name => match COMMANDS.iter().find(|(key, _)| *key == name) {
@@ -666,6 +677,9 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             }
             if name == b"help" && exec_path.is_some() {
                 return crate::help::standalone_with(&mut ctx, &args, exec_path.as_deref());
+            }
+            if let Some(result) = crate::help::subcommands::display(ctx.out, name, &args) {
+                return result;
             }
             run(&mut ctx, &args)
         })
@@ -862,6 +876,9 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 b"pack-objects" => crate::pack_objects::run_with_boundary(&mut ctx, &args, true),
                 _ => Err(Error::unsupported("alternate shallow file")),
             };
+        }
+        if let Some(result) = crate::help::subcommands::display(ctx.out, name, &args) {
+            return result;
         }
         driver(&mut ctx, &args).map_err(|error| match error.reason() {
             fori_core::Reason::Invalid(msg) if msg == crate::effects::index::STALE_PLAN => {
