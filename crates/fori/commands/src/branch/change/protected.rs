@@ -31,16 +31,9 @@ impl<H: HashKind> Reset<H> {
         first: Target<H>,
         selector: bool,
     ) -> Result<Self> {
-        let mut chain = vec![name.as_bytes().to_vec()];
-        let resolved = fori_refs::Resolved::follow(name, Some(first), |next| {
-            if selector && !next.as_bytes().starts_with(b"refs/heads/") {
-                return Err(Error::unsupported("branch selector reset outside refs/heads"));
-            }
-            chain.push(next.as_bytes().to_vec());
-            store.read(next)
-        })?;
+        let reset = Self::follow(store, name, first, selector)?;
         let occupied = Protected::read(ctx, store, None)?;
-        for slot in &chain {
+        for slot in &reset.chain {
             if let Some((path, _)) = occupied.get(slot)? {
                 let short = slot.strip_prefix(b"refs/heads/").unwrap_or(slot);
                 return Err(Error::invalid(format!(
@@ -50,7 +43,23 @@ impl<H: HashKind> Reset<H> {
                 )));
             }
         }
+        Ok(reset)
+    }
+
+    pub(super) fn follow(store: &dyn RefStore<H>, name: RefName<'_>, first: Target<H>, selector: bool) -> Result<Self> {
+        let mut chain = vec![name.as_bytes().to_vec()];
+        let resolved = fori_refs::Resolved::follow(name, Some(first), |next| {
+            if selector && !next.as_bytes().starts_with(b"refs/heads/") {
+                return Err(Error::unsupported("branch selector reset outside refs/heads"));
+            }
+            chain.push(next.as_bytes().to_vec());
+            store.read(next)
+        })?;
         Ok(Self { chain, tip: resolved.id })
+    }
+
+    pub(super) fn dangling(&self) -> bool {
+        self.tip.is_none()
     }
 }
 

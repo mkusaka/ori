@@ -1468,14 +1468,22 @@ fn branch_alias_moves_the_log_under_one_reference_lock() -> Test {
     let repo = fixture("sha1", false, "alias-move")?;
     let root = repo.0.join(".git");
     let store = Files::<Sha1>::new(&root, &root);
-    for (old, new) in [("Topic", "topic"), ("caf\u{e9}", "cafe\u{301}")] {
+    for (old, new, direct) in [
+        ("Topic", "topic", false),
+        ("caf\u{e9}", "cafe\u{301}", false),
+        ("Release", "release", true),
+        ("r\u{e9}sum\u{e9}", "re\u{301}sume\u{301}", true),
+    ] {
         repo.git(&["branch", old]);
         let src = format!("refs/heads/{old}");
         let dst = format!("refs/heads/{new}");
         let source = RefName::new(src.as_bytes())?;
         let dest = RefName::new(dst.as_bytes())?;
         let id = store.resolve(source)?.id.ok_or("missing source")?;
-        let expected = store.resolve(dest)?.id.map_or(Expected::Missing, Expected::Id);
+        let expected = store
+            .resolve(dest)?
+            .id
+            .map_or(Expected::Missing, |id| if direct { Expected::Direct(id) } else { Expected::Id(id) });
         let log = fs::read(root.join("logs").join(&src))?;
         let edits = [
             Edit {

@@ -52,6 +52,10 @@ impl Rewrite {
 }
 
 impl PackedGuard {
+    pub(crate) fn after_install(&self, draft: Option<&Rewrite>) -> Option<fs::Metadata> {
+        draft.map(|file| &file.stamp).or(self.original.as_ref()).cloned()
+    }
+
     pub(crate) fn check(&self, draft: Option<&Rewrite>) -> Result<()> {
         if packed_destination(&self.common)? != self.path {
             return Err(Error::invalid("packed reference destination changed"));

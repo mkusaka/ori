@@ -145,8 +145,9 @@ struct Destination {
     log: Option<(ClosedLock, PathBuf, fs::Metadata)>,
     replaced: Option<SavedLog>,
     reference: Option<Reservation>,
-    // Equal tips still need the destination guard while replacing the log.
+    // A same-name copy still needs its guard while replacing the log.
     hold: Option<Reservation>,
+    retire_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
     nested: Option<Nested>,
 }
 
@@ -226,6 +227,9 @@ impl Destination {
         }
         if let Some(saved) = &mut self.saved {
             saved.restore = false;
+        }
+        if let Some(retire) = self.retire_shadow.take() {
+            retire().map_err(Error::after_ref_publication)?;
         }
         Ok(())
     }
@@ -353,6 +357,7 @@ impl Nested {
     }
 }
 struct PackedDelete {
+    shadow: bool,
     guard: PackedGuard,
     replacement: Option<Rewrite>,
     lines: Vec<u8>,
@@ -1193,6 +1198,7 @@ impl<H: HashKind> Files<H> {
         let (source_lock, saved) = if rename
             && !same
             && (dest.expected == source.expected
+                || dest.expected == Expected::Direct(id)
                 || dest.expected == Expected::Missing && !self.path(source.name, false)?.exists())
         {
             // Test the actual lock names, not a guessed case or Unicode normalization.
@@ -1209,8 +1215,8 @@ impl<H: HashKind> Files<H> {
             {
                 match (dest.expected, self.read(dest.name)?) {
                     (Expected::Missing, None) => (),
-                    (Expected::Id(expected), Some(Target::Direct(actual, _))) if expected == actual && actual == id => {
-                    }
+                    (Expected::Id(expected) | Expected::Direct(expected), Some(Target::Direct(actual, _)))
+                        if expected == actual && actual == id => {}
                     _ => return Err(Error::invalid("reference has unexpected old value")),
                 }
                 same = true;
@@ -1275,8 +1281,51 @@ impl<H: HashKind> Files<H> {
             )?;
             destination.log = Some((log, dst, stamp));
         }
+        if let Some(packed) = prepared.packed.as_ref().filter(|p| p.shadow) {
+            let expected = packed
+                .guard
+                .after_install(packed.replacement.as_ref())
+                .ok_or_else(|| Error::invalid("missing packed destination"))?;
+            let (_, stamp) =
+                destination.reference.as_ref().ok_or_else(|| Error::invalid("missing destination lock"))?;
+            let installed = stamp.clone();
+            let path = packed.guard.path.clone();
+            let files = self.clone();
+            let name = dest.name.as_bytes().to_vec();
+            destination.retire_shadow = Some(Box::new(move || files.retire_shadow(name, &installed, &path, &expected)));
+        }
         prepared.destination = Some(Box::new(destination));
         Ok(prepared)
+    }
+
+    // Never remove the old packed destination before the loose rename succeeds:
+    // rollback must still find the old tip. Reacquire in loose-then-packed order
+    // after the deletion hooks, and refuse to clean up a peer's generation.
+    fn retire_shadow(
+        &self,
+        name: Vec<u8>,
+        installed: &fs::Metadata,
+        path: &Path,
+        expected: &fs::Metadata,
+    ) -> Result<()> {
+        let dest = RefName::new(&name)?;
+        let loose = self.path(dest, false)?;
+        check_path(&loose, dest, false)?;
+        let (lock, owner) = self.loose_timeout.take(&loose)?.close_empty_sealed()?;
+        let generation = loose.symlink_metadata().map_err(|e| Error::io("inspect installed branch", &loose, e))?;
+        check_draft(&loose, installed)?;
+        check_draft(path, expected)?;
+        let packed = self.stage_deletes(&[name], &mut None, None)?;
+        if packed.guard.path != path {
+            return Err(Error::invalid("packed reference destination changed"));
+        }
+        check_draft(path, expected)?;
+        check_reservation(&lock, &owner)?;
+        check_generation(&loose, &generation)?;
+        if let Some(file) = packed.replacement {
+            packed.guard.install(file)?;
+        }
+        Ok(())
     }
 
     // Hide the log before the preparing hook, but never before excluding expiry and appends.
@@ -1689,8 +1738,10 @@ impl<H: HashKind> Files<H> {
             // Absence is a namespace condition even for verify and delete. Check
             // it before staging a deletion or writing a destination draft.
             let deferred = raw.is_none() && rejected.is_none();
-            let unchanged =
-                matches!((&raw, edit.change), (Some(Target::Direct(old, _)), Change::Set(new)) if *old == new);
+            // A branch relocation's destination follows the hook rows. Like
+            // Git's files_copy_or_rename_ref, install it even for an equal packed tip.
+            let unchanged = slot < hook_count
+                && matches!((&raw, edit.change), (Some(Target::Direct(old, _)), Change::Set(new)) if *old == new);
             if raw.is_none()
                 || !unchanged && matches!(edit.change, Change::Set(_) | Change::Symbolic(_))
                 || recreate.is_some()
@@ -1924,7 +1975,11 @@ impl<H: HashKind> Files<H> {
             .collect();
         if !deletes.is_empty() {
             let mut payload = tx.hook.as_mut().map(|hook| (&mut **hook as &mut dyn TransactionHook, delete_lines));
-            prepared.packed = Some(Box::new(self.stage_deletes(&deletes, &mut payload)?));
+            let shadow = match tx.edits {
+                [_, dest] if hook_count == 1 && matches!(dest.change, Change::Set(_)) => Some(dest.name),
+                _ => None,
+            };
+            prepared.packed = Some(Box::new(self.stage_deletes(&deletes, &mut payload, shadow)?));
         } else {
             abort_deletes(&mut tx.hook, &delete_lines);
         }
@@ -2134,7 +2189,7 @@ impl<H: HashKind> Files<H> {
     // Caller holds both the loose ref and log locks. Never expose a stale
     // packed stash when removing its last loose value.
     pub(crate) fn remove_last_stash(&self, reference: &Path, log: &Path, guards: [Reservation; 2]) -> Result<()> {
-        let mut packed = self.stage_deletes(&[b"refs/stash".to_vec()], &mut None)?;
+        let mut packed = self.stage_deletes(&[b"refs/stash".to_vec()], &mut None, None)?;
         for (lock, stamp) in &guards {
             check_reservation(lock, stamp)?;
         }
@@ -2157,6 +2212,7 @@ impl<H: HashKind> Files<H> {
         &self,
         deletes: &[Vec<u8>],
         payload: &mut Option<(&mut dyn TransactionHook, Vec<u8>)>,
+        destination: Option<RefName<'_>>,
     ) -> Result<PackedDelete> {
         let (mut hook, lines) = payload.take().unzip();
         let hook = &mut hook;
@@ -2211,6 +2267,7 @@ impl<H: HashKind> Files<H> {
             let _ = notify(hook, Phase::Aborted, &lines);
             None
         };
-        Ok(PackedDelete { guard, replacement, lines })
+        let shadow = destination.is_some_and(|name| packed.get(name).is_some());
+        Ok(PackedDelete { guard, replacement, lines, shadow })
     }
 }

@@ -1,4 +1,8 @@
-use super::{Options, config, expand_name, in_use, protected::Protected, refs, with_advice};
+use super::{
+    Options, config, expand_name, in_use,
+    protected::{Protected, Reset},
+    refs, with_advice,
+};
 use crate::{Context, ExitStatus, worktree::registrations};
 use fori_core::{Error, HashKind, Result};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
@@ -53,12 +57,16 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     let old_short = &old[b"refs/heads/".len()..];
     let new_short = &new[b"refs/heads/".len()..];
     let destination = if old == new { &source } else { &store.read(dest)? };
+    let chain = match destination {
+        Some(first @ Target::Symbolic(_)) if from != to => Some(Reset::follow(store, dest, first.clone(), false)?),
+        _ => None,
+    };
     // Only identical operands bypass Git's existing-destination check, not aliases.
     let expected = match destination {
         None => Expected::Missing,
         // A dangling symref does not occupy a branch name. Replace the link
         // itself, conditional on its exact target, never its missing referent.
-        Some(Target::Symbolic(target)) if from == to || store.resolve(dest)?.id.is_none() => {
+        Some(Target::Symbolic(target)) if from == to || chain.as_ref().is_some_and(Reset::dangling) => {
             Expected::Symbolic(RefName::new(target)?)
         }
         Some(_) if from != to && !opts.force => {
@@ -67,7 +75,10 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
                 String::from_utf8_lossy(new_short)
             )));
         }
-        Some(Target::Direct(id, _)) => Expected::Id(*id),
+        // Same-name moves use the single source check. Otherwise a peer's
+        // symbolic replacement is not the direct slot we agreed to overwrite.
+        Some(Target::Direct(id, _)) if old == new => Expected::Id(*id),
+        Some(Target::Direct(id, _)) => Expected::Direct(*id),
         _ => return Err(Error::unsupported("overwrite symbolic branch")),
     };
     let id = match source {
@@ -86,10 +97,11 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         if moving && used.get(&old)?.is_some() {
             return Err(Error::invalid("cannot rename a branch in use by an operation"));
         }
-        // An unborn HEAD can point at a missing destination after a partial worktree rename.
+        // An existing unborn checkout is allowed, but not one acquired while waiting.
+        let occupant = used.get(&new)?;
         if from != to
-            && matches!(expected, Expected::Id(_))
-            && let Some((path, _)) = used.get(&new)?
+            && matches!(expected, Expected::Id(_) | Expected::Direct(_))
+            && let Some((path, _)) = &occupant
         {
             return Err(Error::invalid(format!(
                 "cannot force update the branch '{}' used by worktree at '{}'",
@@ -97,16 +109,29 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
                 path.display()
             )));
         }
-        Ok(())
+        Ok(occupant)
     };
-    check_usage()?;
-    let mut heads = Vec::new();
-    if opts.rename {
-        for wt in registrations(ctx)? {
-            if matches!(store.read(RefName::new(&wt.head)?)?,Some(Target::Symbolic(s)) if s==old) {
-                heads.push((refs::worktree_store::<H>(ctx, &wt.dir)?, wt.root.clone()));
+    let occupant = check_usage()?;
+    let checkouts = || {
+        let mut sources = Vec::new();
+        let mut destinations = Vec::new();
+        if opts.rename || chain.is_some() {
+            for wt in registrations(ctx)? {
+                let Some(Target::Symbolic(branch)) = store.read(RefName::new(&wt.head)?)? else { continue };
+                if opts.rename && branch == old {
+                    sources.push((wt.dir, wt.root));
+                } else if chain.is_some() && branch == new {
+                    // A resolved HEAD alone would identify the missing referent, not this link.
+                    destinations.push((wt.dir, wt.root));
+                }
             }
         }
+        Ok::<_, Error>((sources, destinations))
+    };
+    let paths = checkouts()?;
+    let mut heads = Vec::new();
+    for (dir, root) in &paths.0 {
+        heads.push((refs::worktree_store::<H>(ctx, dir)?, root));
     }
     if id.is_none() && heads.is_empty() {
         return Err(Error::invalid(format!("no branch named '{}'", String::from_utf8_lossy(from))));
@@ -134,14 +159,15 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         let target = Edit { name: dest, expected, change: Change::Set(id), follow: Follow::NoDeref, message: &message };
         let check = || {
             check_selection()?;
-            check_usage()?;
-            if opts.rename {
-                for wt in registrations(ctx)? {
-                    if !heads.iter().any(|(_, root)| *root == wt.root)
-                        && matches!(store.read(RefName::new(&wt.head)?)?, Some(Target::Symbolic(s)) if s == old)
-                    {
-                        return Err(Error::invalid("branch checked out during rename"));
-                    }
+            if check_usage()? != occupant || checkouts()? != paths {
+                return Err(Error::invalid("checkout changed during branch relocation"));
+            }
+            if let Some(before) = &chain {
+                // The destination lock protects only the first hop, not its referents.
+                let changed = || Error::invalid("symbolic destination changed during branch relocation");
+                let first = store.read(dest)?.ok_or_else(changed)?;
+                if Reset::follow(store, dest, first, false)? != *before {
+                    return Err(changed());
                 }
             }
             Ok(())

@@ -2291,6 +2291,30 @@ def invalid_tags(r):
     yield step('show-ref')
 
 
+def relocate_destinations(r):
+    seed(r)
+    r.setup('branch', 'source')
+    r.setup('config', 'branch.source.description', 'keep')
+    r.setup('branch', 'same')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'different')
+    r.setup('pack-refs', '--all')
+    for target in ('same', 'different'):
+        yield step('branch', '-C', 'source', target)
+        yield step('reflog', 'show', '--format=%H:%gs', target)
+    r.setup('symbolic-ref', 'refs/heads/mid', 'refs/heads/unborn')
+    for mode, target in [('-c', 'copied'), ('-m', 'moved')]:
+        r.setup('symbolic-ref', 'refs/heads/' + target, 'refs/heads/mid')
+        yield step('branch', mode, 'source', target)
+        yield step('symbolic-ref', '--no-recurse', '-q', 'refs/heads/' + target)
+        yield step('symbolic-ref', '--no-recurse', 'refs/heads/mid')
+        yield step('reflog', 'show', '--format=%H:%gs', target)
+    r.setup('symbolic-ref', '-d', 'refs/heads/mid')
+    yield step('branch', '-M', 'moved', 'same')
+    yield step('show-ref', '--branches')
+    yield step('config', '--get-regexp', '^branch[.]')
+
+
 def relocate(r):
     seed(r)
     r.setup('config', 'branch.main.description', 'preserve me')
@@ -5209,6 +5233,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.tag-modes': tag_modes, 'names.tag-display-switches': tag_display_switches,
          'names.tag-option-errors': tag_option_errors,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
+         'names.relocate-destinations': relocate_destinations,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
          'names.mixed-verification': mixed_verification, 'names.verification-options': verification_options,
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,

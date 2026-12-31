@@ -2510,10 +2510,10 @@ def relocation_failure(base, trace, case):
         r.git('branch old')
     r.git(f'config branch.{source}.description original')
     option = '-m'
-    if case in ('force', 'copy', 'equal'):
+    if case in ('force', 'copy', 'equal', 'force-packed', 'copy-packed'):
         r.git('branch new ' + (r.b if case == 'equal' else r.a))
-        option = '-C' if case == 'copy' else '-M'
-    if case == 'packed':
+        option = '-C' if case.startswith('copy') else '-M'
+    if case.endswith('packed'):
         r.git('pack-refs --all')
     command = f'branch {option} {source} {dest}'
     logs = r.dot / 'logs/refs'
@@ -2523,7 +2523,7 @@ def relocation_failure(base, trace, case):
                 (r.dot / 'config').read_bytes(), {p: p.read_bytes() for p in logs.rglob('*') if p.is_file()})
 
     before = state()
-    for i, prefix in enumerate(('logs/', '') if case != 'equal' else ('logs/',)):
+    for i, prefix in enumerate(('logs/', '')):
         events, hit = base / f'events{i}', base / f'hit{i}'
         events.touch()
         path = r.dot / f'{prefix}refs/heads/{dest}'
@@ -2536,7 +2536,47 @@ def relocation_failure(base, trace, case):
     r.run(command, exe=FORI).check_returncode()
     check(r.oid(dest) == r.b and r.git(f'config branch.{dest}.description') == b'original', case)
     check((logs / 'heads' / dest).read_bytes().startswith(before[3][logs / 'heads' / source]), case)
+    if case in ('force-packed', 'copy-packed'):
+        check((b' refs/heads/new\n' in (r.dot / 'packed-refs').read_bytes()) == (option == '-C'), case)
     r.git('fsck --full --strict')
+
+
+def relocation_shadow(base, trace, algorithm):
+    for case in ('loose', 'packed', 'cleanup'):
+        r = Repo(base / case, FORI, trace, False, algorithm=algorithm)
+        if FORI == r.upstream:
+            return
+        r.git('branch target HEAD~')
+        r.git('pack-refs --all')
+        packed = r.dot / 'packed-refs'
+        if case == 'cleanup':
+            r.git('config branch.main.description keep')
+            events, hit = r.base / 'events', r.base / 'injected'
+            events.touch()
+            with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='rename', OV_IO_LEAF=str(packed),
+                            OV_IO_NTH='2', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+                p = r.run('branch -M main target', exe=FORI)
+            check(hit.is_dir() and p.returncode == 128 and os.fsencode(packed) in p.stderr, p)
+            check(r.git('symbolic-ref HEAD') == b'refs/heads/target' and r.oid() == r.b, case)
+            check(r.git('config branch.target.description') == b'keep', case)
+            check(r.run('show-ref --exists refs/heads/main').returncode == 2, case)
+            check(b' refs/heads/target\n' in packed.read_bytes(), case)
+        else:
+            r.git('branch source')
+            peer = 'update-ref refs/heads/target HEAD~' if case == 'loose' else 'pack-refs --all --no-prune'
+            original = []
+
+            def state():
+                return (r.oid('target'), packed.stat().st_ino, packed.read_bytes(),
+                        (r.dot / 'logs/refs/heads/target').read_bytes())
+
+            gate = 'after-rename ' + str(r.dot / 'refs/heads/target')
+            status = r.overlap('branch -M source target', gate, peer,
+                               pause_candidate=True, success=(False, True), receipt=lambda: original.append(state()))
+            check(status == (128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+            check(original == [state()] and r.oid('target') == (r.a if case == 'loose' else r.b), case)
+        check(not list(r.dot.rglob('*.lock')) and not (r.dot / 'packed-refs.new').exists(), case)
+        r.git('fsck --full --strict')
 
 
 def relocation_peer(base, trace, target):
@@ -3377,6 +3417,60 @@ def head_branch_races(base, trace, table, algorithm):
     r.git('fsck --full --strict')
 
 
+def relocation_destination(base, trace, table, algorithm):
+    # Native pre-publication guards. The upstream client performs the peer edit.
+    for case, mode, peer in (
+        ('move', '-M', 'symbolic-ref refs/heads/target refs/heads/main'),
+        ('copy', '-C', 'symbolic-ref refs/heads/target refs/heads/main'),
+        ('packed', '-M', 'symbolic-ref refs/heads/target refs/heads/main'),
+        ('filled', '-m', 'branch filled'),
+        ('redirect', '-c', 'symbolic-ref refs/heads/mid refs/heads/elsewhere'),
+        ('alias', '-C', 'symbolic-ref HEAD refs/heads/target'),
+        ('orphan', '-m', 'checkout -q --orphan target'),
+        ('orphan-copy', '-c', 'checkout -q --orphan target'),
+        ('depart', '-m', 'checkout -q main'),
+    ):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        if FORI == r.upstream:
+            return
+        r.git('branch source HEAD~')
+        r.git('config branch.source.description preserved')
+        if case in ('move', 'copy', 'packed'):
+            r.git('branch target')
+            if case == 'packed':
+                r.git('pack-refs --all')
+        elif case in ('filled', 'redirect', 'alias'):
+            r.git('symbolic-ref refs/heads/target refs/heads/mid')
+            r.git('symbolic-ref refs/heads/mid refs/heads/filled')
+        elif case == 'depart':
+            r.git('checkout -q source')
+        # The files writer hides the source log during a rename. Compare it
+        # across the whole attempt, not against the intermediate state.
+        log = r.git('reflog show --format=%H:%gs refs/heads/source')
+        observed = []
+
+        def state():
+            links = [r.run('symbolic-ref --no-recurse -q ' + name).stdout
+                     for name in ('HEAD', 'refs/heads/target', 'refs/heads/mid')]
+            return (r.git('show-ref'), links, (r.dot / 'config').read_bytes())
+
+        locked = 'source' if case == 'depart' else 'target'
+        gate = 'create ' + ('tables.list.lock' if table else f'refs/heads/{locked}.lock')
+        status = r.overlap(f'branch {mode} source target', gate, peer, pause_candidate=True,
+                           success=(False, True), expected_stdout=b'', receipt=lambda: observed.append(state()))
+        check(status == (128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+        check(observed == [state()] and r.oid('source') == r.a, case)
+        check(log == r.git('reflog show --format=%H:%gs refs/heads/source'), case)
+        check(not list(r.dot.rglob('*.lock')) and not (r.dot / 'logs/refs/.tmp-renamed-log').exists(), case)
+        # After verifying the peer image, give the deliberately dangling chain
+        # a tip so strict fsck can validate the original links as well.
+        if case in ('redirect', 'alias'):
+            tail = 'elsewhere' if case == 'redirect' else 'filled'
+            r.git(f'update-ref refs/heads/{tail} refs/heads/main')
+            check(r.oid('target') == r.b, case)
+        r.git('fsck --full --strict')
+
+
 def relocation_selection(base, trace, table, algorithm):
     for case, command, peer in (
         ('previous', 'branch -m @{-1} moved', 'checkout -q other'),
@@ -3628,7 +3722,8 @@ if __name__ == '__main__':
             for writer in ('push', 'history', 'commit-amend', 'commit-staged'):
                 append_retry(root / 'append' / algo / writer, injection, algo, writer)
             packed_deletion(root / 'delete' / algo, injection, algo)
-        for case in ('rename', 'force', 'packed', 'copy', 'same', 'equal', 'checked'):
+            relocation_shadow(root / 'shadow' / algo, injection, algo)
+        for case in ('rename', 'force', 'packed', 'copy', 'same', 'equal', 'checked', 'force-packed', 'copy-packed'):
             relocation_failure(root / 'relocate' / case, injection, case)
         for target in ('source', 'backup', 'destination', 'equal', 'lock'):
             relocation_peer(root / 'relocate-peer' / target, injection, target)
@@ -3714,6 +3809,7 @@ if __name__ == '__main__':
                 current_reservations(root / f'reserve-{algo}-{tables}', tables, algo)
                 inheritance_races(root / f'inherit-{algo}-{tables}', trace, tables, algo)
                 literal_upstream_races(root / f'literal-{algo}-{tables}', trace, tables, algo)
+                relocation_destination(root / f'destination-{algo}-{tables}', trace, tables, algo)
                 relocation_selection(root / f'relocate-{algo}-{tables}', trace, tables, algo)
                 head_branch_races(root / f'head-{algo}-{tables}', trace, tables, algo)
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
