@@ -158,6 +158,9 @@ def run(base, kind):
     for case, value, age, action in (
         ('default', None, 92 * DAY, GC),  # June 15 to September 15
         ('day', '1.day.ago', DAY, GC),
+        ('timed-month', 'one month two days 15:08:20', 32 * DAY + 60, GC),
+        ('timed-year', '3:08:20pm one year one month', 395 * DAY + 60, [*TASK, '--task=gc']),
+        ('timed-hour', '16:08:20 last month one hour', 30 * DAY + 60, [*PRUNE, '--auto']),
         ('pair-month', 'one month two days', 32 * DAY, GC),
         ('pair-year', 'one.year.one.month.ago', 395 * DAY, [*TASK, '--task=gc']),
         ('pair-day', '1 day 2 months ago', 62 * DAY, [*PRUNE, '--auto']),
@@ -182,6 +185,9 @@ def run(base, kind):
     ):
         pair(registrations, case, value, age, action)
     for case, value, age in (('default', None, DAY), ('word', 'yesterday', DAY), ('date', '2025-06-15', DAY),
+                             ('timed-hour', '4:08:20 PM one hour one month', 30 * DAY + 60),
+                             ('timed-year', '1.year.1.month.ago.15:08:20', 395 * DAY + 60),
+                             ('timed-day', 'one day two months 3:08:20 PM', 62 * DAY + 60),
                              ('pair-hour', '1 month 24 hours', 31 * DAY),
                              ('pair-year', 'last year one month', 395 * DAY),
                              ('pair-day', 'one.day.two.months.ago', 62 * DAY),

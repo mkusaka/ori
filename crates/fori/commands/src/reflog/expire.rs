@@ -439,7 +439,7 @@ mod tests {
             "1 month 2 days 3 hours",
             "1 year 2 months ago ago",
             "1 month 1 Sunday",
-            "one month 24 hours midnight",
+            "one month 24 hours midnight noon",
         ] {
             assert!(prune::relative_cutoff(raw.as_bytes(), || panic!("sampled: {raw}"), None).is_err());
         }
@@ -470,7 +470,7 @@ mod tests {
             "20250615 seconds 1 day 12:00",
             "1 day 0002 hours noon",
             "1 day ago 1 hour noon",
-            "1 day 2 months noon",
+            "1 day 2 months noon ago",
             "1 day 2 hours 1pm 2pm",
             "1 day 2 hours 12:00 UTC",
             "15:08:20 1 day 2 hours 03 minutes",
@@ -493,15 +493,56 @@ mod tests {
             "3pm 0 years",
             "noon 0002 months",
             "3 PM 100000 months",
-            "12:00 last month 1 hour",
+            "12:00 last month 1 hour 1pm",
             "tea last year ago ago",
             "noon one Monday 2pm",
             "midnight yesterday noon",
-            "3 PM 1 year 1 month",
+            "3 PM 1 year 1 month 1 day",
         ] {
             let now = || panic!("sampled clock before rejecting {raw}");
             assert!(crate::prune::collection_cutoff_at(raw.as_bytes(), now).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn clocked_calendar_pairs_validate_before_sampling() -> Result<()> {
+        use crate::prune;
+        for raw in [
+            "one month 24 hours midnight",
+            "1 month 2 weeks 3pm",
+            "1 day 2 months noon",
+            "12:00 last month 1 hour",
+            "3 PM 1 year 1 month",
+            "3pm 1 year 1 day",
+            "one.year.one.month.ago.3:08:20 PM",
+        ] {
+            let raw = raw.as_bytes();
+            let now = 1750000100;
+            let cutoff = prune::relative_cutoff(raw, || Ok(now), None)?.unwrap();
+            assert!(cutoff < now);
+            assert_eq!(date(raw, now, None)?, cutoff);
+            assert!(prune::relative_cutoff(raw, || Ok(86400), None).is_err());
+            assert!(prune::expiry(raw).is_err());
+            assert!(prune::cutoff(raw).is_err());
+        }
+        for raw in [
+            "1 month 1 day 24:00",
+            "1 month 1 day ago noon ago",
+            "1 month 1 hour 00:00:00.5",
+            "1 month 1 hour 3pm UTC",
+            "1 day 1 month 12:00 noon",
+            "1 year 1 month 1 day 12:00",
+            "1 year 0001 month 3pm",
+            "100000 seconds 1 year noon",
+            "noon 0002 months 1 day",
+            "3 PM 1 day 0 months",
+            "12:00 1 month 1 day ago midnight",
+            "tea 1 year 120000 seconds",
+        ] {
+            let now = || panic!("sampled clock before rejecting {raw}");
+            assert!(prune::collection_cutoff_at(raw.as_bytes(), now).is_err(), "{raw}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -528,7 +569,7 @@ mod tests {
             "last Sunday 12:00:00.5",
             "one.month.ago.noon.ago",
             "last year 3 pm UTC",
-            "1 month 2 weeks 3pm",
+            "1 month 2 weeks 3pm noon",
             "0002 Mondays noon",
             "20250615.months.12:00",
             "0 years midnight",

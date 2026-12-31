@@ -130,14 +130,26 @@ def calendar_sequence(base, seed, table, names, initial):
     # The first deletion moves the tip. Resolve the second selector on that shortened log.
     messages = seed.git('reflog show --format=%gs main').splitlines()
     check(len(messages) == 3, 'missing calendar sequence rows')
-    for delta, removed in ((0, 1), (1, 2)):
+    for case, zone, age, selector, removed in (
+        ('equal', 'UTC', 62 * 86400, '1 day 2 months ago', 1),
+        ('after', 'UTC', 62 * 86400 + 1, '1 day 2 months ago', 2),
+        # The original entries are at 11:06:40 summer time. A final month still uses winter time.
+        ('elapsed-equal', 'America/New_York', 183 * 86400, '6 months 5 hours 11:06:40', 1),
+        ('elapsed-after', 'America/New_York', 183 * 86400, '6 months 5 hours 11:06:41', 2),
+        ('month-equal', 'America/New_York', 183 * 86400, '5 hours 6 months 10:06:40', 1),
+        ('month-after', 'America/New_York', 183 * 86400, '5 hours 6 months 10:06:41', 2),
+        ('leading-equal', 'America/New_York', 183 * 86400, '3:06:40 PM 6 months 5 hours', 1),
+        ('leading-after', 'America/New_York', 183 * 86400, '3:06:41 PM 6 months 5 hours', 2),
+    ):
         states = []
         for i, tool in enumerate((GIT, FORI)):
-            r = Repo(base / f'{delta}-{i}', tool, {}, table, seed=seed)
-            r.env['GIT_TEST_DATE_NOW'] = str(1750000000 + 62 * 86400 + delta)
-            cmd = ['reflog', 'delete', '--rewrite', '--updateref', 'main@{0}', 'main@{1 day 2 months ago}']
+            r = Repo(base / f'{case}-{i}', tool, {}, table, seed=seed)
+            r.env.update(TZ=zone, GIT_TEST_DATE_NOW=str(1750000000 + age))
+            cutoff = 1750000000 + removed - 1
+            check(r.git(['rev-parse', '--since=' + selector]) == f'--max-age={cutoff}'.encode(), case)
+            cmd = ['reflog', 'delete', '--rewrite', '--updateref', 'main@{0}', 'main@{' + selector + '}']
             p = r.run(cmd, exe=tool)
-            check(not p.returncode and not p.stdout and not p.stderr, (tool.name, delta, p.returncode))
+            check(not p.returncode and not p.stdout and not p.stderr, (tool.name, case, p.returncode))
             check(r.git('reflog show --format=%gs main').splitlines() == messages[removed:], 'wrong calendar rows')
             check(r.oid('main') == seed.oid(f'main~{removed}'), 'wrong calendar tip')
             check(not list(r.dot.rglob('*.lock')), 'left calendar lock')
@@ -147,7 +159,7 @@ def calendar_sequence(base, seed, table, names, initial):
             r.git('fsck --full --strict')
             states.append((state, raw(r, table)))
         check(states[0] == states[1], 'different calendar sequence receipts')
-        print('PASS calendar sequence removed', removed, flush=True)
+        print('PASS calendar sequence removed', removed, case, flush=True)
 
 
 def refusals(base, seed, table, names, initial):
@@ -169,6 +181,10 @@ def refusals(base, seed, table, names, initial):
         'main@{1 day 0002 months ago}',
         'main@{1 month 0 days}',
         'main@{1 month 99999 weeks}',
+        'main@{1 month 1 day 24:00}',
+        'main@{1 day 0001 month noon}',
+        'main@{noon 1 day 2 months 3pm}',
+        'main@{3 PM 1 month 0 hours}',
         'main@{1 year 1 month 1 day}',
         'main@{20200101 seconds 120000 seconds ago}',
         'main@{2020 seconds 01 hours 02 minutes 120000 seconds ago}',

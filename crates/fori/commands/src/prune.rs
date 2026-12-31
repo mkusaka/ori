@@ -703,35 +703,50 @@ pub(super) fn relative_cutoff(
         Some((time, recent, duration)) => (Some(time), recent, duration),
         None => (None, false, raw),
     };
-    let mut words = age_words(raw);
+    let (duration, time) = age_clock(raw).unzip();
+    if leading.is_some() && time.is_some() {
+        return Err(Error::unsupported("multiple expiry clocks"));
+    }
+    let duration = duration.unwrap_or(raw);
+    let after_elapsed = |anchor| match time {
+        Some(time) => calendar_cutoff(anchor, Calendar::Clock { time, recent: false }).map(Some),
+        None => Ok(Some(anchor)),
+    };
+    let mut words = age_words(duration);
     let amount = words.next().unwrap_or_default();
     let unit = words.next().unwrap_or_default();
     let months = months_per_unit(unit);
-    if leading.is_none()
-        && let (Some(second), Some(other)) = (words.next(), words.next())
+    if let (Some(second), Some(other)) = (words.next(), words.next())
         && (months_per_unit(other).is_some() || (months.is_some() && scale(other).is_some()))
     {
         let invalid = || Error::unsupported("compound calendar expiry");
         if words.next().is_some_and(|word| !word.eq_ignore_ascii_case(b"ago")) || words.next().is_some() {
             return Err(invalid());
         }
-        let step = |word: &[u8], unit: &[u8]| {
+        let step = |word: &[u8], unit: &[u8], time| {
             let n = age_quantity(word)?;
             // Compact clocks and dates can take precedence over the units.
             if n == 0 || word.len() > 5 {
                 return Err(invalid());
             }
             match months_per_unit(unit) {
-                Some(months) => Ok(Calendar::Months { count: n * months, time: None }),
+                Some(months) => Ok(Calendar::Months { count: n * months, time }),
                 None => Ok(Calendar::Elapsed(n * scale(unit).ok_or_else(invalid)?)),
             }
         };
-        let first = step(amount, unit)?;
-        let second = step(second, other)?;
-        // Git normalizes the first date before applying the next quantity.
-        // March 31 minus one month twice is not March 31 minus two months.
-        let anchor = calendar_cutoff(now()?, first)?;
-        return calendar_cutoff(anchor, second).map(Some);
+        let first = step(amount, unit, None)?;
+        let second = step(second, other, time)?;
+        // Only a calendar step normalizes a leading noon or tea before subtraction.
+        let start = match leading {
+            Some(time) => calendar_cutoff(now()?, Calendar::Clock { time, recent: recent && months.is_some() })?,
+            None => now()?,
+        };
+        // A final month carries the clock through normalization. A duration
+        // resolves to an instant first, so its trailing clock uses the new offset.
+        let anchor = calendar_cutoff(start, first)?;
+        let elapsed = matches!(second, Calendar::Elapsed(_));
+        let end = calendar_cutoff(anchor, second)?;
+        return if elapsed { after_elapsed(end) } else { Ok(Some(end)) };
     }
     if raw.eq_ignore_ascii_case(b"yesterday") || scale(unit).is_some() {
         if let Some(time) = leading {
@@ -739,37 +754,26 @@ pub(super) fn relative_cutoff(
             let anchor = calendar_cutoff(now()?, Calendar::Clock { time, recent: false })?;
             return anchor.checked_sub(age).map(Some).ok_or_else(|| Error::unsupported("relative expiry date"));
         }
-        let (duration, time) = age_clock(raw).unzip();
-        let age = fixed_age(duration.unwrap_or(raw), option, time.is_some())?;
+        let age = fixed_age(duration, option, time.is_some())?;
         let anchor = now()?.checked_sub(age).ok_or_else(|| Error::unsupported("relative expiry date"))?;
-        return match time {
-            Some(time) => calendar_cutoff(anchor, Calendar::Clock { time, recent: false }).map(Some),
-            None => Ok(Some(anchor)),
-        };
+        return after_elapsed(anchor);
     }
     let day = weekday(unit);
     if months.is_none() && day.is_none() {
         return if leading.is_some() { Err(Error::unsupported("relative expiry date")) } else { Ok(None) };
     }
     let count = age_quantity(amount)?;
-    let (duration, time) = age_clock(raw).unzip();
-    if leading.is_some() && time.is_some() {
-        return Err(Error::unsupported("multiple expiry clocks"));
-    }
     if (leading.is_some() || time.is_some()) && (count == 0 || amount.len() > 5) {
         return Err(Error::unsupported("calendar age with clock"));
     }
-    let mut tail = age_words(duration.unwrap_or(raw)).skip(2);
+    let mut tail = age_words(duration).skip(2);
     if tail.next().is_some_and(|word| !word.eq_ignore_ascii_case(b"ago")) || tail.next().is_some() {
         return Err(Error::unsupported("compound calendar expiry"));
     }
     if let Some(day) = day {
         // Weekdays, unlike months, resolve to an instant before Git sets the clock.
         let anchor = calendar_cutoff(now()?, Calendar::Weekday { day, count, leading })?;
-        return match time {
-            Some(time) => calendar_cutoff(anchor, Calendar::Clock { time, recent: false }).map(Some),
-            None => Ok(Some(anchor)),
-        };
+        return after_elapsed(anchor);
     }
     // Git normalizes the clock before month arithmetic. Unlike an elapsed
     // subtraction, this uses the previous noon or tea if it is still ahead.
