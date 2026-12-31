@@ -1,4 +1,4 @@
-"""Compare maintenance option handling before registration or task admission."""
+"""Compare maintenance and reflog option handling before publication."""
 import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -84,9 +84,64 @@ def compare(base, kind, native):
             check(p.returncode == 129 and not p.stdout, (command, 'failed stderr', p.returncode))
         check(inventory(repos[1].dot) == images[1], 'changed state after failed diagnostic')
         print('PASS maintenance usage closed stderr 5', flush=True)
+    for action, operand in [('expire', 'main'), ('delete', 'main@{0}'), ('drop', 'main')]:
+        cmd = ['reflog', action]
+        help_text, _ = pair([*cmd, '-h'], 0)
+        check(help_text.startswith(f'usage: git reflog {action} '.encode()) and help_text.endswith(b'\n\n'),
+              (action, 'incomplete help'))
+        for args in (['--help'], ['--help-all'], [operand, '-h'], ['-h', '--unknown']):
+            check(pair([*cmd, *args], 0)[0] == help_text, (action, args))
+        for option in ('--quiet', '--unknown=value', '-v', '-x'):
+            check(pair([*cmd, operand, option, '-h'], 129)[1].endswith(help_text), (action, option))
+        for args in (['--', '-h'], ['--end-of-options', '--help'], ['-']):
+            pair([*cmd, *args], 255)
+        print('PASS reflog usage', action, '12 pairs', flush=True)
+
+    for command in (
+        'expire --expire=now --all -h', 'expire --expire now HEAD --help-all',
+        'expire --expire-unreachable never --rewrite --updateref -nh',
+        'delete --rewrite --updateref HEAD@{0} --help', 'delete -nnh',
+        'drop --all -h', 'drop --single-worktree --all --help',
+    ):
+        pair(['reflog', *command.split()], 0)
+    for command in (
+        'expire --expire', 'expire --expire-unreachable', 'expire --dry-run=true',
+        'expire --no-stale-fix=1', 'expire --no-single-worktree=yes', 'expire --expire-bad=now',
+        'expire --no-expire', 'expire -nq', 'delete --rewrite=1', 'delete --no-updateref=no',
+        'delete --verbose=yes', 'delete --expire=now', 'delete --all', 'delete -nq',
+        'drop --all=true', 'drop --no-all=1', 'drop --single-worktree=1', 'drop --dry-run',
+        'drop --rewrite', 'drop -n', 'drop --all --end-of-options HEAD',
+    ):
+        pair(['reflog', *command.split()], 129)
+    print('PASS reflog option order and diagnostics 28 pairs', flush=True)
+    if native:
+        for command in ('expire --expire -h', 'expire --expire-unreachable --help'):
+            p = repos[1].run('reflog ' + command, exe=FORI)
+            check(p.returncode == 128 and not p.stdout and p.stderr, (command, 'help consumed as value'))
+        for command in ('expire --all --unknown', 'delete HEAD@{0} --bad', 'drop main -v', 'expire --verbose=1'):
+            p = unwritable(repos[1], 'reflog ' + command)
+            check(p.returncode == 129 and not p.stdout, (command, 'failed stderr', p.returncode))
+        check(inventory(repos[1].dot) == images[1], 'changed reflogs after failed diagnostic')
+        print('PASS reflog consumed values 2 and closed stderr 4', flush=True)
     for r in repos:
         verify(r, names, initial)
         r.git('fsck --full --strict')
+
+    # After the terminator, real operands must still select the intended log.
+    for i, command in enumerate(('delete --end-of-options main@{0}', 'drop --end-of-options main',
+                                 'expire --expire=now --end-of-options main')):
+        results = []
+        for j, tool in enumerate((GIT, FORI)):
+            r = Repo(base / f'edit-{i}-{j}', tool, {}, table, seed=seed)
+            p = r.run('reflog ' + command, exe=tool)
+            check(not p.returncode and not p.stdout and not p.stderr, (command, p))
+            rows = receipts(r, GIT, names)
+            check(rows != initial, (command, 'no edit'))
+            verify(r, names, rows)
+            r.git('fsck --full --strict')
+            results.append(rows)
+        check(results[0] == results[1], (command, 'different log selection'))
+    print('PASS reflog literal edits 3 pairs', flush=True)
 
 
 if __name__ == '__main__':

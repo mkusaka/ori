@@ -1,5 +1,6 @@
 pub(super) mod expire;
 mod stale;
+mod usage;
 use crate::{Context, ExitStatus, effects::refs, log::show_reflog as show, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{LogCut, RefName, RefStore, Reflog};
@@ -17,10 +18,6 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
     match args {
         [cmd, flag] if cmd == "show" && flag == "-h" => {
             ctx.line(b"usage: git reflog [show] [<log-options>] [<ref>]\n")?;
-            Ok(ExitStatus::Success)
-        }
-        [cmd, flag] if cmd == "expire" && flag == "-h" => {
-            ctx.line(b"usage: git reflog expire [--expire=<time>] [--expire-unreachable=<time>]\n                         [--rewrite] [--updateref] [--stale-fix]\n                         [--dry-run | -n] [--verbose] [--all [--single-worktree] | <refs>...]\n")?;
             Ok(ExitStatus::Success)
         }
         [cmd, tail @ ..] if cmd == "list" => {
@@ -373,45 +370,50 @@ fn prune<H: HashKind>(
     let mut stale_fix = false;
     let mut single = false;
     let mut names = Vec::new();
-    let mut args = args.iter().map(|arg| arg.as_bytes());
-    while let Some(arg) = args.next() {
-        match arg {
-            b"--" => {
-                names.extend(args);
-                break;
+    use crate::options::{Argument, Flags};
+    let mut args = Flags::with_dash_operand(args);
+    while let Some(arg) = args.next_with_end_of_options() {
+        let flag = match arg {
+            Argument::Operand(value) => {
+                names.push(value.as_bytes());
+                continue;
             }
-            b"--all" if !delete => all = true,
-            b"--single-worktree" if !delete => single = true,
-            b"--no-all" if !delete => all = false,
-            b"--no-single-worktree" if !delete => single = false,
-            opt if drop_log && opt.starts_with(b"-") => return Ok(ExitStatus::Usage),
-            b"--rewrite" => rewrite = true,
-            b"--no-rewrite" => rewrite = false,
-            b"--updateref" => update = true,
-            b"--no-updateref" => update = false,
-            b"--dry-run" | b"-n" => dry_run = true,
-            b"--no-dry-run" => dry_run = false,
-            b"--verbose" => verbose = true,
-            b"--no-verbose" => verbose = false,
-            b"--stale-fix" if !delete => stale_fix = true,
-            b"--no-stale-fix" if !delete => stale_fix = false,
-            option if !delete && option.starts_with(b"--expire") => {
-                let mut parts = option.splitn(2, |&b| b == b'=');
-                let (name, target) = match parts.next() {
-                    Some(b"--expire") => ("expire", &mut expiry),
-                    Some(b"--expire-unreachable") => ("expire-unreachable", &mut unreachable),
-                    _ => return Err(Error::unsupported("reflog expiry option")),
-                };
-                let Some(raw) = parts.next().or_else(|| args.next()) else {
-                    let _ = edit_error(format_args!("option `{name}' requires a value"));
-                    return Ok(ExitStatus::Usage);
-                };
-                // A later override must not hide an invalid earlier cutoff.
-                *target = Some(expire::cutoff(raw, name)?);
-            }
-            opt if opt.starts_with(b"-") => return Err(Error::unsupported("reflog expiry option")),
-            value => names.push(value),
+            Argument::Flag(flag) => flag,
+        };
+        if flag == b"n" && !drop_log {
+            dry_run = true;
+            continue;
         }
+        let Some(option) = flag.strip_prefix(b"--") else { return mode.unparsed(ctx, flag) };
+        let mut parts = option.splitn(2, |&b| b == b'=');
+        let name = parts.next().unwrap_or_default();
+        if !delete && !drop_log && matches!(name, b"expire" | b"expire-unreachable") {
+            let (name, target) =
+                if name == b"expire" { ("expire", &mut expiry) } else { ("expire-unreachable", &mut unreachable) };
+            let Some(raw) = parts.next().or_else(|| args.value()) else {
+                let _ = edit_error(format_args!("option `{name}' requires a value"));
+                return Ok(ExitStatus::Usage);
+            };
+            // A later override must not hide an invalid earlier cutoff.
+            *target = Some(expire::cutoff(raw, name)?);
+            continue;
+        }
+        let positive = name.strip_prefix(b"no-").unwrap_or(name);
+        let target = match positive {
+            b"all" if !delete => &mut all,
+            b"single-worktree" if !delete => &mut single,
+            b"rewrite" if !drop_log => &mut rewrite,
+            b"updateref" if !drop_log => &mut update,
+            b"dry-run" if !drop_log => &mut dry_run,
+            b"verbose" if !drop_log => &mut verbose,
+            b"stale-fix" if !delete && !drop_log => &mut stale_fix,
+            _ => return mode.unparsed(ctx, flag),
+        };
+        if parts.next().is_some() {
+            let _ = edit_error(format_args!("option `{}' takes no value", String::from_utf8_lossy(name)));
+            return Ok(ExitStatus::Usage);
+        }
+        *target = name == positive;
     }
     if !dry_run {
         ctx.repo.layout.check_ref_writer()?;

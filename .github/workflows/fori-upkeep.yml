@@ -323,7 +323,7 @@ jobs:
       - name: Check foreground maintenance alongside a live collector
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_busy.py" --kind '${{ matrix.kind }}' --native
-      - name: Check maintenance help and diagnostics before task or registration changes
+      - name: Check maintenance and reflog help and diagnostics before changes
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_usage.py" --kind '${{ matrix.kind }}' --native
       - name: Check prefetch remote selection and local tasks after failed contact
