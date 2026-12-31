@@ -97,6 +97,43 @@ fn clipped_buckets_preserve_midpoints_for_hits_misses_and_duplicate_rows() -> Te
 }
 
 #[test]
+fn clipped_nonzero_bucket_keeps_absolute_indices_and_skips_empty_neighbors() -> Test {
+    let mut layer = layer::<Sha256>(3936, &(0..12).collect::<Vec<_>>(), false)?;
+    let Image::Full(mut data) = layer.bytes else { return Err("expected full layer".into()) };
+    for (i, word) in data[..1024].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let end = match i {
+            0..=126 => 2u32,
+            127..=254 => 10,
+            _ => 12,
+        };
+        word.copy_from_slice(&end.to_be_bytes());
+    }
+    let mut keys = Vec::new();
+    for (i, id) in data[layer.chunks.ids.clone()].as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        id[0] = match i {
+            0..=1 => 0,
+            2..=9 => 127,
+            _ => 255,
+        };
+        keys.push(Id::from_bytes(id).ok_or("id")?);
+    }
+    // The first midpoint of bucket 127 is on the second page. A subsequent
+    // clipped window can start at row 7, not at the bucket or table origin.
+    for paged in [false, true] {
+        layer.bytes = image(data.clone(), paged)?;
+        for (i, &id) in keys.iter().enumerate() {
+            assert_eq!(layer.locate(id), Some(i));
+        }
+        for byte in [1, 126, 128, 254] {
+            GETS.set(0);
+            assert_eq!(layer.locate(Id::from_bytes(&[byte; 32]).ok_or("absent")?), None);
+            assert_eq!(GETS.get(), 1, "only the fanout");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn chunk_directory_bounds_a_crossing_row_before_the_next_chunk() -> Test {
     let mut header = b"CGPH\x01\x02\x03\0".to_vec();
     for (tag, offset) in [(b"OIDL", 4080u64), (b"TEST", 4144), (b"CDAT", 4144), (b"\0\0\0\0", 4192)] {

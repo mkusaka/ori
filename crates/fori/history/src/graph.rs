@@ -9,6 +9,7 @@ mod bloom;
 mod bounds;
 mod pages;
 mod parents;
+mod search;
 #[cfg(test)]
 mod search_tests;
 mod write;
@@ -301,12 +302,12 @@ impl<H: HashKind> Layer<H> {
         let mut extra_cursor = 0usize;
         for bucket in 0..256 {
             let end = word(fanout, bucket)? as usize;
-            if end < cursor || end > self.end.checked_sub(self.start)? {
+            if !search::valid(cursor, end, self.end.checked_sub(self.start)?) {
                 return None;
             }
             for i in cursor..end {
                 let id = self.id(i)?;
-                if usize::from(*id.first()?) != bucket || previous.is_some_and(|p| p >= id) {
+                if !search::belongs(id, bucket) || previous.is_some_and(|p| p >= id) {
                     return None;
                 }
                 previous = Some(id);
@@ -329,29 +330,17 @@ impl<H: HashKind> Layer<H> {
     }
 
     fn locate(&self, id: Id<H>) -> Option<usize> {
-        let bucket = usize::from(*id.as_bytes().first()?);
+        let byte = *id.as_bytes().first()?;
         let fanout = self.chunk(&self.chunks.fanout)?;
-        let mut low = if bucket == 0 { 0 } else { word(fanout, bucket - 1)? as usize };
-        let mut high = word(fanout, bucket)? as usize;
-        let mut window = None;
-        while low < high {
-            let mid = low.checked_add((high - low) / 2)?;
-            if window.is_none() && high - low > 1 {
-                window = self.bytes.rows(&self.chunks.ids, low..high, H::LEN).map(|rows| (low, rows));
-            }
-            let candidate = if let Some((base, rows)) = window {
-                let offset = mid.checked_sub(base)?.checked_mul(H::LEN)?;
-                rows.get(offset..)?.get(..H::LEN)?
-            } else {
-                self.id(mid)?
-            };
-            match candidate.cmp(id.as_bytes()) {
-                std::cmp::Ordering::Equal => return Some(mid),
-                std::cmp::Ordering::Less => low = mid.checked_add(1)?,
-                std::cmp::Ordering::Greater => high = mid,
-            }
-        }
-        None
+        let (low, high) = search::bucket(byte, |i| word(fanout, i))?;
+        search::locate(
+            low,
+            high,
+            H::LEN,
+            |a, b| self.bytes.rows(&self.chunks.ids, a..b, H::LEN),
+            |mid| self.id(mid),
+            |candidate| candidate.cmp(id.as_bytes()),
+        )
     }
 
     fn corrected_date(&self, local: usize, time: u64) -> Option<u64> {

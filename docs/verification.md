@@ -3700,6 +3700,35 @@ traversal, native iterator or byte conversion implementations, I/O, graph
 acyclicity or agreement with commit bodies. Controls admit an orphaned
 second field, compare a global parent with a local index, and skip a gap.
 
+### F157–F159 — commit-graph fanout and clipped OID lookup (F157 root)
+
+`compat/verify/fori_graph_search.rs` imports the production module
+`crates/fori/history/src/graph/search.rs` used by `Layer::validate` and
+`Layer::locate`. Graph lookup returns the first midpoint match it visits,
+not the lower bound used for pack indexes.
+
+* F157: `bucket` reads the current cumulative count and the preceding
+  count (zero for byte zero). The validation adapter uses `valid` and
+  `belongs` over all 256 buckets. Given the final count and exact table
+  size, passing those checks puts every row in the interval for its first
+  byte. Empty buckets, including those between nonempty ones, are legal.
+* F158: `locate` checks the actual search loop against a scalar midpoint
+  search. A window may be unavailable at any probe. Once a window is
+  supplied, subsequent probes use its original base even as both bounds
+  move. The selected bytes equal the absolute midpoint row. Equivalence
+  does not require sorted or unique rows, or correct bucket membership.
+* F159: the bytewise comparison witness proves that any returned row in
+  a readable bucket equals the requested OID. Given a strict comparison
+  partition around the key, the result is exactly its ordinal or a miss.
+  The partition is a hypothesis, not derived from native slice ordering.
+
+The loop assumes an ordered in-bounds interval, 20- or 32-byte rows,
+readable scalar rows, exact bytes for successful windows and consistent
+comparisons. It does not verify page I/O or the native callback bodies.
+An unsuccessful scalar read can still abort lookup; no completeness claim
+applies to damaged input. Controls read the wrong fanout boundary, reuse
+only the first cached row and report the lower endpoint on equality.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -86,6 +86,7 @@ DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 PACK_ENTRY = "crates/fori/odb/src/pack/entry.rs"
 GRAPH_BOUNDS = "crates/fori/history/src/graph/bounds.rs"
 GRAPH_PARENTS = "crates/fori/history/src/graph/parents.rs"
+GRAPH_SEARCH = "crates/fori/history/src/graph/search.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_STAT = "crates/fori/index/src/stat.rs"
 INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
@@ -2200,6 +2201,11 @@ PROOFS = [
         ("header", GRAPH_PARENTS, "first == NONE && second != NONE", "first == NONE && second > NONE", "postcondition not satisfied"),
         ("invalid", GRAPH_PARENTS, "Some(parent) == start.checked_add(local)", "parent == local", "postcondition not satisfied"),
         ("advance", GRAPH_PARENTS, "position(second) as usize != cursor", "(position(second) as usize) < cursor", "postcondition not satisfied"),
+    ]),
+    ("F157", "verus", "compat/verify/fori_graph_search.rs", set(), [
+        ("bucket", GRAPH_SEARCH, "read(i - 1)? as usize", "read(i)? as usize", "postcondition not satisfied"),
+        ("locate", GRAPH_SEARCH, "mid.checked_sub(base)?", "base.checked_sub(base)?", "assertion failed"),
+        ("locate", GRAPH_SEARCH, "Ordering::Equal => return Some(mid)", "Ordering::Equal => return Some(low)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
