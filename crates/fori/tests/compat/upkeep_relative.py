@@ -23,6 +23,9 @@ WINTER_CLOCKS = (
     ('winter-compound', '21.weeks.4.hours.ago.11:08:20', '2025-11-09T16:00:00-05:00'),
     ('leading-winter-weekday', '10:08:20 21.Sundays.ago', '2025-11-09T16:00:00-05:00'),
     ('leading-winter-month', '10:08:20 AM six months ago', '2025-12-15T16:00:00-05:00'),
+    ('pair-winter-hours', '6 months 5 hours', '2025-12-15T15:08:20-05:00'),
+    ('pair-winter-months', 'five.months.one.month.ago', '2025-12-15T10:08:20-05:00'),
+    ('pair-winter-first', 'five hours six months', '2025-12-15T15:08:20-05:00'),
 )
 
 
@@ -174,6 +177,26 @@ def calendar(base, seed, table):
          'one Friday noon'),
         ('fall-zone', 'America/New_York', '2025-11-03T12:00:00-05:00', '2025-10-30T17:00:00-04:00',
          '1 Thursday tea'),
+        # Each calendar step normalizes independently. Do not merge or reorder the two fields.
+        ('pair-repeat', 'UTC', '2025-03-31T09:00:00+00:00', '2025-02-03T09:00:00+00:00', '1 month 1 month'),
+        ('pair-combined', 'UTC', '2025-03-31T09:00:00+00:00', '2025-01-31T09:00:00+00:00', '2 months'),
+        ('pair-year-month', 'UTC', '2025-03-31T09:00:00+00:00', '2024-03-02T09:00:00+00:00', 'one year one month'),
+        ('pair-month-year', 'UTC', '2025-03-31T09:00:00+00:00', '2024-03-03T09:00:00+00:00', '1.month.1.year.ago'),
+        ('pair-leap', 'UTC', '2024-02-29T12:00:00+00:00', '2023-02-01T12:00:00+00:00', 'LAST year one month'),
+        ('pair-leap-reverse', 'UTC', '2024-02-29T12:00:00+00:00', '2023-01-29T12:00:00+00:00', '01 month 1 year'),
+        ('pair-day-first', 'UTC', '2025-03-01T12:00:00+00:00', '2025-01-28T12:00:00+00:00', 'one day last month'),
+        ('pair-day-last', 'UTC', '2025-03-01T12:00:00+00:00', '2025-01-31T12:00:00+00:00', '1 month 1 day'),
+        ('pair-week', 'Asia/Tokyo', '2025-03-01T00:15:00+09:00', '2025-01-25T00:15:00+09:00', '1.month.1.week'),
+        ('pair-minute', 'Asia/Kolkata', '2025-03-01T00:01:00+05:30', '2025-01-28T23:59:00+05:30', '2 minutes 1 month'),
+        ('pair-second', 'UTC', '2025-03-01T00:00:00+00:00', '2025-01-31T23:59:59+00:00', 'last month 1 second'),
+        ('pair-spring', 'America/New_York', '2025-04-09T12:00:00-04:00', '2025-03-08T11:00:00-05:00',
+         'one month 24 hours'),
+        ('pair-fall', 'America/New_York', '2025-12-02T12:00:00-05:00', '2025-11-01T13:00:00-04:00',
+         'one month one day'),
+        ('pair-prune', 'UTC', '2025-06-15T15:08:20+00:00', '2025-05-13T15:08:20+00:00', 'one month two days'),
+        ('pair-gc', 'UTC', '2025-06-15T15:08:20+00:00', '2024-05-15T15:08:20+00:00', 'one year one month'),
+        ('pair-task', 'UTC', '2025-06-15T15:08:20+00:00', '2025-05-14T15:08:20+00:00', '1 month 24 hours'),
+        ('pair-before', 'UTC', '2025-06-15T15:08:20+00:00', '2025-04-14T15:08:20+00:00', '1 day 2 months ago'),
         ('common', 'UTC', '2025-03-31T12:23:34+00:00', '2025-03-03T12:23:34+00:00', '1.month.ago'),
         ('leap', 'UTC', '2024-03-31T12:23:34+00:00', '2024-03-02T12:23:34+00:00', 'last month'),
         ('leap-day', 'UTC', '2024-02-29T12:23:34+00:00', '2023-03-01T12:23:34+00:00', 'ONE YEAR AGO'),
@@ -205,9 +228,9 @@ def calendar(base, seed, table):
         ('task', 'UTC', '2025-06-15T15:08:20+00:00', '2023-06-15T15:08:20+00:00', 'two years ago'),
     ):
         cmd = ['prune', '--expire=' + age]
-        if case == 'gc':
+        if case in ('gc', 'pair-gc'):
             cmd = [*GC, '--prune=' + age]
-        elif case == 'task':
+        elif case in ('task', 'pair-task'):
             cmd = ['-c', 'gc.pruneExpire=' + age, *TASK, '--task=gc']
         cut = timestamp(then)
         states = [collect_objects(base / f'{case}-{i}', seed, table, tool, cmd, [cut - 1, cut, cut + 1],
@@ -239,6 +262,12 @@ def logs(base, seed, table, names, before):
         ('leading-gc', 9 * DAY, ['-c', 'gc.reflogExpire=3:08:20 pm last.week.2.days.ago', *GC, '--no-prune']),
         ('leading-task', DAY, ['-c', 'gc.reflogExpire=4:08:20pm 25 hours', *TASK, '--task=reflog-expire']),
         ('delete-leading-clock', DAY, ['reflog', 'delete', '--rewrite', 'main@{16:08:20 1 day 1 hour}']),
+        ('pair-month', 32 * DAY, [*EXPIRE, '--expire=one month two days']),
+        ('pair-pattern', 62 * DAY, ['-c', 'gc.refs/heads/main.reflogExpire=1 day 2 months ago', *EXPIRE]),
+        ('pair-task', 395 * DAY, ['-c', 'gc.reflogExpire=one year one month', *TASK, '--task=reflog-expire']),
+        ('pair-gc', 31 * DAY, ['-c', 'gc.reflogExpire=1 month 24 hours', *GC, '--no-prune']),
+        ('delete-pair-month', 62 * DAY, ['reflog', 'delete', '--rewrite', 'main@{1 day 2 months ago}']),
+        ('delete-pair-year', 395 * DAY, ['reflog', 'delete', '--rewrite', 'main@{one.year.one.month}']),
         ('clock-first-weekday', 14 * DAY, [*EXPIRE, '--expire=3:08:20 pm two Sundays']),
         ('clock-first-month', 30 * DAY, ['-c', 'gc.refs/heads/main.reflogExpire=15:08:20 last.month',
                                          'reflog', 'expire', '--all']),
@@ -496,10 +525,13 @@ def refusals(base, seed, table, names, initial):
         '3 PM last month ago now', '3pm 1 year 1 day', 'noon last Sun 2 hours', 'noon Sunday', 'noon 99999 years',
         '12:00 0 hours', '12:00 1 day ago 1 hour', '12:00 100000 seconds', '12:00.1.day.ago',
         '3:08:20 PM 2 hours UTC', '12:00 yesterday noon', 'midnight 1 day noon', 'today 1 day 3 hours',
-        'eleven days ago', 'one two days', 'one month two days', 'last day ago two seconds',
+        'eleven days ago', 'one two days', 'one month two days ago now', 'last day ago two seconds',
         'one week 500000000 seconds', 'last week 0002 days', 'Yesterday 2 days', 'one day 99999999 weeks',
-        '0002 months', '99999999 years', '100000000 months', 'one year one month', 'last month ago now',
-        '56 years ago', '1 month 24 hours', '1 year ago 2 days',
+        '0002 months', '99999999 years', '100000000 months', 'one year one month one day', 'last month ago now',
+        '56 years ago', '1 month 24 hours ago ago', '1 year ago 2 days',
+        '1 month 0 days', '0 years 1 month', '1 month 0001 day', '1 day 0002 months ago',
+        '20250101 seconds 1 year', '120000 seconds 1 month', '1 month 100000000 seconds',
+        '1 month 99999 weeks', '55 years 12 months', '1 day 56 years', '1 month 2 Mondays',
         '2025-02-29', '02-29-2025', '2025-06-16', '06/16/2025', '16.06.2025', '1969-12-31',
         '2025-06-15 1 day', '2025/06-15', '31.04.2025', '2025-06-15 yesterday',
         '0 Sunday', '0002 Mondays', 'last Tuesday 1 hour', 'two wed ago now', 'last FriDayX',
@@ -550,6 +582,12 @@ def refusals(base, seed, table, names, initial):
         ('UTC', '1970-01-01T12:00:00+00:00', 'midnight one second'),
         ('UTC', '1970-01-01T12:00:00+00:00', 'noon yesterday'),
         ('UTC', '1970-01-01T12:00:00+00:00', 'noon last Monday'),
+        ('UTC', '1970-02-01T00:00:00+00:00', 'one month one second'),
+        ('UTC', '1970-02-01T00:00:00+00:00', 'one second one month'),
+        ('America/New_York', '2025-04-09T02:30:00-04:00', 'one month one day'),
+        ('America/New_York', '2025-04-10T02:30:00-04:00', 'one day one month'),
+        ('America/New_York', '2025-12-02T01:30:00-05:00', 'one month one year'),
+        ('America/New_York', '2025-12-03T01:30:00-05:00', 'one day one month'),
         ('UTC', '1970-02-01T11:59:59+00:00', 'noon last month'),
         ('America/New_York', '2025-03-09T11:00:00-04:00', '2:30 yesterday'),
         ('America/New_York', '2025-03-09T11:00:00-04:00', '2:30 last Sunday'),
@@ -599,7 +637,8 @@ def calendar_operands(base, seed, table):
     initial = receipts(seed, GIT, names)
     original = seed.git('reflog show --format=%gs main').splitlines()
     check(len(original) == 2, 'missing sequential deletion control')
-    for i, age in enumerate(('3 PM last month', '12:00 1 month', '3 PM two Sundays', '12:00 yesterday')):
+    for i, age in enumerate(('3 PM last month', '12:00 1 month', '3 PM two Sundays', '12:00 yesterday',
+                             'one month two days', 'one year one month', '1 month 24 hours', '1 day 2 months ago')):
         for label, command, expected in (
             ('prune', ['prune', '--expire=' + age, '--expire=now'], original),
             ('expiry', [*EXPIRE, '--expire=' + age, '--expire=all'], []),

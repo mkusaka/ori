@@ -328,6 +328,41 @@ def durations(base, seed, kind, table):
         print('PASS compound expiry', kind, case, flush=True)
 
 
+def calendar_options(base, seed, table):
+    # A supported compound age must also parse when a later option supersedes it.
+    age = '1 day 2 months ago'
+    expire = ['reflog', 'expire', '--expire=' + age]
+    gc = ['gc', '--no-detach', '--quiet']
+    names = seed.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
+    initial = receipts(seed, GIT, names)
+    for case, cmd, rows in (
+        ('total', [*expire, '--expire-unreachable=never', 'main'], 3),
+        ('unreachable', ['reflog', 'expire', '--expire-unreachable=' + age, '--expire=all', 'main'], 0),
+        ('override', [*expire, '--expire=all', 'main'], 0),
+        ('prune', ['prune', '--expire=' + age, '--expire=now'], 3),
+        ('gc', [*gc, '--prune=' + age], 3),
+        ('config', ['-c', 'gc.pruneExpire=' + age, *gc, '--prune=now'], 3),
+        ('task', ['-c', 'gc.reflogExpire=' + age, 'maintenance', 'run', '--no-detach', '--quiet', '--task=gc'], 3),
+        ('pattern', ['-c', 'gc.refs/heads/main.reflogExpire=' + age, 'reflog', 'expire', '--all'], 3),
+    ):
+        states = []
+        for i, tool in enumerate((GIT, FORI)):
+            r = Repo(base / f'{case}-{i}', tool, {}, table, seed=seed)
+            r.env['GIT_TEST_DATE_NOW'] = '1750000100'
+            r.git('config gc.reflogExpire never')
+            p = r.run(cmd, exe=tool)
+            check(not p.returncode and not p.stdout and not p.stderr, (case, tool.name, p.returncode))
+            check(len(r.git('reflog show main').splitlines()) == rows, (case, 'wrong calendar cut'))
+            check(not locks(r) and not (r.dot / 'gc.pid').exists(), (case, 'left a reservation'))
+            state = receipts(r, GIT, names)
+            check(state[:2] == initial[:2] and state[3] == initial[3], (case, 'changed refs or objects'))
+            verify(r, names, state)
+            r.git('fsck --strict --full')
+            states.append((state, physical(r, table)))
+        check(states[0] == states[1], (case, 'different calendar receipts'))
+        print('PASS calendar option', case, flush=True)
+
+
 def unsupported_ages(base, seed, table):
     r = Repo(base, FORI, {}, table, seed=seed)
     # A quantity which looks like a timestamp can alter the interpretation of
@@ -345,7 +380,8 @@ def unsupported_ages(base, seed, table):
     for age in ('0 days 500000000 seconds ago', '50.days.100000000.seconds.ago',
                 '1 hour 2 minutes 1500000000 seconds ago', '20200101 seconds 120000 seconds ago',
                 '2020 seconds 01 hours 02 minutes 120000 seconds ago', '1 day 0002 hours ago',
-                '0002.days.1.hour.ago', '1 day 2 hours ago 3 seconds', '1 day 2 months ago',
+                '0002.days.1.hour.ago', '1 day 2 hours ago 3 seconds', '1 day 0002 months ago',
+                '1 month 120000 seconds', '1 month 0 hours', '1 year 2 months 3 days',
                 '1 day 99999999 weeks ago'):
         for cmd in (
             ['reflog', 'expire', '--expire=' + age, '--expire-unreachable=never', 'main'],
@@ -411,6 +447,7 @@ def compare(base, kind, *, native=False):
     check(len(seed.git('reflog show --format=%gs main').splitlines()) == 3, 'missing fixture rows')
     names = seed.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
     initial = receipts(seed, GIT, names)
+    calendar_options(base / 'calendar-options', seed, table)
     durations(base / 'ages', seed, kind, table)
     zoned(base, seed, kind, table, names, initial)
     if native:

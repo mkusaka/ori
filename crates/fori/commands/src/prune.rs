@@ -485,6 +485,7 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>, with_clock: bool) -> R
 }
 
 enum Calendar {
+    Elapsed(u64),
     Months { count: u64, time: Option<jiff::civil::Time> },
     Date(jiff::civil::Date),
     Clock { time: jiff::civil::Time, recent: bool },
@@ -606,6 +607,7 @@ fn calendar_cutoff(now: u64, calendar: Calendar) -> Result<u64> {
     let local = stamp.to_zoned_datetime(zone.clone()).datetime();
     let mut back = 0;
     let then = match calendar {
+        Calendar::Elapsed(seconds) => return now.checked_sub(seconds).ok_or_else(invalid),
         Calendar::Clock { time, recent } => {
             // A bare noon or tea before that hour means today's clock minus
             // exactly 24 hours. A numeric clock can instead be in the future.
@@ -663,6 +665,16 @@ fn calendar_cutoff(now: u64, calendar: Calendar) -> Result<u64> {
     u64::try_from(cutoff.as_second()).ok().and_then(|stamp| stamp.checked_sub(back)).ok_or_else(invalid)
 }
 
+fn months_per_unit(unit: &[u8]) -> Option<u64> {
+    if unit.eq_ignore_ascii_case(b"month") || unit.eq_ignore_ascii_case(b"months") {
+        Some(1)
+    } else if unit.eq_ignore_ascii_case(b"year") || unit.eq_ignore_ascii_case(b"years") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
 pub(super) fn relative_cutoff(
     raw: &[u8],
     now: impl FnOnce() -> Result<u64>,
@@ -694,6 +706,33 @@ pub(super) fn relative_cutoff(
     let mut words = age_words(raw);
     let amount = words.next().unwrap_or_default();
     let unit = words.next().unwrap_or_default();
+    let months = months_per_unit(unit);
+    if leading.is_none()
+        && let (Some(second), Some(other)) = (words.next(), words.next())
+        && (months_per_unit(other).is_some() || (months.is_some() && scale(other).is_some()))
+    {
+        let invalid = || Error::unsupported("compound calendar expiry");
+        if words.next().is_some_and(|word| !word.eq_ignore_ascii_case(b"ago")) || words.next().is_some() {
+            return Err(invalid());
+        }
+        let step = |word: &[u8], unit: &[u8]| {
+            let n = age_quantity(word)?;
+            // Compact clocks and dates can take precedence over the units.
+            if n == 0 || word.len() > 5 {
+                return Err(invalid());
+            }
+            match months_per_unit(unit) {
+                Some(months) => Ok(Calendar::Months { count: n * months, time: None }),
+                None => Ok(Calendar::Elapsed(n * scale(unit).ok_or_else(invalid)?)),
+            }
+        };
+        let first = step(amount, unit)?;
+        let second = step(second, other)?;
+        // Git normalizes the first date before applying the next quantity.
+        // March 31 minus one month twice is not March 31 minus two months.
+        let anchor = calendar_cutoff(now()?, first)?;
+        return calendar_cutoff(anchor, second).map(Some);
+    }
     if raw.eq_ignore_ascii_case(b"yesterday") || scale(unit).is_some() {
         if let Some(time) = leading {
             let age = fixed_age(raw, option, true)?;
@@ -708,10 +747,8 @@ pub(super) fn relative_cutoff(
             None => Ok(Some(anchor)),
         };
     }
-    let month = unit.eq_ignore_ascii_case(b"month") || unit.eq_ignore_ascii_case(b"months");
-    let year = unit.eq_ignore_ascii_case(b"year") || unit.eq_ignore_ascii_case(b"years");
     let day = weekday(unit);
-    if !month && !year && day.is_none() {
+    if months.is_none() && day.is_none() {
         return if leading.is_some() { Err(Error::unsupported("relative expiry date")) } else { Ok(None) };
     }
     let count = age_quantity(amount)?;
@@ -740,7 +777,8 @@ pub(super) fn relative_cutoff(
         Some(time) => calendar_cutoff(now()?, Calendar::Clock { time, recent })?,
         None => now()?,
     };
-    calendar_cutoff(anchor, Calendar::Months { count: if year { count * 12 } else { count }, time }).map(Some)
+    let count = count * months.ok_or_else(|| Error::unsupported("calendar unit"))?;
+    calendar_cutoff(anchor, Calendar::Months { count, time }).map(Some)
 }
 
 // Do not extend the shared worktree or index cleanup grammar with compound ages.

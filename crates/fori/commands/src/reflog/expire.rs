@@ -402,7 +402,7 @@ mod tests {
             "1 day 0002 hours ago",
             "0002 days 1 hour ago",
             "1 day 99999999 weeks ago",
-            "1 day 2 months ago",
+            "1 day 0002 months ago",
             "1 day ago 2 hours",
             "1 day 1",
             "one week ten",
@@ -414,6 +414,34 @@ mod tests {
         ] {
             assert!(date(raw.as_bytes(), now, None).is_err(), "{raw}");
             assert!(prune::collection_cutoff(raw.as_bytes()).is_err(), "{raw}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn calendar_pairs_validate_both_steps() -> Result<()> {
+        use crate::prune;
+        for raw in ["1 day 2 months ago", "one month two days", "one year one month", "1 month 24 hours"] {
+            let raw = raw.as_bytes();
+            let end = prune::relative_cutoff(raw, || Ok(1750000100), None)?.unwrap();
+            assert!(end < 1750000100);
+            assert!(prune::fixed_age(raw, None, false).is_err());
+            assert!(prune::expiry(raw).is_err());
+            assert!(prune::cutoff(raw).is_err());
+            assert!(prune::relative_cutoff(raw, || Ok(86400), None).is_err());
+        }
+        for raw in [
+            "1 day 0 months ago",
+            "one month 0002 days",
+            "2 years 100000000 seconds",
+            "120000 seconds 1 year",
+            "20250101 seconds last month",
+            "1 month 2 days 3 hours",
+            "1 year 2 months ago ago",
+            "1 month 1 Sunday",
+            "one month 24 hours midnight",
+        ] {
+            assert!(prune::relative_cutoff(raw.as_bytes(), || panic!("sampled: {raw}"), None).is_err());
         }
         Ok(())
     }

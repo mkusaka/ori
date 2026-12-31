@@ -75,6 +75,7 @@ SELECTORS = {
     'compound-zero': ('0 minutes 49 seconds ago}', 1),
     'compound-three': ('0.hours.1.second.48.seconds.ago}', 1),
     'compound-units': ('1 week 2 days ago}', None),
+    'calendar-pair': ('1 day 2 months ago}', None),
 }
 
 
@@ -125,6 +126,30 @@ def observe(base, seed, tool, case, table, names, initial):
     return p.returncode, p.stdout, state, after
 
 
+def calendar_sequence(base, seed, table, names, initial):
+    # The first deletion moves the tip. Resolve the second selector on that shortened log.
+    messages = seed.git('reflog show --format=%gs main').splitlines()
+    check(len(messages) == 3, 'missing calendar sequence rows')
+    for delta, removed in ((0, 1), (1, 2)):
+        states = []
+        for i, tool in enumerate((GIT, FORI)):
+            r = Repo(base / f'{delta}-{i}', tool, {}, table, seed=seed)
+            r.env['GIT_TEST_DATE_NOW'] = str(1750000000 + 62 * 86400 + delta)
+            cmd = ['reflog', 'delete', '--rewrite', '--updateref', 'main@{0}', 'main@{1 day 2 months ago}']
+            p = r.run(cmd, exe=tool)
+            check(not p.returncode and not p.stdout and not p.stderr, (tool.name, delta, p.returncode))
+            check(r.git('reflog show --format=%gs main').splitlines() == messages[removed:], 'wrong calendar rows')
+            check(r.oid('main') == seed.oid(f'main~{removed}'), 'wrong calendar tip')
+            check(not list(r.dot.rglob('*.lock')), 'left calendar lock')
+            state = receipts(r, GIT, names)
+            check(state[0] == initial[0] and state[3] == initial[3], 'changed HEAD target or objects')
+            verify(r, names, state)
+            r.git('fsck --full --strict')
+            states.append((state, raw(r, table)))
+        check(states[0] == states[1], 'different calendar sequence receipts')
+        print('PASS calendar sequence removed', removed, flush=True)
+
+
 def refusals(base, seed, table, names, initial):
     repo = Repo(base / 'refusals', FORI, {}, table, seed=seed)
     (repo.dot / 'info/exclude.lock').write_bytes(b'peer')
@@ -141,7 +166,10 @@ def refusals(base, seed, table, names, initial):
         'main@{0 days 500000000 seconds ago}',
         'main@{1 day 0002 hours ago}',
         'main@{1 day 99999999 weeks ago}',
-        'main@{1 day 2 months ago}',
+        'main@{1 day 0002 months ago}',
+        'main@{1 month 0 days}',
+        'main@{1 month 99999 weeks}',
+        'main@{1 year 1 month 1 day}',
         'main@{20200101 seconds 120000 seconds ago}',
         'main@{2020 seconds 01 hours 02 minutes 120000 seconds ago}',
         'main@{2025-06-15 15:07:00 +0000}@{0}',
@@ -353,6 +381,7 @@ def compare(base, kind, race):
         right = observe(base / (case + '-candidate'), seed, FORI, case, table, names, initial)
         check(left == right, (kind, case, [(a, b) for a, b in zip(left, right) if a != b]))
         print('PASS reflog delete', kind, case, left[0], flush=True)
+    calendar_sequence(base / 'calendar', seed, table, names, initial)
     partial(base / 'partial', seed, table, names, race)
     if race:
         diagnostic_failure(base / 'unwritable', seed, table, names)
