@@ -607,7 +607,7 @@ fn execute_for<H: HashKind>(
     let upload = opts.service(config, &remote)?;
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
     let follow = opts.follow_head::<H>(ctx, &remote, &specs, &configured)?;
-    let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &specs, &configured)?;
+    let observed = updates::fetch_tracking(&*effects::refs::store::<H>(ctx)?, &specs, &configured, opts.tags)?;
     let Some(peer) = transfer::contact(
         config,
         transfer::setup_dir(&ctx.repo.layout, &ctx.cwd),
@@ -623,8 +623,7 @@ fn execute_for<H: HashKind>(
                 depth: opts.depth.as_ref(),
                 atomic: false,
             },
-            opts.tags == Tags::Auto
-                && (if specs.is_empty() { &configured } else { &specs }).iter().any(|s| s.destination.is_some()),
+            opts.tags.may_follow(&specs, &configured),
         ),
     )?
     else {
@@ -1161,6 +1160,7 @@ fn fetch<H: HashKind>(
     let plan = selection.map_err(map_error)?;
     let mut rows =
         updates::prepare(ctx, &*refs, &plan, &observed, None, opts.force, opts.update_head).map_err(map_error)?;
+    updates::check_tracking(&rows)?;
     let connectivity = if opts.depth.is_none() && opts.filter.is_none() && !opts.existing_promises && !rows.is_empty() {
         crate::rev_list::FetchCheck::prepare(ctx, &*refs)?
     } else {
@@ -1300,6 +1300,7 @@ fn fetch<H: HashKind>(
         let active = if specs.is_empty() { &configured } else { &specs };
         backfill = plan.backfill(&list, active, &store)?;
         let extra = updates::prepare(ctx, &*refs, &backfill, &observed, None, false, opts.update_head)?;
+        updates::check_tracking(&extra)?;
         if !extra.is_empty() {
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
             if let Some(session) = opts.tag_session(ctx, remote, &store, &ids)? {

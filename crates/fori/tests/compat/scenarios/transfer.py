@@ -8817,6 +8817,44 @@ def raw_oid(r, ssh=False):
     r.setup('fsck', '--full', '--strict')
 
 
+def fetch_tag_observation(r, mode):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.setup('remote', 'add', 'origin', '../source')
+    r.setup('config', 'remote.origin.followRemoteHEAD', 'never')
+    r.setup('tag', 'release')
+    r.setup('tag', 'unchanged')
+    old = r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'incoming')
+    r.setup('-C', '../source', 'tag', '-am', 'new release', 'release')
+    incoming = r.setup('-C', '../source', 'rev-parse', 'refs/tags/release')
+    if mode == 'packed':
+        r.setup('pack-refs', '--all')
+    if mode == 'staged':
+        (r.root/'.git/modules').mkdir()
+    args = ['--force', '--tags', 'origin']
+    if mode == 'url':
+        args[-1] = '../source'
+    elif mode == 'explicit':
+        args = ['--no-tags', 'origin', '+refs/tags/release:refs/tags/release']
+    elif mode == 'tagopt':
+        r.setup('config', 'remote.origin.tagOpt', '--tags')
+        args = ['--force', 'origin']
+    elif mode == 'configured':
+        r.setup('config', 'remote.origin.fetch', '+refs/tags/*:refs/tags/*')
+        args = ['origin']
+    elif mode == 'auto':
+        args = ['--force', 'origin']
+    elif mode == 'atomic':
+        args.insert(0, '--atomic')
+    for _ in range(2):
+        yield step('fetch', '-q', *args)
+        assert r.setup('rev-parse', 'refs/tags/release') == (old if mode == 'auto' else incoming)
+        assert r.setup('rev-parse', 'refs/tags/unchanged') == old
+        assert not list((r.root/'.git').rglob('*.lock'))
+    r.setup('--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def auto_tags(r, ssh=False):
     seed(r)
     r.setup('clone', '-q', '--no-local', '.', '../source')
@@ -18008,6 +18046,14 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.job-config': fetch_job_config,
          'fetch.skip-aliases': fetch_skip_aliases,
          'fetch.tag-options': fetch_tag_options,
+         'fetch.tag-observe-url': lambda r: fetch_tag_observation(r, 'url'),
+         'fetch.tag-observe-explicit': lambda r: fetch_tag_observation(r, 'explicit'),
+         'fetch.tag-observe-configured': lambda r: fetch_tag_observation(r, 'configured'),
+         'fetch.tag-observe-tagopt': lambda r: fetch_tag_observation(r, 'tagopt'),
+         'fetch.tag-observe-auto': lambda r: fetch_tag_observation(r, 'auto'),
+         'fetch.tag-observe-atomic': lambda r: fetch_tag_observation(r, 'atomic'),
+         'fetch.tag-observe-packed': lambda r: fetch_tag_observation(r, 'packed'),
+         'fetch.tag-observe-staged': lambda r: fetch_tag_observation(r, 'staged'),
          'fetch.byte-policy': fetch_byte_policy,
          'fetch.upload-lazy': upload_lazy,
          'ls-remote.option-prefixes': listing_option_prefixes,

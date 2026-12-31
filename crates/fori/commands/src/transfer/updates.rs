@@ -1,4 +1,4 @@
-use super::map::{Entry, Plan};
+use super::map::{Entry, Plan, Tags};
 use crate::{Context, effects, ranges};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::History;
@@ -52,23 +52,46 @@ pub(crate) fn tracking<H: HashKind>(
     specs: &[super::refspec::Spec<'_>],
     configured: &[super::refspec::Spec<'_>],
 ) -> Result<HashMap<Vec<u8>, Id<H>>> {
+    fetch_tracking(refs, specs, configured, Tags::None)
+}
+
+pub(crate) fn fetch_tracking<H: HashKind>(
+    refs: &dyn RefStore<H>,
+    specs: &[super::refspec::Spec<'_>],
+    configured: &[super::refspec::Spec<'_>],
+    tags: Tags,
+) -> Result<HashMap<Vec<u8>, Id<H>>> {
     let mut observed = HashMap::new();
     // The usual mapping needs only refs/remotes/<remote>/, not every remote.
     let mut prefixes =
         specs.iter().chain(configured).filter_map(|s| s.destination).filter_map(|dst| dst.split(|&c| c == b'*').next());
-    let Some(mut prefix) = prefixes.next() else { return Ok(observed) };
-    for next in prefixes {
-        let common = prefix.iter().zip(next).take_while(|(a, b)| a == b).count();
-        prefix = prefix.split_at(common).0;
+    let tag_prefix = b"refs/tags/".as_slice();
+    let mut implicit = tags == Tags::All || tags.may_follow(specs, configured);
+    let mut scan = |prefix: &[u8]| {
+        ranges::ref_pages(refs, prefix, |page| {
+            observed.extend(page.rows().map(|r| (r.name.to_vec(), r.id)));
+            Ok(())
+        })
+    };
+    if let Some(mut prefix) = prefixes.next() {
+        for next in prefixes {
+            let common = prefix.iter().zip(next).take_while(|(a, b)| a == b).count();
+            prefix = prefix.split_at(common).0;
+        }
+        // Spec::expand qualifies short destinations before publication.
+        if !prefix.starts_with(b"refs/") {
+            prefix = b"refs/";
+        }
+        if implicit && prefix.starts_with(tag_prefix) {
+            prefix = tag_prefix;
+        }
+        scan(prefix)?;
+        implicit &= !tag_prefix.starts_with(prefix);
     }
-    // Spec::expand qualifies short destinations before publication.
-    if !prefix.starts_with(b"refs/") {
-        prefix = b"refs/";
+    // Including tags in the common prefix would scan every other remote too.
+    if implicit {
+        scan(tag_prefix)?;
     }
-    ranges::ref_pages(refs, prefix, |page| {
-        observed.extend(page.rows().map(|r| (r.name.to_vec(), r.id)));
-        Ok(())
-    })?;
     Ok(observed)
 }
 
@@ -157,6 +180,8 @@ pub(crate) fn prepare<'a, H: HashKind>(
     rows.retain_mut(|row| {
         let Some(name) = row.dest.map(RefName::as_bytes) else { return true };
         let mut current = old.get(name).copied();
+        // Compare the physical observation, not the earlier child's future edit.
+        row.action.peer_changed = observed.get(name).copied() != current.map(|(id, _)| id);
         if let Some(planned) = planned
             && !matches!(current, Some((_, true)))
         {
@@ -178,17 +203,12 @@ pub(crate) fn prepare<'a, H: HashKind>(
     if explicit_symref {
         return Err(Error::unsupported("symbolic fetch destination"));
     }
-    for row in &mut rows {
-        // Tags can be selected implicitly, outside the requested mappings.
-        if let Some(name) = row.dest.map(RefName::as_bytes)
-            && !name.starts_with(b"refs/tags/")
-        {
-            // Compare the physical observation, not the earlier child's future edit.
-            row.action.peer_changed = observed.get(name).copied() != old.get(name).map(|&(id, _)| id);
-            row.check_tracking()?;
-        }
-    }
     Ok(rows)
+}
+
+// Keep conflicts separate from mapping errors, which can clear FETCH_HEAD.
+pub(crate) fn check_tracking<H: HashKind>(rows: &[Mapped<'_, H>]) -> Result<()> {
+    rows.iter().try_for_each(Mapped::check_tracking)
 }
 
 impl<H: HashKind> Mapped<'_, H> {

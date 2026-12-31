@@ -176,7 +176,7 @@ impl<H: HashKind> Task<H> {
             super::remote_policy(&ctx, &remote, &mut opts)?;
             let configured = configured_specs::<H>(config, &remote, &opts)?;
             let follow = opts.follow_head::<H>(&ctx, &remote, &[], &configured)?;
-            let observed = updates::tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured)?;
+            let observed = updates::fetch_tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured, opts.tags)?;
             let mut peer = opts.open_fetch(&ctx, &remote)?;
             super::automatic_filter(config, &mut opts, &mut peer)?;
             // A leaf's second, by-ID fetch needs no descendant preflight. Run it
@@ -525,7 +525,7 @@ pub(super) fn multiple<H: HashKind>(
         args.push(name.clone());
         let action = super::action(b"fetch", &args);
         let follow = child.follow_head::<H>(ctx, &remote, &[], &configured)?;
-        let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &[], &configured)?;
+        let observed = updates::fetch_tracking(&*effects::refs::store::<H>(ctx)?, &[], &configured, child.tags)?;
         let mut peer = child.open_fetch(ctx, &remote)?;
         super::automatic_filter(config, &mut child, &mut peer)?;
         let request = Request {

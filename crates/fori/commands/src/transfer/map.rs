@@ -412,6 +412,13 @@ pub(crate) enum Tags {
     None,
 }
 
+impl Tags {
+    pub(crate) fn may_follow(self, specs: &[Spec<'_>], configured: &[Spec<'_>]) -> bool {
+        let selected = if specs.is_empty() { configured } else { specs };
+        self == Self::Auto && selected.iter().any(|s| s.destination.is_some())
+    }
+}
+
 fn excluded(specs: &[Spec<'_>], name: &[u8]) -> bool {
     specs.iter().any(|s| s.mode == Mode::Exclude && s.matches(name))
 }

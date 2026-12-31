@@ -304,6 +304,7 @@ pub(super) fn prepare<H: HashKind>(
     let plan = opts.plan(&list, remote, &specs, &configured, view, &mut session)?;
     let planned = serial.map(|s| &s.planned);
     let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, planned, opts.force, opts.update_head)?;
+    updates::check_tracking(&rows)?;
     let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured, planned)?;
     if let Some(policy) = &mut follow {
         policy.plan_prune(remote.name, &stale)?;
@@ -423,6 +424,7 @@ pub(super) fn prepare<H: HashKind>(
     if plan.follow_tags && !local {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
         let extra = updates::prepare(ctx, &*refs, &backfill, &observed, planned, false, opts.update_head)?;
+        updates::check_tracking(&extra)?;
         if !extra.is_empty() {
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
             if let Some(session) = opts.tag_session(ctx, remote, &store, &ids)? {

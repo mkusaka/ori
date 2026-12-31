@@ -78,7 +78,7 @@ pub(crate) fn prepare_update<H: HashKind>(child: &Context<'_>, target: UpdateTar
     let configured = remote.field(cfg, b".fetch")?.into_iter().map(explicit_spec::<H>).collect::<Result<Vec<_>>>()?;
     let mut opts = Options::default();
     opts.configure(cfg)?;
-    let observed = transfer::updates::tracking(&*effects::refs::store::<H>(child)?, &[], &configured)?;
+    let observed = transfer::updates::fetch_tracking(&*effects::refs::store::<H>(child)?, &[], &configured, opts.tags)?;
     let follow = opts.follow_head::<H>(child, &remote, &[], &configured)?;
     let request = Request { action: b"fetch", opts, remote: &remote, specs: Vec::new(), configured, observed, follow };
     let endpoint = fori_net::endpoint::Endpoint::parse(&remote.url).map_err(|e| Error::invalid(e.to_string()))?;

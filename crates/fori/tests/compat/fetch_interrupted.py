@@ -368,13 +368,88 @@ def redirected_upstream(base, cli, trace, table):
               'upstream redirects retained; clean retry PASS', flush=True)
 
 
-def competing_wanted_ref(base, cli, trace, table, head=False):
+def competing_tags(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    cases = {
+        'explicit': 'origin +refs/tags/release:refs/tags/release',
+        'create': '--force --tags origin',
+        'delete': '--force origin tag release',
+        'all': '--force --tags origin',
+        'configured': 'origin',
+        'tagopt': '--force origin',
+        'auto': 'origin',
+        'backfill': 'origin',
+        'prune': '--prune --prune-tags --force origin',
+        'tracking': 'origin',
+    }
+    for path in ('ordinary', 'atomic', 'staged'):
+        for mode, args in cases.items():
+            root = base/path/mode
+            r = overlap.Repo(root, cli, trace, table, algorithm=algo)
+            r.git('commit -qm third --allow-empty')
+            r.git('clone -q . ../source')
+            r.git('remote add origin ../source')
+            if mode == 'backfill':
+                r.git('-C ../source commit --allow-empty -qm inner')
+            r.git('-C ../source tag release')
+            if mode == 'backfill':
+                r.git('-C ../source commit --allow-empty -qm outer')
+            if mode == 'configured':
+                r.git('config --add remote.origin.fetch +refs/tags/*:refs/tags/*')
+            if mode == 'tagopt':
+                r.git('config remote.origin.tagOpt --tags')
+            dest = 'refs/remotes/origin/main' if mode == 'tracking' else 'refs/tags/release'
+            if mode != 'create':
+                r.git('update-ref '+dest+' HEAD~2')
+            if mode == 'all':
+                r.git('pack-refs --all')
+            if path == 'staged':
+                (r.dot/'modules').mkdir()
+            incoming = r.git('-C ../source rev-parse '+('main' if mode == 'tracking' else 'release'))
+            peer = r.git('rev-parse HEAD^')
+            remove = mode in ('delete', 'auto', 'backfill')
+            change = '-d '+dest if remove else dest+' HEAD^'
+            # The writer finishes after remote selection but before ls-refs.
+            service = root/'move'
+            service.write_text(f'''#!/bin/sh
+set -e
+git update-ref {change}
+git rev-parse HEAD^ >.git/FETCH_HEAD
+exec git-upload-pack "$@"
+''')
+            service.chmod(0o755)
+            flags = 'fetch -q '+('--atomic ' if path == 'atomic' else '')
+            result = r.run(flags+'--upload-pack=../move '+args, exe=cli)
+            assert result.returncode == 128 and b'changed during fetch' in result.stderr, result
+            assert dest.encode() in result.stderr and (r.dot/'FETCH_HEAD').read_bytes() == peer+b'\n'
+            if remove:
+                assert not r.git('for-each-ref '+dest)
+            else:
+                assert r.git('rev-parse '+dest) == peer
+            if mode != 'tracking':
+                assert not r.git('for-each-ref refs/remotes/origin')
+            assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+            # A new invocation observes the peer edit and may intentionally replace it.
+            retry = r.run(flags+args, exe=cli)
+            assert not retry.returncode and r.git('rev-parse '+dest) == incoming, retry
+            r.git('--no-lazy-fetch fsck --full --strict')
+            print(algo, path, mode, 'pre-contact observation and retry PASS', flush=True)
+
+
+def competing_wanted_ref(base, cli, trace, table, head=False, tag=False):
     source = ' HEAD:refs/remotes/origin/main' if head else ''
+    dest = 'refs/remotes/origin/main'
+    remote = 'refs/heads/main'
+    if tag:
+        dest = remote = 'refs/tags/release'
+        source = ' +'+remote+':'+dest
     for staged in (False, True):
         r = overlap.Repo(base/str(staged), cli, trace, table)
         r.git('clone -q . ../source')
         r.git('remote add origin ../source')
-        r.git('update-ref refs/remotes/origin/main HEAD^')
+        r.git('update-ref '+dest+' HEAD^')
+        if tag:
+            r.git('-C ../source tag release')
         r.git('-C ../source config uploadpack.allowRefInWant true')
         r.git('-C ../source commit --allow-empty -qm next')
         next_tip = r.git('-C ../source rev-parse HEAD')
@@ -384,27 +459,29 @@ def competing_wanted_ref(base, cli, trace, table, head=False):
         # The peer advances to the advertised value. A second advance on
         # the server during want-ref must not replace that local receipt.
         peer = r.base/'move'
-        peer.write_bytes(b'''#!/bin/sh
+        peer.write_text(f'''#!/bin/sh
 set -e
-git update-ref refs/remotes/origin/main HEAD
-git rev-parse origin/main >../accepted
+git update-ref {dest} HEAD
+git rev-parse {dest} >../accepted
+cp ../accepted .git/FETCH_HEAD
 git upload-pack --stateless-rpc --advertise-refs "$@"
 git upload-pack --stateless-rpc "$@"
-git -C "$1" update-ref refs/heads/main '''+next_tip+b'''
+git -C "$1" update-ref {remote} {next_tip.decode()}
 exec git upload-pack --stateless-rpc "$@"
 ''')
         peer.chmod(0o755)
         result = r.run('fetch --refetch --upload-pack=../move origin'+source, exe=cli)
         assert result.returncode == 128 and b'changed during fetch' in result.stderr, result
-        assert (r.base/'accepted').read_bytes().strip() == r.git('rev-parse origin/main') == r.b.encode()
-        assert r.git('-C ../source rev-parse HEAD') == next_tip
+        assert (r.dot/'FETCH_HEAD').read_bytes() == (r.base/'accepted').read_bytes()
+        assert (r.base/'accepted').read_bytes().strip() == r.git('rev-parse '+dest) == r.b.encode()
+        assert r.git('-C ../source rev-parse '+remote) == next_tip
         assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
         r.git('fsck --full --strict')
         assert r.run('fetch --refetch origin'+source, exe=cli).returncode == 0
-        assert r.git('rev-parse origin/main') == r.git('rev-parse FETCH_HEAD') == next_tip
+        assert r.git('rev-parse '+dest) == r.git('rev-parse FETCH_HEAD') == next_tip
         r.git('fsck --full --strict')
         print('reftable' if table else 'files', 'staged' if staged else 'ordinary',
-              'wanted HEAD retained peer; clean retry PASS' if head else 'wanted ref retained peer; clean retry PASS',
+              'wanted', 'HEAD' if head else 'tag' if tag else 'ref', 'retained peer; clean retry PASS',
               flush=True)
 
 
@@ -2261,6 +2338,8 @@ def check(base, cli):
         family_preflight(base/('family'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
+        competing_tags(base/('tags'+str(table)), cli, trace, table)
+        competing_wanted_ref(base/('wanted-tag'+str(table)), cli, trace, table, tag=True)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)
         protected_registration(base/('protect-register'+str(table)), cli, table)
