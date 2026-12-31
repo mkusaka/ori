@@ -48,6 +48,9 @@ impl<H: HashKind> Overlay<'_, H> {
     pub(crate) fn installed(&self) -> bool {
         self.labels.is_some()
     }
+    pub(crate) fn conflict_free(&self) -> bool {
+        self.plan.conflicts.is_empty()
+    }
     pub(crate) fn replaces(&self, path: &[u8]) -> bool {
         self.plan.conflicts.contains_key(path)
     }

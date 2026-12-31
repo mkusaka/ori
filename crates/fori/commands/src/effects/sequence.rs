@@ -25,11 +25,20 @@ impl<H: HashKind> Strategy<H> {
     }
     pub(crate) fn publish(self, ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<()> {
         let Self { base, mut updates, .. } = self;
-        let parent_racy = updates.force_write;
+        let parent_racy = std::mem::take(&mut updates.force_write);
+        // Without stale rows, and with no filter or hook to observe it, the second refresh would only write
+        // the same rows again. Checkout rereads the index and compares each racy path it replaces itself.
+        let settled = updates.is_empty()
+            && !updates.filter_ran
+            && base.index.extension(b"REUC").is_none()
+            && !crate::sequence::rebase::has_hook(ctx, "post-index-change")?;
         // The stash child writes unconditionally. The next refresh observes
         // the parent's original racy entries, even after that child wrote.
         updates.force_write = true;
         super::index::LockedIndex::reserve(ctx, &base)?.bind(base)?.check(ctx, updates)?.publish(ctx)?;
+        if settled {
+            return Ok(());
+        }
         let lock = super::index::LockedIndex::<H>::take(ctx)?;
         let base = lock.base();
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;

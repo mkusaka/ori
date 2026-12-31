@@ -1912,7 +1912,8 @@ fn install_checked<H: HashKind>(
     let incremental = recursion.is_none()
         && !unmerged
         && sparse_rules.is_none()
-        && overlay.is_none()
+        // Without conflicts an installed merge is an ordinary stored tree: every path outside the diff is kept.
+        && overlay.as_ref().is_none_or(|o| o.installed() && o.conflict_free())
         && base.index.extension(b"sdir").is_none()
         && base.index.cache_tree()?.and_then(|root| root.valid).is_some_and(|(n, id)| {
             n == base.index.len()
