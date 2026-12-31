@@ -6063,6 +6063,100 @@ def patch_range(r):
     yield step('format-patch', '--encoding=ISO8859-1', '--stdout', '--cover-letter', '-2', 'HEAD^')
 
 
+def converted_history(r):
+    r.write('.gitattributes', b'*.one diff=one\n*.two diff=two\n*.bin -diff\n')
+    for driver in ('one', 'two'):
+        r.setup('config', f'diff.{driver}.textconv', f'echo {driver} >&2; echo {driver}; cat')
+    for path in ('a.one', 'b.two', 'c.one', 'e.one', 'f.bin', 'g.one', 'h.one'):
+        r.write(path, (path.encode() + b'\n') * 5)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for old, new in (('c.one', 'c.two'), ('e.one', 'e.bin'), ('f.bin', 'f.two'),
+                     ('g.one', 'g.two'), ('h.one', 'h.txt')):
+        r.setup('mv', old, new)
+    for path in ('a.one', 'b.two', 'g.two'):
+        r.write(path, (r.cwd / path).read_bytes() + b'hit \n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'changes')
+
+
+def converted_moves(r):
+    converted_history(r)
+    for path in ('c.*', 'g.*', 'h.*'):
+        for flags in (('-p',), ('-R', '-p'), ('--stat', '-p'), ('--numstat',), ('--no-textconv', '-p')):
+            yield step('diff', '-M', *flags, 'HEAD^', 'HEAD', '--', path)
+
+
+def converted_search(r):
+    converted_history(r)
+    for search in ('-Gone', '-Stwo', '-Ghit', '-Sabsent'):
+        for form in ('--name-status', '--raw', '--numstat', '--check', '-p'):
+            yield step('diff', '-M', search, form, 'HEAD^', 'HEAD', '--', 'c.*', 'g.*')
+
+
+def converted_binary(r):
+    converted_history(r)
+    for path in ('e.*', 'f.*'):
+        for flags in (('-Gone',), ('-Gtwo', '-a'), ('-Sone',), ('-Stwo',), ('--stat',), ('--no-textconv',)):
+            yield step('diff', '-M', '-p', *flags, 'HEAD^', 'HEAD', '--', path)
+            yield step('diff', '-M', '--numstat', *flags, 'HEAD^', 'HEAD', '--', path)
+
+
+def converted_copies(r):
+    converted_history(r)
+    r.write('copy.two', (r.cwd / 'a.one').read_bytes())
+    r.setup('add', 'copy.two')
+    for flags in (('-p',), ('--name-status',), ('--numstat',), ('--stat', '-p')):
+        for search in ((), ('-Gtwo',), ('-Sone',), ('-Gabsent',)):
+            yield step('diff', '--cached', '-C', '-C', *flags, *search)
+
+
+def converted_stats(r):
+    converted_history(r)
+    r.setup('config', 'diff.one.textconv', 'echo same; :')
+    for form in ('--stat', '--shortstat', '--numstat', '--raw'):
+        for flags in ((), ('--exit-code',), ('-w',)):
+            yield step('diff', '-p', form, *flags, 'HEAD^', 'HEAD', '--', 'a.*')
+
+
+def converted_additions(r):
+    converted_history(r)
+    r.setup('config', 'diff.one.binary', 'true')
+    r.write('add.one', b'hit\n')
+    r.setup('add', 'add.one')
+    for direction in ((), ('-R',)):
+        for flags in (('-p',), ('--quiet',), ('--numstat',), ('-Ghit',), ('-Shit',),
+                      ('--stat', '-p'), ('--no-textconv', '-Ghit')):
+            yield step('diff', '--cached', *direction, *flags)
+
+
+def converted_order(r):
+    converted_history(r)
+    r.write('order', b'b.*\n')
+    for flags in (('-Oorder',), ('--rotate-to=b.two',), ('--skip-to=b.two',), ('--diff-filter=D',)):
+        for search in (('-Ghit',), ('-Shit', '--pickaxe-all')):
+            yield step('diff', '-p', *flags, *search, 'HEAD^', 'HEAD', '--', 'a.*', 'b.*')
+            yield step('diff', '--name-only', *flags, *search, 'HEAD^', 'HEAD', '--', 'a.*', 'b.*')
+
+
+def converted_probes(r):
+    converted_history(r)
+    for flags in (('--quiet',), ('--no-ext-diff', '--quiet'), ('-s', '--exit-code'),
+                  ('--raw', '--exit-code'), ('--name-status', '-w'), ('-s',)):
+        for search in ((), ('-Ghit',), ('-Shit', '--pickaxe-all')):
+            yield step('diff', '-M', *flags, *search, 'HEAD^', 'HEAD', '--', 'a.*', 'b.*')
+            yield step('diff', '-M', *flags, *search, 'HEAD^', 'HEAD', '--', 'g.*')
+
+
+def converted_plumbing(r):
+    converted_history(r)
+    for command in (('diff-tree',), ('diff-index', '--cached'), ('diff', '--cached')):
+        for flags in (('-p',), ('--check',), ('--name-status',), ('--stat', '-p')):
+            for conversion in ('--textconv', '--no-textconv'):
+                yield step(*command, conversion, '-M', '-Ghit', *flags, 'HEAD^',
+                           *(['HEAD'] if command[0] == 'diff-tree' else []), '--', 'g.*')
+
+
 def diff_drivers(r):
     r.write('.gitattributes', b'*.bin -diff\n')
     r.write('dir/file', b'old\n')
@@ -7568,6 +7662,15 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.describe': descriptions, 'patches.names': names, 'patches.patch-id': patch_ids,
          'patches.trailers': trailers, 'patches.identities': identities, 'patches.cherry': cherry,
          'patches.range-diff': range_diff, 'patches.format-link': format_link,
+         'patches.converted-moves': converted_moves,
+         'patches.converted-search': converted_search,
+         'patches.converted-binary': converted_binary,
+         'patches.converted-additions': converted_additions,
+         'patches.converted-copies': converted_copies,
+         'patches.converted-stats': converted_stats,
+         'patches.converted-order': converted_order,
+         'patches.converted-probes': converted_probes,
+         'patches.converted-plumbing': converted_plumbing,
          'patches.diff-drivers': diff_drivers, 'patches.diff-conflicts': diff_conflicts,
          'patches.combined-gitlink': combined_gitlink,
          'patches.sparse-diff-index': sparse_diff_index, 'patches.patch-range': patch_range,

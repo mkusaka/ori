@@ -35,6 +35,7 @@ pub(crate) struct Drivers {
     prefix: OsString,
     global: Driver,
     named: BTreeMap<Vec<u8>, Driver>,
+    pub(super) has_textconv: bool,
     autocrlf: bool,
     pub(super) total: Cell<usize>,
     counter: Cell<usize>,
@@ -65,11 +66,16 @@ pub(crate) fn function_patterns(key: &[u8], value: Option<&[u8]>) -> Result<Vec<
 }
 
 impl Drivers {
+    pub(super) fn configured_textconv(config: &fori_repo::Config) -> bool {
+        config
+            .entries()
+            .any(|(_, key, value)| key.starts_with(b"diff.") && key.ends_with(b".textconv") && value.is_some())
+    }
     pub(super) fn has_external(&self) -> bool {
         self.global.command.is_some() || self.named.values().any(|d| d.command.is_some())
     }
     pub(super) fn has_program(&self) -> bool {
-        self.has_external() || self.named.values().any(|d| d.convert.is_some())
+        self.has_external() || self.has_textconv
     }
     pub(crate) fn build(
         ctx: Option<&Context<'_>>,
@@ -173,6 +179,7 @@ impl Drivers {
             root: root.to_owned(),
             prefix: ctx.map_or_else(OsString::new, |ctx| OsString::from_vec(ctx.repo.layout.prefix.clone())),
             global,
+            has_textconv: named.values().any(|d| d.convert.is_some()),
             named,
             autocrlf: cfg.get("core.autocrlf") == Some(b"true"),
             total: Cell::new(1),
@@ -296,6 +303,12 @@ impl Input {
 }
 
 impl Choice<'_> {
+    pub(super) fn external_command(&self) -> bool {
+        self.ext.command.is_some()
+    }
+    pub(super) fn converter(&self, mode: u32) -> Option<&OsStr> {
+        self.convert.filter(|_| mode & 0o170000 == 0o100000)
+    }
     pub(super) fn convert<'a>(&self, name: &[u8], data: &'a [u8], mode: u32, work: bool) -> Result<Cow<'a, [u8]>> {
         self.convert_blob(name, data, mode, work, None)
     }
@@ -307,7 +320,7 @@ impl Choice<'_> {
         work: bool,
         key: Option<&[u8]>,
     ) -> Result<Cow<'a, [u8]>> {
-        let Some(program) = self.convert.filter(|_| mode & 0o170000 == 0o100000) else {
+        let Some(program) = self.converter(mode) else {
             return Ok(Cow::Borrowed(data));
         };
         let cache = self.table.zip(key).filter(|_| !work);

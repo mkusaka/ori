@@ -24,9 +24,12 @@ pub(super) struct Batches<'a, H: HashKind> {
     pub high: bool,
 }
 
-pub(super) fn unchanged_blob_stat<H: HashKind>(opts: &Options, p: &Pair<H>) -> bool {
-    // Even -a does not suppress binary detection for metadata-only stats.
-    (opts.stat || opts.numstat) && (p.from.is_some() || p.old.mode != p.new.mode) && p.old.id == p.new.id && blob(p.old)
+pub(super) fn unchanged_blob_body<H: HashKind>(opts: &Options, p: &Pair<H>) -> bool {
+    // Identical blobs may have different textconv drivers across a rename.
+    p.old.id == p.new.id
+        && (p.from.is_some() || p.old.mode != p.new.mode)
+        && blob(p.old)
+        && (opts.stat || opts.numstat || opts.has_textconv())
 }
 
 fn blob<H: HashKind>(item: Item<H>) -> bool {
@@ -126,6 +129,8 @@ impl<'a, H: HashKind> Batches<'a, H> {
         out: &mut Render,
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
+        let stop_on_change =
+            if out.selecting { opts.pickaxe_all } else { opts.quiet && opts.conversion_probe() && opts.has_textconv() };
         let mut changed = false;
         let mut patches = Vec::new();
         // Probe each loose fanout directory once per queue slice, not once per body page.
@@ -149,7 +154,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                     if p.status == b'U' && opts.pickaxe.is_none() || p.directory() {
                         continue;
                     }
-                    if unchanged_blob_stat(opts, p) && q.content(p.old.id).is_none() {
+                    if unchanged_blob_body(opts, p) && q.content(p.old.id).is_none() {
                         self.ids.push(p.old.id);
                     }
                     for item in [p.old, p.new] {
@@ -175,7 +180,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 let dirty = pair.dirty != *b"..";
                 let (old, new) = if pair.directory() || pair.status == b'U' && opts.pickaxe.is_none() {
                     (b"".as_slice(), b"".as_slice())
-                } else if unchanged_blob_stat(opts, pair) {
+                } else if unchanged_blob_body(opts, pair) {
                     let data =
                         body(&mut self.reader, self.display_only, q, pair.old, false, &mut self.old, &mut results)?;
                     (data, data)
@@ -210,7 +215,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 if out.remerge_order && start < out.patch.len() {
                     patches.push((from.unwrap_or(path), start..out.patch.len()));
                 }
-                if out.selecting && opts.pickaxe_all && changed {
+                if changed && stop_on_change {
                     return Ok(true);
                 }
             }

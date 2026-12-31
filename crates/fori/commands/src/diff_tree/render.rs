@@ -273,7 +273,7 @@ impl Render {
         let raw = (file.old, file.new);
         let mut driver_binary = None;
         let (old, new);
-        let file = if let Some(drivers) = opts.drivers.as_ref().filter(|_| !opts.check) {
+        let file = if let Some(drivers) = opts.drivers.as_ref().filter(|_| self.selecting || !opts.check) {
             let mode = if p.old.mode == 0 { p.new.mode } else { p.old.mode };
             let choice = drivers.choose(file.from.unwrap_or(file.path), mode);
             if !opts.explicit_algorithm
@@ -282,6 +282,7 @@ impl Render {
                 (unified.diff.algorithm, unified.diff.minimal) = algorithm;
             }
             if !self.selecting
+                && opts.patch
                 && let Some(changed) =
                     choice.external(opts, &file, &mut self.patch).inspect_err(|_| self.external_failed = true)?
             {
@@ -293,25 +294,44 @@ impl Render {
             {
                 unified.driver = driver;
             }
-            old = choice.convert_blob(
-                file.from.unwrap_or(file.path),
-                file.old,
-                p.old.mode,
-                p.unknown && opts.reverse,
-                (!opts.filesystem).then_some(p.old.id.hex().as_bytes()),
-            )?;
-            new = choice.convert_blob(
-                file.path,
-                file.new,
-                p.new.mode,
-                p.unknown && !opts.reverse,
-                (!opts.filesystem).then_some(p.new.id.hex().as_bytes()),
-            )?;
-            unified.force_text |= choice.binary == Some(false)
-                || matches!(old, std::borrow::Cow::Owned(_))
-                || matches!(new, std::borrow::Cow::Owned(_));
-            driver_binary = choice.binary;
-            File { old: &old, new: &new, ..file }
+            let destination =
+                (file.from.is_some() || p.new.mode != mode).then(|| drivers.choose(file.path, p.new.mode));
+            let after = destination.as_ref().unwrap_or(&choice);
+            let left = choice.converter(p.old.mode).is_some();
+            let right = after.converter(p.new.mode).is_some();
+            let binary = |attr: Option<bool>, bytes: &[u8]| {
+                attr.unwrap_or_else(|| bytes.len() > opts.big_file_threshold || fori_diff::text::is_binary(bytes))
+            };
+            let old_binary = p.old.mode != 0 && binary(choice.binary, file.old);
+            let new_binary = p.new.mode != 0 && binary(after.binary, file.new);
+            if choice.binary.is_some() || after.binary.is_some() || left || right {
+                driver_binary = Some(old_binary || new_binary);
+            }
+            // -G and patch generation test the unconverted sides before starting either helper.
+            let blocked = !unified.force_text && ((!left && old_binary) || (!right && new_binary));
+            let count = self.selecting && matches!(opts.pickaxe, Some(super::pickaxe::Search::Occurrences { .. }));
+            let display = (opts.patch && !opts.quiet || opts.conversion_probe()) && !choice.external_command();
+            if (self.selecting || display) && (left || right) && (!blocked || count) {
+                old = choice.convert_blob(
+                    file.from.unwrap_or(file.path),
+                    file.old,
+                    p.old.mode,
+                    p.unknown && opts.reverse,
+                    (!opts.filesystem).then_some(p.old.id.hex().as_bytes()),
+                )?;
+                new = after.convert_blob(
+                    file.path,
+                    file.new,
+                    p.new.mode,
+                    p.unknown && !opts.reverse,
+                    (!opts.filesystem).then_some(p.new.id.hex().as_bytes()),
+                )?;
+                unified.force_text = true;
+                File { old: &old, new: &new, ..file }
+            } else {
+                unified.force_text |= driver_binary == Some(false);
+                file
+            }
         } else {
             file
         };
@@ -386,7 +406,7 @@ impl Render {
             return Ok(true);
         }
         self.hunks.clear();
-        let unchanged_blob = super::batch::unchanged_blob_stat(opts, p);
+        let unchanged_blob = super::batch::unchanged_blob_body(opts, p);
         let rewrite = p.status == b'M' && p.score != 0;
         let large = raw.0.len().max(raw.1.len()) > opts.big_file_threshold;
         // --binary needs the whole payload. A preceding stat pass can already
@@ -406,7 +426,7 @@ impl Render {
             }
             Stat::Text { added, deleted }
         } else if binary
-            || unchanged_blob && fori_diff::text::is_binary(file.old)
+            || unchanged_blob && driver_binary.is_none() && fori_diff::text::is_binary(file.old)
             || rewrite
                 && !unified.force_text
                 && (fori_diff::text::is_binary(file.old) || fori_diff::text::is_binary(file.new))
@@ -439,16 +459,18 @@ impl Render {
         let unchanged = stat == Stat::Text { added: 0, deleted: 0 } && p.status == b'M' && p.old.mode == p.new.mode;
         let suppressed = unchanged && p.dirty == *b".." && (opts.bodies() || !opts.ignored.is_empty());
         self.suppressed |= suppressed;
-        if suppressed && opts.content_filter() {
-            return Ok(false);
+        let converted = !std::ptr::eq(raw.0, file.old) || !std::ptr::eq(raw.1, file.new);
+        // A converter can hide every hunk without hiding the unconverted diffstat.
+        let raw_stats = suppressed && converted && opts.line_stats() && !opts.quiet;
+        if !suppressed || !opts.content_filter() {
+            if opts.check {
+                return check(self);
+            }
+            if !opts.quiet && opts.names != Names::None {
+                file.names(opts, &mut self.raw)?;
+            }
         }
-        if opts.check {
-            return check(self);
-        }
-        if !opts.quiet && opts.names != Names::None {
-            file.names(opts, &mut self.raw)?;
-        }
-        if suppressed {
+        if suppressed && !raw_stats {
             return Ok(false);
         }
         if !opts.quiet {
@@ -464,7 +486,7 @@ impl Render {
                 {
                     // Diffstat counts the original blobs, even with --text or textconv.
                     Stat::Binary { old: raw.0.len(), new: raw.1.len() }
-                } else if !std::ptr::eq(raw.0, file.old) || !std::ptr::eq(raw.1, file.new) {
+                } else if converted {
                     self.text.stat(raw.0, raw.1, unified)?
                 } else {
                     stat
@@ -475,6 +497,9 @@ impl Render {
                 }
                 if opts.stat || opts.shortstat || opts.numstat {
                     self.stats.record(opts, Some(counts), &file, unchanged_blob)?;
+                }
+                if raw_stats {
+                    return Ok(counts != Stat::Text { added: 0, deleted: 0 });
                 }
             }
             if opts.patch {
@@ -603,7 +628,7 @@ impl Render {
         }
         if p.old.id == p.new.id {
             // Stdin and pipe operands have null object IDs even for distinct contents.
-            if p.dirty == *b".." && !p.old.id.is_null() {
+            if p.dirty == *b".." && !p.old.id.is_null() && self.hunks.is_empty() {
                 return Ok(());
             }
         } else {

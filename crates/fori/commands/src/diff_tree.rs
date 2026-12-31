@@ -368,6 +368,9 @@ fn diff_inner(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
                 || k == b"diff.renames" && v == Some(b"copies")
                 || k.starts_with(b"submodule.") && k.ends_with(b".ignore")
         })
+        // Silent and record-only exit checks can still compare converted contents.
+        && !(args.iter().any(|a| matches!(a.as_bytes(), b"--quiet" | b"--exit-code"))
+            && drivers::Drivers::configured_textconv(&ctx.repo.config))
         // The short staged walk never checks for populated sparse boundaries.
         && !ctx.repo.config.boolean("index.sparse", false)?
         && !ctx.repo.layout.worktree.as_ref().is_some_and(|root| root.join(".gitmodules").is_file())
@@ -534,11 +537,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     if command == Command::Diff && opts.combined_paths && revs.len() < 3 {
         return Err(Error::unsupported("combined paths require a merge comparison"));
     }
+    opts.prepare_quick();
     if command == Command::Diff && revs.len() >= 3 {
         if paths.needs_attributes() || dest.is_some() || !opts.anchors.is_empty() {
             return Err(Error::unsupported("combined diff options"));
         }
-        opts.prepare_quick();
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
         return match ctx.repo.layout.format {
             Format::Sha1 => diff.multi::<Sha1>(ctx, &revs),
@@ -787,7 +790,7 @@ impl<H: HashKind> Output<'_, '_, H> {
                     continue;
                 }
                 if pair.old.id == pair.new.id {
-                    if batch::unchanged_blob_stat(opts, pair) {
+                    if batch::unchanged_blob_body(opts, pair) {
                         ids.push(pair.old.id);
                     }
                     continue;
@@ -889,11 +892,11 @@ impl<H: HashKind> Output<'_, '_, H> {
                 warn_limit("diff.renameLimit", needed);
             }
         }
-        // Selection reads bodies again at emission. Never run a conversion driver twice.
-        self.render.preselected = (opts.pickaxe.is_none() || opts.drivers.is_none())
-            && (opts.order.is_some()
-                || opts.rotate.is_some()
-                || opts.detection == Detection::Copies && (opts.pickaxe.is_some() || !opts.find_objects.is_empty()));
+        // Pickaxe converts before ordering and status filtering. Patch output converts the survivors separately.
+        self.render.preselected = opts.order.is_some()
+            || opts.rotate.is_some()
+            || opts.pickaxe.is_some() && opts.drivers.is_some()
+            || opts.detection == Detection::Copies && (opts.pickaxe.is_some() || !opts.find_objects.is_empty());
         if self.render.preselected {
             self.queue.select_ordered(opts, &mut self.batches, self.render.request, false)?;
         } else {
@@ -1475,7 +1478,12 @@ fn compare<H: HashKind>(
         {
             links.check_index(&base.index)?;
         }
-        let emit = |c: Change<'_, H>| output.tree_entry(c, walk, source.as_mut());
+        let emit = |c: Change<'_, H>| {
+            if output.accept_tree_pair() {
+                output.tree_entry(c, walk, source.as_mut())?;
+            }
+            Ok(())
+        };
         if let Some((base, _)) = &index {
             let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
             let strict = DisplayTrees::<_, false> { store: &store, visit_equal: trees.visit_equal };
@@ -1811,11 +1819,7 @@ impl LogDiff {
         // Exit probes and reversed parents can change which inputs reach textconv.
         if (self.opts.exit || self.opts.reverse)
             && self.opts.textconv
-            && ctx
-                .repo
-                .config
-                .entries()
-                .any(|(_, key, value)| key.starts_with(b"diff.") && key.ends_with(b".textconv") && value.is_some())
+            && drivers::Drivers::configured_textconv(&ctx.repo.config)
         {
             return Err(Error::unsupported(if self.opts.exit {
                 "combined exit checks with textconv"

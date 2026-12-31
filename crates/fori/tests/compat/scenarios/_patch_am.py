@@ -883,6 +883,35 @@ def stream_literals(repo, client):
             assert repo.setup('write-tree') == repo.setup('rev-parse', expected + '^{tree}')
 
 
+def conversion_selection(repo, client):
+    from scenarios.patches import converted_history
+    converted_history(repo)
+    # Distinguish search order from display order, including a skipped destination.
+    for flags, paths, calls in (
+            (['-Ghit', '--skip-to=b.two', '-p'], ['a.*', 'b.*'], 'one one two two two two'),
+            (['-Shit', '--pickaxe-all', '--name-only'], ['a.*', 'b.*'], 'one one'),
+            (['-Ghit', '--check'], ['a.*', 'b.*'], 'one one two two'),
+            (['-Ghit', '--diff-filter=D', '-p'], ['a.*'], 'one one'),
+            (['-Gtwo', '-p'], ['c.*'], 'one two one two'),
+            (['-Gone', '-p'], ['e.*'], ''),
+            (['-Sone', '-p'], ['e.*'], 'one'),
+            (['--quiet'], ['g.*'], 'one'),
+            (['--numstat'], ['c.*'], ''),
+            (['--no-textconv', '-Ghit', '-p'], ['a.*'], '')):
+        args = ['diff', '-M', *flags, 'HEAD^', 'HEAD', '--', *paths]
+        expected = repo.call(repo.git, args)
+        assert expected[0] in (0, 1, 2) and expected[2].split() == calls.encode().split()
+        before = repo.state(raw=True)
+        assert repo.call(client, args) == expected and repo.state(raw=True) == before
+    repo.write('saved', b'peer\n')
+    before = repo.state(raw=True)
+    for config, diagnostic in (('diff.external=echo external >&2; true', b'fatal: not supported by fori yet: external diff with pickaxe\n'),
+                               ('diff.two.textconv=false', b'one\nfatal: unable to read files to diff: g.two\n')):
+        args = ['-c', config, 'diff', '-M', '-Ghit', '-p', '--output=saved', 'HEAD^', 'HEAD', '--', 'g.*']
+        assert repo.call(client, args) == (128, b'', diagnostic)
+        assert repo.state(raw=True) == before
+
+
 def check_attributes(repo, client):
     from scenarios.patches import check_history
     parent, tip = check_history(repo)
@@ -1640,6 +1669,7 @@ if __name__ == '__main__':
         decorated_options(Repo(Path(directory) / 'decorated-options', args.upstream, 'sha256-reftable'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
+        conversion_selection(Repo(Path(directory) / 'conversion-selection', args.upstream, 'sha256-reftable'), client)
         check_attributes(Repo(Path(directory) / 'check-attributes', args.upstream, 'sha256-reftable'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)
         trailer_peers(Repo(Path(directory) / 'trailers', args.upstream, 'sha1-files'), client)

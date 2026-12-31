@@ -477,8 +477,19 @@ impl Options {
     pub(super) fn content_filter(&self) -> bool {
         self.content_exit || !self.ignored.is_empty() || self.unified.diff.whitespace != Whitespace::Exact
     }
+    // Raw/name records and silent exit checks can require a patch comparison without emitting a patch.
+    pub(super) fn conversion_probe(&self) -> bool {
+        self.textconv
+            && !self.check
+            && self.content_filter()
+            && if self.quiet { self.exit } else { self.names != Names::None }
+    }
+    pub(super) fn has_textconv(&self) -> bool {
+        self.drivers.as_ref().is_some_and(|d| d.has_textconv)
+    }
     pub(super) fn bodies(&self) -> bool {
         self.patch
+            || self.conversion_probe() && self.has_textconv()
             || self.check
             || self.break_rewrites
             || !self.ignored.is_empty()
@@ -1101,16 +1112,17 @@ impl Options {
         if !matches!(options.unified.diff.algorithm, fori_diff::text::Algorithm::Patience(_)) {
             options.anchors.clear();
         }
-        if options.bodies() {
+        if options.bodies() || options.conversion_probe() && super::drivers::Drivers::configured_textconv(config) {
             options.drivers = super::drivers::Drivers::build_with_attributes(
                 ctx,
                 config,
                 ctx.and_then(|ctx| ctx.repo.layout.worktree.as_deref()).unwrap_or(cwd),
-                external && options.patch,
-                options.textconv && (options.patch || options.pickaxe.is_some()),
+                external && (options.patch || options.conversion_probe()),
+                options.textconv && (options.patch || options.pickaxe.is_some() || options.conversion_probe()),
                 attributes,
             )?;
-            if options.pickaxe.is_some() && options.drivers.as_ref().is_some_and(|d| d.has_external()) {
+            if options.patch && options.pickaxe.is_some() && options.drivers.as_ref().is_some_and(|d| d.has_external())
+            {
                 return Err(Error::unsupported("external diff with pickaxe"));
             }
         }
