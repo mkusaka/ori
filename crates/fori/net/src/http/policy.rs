@@ -65,6 +65,7 @@ impl Tls {
                 b"GIT_SSL_CERT" => b"sslcert",
                 b"GIT_SSL_KEY" => b"sslkey",
                 b"GIT_SSL_VERSION" => b"sslversion",
+                b"GIT_SSL_CERT_TYPE" | b"GIT_SSL_KEY_TYPE" if value.as_bytes().eq_ignore_ascii_case(b"PEM") => continue,
                 k if k.starts_with(b"GIT_SSL_") || k.starts_with(b"GIT_PROXY_SSL_") => {
                     return Err(Error::unsupported(key.to_string_lossy().into_owned()));
                 }
@@ -93,6 +94,10 @@ fn overrides_and_redirect_policy() -> Result<()> {
     ])?;
     assert_eq!(tls.transport(true), ([0, 12], [b"override".as_slice(), b"roots", b"chain", b"key"]));
     assert_eq!(tls.transport(false), ([1, 12], [b"override".as_slice(), b"roots", b"", b""]));
+    for key in ["GIT_SSL_CERT_TYPE", "GIT_SSL_KEY_TYPE"] {
+        tls.apply_env([(key.into(), "pem".into())])?;
+        assert!(tls.apply_env([(key.into(), "DER".into())]).is_err_and(|e| e.to_string().contains(key)));
+    }
     for key in ["GIT_SSL_CIPHER_LIST", "GIT_PROXY_SSL_CERT"] {
         assert!(tls.apply_env([(key.into(), "ignored".into())]).is_err_and(|e| e.to_string().contains(key)));
     }

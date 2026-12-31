@@ -102,6 +102,9 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
     let mut wildcard = None;
     let mut agent = None;
     let mut retain_session = true;
+    let mut cert_type = None;
+    let mut key_type = None;
+    let mut protected = false;
     for (_, key, value) in config.entries() {
         let Some(rest) = key.strip_prefix(b"http.") else { continue };
         let mut parts = rest.rsplitn(2, |&c| c == b'.');
@@ -196,6 +199,12 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
             b"version" if value == Some(b"HTTP/2") && target.secure => tls.http2 = true,
             b"receivepack" | b"uploadpack" | b"getanyfile" | b"maxrequestbuffer" => (),
             b"sslverify" => tls.verify = config_boolean(value)?,
+            b"sslcerttype" => cert_type = Some(required()?),
+            b"sslkeytype" => key_type = Some(required()?),
+            b"sslcertpasswordprotected" => {
+                protected =
+                    config_boolean(value).map_err(|_| Error::invalid("invalid http.sslCertPasswordProtected"))?;
+            }
             b"sslcainfo" | b"sslcapath" | b"sslcert" | b"sslkey" => {
                 tls.set(name, Some(&configured_path(required()?)?))?;
             }
@@ -240,6 +249,17 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
     }
     if prefs.seconds > u64::from(u32::MAX) {
         return Err(Error::invalid("invalid HTTP low speed time"));
+    }
+    if protected {
+        return Err(Error::unsupported("http.sslCertPasswordProtected"));
+    }
+    // The TLS worker reads only unencrypted PEM. Environment overrides are checked below.
+    for (setting, variable, value) in
+        [("http.sslCertType", "GIT_SSL_CERT_TYPE", cert_type), ("http.sslKeyType", "GIT_SSL_KEY_TYPE", key_type)]
+    {
+        if value.is_some_and(|v| !v.eq_ignore_ascii_case(b"PEM")) && env::var_os(variable).is_none() {
+            return Err(Error::unsupported(setting));
+        }
     }
     tls.environment()?;
     if target.secure || prefs.follow != 0 && super::allowed(config, "https", false)? {

@@ -21,7 +21,7 @@ Read the name after the colon. It can be an option, a configuration key or a con
 | `help.htmlPath` or `help.browser` | Web help needs an installed documentation location and a configured browser. |
 | HTTP or TLS transport helper | Install [both siblings](BUILD.md#http-and-tls-siblings) beside the real executable for HTTPS. There is no fallback to cleartext. |
 | `http.sslVersion` | Use the default (TLS 1.2 or newer), `tlsv1.2` or `tlsv1.3`. Legacy versions are refused. |
-| Other unsupported `http.ssl*`, `http.proxySSL*`, `http.schannel*`, `http.pinnedPubkey`, `GIT_SSL_*` or `GIT_PROXY_SSL_*` | Check [supported TLS settings](BUILD.md#https-settings). Backend, cipher and key-type selection, password prompts, pinning and TLS proxies are not implemented. Do not remove a required security policy to bypass a refusal. |
+| Other unsupported `http.ssl*`, `http.proxySSL*`, `http.schannel*`, `http.pinnedPubkey`, `GIT_SSL_*` or `GIT_PROXY_SSL_*` | Check [supported TLS settings](BUILD.md#https-settings). Only PEM client certificate and key types are supported. Backend and cipher selection, password prompts, pinning and TLS proxies are not implemented. Do not remove a required security policy to bypass a refusal. |
 
 ## Other failures
 

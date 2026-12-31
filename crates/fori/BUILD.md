@@ -98,6 +98,11 @@ directory, or both) instead of the system store. Use a dedicated directory:
 all PEM certificates in its regular files are loaded, not just hashed names.
 `http.sslCert` takes a PEM chain and `http.sslKey` an unencrypted PEM key;
 without a separate key path the certificate file must contain the key too.
+You can specify `http.sslCertType=PEM`, `http.sslKeyType=PEM` and
+`http.sslCertPasswordProtected=false` explicitly. `GIT_SSL_CERT_TYPE` and
+`GIT_SSL_KEY_TYPE` override their respective type settings. Other formats
+and password-protected keys are unsupported. Specifying a type does not
+provide an identity or change certificate verification.
 These four paths and `http.cookieFile` accept absolute paths, paths relative
 to the command directory, or `~/` with an absolute `HOME`. For example,
 `fori config --global http.sslCAInfo '~/.config/git/ca.pem'` selects a CA
