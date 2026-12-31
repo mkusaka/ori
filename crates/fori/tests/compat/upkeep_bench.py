@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'bench'))
 import bench
+from upkeep_operation_graph import graph_ids
 
 
 def snapshot(root, size):
@@ -64,6 +65,23 @@ def verify(ids):
     return dict(objects=len(rows), depth=depth, pack_bytes=pack.stat().st_size)
 
 
+def verify_graph(expected, changed_paths):
+    # Git's verifier also succeeds when neither a graph nor a chain exists.
+    # This complete fixture requests one non-split graph, not an append.
+    graph = Path('.git/objects/info/commit-graph')
+    if not graph.is_file():
+        raise ValueError('missing commit-graph')
+    bench.git('commit-graph', 'verify')
+    if graph_ids(graph, len(expected[0]) // 2) != expected:
+        raise ValueError('commit-graph does not cover the reachable commits')
+    if changed_paths:
+        with graph.open('rb') as stream:
+            count = stream.read(8)[6]
+            chunks = {stream.read(12)[:4] for _ in range(count)}
+        if not {b'BIDX', b'BDAT'} <= chunks:
+            raise ValueError('commit-graph lacks requested changed-path filters')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', type=Path, required=True)
@@ -81,6 +99,7 @@ def main():
         args.exe = bench.launcher(root)
         bench.environment(root)
         reset = snapshot(root, args.size)
+        commits = sorted(bench.git('-c', 'core.commitGraph=false', 'rev-list', '--all').splitlines())
         empty = root / 'input'
         empty.touch()
         for cmd in [('gc', '--no-detach', '-q'), ('repack', '-adqn'),
@@ -89,7 +108,8 @@ def main():
                        starts=1, reference=bench.reference('plain'), cold=False, state='ok', rss_limit=args.rss_limit)
             commands = [[tool, *cmd] for tool in tools]
             bench.run(row, commands, empty, (reset, reset), args)
-            results.append(row)
+            # An interrupted verification must not leave an apparently valid row.
+            results.append(dict(row, state='unverified') if row['state'] == 'ok' else row)
             out.write_text(json.dumps(results))
             if row['state'] != 'ok':
                 print(row, flush=True)
@@ -103,7 +123,7 @@ def main():
                 subprocess.run(command, check=True)
                 bench.git('fsck', '--full')
                 if cmd[0] != 'repack':
-                    bench.git('commit-graph', 'verify')
+                    verify_graph(commits, cmd[0] == 'commit-graph')
                 if ids is not None:
                     sizes.append(verify(ids)['pack_bytes'])
                 else:
@@ -113,6 +133,7 @@ def main():
             row['peak_bytes'] = peaks
             row['size_ok'] = sizes[1] * 100 <= sizes[0] * 101
             row['memory_ok'] = peaks[1] <= min(2 * peaks[0], args.rss_limit)
+            results[-1] = row
             print(row['name'], 'ratio', row['ratio'], 'pack bytes', sizes, 'peak bytes', peaks, flush=True)
             out.write_text(json.dumps(results))
         os.chdir(out.parent)

@@ -955,6 +955,12 @@ inconsistent receipts. It also rejects unfinished checkpoints: each replica
 must report `gc`, `repack` and `commit-graph` for its size, with 20 pairs
 per operation and successful pack-size and memory checks.
 
+A successful timing row remains `unverified` until the untimed replays
+finish. For `gc` and `commit-graph write`, Git verification alone is not
+sufficient: it also succeeds without a graph. Require the fixture's single
+graph to contain exactly the commits reachable before running either arm.
+The explicit `--changed-paths` write must also produce both Bloom chunks.
+
 The summary still shows available replicas after a failed matrix or a
 missing file. A failed join discards its own table, not the other panel.
 The job stays red in all three cases. Check the raw logs for failures;
@@ -986,6 +992,11 @@ boundary before timing. Tiny mode substitutes four synthetic snapshots.
 Go source. Both require a clean checkout of the source tip. Depth one must
 stop at that tip. The blobless clone must fetch the checkout, retain the full
 history and still omit historical blobs. Verification disables lazy fetching.
+
+Before timing `worktree add` or `worktree remove`, compare Git's NUL-separated
+worktree listings after each arm. Add must register a clean detached checkout
+at the requested path and commit. Remove must delete both the checkout and
+its administrative entry. Matching stdout alone cannot establish either result.
 
 `status-20`, `add-20` and `commit-20` launch all children before waiting.
 The timing panel uses small to limit disk space. Each detached worktree gets

@@ -330,7 +330,39 @@ def check_parallel(git, label, directory):
     return results
 
 
+def check_worktree(git, label, path):
+    # The fixture starts with just the primary checkout. A successful remove
+    # can print nothing, and an add's progress line doesn't prove a checkout.
+    admin = Path('.git/worktrees')
+    try:
+        entries = list(admin.iterdir())
+    except FileNotFoundError:
+        entries = []
+    listing = git('worktree', 'list', '--porcelain', '-z')
+    if label == 'worktree-remove':
+        if entries or listing.count(b'\0\0') != 1:
+            raise ValueError('worktree remove left a registration')
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return listing
+        raise ValueError('worktree remove left the checkout path')
+
+    head = git('rev-parse', 'HEAD').strip()
+    record = b'worktree ' + os.fsencode(path) + b'\0HEAD ' + head + b'\0detached\0\0'
+    if len(entries) != 1 or listing.count(b'\0\0') != 2 or not listing.endswith(record):
+        raise ValueError('expected one detached checkout registered at HEAD')
+    if (not (path / '.git').is_file()
+            or git('-C', path, 'rev-parse', '--absolute-git-dir') != os.fsencode(entries[0].absolute()) + b'\n'
+            or git('-C', path, 'rev-parse', '--show-toplevel') != os.fsencode(path) + b'\n'
+            or git('-C', path, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all')):
+        raise ValueError('missing, misdirected or dirty linked checkout')
+    return listing
+
+
 def check_edit(git, label, cmd):
+    if label in ('worktree-add', 'worktree-remove'):
+        return check_worktree(git, label, Path(cmd[-1]))
     if label.startswith('clone-'):
         return check_clone(git, label)
     if label.startswith('fetch-'):

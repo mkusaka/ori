@@ -1426,6 +1426,86 @@ class Measurement(unittest.TestCase):
             with self.subTest(label=label), self.assertRaises(ValueError):
                 bench.cases.check_edit(unchanged, label, [])
 
+    @contextlib.contextmanager
+    def linked_fixture(self):
+        git = Path(os.getenv('FORI_GIT', 'git'))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', git, create=True):
+            root = Path.cwd()
+            bench.environment(root)
+            bench.git('init', '-q', '-b', 'main', 'repo')
+            os.chdir('repo')
+            Path('tracked').write_text('base\n')
+            bench.git('add', 'tracked')
+            bench.git('commit', '-qm', 'base')
+            yield root / 'linked checkout'
+
+    def test_worktree_output_alone_never_starts_measurement(self):
+        from types import SimpleNamespace
+
+        for action in ('add', 'remove'):
+            with self.subTest(action=action), self.linked_fixture() as linked:
+                def reset():
+                    if linked.exists():
+                        bench.git('worktree', 'remove', linked)
+                    if action == 'remove':
+                        bench.git('worktree', 'add', '-q', '--detach', linked)
+
+                reset()
+                args = ['worktree', action]
+                if action == 'add':
+                    args.append('--detach')
+                args.append(linked)
+                output = bench.git(*args)
+                real = [bench.A, *args]
+                noop = [sys.executable, '-c', 'import sys; sys.stdout.buffer.write(sys.argv[1].encode())',
+                        output.decode(), linked]
+                row = dict(name=f'small/worktree-{action}/plain', group='Worktrees',
+                           starts=1, state='ok', cold=False)
+                with patch.object(bench, 'measure', return_value=dict(wall_ns=1)) as measure:
+                    for other in (real, noop):
+                        sample = row.copy()
+                        bench.run(sample, [real, other], Path(os.devnull), [reset, reset],
+                                  SimpleNamespace(pairs=1, exe=None))
+                        if other is real:
+                            self.assertEqual(sample['state'], 'ok', sample)
+                            self.assertEqual(measure.call_count, 2)
+                            measure.reset_mock()
+                        else:
+                            self.assertEqual(sample['state'], 'invalid')
+                            self.assertIn('incorrect edit', sample['error'])
+                            measure.assert_not_called()
+
+    def test_worktree_add_requires_detached_clean_checkout_at_the_requested_path(self):
+        with self.linked_fixture() as linked:
+            cmd = [bench.A, 'worktree', 'add', '--detach', linked]
+            bench.git('worktree', 'add', '-q', '-b', 'other', linked)
+            with self.assertRaisesRegex(ValueError, 'detached'):
+                bench.cases.check_edit(bench.git, 'worktree-add', cmd)
+            bench.git('-C', linked, 'switch', '-q', '--detach')
+            bench.cases.check_edit(bench.git, 'worktree-add', cmd)
+            (linked / 'tracked').unlink()
+            with self.assertRaisesRegex(ValueError, 'dirty'):
+                bench.cases.check_edit(bench.git, 'worktree-add', cmd)
+            bench.git('-C', linked, 'reset', '--hard', '-q')
+            (linked / '.git').unlink()
+            with self.assertRaises(ValueError):
+                bench.cases.check_edit(bench.git, 'worktree-add', cmd)
+
+    def test_worktree_remove_requires_both_halves_gone(self):
+        with self.linked_fixture() as linked:
+            cmd = [bench.A, 'worktree', 'remove', linked]
+            bench.git('worktree', 'add', '-q', '--detach', linked)
+            shutil.rmtree(linked)
+            with self.assertRaisesRegex(ValueError, 'registration'):
+                bench.cases.check_edit(bench.git, 'worktree-remove', cmd)
+            bench.git('worktree', 'prune', '--expire=now')
+            linked.symlink_to('missing')
+            with self.assertRaisesRegex(ValueError, 'checkout'):
+                bench.cases.check_edit(bench.git, 'worktree-remove', cmd)
+            linked.unlink()
+            bench.cases.check_edit(bench.git, 'worktree-remove', cmd)
+
     def test_parallel_results(self):
         def git(*args):
             if args[0] != "-C":
