@@ -2296,6 +2296,115 @@ def retained_peers(base, trace, table):
         retained_pool_peer(base, trace, table, seed, 'fetch', change)
 
 
+def populated_peer(base, trace, table, seed, mode, case):
+    r = Repo(base/(mode + '-' + case), FORI, trace, table, seed=seed)
+    root = r.root/'sub'
+    admin = r.dot/'modules/sub'
+    index = admin/'index'
+    alternate = admin/'objects/info/alternates'
+    old = r.git('-C sub rev-parse HEAD')
+    target = r.git('rev-parse :sub')
+    check(old != target and not (root/'two').exists(), case)
+    if case in ('rewrite', 'replace', 'borrow'):
+        alternate.write_bytes((str(r.dot/'objects') + '\n').encode())
+    if case == 'staged':
+        clean = index.read_bytes()
+        r.git('-C sub update-index --force-remove one')
+        staged = index.read_bytes()
+        index.write_bytes(clean)
+    before = []
+
+    def image(path):
+        return (path.stat().st_ino, path.read_bytes()) if path.exists() else None
+
+    original_alternate = image(alternate)
+
+    def state():
+        files = (r.dot/'index', r.dot/'config', r.root/'.gitmodules', index, admin/'config',
+                 root/'.git', alternate, root/'one', root/'two')
+        return ([image(path) for path in files], root.stat().st_ino, admin.stat().st_ino,
+                r.git('-C sub rev-parse HEAD'), r.run('-C sub symbolic-ref -q HEAD').stdout)
+
+    def replace(path, data):
+        draft = path.with_name('peer-file')
+        draft.write_bytes(data)
+        draft.replace(path)
+
+    def edit():
+        if case == 'parent':
+            r.git('update-index --cacheinfo 160000,' + old.decode() + ',sub')
+        elif case == 'manifest':
+            r.git('config -f .gitmodules submodule.sub.update none')
+        elif case == 'policy':
+            r.git('config submodule.sub.update none')
+        elif case == 'attach':
+            r.git('-C sub branch peer HEAD')
+            r.git('-C sub symbolic-ref HEAD refs/heads/peer')
+        elif case == 'config':
+            r.git('-C sub config test.peer kept')
+        elif case == 'pointer':
+            replace(root/'.git', (root/'.git').read_bytes())
+        elif case == 'index':
+            replace(index, index.read_bytes())
+        elif case == 'staged':
+            replace(index, staged)
+        elif case == 'introduce':
+            alternate.write_bytes((str(r.dot/'objects') + '\n').encode())
+        elif case == 'rewrite':
+            alternate.write_bytes(alternate.read_bytes() + b'# peer\n')
+        elif case == 'replace':
+            replace(alternate, alternate.read_bytes())
+        elif case == 'directory':
+            prior = r.root/'prior'
+            root.rename(prior)
+            root.mkdir()
+            for path in prior.iterdir():
+                path.rename(root/path.name)
+        elif case == 'unrelated':
+            r.git('-C sub branch peer HEAD')
+        before.append(state())
+
+    ok = case in ('unchanged', 'unrelated', 'borrow')
+    force = ' --force' if mode == 'force' else ''
+    command = '-c protocol.file.allow=always submodule update' + force + ' sub'
+    gate = 'after-create modules/sub/index.lock'
+    result = r.overlap(command, gate, '-C sub rev-parse HEAD', receipt=edit, pause_candidate=True,
+                       held=['modules/sub/index.lock'], success=(ok, True))
+    check(result == (0 if ok else 128, 0) and not r.errors, (mode, case, result, r.errors))
+    if mode == 'fetch':
+        check(r.git('-C sub rev-parse origin/main') == target, (case, 'missing published fetch'))
+    if ok:
+        check(r.git('-C sub rev-parse HEAD') == target and (root/'two').is_file(), (mode, case))
+        check(r.run('-C sub symbolic-ref -q HEAD').returncode == 1, case)
+        if case == 'unrelated':
+            check(r.git('-C sub rev-parse peer') == old, case)
+        check(image(alternate) == original_alternate, case)
+    else:
+        check(before == [state()] and not (root/'two').exists(), (mode, case, 'changed disputed checkout'))
+    check(not list(r.dot.rglob('*.lock')), (mode, case, 'left a lock'))
+    r.git('fsck --strict')
+    r.git('-C sub fsck --strict')
+
+
+def populated_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    backend = 'reftable' if table else 'files'
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = backend
+    seed.git('clone -q . ../origin')
+    seed.git('-c protocol.file.allow=always submodule add -q ../origin sub')
+    seed.git('commit -qm register')
+    seed.git('-C sub switch -q --detach HEAD^')
+    check(seed.git('-C sub rev-parse --show-ref-format') == backend.encode(), backend)
+    for mode in ('local', 'force', 'fetch'):
+        if mode == 'fetch':
+            seed.git('-C ../origin commit --allow-empty -qm incoming')
+            tip = seed.git('-C ../origin rev-parse HEAD').decode()
+            seed.git('update-index --cacheinfo 160000,' + tip + ',sub')
+        for case in ('parent', 'manifest', 'policy', 'attach', 'config', 'pointer', 'index', 'staged',
+                     'introduce', 'rewrite', 'replace', 'directory', 'unrelated', 'borrow', 'unchanged'):
+            populated_peer(base, trace, table, seed, mode, case)
+
+
 def local_siblings(base, trace, table):
     backend = 'reftable' if table else 'files'
     cases = ('stage', 'attach', 'config', 'index', 'manifest', 'policy', 'unchanged')
@@ -4285,6 +4394,7 @@ def main():
                 attached_peers(base/('attached-' + backend), trace, backend == 'reftable')
                 initial_peers(base/('initial-' + backend), trace, backend == 'reftable')
                 retained_peers(base/('retained-' + backend), trace, backend == 'reftable')
+                populated_peers(base/('populated-' + backend), trace, backend == 'reftable')
                 local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):

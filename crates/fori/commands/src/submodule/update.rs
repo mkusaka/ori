@@ -548,10 +548,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     let mut listing = plan.opts.listing();
     for (position, change) in changes.into_iter().enumerate() {
         let Move { repo, dir, head, checkout, target, display } = change;
-        parent.check(&ctx.repo)?;
         let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
         child.optional_locks = ctx.optional_locks;
-        checkout.check(&child, head)?;
+        let verify = |repo: &Repository| {
+            parent.check(&ctx.repo)?;
+            checkout.check(repo, &ctx.overrides, head)
+        };
+        verify(&child.repo)?;
         let target = match target {
             batch::Prepared::Blocked => {
                 if last_blocked == Some(position) {
@@ -568,8 +571,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 let id = pending.target();
                 let published = pending.publish(&mut child)?;
                 // Even a no-op must revalidate the checkout after fetch publication.
-                parent.check(&ctx.repo)?;
-                checkout.check(&child, head)?;
+                verify(&child.repo)?;
                 match published {
                     PublishedTarget::Prepared if !plan.opts.force && head == Some(id) => continue,
                     PublishedTarget::Prepared => id,
@@ -616,12 +618,14 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             }
             continue;
         }
-        let mut args = vec![OsString::from("-q"), OsString::from("--detach")];
-        if plan.opts.force {
-            args.push("-f".into());
-        }
-        args.push(target.to_string().into());
-        let status = switch::checkout(&mut child, &args)?;
+        // Keep the exact gitlink pin and recheck the plan under the child's index lock.
+        let hex = target.hex();
+        let detached = if plan.opts.force {
+            switch::Reconnected::Detached(hex.as_bytes())
+        } else {
+            switch::Reconnected::Staged(hex.as_bytes())
+        };
+        let status = switch::checkout_reconnected(&mut child, detached, &verify)?;
         if status != ExitStatus::Success {
             checkout_failure(target, &display)?;
             report_parents(position)?;

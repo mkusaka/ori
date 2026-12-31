@@ -8552,6 +8552,49 @@ def module_helper_clone_options(r):
     assert r.setup('-C', '../copy/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
 
 
+def module_populated_checkout(r):
+    registered_child(r)
+    admin = r.root/'.git/modules/sub'
+    alternate = admin/'objects/info/alternates'
+    listing = admin/'borrowed'
+    listing.write_bytes((str(r.base/'child/.git/objects') + '\n').encode())
+    alternate.symlink_to('../../borrowed')
+    before = listing.stat().st_ino, listing.read_bytes(), alternate.lstat().st_ino
+    pin = r.setup('rev-parse', ':sub').strip()
+    hook = admin/'hooks/post-checkout'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('#!/bin/sh\nprintf "%s %s %s\\n" "$1" "$2" "$3" >receipt\n')
+    hook.chmod(0o755)
+    for command, flags in (('submodule', ()), ('submodule--helper', ('--force',))):
+        r.setup('-C', 'sub', 'switch', '-q', '--detach', 'HEAD^')
+        old = r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip()
+        (r.root/'sub/receipt').unlink()
+        if flags:
+            r.write('sub/a', b'discard')
+            r.setup('-C', 'sub', 'add', 'a')
+        yield step(command, 'update', '--checkout', *flags, 'sub')
+        assert r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip() == pin
+        assert (r.root/'sub/receipt').read_bytes() == old + b' ' + pin + b' 1\n'
+        assert (r.root/'sub/a').read_bytes() == b'two'
+        assert (listing.stat().st_ino, listing.read_bytes(), alternate.lstat().st_ino) == before
+        r.setup('-C', 'sub', 'fsck', '--strict')
+
+
+def module_embedded_checkout(r):
+    registered_child(r)
+    r.setup('submodule', 'deinit', '-q', 'sub')
+    r.setup('clone', '-q', '../child', 'sub')
+    r.setup('config', 'submodule.sub.url', '../child')
+    r.setup('-C', 'sub', 'switch', '-q', '--detach', 'HEAD^')
+    admin = r.root/'sub/.git'
+    identity = admin.stat().st_ino
+    yield step('submodule', 'update', '--no-fetch', 'sub')
+    assert admin.is_dir() and admin.stat().st_ino == identity
+    assert r.setup('-C', 'sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+    assert (r.root/'sub/a').read_bytes() == b'two'
+    r.setup('-C', 'sub', 'fsck', '--strict')
+
+
 def module_update_modes(r):
     registered_child(r)
     branch = r.setup('-C', 'sub', 'symbolic-ref', '--short', 'HEAD').strip().decode()
@@ -9308,6 +9351,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.require-clone': module_require_clone,
          'submodule.update-prefix': module_update_prefix,
          'submodule.recursive-prefix': module_recursive_prefix,
+         'submodule.populated-checkout': module_populated_checkout,
+         'submodule.embedded-checkout': module_embedded_checkout,
          'submodule.update-modes': module_update_modes,
          'submodule.update-values': module_update_values,
          'submodule.update-verbosity': module_update_verbosity,

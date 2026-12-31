@@ -3,13 +3,15 @@
 use super::{Context, Destination, Error, HashKind, Id, Move, PreparedUpdate, Result, prepare_update, switch};
 use crate::{prune_packed::Stamp, revision, submodule::children};
 use fori_repo::Repository;
-use std::{io, os::unix::fs::MetadataExt, path::Path};
+use std::{ffi::OsString, io, os::unix::fs::MetadataExt, path::Path};
 
 // Force applies to the inspected index, not a peer's new staging while
 // a fetch or an earlier sibling's checkout was running.
 pub(super) struct Checkout {
     name: Vec<u8>,
     index: Option<Stamp>,
+    gitfile: Option<Stamp>,
+    alternates: Option<Stamp>,
     root: (u64, u64),
     admin: (u64, u64),
 }
@@ -22,6 +24,22 @@ fn directory(path: &Path) -> Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+// Populated children can already have a symlink to an alternates file.
+// Watch the file the object reader follows without imposing clone policy here.
+fn alternates(objects: &Path) -> Result<Option<Stamp>> {
+    let path = objects.join("info/alternates");
+    match path.metadata() {
+        Ok(meta) => Ok(Some(Stamp::from_metadata(&meta))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("inspect", path, e)),
+    }
+}
+
+fn gitfile(root: &Path, admin: &Path) -> Result<Option<Stamp>> {
+    let dot = root.join(".git");
+    if dot == admin { Ok(None) } else { Stamp::get(&dot) }
+}
+
 impl Checkout {
     pub(super) fn capture(repo: &Repository, name: Vec<u8>) -> Result<Self> {
         let layout = &repo.layout;
@@ -29,28 +47,42 @@ impl Checkout {
         Ok(Self {
             name,
             index: Stamp::get(&layout.index_file)?,
+            gitfile: gitfile(root, &layout.git_dir)?,
+            alternates: alternates(&layout.objects_dir)?,
             root: directory(root)?,
             admin: directory(&layout.git_dir)?,
         })
     }
 
-    pub(super) fn check<H: HashKind>(&self, child: &Context<'_>, head: Option<Id<H>>) -> Result<()> {
-        let root = child.root()?;
-        let layout = &child.repo.layout;
+    pub(super) fn check<H: HashKind>(
+        &self,
+        repo: &Repository,
+        overrides: &[OsString],
+        head: Option<Id<H>>,
+    ) -> Result<()> {
+        let layout = &repo.layout;
+        let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         if directory(root)? != self.root
             || directory(&layout.git_dir)? != self.admin
+            || gitfile(root, &layout.git_dir)? != self.gitfile
             || Repository::resolve_child_git_dir(root)?.as_ref() != Some(&layout.git_dir)
         {
             return Err(Error::invalid("submodule directory changed during update"));
         }
-        let current = Repository::discover_child(root, &child.overrides)?;
+        let current = Repository::discover_child(root, overrides)?;
         if current.layout.git_dir != layout.git_dir
             || current.layout.common_dir != layout.common_dir
             || current.layout.worktree != layout.worktree
             || current.layout.index_file != layout.index_file
-            || !super::same_config(&current.config, &child.repo.config)
+            || current.layout.objects_dir != layout.objects_dir
+            || current.layout.ref_storage != layout.ref_storage
+            || current.layout.ref_payload != layout.ref_payload
+            || !super::same_config(&current.config, &repo.config)
         {
             return Err(Error::invalid("submodule configuration changed during update"));
+        }
+        if alternates(&layout.objects_dir)? != self.alternates {
+            return Err(Error::invalid("submodule alternates changed during update"));
         }
         let resolved = revision::head::<H>(&current.layout)?;
         if resolved.id != head || resolved.name != self.name || Stamp::get(&layout.index_file)? != self.index {
@@ -81,7 +113,7 @@ impl<H: HashKind> Move<H> {
                 if child.repo.config.boolean("submodule.recurse", false)? || head.is_none() {
                     return Err(Error::unsupported("recursive or unborn submodule fetch"));
                 }
-                checkout.check(&child, head)?;
+                checkout.check(&child.repo, &child.overrides, head)?;
                 let pending = prepare_update(&child, request)?;
                 (pending.target(), Some(pending))
             }
