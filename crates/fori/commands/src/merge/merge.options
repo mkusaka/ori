@@ -14,6 +14,7 @@
 -e --edit --no-edit|edit the merge message
 --cleanup=<mode>|choose message cleanup rules
 --signoff --no-signoff|control the sign-off trailer
+-S --gpg-sign[=<key>] --no-gpg-sign|control commit signing
 --verify --no-verify|control merge hooks
 --verify-signatures --no-verify-signatures|control tip signature checks
 -n --stat --no-stat --summary --no-summary|control the change summary

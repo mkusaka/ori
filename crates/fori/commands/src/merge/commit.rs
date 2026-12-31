@@ -22,7 +22,7 @@ fn prepare<H: HashKind>(
     }
     let mut template = title.to_vec();
     let comment = editor::comment(ctx)?;
-    if !template.ends_with(b"\n") {
+    if (opts.edit || opts.signoff) && !template.ends_with(b"\n") {
         template.push(b'\n');
     }
     if opts.signoff {
@@ -122,5 +122,8 @@ pub(super) fn record<H: HashKind>(
     }
     body.push(b'\n');
     body.extend_from_slice(&message);
+    if let Some(key) = opts.signing.as_deref() {
+        crate::sequence::sign::<H>(ctx, &mut body, key)?;
+    }
     objects.write(ObjectKind::Commit, &body).map(Some)
 }

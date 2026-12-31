@@ -5,6 +5,7 @@ mod plan;
 mod promised;
 pub(crate) mod rebase;
 mod record;
+pub(crate) use record::sign;
 mod resolution;
 pub(crate) use resolution::{merge as continue_merge, merge_parents};
 mod resume;
@@ -272,7 +273,7 @@ fn configured_cleanup(ctx: &Context<'_>) -> Option<Cleanup> {
 }
 
 // The key is optional and always attached. An empty one selects the configured key.
-fn signing_option(arg: &[u8]) -> Option<Option<Vec<u8>>> {
+pub(crate) fn signing_option(arg: &[u8]) -> Option<Option<Vec<u8>>> {
     match arg {
         b"--no-gpg-sign" => Some(None),
         b"--gpg-sign" => Some(Some(Vec::new())),

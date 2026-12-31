@@ -22,6 +22,7 @@
 --committer-date-is-author-date --no-committer-date-is-author-date|copy the author timestamp
 --ignore-date --reset-author-date --no-ignore-date --no-reset-author-date|renew the author timestamp
 --signoff --no-signoff|control the sign-off trailer
+-S --gpg-sign[=<key>] --no-gpg-sign|control commit signing
 --trailer <text> --no-trailer|add or clear trailers
 --verify --no-verify|control the pre-rebase hook
 --rerere-autoupdate --no-rerere-autoupdate|stage reused conflict resolutions

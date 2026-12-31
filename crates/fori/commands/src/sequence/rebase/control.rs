@@ -511,9 +511,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         None | Some(b"") => None,
         _ => return Err(Error::invalid("invalid saved rerere option")),
     };
-    if read(&dir, "gpg_sign_opt")?.is_some() {
-        return Err(Error::unsupported("saved rebase option"));
-    }
+    // Only the option saved at the start selects signing, not the current configuration.
+    let signing = read(&dir, "gpg_sign_opt")?
+        .map(|raw| {
+            let key = raw.strip_suffix(b"\n").unwrap_or(&raw).strip_prefix(b"-S");
+            key.map(<[u8]>::to_vec).ok_or_else(|| Error::invalid("invalid saved rebase signing option"))
+        })
+        .transpose()?;
     let ignore_date = read(&dir, "ignore_date")?.is_some();
     let done = read(&dir, "done")?;
     labels.check_history(ctx, done.as_deref().unwrap_or_default(), true)?;
@@ -651,7 +655,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         force: signoff || author_date || ignore_date,
         root: sentinel == Some(tip),
         strategy: crate::sequence::strategy::Strategy::load(&dir)?,
-        commit_hook: super::has_hook(ctx, "post-commit")? || super::has_hook(ctx, "prepare-commit-msg")?,
+        commit_hook: signing.is_some()
+            || super::has_hook(ctx, "post-commit")?
+            || super::has_hook(ctx, "prepare-commit-msg")?,
         quiet: read(&dir, "quiet")?.is_some(),
         verbose: read(&dir, "verbose")?
             .map(|_| crate::diff_tree::LogDiff::parse(ctx, &["--stat".into()]))
@@ -673,6 +679,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         action: Action::Pick,
         opts: Options {
             signoff,
+            signing,
             author_date,
             ignore_date,
             rerere_auto,

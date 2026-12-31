@@ -54,13 +54,9 @@ fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>)
 }
 
 pub(super) fn check_todo(ctx: &Context<'_>) -> Result<()> {
-    let config = &ctx.repo.config;
     editor::comment(ctx)?;
     super::super::edited_cleanup(ctx)?;
-    if config.boolean("commit.gpgsign", false)? {
-        return Err(Error::unsupported("rebase commit settings"));
-    }
-    config.boolean("commit.status", true)?;
+    ctx.repo.config.boolean("commit.status", true)?;
     Ok(())
 }
 
@@ -191,6 +187,15 @@ pub(super) fn script_author(script: &[u8]) -> Option<Vec<u8>> {
     Some([name.trim_ascii(), b" <", email.trim_ascii(), b"> ", date.as_bytes()].concat())
 }
 
+fn merge_head<H: HashKind>(ctx: &Context<'_>) -> Result<Option<Id<H>>> {
+    let Some(raw) = crate::sequence::resume::read(&ctx.repo.layout.git_dir, "MERGE_HEAD")? else { return Ok(None) };
+    let raw = raw.trim_ascii_end();
+    if raw.contains(&b'\n') {
+        return Err(Error::unsupported("octopus rebase"));
+    }
+    Id::parse(raw).map(Some)
+}
+
 pub(super) struct Resolution<H: HashKind> {
     purpose: Purpose,
     parent: Option<Id<H>>,
@@ -256,7 +261,9 @@ impl<H: HashKind> Resolution<H> {
                 purpose = Purpose::EditFold;
             }
         }
-        Ok(Some(Self { tree: ready.tree, author, template, purpose, parent, second: None }))
+        // A merge that stopped after its checkout still needs its other parent.
+        let second = if amend.is_none() { merge_head(ctx)? } else { None };
+        Ok(Some(Self { tree: ready.tree, author, template, purpose, parent, second }))
     }
     pub(super) fn amend(
         ctx: &mut Context<'_>,
@@ -327,12 +334,15 @@ impl<H: HashKind> Resolution<H> {
         if purpose != Purpose::CleanFold && config.boolean("commit.status", true)? {
             let cleanup = machine.opts.cleanup.unwrap_or(Cleanup::Strip);
             let start = template.len();
+            let merging = purpose == Purpose::Continue && second.is_some();
             let picking = machine.refs.resolve(fori_refs::RefName::new(b"CHERRY_PICK_HEAD")?)?.id.is_some();
             if picking {
                 if cleanup == Cleanup::Scissors {
                     commit::append_cut(&mut template, b"#");
                 }
                 template.extend_from_slice(record::PICK_ADVICE);
+            } else if merging {
+                template.extend_from_slice(resolution::MERGE_ADVICE);
             }
             let hex = onto.hex();
             let short = revision::abbreviated(machine.objects, onto, &hex, machine.minimum)?;
@@ -361,7 +371,9 @@ impl<H: HashKind> Resolution<H> {
             template.extend_from_slice(short);
             template.push(b'\n');
             position.progress(machine, Some(&mut template))?;
-            if branch == b"detached HEAD" {
+            if merging {
+                template.extend_from_slice(b"\n# All conflicts fixed but you are still merging.\n#\n");
+            } else if branch == b"detached HEAD" {
                 template.extend_from_slice(b"# You are currently rebasing.\n#\n");
             } else {
                 if matches!(purpose, Purpose::Reword | Purpose::ContinueEdit | Purpose::EditFold) {
@@ -472,7 +484,9 @@ impl<H: HashKind> Resolution<H> {
             (Some(first), Some(other)) => &[first, other],
             _ => self.parent.as_slice(),
         };
-        let id = super::write_commit(ctx, machine, self.tree, parents, &self.author, &text, fold_source)?;
+        let Some(id) = super::write_commit(ctx, machine, self.tree, parents, &self.author, &text, fold_source)? else {
+            return Ok(None);
+        };
         let verb: &[u8] = match self.purpose {
             Purpose::Continue
             | Purpose::ContinueEdit
@@ -485,6 +499,9 @@ impl<H: HashKind> Resolution<H> {
             Purpose::Fixup => b" (fixup): ",
         };
         let log = [super::reflog_action().as_ref(), verb, title].concat();
+        if self.purpose == Purpose::Continue && merge_head(ctx)? != self.second {
+            return Err(Error::invalid("MERGE_HEAD changed during rebase"));
+        }
         advance_commit(ctx, machine, before.tip, id, &log)?;
         state::finish_resolution(ctx, machine.refs)?;
         if matches!(self.purpose, Purpose::ContinueFold | Purpose::CleanFold | Purpose::EditFold) {

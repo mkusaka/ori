@@ -527,6 +527,9 @@ impl Journal {
         if request.author_date {
             save("cdate_is_adate", b"")?;
         }
+        if let Some(key) = &request.signing {
+            save("gpg_sign_opt", &[b"-S".as_slice(), key, b"\n"].concat())?;
+        }
         if request.signoff {
             save("signoff", b"--signoff\n")?;
         }
@@ -634,7 +637,8 @@ impl Pause {
         minimum: usize,
     ) -> Result<Self> {
         let mut patch = Vec::new();
-        if fori_history::Commit::<H>::parse(raw)?.parents().next().is_some() {
+        // Git's log-tree shows neither a root nor a merge here.
+        if fori_history::Commit::<H>::parse(raw)?.parents().count() == 1 {
             LogDiff::parse(ctx, &["-p".into()])?.render(objects, minimum, Some(base), tree, &mut patch)?;
         }
         Ok(Self { author: Self::author(raw), patch })

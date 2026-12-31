@@ -23,6 +23,7 @@ pub(super) struct Options<'a> {
     pub verify: bool,
     pub verify_signatures: bool,
     pub signoff: bool,
+    pub signing: Option<Vec<u8>>,
     pub cleanup: crate::commit::Cleanup,
     pub rerere_auto: Option<bool>,
     pub quiet: bool,
@@ -168,6 +169,7 @@ pub(super) fn parse<'a>(
     let mut edit = None;
     let mut verify = true;
     let mut signoff = false;
+    let mut signing = config.boolean("commit.gpgsign", false)?.then(Vec::new);
     let mut cleanup = config.get("commit.cleanup").unwrap_or(b"default");
     let mut verify_signatures = config.boolean("merge.verifysignatures", false)?;
     let mut rerere_auto = None;
@@ -214,6 +216,7 @@ pub(super) fn parse<'a>(
             b"--no-edit" => edit = Some(false),
             b"--edit" | b"-e" => edit = Some(true),
             b"--signoff" | b"--no-signoff" => signoff = arg == b"--signoff",
+            _ if let Some(value) = crate::sequence::signing_option(arg) => signing = value,
             b"--cleanup" => cleanup = next()?,
             _ if let Some(mode) = arg.strip_prefix(b"--cleanup=") => cleanup = mode,
             b"--no-verify" => verify = false,
@@ -327,6 +330,7 @@ pub(super) fn parse<'a>(
         verify,
         verify_signatures,
         signoff,
+        signing,
         // A conflict needs the requested separator even when a clean merge would not edit.
         cleanup: crate::commit::Cleanup::parse(cleanup, edit || cleanup == b"scissors")?,
         rerere_auto,

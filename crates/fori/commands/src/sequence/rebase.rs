@@ -48,6 +48,7 @@ struct Request<'a> {
     onto: &'a [u8],
     action: &'a [u8],
     signoff: bool,
+    signing: Option<Vec<u8>>,
     trailers: Vec<Vec<u8>>,
     patch: Vec<OsString>,
     author_date: bool,
@@ -75,9 +76,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     let mut autosquash = None;
     let mut stat = ctx.repo.config.boolean("rebase.stat", false)?;
     let mut verbose = false;
-    if ctx.repo.config.boolean("commit.gpgsign", false)? {
-        return Err(Error::unsupported("rebase configuration"));
-    }
+    let mut signing = ctx.repo.config.boolean("commit.gpgsign", false)?.then(Vec::new);
     let mut cousins = ctx.repo.config.get("rebase.rebasemerges") == Some(b"rebase-cousins");
     let configured_merges = cousins
         || ctx.repo.config.get("rebase.rebasemerges") == Some(b"no-rebase-cousins")
@@ -174,7 +173,11 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
                         _ => b"-C",
                     }
                 }
-                b'S' | b'h' => return Err(Error::unsupported("rebase option")),
+                b'S' => {
+                    signing = Some(std::mem::take(&mut cluster).to_vec());
+                    continue;
+                }
+                b'h' => return Err(Error::unsupported("rebase option")),
                 _ => {
                     if warn {
                         eprintln!("error: unknown switch `{}'", char::from(flag));
@@ -207,6 +210,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
             }
             b"--signoff" => signoff = true,
             b"--no-signoff" => signoff = false,
+            _ if let Some(value) = super::signing_option(arg) => signing = value,
             b"--ignore-whitespace" => ignore_whitespace = true,
             b"--committer-date-is-author-date" => author_date = true,
             b"--no-committer-date-is-author-date" => author_date = false,
@@ -416,6 +420,9 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     if apply && reschedule == Some(true) {
         return Err(Error::invalid("--reschedule-failed-exec requires the merge backend"));
     }
+    if apply && signing.is_some() {
+        return Err(Error::unsupported("apply backend rebase signing"));
+    }
     if apply && reapply == Some(true) {
         return Err(Error::unsupported("apply backend rebase"));
     }
@@ -458,7 +465,8 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
         strategy,
         checkout_hook: has_hook(ctx, "post-checkout")?,
         detach_first: false,
-        commit_hook: has_hook(ctx, "post-commit")? || has_hook(ctx, "prepare-commit-msg")?,
+        // Like a commit hook, a signer can stop between picks.
+        commit_hook: signing.is_some() || has_hook(ctx, "post-commit")? || has_hook(ctx, "prepare-commit-msg")?,
         root,
         apply,
         patch,
@@ -485,6 +493,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
         onto: onto.unwrap_or(upstream),
         action: b"rebase",
         signoff,
+        signing,
         reschedule: reschedule.unwrap_or(ctx.repo.config.boolean("rebase.reschedulefailedexec", false)?),
         author_date,
         ignore_date,
@@ -576,7 +585,7 @@ fn write_commit<H: HashKind>(
     author: &[u8],
     text: &[u8],
     fold_source: Option<Id<H>>,
-) -> Result<Id<H>> {
+) -> Result<Option<Id<H>>> {
     // An edited fold keeps the base author but Git dates its committer from the final row's author script.
     let mut raw = Vec::new();
     let date = if let Some(source) = fold_source.filter(|_| machine.opts.author_date && !machine.opts.ignore_date) {
@@ -586,8 +595,13 @@ fn write_commit<H: HashKind>(
     } else {
         None
     };
-    let body = encode_commit(&machine.opts, tree, parents, author, &ctx.repo.config.committer()?, text, date)?;
-    machine.objects.write(ObjectKind::Commit, &body)
+    let mut body = encode_commit(&machine.opts, tree, parents, author, &ctx.repo.config.committer()?, text, date)?;
+    if let Some(key) = machine.opts.signing.as_deref()
+        && !record::signed::<H>(ctx, &mut body, key, true)?
+    {
+        return Ok(None);
+    }
+    machine.objects.write(ObjectKind::Commit, &body).map(Some)
 }
 
 fn encode_commit<H: HashKind>(
@@ -1257,6 +1271,7 @@ fn start<H: HashKind>(
             patch: request.patch.clone(),
             rerere_auto: request.rerere_auto,
             signoff: request.signoff,
+            signing: request.signing.clone(),
             author_date: request.author_date,
             ignore_date: request.ignore_date,
             ..Default::default()
@@ -2149,15 +2164,10 @@ impl<H: HashKind> Chain<H> {
             // The resolution replaced a placeholder in a private DAG. A reset
             // can return to an earlier parent, and a join must be rewritten
             // on both sides before the old private objects are discarded.
-            let mut rewritten = std::collections::BTreeMap::from([(self.start.tip, tip)]);
+            let mut rewritten = std::collections::HashMap::from([(self.start.tip, tip)]);
             for pick in &mut self.picks {
                 let Outcome::Commit(id, body) = &mut pick.commit else { continue };
-                for line in body.split_mut(|b| *b == b'\n').skip(1) {
-                    let Some(field) = line.strip_prefix(b"parent ") else { break };
-                    if let Some(parent) = rewritten.get(&Id::<H>::parse(field)?) {
-                        Self::set_parent(line, *parent)?;
-                    }
-                }
+                Self::replace_parents(body, &rewritten)?;
                 let old = *id;
                 *id = hash_object(ObjectKind::Commit, body)?;
                 rewritten.insert(old, *id);
@@ -2169,6 +2179,15 @@ impl<H: HashKind> Chain<H> {
             self.end.tip = Self::relink(&mut self.picks, tip)?;
         }
         self.start.tip = tip;
+        Ok(())
+    }
+    fn replace_parents(body: &mut [u8], replaced: &std::collections::HashMap<Id<H>, Id<H>>) -> Result<()> {
+        for line in body.split_mut(|b| *b == b'\n').skip(1) {
+            let Some(field) = line.strip_prefix(b"parent ") else { break };
+            if let Some(parent) = replaced.get(&Id::<H>::parse(field)?) {
+                Self::set_parent(line, *parent)?;
+            }
+        }
         Ok(())
     }
     fn set_parent(line: &mut [u8], parent: Id<H>) -> Result<()> {
@@ -2435,6 +2454,8 @@ impl<H: HashKind> Chain<H> {
         let mut reload_from = None;
         let mut graph = journal.has_labels();
         let checkpoint = GraphReceipt::capture(ctx, self.sentinel)?;
+        // The plan names unsigned commits. Each signature changes the parents of what follows.
+        let mut signed = std::collections::HashMap::new();
         loop {
             // Both exec and a message editor can edit the live todo, even
             // when it was empty. Check before deciding the sequence is done.
@@ -2543,6 +2564,9 @@ impl<H: HashKind> Chain<H> {
                 let end = if request.verbose.is_some() { '\n' } else { '\r' };
                 eprint!("Rebasing ({number}/{count}){end}");
             }
+            if request.commit_hook && !line.starts_with(b"pick ") {
+                state::discard(ctx, "rebase-merge/author-script")?;
+            }
             let mut fields = line.splitn(2, u8::is_ascii_whitespace);
             match fields.next() {
                 Some(b"noop" | b"drop" | b"d") => continue,
@@ -2600,6 +2624,14 @@ impl<H: HashKind> Chain<H> {
                 _ => {}
             }
             let mut pick = picks.next().ok_or_else(|| Error::corrupt("missing rebase pick"))?;
+            let mut unsigned = None;
+            if machine.opts.signing.is_some()
+                && let Outcome::Commit(id, body) = &mut pick.commit
+            {
+                unsigned = Some(*id);
+                Self::replace_parents(body, &signed)?;
+                *id = hash_object(ObjectKind::Commit, body)?;
+            }
             if pick.mode == fold::Mode::Merge
                 && let Outcome::Commit(_, body) = &pick.commit
                 && Commit::<H>::parse(body)?.parents().next() != Some(head)
@@ -2607,6 +2639,11 @@ impl<H: HashKind> Chain<H> {
                 return Err(Error::invalid("planned rebase merge no longer follows HEAD"));
             }
             let next_folds = starts_fold(&journal, number)?;
+            let strategy_merge = pick.mode == fold::Mode::Merge && request.strategy.has_options();
+            let start_strategy = |ctx: &Context<'_>| -> Result<()> {
+                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
+                state::operation_head(ctx, refs, b"ORIG_HEAD", Some(head))
+            };
             let mut planned = None;
             let mut prepared = transaction;
             let mut wrote_draft = false;
@@ -2693,13 +2730,26 @@ impl<H: HashKind> Chain<H> {
                         state::state(ctx, "rebase-merge/author-script", &Pause::author(&raw))?;
                     }
                     if !transaction {
+                        if strategy_merge {
+                            start_strategy(ctx)?;
+                        }
                         state::auto_merge(ctx, objects, tree, None)?;
                         state::state(ctx, "MERGE_MSG", &pick.plan.text)?;
                         if matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
                             state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
+                        } else if pick.mode == fold::Mode::Merge {
+                            let parent = Commit::<H>::parse(body)?.parents().nth(1);
+                            let mut parent = parent.ok_or_else(|| Error::corrupt("missing merge parent"))?.to_string();
+                            if strategy_merge {
+                                // Git runs a separate merge here, which ends the line.
+                                parent.push('\n');
+                            }
+                            state::state(ctx, "MERGE_HEAD", parent.as_bytes())?;
+                            state::state(ctx, "MERGE_MODE", b"no-ff")?;
                         }
                     }
                     prepared = true;
+                    let mut stopped = false;
                     if has_hook(ctx, "prepare-commit-msg")? {
                         let draft = Message::replay_checked(ctx, &pick.plan.text, prior)?;
                         wrote_draft = true;
@@ -2711,37 +2761,57 @@ impl<H: HashKind> Chain<H> {
                         };
                         if outcome == HookOutcome::Veto {
                             eprintln!("error: 'prepare-commit-msg' hook failed");
-                            if !matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
-                                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
-                            }
-                            let original = Commit::<H>::parse(&raw)?;
-                            Pause::prepare(ctx, objects, &raw, pick.plan.base, original.tree, machine.minimum)?.save(
-                                ctx,
-                                pick.source,
-                                &pick.plan.text,
-                            )?;
-                            state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
-                            return Ok(ExitStatus::Failure);
-                        }
-                        // Accept the hook's atomic save, not a later post-commit replacement.
-                        let (raw, meta) = Message::budget().regular_file(draft.path())?;
-                        prior = Some(Stamp::from_metadata(&meta));
-                        let text = if pick.mode == fold::Mode::Merge {
-                            raw.into()
+                            stopped = true;
                         } else {
-                            direct_text(ctx, &machine.opts, &raw)?
-                        };
-                        let commit = Commit::<H>::parse(body)?;
-                        if text != commit.message() {
-                            body.truncate(body.len().saturating_sub(commit.message().len()));
-                            body.extend_from_slice(&text);
-                            pick.plan.text = text.into_owned();
-                            planned = Some(*id);
-                            *id = hash_object(ObjectKind::Commit, body)?;
-                            if next_folds {
-                                Self::relink(picks.as_mut_slice(), *id)?;
+                            // Accept the hook's atomic save, not a later post-commit replacement.
+                            let (raw, meta) = Message::budget().regular_file(draft.path())?;
+                            prior = Some(Stamp::from_metadata(&meta));
+                            let text = if pick.mode == fold::Mode::Merge {
+                                raw.into()
+                            } else {
+                                direct_text(ctx, &machine.opts, &raw)?
+                            };
+                            let commit = Commit::<H>::parse(body)?;
+                            if text != commit.message() {
+                                body.truncate(body.len().saturating_sub(commit.message().len()));
+                                body.extend_from_slice(&text);
+                                pick.plan.text = text.into_owned();
+                                planned = Some(*id);
+                                *id = hash_object(ObjectKind::Commit, body)?;
+                                if next_folds {
+                                    Self::relink(picks.as_mut_slice(), *id)?;
+                                }
                             }
                         }
+                    }
+                    if let Some(key) = machine.opts.signing.as_deref().filter(|_| !stopped) {
+                        let edited = *id;
+                        stopped = !record::signed::<H>(ctx, body, key, pick.mode == fold::Mode::Merge)?;
+                        *id = hash_object(ObjectKind::Commit, body)?;
+                        signed.extend(unsigned.into_iter().chain([edited]).map(|old| (old, *id)));
+                    }
+                    if stopped {
+                        let original = Commit::<H>::parse(&raw)?;
+                        let pause = Pause::prepare(ctx, objects, &raw, pick.plan.base, original.tree, machine.minimum)?;
+                        if matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword | fold::Mode::Merge) {
+                            if pick.mode == fold::Mode::Merge {
+                                // Git maps a failed merge to the unchanged HEAD.
+                                rewrite(&mut rewritten, pick.source, head);
+                                state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
+                                if !wrote_draft && !strategy_merge {
+                                    Message::replay_checked(ctx, &pick.plan.text, prior)?;
+                                }
+                            }
+                            pause.save(ctx, pick.source, &pick.plan.text)?;
+                        } else {
+                            let text = fold::stop(ctx, objects, head, pick.source, pick.mode, &folding, !next_folds)?;
+                            state::state(ctx, "MERGE_MSG", &text)?;
+                            state::state(ctx, "rebase-merge/amend", format!("{head}\n").as_bytes())?;
+                            pause.save(ctx, pick.source, &text)?;
+                            Pause::amend_advice();
+                        }
+                        state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
+                        return Ok(ExitStatus::Failure);
                     }
                 }
                 // A checkout refusal or veto must not leave an unreachable commit.
@@ -2921,10 +2991,8 @@ impl<H: HashKind> Chain<H> {
                 }
                 return Ok(ExitStatus::Failure);
             }
-            let strategy_merge = pick.mode == fold::Mode::Merge && request.strategy.has_options();
-            if strategy_merge {
-                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
-                state::operation_head(ctx, refs, b"ORIG_HEAD", Some(head))?;
+            if strategy_merge && !prepared {
+                start_strategy(ctx)?;
             }
             if !prepared {
                 state::auto_merge(ctx, objects, pick.plan.merged.root, None)?;

@@ -261,11 +261,29 @@ pub(super) fn run<H: HashKind>(
     }
     let tip = if let Some(id) = resolution {
         machine.check_head(&stopped.checkout, tip)?;
-        let kind = super::resolution::Kind::Replay(action, id);
-        let Some(next) = super::resolution::finish(ctx, objects, refs, kind, Ready { tip, tree })? else {
-            return Ok(ExitStatus::Failure);
-        };
-        next
+        if machine.opts.edit == Some(true) {
+            // Like Git, hand a resolution that wants an editor to the ordinary commit.
+            let status = crate::commit::run(ctx, &[])?;
+            ctx.author_env = None;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+            let head = refs.resolve(RefName::new(b"HEAD")?)?;
+            let next = head.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
+            let mut raw = Vec::new();
+            objects.read(&next, &mut raw)?;
+            let commit = fori_history::Commit::<H>::parse(&raw)?;
+            if head.name != stopped.checkout || !commit.parents().eq([tip]) || commit.tree != tree {
+                return Err(Error::invalid("HEAD changed during replay; inspect the checkout before recovery"));
+            }
+            next
+        } else {
+            let kind = super::resolution::Kind::Replay(action, id);
+            let Some(next) = super::resolution::finish(ctx, objects, refs, kind, Ready { tip, tree })? else {
+                return Ok(ExitStatus::Failure);
+            };
+            next
+        }
     } else {
         tip
     };

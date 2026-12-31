@@ -7,6 +7,7 @@
 --log[=<n>] --no-log|include commit subjects
 --cleanup=<mode> --no-cleanup|choose or reset message cleanup rules
 --signoff --no-signoff|control the sign-off trailer
+-S --gpg-sign[=<key>] --no-gpg-sign|control commit signing
 --verify --no-verify|control verification hooks
 --verify-signatures --no-verify-signatures|control tip signature checks
 --allow-unrelated-histories --no-allow-unrelated-histories|control merges without a shared ancestor

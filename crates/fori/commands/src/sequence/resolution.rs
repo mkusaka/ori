@@ -116,6 +116,8 @@ pub(super) fn branch_heading<H: HashKind>(
     Ok(())
 }
 
+pub(super) const MERGE_ADVICE: &[u8] = b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n";
+
 fn template<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -126,7 +128,7 @@ fn template<H: HashKind>(
     text: &mut Vec<u8>,
 ) -> Result<()> {
     let start = text.len();
-    text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n");
+    text.extend_from_slice(MERGE_ADVICE);
     message::instructions(text, cleanup);
     text.extend_from_slice(b"#\n");
     if let Some(name) = branch.strip_prefix(b"refs/heads/") {
@@ -309,7 +311,7 @@ pub(super) fn finish<H: HashKind>(
     // The resolution is an ordinary commit: only the configuration selects signing here,
     // not the option saved for the rest of the sequence.
     let signing = config.boolean("commit.gpgsign", false)?.then_some(b"".as_slice());
-    if (editing && signing.is_some()) || config.get("i18n.commitencoding").is_some() {
+    if config.get("i18n.commitencoding").is_some() {
         return Err(Error::unsupported("resolution configuration"));
     }
     let head = RefName::new(b"HEAD")?;

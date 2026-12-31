@@ -1,7 +1,7 @@
 //! Parse pull's own flags before any fetch or integration preflight. As in
 //! parse_opt_passthru, keep each option and its value in one argument.
 use crate::fetch::long::{self, Command::Pull, Flag};
-use fori_core::{Error, Result};
+use fori_core::Result;
 use std::{
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -36,7 +36,7 @@ pub(super) fn split(args: &[OsString]) -> Result<Option<Args>> {
                 b'o' => b"--server-option",
                 b'4' => b"--ipv4",
                 b'6' => b"--ipv6",
-                b'S' => return Err(Error::unsupported("pull signing")),
+                b'S' => b"--gpg-sign",
                 _ => {
                     eprintln!("error: unknown switch `{}'", char::from(letter));
                     return Ok(None);
@@ -50,7 +50,7 @@ pub(super) fn split(args: &[OsString]) -> Result<Option<Args>> {
                     };
                     Some(value)
                 }
-                b's' | b'X' | b'o' | b'r' | b'j' if !tail.is_empty() => Some(std::mem::take(&mut cluster)),
+                b's' | b'X' | b'o' | b'r' | b'j' | b'S' if !tail.is_empty() => Some(std::mem::take(&mut cluster)),
                 _ => None,
             };
             Flag { name, enabled: true, value }

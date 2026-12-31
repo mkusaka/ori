@@ -246,6 +246,7 @@ pub(crate) fn fresh_rebase_start(
             | "allow_rerere_autoupdate"
             | "ignore_date"
             | "cdate_is_adate"
+            | "gpg_sign_opt"
             | "signoff"
             | "drop_redundant_commits"
             | "keep_redundant_commits"

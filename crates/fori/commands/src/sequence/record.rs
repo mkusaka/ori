@@ -92,6 +92,8 @@ fn template<H: HashKind>(
         text.extend_from_slice(b"# You are currently cherry-picking commit ");
         text.extend_from_slice(revision::abbreviated(machine.objects, source, &source.hex(), machine.minimum)?);
         text.extend_from_slice(b".\n#\n");
+    } else if ctx.repo.layout.git_dir.join("sequencer/todo").exists() {
+        text.extend_from_slice(b"# Revert currently in progress.\n#\n");
     }
     super::resolution::changes(ctx, machine.objects, Some(tip), text)
 }
@@ -209,16 +211,10 @@ pub(super) fn commit<H: HashKind>(
     }
     let committer = ctx.repo.config.committer()?;
     let mut body = encode(tree, &[ready.tip], &author, &committer, &text);
-    if let Some(key) = machine.opts.signing.as_deref() {
-        // Invalid signature settings are fatal, but a failed signer only stops at this pick.
-        // An edited pick runs a separate commit in Git, so there either one stops.
-        if !edited {
-            crate::signature::check_verification(ctx)?;
-        }
-        if let Err(error) = sign::<H>(ctx, &mut body, key) {
-            eprintln!("error: {error}\nerror: failed to write commit object");
-            return Ok(Progress::Stopped);
-        }
+    if let Some(key) = machine.opts.signing.as_deref()
+        && !signed::<H>(ctx, &mut body, key, edited)?
+    {
+        return Ok(Progress::Stopped);
     }
     let id = machine.objects.write(ObjectKind::Commit, &body)?;
     let title = message::reflog_title(&text);
@@ -356,7 +352,20 @@ pub(super) fn empty_status<H: HashKind>(
     })
 }
 
-fn sign<H: HashKind>(ctx: &Context<'_>, body: &mut Vec<u8>, key: &[u8]) -> Result<()> {
+/// Invalid signature settings are fatal, but a failed signer only stops at this pick.
+/// Git commits edited picks and merges in a child process, so there either one stops.
+pub(super) fn signed<H: HashKind>(ctx: &Context<'_>, body: &mut Vec<u8>, key: &[u8], child: bool) -> Result<bool> {
+    if !child {
+        crate::signature::check_verification(ctx)?;
+    }
+    if let Err(error) = sign::<H>(ctx, body, key) {
+        eprintln!("error: {error}\nerror: failed to write commit object");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub(crate) fn sign<H: HashKind>(ctx: &Context<'_>, body: &mut Vec<u8>, key: &[u8]) -> Result<()> {
     crate::signature::check_verification(ctx)?;
     let signature = crate::signature::sign(ctx, body, Some(key))?;
     crate::commit::insert_signature(body, &signature, H::FORMAT)

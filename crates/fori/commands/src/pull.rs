@@ -103,7 +103,11 @@ impl Options {
                 | b"--no-compact-summary" => stat = Some(arg),
                 b"--squash" | b"--no-squash" | b"--commit" | b"--no-commit" | b"--no-edit" | b"--edit" | b"--log"
                 | b"--no-log" | b"--verify" | b"--no-verify" => opts.merge.push(arg),
-                b"--signoff" | b"--no-signoff" => {
+                b"--signoff" | b"--no-signoff" | b"--gpg-sign" | b"--no-gpg-sign" => {
+                    opts.merge.push(arg.clone());
+                    opts.rebase_args.push(arg);
+                }
+                raw if raw.starts_with(b"--gpg-sign=") => {
                     opts.merge.push(arg.clone());
                     opts.rebase_args.push(arg);
                 }

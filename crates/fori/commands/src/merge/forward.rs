@@ -45,11 +45,8 @@ impl PullDefaults {
         if opts.verify_signatures || verify_initial {
             crate::signature::preflight_paths(ctx)?;
         }
-        if opts.commit
-            && (ctx.repo.config.boolean("commit.gpgsign", false)?
-                || ctx.repo.config.get("i18n.commitencoding").is_some())
-        {
-            return Err(Error::unsupported("merge commit signing or encoding"));
+        if opts.commit && ctx.repo.config.get("i18n.commitencoding").is_some() {
+            return Err(Error::unsupported("merge commit encoding"));
         }
         let diff = (opts.stat && !opts.quiet).then(|| super::stat::prepare(ctx, opts.compact)).transpose()?;
         crate::rerere::enabled(ctx)?;
@@ -641,12 +638,8 @@ fn execute<H: HashKind>(
             let prefix = crate::config::editor::comment(ctx)?;
             super::conflicts(&mut message, &merged.plan, prefix, opts.cleanup == crate::commit::Cleanup::Scissors);
         }
-        if clean
-            && opts.commit
-            && (ctx.repo.config.boolean("commit.gpgsign", false)?
-                || ctx.repo.config.get("i18n.commitencoding").is_some())
-        {
-            return Err(Error::unsupported("merge commit signing or encoding"));
+        if clean && opts.commit && ctx.repo.config.get("i18n.commitencoding").is_some() {
+            return Err(Error::unsupported("merge commit encoding"));
         }
         super::messages::display_with_children(&mut output, &merged.plan, [b"HEAD", name], false, Some(ctx))?;
         let collision = if !octopus && !autostash && staged.is_empty() {
