@@ -9238,6 +9238,62 @@ def module_recursive_groups(r, moving, blocked, init=False):
         r.setup(*leaf, 'fsck', '--strict')
 
 
+def module_fetch_reshape(r):
+    seed(r)
+    module_source(r)
+    source = ('-C', '../child')
+    permit = ('-c', 'protocol.file.allow=always')
+    r.write('../child/deep', b'file')
+    r.write('../child/flat/old', b'child')
+    r.setup(*source, 'add', '.')
+    r.setup(*source, 'commit', '-qm', 'base')
+    r.setup(*permit, 'submodule', 'add', '../child', 'sub')
+    r.setup(*source, 'rm', '-q', 'deep', 'flat/old')
+    r.write('../child/flat', b'file')
+    r.write('../child/deep/new', b'new')
+    r.setup(*source, 'add', '.')
+    r.setup(*source, 'commit', '-qm', 'incoming')
+    tip = r.setup(*source, 'rev-parse', 'HEAD')
+    r.setup('update-index', '--cacheinfo', '160000', tip.strip().decode(), 'sub')
+    yield step(*permit, 'submodule', 'update')
+    assert r.setup('-C', 'sub', 'rev-parse', 'HEAD') == tip
+    assert (r.root/'sub/flat').read_bytes() == b'file' and (r.root/'sub/deep/new').read_bytes() == b'new'
+    r.setup('-C', 'sub', 'fsck', '--strict')
+
+
+def module_ignored_batch(r, mode):
+    seed(r)
+    module_source(r)
+    source = ('-C', '../child')
+    permit = ('-c', 'protocol.file.allow=always')
+    r.write('../child/.gitignore', b'/generated\n/cache\n')
+    r.write('../child/base', b'original')
+    r.setup(*source, 'add', '.')
+    r.setup(*source, 'commit', '-qm', 'base')
+    r.write('../child/generated', b'incoming')
+    r.write('../child/cache', b'tracked')
+    r.setup(*source, 'add', '-f', 'generated', 'cache')
+    r.setup(*source, 'commit', '-qm', 'outputs')
+    target = r.setup(*source, 'rev-parse', 'HEAD')
+    for name in ('first', 'second'):
+        r.setup(*permit, 'submodule', 'add', '../child', name)
+        r.setup('-C', name, 'switch', '-q', '--detach', 'HEAD^')
+        r.write(name + '/generated', b'local')
+        r.write(name + '/cache/file', b'local')
+        r.write(name + '/other', b'keep')
+    if mode == 'helper':
+        yield step('submodule--helper', 'update', '--super-prefix=top//')
+    else:
+        flags = {'local': (), 'cached': ('--remote', '--no-fetch'), 'recursive': ('--recursive',)}[mode]
+        yield step('submodule', 'update', *flags)
+    for name in ('first', 'second'):
+        assert r.setup('-C', name, 'rev-parse', 'HEAD') == target
+        root = r.root/name
+        assert (root/'generated').read_bytes() == b'incoming' and (root/'cache').read_bytes() == b'tracked'
+        assert (root/'other').read_bytes() == b'keep'
+        r.setup('-C', name, 'fsck', '--strict')
+
+
 def module_force_batch(r, mode):
     seed(r)
     module_source(r)
@@ -10990,6 +11046,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
          'submodule.recursive-ancestors': module_recursive_ancestors,
+         'submodule.fetch-reshape': module_fetch_reshape,
+         **{'submodule.ignored-batch-' + mode: lambda r, m=mode: module_ignored_batch(r, m)
+            for mode in ('local', 'helper', 'cached', 'recursive')},
          **{'submodule.force-batch-' + mode: lambda r, m=mode: module_force_batch(r, m)
             for mode in ('local', 'helper', 'cached', 'fetch', 'reshape')},
          **{'submodule.recursive-force-' + mode: lambda r, m=mode: module_recursive_force(r, m)

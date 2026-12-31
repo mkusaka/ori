@@ -269,8 +269,8 @@ pub(super) fn plan<H: HashKind>(
         if position >= 32 {
             return Err(Error::unsupported("large submodule update group"));
         }
-        if options.force && !missing {
-            checkout.inspect_discard(&leaf, target, true)?;
+        if !missing && (options.force || head != target) {
+            checkout.inspect_local(&leaf, target, options)?;
         }
         let display = super::display_path(&options.super_prefix, top, &dir);
         let mut children = Vec::new();

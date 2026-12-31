@@ -1039,9 +1039,7 @@ impl<H: HashKind> Plan<H> {
                     && let Destination::Local(to) = &target
                 {
                     let before = head.ok_or_else(|| Error::unsupported("recursive update on unborn branch"))?;
-                    if self.opts.force {
-                        checkout.inspect_discard(&child, *to, true)?;
-                    }
+                    checkout.inspect_local(&child, *to, &self.opts)?;
                     let Some(nested) = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd, depth, 0)? else {
                         checkout_failure(*to, &display)?;
                         self.last_blocked = Some(self.changes.len());

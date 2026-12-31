@@ -3227,6 +3227,8 @@ def ancestor_peers(base, trace, table):
     for moving in (False, True):
         if moving:
             seed.git('-C middle commit -qam older')
+            for case in ('appear', 'rewrite', 'replace', 'locked', 'unrelated', 'clean'):
+                ignored_update_peer(base/'ignored', trace, table, seed, 'nested', case)
             for case in ('parent-lock', 'hook-pin', 'hook-config', 'hook-manifest', 'hook-attach', 'hook-unrelated'):
                 ancestor_peer(base/'hooks', trace, table, seed, moving, case)
         for case in ('pin', 'config', 'manifest', 'attach', 'pointer', 'alternate', 'directory', 'unrelated', 'unchanged'):
@@ -3557,6 +3559,116 @@ def forced_local_peer(base, trace, table, seed, mode, case):
     r.git('-C second fsck --strict')
 
 
+def ignored_update_peer(base, trace, table, seed, mode, case, tip=None):
+    r = Repo(base/mode/case, FORI, trace, table, seed=seed)
+    nested = mode == 'nested'
+    path = 'middle/deep/sub' if nested else 'second'
+    admin = r.dot/('modules/parent/modules/child' if nested else 'modules/second')
+    root = r.root/path
+    child = '-C ' + path + ' '
+    command = '-c protocol.file.allow=always submodule update'
+    if mode == 'helper':
+        command = 'submodule--helper update --super-prefix=top//'
+    elif mode in ('recursive', 'nested', 'recursive-fetch'):
+        command += ' --recursive'
+    elif mode == 'cached':
+        command += ' --remote --no-fetch'
+    if tip:
+        r.git('update-index --cacheinfo 160000,' + tip + ',second')
+        command += ' second'
+        check(r.run(child + 'cat-file -e ' + tip).returncode != 0, mode)
+    target = (tip or r.b).encode()
+    incoming = root/('new' if tip else 'two')
+    exclude = admin/'info/exclude'
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.write_bytes(b'two\nnew\n')
+    if case in ('rewrite', 'replace', 'existing'):
+        incoming.write_bytes(b'inspected')
+    if case in ('directory', 'inside'):
+        incoming.mkdir()
+        (incoming/'file').write_bytes(b'inspected')
+    saved = []
+
+    def state():
+        paths = [admin/'index', root/'one', root/'two']
+        if tip:
+            paths.append(incoming)
+        if incoming.is_dir():
+            paths.extend((incoming/'file', incoming/'extra'))
+        return ([(p.lstat().st_ino, p.read_bytes()) if p.is_file() else None for p in paths],
+                r.git(child + 'rev-parse HEAD'))
+
+    def edit():
+        if case == 'replace':
+            shutil.copyfile(incoming, root/'copy')
+            (root/'copy').replace(incoming)
+        elif case == 'unrelated':
+            (root/'other').write_bytes(b'keep')
+        elif case in ('directory', 'inside'):
+            (incoming/('file' if case == 'inside' else 'extra')).write_bytes(b'peer')
+        elif case == 'symlink':
+            incoming.symlink_to('one')
+        elif case not in ('clean', 'existing'):
+            incoming.write_bytes(b'peer')
+        saved.append(state())
+
+    ok = case in ('unrelated', 'clean', 'existing')
+    held = []
+    if case == 'private':
+        gate = 'after-link .pack'
+    elif case == 'object':
+        gate = 'after-link ' + tip[2:]
+    elif case == 'published':
+        gate = 'rename modules/second/' + ('reftable/tables.list' if table else 'refs/remotes/origin/main')
+    else:
+        lock = 'modules/' + ('parent' if nested else 'first') + '/index.lock'
+        if case == 'locked' or tip:
+            lock = str(admin.relative_to(r.dot)/'index.lock')
+        held.append(lock)
+        gate = 'after-create ' + lock
+    result = r.overlap(command, gate, child + 'rev-parse HEAD', receipt=edit, held=held,
+                       pause_candidate=True, success=(ok, True))
+    check(len(saved) == 1, (mode, case, r.errors, r.gated_stderr))
+    if ok:
+        check(state()[1] == target and incoming.read_bytes() == (b'incoming' if tip else b'two\n'), (mode, case))
+        if case == 'unrelated':
+            check((root/'other').read_bytes() == b'keep', mode)
+    else:
+        check(saved == [state()], (mode, case, 'changed disputed checkout', result))
+        if case == 'symlink':
+            check(str(incoming.readlink()) == 'one', mode)
+    if tip:
+        if case == 'private':
+            check(r.run(child + 'cat-file -e ' + tip).returncode != 0 and not (admin/'FETCH_HEAD').exists(), mode)
+        else:
+            check(r.git(child + 'rev-parse origin/main') == target, mode)
+    else:
+        first = 'middle' if nested else 'first'
+        check(r.git('-C ' + first + ' rev-parse HEAD') == r.git('rev-parse :' + first), mode)
+    check(result == (0 if ok else 128, 0) and not r.errors, (mode, case, result, r.errors))
+    if case != 'private':
+        check(b'not supported by fori yet' not in r.gated_stderr, (mode, case))
+    check(not list(r.dot.rglob('*.lock')), (mode, case))
+    r.git('fsck --strict')
+    r.git(child + 'fsck --strict')
+
+
+def ignored_update_peers(base, trace, table, seed):
+    for mode in ('local', 'cached', 'recursive', 'helper'):
+        cases = ['appear', 'rewrite', 'replace', 'locked', 'unrelated', 'existing', 'clean']
+        if mode == 'local':
+            cases += ['inside', 'directory', 'symlink']
+        for case in cases:
+            ignored_update_peer(base, trace, table, seed, mode, case)
+    (seed.base/'origin/new').write_bytes(b'incoming')
+    seed.git('-C ../origin add new')
+    seed.git('-C ../origin commit -qm incoming')
+    tip = seed.git('-C ../origin rev-parse HEAD').decode()
+    for mode in ('fetch', 'recursive-fetch'):
+        for case in ('private', 'object', 'published', 'locked', 'unrelated', 'clean'):
+            ignored_update_peer(base, trace, table, seed, mode, case, tip)
+
+
 def forced_local_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
@@ -3573,6 +3685,7 @@ def forced_local_peers(base, trace, table):
             cases.append('appeared')
         for case in cases:
             forced_local_peer(base, trace, table, seed, mode, case)
+    ignored_update_peers(base/'ignored', trace, table, seed)
 
 
 def local_siblings(base, trace, table):
