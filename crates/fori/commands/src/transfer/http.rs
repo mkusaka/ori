@@ -98,9 +98,7 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
     };
     let remote_proxy = remote_value(b".proxy")?;
     let remote_method = remote_value(b".proxyauthmethod")?;
-    if remote_method.is_some_and(|v| !v.eq_ignore_ascii_case(b"basic")) {
-        return Err(Error::unsupported("HTTP proxy authentication method"));
-    }
+    let mut proxy_method = None;
     let mut wildcard = None;
     let mut agent = None;
     let mut retain_session = true;
@@ -193,7 +191,7 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
             b"emptyauth" if !config_boolean(value)? => (),
             b"curloptresolve" => resolve(&target, required()?, &mut prefs.resolve, &mut wildcard)?,
             b"proxy" => proxy = Some(required()?),
-            b"proxyauthmethod" if required()?.eq_ignore_ascii_case(b"basic") || remote_method.is_some() => (),
+            b"proxyauthmethod" => proxy_method = Some(required()?),
             b"version" if value == Some(b"HTTP/1.1") => tls.http2 = false,
             b"version" if value == Some(b"HTTP/2") && target.secure => tls.http2 = true,
             b"receivepack" | b"uploadpack" | b"getanyfile" | b"maxrequestbuffer" => (),
@@ -273,10 +271,18 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
                     return Err(Error::unsupported("HTTP proxy path"));
                 }
             }
-            if env::var_os("GIT_HTTP_PROXY_AUTHMETHOD").is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"basic")) {
-                return Err(Error::unsupported("HTTP proxy authentication method"));
-            }
         }
+    }
+    // Validate only the winning method, before prompting for proxy credentials.
+    let method = env::var_os("GIT_HTTP_PROXY_AUTHMETHOD").filter(|_| !prefs.proxy.is_empty());
+    if method
+        .as_deref()
+        .map(OsStrExt::as_bytes)
+        .or(remote_method)
+        .or(proxy_method)
+        .is_some_and(|v| !v.eq_ignore_ascii_case(b"basic"))
+    {
+        return Err(Error::unsupported("HTTP proxy authentication method"));
     }
     Ok(prefs)
 }

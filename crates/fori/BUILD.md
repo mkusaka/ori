@@ -112,7 +112,14 @@ disables server authentication for the original origin, **not** a redirect
 to another origin. Leave verification enabled. Discovery can upgrade HTTP
 to HTTPS but never downgrade. Client identity, authorization, cookies and
 extra headers stay on the original origin. Use a plain HTTP proxy with
-CONNECT (`http.proxy`, `https_proxy` or `HTTPS_PROXY`). See [refusals](REFUSALS.md)
+CONNECT (`http.proxy`, `https_proxy` or `HTTPS_PROXY`).
+
+For a proxy connection, `GIT_HTTP_PROXY_AUTHMETHOD` overrides
+`remote.<name>.proxyAuthMethod`, which overrides the URL-matched
+`http.proxyAuthMethod`. Only Basic is supported. If the selected method
+is unsupported, the client stops before requesting proxy credentials or
+connecting. Basic credentials are not encrypted on the plain HTTP hop to
+the proxy, even when the destination uses HTTPS. See [refusals](REFUSALS.md)
 for unsupported settings.
 
 ### Licence inventory of the two helper builds
