@@ -317,6 +317,9 @@ jobs:
       - name: Check prefetch remote selection and local tasks after failed contact
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_prefetch.py" --kind '${{ matrix.kind }}' --native
+      - name: Check daily prefetch with disabled tasks and empty pack stores
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_daily.py" --kind '${{ matrix.kind }}' --native
       - name: Check maintenance registration and concurrent config changes
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_registration.py" --kind '${{ matrix.kind }}' --native

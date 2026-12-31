@@ -177,13 +177,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if tasks.contains(&Task::Prefetch) && !auto {
         let remotes = crate::transfer::config::fetch_all_names(&ctx.repo.config)?;
-        // These groups validate every later task before fetch and replan after it.
-        let supported = matches!(
-            tasks.as_slice(),
-            [Task::Prefetch]
-                | [Task::Prefetch, Task::Graph]
-                | [Task::Prefetch, Task::Loose, Task::Incremental, Task::Graph]
-        );
+        // Daily tasks can be disabled independently. Keep the preflighted order.
+        let mut daily = [Task::Prefetch, Task::Loose, Task::Incremental, Task::Graph].into_iter();
+        let supported = tasks.iter().all(|task| daily.any(|next| next == *task));
         // Fetch --all dispatches a single transfer after applying both skip settings.
         // Even an empty selection still runs fetch's configuration checks.
         if remotes.len() > 1
@@ -890,11 +886,14 @@ pub(super) fn group<H: fori_core::HashKind>(
                 refresh = true;
             }
             Task::Incremental if incremental => {
-                let status = crate::multi_pack_index::incremental::<H>(ctx, grouped).map_err(changed)?;
-                if status != ExitStatus::Success {
-                    return Ok(status);
+                match crate::multi_pack_index::incremental::<H>(ctx, grouped).map_err(changed)? {
+                    ExitStatus::Success => refresh = true,
+                    // No packs to index is a task failure, not a failed publication.
+                    ExitStatus::Failure if tasks.ends_with(&[Task::Incremental, Task::Graph]) => {
+                        result = ExitStatus::Failure;
+                    }
+                    status => return Ok(status),
                 }
-                refresh = true;
             }
             Task::Worktrees if !run.auto || worktrees.is_some() => {
                 let _task = fori_core::trace::region("maintenance", "worktree-prune");
