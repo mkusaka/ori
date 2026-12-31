@@ -110,7 +110,10 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
                 merge_base = true;
                 flags.push(arg.clone());
             }
-            b"--no-binary"
+            b"--format"
+            | b"--no-decorate"
+            | b"--clear-decorations"
+            | b"--no-binary"
             | b"--no-check"
             | b"--no-parents"
             | b"--no-encoding"
@@ -193,6 +196,9 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
                     | b"--stat-width"
                     | b"--stat-name-width"
                     | b"--stat-graph-width" => (),
+                    b"--decorate" | b"--decorate-refs" | b"--decorate-refs-exclude" => {
+                        return crate::help::usage_error(b"diff-tree");
+                    }
                     b"--no-renames"
                     | b"--find-renames"
                     | b"--find-copies"
@@ -242,16 +248,8 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
     }
     if !fmt.style.is_empty() {
         fmt.notes_disabled = notes.enabled == Some(false);
-        if fmt.custom().is_some_and(|p| {
-            p.windows(2).any(|s| s == b"%N") || p.windows(3).any(|s| matches!(s, [b'%', b'+' | b'-' | b' ', b'N']))
-        }) {
+        if fmt.requests(|field| field.starts_with(b"N")) {
             notes.enabled.get_or_insert(true);
-        }
-        if fmt.decorations() {
-            if !invocation.stdin {
-                return super::direct(ctx, original);
-            }
-            return Err(Error::unsupported("diff-tree stream decorations"));
         }
         if fmt.mapped_identities() {
             fmt.map.load(ctx)?;
@@ -274,7 +272,13 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
         }
         Some(Encoding::parse(charset)?)
     };
-    let display = Display { fmt, notes, encoding };
+    // The direct renderer verifies signed commits only after the comparison selects them.
+    let verifier = (!invocation.stdin
+        && !invocation.always
+        && matches!(mode, Mode::Off | Mode::Combined { .. })
+        && fmt.requests(|field| field.starts_with(b"G")))
+    .then_some(original);
+    let display = Display { fmt, notes, encoding, verifier };
     match ctx.repo.layout.format {
         Format::Sha1 => render::<Sha1>(ctx, &flags, invocation, display, all_paths),
         Format::Sha256 => render::<Sha256>(ctx, &flags, invocation, display, all_paths),
@@ -306,17 +310,18 @@ struct Invocation {
     first: bool,
 }
 
-struct Display {
+struct Display<'a> {
     fmt: pretty::Format,
     notes: crate::log::notes::Selection,
     encoding: Option<Encoding>,
+    verifier: Option<&'a [OsString]>,
 }
 
 fn render<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
     Invocation { stdin, always, first: first_parent }: Invocation,
-    Display { mut fmt, notes, encoding }: Display,
+    Display { mut fmt, notes, encoding, verifier }: Display<'_>,
     all_paths: bool,
 ) -> Result<ExitStatus> {
     let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Tree)?;
@@ -365,10 +370,24 @@ fn render<H: HashKind>(
         let (id, kind) = peel(&store, *id, Peel::Tags, &mut parent_data)?;
         if kind == ObjectKind::Commit {
             initial_commit = Some(id);
+            store.read(&id, &mut raw)?;
+            if let Some(args) = verifier
+                && Commit::<H>::parse(&raw)?.signatures().next().is_some()
+            {
+                return super::direct(ctx, args);
+            }
         } else {
             eprintln!("error: object {id} is a {}, not a commit", kind.name());
         }
     }
+    // Plumbing placeholders load short names from all namespaces, not log's display filters.
+    let labels = if fmt.decorations() && (!opts.no_id || always || opts.remerge) && (stdin || initial_commit.is_some())
+    {
+        let selected = if stdin { None } else { initial_commit.map(|id| HashSet::from([id])) };
+        crate::log::revision_labels(ctx, &store, &fmt, true, selected.as_ref())?
+    } else {
+        HashMap::new()
+    };
     let mut output = diff.output(&store, opts.width(), ctx.out);
     output.links = Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree));
     let mut compare = |output: &mut Output<'_, '_, H>, before, after| -> Result<()> {
@@ -448,10 +467,14 @@ fn render<H: HashKind>(
             let Some(rest) = rest.strip_suffix(b"\n") else { continue };
             (id, rest)
         };
-        let kind = match store.read(&id, &mut raw) {
-            Ok(kind) => kind,
-            Err(err) if positional.is_none() && matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
-            Err(err) => return Err(err),
+        let kind = if positional.is_some() {
+            ObjectKind::Commit
+        } else {
+            match store.read(&id, &mut raw) {
+                Ok(kind) => kind,
+                Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
+                Err(err) => return Err(err),
+            }
         };
         match kind {
             ObjectKind::Commit => {
@@ -486,7 +509,7 @@ fn render<H: HashKind>(
                         store: &store,
                         minimum,
                         width: None,
-                        refs: &[],
+                        refs: labels.get(&id).map(Vec::as_slice).unwrap_or_default(),
                         notes: &note,
                     })
                 } else {

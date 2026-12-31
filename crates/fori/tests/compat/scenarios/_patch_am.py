@@ -756,6 +756,35 @@ def combined_options(repo, client):
     assert (repo.root / 'saved').read_bytes() == b'peer\n' and not (repo.root / 'new').exists()
 
 
+def decorated_options(repo, client):
+    from scenarios.patches import requests, width_merge
+    from scenarios.revision import sign_tip
+    _, left, _ = width_merge(repo)
+    repo.setup('reset', '--hard', left)
+    signed = sign_tip(repo, b'PGP SIGNATURE')
+    repo.setup('reset', '--hard', signed)
+    repo.setup('config', 'log.showSignature', 'true')
+    repo.write('saved', b'peer\n')
+    calls = repo.root / 'calls'
+    before = repo.state(raw=True)
+    for flags in (['--format=%d', '--output=saved'], ['--format=%D', '--output', 'new'],
+                  ['--format=%d%G?'], ['--format=%D', '--textconv'], ['--pretty=short', '--ext-diff']):
+        code, out, err = repo.call(client, ['diff-tree', '--stdin', *flags, '-p'], requests(signed))
+        assert code == 128 and not out and err and not calls.exists() and repo.state(raw=True) == before
+    for args, data in ((['--format=%d', 'HEAD'], b''), (['--stdin', '--format=%D'], requests(signed)),
+                       (['--format=%G?', '--diff-filter=D', 'HEAD'], b''),
+                       (['--stdin', '--format=%G?', '--no-commit-id'], requests(signed))):
+        command = ['diff-tree', '-s', *args]
+        expected = repo.call(repo.git, command, data)
+        assert expected[0] == 0 and not expected[2] and repo.call(client, command, data) == expected
+        assert not calls.exists() and repo.state(raw=True) == before
+    for tool in (repo.git, client):
+        assert repo.call(tool, ['diff-tree', '-s', '--format=%G?%G?', 'HEAD']) == (0, b'GG\n', b'')
+        assert calls.read_bytes() == b'check\n'
+        calls.unlink()
+    assert (repo.root / 'saved').read_bytes() == b'peer\n' and not (repo.root / 'new').exists()
+
+
 def remerge_options(repo, client):
     from scenarios.patches import requests, resolve_merge
     resolve_merge(repo)
@@ -1543,6 +1572,7 @@ if __name__ == '__main__':
         stage_filters(Repo(Path(directory) / 'stages', args.upstream, 'sha1-files'), client)
         combined_options(Repo(Path(directory) / 'combined-options', args.upstream, 'sha256-reftable'), client)
         remerge_options(Repo(Path(directory) / 'remerge-options', args.upstream, 'sha1-files'), client)
+        decorated_options(Repo(Path(directory) / 'decorated-options', args.upstream, 'sha256-reftable'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)

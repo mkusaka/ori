@@ -2533,6 +2533,109 @@ def tree_parent_prefix(r):
         yield step('diff-tree', mode, '--line-prefix=|', '-p', '--no-commit-id', merge)
 
 
+def decorated_history(r):
+    merge, left, right = width_merge(r)
+    r.setup('branch', 'topic', left)
+    r.setup('tag', '-am', 'annotated', 'one', left)
+    r.setup('tag', 'two', merge)
+    r.setup('update-ref', 'refs/other/foo', left)
+    r.setup('update-ref', 'refs/remotes/origin/main', left)
+    r.setup('config', 'log.excludeDecoration', 'refs/heads/topic')
+    r.setup('config', 'log.decorate', 'full')
+    r.setup('config', 'pretty.label', 'format:%h%d%n%D')
+    r.setup('notes', 'add', '-m', 'note', left)
+    return merge, left, right
+
+
+def tree_decorations(r):
+    decorated_history(r)
+    for fmt in ('%d', '%D', '%h%d:%s', '%+d%+D', '%d%x00%N', 'label'):
+        for rev in ('HEAD^', 'one', 'HEAD^2', 'HEAD^^'):
+            yield step('diff-tree', '--root', '--format=' + fmt, '--name-status', '-z', rev)
+
+
+def stream_decorations(r):
+    merge, left, right = decorated_history(r)
+    data = requests(left, 'literal', merge, right, left)
+    for fmt in ('%d', '%D', '%%d:%D', '%<(55)%D', 'label', '%d:%(describe)'):
+        for flags in (('-s',), ('--stat', '-p'), ('--raw', '-z'), ('--no-commit-id', '--name-only')):
+            yield step('diff-tree', '--stdin', '-m', '--line-prefix=|', '--format=' + fmt, *flags, data=data)
+
+
+def tree_decoration_fields(r):
+    merge, left, right = decorated_history(r)
+    for options in ('', ':prefix=[,suffix=],tag=', ':prefix=,suffix=,tag=,pointer=->', ':separator=;',
+                    ':prefix=%x3c,suffix=%x3e,separator=%x2c'):
+        fmt = '--format=%s%(decorate' + options + ')'
+        for flags in (('-s',), ('--stat', '-p')):
+            yield step('diff-tree', fmt, *flags, left)
+            yield step('diff-tree', '--stdin', '--cc', fmt, *flags, data=requests(merge, left, right))
+
+
+def tree_decoration_colour(r):
+    merge, left, right = decorated_history(r)
+    for fmt in ('%C(auto)%d', '%C(auto)%D%Creset%d', '%d%C(auto)%d', '%C(auto)%(decorate)'):
+        for mode in ('--cc', '-m', '--dd', '--remerge-diff'):
+            yield step('diff-tree', '--stdin', mode, '--color=always', '--format=' + fmt, '--raw', '-z',
+                       data=requests(merge, left, right))
+
+
+def tree_decoration_selection(r):
+    merge, left, right = decorated_history(r)
+    for flags in (('--diff-filter=D',), ('-Sleft',), ('--always', '--no-commit-id'), ('--quiet',), ('--check',)):
+        for mode in ('-m', '--cc', '--dd', '--diff-merges=r'):
+            yield step('diff-tree', '--stdin', mode, '--format=%d%N', *flags,
+                       data=requests(' '.join((merge, right, left)), merge, left))
+
+
+def tree_decoration_arguments(r):
+    _, left, _ = width_merge(r)
+    for flag in ('--decorate', '--decorate=short', '--decorate=full', '--no-decorate', '--clear-decorations',
+                 '--decorate-refs=refs/heads', '--decorate-refs-exclude=refs/tags', '--format'):
+        yield step('diff-tree', flag, '-p', left)
+        yield step('diff-tree', '--stdin', flag, '-p', data=requests(left))
+
+
+def tree_heading_verifier(r):
+    from scenarios.revision import sign_tip
+    _, left, _ = width_merge(r)
+    r.setup('reset', '--hard', left)
+    signed = sign_tip(r, b'PGP SIGNATURE')
+    r.setup('reset', '--hard', signed)
+    r.setup('config', 'log.showSignature', 'true')
+    r.write('calls', b'')
+    for flags in (('--format=%d',), ('--format=%G?', '--no-commit-id'), ('--format=%G?', '--diff-filter=D'),
+                  ('--format=%d%G?',), ('--format=%G?%G?',), ('--format=%d', '--textconv')):
+        yield step('diff-tree', '-s', *flags, signed)
+        yield step('hash-object', 'calls')
+    yield step('diff-tree', '--stdin', '--format=%d', '-s', data=requests(signed, left, signed))
+    yield step('hash-object', 'calls')
+
+
+def tree_heading_styles(r):
+    _, left, _ = decorated_history(r)
+    for fmt in ('short', 'full', 'fuller', 'raw', 'reference', 'email', 'mboxrd'):
+        for flags in (('--stat', '-p'), ('--name-status', '-z'), ('--check',), ('-s', '--notes')):
+            yield step('diff-tree', '--pretty=' + fmt, '--line-prefix=|', *flags, left)
+
+
+def tree_heading_ranges(r):
+    decorated_history(r)
+    for revs in (('HEAD^', 'HEAD'), ('HEAD^..HEAD',), ('HEAD^!',), ('one',), ('HEAD^', '--', 'absent'),
+                 ('HEAD:a',), ('missing',)):
+        for flags in (('--format=%d', '-p'), ('--oneline', '--name-status', '-z'), ('--parents', '-s'),
+                      ('--format=%s', '--exit-code', '--raw')):
+            yield step('diff-tree', *flags, *revs)
+
+
+def tree_heading_options(r):
+    _, left, _ = decorated_history(r)
+    for flags in (('--date=short',), ('--encoding', 'UTF-8'), ('--parents',), ('--abbrev-commit', '--abbrev=5'),
+                  ('--expand-tabs=4',), ('--notes',), ('--no-notes',)):
+        for fmt in ((), ('--format=%h:%d:%ad:%N',), ('--pretty=medium',)):
+            yield step('diff-tree', *flags, *fmt, '--name-status', left)
+
+
 def tree_pretty_prefix(r):
     merge, left, _ = width_merge(r)
     for fmt in ('--format=%s', '--format=', '--pretty=oneline', '--pretty=medium'):
@@ -7514,6 +7617,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.conflict-colour': conflict_colour,
          'patches.tree-prefix': tree_prefix,
          'patches.tree-parent-prefix': tree_parent_prefix,
+         'patches.tree-decorations': tree_decorations,
+         'patches.stream-decorations': stream_decorations,
+         'patches.tree-decoration-fields': tree_decoration_fields,
+         'patches.tree-decoration-colour': tree_decoration_colour,
+         'patches.tree-decoration-selection': tree_decoration_selection,
+         'patches.tree-decoration-arguments': tree_decoration_arguments,
+         'patches.tree-heading-verifier': tree_heading_verifier,
+         'patches.tree-heading-styles': tree_heading_styles,
+         'patches.tree-heading-ranges': tree_heading_ranges,
+         'patches.tree-heading-options': tree_heading_options,
          'patches.tree-pretty-prefix': tree_pretty_prefix,
          'patches.tree-pretty-selection': tree_pretty_selection,
          'patches.tree-pretty-status': tree_pretty_status,

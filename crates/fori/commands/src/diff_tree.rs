@@ -77,8 +77,9 @@ fn plumbing(name: &[u8], result: Result<ExitStatus>) -> Result<ExitStatus> {
 fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let flags = args.iter().take_while(|s| s.as_bytes() != b"--");
     if flags.clone().any(|s| {
+        let name = s.as_bytes().split(|&b| b == b'=').next().unwrap_or_default();
         matches!(
-            s.as_bytes(),
+            name,
             b"--stdin"
                 | b"-m"
                 | b"--dd"
@@ -87,7 +88,22 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
                 | b"--no-diff-merges"
                 | b"--diff-merges"
                 | b"--remerge-diff"
-        ) || s.as_bytes().starts_with(b"--diff-merges=")
+                | b"--pretty"
+                | b"--format"
+                | b"--oneline"
+                | b"--parents"
+                | b"--abbrev-commit"
+                | b"--no-abbrev-commit"
+                | b"--notes"
+                | b"--no-notes"
+                | b"--date"
+                | b"--relative-date"
+                | b"--encoding"
+                | b"--expand-tabs"
+                | b"--no-expand-tabs"
+                | b"--encode-email-headers"
+                | b"--no-encode-email-headers"
+        )
     }) {
         return stream::run(ctx, args);
     }
@@ -155,7 +171,9 @@ fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         if header && (combined || !changes.is_empty() || probe && status == ExitStatus::Failure) {
             let oneline = format == "--pretty=oneline";
             let empty = format == "--format=";
-            let mut show = vec![OsString::from("-s"), OsString::from("--no-abbrev-commit")];
+            // Plumbing verifies explicit %G fields only, regardless of log.showSignature.
+            let mut show =
+                vec![OsString::from("-s"), OsString::from("--no-abbrev-commit"), OsString::from("--no-show-signature")];
             if notes.is_empty() && !format.as_bytes().starts_with(b"--format=") {
                 show.push("--no-notes".into());
             }
