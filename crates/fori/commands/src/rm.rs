@@ -221,6 +221,29 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
     let rules = recollapse.as_ref().or(rules.as_ref());
     let sparse = base.index.extension(b"sdir").is_some();
     let policy = working::policy(ctx)?;
+    let timestamp = base.timestamp();
+    let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
+    let mut updates = working::Updates::for_image(&base);
+    #[derive(PartialEq)]
+    enum Check {
+        Modified,
+        Unrefreshed,
+        Refresh,
+    }
+    let check = |entry: &fori_index::Entry<'_, H>, file: &fori_work::FileStat| {
+        use fori_index::Comparison;
+        let comparison = entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty, false);
+        if entry.flags.intent_to_add || matches!(comparison, Comparison::ModeChanged | Comparison::TypeChanged) {
+            Check::Modified
+        } else if entry.flags.assume_valid
+            || entry.flags.skip_worktree
+            || comparison == Comparison::Clean && !entry.stat.is_racy(entry.mode, timestamp, policy.nanoseconds)
+        {
+            Check::Unrefreshed
+        } else {
+            Check::Refresh
+        }
+    };
     let objects = ctx.objects::<H>()?;
     let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
     let mut source = crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, |id, buf| {
@@ -278,12 +301,16 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
         if !opts.quiet {
             reported.push(entry.path);
         }
-        if !opts.force
-            && entry.stage == 0
-            && !entry.flags.intent_to_add
-            && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000)
+        if entry.stage == 0
+            && let Some(file) = actual
+            && file.mode & 0o170000 == 0o100000
+            && check(&entry, file) == Check::Refresh
         {
             source.cleaner.preflight(entry.path)?;
+        }
+        // Removed rows cannot need smudging when the replacement index is written.
+        if entry.stat.is_racy(entry.mode, timestamp, policy.nanoseconds) {
+            updates.compared(slot);
         }
         files.push((entry, *actual, false));
     }
@@ -354,7 +381,6 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
             }
         }
     }
-    let mut updates = working::Updates::for_image(&base);
     let mut local = Vec::new();
     let link = if !opts.cached && files.iter().any(|(entry, _, _)| entry.mode == 0o160000) {
         let (entry, manifest) = match files.as_slice() {
@@ -392,29 +418,41 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
     let mut plan = Vec::with_capacity(files.len());
     for (entry, actual, staged) in files {
         // Removing an unmerged file resolves it; no stage is a clean worktree baseline.
-        if !opts.force
-            && entry.stage == 0
+        if entry.stage == 0
             && let Some(file) = actual
-            // A directory replacing a tracked file is never a blob to hash.
-            // The worktree phase uses unlinkat without REMOVEDIR, so a
-            // directory fails safely without deleting anything inside it.
             && file.mode & 0o170000 != 0o040000
-            && (!opts.cached || staged)
         {
-            // An intent entry never matches the worktree, even if a clean filter
-            // would reduce the only copy of the file to the empty placeholder.
-            let modified = if entry.flags.intent_to_add {
+            let protect = !opts.force && (!opts.cached || staged);
+            let regular = file.mode & 0o170000 == 0o100000;
+            // Git refreshes even forced and cached removals before checking local changes.
+            let action = check(&entry, &file);
+            let modified = if action == Check::Modified {
                 true
+            } else if !(protect || regular && action == Check::Refresh && cleaner.would_convert(entry.path)?) {
+                false
+            } else if regular
+                && action == Check::Unrefreshed
+                && let fori_repo::Attribute::Value(driver) = cleaner.attributes(entry.path, false)?.get(b"filter")
+                && ctx.repo.policies()?.conversion.driver(driver).is_some()
+            {
+                // A clean filter can legitimately change the blob. Trust only the
+                // complete, non-racy stat here, never a relaxed match or flag alone.
+                let unchanged = entry.stat == file.stat
+                    && !entry.stat.is_racy(entry.mode, timestamp, policy.nanoseconds)
+                    && (entry.stat.size != 0 || entry.id == empty);
+                !unchanged
+                    && (cleaner.read_raw_stat(entry.path, &mut data)? != Some(file)
+                        || hash_object(ObjectKind::Blob, &data)? != entry.id)
             } else {
                 let read = cleaner.read(entry.path, &file, &mut data)?;
                 working::mode(&read.stat, Some(entry.mode), policy)? != entry.mode
                     || hash_object(ObjectKind::Blob, &data)? != entry.id
             };
-            if modified && staged {
+            if protect && modified && staged {
                 if !opts.cached || !entry.flags.intent_to_add {
                     both.push(entry.path);
                 }
-            } else if !opts.cached {
+            } else if protect && !opts.cached {
                 if staged {
                     cached.push(entry.path);
                 }

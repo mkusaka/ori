@@ -20,10 +20,14 @@ fn removal_rechecks_later_targets_after_clean_filters() -> io::Result<()> {
     for name in ["a", "middle", "z"] {
         fs::write(root.join(name), b"base\n")?;
     }
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    fs::File::open(root.join("a"))?.set_modified(old)?;
     for args in [&["init", "-q"][..], &["add", "."], &["commit", "-qm", "base"]] {
         let result = run(args)?;
         assert!(result.status.success(), "{:?}", result.stderr);
     }
+    // Force an index refresh even when setup and removal cross a second boundary.
+    fs::File::open(root.join("z"))?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
     fs::write(root.join(".gitattributes"), b"z filter=sample\n")?;
     let index = fs::read(root.join(".git/index"))?;
     for missing in [false, true] {
@@ -43,6 +47,19 @@ fn removal_rechecks_later_targets_after_clean_filters() -> io::Result<()> {
     }
     assert!(run(&["rm", "--cached", "middle"])?.status.success());
     assert_eq!(fs::read(root.join("middle"))?, b"peer\n");
+
+    // A coarse size/mtime hit must not authorize deletion of a replacement.
+    fs::write(root.join(".gitattributes"), b"a filter=sample\n")?;
+    fs::write(root.join("replacement"), b"peer\n")?;
+    fs::File::open(root.join("replacement"))?.set_modified(old)?;
+    fs::rename(root.join("replacement"), root.join("a"))?;
+    let index = fs::read(root.join(".git/index"))?;
+    let result =
+        run(&["-c", "core.checkStat=minimal", "-c", "filter.sample.clean=echo ran >marker; echo base", "rm", "a"])?;
+    assert_eq!(result.status.code(), Some(1));
+    assert!(!root.join("marker").exists());
+    assert_eq!(fs::read(root.join("a"))?, b"peer\n");
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
     fs::remove_dir_all(root)
 }
 

@@ -708,10 +708,64 @@ fi
             else:
                 check(r.oid('refs/heads/peer') == old, (case, 'changed peer target'))
             r.git('fsck --strict')
+        stash_committed_peers(base/str(table)/'committed', table)
         stash_exchange_peers(base/str(table)/'exchange', table)
         stash_selector_guards(base/str(table)/'selectors', table, trace)
     stash_cut_peer(base/'cut', trace)
     print('PASS stash publication retained peer slots and hook observations', flush=True)
+
+
+def stash_committed_peers(base, table):
+    # A single store and the last import have no later append to detect displacement.
+    for command in ('store', 'import', 'push'):
+        for change in ('delete', 'advance', 'alias'):
+            r = Repo(base/command/change, FORI, {}, table, algorithm='sha256' if table else 'sha1')
+            head = r.oid()
+            path = r.root/'two'
+            path.write_bytes(b'pending\n')
+            saved = r.git('stash create pending').decode()
+            cmd = 'stash store -q ' + saved
+            if command == 'import':
+                r.git('mktree')
+                r.git(cmd)
+                r.git('stash export --to-ref refs/heads/transfer')
+                r.git('stash clear')
+                cmd = 'stash import transfer'
+            elif command == 'push':
+                cmd = 'stash push'
+            entries = r.git('ls-files -s')
+            action = {'delete': 'update-ref -d refs/stash', 'advance': 'update-ref refs/stash HEAD',
+                      'alias': 'update-ref refs/heads/peer refs/stash && peer symbolic-ref refs/stash refs/heads/peer'}[change]
+            hook = r.dot/'hooks/reference-transaction'
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(f'''#!/bin/sh
+peer () {{ git -c core.hooksPath=/dev/null "$@"; }}
+if test "$1" = committed && grep ' refs/stash$' >.git/observed; then
+    peer {action} && echo yes >.git/swapped || exit 1
+fi
+''')
+            hook.chmod(0o755)
+            p = r.run(cmd, exe=FORI)
+            check(p.returncode == 128 and (r.dot/'swapped').read_bytes() == b'yes\n', (cmd, change, p.stderr))
+            published = (r.dot/'observed').read_text().split()[1]
+            check(command == 'push' or published == saved, (cmd, published))
+            check(b'git stash apply ' + published.encode() in p.stderr and b'stash@{0}' not in p.stderr,
+                  (cmd, change, p.stderr))
+            check(b'Saved working directory' not in p.stdout and r.git('show ' + published + ':two') == b'pending', cmd)
+            check(path.read_bytes() == b'pending\n' and r.git('ls-files -s') == entries and r.oid() == head, cmd)
+            if change == 'delete':
+                check(r.run('rev-parse --verify refs/stash').returncode != 0, cmd)
+            elif change == 'alias':
+                check(r.git('symbolic-ref refs/stash') == b'refs/heads/peer' and r.oid('peer') == published, cmd)
+            else:
+                check(r.oid('refs/stash') == head, cmd)
+            check(not list(r.dot.rglob('*.lock')), cmd)
+            hook.unlink()
+            if change == 'alias':
+                r.git('symbolic-ref --delete refs/stash')
+            retry = r.run('stash store ' + published, exe=FORI)
+            check(not retry.returncode and r.oid('refs/stash') == published, (cmd, retry.stderr))
+            r.git('fsck --strict')
 
 
 def stash_exchange_peers(base, table):

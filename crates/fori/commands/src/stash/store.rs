@@ -40,11 +40,19 @@ pub(super) fn publish<H: HashKind>(
         follow: Follow::NoDeref,
         message,
     };
-    refs::publish(ctx, store, &[edit], true).inspect_err(|_| {
-        if tip(store).is_ok_and(|current| current == Some(id)) {
-            drop(Recovery::new("stash@{0}", id));
-        }
-    })
+    let result = refs::publish(ctx, store, &[edit], true);
+    // The committed hook can delete, advance or redirect the slot. A reftable
+    // reader opened before publication still sees its original snapshot.
+    let live = revision::refs::<H>(&ctx.repo.layout).and_then(|refs| tip(&*refs));
+    if matches!(live, Ok(Some(current)) if current == id) {
+        return result.inspect_err(|_| drop(Recovery::new("stash@{0}", id)));
+    }
+    if result.is_ok() || result.as_ref().is_err_and(|err| err.is_ref_published()) {
+        drop(Recovery::new("a stash commit", id));
+    }
+    result?;
+    eprintln!("Inspect 'git stash list' before retrying.");
+    Err(live.err().unwrap_or_else(|| Error::invalid("refs/stash changed after publication")).after_ref_publication())
 }
 
 pub(super) fn clear<H: HashKind>(
