@@ -78,9 +78,31 @@ pub(super) struct Serial<H: HashKind> {
     producer: Option<(Arc<Claimed>, Vec<Id<H>>)>,
 }
 
-// Both ends must use ordinary connectivity without changing the cut.
+// A private alternate may supply blob promises, but never missing history
+// or trees. Keep new registrations and policy changes independent.
 fn can_share(opts: &Options) -> bool {
-    opts.depth.is_none() && !opts.update_shallow && !opts.refetch && opts.filter.is_none() && !opts.existing_promises
+    opts.depth.is_none()
+        && !opts.update_shallow
+        && !opts.refetch
+        && !opts.register
+        && opts.filter.is_none_or(|filter| receive::Omissions::parse(filter).is_ok_and(|policy| policy.blobs_only()))
+}
+
+#[test]
+fn sharing_requires_stable_history_and_trees() -> Result<()> {
+    let mut opts = Options { filter: Some(receive::blob_filter(b"blob:none")?), ..Default::default() };
+    assert!(can_share(&opts));
+    opts.register = true;
+    assert!(!can_share(&opts));
+    opts.register = false;
+    opts.refetch = true;
+    assert!(!can_share(&opts));
+    opts.refetch = false;
+    for filter in [b"tree:1".as_slice(), b"object:type=tree", b"combine:blob:none+tree:0"] {
+        opts.filter = Some(receive::blob_filter(filter)?);
+        assert!(!can_share(&opts));
+    }
+    Ok(())
 }
 
 impl<H: HashKind> Serial<H> {

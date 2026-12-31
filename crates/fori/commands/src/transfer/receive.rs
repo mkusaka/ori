@@ -73,9 +73,23 @@ impl<'a> Options<'a, '_> {
         // Deepening exposes old roots even when no tracking tip moved. A
         // blob filter never authorizes skipping a commit or a tree.
         roots.extend(boundary.original.iter().copied().filter(|id| !boundary.current().contains(id)));
-        let partial = self.receive.promisor.is_some() || self.existing_promises;
+        self.verify_staged_roots(store, boundary, &roots, &[])
+    }
+
+    fn partial(&self) -> bool {
+        self.receive.promisor.is_some() || self.existing_promises
+    }
+
+    fn verify_staged_roots<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        boundary: &Boundary<H>,
+        roots: &[Id<H>],
+        stops: &[Id<H>],
+    ) -> Result<()> {
+        let partial = self.partial();
         let mut promises = promises::Promises::new(store, ());
-        boundary.verify_objects(store, &roots, &[], |id, kind| {
+        boundary.verify_objects(store, roots, stops, |id, kind| {
             Ok(partial && kind == fori_core::ObjectKind::Blob && promises.promised(id, kind)?)
         })
     }
@@ -492,14 +506,16 @@ pub(crate) fn verify_reused<H: HashKind>(
     if boundary.original != cut {
         return Ok(false);
     }
-    let stops = if options.algorithm == Algorithm::Noop {
+    // A local tip in a partial repository is not a complete subtree. Check
+    // each missing blob against actual marked packs in this store.
+    let stops = if options.algorithm == Algorithm::Noop || options.partial() {
         Vec::new()
     } else {
         let mut excluded = ranges::groups::Exclusions::default();
         excluded.push(options.ctx, b"--exclude-hidden=fetch")?;
         local_haves(options, refs, store, &excluded, &[])?
     };
-    boundary.verify_objects(store, tips, &stops, |_, _| Ok(false))?;
+    options.verify_staged_roots(store, &boundary, tips, &stops)?;
     Ok(true)
 }
 

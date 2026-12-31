@@ -4934,7 +4934,7 @@ def named_http(r, mode):
         assert not list((r.root/'.git').rglob('*.lock'))
 
 
-def staged_interior(r, mode, version='2', *, shallow=False):
+def staged_interior(r, mode, version='2', *, shallow=False, partial=False, loose=False):
     clone_source(r)
     client = ('-C', '../client')
     dot = r.base/'client/.git'
@@ -4944,7 +4944,14 @@ def staged_interior(r, mode, version='2', *, shallow=False):
         r.setup('commit', '-qm', 'boundary', '--allow-empty')
     base = r.setup('rev-parse', 'HEAD').strip()
     depth = ['--depth=1'] if shallow else []
-    r.setup(*client, 'fetch', '-qu', *depth, '../repo', 'main:local')
+    if partial and not loose and mode not in ('unfiltered', 'second'):
+        # Start with a marked parent pack. Loose parents also require a
+        # locally compressed protection pack; test those by membership.
+        r.setup(*client, 'fetch-pack', '--from-promisor', '--no-progress', *depth, '../repo', 'refs/heads/main')
+        r.setup(*client, 'update-ref', 'refs/heads/local', base.decode())
+        assert len(list((dot/'objects/pack').glob('*.promisor'))) == 1
+    else:
+        r.setup(*client, 'fetch', '-qu', *depth, '../repo', 'main:local')
     (dot/'modules').mkdir()
     if shallow:
         roots = [base]
@@ -4999,6 +5006,18 @@ def staged_interior(r, mode, version='2', *, shallow=False):
         for i, (source, _) in enumerate(mappings):
             r.setup(*client, 'config', '--add', 'remote.'+name+'.fetch',
                     '+'+source+':refs/remotes/'+name+'/n'+str(i))
+    if partial:
+        r.setup('config', 'uploadpack.allowFilter', 'true')
+        payload = r.setup('rev-parse', 'inner:new').strip()
+        providers = ['one', 'two'] if mode in ('both', 'wider') else ['two'] if mode == 'second' else ['one']
+        spec = {'limit': 'blob:limit=2', 'included': 'blob:limit=50',
+                'combined': 'combine:blob:none+blob:limit=50'}.get(mode, 'blob:none')
+        for name in providers:
+            r.setup(*client, 'config', 'remote.'+name+'.promisor', 'true')
+            if mode != 'unfiltered':
+                # A more generous second filter is not a request to refetch.
+                policy = 'blob:limit=50' if mode == 'wider' and name == 'two' else spec
+                r.setup(*client, 'config', 'remote.'+name+'.partialclonefilter', policy)
     tags = []
     if mode in ('tags', 'unrelated', 'existing', 'mixed'):
         # Only the first pack contains outer. The second branch stops at
@@ -5025,10 +5044,27 @@ def staged_interior(r, mode, version='2', *, shallow=False):
     receipt = dot/'FETCH_HEAD'
     receipt.write_bytes(b'previous\n')
     flags = ['--dry-run'] if mode == 'dry' else []
+    config = (dot/'config').read_bytes()
     trace = yield from fetch_packets(r, *client, '-c', 'protocol.version='+version, 'fetch', '-q',
                                      '--jobs=1', '--no-auto-maintenance', *flags, '--multiple', *names)
     wants = [line.split(b'fetch> want ')[1].split()[0] for line in trace.splitlines() if b'fetch> want ' in line]
-    if mode == 'repair':
+    if partial:
+        assert (dot/'config').read_bytes() == config
+        filtered = mode not in ('second', 'unfiltered')
+        filters = [line.split(b'fetch> filter ')[1] for line in trace.splitlines() if b'fetch> filter ' in line]
+        assert filters == ([spec.encode()] if filtered else []), filters
+        # A later ordinary remote must not hydrate a promised blob just to
+        # reuse a commit. A direct request for the blob must still fetch it.
+        missing_blob = filtered and mode not in ('blob', 'included')
+        status = r.call(r.git, [*client, '--no-lazy-fetch', 'cat-file', '-e', payload.decode()])[0]
+        assert status == int(missing_blob), (mode, status)
+        markers = list((dot/'objects/pack').glob('*.promisor'))
+        assert len(markers) == (2 if filtered else 0), markers
+        for marker in markers:
+            assert marker.with_suffix('.idx').is_file() and marker.with_suffix('.pack').is_file()
+    if partial and mode == 'blob':
+        assert wants == [tip, payload], wants
+    elif mode == 'repair':
         assert wants == [tip, other], wants
         assert r.setup(*client, '--no-lazy-fetch', 'cat-file', 'blob', blob.decode()) == b'separate\n'
     elif mode == 'mixed':
@@ -16343,6 +16379,27 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
          'fetch.family-tags': lambda r: family_backfill(r, False),
          'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.serial-partial-same': lambda r: staged_interior(r, 'same', partial=True),
+         'fetch.serial-partial-inner': lambda r: staged_interior(r, 'inner', '0', partial=True),
+         'fetch.serial-partial-three': lambda r: staged_interior(r, 'three', partial=True),
+         'fetch.serial-partial-both': lambda r: staged_interior(r, 'both', partial=True),
+         'fetch.serial-partial-second': lambda r: staged_interior(r, 'second', partial=True),
+         'fetch.serial-partial-wider': lambda r: staged_interior(r, 'wider', partial=True),
+         'fetch.serial-partial-combined': lambda r: staged_interior(r, 'combined', partial=True),
+         'fetch.serial-partial-cut-tags': lambda r: staged_interior(r, 'tags', shallow=True, partial=True),
+         'fetch.serial-partial-many': lambda r: staged_interior(r, 'many', partial=True),
+         'fetch.serial-partial-alias': lambda r: staged_interior(r, 'alias', partial=True),
+         'fetch.serial-partial-unfiltered': lambda r: staged_interior(r, 'unfiltered', partial=True),
+         'fetch.serial-partial-tree': lambda r: staged_interior(r, 'tree', '1', partial=True),
+         'fetch.serial-partial-blob': lambda r: staged_interior(r, 'blob', partial=True),
+         'fetch.serial-partial-limit': lambda r: staged_interior(r, 'limit', partial=True),
+         'fetch.serial-partial-included': lambda r: staged_interior(r, 'included', partial=True),
+         'fetch.serial-partial-dry': lambda r: staged_interior(r, 'dry', partial=True),
+         'fetch.serial-partial-tags': lambda r: staged_interior(r, 'tags', partial=True),
+         'fetch.serial-partial-existing': lambda r: staged_interior(r, 'existing', partial=True),
+         'fetch.serial-partial-hidden': lambda r: staged_interior(r, 'hidden', partial=True),
+         'fetch.serial-partial-cut': lambda r: staged_interior(r, 'inner', shallow=True, partial=True),
+         'fetch.serial-partial-cut-both': lambda r: staged_interior(r, 'both', '0', shallow=True, partial=True),
          'fetch.serial-cut-same': lambda r: staged_interior(r, 'same', shallow=True),
          'fetch.serial-cut-interior': lambda r: staged_interior(r, 'commit', '0', shallow=True),
          'fetch.serial-cut-tree': lambda r: staged_interior(r, 'tree', shallow=True),

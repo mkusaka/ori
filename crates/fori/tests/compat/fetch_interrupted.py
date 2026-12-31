@@ -188,18 +188,21 @@ def locked_submodule_head(base, cli, trace):
 
 def protected_registration(base, cli, table):
     from run import Repo
-    from scenarios.transfer import fetch_filter_rounds, legacy_walk, register_filter, register_with_child
+    from scenarios.transfer import fetch_filter_rounds, legacy_walk, register_filter, register_with_child, staged_interior
     kind = 'sha256-reftable' if table else 'sha1-files'
     client = ('-C', '../client', '--no-lazy-fetch')
     # Locally generated protection packs can use different compression. Check
     # each pack's membership and read every object back after pruning loose copies.
     for mode in ('child', 'direct', 'staged', 'ready', 'deepen', 'tree', 'recursive', 'include', 'restrict', 'skip',
-                 'legacy', 'legacy-skip'):
+                 'legacy', 'legacy-skip', 'serial-same', 'serial-tags', 'serial-limit', 'serial-both', 'serial-cut'):
         results = []
         for label, exe in (('git', overlap.GIT), ('candidate', cli)):
             r = Repo(base/mode/label, overlap.GIT, kind)
             if mode == 'child':
                 steps = register_with_child(r)
+            elif mode.startswith('serial-'):
+                steps = staged_interior(r, mode.removeprefix('serial-'), partial=True, loose=True,
+                                        shallow=mode == 'serial-cut')
             elif mode in ('direct', 'staged'):
                 steps = register_filter(r, 'refetch', staged=mode == 'staged')
             elif mode in ('legacy', 'legacy-skip'):
@@ -1440,6 +1443,99 @@ def family_preflight(base, cli, trace, table):
     print(algo, 'family preflight preserved receipt and avoided earlier contact; retry PASS', flush=True)
 
 
+def staged_alias_promises(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.git('clone -q --no-local . ../source')
+    r.git('-C ../source config uploadpack.allowFilter true')
+    r.git('-C ../source checkout -qb side')
+    (base/'source/side').write_bytes(b'side only\n')
+    r.git('-C ../source add side')
+    r.git('-C ../source commit -qm side')
+    side = r.git('-C ../source rev-parse HEAD')
+    blob = r.git('-C ../source rev-parse HEAD:side')
+    r.git('-C ../source checkout -q main')
+    r.git('remote add seed ../source')
+    r.git('fetch -q --filter=blob:none seed side:refs/heads/local-side')
+    assert r.run('--no-lazy-fetch cat-file -e '+blob.decode()).returncode
+    side_markers = [idx.with_suffix('.promisor') for idx in r.packs.glob('*.idx')
+                    if side in r.git('show-index', idx.read_bytes())]
+    assert len(side_markers) == 1
+    marker, = side_markers
+    inode, contents = marker.stat().st_ino, marker.read_bytes()
+    r.git('--no-lazy-fetch fsck --full --strict')
+    (base/'source/main').write_bytes(b'main only\n')
+    r.git('-C ../source add main')
+    r.git('-C ../source commit -qm tip')
+    tip = r.git('-C ../source rev-parse HEAD')
+    promised = r.git('-C ../source rev-parse HEAD:main')
+    for name in ('one', 'two', 'last'):
+        r.git('remote add -t main '+name+' '+name+':src')
+    r.git('config remote.one.promisor true')
+    r.git('config remote.one.partialclonefilter blob:none')
+    r.git('config --add remote.two.fetch +refs/heads/side:refs/remotes/two/side')
+    (r.dot/'modules').mkdir()
+    receipt = r.dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    config = (r.dot/'config').read_bytes()
+    refs = r.git('for-each-ref')
+    packs = sorted(r.packs.iterdir())
+    ssh = base/'ssh'
+    ssh.write_text('''#!/bin/sh
+set -eu
+echo "$1" >>../calls
+if test "$1" = last; then
+    cp ../packets ../planned
+    if test -f ../stop; then exit 1; fi
+    if test -f ../withdraw; then mv "$MARKER" ../saved; fi
+fi
+exec git-upload-pack ../source
+''')
+    ssh.chmod(0o755)
+    calls = base/'calls'
+    packets = base/'packets'
+    r.env.update(GIT_SSH=str(ssh.resolve()), GIT_SSH_VARIANT='simple', MARKER=str(marker.resolve()),
+                 GIT_TRACE_PACKET=str(packets.resolve()))
+    cmd = 'fetch -q --jobs=1 --multiple one two last'
+    for change in ('stop', 'withdraw', 'retry'):
+        calls.write_bytes(b'')
+        packets.write_bytes(b'')
+        if change != 'retry':
+            (base/change).touch()
+        result = r.run(cmd, exe=cli)
+        assert calls.read_text().splitlines() == ['one', 'two', 'last'], result
+        assert not list(r.dot.rglob('*.lock')) and not list(r.dot.rglob('*.keep'))
+        assert (r.dot/'config').read_bytes() == config
+        assert r.run('--no-lazy-fetch cat-file -e '+promised.decode()).returncode
+        if change != 'retry':
+            (base/change).unlink()
+            planned = (base/'planned').read_bytes()
+            assert planned.count(b'upload-pack< want ') == planned.count(b'upload-pack< want '+tip) == 1
+            assert planned.count(b'upload-pack< filter blob:none') == 1
+        if change == 'stop':
+            assert result.returncode and r.git('for-each-ref') == refs, result
+            assert sorted(r.packs.iterdir()) == packs and receipt.read_bytes() == b'previous\n'
+            assert r.run('--no-lazy-fetch cat-file -e '+tip.decode()).returncode
+        elif change == 'withdraw':
+            # The side ref is local, but its missing blob is no longer
+            # promised. Rechecking just the new producer pack is insufficient.
+            assert result.returncode == 128 and blob in result.stderr, result
+            assert r.git('rev-parse one/main') == tip
+            assert not r.git('for-each-ref refs/remotes/two refs/remotes/last')
+            assert len(receipt.read_bytes().splitlines()) == 1 and b'one:src' in receipt.read_bytes()
+            saved = base/'saved'
+            assert not marker.exists() and saved.stat().st_ino == inode and saved.read_bytes() == contents
+            saved.rename(marker)
+        else:
+            assert not result.returncode and b'fetch> want ' not in packets.read_bytes(), result
+            assert r.git('rev-parse two/side') == side
+            assert r.git('rev-parse two/main') == r.git('rev-parse last/main') == tip
+            assert [line.split(b'\t')[0] for line in receipt.read_bytes().splitlines()] == [tip, tip, side, tip]
+        assert marker.stat().st_ino == inode and marker.read_bytes() == contents
+        r.git('--no-lazy-fetch fsck --full --strict')
+        print(algo, 'serial promise', change, 'PASS', flush=True)
+
+
 def staged_filter_retry(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -1744,6 +1840,7 @@ def check(base, cli):
         staged_alias_retry(base/('interior'+str(table)), cli, trace, table, interior=True)
         staged_alias_retry(base/('interior-cut'+str(table)), cli, trace, table, interior=True, peer_cut=True)
         staged_alias_boundary(base/('alias-boundary'+str(table)), cli, trace, table)
+        staged_alias_promises(base/('alias-promises'+str(table)), cli, trace, table)
         family_preflight(base/('family'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
