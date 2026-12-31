@@ -59,17 +59,81 @@ struct Options<'a> {
 }
 
 pub(crate) fn exists(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let args = match args.split_first() {
-        Some((arg, rest)) if arg == "--" => rest,
-        Some((arg, _)) if arg.as_bytes().starts_with(b"-") => return Ok(ExitStatus::Usage),
-        _ => args,
-    };
-    let [name] = args else { return Err(Error::invalid("'git refs exists' requires a reference")) };
-    let opts = Options { exists: true, patterns: vec![name.as_bytes()], ..Options::default() };
-    match ctx.repo.layout.format {
-        Format::Sha1 => list::<Sha1>(ctx, &opts),
-        Format::Sha256 => list::<Sha256>(ctx, &opts),
+    const USAGE: &[u8] = b"usage: git refs exists <ref>\n\n";
+    let mut literal = false;
+    let mut names = Vec::new();
+    for arg in args {
+        let word = arg.as_bytes();
+        if literal || word == b"-" || !word.starts_with(b"-") {
+            names.push(word);
+        } else if matches!(word, b"--" | b"--end-of-options") {
+            literal = true;
+        } else if word.starts_with(b"-h") || matches!(word, b"--help" | b"--help-all") {
+            ctx.out.write_all(USAGE).map_err(output_error)?;
+            return Ok(ExitStatus::Success);
+        } else {
+            if let Some(long) = word.strip_prefix(b"--") {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(long));
+            } else if crate::options::short_typo(word, &[]) {
+                return Ok(ExitStatus::Usage);
+            } else if let [_, flag, ..] = word
+                && flag.is_ascii()
+            {
+                eprintln!("error: unknown switch `{}'", char::from(*flag));
+            } else {
+                eprintln!("error: unknown non-ascii option in string: `{}'", String::from_utf8_lossy(word));
+            }
+            io::stderr().lock().write_all(USAGE).map_err(output_error)?;
+            return Ok(ExitStatus::Usage);
+        }
     }
+    let [name] = names.as_slice() else { return Err(Error::invalid("'git refs exists' requires a reference")) };
+    match ctx.repo.layout.format {
+        Format::Sha1 => check_exists::<Sha1>(ctx, name),
+        Format::Sha256 => check_exists::<Sha256>(ctx, name),
+    }
+}
+
+fn check_exists<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<ExitStatus> {
+    let layout = &ctx.repo.layout;
+    let raw = if layout.ref_storage == fori_repo::RefStorage::Files || matches!(name, b"FETCH_HEAD" | b"MERGE_HEAD") {
+        let (git, common) = layout.ref_dirs();
+        fori_refs::Files::<H>::new(git, common).raw_exists(name)
+    } else if name.starts_with(b"refs/") && (name.ends_with(b"/") || name.windows(2).any(|w| w == b"//")) {
+        // Table keys compare literally; no valid key has empty components.
+        Ok(false)
+    } else {
+        let refs = revision::refs::<H>(layout)?;
+        RefName::for_deletion(name).and_then(|n| refs.read(n)).map(|value| value.is_some())
+    };
+    // A non-ref symlink can disappear or point to a directory at open time.
+    let raw = raw.or_else(|e| match e.reason() {
+        fori_core::Reason::Io { action: "read loose reference", source, .. }
+            if matches!(source.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory) =>
+        {
+            Ok(false)
+        }
+        _ => Err(e),
+    });
+    Ok(match raw {
+        Ok(true) => ExitStatus::Success,
+        Ok(false) => {
+            eprintln!("error: reference does not exist");
+            ExitStatus::NoMatch
+        }
+        Err(e) => {
+            let message = match e.reason() {
+                fori_core::Reason::Io { source, .. } => source.to_string(),
+                fori_core::Reason::Corrupt(reason) if reason == "broken loose reference" => {
+                    "Invalid argument".to_owned()
+                }
+                _ => e.to_string(),
+            };
+            let reason = message.split_once(" (os error ").map_or(message.as_str(), |(s, _)| s);
+            eprintln!("error: failed to look up reference: {reason}");
+            ExitStatus::Failure
+        }
+    })
 }
 
 // Option order and text from Git's builtin/show-ref.c.
@@ -209,19 +273,6 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
         }
         return Err(Error::invalid(format!("options '{a}' and '{b}' cannot be used together")));
     }
-    // Share the validated packed image across pages and ordered verification operands.
-    // A single lookup needs no index. Tables retain strict stack-open diagnostics.
-    let repeated = !opts.verify || opts.patterns.len() > 1;
-    let refs: Box<dyn RefStore<H>> =
-        if repeated && !opts.exists && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
-            let (git, common) = ctx.repo.layout.ref_dirs();
-            Box::new(fori_refs::Files::new(git, common).for_display())
-        } else {
-            revision::refs::<H>(&ctx.repo.layout)?
-        };
-    if let Some(prefix) = opts.exclude {
-        return exclude(ctx, &*refs, prefix);
-    }
     if opts.exists {
         if opts.patterns.is_empty() {
             return Err(Error::invalid("--exists requires a reference"));
@@ -229,19 +280,19 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
         let [name] = opts.patterns.as_slice() else {
             return Err(Error::invalid("--exists requires exactly one reference"));
         };
-        // Query legacy names using the same path-safety rules as repair, not creation.
-        let raw = RefName::for_deletion(name).and_then(|n| refs.read(n));
-        return Ok(match raw {
-            Ok(Some(_)) => ExitStatus::Success,
-            Ok(None) => {
-                eprintln!("error: reference does not exist");
-                ExitStatus::NoMatch
-            }
-            Err(e) => {
-                eprintln!("error: failed to look up reference: {e}");
-                ExitStatus::Failure
-            }
-        });
+        return check_exists::<H>(ctx, name);
+    }
+    // Share the validated packed image across pages and ordered verification operands.
+    // A single lookup needs no index. Tables retain strict stack-open diagnostics.
+    let repeated = !opts.verify || opts.patterns.len() > 1;
+    let refs: Box<dyn RefStore<H>> = if repeated && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+        let (git, common) = ctx.repo.layout.ref_dirs();
+        Box::new(fori_refs::Files::new(git, common).for_display())
+    } else {
+        revision::refs::<H>(&ctx.repo.layout)?
+    };
+    if let Some(prefix) = opts.exclude {
+        return exclude(ctx, &*refs, prefix);
     }
     let objects = ctx.objects::<H>()?;
     let width = match opts.abbrev.minimum() {

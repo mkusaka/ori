@@ -97,10 +97,25 @@ pub(crate) fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
 }
 
 fn loose_entry<H: HashKind>(path: &Path) -> Result<Option<(Target<H>, fs::Metadata)>> {
+    let Some((source, meta)) = open_loose(path, false)? else { return Ok(None) };
+    let value = match source {
+        Loose::Link(bytes) => Some(Target::Symbolic(bytes)),
+        Loose::File(file) => read_loose(file, path)?,
+    };
+    Ok(value.map(|target| (target, meta)))
+}
+
+enum Loose {
+    Link(Vec<u8>),
+    File(fs::File),
+}
+
+fn open_loose(path: &Path, report_blocker: bool) -> Result<Option<(Loose, fs::Metadata)>> {
     let err = |e| Error::io("read loose reference", path, e);
     for _ in 0..3 {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
+            Err(e) if report_blocker && e.kind() == io::ErrorKind::NotADirectory => return Err(err(e)),
             Err(e) if missing(&e) => return Ok(None),
             Err(e) => return Err(err(e)),
         };
@@ -115,7 +130,7 @@ fn loose_entry<H: HashKind>(path: &Path) -> Result<Option<(Target<H>, fs::Metada
             };
             let bytes = dest.as_os_str().as_encoded_bytes();
             if bytes.starts_with(b"refs/") && RefName::qualified(bytes).is_ok() {
-                return Ok(Some((Target::Symbolic(bytes.to_vec()), meta)));
+                return Ok(Some((Loose::Link(bytes.to_vec()), meta)));
             }
         }
         if !meta.is_file() && !meta.is_symlink() {
@@ -126,17 +141,35 @@ fn loose_entry<H: HashKind>(path: &Path) -> Result<Option<(Target<H>, fs::Metada
             Err(e) if missing(&e) && !meta.is_symlink() => continue,
             Err(e) => return Err(err(e)),
         };
-        return Ok(read_loose(file, path)?.map(|target| (target, meta)));
+        return Ok(Some((Loose::File(file), meta)));
     }
     Err(Error::corrupt("reference changed repeatedly during read"))
 }
 
+const INLINE_RECORD: usize = 256;
+
 fn read_loose<H: HashKind>(file: impl Read, path: &Path) -> Result<Option<Target<H>>> {
+    read_record::<H, _>(file, path, |bytes| {
+        if bytes.len() < INLINE_RECORD
+            && let Some(name) = bytes.strip_prefix(b"ref:")
+        {
+            // Clone installs this sentinel before importing remote refs. It
+            // is not a branch and must never be followed as a filesystem path.
+            if path.file_name().is_some_and(|n| n == "HEAD") && name.trim_ascii() == b"refs/heads/.invalid" {
+                return Ok(None);
+            }
+            return Ok(Some(Target::Symbolic(RefName::stored(name.trim_ascii())?.to_vec())));
+        }
+        parse_loose(bytes).map(Some)
+    })
+}
+
+fn read_record<H: HashKind, T>(file: impl Read, path: &Path, parse: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
     let err = |e| Error::io("read loose reference", path, e);
     // Normal OIDs and short symbolic refs fit without a heap buffer. Read
     // through short reads; only long symbolic targets need more bytes.
     let mut reader = file.take(65537);
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; INLINE_RECORD];
     let mut used = 0;
     while let Some(rest) = buf.get_mut(used..)
         && !rest.is_empty()
@@ -157,22 +190,14 @@ fn read_loose<H: HashKind>(file: impl Read, path: &Path) -> Result<Option<Target
     }
     let bytes = buf.get(..used).ok_or_else(|| Error::corrupt("invalid loose reference size"))?;
     if used < buf.len() || !bytes.starts_with(b"ref:") {
-        if let Some(name) = bytes.strip_prefix(b"ref:") {
-            // Clone installs this sentinel before importing remote refs. It
-            // is not a branch and must never be followed as a filesystem path.
-            if path.file_name().is_some_and(|n| n == "HEAD") && name.trim_ascii() == b"refs/heads/.invalid" {
-                return Ok(None);
-            }
-            return Ok(Some(Target::Symbolic(RefName::stored(name.trim_ascii())?.to_vec())));
-        }
-        return parse_loose(bytes).map(Some);
+        return parse(bytes);
     }
     let mut data = bytes.to_vec();
     reader.read_to_end(&mut data).map_err(err)?;
     if data.len() > 65536 {
         return Err(Error::corrupt("oversized symbolic reference"));
     }
-    parse_loose(&data).map(Some)
+    parse(&data)
 }
 
 impl<H: HashKind> Files<H> {
@@ -531,7 +556,55 @@ impl<H: HashKind> Files<H> {
         Ok(crate::store::observed(name, packed, true))
     }
 
+    /// Raw presence for `show-ref --exists` and `refs exists` only. A symbolic
+    /// record exists even when its referent cannot be used as a path.
+    pub fn raw_exists(&self, key: &[u8]) -> Result<bool> {
+        // Extra separators are equivalent on disk but not in packed-refs.
+        let mut normalized;
+        let bytes = if key.starts_with(b"refs/") && (key.ends_with(b"/") || key.windows(2).any(|w| w == b"//")) {
+            normalized = key.to_vec();
+            normalized.dedup_by(|a, b| *a == b'/' && *b == b'/');
+            if normalized == b"refs/" {
+                return Ok(false);
+            }
+            normalized.strip_suffix(b"/").unwrap_or(&normalized)
+        } else {
+            key
+        };
+        let name = RefName::for_deletion(bytes)?;
+        let mut path = self.loose_path(name)?;
+        if key.ends_with(b"/") {
+            path.push("");
+        }
+        let value = match open_loose(&path, true)? {
+            Some((Loose::Link(bytes), _)) => Some(Target::Symbolic(bytes)),
+            Some((Loose::File(file), _)) => read_record::<H, _>(file, &path, |data| {
+                if let Some(link) = data.strip_prefix(b"ref:") {
+                    // Only trace valid targets; never expose invalid bytes as a path.
+                    return Ok(RefName::stored(link.trim_ascii()).ok().map(|s| Target::Symbolic(s.to_vec())));
+                }
+                parse_loose(data).map(Some)
+            })?,
+            None => {
+                let packed = if key == bytes && name.split_scope().0 == Scope::Shared {
+                    PackedRefs::<H>::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel))
+                } else {
+                    None
+                };
+                return Ok(crate::store::observed(name, packed, true).is_some());
+            }
+        };
+        if let Some(value) = value {
+            let _ = crate::store::observed::<H>(name, Some(value), false);
+        }
+        Ok(true)
+    }
+
     fn read_loose(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
+        loose(&self.loose_path(name)?)
+    }
+
+    fn loose_path(&self, name: RefName<'_>) -> Result<PathBuf> {
         let path = self.path(name, false)?;
         let (_, bare) = name.split_scope();
         if !bare.as_bytes().starts_with(b"refs/") && (bare.as_bytes().contains(&b'/') || !bare.as_bytes().is_ascii()) {
@@ -542,7 +615,7 @@ impl<H: HashKind> Files<H> {
                 _ => (),
             }
         }
-        loose(&path)
+        Ok(path)
     }
 }
 

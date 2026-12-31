@@ -204,6 +204,36 @@ fn listing_keeps_one_merge_across_pages_but_not_between_scans() -> Result<(), Bo
 }
 
 #[test]
+fn raw_existence_never_authorizes_resolution_or_repairs() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-raw-exists-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    fs::create_dir_all(root.join("refs/heads"))?;
+    let store = Files::<fori_core::Sha1>::new(&root, &root);
+    let name = RefName::new(b"refs/heads/probe")?;
+    let child = RefName::new(b"refs/heads/probe/child")?;
+    let path = root.join("refs/heads/probe");
+    fs::write(&path, b"ref: \n")?;
+    assert!(store.raw_exists(name.as_bytes())?);
+    assert!(store.read(name).is_err());
+    assert!(store.resolve(name).is_err());
+    assert!(store.present(&[name]).is_err());
+    assert!(store.raw_exists(child.as_bytes()).is_err());
+    assert!(store.read(child)?.is_none());
+    for invalid in [b"refs//heads/../probe".as_slice(), b"refs/heads/probe.lock", b"refs//heads/.hidden"] {
+        assert!(store.raw_exists(invalid).is_err());
+    }
+    fs::write(&path, format!("ref: refs/heads/{}", "a".repeat(65536)))?;
+    assert!(store.raw_exists(name.as_bytes()).is_err());
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    fs::write(root.join("packed-refs"), format!("{} refs/heads/probe\n", "ab".repeat(20)))?;
+    assert!(store.raw_exists(name.as_bytes())?);
+    assert!(!store.raw_exists(b"refs//heads/probe")?);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn raw_presence_survives_packing_and_keeps_dangling_aliases() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-ref-presence-{}", std::process::id()));
     fs::create_dir(&root)?;

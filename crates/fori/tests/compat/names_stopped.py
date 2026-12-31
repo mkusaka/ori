@@ -1344,6 +1344,10 @@ def replaced_table(base, trace, target):
 
     def replace():
         table, = set(directory.glob('*.ref')) - before
+        if rollback:
+            check(table.stat().st_nlink == 1 and not hit.exists(), (target, table))
+            if target == 'clean-rollback':
+                return
         path = lock if target == 'lock' else table
         stat = path.stat()
         peer.write_bytes(b'x' * stat.st_size)
@@ -1351,20 +1355,27 @@ def replaced_table(base, trace, target):
         path.unlink()
         path.hardlink_to(peer)
 
-    # A replacement must stop publication before rename. Also exercise rollback on a failed second link.
+    # After link, the private draft still checks its destination. For rollback,
+    # wait until the first staging name is gone so the second link can fail.
+    rollback = target in ('rollback', 'clean-rollback')
+    gate = 'after-unlink ' if rollback else 'after-link ref'
     events, hit = base / 'events', base / 'injected'
     events.touch()
-    op, leaf, nth = ('link', '*.ref', '2') if target == 'rollback' else ('rename', 'tables.list', '1')
+    op, leaf, nth = ('link', '*.ref', '2') if rollback else ('rename', 'tables.list', '1')
     r.env.update(OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_LEAF=str(directory / leaf),
                  OV_IO_NTH=nth, OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit))
     command = 'update-ref refs/heads/new HEAD' if target == 'update' else 'stash drop'
-    r.overlap(command, 'after-link ref', 'show-ref --verify refs/heads/main',
-              pause_candidate=True, held=('reftable/tables.list.lock',), receipt=replace, success=(False, True))
-    check(not r.errors and listing.read_bytes() == original, (target, r.errors))
-    check(hit.is_dir() == (target == 'rollback'), target)
+    status = r.overlap(command, gate, 'show-ref --verify refs/heads/main',
+                       pause_candidate=True, held=('reftable/tables.list.lock',), receipt=replace, success=(False, True))
+    check(status == (128, 0) and not r.errors and listing.read_bytes() == original, (target, status, r.errors))
+    check(hit.is_dir() == rollback, (target, r.gated_stderr))
+    if target in ('update', 'table'):
+        check(b'changed during link publication' in r.gated_stderr, (target, r.gated_stderr))
     check(not r.git('for-each-ref refs/heads/new'), target)
     if target == 'lock':
         check(lock.samefile(peer), target)
+    elif target == 'clean-rollback':
+        check(set(directory.iterdir()) == before | {listing}, target)
     else:
         table, = set(directory.glob('*.ref')) - before
         check(table.samefile(peer) and not list(directory.glob('*.lock')), table)
@@ -3598,7 +3609,7 @@ if __name__ == '__main__':
         failed_list(root / 'compact', injection, 'pack-refs --all')
         for target in ('draft', 'table', 'adopt'):
             partial_link(root / 'partial' / target, injection, target)
-        for target in ('update', 'table', 'lock', 'rollback'):
+        for target in ('update', 'table', 'lock', 'rollback', 'clean-rollback'):
             replaced_table(root / 'replacement' / target, injection, target)
         trace = build_trace(root)
         for algo in ('sha1', 'sha256'):

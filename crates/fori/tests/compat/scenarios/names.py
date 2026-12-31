@@ -826,6 +826,60 @@ def show_roots(r):
     yield step('show-ref', '--verify', 'HEAD')
 
 
+def exists_options(r):
+    seed(r)
+    name = 'refs/heads/main'
+    for args in [('-h',), ('--help',), ('--help-all',), ('-hmore',), (name, '-h'),
+                 ('--bad',), ('-x1',), ('-no-option',), ('-é',), (name, '--bad=value'),
+                 ('-',), ('--', '-h'), ('--end-of-options', '--help'), ('--end-of-options', name),
+                 (name, '--'), (name, '--end-of-options'), ('--',), (), (name, name)]:
+        yield step('refs', 'exists', *args)
+    for args in [(), (name, name), ('--verify', name), ('--exclude-existing', name),
+                 ('--quiet', name), ('--end-of-options', name), ('--', '-h')]:
+        yield step('show-ref', '--exists', *args)
+
+
+def exists_paths(r):
+    seed(r)
+    r.setup('branch', 'packed')
+    r.setup('pack-refs', '--all')
+    r.setup('branch', 'topic')
+    r.setup('branch', 'folder/leaf')
+    r.setup('symbolic-ref', 'refs/heads/dangling', 'refs/heads/gone')
+    r.setup('symbolic-ref', 'refs/heads/loop', 'refs/heads/loop')
+    for name in ('refs/heads/topic/child', 'refs/heads/folder/leaf/x', 'refs/heads/packed/child',
+                 'refs/heads/folder', 'refs/', 'refs/heads/', 'refs/heads/topic/', 'refs/heads/packed/',
+                 'refs//heads/topic', 'refs/heads///folder/leaf', 'refs//heads/packed', 'refs/heads/packed',
+                 'refs/heads/topic', 'refs/heads/dangling', 'refs/heads/loop', 'HEAD'):
+        yield step('show-ref', '--exists', name)
+        yield step('refs', 'exists', name)
+    r.setup('symbolic-ref', '-d', 'refs/heads/loop')
+    r.setup('symbolic-ref', '-d', 'refs/heads/dangling')
+    if not (r.cwd / '.git/reftable').is_dir():
+        link = r.cwd / '.git/refs/heads/probe'
+        for target in ('refs/heads/gone', 'gone', '.', 'topic'):
+            link.symlink_to(target)
+            yield step('show-ref', '--exists', 'refs/heads/probe')
+            yield step('refs', 'exists', 'refs/heads/probe')
+            link.unlink()
+
+
+def exists_records(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    names = ['FETCH_HEAD', 'MERGE_HEAD']
+    if not (r.cwd / '.git/reftable').is_dir():
+        names.append('refs/heads/probe')
+    for name in names:
+        for data in (b'invalid\n', b'', oid + b'X\n', oid + b'\t\ttopic\n', b'0' * len(oid),
+                     b'ref: \n', b'ref: refs/heads/missing\n'):
+            path = r.write('.git/' + name, data)
+            yield step('show-ref', '--exists', name)
+            yield step('refs', 'exists', name)
+            path.unlink()
+        yield step('refs', 'exists', name)
+
+
 def show_packed_points(r):
     seed(r)
     r.setup('branch', 'team/one')
@@ -5028,6 +5082,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-option-errors': ref_option_errors,
          'names.show-links': show_links,
          'names.show-roots': show_roots,
+         'names.exists-options': exists_options,
+         'names.exists-paths': exists_paths,
+         'names.exists-records': exists_records,
          'names.show-packed-points': show_packed_points,
          'names.show-suffixes': show_suffixes,
          'names.show-widths': show_widths,
