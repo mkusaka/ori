@@ -8323,6 +8323,48 @@ def module_recursive_groups(r, moving, blocked, init=False):
         r.setup(*leaf, 'fsck', '--strict')
 
 
+def module_recursive_chain(r, blocked=None, helper=False, stable=False):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    for parent, source, path in (('layer', 'repo', 'deep/middle'), ('outer', 'layer', 'first')):
+        r.setup('init', '-q', '../' + parent)
+        args = ('-C', '../' + parent)
+        r.setup(*args, *permit, 'submodule', 'add', '--name', 'nested', '../' + source, path)
+        if parent == 'layer':
+            r.setup(*args, *permit, 'submodule', 'add', '../child', 'sibling')
+        r.setup(*args, 'commit', '-qm', 'parent')
+    outer = ('-C', '../outer')
+    r.setup(*outer, *permit, 'submodule', 'update', '--init', '--recursive')
+    paths = ('first', 'first/deep/middle', 'first/deep/middle/sub', 'first/sibling')
+    def head(path):
+        return r.setup(*outer, '-C', path, 'rev-parse', 'HEAD')
+    targets = list(map(head, paths))
+    for path in paths[2:]:
+        r.setup(*outer, '-C', path, 'checkout', '-q', 'HEAD^')
+    if stable:
+        r.setup(*outer, '-C', paths[1], 'switch', '-qc', 'keep')
+    for path in reversed(paths[:1 if stable else 2]):
+        r.write('../outer/' + path + '/local', b'previous')
+        r.setup(*outer, '-C', path, 'add', '.')
+        r.setup(*outer, '-C', path, 'commit', '-qm', 'previous')
+    before = list(map(head, paths))
+    assert [i for i in range(4) if before[i] == targets[i]] == ([1] if stable else [])
+    if blocked is not None:
+        local = r.write('../outer/' + paths[blocked] + ('/local' if blocked == 1 else '/a'), b'keep')
+    if helper:
+        yield step(*outer, 'submodule--helper', 'update', '--recursive', '--super-prefix=here//', '--init')
+    else:
+        yield step(*outer, 'submodule', 'update', '--recursive')
+    if blocked is not None:
+        assert local.read_bytes() == b'keep'
+        targets[blocked:3] = before[blocked:3]
+    assert list(map(head, paths)) == targets
+    if stable:
+        assert r.setup(*outer, '-C', paths[1], 'symbolic-ref', 'HEAD').strip() == b'refs/heads/keep'
+    for path in paths:
+        r.setup(*outer, '-C', path, 'fsck', '--strict')
+
+
 def module_recursive_ancestors(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -9612,6 +9654,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
          'submodule.recursive-ancestors': module_recursive_ancestors,
+         'submodule.recursive-chain': module_recursive_chain,
+         'submodule.recursive-chain-parent': lambda r: module_recursive_chain(r, 1),
+         'submodule.recursive-chain-stable': lambda r: module_recursive_chain(r, stable=True),
+         'submodule.recursive-chain-stable-blocked': lambda r: module_recursive_chain(r, 2, stable=True),
+         'submodule.recursive-chain-leaf': lambda r: module_recursive_chain(r, 2),
+         'submodule.recursive-chain-prefix': lambda r: module_recursive_chain(r, helper=True),
          'submodule.recursive-groups': lambda r: module_recursive_groups(r, ('a/left', 'z/right'), ()),
          'submodule.recursive-stable': lambda r: module_recursive_groups(r, (), ()),
          'submodule.recursive-registered': lambda r: module_recursive_groups(r, ('a/left', 'z/right'), (), True),

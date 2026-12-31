@@ -2451,6 +2451,92 @@ def recursive_group_peer(base, trace, table, seed, moving, case):
         r.git('-C ' + path + ' fsck --strict')
 
 
+def chain_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    for name in ('leaf', 'middle', 'layer'):
+        seed.git('clone -q . ../' + name)
+    for parent, name, path in (('middle', 'leaf', 'deep/sub'), ('layer', 'middle', 'part'),
+                               ('layer', 'leaf', 'sibling'), ('repo', 'layer', 'first')):
+        args = '-C ../' + parent
+        seed.git(args + ' -c protocol.file.allow=always submodule add -q --name ' + path.split('/')[-1] + ' ' +
+                 shlex.quote(str(seed.base/name)) + ' ' + path)
+        seed.git(args + ' commit -qm register')
+    seed.git('-c protocol.file.allow=always submodule update --init --recursive -q')
+    paths = ('first', 'first/part', 'first/part/deep/sub', 'first/sibling')
+    for path in paths[2:]:
+        seed.git('-C ' + path + ' switch -q --detach HEAD^')
+    for path in reversed(paths[:2]):
+        seed.git('-C ' + path + ' commit -qam previous')
+    admins = ('modules/first', 'modules/first/modules/part', 'modules/first/modules/part/modules/sub',
+              'modules/first/modules/sibling')
+    for case in ('preflight', 'parent', 'middle', 'parent-pin', 'middle-pin', 'leaf', 'finished', 'active', 'clean',
+                 'stable-pin', 'stable-config', 'stable-attach', 'stable-staged', 'stable-manifest', 'stable-clean'):
+        r = Repo(base/case, FORI, trace, table, seed=seed)
+        command = 'submodule update --recursive'
+        if case.startswith('stable-'):
+            target = r.git('rev-parse :first').decode()
+            pin = r.git('-C first rev-parse ' + target + ':part').decode()
+            r.git('-C first/part switch -qc keep ' + pin)
+
+        def state(i):
+            files = [r.dot/admins[i]/name for name in ('index', 'config')]
+            files.append(r.root/paths[i]/('.gitmodules' if i < 2 else 'one'))
+            return (r.git('-C ' + paths[i] + ' rev-parse HEAD').decode(), (r.root/paths[i]/'two').exists(),
+                    [(f.stat().st_ino, f.read_bytes()) for f in files])
+
+        if case in ('preflight', 'stable-staged', 'stable-manifest'):
+            if case == 'stable-staged':
+                r.git('-C first/part update-index --cacheinfo 160000,' + r.a + ',deep/sub')
+            elif case == 'stable-manifest':
+                r.git('-C first/part config -f .gitmodules submodule.sub.update none')
+            else:
+                r.git('-C first/part config submodule.sub.update none')
+            before = [state(i) for i in range(4)]
+            result = r.run(command, exe=FORI)
+            check(result.returncode == 128 and before == [state(i) for i in range(4)], case)
+        else:
+            at = 3 if case in ('finished', 'active') else 2
+            lock = admins[at] + '/index.lock'
+            saved = []
+
+            def edit():
+                if case in ('parent', 'active'):
+                    r.git('-C first config submodule.part.update none')
+                elif case in ('middle', 'finished'):
+                    r.git('-C first/part config -f .gitmodules submodule.sub.update none')
+                elif case == 'parent-pin':
+                    r.git('-C first update-index --cacheinfo 160000,' + r.a + ',part')
+                elif case in ('middle-pin', 'stable-pin'):
+                    r.git('-C first/part update-index --cacheinfo 160000,' + r.a + ',deep/sub')
+                elif case == 'stable-config':
+                    r.git('-C first/part config submodule.sub.update none')
+                elif case == 'stable-attach':
+                    r.git('-C first/part branch peer HEAD')
+                    r.git('-C first/part symbolic-ref HEAD refs/heads/peer')
+                elif case == 'leaf':
+                    r.git('-C first/part/deep/sub config peer.value kept')
+                saved.extend(state(i) for i in range(4))
+
+            ok = case in ('finished', 'clean', 'stable-clean')
+            result = r.overlap(command, 'after-create ' + lock, 'rev-parse HEAD', receipt=edit,
+                               pause_candidate=True, held=[lock], success=(ok, True))
+            check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
+            if ok:
+                check(state(2)[0] == state(3)[0] == r.b and state(2)[1] and state(3)[1], case)
+                if case == 'finished':
+                    check(saved[1] == state(1), case)
+            else:
+                check(saved == [state(i) for i in range(4)], (case, 'changed disputed subtree'))
+                check(state(at)[0] == r.a and not state(at)[1], case)
+        if case.startswith('stable-'):
+            expected = b'refs/heads/peer' if case == 'stable-attach' else b'refs/heads/keep'
+            check(r.git('-C first/part symbolic-ref HEAD') == expected, case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        for path in ('.', *paths):
+            r.git('-C ' + path + ' fsck --strict')
+
+
 def ancestor_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     backend = 'reftable' if table else 'files'
@@ -4590,6 +4676,7 @@ def main():
                 initial_peers(base/('initial-' + backend), trace, backend == 'reftable')
                 retained_peers(base/('retained-' + backend), trace, backend == 'reftable')
                 ancestor_peers(base/('ancestors-' + backend), trace, backend == 'reftable')
+                chain_peers(base/('chains-' + backend), trace, backend == 'reftable')
                 populated_peers(base/('populated-' + backend), trace, backend == 'reftable')
                 local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)

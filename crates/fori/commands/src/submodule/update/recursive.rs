@@ -32,7 +32,7 @@ pub(super) fn check_manifest(repo: &Repository, expected: Option<Stamp>) -> Resu
 pub(super) type Groups<H> = std::collections::BTreeMap<usize, Descendants<H>>;
 
 pub(super) struct Scope<H: HashKind> {
-    pub(super) groups: std::ops::Range<usize>,
+    pub(super) range: std::ops::Range<usize>,
     pub(super) display: Vec<u8>,
     pub(super) ancestor: Ancestor<H>,
 }
@@ -41,6 +41,12 @@ pub(super) struct Scope<H: HashKind> {
 pub(super) struct Descendants<H: HashKind> {
     pub(super) fresh: Vec<Fresh<H>>,
     pub(super) populated: Vec<super::Move<H>>,
+    pub(super) branches: std::collections::BTreeMap<usize, Branch<H>>,
+}
+
+// A depth-first range covers only this checkout and its dependent moves.
+pub(super) struct Branch<H: HashKind> {
+    pub(super) end: usize,
     pub(super) pins: Vec<(Vec<u8>, Id<H>)>,
     pub(super) manifest: Option<Stamp>,
 }
@@ -51,7 +57,12 @@ pub(super) fn plan<H: HashKind>(
     to: Id<H>,
     options: &super::Options,
     top: &std::path::Path,
+    depth: u8,
+    start: usize,
 ) -> Result<Option<Descendants<H>>> {
+    if depth >= 32 || start >= 32 {
+        return Err(Error::unsupported("large recursive submodule update"));
+    }
     if ctx.repo.config.boolean("submodule.recurse", false)? || children::partial(&ctx.repo) {
         return Err(Error::unsupported("recursive child checkout policy"));
     }
@@ -61,7 +72,7 @@ pub(super) fn plan<H: HashKind>(
     let old = revision::tree(&objects, from, &mut buf)?;
     let new = revision::tree(&objects, to, &mut buf)?;
     // A local obstruction skips this entire subtree, not independent siblings.
-    if !switch::probe_submodule_update(ctx, &objects, from, to, false)? {
+    if from != to && !switch::probe_submodule_update(ctx, &objects, from, to, false)? {
         return Ok(None);
     }
     let store = stage::Store(&objects);
@@ -77,6 +88,11 @@ pub(super) fn plan<H: HashKind>(
         Ok(())
     })?;
     let manifest = Stamp::get(&ctx.root()?.join(".gitmodules"))?;
+    if from == to {
+        // Git uses this intermediate's index. Only use its tree when the
+        // gitlinks and both copies of the manifest agree with that tree.
+        Fresh::<H>::check_checkout(ctx, to)?;
+    }
     let cfg = children::tree_manifest(&objects, new)?;
     let modules = mapping::by_path(&cfg)?;
     let selection = Selection::new(ctx, &[])?;
@@ -89,6 +105,7 @@ pub(super) fn plan<H: HashKind>(
     })?;
     let mut requests = Vec::new();
     let mut populated = Vec::new();
+    let mut branches = std::collections::BTreeMap::new();
     let mut pins = Vec::new();
     // The incoming tree is not authoritative for existing gitfiles.
     let mut current = children::WorktreeNames::default();
@@ -137,6 +154,7 @@ pub(super) fn plan<H: HashKind>(
             return Err(Error::unsupported("recursive submodule leaf requires fetch"));
         }
         let tree = revision::tree(&store, *target, &mut buf)?;
+        let mut nested = false;
         fori_diff::staged(
             &stage::Store(&store),
             Some(tree),
@@ -144,36 +162,53 @@ pub(super) fn plan<H: HashKind>(
             fori_diff::Intent::Show,
             |change| {
                 if change.before.is_some_and(|i| i.mode == 0o160000) {
-                    return Err(Error::unsupported("deeper populated submodule transition"));
+                    nested = true;
                 }
                 Ok(())
             },
         )?;
         let resolved = revision::head::<H>(&leaf.repo.layout)?;
         let head = resolved.id.ok_or_else(|| Error::unsupported("unborn submodule leaf"))?;
-        if head != *target {
-            // Probe in traversal order so each obstruction is reported with its own parent.
-            let checkout = super::batch::Checkout::capture(&leaf.repo, resolved.name)?;
-            let display = super::display_path(&options.super_prefix, top, &dir);
-            let destination = if switch::probe_submodule_update(&leaf, &store, head, *target, false)? {
-                super::Destination::Local(*target)
-            } else {
-                super::checkout_failure(*target, &display)?;
-                super::Destination::Blocked
-            };
-            pins.push((path.clone(), *target));
-            populated.push(super::Move {
-                checkout,
-                repo: leaf.repo,
-                display,
-                dir,
-                head: Some(head),
-                target: destination,
-            });
+        if head == *target && !nested {
+            continue;
         }
+        let position = start + 1 + populated.len();
+        if position >= 32 {
+            return Err(Error::unsupported("large submodule update group"));
+        }
+        let checkout = super::batch::Checkout::capture(&leaf.repo, resolved.name)?;
+        let display = super::display_path(&options.super_prefix, top, &dir);
+        let mut children = Vec::new();
+        let ready = if nested {
+            drop(store);
+            if let Some(tree) = plan(&leaf, head, *target, options, top, depth + 1, position)? {
+                if head == *target && tree.populated.is_empty() {
+                    continue;
+                }
+                if tree.populated.iter().any(|m| matches!(m.target, super::Destination::Blocked)) {
+                    super::recurse_failure(&display)?;
+                }
+                branches.extend(tree.branches);
+                children = tree.populated;
+                true
+            } else {
+                false
+            }
+        } else {
+            switch::probe_submodule_update(&leaf, &store, head, *target, false)?
+        };
+        let destination = if ready {
+            super::Destination::Local(*target)
+        } else {
+            super::checkout_failure(*target, &display)?;
+            super::Destination::Blocked
+        };
+        pins.push((path.clone(), *target));
+        populated.push(super::Move { checkout, repo: leaf.repo, display, dir, head: Some(head), target: destination });
+        populated.extend(children);
     }
     current.finish()?;
-    if !requests.is_empty() && !populated.is_empty() {
+    if !requests.is_empty() && (start != 0 || !populated.is_empty()) {
         return Err(Error::unsupported("mixed nested checkout order"));
     }
     let requests =
@@ -184,5 +219,8 @@ pub(super) fn plan<H: HashKind>(
     if changed && fresh.iter().any(Fresh::retained) {
         return Err(Error::unsupported("changing retained nested layout"));
     }
-    Ok(Some(Descendants { fresh, populated, pins, manifest }))
+    if !populated.is_empty() {
+        branches.insert(start, Branch { end: start + 1 + populated.len(), pins, manifest });
+    }
+    Ok(Some(Descendants { fresh, populated, branches }))
 }

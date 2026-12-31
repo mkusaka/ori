@@ -174,23 +174,22 @@ pub(super) fn prepare<H: HashKind>(
     if count > 32 {
         return Err(Error::unsupported("large submodule update group"));
     }
-    // Only a leaf and its own planned parent may overlap. Check across groups
-    // before preparing any fetch, including aliases through custom gitdirs.
+    // Only a descendant may nest under its own planned ancestors. Check
+    // across groups before preparing any fetch, including custom gitdirs.
     let mut seen: Vec<&Move<H>> = Vec::with_capacity(count);
     for (i, change) in changes.iter().enumerate() {
-        let parent = seen.len();
-        let leaves = descendants.get(&i).into_iter().flat_map(|group| &group.populated);
-        for item in std::iter::once(change).chain(leaves) {
+        let first = seen.len();
+        let tree = descendants.get(&i);
+        let leaves = tree.into_iter().flat_map(|group| &group.populated);
+        for (position, item) in std::iter::once(change).chain(leaves).enumerate() {
             let admin = &item.repo.layout.git_dir;
             for (j, prior) in seen.iter().enumerate() {
-                if j == parent {
-                    continue;
-                }
+                let ancestor =
+                    j >= first && tree.and_then(|t| t.branches.get(&(j - first))).is_some_and(|b| position < b.end);
                 let path = &prior.repo.layout.git_dir;
                 if path.starts_with(admin)
-                    || admin.starts_with(path)
                     || prior.dir.starts_with(&item.dir)
-                    || item.dir.starts_with(&prior.dir)
+                    || !ancestor && (admin.starts_with(path) || item.dir.starts_with(&prior.dir))
                 {
                     return Err(Error::invalid("overlapping submodule destinations"));
                 }

@@ -526,7 +526,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     // An unchanged ancestor can own several moves, but not later siblings.
     let mut scopes = vec![Vec::new(); groups.len()];
     for scope in &plan.parents {
-        for i in scope.groups.clone() {
+        for i in scope.range.clone() {
             scopes[i].push(scope);
         }
     }
@@ -542,34 +542,29 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     let mut result = ExitStatus::Success;
     let mut listing = plan.opts.listing();
     for (i, group) in groups.into_iter().enumerate() {
-        let leaves = group.len() - 1;
-        let recursive::Descendants { pins, manifest, .. } = plan.descendants.remove(&i).unwrap_or_default();
-        let parent_display = (leaves != 0).then(|| group[0].display.clone());
-        let report_parents = |position: usize| -> Result<()> {
-            if position != 0
-                && let Some(display) = &parent_display
-            {
-                recurse_failure(display)?;
-            }
-            for scope in &scopes[i] {
-                recurse_failure(&scope.display)?;
-            }
-            Ok(())
-        };
-        let mut moved_parent: Option<recursive::Ancestor<H>> = None;
+        let mut branches = plan.descendants.remove(&i).unwrap_or_default().branches;
+        let mut active: Vec<recursive::Scope<H>> = Vec::new();
         for (position, change) in group.into_iter().enumerate() {
+            while active.last().is_some_and(|scope| position >= scope.range.end) {
+                active.pop();
+            }
+            let branch = branches.remove(&position);
+            let report_parents = || -> Result<()> {
+                for scope in active.iter().rev().chain(scopes[i].iter().copied()) {
+                    recurse_failure(&scope.display)?;
+                }
+                Ok(())
+            };
             let Move { repo, dir, head, checkout, target, display } = change;
             let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
             child.optional_locks = ctx.optional_locks;
             let verify = |repo: &Repository| {
                 parent.check(&ctx.repo)?;
-                for scope in &scopes[i] {
+                for scope in scopes[i].iter().copied().chain(&active) {
                     scope.ancestor.check(&ctx.overrides)?;
                 }
-                if let Some(ancestor) = &moved_parent {
-                    ancestor.check(&ctx.overrides)?;
-                } else if leaves != 0 {
-                    recursive::check_manifest(repo, manifest)?;
+                if let Some(branch) = &branch {
+                    recursive::check_manifest(repo, branch.manifest)?;
                 }
                 checkout.check(repo, &ctx.overrides, head)
             };
@@ -623,7 +618,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                         let message = format!("'{} {id}'", command.to_string_lossy());
                         if !status.success() {
                             failure(format!("Execution of {message} failed in").as_bytes(), &display)?;
-                            report_parents(position)?;
+                            report_parents()?;
                             return Ok(ExitStatus::Fatal);
                         }
                         (ExitStatus::Success, message)
@@ -638,6 +633,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 }
                 continue;
             }
+            if let Some(parent) = &branch
+                && head == Some(target)
+            {
+                // A stationary intermediate contributes its original guards,
+                // without detaching its branch or firing checkout hooks.
+                let ancestor =
+                    recursive::Ancestor { repo: child.repo, checkout, head: target, manifest: parent.manifest };
+                active.push(recursive::Scope { range: position..parent.end, display, ancestor });
+                continue;
+            }
             // Keep the exact gitlink pin and recheck the plan under the child's index lock.
             let hex = target.hex();
             let detached = if plan.opts.force {
@@ -648,7 +653,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             let status = switch::checkout_reconnected(&mut child, detached, &verify)?;
             if status != ExitStatus::Success {
                 checkout_failure(target, &display)?;
-                report_parents(position)?;
+                report_parents()?;
                 return Ok(status);
             }
             if !plan.opts.quiet {
@@ -659,9 +664,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                     .and_then(|()| writeln!(child.out, "': checked out '{target}'"))
                     .map_err(output_error)?;
             }
-            if position == 0 && leaves != 0 {
+            if let Some(recursive::Branch { end, pins, manifest }) = branch {
                 let checkout = checkout.detached(&child, target, &pins)?;
-                moved_parent = Some(recursive::Ancestor { repo: child.repo, checkout, head: target, manifest });
+                let ancestor = recursive::Ancestor { repo: child.repo, checkout, head: target, manifest };
+                active.push(recursive::Scope { range: position..end, display, ancestor });
                 continue;
             }
             if !fresh.is_empty() {
@@ -1006,7 +1012,7 @@ impl<H: HashKind> Plan<H> {
                     let (Some(before), Destination::Local(to)) = (head, &target) else {
                         return Err(Error::unsupported("recursive submodule update requiring fetch"));
                     };
-                    let Some(nested) = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd)? else {
+                    let Some(nested) = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd, depth, 0)? else {
                         checkout_failure(*to, &display)?;
                         self.last_blocked = Some(self.changes.len());
                         self.schedule(Move {
@@ -1065,7 +1071,7 @@ impl<H: HashKind> Plan<H> {
                         recurse_failure(&display)?;
                     }
                     let ancestor = recursive::Ancestor { repo: child.repo, checkout, head: target, manifest };
-                    self.parents.push(recursive::Scope { groups: first..self.changes.len(), display, ancestor });
+                    self.parents.push(recursive::Scope { range: first..self.changes.len(), display, ancestor });
                 }
             }
         }
