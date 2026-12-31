@@ -688,9 +688,9 @@ fn checked_conversion<'a>(
     Ok(fresh)
 }
 
-struct PathRules<H: HashKind> {
-    incoming: std::collections::HashMap<Vec<u8>, Id<H>>,
-    endings: Vec<&'static str>,
+pub(super) struct PathRules<H: HashKind> {
+    pub(super) incoming: std::collections::HashMap<Vec<u8>, Id<H>>,
+    pub(super) endings: Vec<&'static str>,
 }
 
 fn path_rules<H: HashKind>(plan: &Plan<'_, H>, queried: &[Vec<u8>]) -> PathRules<H> {
@@ -716,7 +716,7 @@ fn path_rules<H: HashKind>(plan: &Plan<'_, H>, queried: &[Vec<u8>]) -> PathRules
     PathRules { incoming, endings: Vec::new() }
 }
 
-fn check_path_rules<H: HashKind>(
+pub(super) fn check_path_rules<H: HashKind>(
     ctx: &Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
     base: &crate::stage::Snapshot<H>,
@@ -735,11 +735,10 @@ fn check_path_rules<H: HashKind>(
     if installed.is_some() {
         for (path, change) in &plan.edits {
             if matches!(change, Change::Replace(_))
-                && let Some(dir) = path.as_bytes().strip_suffix(b".gitattributes")
-                && (dir.is_empty() || dir.ends_with(b"/"))
-                && !rules.incoming.contains_key(dir.strip_suffix(b"/").unwrap_or(dir))
+                && let Some(dir) = checkout_index::attribute_base(path.as_bytes())
+                && !rules.incoming.contains_key(dir)
             {
-                edited.insert(dir.strip_suffix(b"/").unwrap_or(dir).to_vec());
+                edited.insert(dir.to_vec());
             }
         }
     }

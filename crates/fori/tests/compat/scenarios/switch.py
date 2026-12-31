@@ -10443,6 +10443,49 @@ def worktrees(r):
     yield step('switch', 'main')
 
 
+def index_attribute_order(r, refresh, case):
+    prefix = 'dir/' if case in ('nested', 'prior', 'outside') else ''
+    attrs, item = prefix + '.gitattributes', prefix + 'one'
+    first = '!' if case == 'outside' else prefix + '!first'
+    r.write(attrs, b'one filter=view\n')
+    r.write(item, b'one\n')
+    stamp = 2000000000 if case == 'racy' else 1577880000
+    os.utime(r.write(first, b'first\n'), (stamp,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    r.setup('config', 'filter.view.smudge', 'echo called >>.git/calls; tr a-z A-Z')
+    r.write(attrs, b'one text eol=crlf\n')
+    r.write(item, b'pending\n')
+    if case in ('all', 'outside'):
+        r.write(first, b'pending first\n')
+    if case == 'missing':
+        (r.root/attrs).unlink()
+    if case == 'override':
+        r.write('.git/info/attributes', b'one -filter\n')
+    args = [item]
+    data = b''
+    if case in ('all', 'aged', 'racy', 'outside'):
+        args = ['-a']
+    elif case in ('early', 'late', 'prior'):
+        args = [attrs, item] if case == 'early' else [item, attrs]
+    elif case in ('stdin', 'nul'):
+        args = ['--stdin']
+        if case == 'nul':
+            args.append('-z')
+        sep = b'\0' if case == 'nul' else b'\n'
+        data = item.encode() + sep + attrs.encode() + sep
+    with ExitStack() as held:
+        for name in (first, attrs, item):
+            if (r.root/name).exists():
+                held.enter_context((r.root/name).open('rb'))
+        yield step('checkout-index', '-fu' if refresh else '-f', *args, data=data)
+    incoming = case in ('early', 'aged', 'missing', 'outside')
+    calls = r.root/'.git/calls'
+    assert (r.root/item).read_bytes() == (b'ONE\n' if incoming else b'one\r\n')
+    assert calls.read_bytes() == b'called\n' if incoming else not calls.exists()
+    yield step('ls-files', '--stage', '-z')
+
+
 def index_attrs(r):
     seed(r)
     r.setup('config', 'checkout.workers', '2')
@@ -10461,6 +10504,10 @@ def index_attrs(r):
 
 cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree.index': read_tree, 'read-tree.head': read_head,
          'checkout-index.files': checkout_index, 'checkout-index.attrs': index_attrs,
+         **{f'checkout-index.rules-{mode}-{case}': partial(index_attribute_order, refresh=mode == 'refresh', case=case)
+            for mode in ('plain', 'refresh')
+            for case in ('only', 'early', 'late', 'all', 'racy', 'aged', 'missing', 'nested', 'prior', 'outside',
+                         'override', 'stdin', 'nul')},
          'checkout-index.errors-raw': index_raw_diagnostics, 'checkout-index.errors-all': index_all_diagnostics,
          **{f'checkout-index.errors-{source}-{case}': lambda r, source=source, case=case: index_diagnostics(r, source, case)
             for source in ('argv', 'lf', 'nul')

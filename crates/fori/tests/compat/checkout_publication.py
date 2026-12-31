@@ -2565,6 +2565,102 @@ def index_expansion_receipts(base, trace):
             r.git('fsck --strict')
 
 
+def index_rule_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z'])
+    seed.git(['config', 'filter.other.smudge', 'echo unexpected >>.git/called; cat'])
+    for name in ('one', 'two'):
+        (seed.root/name).write_bytes(b'pending ' + name.encode() + b'\n')
+    before = (seed.dot/'index').read_bytes()
+    for update in (False, True):
+        cmd = 'checkout-index -fu one two' if update else 'checkout-index -f one two'
+        special = ('early-config', 'early-rules') if update else ('locked', 'busy')
+        for case in ('edit', 'held', 'link', 'config', 'driver', 'lf', 'smudge', 'missing', 'same', 'other', *special):
+            early = case.startswith('early-')
+            busy = case in ('locked', 'busy')
+            r = Repo(base/str(update)/case, FORI, trace, table, seed=seed)
+            one, two, peer = (r.root/name for name in ('one', 'two', 'peer'))
+            rules, lock = r.dot/'info/attributes', r.dot/'index.lock'
+            filtered = early or case in ('edit', 'held', 'smudge', 'missing', 'same')
+            initial = b'* filter=view\n' if filtered else b'one -ident\n'
+            changed = {'driver': b'one filter=other\n', 'early-rules': b'one filter=other\n', 'lf': b'one text eol=lf\n',
+                       'missing': b'one text eol=crlf\n', 'same': b'one filter=view\ntwo filter=view\n',
+                       'other': b'unrelated filter=other\n'}.get(case, initial)
+            rules.write_bytes(initial)
+            old, sibling = one.stat(), two.stat()
+            if case == 'missing':
+                one.unlink()
+                two.unlink()
+            if busy:
+                lock.write_bytes(b'other writer\n')
+                owner = lock.stat()
+            with one.open('r+b', buffering=0) if case == 'held' else nullcontext() as held:
+                def edit():
+                    check(lock.exists() == (update or busy), (cmd, case))
+                    if early:
+                        check(os.path.samestat(old, one.stat()) and os.path.samestat(sibling, two.stat()), cmd)
+                    else:
+                        check(one.read_bytes() == (b'ONE\n' if filtered else b'one\n') and not two.exists(), cmd)
+                    if case in ('edit', 'busy'):
+                        one.write_bytes(b'edited output\n')
+                    elif case == 'link':
+                        os.link(one, peer)
+                    elif case == 'held':
+                        held.write(b'edited through descriptor\n')
+                    elif case == 'config':
+                        r.git('config core.autocrlf true')
+                    elif case in ('smudge', 'early-config'):
+                        r.git(['config', 'filter.view.smudge', 'echo unexpected >>.git/called; cat'])
+                    elif case != 'locked':
+                        rules.write_bytes(changed)
+
+                ok = case in ('same', 'other', 'locked')
+                gate = 'after-create index.lock' if early else 'create two'
+                status = r.overlap(cmd, gate, 'rev-parse HEAD', pause_candidate=True, receipt=edit,
+                                   held=['index.lock'] if update else [], success=(ok, True))
+            check(status == (0 if ok else 128, 0) and not r.errors, (cmd, case, status, r.errors, r.gated_stderr))
+            check(not (r.dot/'called').exists() and rules.read_bytes() == changed, case)
+            calls = r.dot/'calls'
+            check(calls.read_bytes() == b'one\ntwo\n' if filtered and not early else not calls.exists(), case)
+            if busy:
+                check(os.path.samestat(owner, lock.stat()) and lock.read_bytes() == b'other writer\n', cmd)
+                lock.unlink()
+            if not update or not ok:
+                check((r.dot/'index').read_bytes() == before, case)
+            saved = list(r.dot.glob('.fori-stage-*/*'))
+            if ok:
+                check(not saved and two.read_bytes() == (b'TWO\n' if filtered else b'two\n'), cmd)
+                check(one.read_bytes() == (b'ONE\n' if filtered else b'one\n'), cmd)
+            elif busy:
+                check(b"path 'one' changed before checkout publication" in r.gated_stderr, r.gated_stderr)
+                check(one.read_bytes() == b'edited output\n' and two.read_bytes() == b'two\n', cmd)
+                check(len(saved) == 2 and all(os.fsencode(p) in r.gated_stderr for p in saved), r.gated_stderr)
+                check({p.stat().st_ino: p.read_bytes() for p in saved} ==
+                      {old.st_ino: b'pending one\n', sibling.st_ino: b'pending two\n'}, cmd)
+            else:
+                if case in ('edit', 'link', 'held'):
+                    original, = saved
+                    check(os.path.samestat(old, original.stat()) and os.fsencode(original) in r.gated_stderr, cmd)
+                    if case == 'held':
+                        check(b'verify saved checkout input' in r.gated_stderr, r.gated_stderr)
+                        check(original.read_bytes() == b'edited through descriptor\n', cmd)
+                    else:
+                        check(b"path 'one' changed before checkout publication" in r.gated_stderr, r.gated_stderr)
+                        check(original.read_bytes() == b'pending one\n', cmd)
+                        check(peer.samefile(one) if case == 'link' else one.read_bytes() == b'edited output\n', cmd)
+                else:
+                    check(not saved and b'changed during path checkout' in r.gated_stderr, r.gated_stderr)
+                    if case == 'missing':
+                        check(not one.exists() and not two.exists(), cmd)
+                    else:
+                        check(os.path.samestat(old, one.stat()) and one.read_bytes() == b'pending one\n', cmd)
+                if case != 'missing':
+                    check(os.path.samestat(sibling, two.stat()) and two.read_bytes() == b'pending two\n', cmd)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+            print('index rule peer', table, update, case, 'PASS')
+
+
 def filtered_index_inputs(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     (seed.dot/'info/attributes').write_bytes(b'* filter=view\n')
@@ -4730,6 +4826,7 @@ if __name__ == '__main__':
             held_checkout_inputs(root/f'held-inputs-{table}', trace, table)
             selection_peers(root/f'selection-peers-{table}', trace, table)
             filtered_index_inputs(root/f'filtered-index-{table}', trace, table)
+            index_rule_peers(root/f'index-rules-{table}', trace, table)
             path_output_peers(root/f'output-peers-{table}', trace, table)
             structural_resolution_inputs(root/f'structural-resolution-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)

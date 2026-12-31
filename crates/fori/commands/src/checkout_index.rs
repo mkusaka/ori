@@ -371,7 +371,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
             if entry.stage == opts.stage && entry.path.starts_with(prefix) && selected(entry)? {
-                entries.push((0, entry));
+                entries.push((entries.len(), entry));
             }
         }
     } else {
@@ -418,6 +418,32 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let mut displaced = Vec::new();
     let mut observed = Vec::new();
     let mut missing = Vec::new();
+    // Planning sorts paths, but the first conversion query follows operand order.
+    let mut first = std::collections::HashMap::new();
+    for (_, entry) in &entries {
+        if let Some(dir) = attribute_base(entry.path) {
+            first.insert(dir, (usize::MAX, None));
+        }
+    }
+    let mut query = |i, entry: fori_index::Entry<'_, H>, writing: bool| {
+        if first.is_empty() || entry.mode & 0o170000 != 0o100000 {
+            return;
+        }
+        let mut dir = entry.path;
+        loop {
+            dir = dir.iter().rposition(|&c| c == b'/').map_or(&[][..], |end| &dir[..end]);
+            if let Some((position, incoming)) = first.get_mut(dir)
+                && i < *position
+            {
+                *position = i;
+                *incoming =
+                    (writing && entry.stage == 0 && attribute_base(entry.path) == Some(dir)).then_some(entry.id);
+            }
+            if dir.is_empty() {
+                break;
+            }
+        }
+    };
     let mut probe = tree.candidates(!ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"filter.")));
     let mut exists = |i: usize, path: &[u8]| -> Result<()> {
         status = ExitStatus::Failure;
@@ -466,6 +492,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
                         continue;
                     }
                     data.clear();
+                    query(i, entry, false);
                     cleaner.read(entry.path, &actual, &mut data)?;
                     if fori_core::hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
                         continue;
@@ -485,6 +512,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
                 Disk::Modified
             }
         };
+        query(i, entry, true);
         // Refresh addresses stage zero. Keep the selected conflict row so a
         // stat update cannot resolve it or disturb the other stages.
         if opts.update && entry.stage != 0 {
@@ -510,7 +538,12 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     }
     plan.displace(displaced.iter().map(|(p, _)| p))?;
     plan.expect_removals(observed)?;
-    let mut prepared = prepare(ctx, &store, base, None, &plan)?;
+    let mut inputs = crate::restore::PathRules {
+        incoming: first.into_iter().filter_map(|(dir, (_, id))| Some((dir.to_vec(), id?))).collect(),
+        endings: Vec::new(),
+    };
+    let rules_for_paths = Rules::Paths(&inputs.incoming, &mut inputs.endings);
+    let mut prepared = prepare_planned(ctx, &store, base, None, &plan, rules_for_paths)?;
     prepared.delay = false;
     if opts.update {
         crate::effects::index::preflight_racy(base, &mut cleaner)?;
@@ -538,16 +571,23 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         tree.verify_absent(&missing)?;
     }
     let local = crate::restore::can_save_inputs(&plan);
-    if local {
-        crate::restore::save_displaced(ctx, &mut tree, &plan, displaced.iter().map(|(name, _)| name.as_slice()))?;
-    }
     let guarded = local || plan.removals.is_empty();
-    let check = (opts.update && status == ExitStatus::Success && guarded).then(|| {
+    let check = (status == ExitStatus::Success && guarded).then(|| {
         prepared.remember_outputs();
         crate::restore::output_check(&plan, &[])
     });
-    let cleanup = opts.update.then(|| prepared.cleanup_paths(base, &plan, false, None, guarded));
-    let stats = match materialize(ctx, &store, prepared, &tree, &plan) {
+    let verify_rules = |installed| {
+        if check.is_some() && !inputs.endings.is_empty() {
+            crate::restore::check_path_rules(ctx, &store, base, &plan, &prepared, &inputs, installed)?;
+        }
+        Ok(())
+    };
+    verify_rules(None)?;
+    if local {
+        crate::restore::save_displaced(ctx, &mut tree, &plan, displaced.iter().map(|(name, _)| name.as_slice()))?;
+    }
+    let cleanup = (opts.update || check.is_some()).then(|| prepared.cleanup_paths(base, &plan, false, None, guarded));
+    let stats = match materialize_prepared(ctx, &store, &prepared, &tree, &plan) {
         Ok(stats) => stats,
         Err(error) => {
             tree.restore_unopened();
@@ -562,7 +602,14 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         }
     };
     let publish = opts.update && status == ExitStatus::Success;
-    let result = if let (Some(held), Some(cleanup)) = (lock, cleanup) {
+    let result = if let Err(error) = verify_rules(Some(&tree)) {
+        if let Some(held) = lock
+            && let Err(secondary) = held.release_submodule()
+        {
+            eprintln!("error: {secondary}");
+        }
+        Err(error)
+    } else if let Some(held) = lock {
         // A missing argument still checks out the other names but must not refresh the index.
         if publish {
             let mut updates = Updates::for_image(base);
@@ -597,12 +644,21 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         } else {
             held.release_submodule()
         }
-        .inspect_err(|_| cleanup(ctx, &tree, &stats))
     } else {
-        Ok(())
+        check.map_or(Ok(()), |check| check(&tree, &stats))
     };
+    if result.is_err()
+        && let Some(cleanup) = cleanup
+    {
+        cleanup(ctx, &tree, &stats);
+    }
     crate::restore::finish_inputs(&mut tree, publish, result)?;
     Ok(status)
+}
+
+pub(super) fn attribute_base(name: &[u8]) -> Option<&[u8]> {
+    let prefix = name.strip_suffix(b".gitattributes")?;
+    if prefix.is_empty() { Some(prefix) } else { prefix.strip_suffix(b"/") }
 }
 
 // The final index check can read unchanged racy files outside the checkout selection.
@@ -1038,10 +1094,7 @@ pub(super) fn use_worktree_attributes<H: HashKind>(base: &Snapshot<H>, plan: &Pl
     // In checkout direction an installed attributes file wins. When none
     // is tracked, consult per-directory worktree rules (e.g. read-tree -u
     // with an untracked .gitattributes). Never reuse a deleted rule file.
-    let changes_rules = plan
-        .edits
-        .iter()
-        .any(|(path, _)| path.as_bytes() == b".gitattributes" || path.as_bytes().ends_with(b"/.gitattributes"));
+    let changes_rules = plan.edits.iter().any(|(path, _)| attribute_base(path.as_bytes()).is_some());
     Ok(!changes_rules && base.index.cursor().get(b".gitattributes", 0)?.is_none())
 }
 
@@ -1174,7 +1227,17 @@ pub(super) fn materialize<H: HashKind>(
     tree: &Worktree,
     plan: &Plan<'_, H>,
 ) -> Result<Vec<StatData>> {
-    let (stats, status, _) = materialize_paths(ctx, store, &prepared, tree, plan, None)?;
+    materialize_prepared(ctx, store, &prepared, tree, plan)
+}
+
+fn materialize_prepared<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    prepared: &Prepared<H>,
+    tree: &Worktree,
+    plan: &Plan<'_, H>,
+) -> Result<Vec<StatData>> {
+    let (stats, status, _) = materialize_paths(ctx, store, prepared, tree, plan, None)?;
     if status != ExitStatus::Success {
         return Err(Error::invalid("filter did not return all delayed blobs"));
     }

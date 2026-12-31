@@ -92,8 +92,19 @@ check is not atomic with the final rename and does not cover partial results.
 Worktree patches, conflict recreation and side selection make the same
 file checks after writing the batch, before passing stats to the index
 writer. A later edit during index encoding or publication can still go
-undetected. `checkout-index -u` checks before publishing a successful
-refresh. Without `-u`, there is no such index publication check.
+undetected. `checkout-index -u` checks files before publishing a successful
+refresh. Without `-u`, `checkout-index` checks the completed batch before
+releasing saved inputs. It does not reserve the index for normal writes.
+If recovery cannot acquire the lock or verify the original index, inspect
+the reported files rather than assuming that siblings were restored.
+
+`checkout-index` uses worktree attributes with index fallback. When a
+batch replaces `.gitattributes`, the first conversion query in that
+directory matters. Replacing the rule file first uses its indexed blob;
+an earlier query can retain local rules. This follows operand order,
+including `--stdin`, or index order with `--all`. For successful batches
+with saved inputs or only new outputs, it checks the selected rules and
+filter settings before and after writing.
 
 For these operations, recovery can
 compare up to 8 MiB of filter output in batches of up to 128 files, including
