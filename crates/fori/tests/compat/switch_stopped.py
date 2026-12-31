@@ -784,10 +784,12 @@ def patch_name_peers(base, trace):
 
 def patch_mode_peers(base, trace):
     for table in (False, True):
-        for case in ('chmod', 'replace', 'index', 'split-chmod', 'split-replace', 'split-index'):
+        for case in ('chmod', 'replace', 'index', 'split-chmod', 'split-replace', 'split-index',
+                     'binary-chmod', 'binary-replace', 'binary-index'):
             r = Repo(base/str(table)/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
             split = case.startswith('split-')
-            action = case.removeprefix('split-')
+            binary = case.startswith('binary-')
+            action = case.rsplit('-', 1)[-1]
             r.git('config core.filemode true')
             one, two = r.root/'one', r.root/'two'
             one.chmod(0o755)
@@ -798,10 +800,11 @@ def patch_mode_peers(base, trace):
                 r.git('update-index --chmod=-x one')
                 peer = (r.dot/'index').read_bytes()
                 r.git('add one')
-            if split:
-                one.write_bytes(b'pending staged bytes\n')
+            if split or binary:
+                staged = b'pending\0binary\n' if binary else b'pending staged bytes\n'
+                one.write_bytes(staged)
                 r.git('add one')
-                one.write_bytes(b'one\n')
+                one.write_bytes(b'unsaved\0binary\n' if binary else b'one\n')
             before = (r.dot/'index').read_bytes()
             receipts = []
 
@@ -819,15 +822,16 @@ def patch_mode_peers(base, trace):
                     (r.dot/'peer').replace(r.dot/'index')
                 receipts.append((one.stat(), one.read_bytes(), (r.dot/'index').read_bytes()))
 
-            r.overlap('checkout -p HEAD -- one two', 'after-create index.lock', 'rev-parse HEAD',
-                      stdin=b'y\ny\n', pause_candidate=True, held=['index.lock'], receipt=change,
+            cmd = '-c core.abbrev=no restore -SWps HEAD^0' if binary else 'checkout -p HEAD'
+            r.overlap(cmd + ' -- one two', 'after-create index.lock', 'rev-parse HEAD',
+                      stdin=b'y\ny\ny\n' if binary else b'y\ny\n', pause_candidate=True, held=['index.lock'], receipt=change,
                       success=(False, True), expected_status=128)
             check(not r.errors and len(receipts) == 1, r.errors)
             stat, data, index = receipts[0]
             check(os.path.samestat(stat, one.stat()) and stat.st_mode == one.stat().st_mode, case)
             check(one.read_bytes() == data and (r.dot/'index').read_bytes() == index, case)
-            if split:
-                check(r.git('show :one') == (b'one' if action == 'index' else b'pending staged bytes'), case)
+            if split or binary:
+                check(r.git('show :one') == (b'one' if action == 'index' else staged.rstrip(b'\n')), case)
             check(os.path.samestat(saved, two.stat()) and two.read_bytes() == b'unsaved edit\n', case)
             check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
             r.git('fsck --strict')

@@ -1159,11 +1159,8 @@ fn collect<H: HashKind>(
         };
         // Identical blobs have no binary patch, only the executable-bit decision.
         let binary = binary && !(mode_change && before == after);
-        if mode_change && binary {
-            return Err(Error::unsupported("interactive binary content and mode change"));
-        }
-        if binary && destination != Destination::Stash {
-            // Only a deletion in the displayed direction has a selectable binary hunk.
+        if binary && destination != Destination::Stash && !mode_change {
+            // A binary notice alone is not selectable, but a deletion or mode change is.
             let (from, to) = if destination.forward() { (new, old) } else { (old, new) };
             if let Some(to) = to {
                 files.push(Slot::Binary(name.to_vec(), from, to));
@@ -1174,7 +1171,7 @@ fn collect<H: HashKind>(
             {
                 return Err(Error::unsupported("driver-filtered interactive binary deletion"));
             }
-        } else if binary || before == after && !mode_change && (!structural || destination == Destination::Stash) {
+        } else if !mode_change && (binary || before == after && (!structural || destination == Destination::Stash)) {
             return Err(Error::unsupported("interactive binary or empty change"));
         }
         let index = if !matches!(destination, Destination::Both | Destination::ApplyBoth) {
@@ -1364,6 +1361,17 @@ pub(crate) fn index_failure(path: &[u8], position: Option<usize>) -> Result<()> 
     patch_failure(&mut err, path)
 }
 
+fn mode_warning(path: &[u8], actual: u32, expected: u32) -> Result<()> {
+    if actual == expected {
+        return Ok(());
+    }
+    let mut err = io::stderr().lock();
+    err.write_all(b"warning: ")
+        .and_then(|()| err.write_all(path))
+        .and_then(|()| writeln!(err, " has type {actual:o}, expected {expected:o}"))
+        .map_err(output_error)
+}
+
 fn patch_failure(err: &mut impl Write, path: &[u8]) -> Result<()> {
     err.write_all(b"error: ")
         .and_then(|()| err.write_all(path))
@@ -1382,12 +1390,25 @@ pub(crate) struct CheckoutEdit<'a> {
 }
 
 impl<H: HashKind> File<H> {
-    fn mixed_mode(&self) -> bool {
-        self.old.zip(self.new).is_some_and(|(a, b)| a.mode != b.mode && a.id != b.id)
+    fn mixed_header_lines(&self) -> Option<usize> {
+        let (a, b) = self.old.zip(self.new)?;
+        // A binary notice replaces the pair of --- and +++ labels.
+        (a.mode != b.mode && a.id != b.id).then_some(if self.binary { 5 } else { 6 })
     }
 
-    fn binary_fallback(&self, full: bool) -> Result<bool> {
+    fn binary_fallback(&self, full: bool, forward: bool) -> Result<bool> {
         let path = &self.name;
+        if let IndexCheck::Different { bytes, mode } = &self.index
+            && let (Some(old), Some(new)) = (self.old, self.new)
+        {
+            let (current, expected) = if forward { (old, &self.before) } else { (new, &self.after) };
+            mode_warning(path, *mode, current.mode)?;
+            if full && bytes == expected {
+                // The content check passed; applying to the index repeats the mode warning.
+                mode_warning(path, *mode, current.mode)?;
+                return Ok(false);
+            }
+        }
         if matches!(self.index, IndexCheck::Exists { .. }) {
             let mut err = io::stderr().lock();
             err.write_all(b"error: ")
@@ -1488,13 +1509,13 @@ impl CheckoutEdit<'_> {
     }
 }
 
-// The filter sees diff, old/new mode, index, --- and +++. The prompt shows the
-// three content labels before the independently selectable mode pair.
-fn filter_mode_header(rendered: &mut [u8]) -> Result<()> {
+// The filter sees the mode pair after diff --git. The prompt puts it after
+// the index line and text labels or binary notice.
+fn filter_mode_header(rendered: &mut [u8], lines: usize) -> Result<()> {
     let mut ends = memchr::memchr_iter(b'\n', rendered).map(|i| i + 1);
     let missing = || Error::invalid("incomplete mode change header");
     let start = ends.next().ok_or_else(missing)?;
-    let labels = ends.nth(2).ok_or_else(missing)?;
+    let labels = ends.nth(lines - 4).ok_or_else(missing)?;
     let end = ends.nth(1).ok_or_else(missing)?;
     rendered[start..end].rotate_left(labels - start);
     Ok(())
@@ -1639,8 +1660,8 @@ fn interact<H: HashKind>(
                     if paint.has_filter() {
                         let start = rendered.len();
                         pieces.render(&paint, &header, &mut rendered);
-                        if file.mixed_mode() {
-                            filter_mode_header(&mut rendered[start..])?;
+                        if let Some(count) = file.mixed_header_lines() {
+                            filter_mode_header(&mut rendered[start..], count)?;
                         }
                     }
                     Some((header, pieces, body))
@@ -1693,9 +1714,9 @@ fn interact<H: HashKind>(
             let mut lines = filtered.split_inclusive(|&b| b == b'\n');
             for (file, slot) in files.iter().zip(&mut pending) {
                 if let (Slot::Selectable(file), Some((header, pieces, _))) = (file, slot) {
-                    if file.mixed_mode() {
-                        let mut prefix: Vec<_> = lines.by_ref().take(6).collect();
-                        if prefix.len() != 6 {
+                    if let Some(count) = file.mixed_header_lines() {
+                        let mut prefix: Vec<_> = lines.by_ref().take(count).collect();
+                        if prefix.len() != count {
                             return Err(Error::invalid("missing filtered mode header"));
                         }
                         prefix[1..].rotate_left(2);
@@ -1769,7 +1790,7 @@ fn interact<H: HashKind>(
         if let Body::Binary { full } = body
             && pieces.any_selected()
         {
-            let fallback = both && file.binary_fallback(full)?;
+            let fallback = both && file.binary_fallback(full, forward)?;
             if fallback && !worktree_fallback(ctx, &mut input, &paint)? {
                 finish_attempt(ctx)?;
                 if quit {
@@ -1778,22 +1799,30 @@ fn interact<H: HashKind>(
                 continue;
             }
             if full {
-                let item = file.old.ok_or_else(|| Error::invalid("missing binary preimage"))?;
-                if hash_object::<H>(ObjectKind::Blob, &file.before)? != item.id {
+                let old = file.old.ok_or_else(|| Error::invalid("missing binary preimage"))?;
+                if hash_object::<H>(ObjectKind::Blob, &file.before)? != old.id {
                     return Err(Error::invalid("binary patch object changed"));
                 }
+                if let Some(new) = file.new
+                    && hash_object::<H>(ObjectKind::Blob, &file.after)? != new.id
+                {
+                    return Err(Error::invalid("binary patch object changed"));
+                }
+                let (current, target, data) =
+                    if forward { (file.old, file.new, file.after) } else { (file.new, file.old, file.before) };
+                let mode = target.map_or(0, |item| item.mode);
                 // On fallback a smudge can change the bytes. Leave the original index entry
                 // untouched until the converted output has proved it can refresh that entry.
                 let work_only = fallback
                     && (file.recipe.1.is_some() || !matches!(file.index, IndexCheck::Exists { refresh: true }));
                 choices.push(Replacement {
                     name: file.name,
-                    before: file.stat.map(|stat| (stat, item)),
+                    before: file.stat.zip(current),
                     recipe: file.recipe,
                     input_eol: file.input_eol,
-                    mode: if forward { 0 } else { item.mode },
-                    index_mode: if forward { 0 } else { item.mode },
-                    data: if forward { Vec::new() } else { file.before },
+                    mode,
+                    index_mode: mode,
+                    data,
                     saved: None,
                     work_only,
                     allow_same: false,
@@ -1872,13 +1901,8 @@ fn interact<H: HashKind>(
                 let warn = || -> Result<()> {
                     if pieces.mode_selected()
                         && let Some(item) = current
-                        && item.mode != staged_mode
                     {
-                        let mut err = io::stderr().lock();
-                        err.write_all(b"warning: ")
-                            .and_then(|()| err.write_all(path))
-                            .and_then(|()| writeln!(err, " has type {staged_mode:o}, expected {:o}", item.mode))
-                            .map_err(output_error)?;
+                        mode_warning(path, staged_mode, item.mode)?;
                     }
                     Ok(())
                 };

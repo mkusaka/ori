@@ -666,6 +666,73 @@ def patch_mode(route, case):
     return scenario
 
 
+def binary_mode_patch(route, case):
+    def scenario(r):
+        r.setup('config', 'core.filemode', 'true')
+        name = 'a quoted' if case == 'quoted' else 'a'
+        old, new = (0o755, 0o644) if case == 'down' else (0o644, 0o755)
+        base, edit = b'base\0bytes\n', b'local\0edit\n'
+        if case == 'attribute':
+            r.write('.git/info/attributes', b'a -diff\n')
+            base, edit = b'base\n', b'local\n'
+        path = r.write(name, base)
+        sibling = r.write('two', b'original\n')
+        path.chmod(old)
+        for p in (path, sibling):
+            os.utime(p, (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'prior')
+        work = route not in ('index', 'stage')
+        staged = route not in ('work', 'source')
+        path.write_bytes(edit)
+        path.chmod(new)
+        sibling.write_bytes(b'unsaved\n')
+        for p in (path, sibling):
+            os.utime(p, (1577880010,) * 2)
+        if staged:
+            r.setup('add', '.')
+        if case in ('mode', 'mismatch'):
+            r.setup('update-index', '--chmod=-x', name)
+        divergent = case in ('fallback', 'decline', 'mismatch')
+        if divergent:
+            path.write_bytes(b'pending\0resolution\n')
+            os.utime(path, (1577880020,) * 2)
+            assert r.setup('show', ':' + name) == edit
+        disk = path.read_bytes()
+        short = case in ('short', 'quoted', 'short-filter')
+        args = ['-c', 'core.abbrev=' + ('7' if short else 'no')]
+        if case in ('filter', 'short-filter', 'broken'):
+            body = 'grep -v "Binary files "' if case == 'broken' else 'sed "s/100644/100755/g"'
+            args += ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=echo hit >>.git/calls; tee .git/seen | ' + body]
+        answers = b'n\ny\n' if case == 'skip' else b'y\ny\ny\n'
+        if case == 'decline':
+            answers = b'y\nn\ny\n'
+        before = (r.root/'.git/index').read_bytes()
+        with path.open('rb') as original, sibling.open('rb'):
+            yield step(*args, *PATCH_MODES[route], '--', name, 'two', data=answers)
+            applied = not short and case not in ('skip', 'decline', 'broken')
+            assert os.path.samestat(os.fstat(original.fileno()), path.stat()) == (not work or not applied)
+            assert path.read_bytes() == (base if work and applied else disk)
+            assert (path.stat().st_mode & 0o100) == ((old if work and applied else new) & 0o100)
+            changed = not staged or applied and not divergent
+            assert r.setup('show', ':' + name) == (base if changed else edit)
+            expected = old if changed or case == 'mismatch' else new
+            assert r.setup('ls-files', '-s', name).startswith(f'100{expected:o} '.encode())
+            assert sibling.read_bytes() == (b'original\n' if work and case != 'broken' else b'unsaved\n')
+            assert r.setup('show', ':two') == (b'unsaved\n' if staged and case == 'broken' else b'original\n')
+            if case in ('filter', 'short-filter', 'broken'):
+                assert (r.root/'.git/calls').read_bytes() == b'hit\n'
+                payload = (r.root/'.git/seen').read_bytes()
+                assert payload.index(b'old mode ') < payload.index(b'index ') < payload.index(b'Binary files ')
+                assert payload.count(b'diff --git ') == 2 and b'\0' not in payload
+            if case == 'broken':
+                assert (r.root/'.git/index').read_bytes() == before
+            assert not (r.root/'.git/index.lock').exists()
+            yield step('status', '--porcelain=v2', '-z')
+    return scenario
+
+
 def filtered_patch_mode(route, case):
     def scenario(r):
         r.setup('config', 'core.filemode', 'true')
@@ -9948,6 +10015,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
             for cmd in ('checkout', 'restore') for direction in ('up', 'down')
             for case in ('pending', 'binary', 'both', 'quoted', 'skip', 'mode', 'text', 'all',
                          'fallback', 'decline', 'retry-text', 'retry-mode')},
+         **{f'{args[0]}.patch-binary-mode-{route}-{case}': binary_mode_patch(route, case)
+            for route, args in PATCH_MODES.items()
+            for case in ('full', 'short', 'quoted', 'attribute', 'skip', 'down', 'filter', 'short-filter', 'broken',
+                         'fallback', 'decline', 'mode', 'mismatch')
+            if route in ('both', 'apply') or case not in ('fallback', 'decline', 'mode', 'mismatch')},
          **{f'{cmd}.patch-filter-range-{case}': filtered_patch_range(cmd, case)
             for cmd in ('checkout', 'restore', 'reset') for case in ('delete', 'opaque', 'rewrite')},
          **{f'{args[0]}.patch-filter-mode-{route}-{case}': filtered_patch_mode(route, case)
