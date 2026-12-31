@@ -62,7 +62,7 @@ pub(super) fn pack<H: HashKind>(
     if index.checksum().as_bytes() != trailer.as_ref() {
         let _ = writeln!(stderr().lock(), "error: {} pack checksum does not match its index", display.display());
     } else if damaged {
-        store.fsck_whole_entries(&index, (file, meta), |id, kind| match kind {
+        store.fsck_entries(&index, (file, meta), |id, kind| match kind {
             Ok(kind) => inventory.found(id, Some(kind)),
             Err(err) => {
                 let damage = if err.is_hash_path_mismatch() { super::Damage::Hash } else { super::Damage::Decode };

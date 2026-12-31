@@ -4216,6 +4216,73 @@ def check_fsck_entry(repo, tool, case):
     candidate(repo, tool, 'fsck', '--strict', '--full')
 
 
+def check_fsck_delta(repo, tool, case):
+    layout, damage = case.removeprefix('fsck-delta-').split('-')
+    seed(repo)
+    git = repo.setup
+    ids = [git('rev-parse', 'HEAD').strip()]
+    tree = git('rev-parse', 'HEAD^{tree}').strip()
+    for i in range(3):
+        ids.append(git('commit-tree', tree.decode(), '-p', ids[-1].decode(), data=f'next {i}\n'.encode()).strip())
+    git('update-ref', 'refs/heads/main', ids[-1].decode())
+    blob = git('ls-tree', 'HEAD').split()[2]
+    ids.extend([tree, blob])
+    # Include both a chain and a sibling. The last commit refers to a later
+    # base in the forward layout, even though its parent is an earlier delta.
+    order = [3, 2, 1, 0, 4, 5] if layout == 'forward' else list(range(6))
+    offsets = {'ofs': {1, 2, 3}, 'mixed': {1, 3}}.get(layout, set())
+    raw = literal_delta_pack(repo, ids, order, {1: 0, 2: 1, 3: 1}, offsets)
+    git('index-pack', '--stdin', data=raw)
+    git('prune-packed')
+    git('fsck', '--full', '--strict')
+    pack, = (repo.root / '.git/objects/pack').glob('*.pack')
+    positions = {row.split()[1]: int(row.split()[0]) for row in git('show-index', data=pack.with_suffix('.idx').read_bytes()).splitlines()}
+    if damage == 'peer':
+        alias = pack.with_name('pack-' + '1' * len(blob) + '.pack')
+        for suffix in ('.pack', '.idx'):
+            shutil.copyfile(pack.with_suffix(suffix), alias.with_suffix(suffix))
+            os.utime(alias.with_suffix(suffix), (1700000000, 1700000000))
+    elif damage == 'loose':
+        data = git('cat-file', 'commit', ids[3].decode())
+        path = pack.parent.parent / ids[3][:2].decode() / ids[3][2:].decode()
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(zlib.compress(f'commit {len(data)}\0'.encode() + data))
+    elif damage in ('flat', 'layer'):
+        git('multi-pack-index', 'write', *(['--incremental'] if damage == 'layer' else []))
+    row = 'tip' if damage in ('peer', 'loose', 'flat', 'layer') else damage
+    target = ids[('base', 'middle', 'sibling', 'tip', 'tree', 'blob').index(row)]
+    pos = positions[target]
+    entry = (raw[pos] >> 4) & 7
+    while raw[pos] & 128:
+        pos += 1
+    pos += 1
+    if entry == 7:
+        pos += len(target) // 2
+    elif entry == 6:
+        while raw[pos] & 128:
+            pos += 1
+        pos += 1
+    assert raw[pos] == 0x78
+    saved = repo.root / 'original.pack'
+    pack.rename(saved)
+    pack.write_bytes(raw[:pos] + bytes([raw[pos] ^ 1]) + raw[pos + 1:])
+    os.utime(pack, (1700000100, 1700000100))
+    before = verification_image(repo)
+    for flags in (['--full'], ['--full', '--strict'], ['--connectivity-only'], ['--no-full']):
+        args = ['fsck', *flags]
+        expected = repo.call(repo.git, args)
+        assert expected[0] in (0, 1, 2, 128), (case, flags, expected)
+        if flags[0] == '--full':
+            assert expected[0] == (1 if damage in ('blob', 'sibling', 'loose', 'peer') else 128), (case, flags, expected)
+        actual = repo.call(tool, args)
+        assert actual[:2] == expected[:2], (case, flags, expected[:2], actual)
+        assert verification_image(repo) == before
+    pack.unlink()
+    saved.rename(pack)
+    git('fsck', '--full', '--strict')
+    candidate(repo, tool, 'fsck', '--full', '--strict')
+
+
 def check_fsck_frame(repo, tool, case):
     damage, source = case.removeprefix('fsck-frame-').split('-')
     seed(repo)
@@ -10056,6 +10123,8 @@ def main():
                     'resealed', 'loose', 'peer', 'layer-slot', 'layer-offset', 'v1', 'v2', 'wide', 'slot-overflow',
                     'disabled', 'slot-disabled', 'without-midx', 'truncated', 'frame', 'frame-peer', 'zero', 'layer-zero')),
                   *(f'fsck-recovery-{mode}' for mode in ('blob', 'empty', 'peer', 'unknown', 'commit')),
+                  *(f'fsck-delta-{layout}-{damage}' for layout in ('ofs', 'ref', 'mixed', 'forward')
+                    for damage in ('base', 'middle', 'sibling', 'tip', 'tree', 'blob', 'peer', 'loose', 'flat', 'layer')),
                   *(f'fsck-entry-{kind}-{mode}' for kind in ('commit', 'tree', 'blob', 'tag')
                     for mode in ('type', 'stream', 'body', 'flat', 'layer', 'loose', 'peer', 'hash')),
                   *(f'fsck-entry-{kind}-{mode}' for kind in ('commit', 'tree', 'blob') for mode in ('orphan', 'noindex')),
@@ -10540,6 +10609,8 @@ def main():
                 check_fsck_recovery(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-inventory-'):
                 check_fsck_inventory(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-delta-'):
+                check_fsck_delta(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-entry-'):
                 check_fsck_entry(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-frame-'):

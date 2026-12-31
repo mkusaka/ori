@@ -137,6 +137,39 @@ pub(super) fn inflate(input: impl Read, size: u64, out: &mut Vec<u8>) -> Result<
     Ok(())
 }
 
+// Charge all retained bases, instructions and outputs, not just the live frontier.
+struct DiagnosticBudget(u64);
+
+impl DiagnosticBudget {
+    fn charge(&mut self, bytes: u64) -> Result<()> {
+        self.0 = self.0.checked_sub(bytes).ok_or_else(|| Error::invalid("pack diagnostic budget exceeded"))?;
+        Ok(())
+    }
+}
+
+impl<H: HashKind> Scratch<H> {
+    fn diagnostic_delta(
+        &mut self,
+        (pack, region, size): (Id<H>, Region<'_>, u64),
+        (kind, base): (ObjectKind, &[u8]),
+        id: Id<H>,
+        data: &mut Vec<u8>,
+        budget: &mut DiagnosticBudget,
+    ) -> Result<ObjectKind> {
+        budget.charge(size)?;
+        let input = self.windows.slot(0)?.cursor(pack, region);
+        expand(input, size, &mut self.state, &mut self.delta)?;
+        let (_, target) = delta::sizes(&mut self.delta.as_slice())?;
+        budget.charge(target)?;
+        delta::apply(base, &self.delta, data)?;
+        let actual = hash_object::<H>(kind, data)?;
+        if actual != id {
+            return Err(Error::hash_path_mismatch(actual));
+        }
+        Ok(kind)
+    }
+}
+
 fn expand(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflate>, out: &mut Vec<u8>) -> Result<()> {
     let decoder = match state.take() {
         Some(z) => Decoder::reuse(input, z),
@@ -546,7 +579,7 @@ impl<H: HashKind> ObjectStore<H> {
         })
     }
     /// Recover diagnostic rows after full pack verification failed. Never an installation proof.
-    pub fn fsck_whole_entries(
+    pub fn fsck_entries(
         &self,
         index: &Index<H>,
         (file, metadata): (File, fs::Metadata),
@@ -561,40 +594,101 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let mut opened = OpenedPack { file, end, stamp };
         let mut scratch = Scratch { fsck: true, ..Default::default() };
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(order.len()).map_err(|_| invalid())?;
-        for (i, &(offset, row)) in order.iter().enumerate() {
-            let id = index.id(row)?;
-            opened.end = order.get(i + 1).map_or(end, |row| row.0);
-            // Keep the failure path linear: delta chains need the ordinary batch resolver.
+        let limit = |i: usize| order.get(i + 1).map_or(end, |row| row.0);
+        // Schedule parents before children, including REF bases later on disk.
+        // Never retry the same damaged ancestor once per descendant.
+        let mut children = HashMap::<usize, Vec<_>>::new();
+        let mut roots = Vec::new();
+        roots.try_reserve_exact(order.len()).map_err(|_| invalid())?;
+        for (i, &(offset, _)) in order.iter().enumerate() {
+            opened.end = limit(i);
             let window = scratch.windows.slot(0)?;
             window.bind(&opened.stamp);
             let region = Region { file: &opened.file, pos: offset, end: opened.end };
             let mut cursor = window.cursor(index.checksum, region);
             let first =
                 cursor.fill_buf().map_err(|e| Error::io("read pack", &index.path, e))?.first().ok_or_else(invalid)?;
-            if matches!((first >> 4) & 7, 6 | 7) {
-                return Ok(());
+            if !matches!((first >> 4) & 7, 6 | 7) {
+                roots.push(i);
+                continue;
             }
-            let kind = match self.resolve::<true, false, _>(
+            let Ok((entry, size)) = buffered_header::<H>(&mut cursor, offset) else { return Ok(()) };
+            let base = match entry {
+                Entry::Ofs(pos) => pos,
+                Entry::Ref(id) => match index.find(&id)? {
+                    Some(pos) => pos,
+                    None => return Ok(()),
+                },
+                Entry::Whole(_) => return Err(invalid()),
+            };
+            let Ok(parent) = order.binary_search_by_key(&base, |row| row.0) else { return Ok(()) };
+            children.entry(parent).or_default().push((i, cursor.region.pos, size));
+        }
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(order.len()).map_err(|_| invalid())?;
+        rows.resize_with(order.len(), || None);
+        let mut pending = Vec::new();
+        let mut budget = DiagnosticBudget(96 << 20);
+        for i in roots {
+            let (offset, row) = order[i];
+            let id = index.id(row)?;
+            opened.end = limit(i);
+            let retain = children.contains_key(&i);
+            let mut body = Vec::new();
+            let mut sink = io::sink();
+            let mut output: &mut dyn Write = if retain { &mut body } else { &mut sink };
+            let result = self.resolve::<true, false, _>(
                 (index, &opened, 0),
                 (offset, &id),
                 None,
-                Some(&mut io::sink()),
-                |_, _, _| Ok(()),
+                Some(&mut output),
+                |_, _, size| if retain { budget.charge(size) } else { Ok(()) },
                 &mut scratch,
-            ) {
+            );
+            let kind = match result {
                 Ok((kind, _)) => Ok(kind),
                 Err(err) if matches!(err.reason(), fori_core::Reason::Corrupt(_)) => Err(err),
                 Err(err) => return Err(err),
             };
-            rows.push((id, kind));
+            if retain {
+                pending.push((i, kind.as_ref().ok().copied(), body));
+            }
+            rows[i] = Some((id, kind));
+            while let Some((parent, kind, base)) = pending.pop() {
+                for (child, pos, size) in children.remove(&parent).ok_or_else(invalid)? {
+                    let id = index.id(order[child].1)?;
+                    let region = Region { file: &opened.file, pos, end: limit(child) };
+                    let mut data = Vec::new();
+                    let result = if let Some(kind) = kind {
+                        scratch.diagnostic_delta(
+                            (index.checksum, region, size),
+                            (kind, &base),
+                            id,
+                            &mut data,
+                            &mut budget,
+                        )
+                    } else {
+                        Err(invalid())
+                    };
+                    let result = match result {
+                        Err(err) if !matches!(err.reason(), fori_core::Reason::Corrupt(_)) => return Err(err),
+                        other => other,
+                    };
+                    if children.contains_key(&child) {
+                        pending.push((child, result.as_ref().ok().copied(), data));
+                    }
+                    rows[child] = Some((id, result));
+                }
+            }
+        }
+        if !children.is_empty() {
+            return Ok(()); // Cyclic dependencies: do not expose a partial inventory.
         }
         let after = fs::metadata(&index.path).map_err(|e| Error::io("stat pack", &index.path, e))?;
         if PackStamp::from(after) != opened.stamp {
             return Err(Error::invalid("pack changed during inspection"));
         }
-        for (id, kind) in rows {
+        for (id, kind) in rows.into_iter().flatten() {
             visit(id, kind);
         }
         Ok(())

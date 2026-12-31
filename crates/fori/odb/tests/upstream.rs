@@ -566,19 +566,19 @@ fn fsck_diagnostic_rows_require_one_pack_generation() -> Test {
         fs::write(&path, &bytes)?;
         let mut rows = Vec::new();
         let mut visit = |id, kind: fori_core::Result<ObjectKind>| rows.push((id, kind.ok()));
-        assert!(store.fsck_whole_entries(&index, old, &mut visit).is_err());
+        assert!(store.fsck_entries(&index, old, &mut visit).is_err());
         let mut bad = raw;
         *bad.last_mut().ok_or("empty index")? ^= 1;
         let broken = fori_odb::PackIndex::<H>::parse(path.clone(), bad)?;
-        assert!(store.fsck_whole_entries(&broken, fori_odb::open_pack_file(&path)?, &mut visit).is_err());
-        // A delta late in the pack must not expose the prefix as a complete diagnostic scan.
+        assert!(store.fsck_entries(&broken, fori_odb::open_pack_file(&path)?, &mut visit).is_err());
+        // A delta with a non-entry base must not expose the prefix as a complete scan.
         let header = bytes[second];
         bytes[second] = 0x61;
         fs::write(&path, &bytes)?;
-        store.fsck_whole_entries(&index, fori_odb::open_pack_file(&path)?, &mut visit)?;
+        store.fsck_entries(&index, fori_odb::open_pack_file(&path)?, &mut visit)?;
         bytes[second] = header;
         fs::write(&path, &bytes)?;
-        store.fsck_whole_entries(&index, fori_odb::open_pack_file(&path)?, visit)?;
+        store.fsck_entries(&index, fori_odb::open_pack_file(&path)?, visit)?;
         assert_eq!(rows, [(index.id(order[0].1)?, Some(ObjectKind::Blob)), (index.id(order[1].1)?, None)]);
         Ok(())
     }
@@ -976,20 +976,59 @@ fn forward_ref_can_return_to_an_earlier_delta() -> Test {
         // C reaches B by a forward REF. B needs a valid delta size prefix
         // when requested itself, even if its kind was first needed by C.
         let path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        let index = fori_odb::PackIndex::<H>::parse(path.clone(), fs::read(path.with_extension("idx"))?)?;
+        let inspect = || -> Result<_, Box<dyn std::error::Error>> {
+            let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+            let mut rows = Vec::new();
+            store.fsck_entries(&index, fori_odb::open_pack_file(&path)?, |id, result| {
+                rows.push((id, result.map_err(|e| e.is_hash_path_mismatch())));
+            })?;
+            Ok(rows)
+        };
+        let good = Ok(ObjectKind::Blob);
+        let physical = [chain[2], chain[3], chain[0], chain[1], chain[4]];
+        assert_eq!(inspect()?, physical.map(|id| (id, good)));
+        // B decodes under the wrong name. Its descendants must not reuse its bytes.
+        let mut wrong = pack.clone();
+        let replacement = append(1, b'z')?;
+        wrong[b + 2..b + 2 + replacement.len()].copy_from_slice(&replacement);
+        fs::remove_file(&path)?;
+        fs::write(&path, wrong)?;
+        let mut expected = physical.map(|id| (id, Err(false)));
+        expected[2].1 = good;
+        expected[3].1 = Err(true);
+        assert_eq!(inspect()?, expected);
         let mut damaged = pack.clone();
         *damaged.get_mut(b + 2).ok_or("missing prefix")? = 0;
         fs::remove_file(&path)?;
         fs::write(&path, damaged)?;
+        expected[3].1 = Err(false);
+        assert_eq!(inspect()?, expected);
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
         assert_eq!(store.packed_blob_headers(&[tip])?, Some(5));
         assert!(store.packed_blob_headers(&requests).is_err());
         assert!(store.reader().stored_header(&blob(b"ab")?).is_err());
         drop(store);
 
+        // A six-byte instruction stream claiming a 128 MiB result exhausts the
+        // diagnostic budget before allocation or any partial callback.
+        let mut oversized = pack.clone();
+        let instructions = payload(&source, H::LEN, &[1, 128, 128, 128, 64, 0])?;
+        assert_eq!(instructions.len(), replacement.len());
+        oversized[b + 2..b + 2 + instructions.len()].copy_from_slice(&instructions);
+        fs::remove_file(&path)?;
+        fs::write(&path, oversized)?;
+        let mut emitted = false;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let result = store.fsck_entries(&index, fori_odb::open_pack_file(&path)?, |_, _| emitted = true);
+        assert!(result.is_err_and(|e| e.to_string().contains("diagnostic budget")));
+        assert!(!emitted);
+
         // Redirect B to D. Reopen so no verified body survives the change.
         *pack.get_mut(b + 1).ok_or("missing distance")? = u8::try_from(b - d)?;
         fs::remove_file(&path)?;
         fs::write(&path, &pack)?;
+        assert!(inspect()?.is_empty());
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
         assert_eq!(store.packed_blob_headers(&requests)?, None);
         for (ids, count) in subsets() {
