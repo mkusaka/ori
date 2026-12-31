@@ -56,12 +56,14 @@ pub(super) fn observe<H: HashKind>(
         .resolve(fori_refs::RefName::new(b"HEAD")?)?
         .id
         .ok_or_else(|| Error::invalid("missing HEAD after rebase exec"))?;
-    let dirty = changed(ctx, machine, current).map_err(|err| match err.reason() {
-        fori_core::Reason::Unsupported(reason) => {
-            Error::invalid(format!("cannot verify worktree after rebase exec: {reason}"))
-        }
-        _ => err,
-    })?;
+    let dirty = revision::tree(machine.objects, current, &mut Vec::new())
+        .and_then(|tree| changed(ctx, machine, tree))
+        .map_err(|err| match err.reason() {
+            fori_core::Reason::Unsupported(reason) => {
+                Error::invalid(format!("cannot verify worktree after rebase exec: {reason}"))
+            }
+            _ => err,
+        })?;
     // Git sequencer.c:do_exec. A successful command can still stop replay.
     if !success {
         let detail = if dirty { "and made changes to the index and/or the working tree.\n" } else { "" };
@@ -123,11 +125,19 @@ pub(super) fn reload<H: HashKind>(
     Ok(Some(Replacement { journal, chain }))
 }
 
-fn changed<H: HashKind>(ctx: &Context<'_>, machine: &super::Replay<'_, H>, head: fori_core::Id<H>) -> Result<bool> {
-    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let tree = revision::tree(machine.objects, head, &mut Vec::new())?;
-    let staged = !fori_diff::merge::staged_paths(&crate::stage::Store(machine.objects), tree, &image.index)?.is_empty();
+pub(super) fn changed<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &super::Replay<'_, H>,
+    tree: fori_core::Id<H>,
+) -> Result<bool> {
+    let path = &ctx.repo.layout.index_file;
+    let image = crate::stage::Snapshot::<H>::read(path)?;
+    let staged = image.index.conflicts().next().is_some()
+        || !fori_diff::merge::staged_paths(&crate::stage::Store(machine.objects), tree, &image.index)?.is_empty();
     let dirty = unstaged(ctx, machine.objects, &image)?;
+    if !image.unchanged(path) {
+        return Err(Error::invalid("index changed while checking rebase worktree"));
+    }
     if dirty {
         eprintln!("error: cannot rebase: You have unstaged changes.");
     }

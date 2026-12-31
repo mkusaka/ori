@@ -2501,22 +2501,36 @@ impl<H: HashKind> Chain<H> {
             }
             let reset = if matches!(verb, b"reset" | b"t") {
                 let key = topology::reset_key(args);
-                let target = match labels.reset(refs, key)? {
-                    None if key == topology::NEW_ROOT => {
-                        self.sentinel.ok_or_else(|| Error::invalid("missing root checkpoint"))?
-                    }
-                    Some(id) => id,
-                    None if matches!(key, b"HEAD" | b"@") => head,
-                    None => {
-                        let id = ranges::commit(ctx, objects, key)?;
-                        if self.resets.get(key) != Some(&id) {
-                            return Err(Error::invalid("rebase reset target changed; inspect the remaining todo"));
+                let resolve = || -> Result<Id<H>> {
+                    Ok(match labels.reset(refs, key)? {
+                        None if key == topology::NEW_ROOT => {
+                            self.sentinel.ok_or_else(|| Error::invalid("missing root checkpoint"))?
                         }
-                        id
-                    }
+                        Some(id) => id,
+                        None if matches!(key, b"HEAD" | b"@") => head,
+                        None => {
+                            let id = ranges::commit(ctx, objects, key)?;
+                            if self.resets.get(key) != Some(&id) {
+                                return Err(Error::invalid("rebase reset target changed; inspect the remaining todo"));
+                            }
+                            id
+                        }
+                    })
                 };
+                let target = resolve()?;
+                let tree = revision::tree(objects, target, &mut Vec::new())?;
+                if tree != visible {
+                    // A graph reset changes branches; it is not permission to discard edits made since the last pick.
+                    if edit::changed(ctx, machine, visible)? {
+                        return Err(Error::invalid("rebase reset left pending; save your changes before continuing"));
+                    }
+                    // A clean filter can run while checking the worktree.
+                    if resolve()? != target {
+                        return Err(Error::invalid("rebase reset target changed; inspect the remaining todo"));
+                    }
+                }
                 check_checkout(refs, b"HEAD", head)?;
-                Some((key, target))
+                Some((key, target, tree))
             } else {
                 None
             };
@@ -2536,15 +2550,14 @@ impl<H: HashKind> Chain<H> {
                     continue;
                 }
                 Some(b"reset" | b"t") => {
-                    let (key, target) = reset.ok_or_else(|| Error::corrupt("missing planned reset"))?;
-                    let tree = revision::tree(objects, target, &mut Vec::new())?;
+                    let (key, target, tree) = reset.ok_or_else(|| Error::corrupt("missing planned reset"))?;
                     if tree != visible {
                         if !switch::transition(
                             ctx,
                             objects,
                             Some(visible),
                             tree,
-                            (switch::Operation::DiscardTracked, switch::Ignored::Overwrite),
+                            (switch::Operation::Switch, switch::Ignored::Overwrite),
                             true,
                         )? {
                             return journal.retry(ctx, pos);

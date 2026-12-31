@@ -301,6 +301,7 @@ def check_retry(base, trace, kind):
         check_spine_resets(base/'spine-resets', kind)
         check_reset_targets(base/'reset-targets', kind)
         check_graph_reload(base/'graph-reload', kind)
+        check_graph_worktree(base/'graph-worktree', kind)
         check_root_checkpoint(base/'root-checkpoint', kind)
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
@@ -1707,6 +1708,77 @@ def check_root_checkpoint(base, kind):
             if stage != 'continue':
                 assert r.setup('rev-parse', 'HEAD') == original
             r.setup('fsck', '--strict')
+
+
+def check_graph_worktree(base, kind):
+    from scenarios.sequence import merge_spine
+    # A successful callback is not consent to discard either layer at the next fork.
+    for event, (source, change, status) in {
+        'local': ('post-commit', 'echo local >topic', b' M topic'),
+        'stage': ('prepare-commit-msg', 'echo staged >topic && "$TEST_GIT" add topic', b'M  topic'),
+        'both': ('post-commit', 'echo staged >topic && "$TEST_GIT" add topic && echo local >topic', b'MM topic'),
+        'editor': ('editor', 'echo local >topic', b' M topic'),
+        'other': ('editor', 'echo local >file', b' M file'),
+        'add': ('post-commit', 'echo local >new && "$TEST_GIT" add new', b'A  new'),
+        'remove': ('post-commit', 'rm file', b' D file'),
+        'delete': ('prepare-commit-msg', '"$TEST_GIT" rm -q file', b'D  file'),
+        'index': ('post-commit', 'echo topic-extra >topic', b''),
+        'label': ('post-commit', 'echo topic-extra >topic', b''),
+    }.items():
+        r = Repo(base/event, TOOLS[0], kind)
+        merge_spine(r)
+        journal = r.root/'.git/rebase-merge'
+        old = r.setup('rev-parse', 'main', 'topic', 'other')
+        r.env.update(GIT_SEQUENCE_EDITOR=':', TEST_GIT=str(r.git), GIT_COMMITTER_DATE='1700001000 +0000')
+        expected = b'rebase reset left pending; save your changes before continuing'
+        if event in ('index', 'label'):
+            # Force a content comparison without depending on the stat clock.
+            r.write('.git/info/attributes', b'topic filter=peer\n')
+            r.env['GIT_SEQUENCE_EDITOR'] = 'printf "label onto\\npick topic\\nlabel topic\\nreset onto\\n" >"$1"; :'
+            if event == 'index':
+                move = 'cp .git/index .git/new && mv .git/new .git/index'
+                expected = b'index changed while checking rebase worktree'
+            else:
+                move = '"$TEST_GIT" update-ref refs/rewritten/onto other'
+                expected = b'rebase label changed before reset'
+            r.setup('config', 'filter.peer.clean', 'if test -d .git/once && mkdir .git/fired 2>/dev/null; then '+
+                    move+'; fi; sed "s/-extra$//"')
+        if source == 'editor':
+            r.env.update(GIT_SEQUENCE_EDITOR='sed "/topic/s/^pick /reword /" "$1" >todo && mv todo "$1"; :',
+                         GIT_EDITOR=change+' && echo revised >>"$1"; :')
+        else:
+            r.write('.git/hooks/'+source, ('#!/bin/sh\nmkdir .git/once 2>/dev/null || exit 0\n'+change+'\n').encode()).chmod(0o755)
+        code, _, err = r.call(TOOLS[1], ['rebase', '-fir', 'start'])
+        assert code == 128 and expected in err and b'Successfully rebased' not in err, (event, code, err)
+        assert (journal/'done').read_bytes().endswith(b'label topic\n')
+        assert (journal/'git-rebase-todo').read_bytes().lstrip().startswith(b'reset ')
+        assert r.setup('rev-parse', 'main', 'topic', 'other') == old
+        assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'refs/rewritten/topic')
+        if event in ('index', 'label'):
+            assert (r.root/'.git/fired').is_dir() and (r.root/'topic').read_bytes() == b'topic-extra\n'
+            if event == 'label':
+                assert r.setup('rev-parse', 'refs/rewritten/onto') == r.setup('rev-parse', 'other')
+                r.setup('update-ref', 'refs/rewritten/onto', 'start')
+        else:
+            assert r.setup('status', '--short') == status+b'\n', event
+            if event in ('stage', 'both'):
+                assert r.setup('show', ':topic') == b'staged\n'
+            if event in ('local', 'both', 'editor', 'other', 'add'):
+                assert (r.root/status[3:].decode()).read_bytes() == b'local\n'
+            if event == 'add':
+                assert r.setup('show', ':new') == b'local\n'
+        # Explicitly clear the injected changes only after checking their contents.
+        r.setup('restore', '--source=HEAD', '--staged', '--worktree', '.')
+        abort = event in ('index', 'label', 'remove', 'delete')
+        code, _, err = r.call(TOOLS[1], ['rebase', '--abort' if abort else '--continue'])
+        assert code == 0 and not journal.exists() and not r.setup('status', '--short'), (event, err)
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        if abort:
+            assert r.setup('rev-parse', 'main', 'topic', 'other') == old
+        else:
+            assert r.setup('rev-parse', 'main^{tree}') == r.setup('rev-parse', old.splitlines()[0].decode()+'^{tree}')
+            assert r.setup('log', '-2', '--first-parent', '--format=%s') == b'second\nfirst\n'
+        r.setup('fsck', '--full', '--strict')
 
 
 def check_graph_reload(base, kind):
