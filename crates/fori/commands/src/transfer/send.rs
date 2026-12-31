@@ -852,24 +852,55 @@ pub(crate) fn advice(ctx: &Context<'_>, key: &str) -> Result<bool> {
             .unwrap_or(true))
 }
 
-pub(crate) fn transport_colour(ctx: &Context<'_>) -> Result<crate::colour::Palette> {
+pub(crate) enum ColourError<'a> {
+    Invalid(&'a [u8]),
+    Missing(&'static str),
+    Fatal(Error),
+}
+
+impl ColourError<'_> {
+    pub(crate) fn fatal(self, ctx: &Context<'_>) -> Error {
+        match self {
+            Self::Fatal(error) => error,
+            Self::Invalid(_) => Error::invalid("invalid color value"),
+            Self::Missing(key) => {
+                let config = &ctx.repo.config;
+                let base = ctx.repo.layout.config_base(&ctx.cwd);
+                if let Some((i, entry)) = config.entries().enumerate().filter(|(_, e)| e.1 == key.as_bytes()).last()
+                    && let Err(error) = crate::validate_colour_slot(config, base, i, entry)
+                {
+                    return error;
+                }
+                Error::invalid(format!("missing value for '{key}'"))
+            }
+        }
+    }
+}
+
+pub(crate) fn transport_colour<'a>(
+    ctx: &'a Context<'_>,
+) -> std::result::Result<crate::colour::Palette, ColourError<'a>> {
     // Unlike color.push, transport reads the final string, not every declaration.
     let config = &ctx.repo.config;
     let setting = config.raw("color.transport");
     if let Some(value) = setting {
-        if value.is_none()
-            && let Some((i, entry)) = config.entries().enumerate().filter(|(_, e)| e.1 == b"color.transport").last()
-        {
-            crate::validate_colour_slot(config, ctx.repo.layout.config_base(&ctx.cwd), i, entry)?;
+        if value.is_none() {
+            return Err(ColourError::Missing("color.transport"));
         }
-        crate::validate_colour_bool(b"color.transport", value)?;
+        crate::validate_colour_bool(b"color.transport", value).map_err(ColourError::Fatal)?;
     }
-    crate::colour::Palette::stderr(
-        config,
-        setting,
-        [("reset", "color.transport.reset"), ("rejected", "color.transport.rejected")],
-        true,
-    )
+    let keys = [("reset", "color.transport.reset"), ("rejected", "color.transport.rejected")];
+    crate::colour::Palette::stderr(config, setting, keys, true).map_err(|error| {
+        // Recover the offending bytes only on a failed lookup, in transport order.
+        for (_, key) in keys {
+            match config.raw(key) {
+                Some(None) => return ColourError::Missing(key),
+                Some(Some(raw)) if crate::colour::parse(raw).is_err() => return ColourError::Invalid(raw),
+                _ => (),
+            }
+        }
+        ColourError::Fatal(error)
+    })
 }
 
 pub(crate) fn hints(palette: &crate::colour::Palette, message: &str) -> String {

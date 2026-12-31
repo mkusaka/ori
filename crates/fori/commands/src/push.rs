@@ -770,14 +770,14 @@ fn push<'a, H: HashKind>(
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
-    if !opts.helper_status {
-        opts.transport = send::transport_colour(ctx)?;
-    }
     if !opts.preview && (!opts.plumbing || opts.tracking_remote.is_some()) {
         config::check_services(config, Some(layout))?;
     }
     let head = revision::head::<H>(layout)?;
     if opts.plumbing {
+        if !opts.helper_status {
+            opts.transport = send::transport_colour(ctx).map_err(|error| error.fatal(ctx))?;
+        }
         let dest = requested.ok_or_else(|| Error::invalid("missing destination"))?;
         let remote = plumbing::destination(config, layout, dest, opts.tracking_remote)?;
         return push_url(ctx, opts, (&remote, dest), &head, specs, out, child);
@@ -806,13 +806,25 @@ fn push<'a, H: HashKind>(
         opts.receive = remote.service(config, b".receivepack")?;
     }
     let urls = remote.push_urls(config)?;
+    let first = urls.first().ok_or_else(|| Error::invalid("no push URL"))?;
+    opts.transport = match send::transport_colour(ctx) {
+        Ok(palette) => palette,
+        // Defer this immutable refusal to the real group member, not a child preview.
+        Err(_) if opts.preview && opts.depth == 0 => return Ok(ExitStatus::Success),
+        Err(error) => {
+            if opts.verbosity > 0 && !opts.preview {
+                diagnostic(&[b"Pushing to ", &transfer::anonymize(first), b"\n"])?;
+            }
+            let send::ColourError::Invalid(raw) = error else { return Err(error.fatal(ctx)) };
+            diagnostic(&[b"error: invalid color value: ", raw, b"\n"])?;
+            failed_push(&opts, first)?;
+            return Ok(ExitStatus::Failure);
+        }
+    };
     if let [url] = urls.as_slice()
         && !opts.multiple
     {
         return push_url(ctx, opts, (&remote, url), &head, specs, out, child);
-    }
-    if urls.is_empty() {
-        return Err(Error::invalid("no push URL"));
     }
     if urls.len() != 1
         && let Some(saved) = child.as_deref_mut()
@@ -920,7 +932,7 @@ fn push_url<H: HashKind>(
     let diagnostics = transfer::diagnostics::style(config);
     let advice = crate::colour::Palette::advice(&ctx.repo.config, false)?;
     if opts.verbosity > 0 && !opts.preview && !opts.plumbing {
-        eprintln!("Pushing to {}", String::from_utf8_lossy(&transfer::anonymize(url)));
+        diagnostic(&[b"Pushing to ", &transfer::anonymize(url), b"\n"])?;
     }
     let mut patterns = send::Patterns::default();
     if opts.tags {
@@ -1061,7 +1073,7 @@ fn push_url<H: HashKind>(
             for message in &plan.errors {
                 eprintln!("error: {message}");
             }
-            failed_push(&opts, &transfer::anonymize(url));
+            failed_push(&opts, url)?;
             return Ok(ExitStatus::Failure);
         }
     }
@@ -1322,7 +1334,7 @@ fn push_url<H: HashKind>(
             return Ok(ExitStatus::Negative);
         }
         session.finish().map_err(transfer::transport_error)?;
-        failed_push(&opts, &transfer::anonymize(url));
+        failed_push(&opts, url)?;
         return Ok(ExitStatus::Failure);
     }
     // An unchanged tip needs neither pack bases nor an ancestry walk. Still
@@ -1606,7 +1618,7 @@ fn push_url<H: HashKind>(
         }
         if ctx.hook(Hook::PrePush(OsStr::from_bytes(remote.name), OsStr::from_bytes(url), &input))? == Outcome::Veto {
             finish(session)?;
-            failed_push(&opts, &transfer::anonymize(url));
+            failed_push(&opts, url)?;
             return Ok(ExitStatus::Failure);
         }
     }
@@ -1724,10 +1736,7 @@ fn push_url<H: HashKind>(
                 Err(error) => {
                     session.finish().map_err(transfer::transport_error)?;
                     let status = selection_failure(error, partial)?;
-                    eprintln!(
-                        "error: failed to push some refs to '{}'",
-                        String::from_utf8_lossy(&transfer::anonymize(url))
-                    );
+                    failed_push(&opts, url)?;
                     return Ok(status);
                 }
             }
@@ -1894,7 +1903,7 @@ fn push_url<H: HashKind>(
             if opts.plumbing {
                 receiver = Ok(code);
             } else if code != 0 {
-                failed_push(&opts, &transfer::anonymize(url));
+                failed_push(&opts, url)?;
                 return Ok(ExitStatus::Failure);
             }
         } else {
@@ -1971,7 +1980,7 @@ fn push_url<H: HashKind>(
         return Ok(if code == 0 { ExitStatus::Success } else { ExitStatus::Code(code) });
     }
     if result == ExitStatus::Failure {
-        failed_push(&opts, &transfer::anonymize(url));
+        failed_push(&opts, url)?;
     }
     let rejected = rows
         .iter()
@@ -2187,10 +2196,22 @@ fn pretty(name: &[u8]) -> &[u8] {
         .unwrap_or(name)
 }
 
-fn failed_push(opts: &Options<'_, impl HashKind>, url: &[u8]) {
-    let colour = String::from_utf8_lossy(opts.errors.slot("error", b"\x1b[31m"));
-    let reset = String::from_utf8_lossy(opts.errors.slot("reset", opts.errors.reset()));
-    eprint!("{colour}error: failed to push some refs to '{}'\n{reset}", String::from_utf8_lossy(url));
+fn diagnostic(parts: &[&[u8]]) -> Result<()> {
+    let mut err = io::stderr().lock();
+    for part in parts {
+        err.write_all(part).map_err(crate::output_error)?;
+    }
+    Ok(())
+}
+
+fn failed_push(opts: &Options<'_, impl HashKind>, url: &[u8]) -> Result<()> {
+    diagnostic(&[
+        opts.errors.slot("error", b"\x1b[31m"),
+        b"error: failed to push some refs to '",
+        &transfer::anonymize(url),
+        b"'\n",
+        opts.errors.slot("reset", opts.errors.reset()),
+    ])
 }
 
 fn report<H: HashKind>(

@@ -238,6 +238,42 @@ def compare_step(git, candidate, kind, name):
     return actual
 
 
+def transport_colours(git, candidate, kind):
+    checks = 0
+    for name in scenarios:
+        if not name.startswith('push.transport-colour-'):
+            continue
+        case = name.removeprefix('push.transport-colour-')
+        code, out, err = compare_step(git, candidate, kind, name)
+        group = case.startswith('group')
+        assert out == (b'Pushing to origin\nPushing to second\n' if group else b''), (name, out)
+        count = 2 if group else 1
+        if case in ('bare', 'bare-reset', 'group-bare', 'missing-first', 'boolean'):
+            assert code == (1 if group else 128) and err.count(b'fatal:') == count, (name, code, err)
+        else:
+            assert code == 1 and err.count(b'error: invalid color value: bad\n') == count, (name, code, err)
+            assert err.count(b"failed to push some refs to '../peer'") == count, (name, err)
+        checks += 1
+    assert checks == 21, checks
+
+    with TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        upstream_peer(r)
+        r.write('receiver', b'#!/bin/sh\necho call >>calls\nexec git-receive-pack "$@"\n').chmod(0o755)
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\necho ran >>seen\ncat >/dev/null\n').chmod(0o755)
+        for url in (b'../peer', b'../missing-\xff'):
+            for value in (b'bad-\xfe', b'bad\nvalue', b' bad '):
+                args = ['-c', 'color.transport=always', '-c', b'color.transport.reset='+value,
+                        'push', '-v', '--exec=./receiver', url, 'main:topic']
+                expected, actual = (r.call(tool, args) for tool in (git, candidate))
+                assert actual == expected and actual[:2] == (1, b''), (args, expected, actual)
+                assert actual[2].count(url) == 2 and value in actual[2], actual
+                checks += 1
+        assert not (r.root/'calls').exists() and not (r.root/'seen').exists()
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+    print(kind, checks, 'exact transport color refusals')
+
+
 def colours(git, candidate, kind):
     checks = 0
     for name in scenarios:
@@ -311,8 +347,11 @@ if __name__ == '__main__':
     mode.add_argument('--paths', action='store_true')
     mode.add_argument('--advice', action='store_true')
     mode.add_argument('--colours', action='store_true')
+    mode.add_argument('--transport-colours', action='store_true')
     args = parser.parse_args()
-    if args.colours:
+    if args.transport_colours:
+        transport_colours(args.upstream.resolve(), args.fori.resolve(), args.kind)
+    elif args.colours:
         colours(args.upstream.resolve(), args.fori.resolve(), args.kind)
     elif args.advice:
         advice(args.upstream.resolve(), args.fori.resolve(), args.kind)

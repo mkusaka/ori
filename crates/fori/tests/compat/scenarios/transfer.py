@@ -14828,6 +14828,44 @@ def push_colour_config(r, case, send=False):
     r.setup('-C', '../peer', 'fsck', '--strict')
 
 
+def push_transport_colour(r, case):
+    upstream_peer(r)
+    r.setup('push', '-q', 'origin', 'main:topic')
+    r.setup('remote', 'add', 'second', '../peer')
+    r.setup('config', 'remotes.pair', 'origin second')
+    r.write('receiver', b'#!/bin/sh\necho call >>calls\nexec git-receive-pack "$@"\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch seen\ncat >/dev/null\n').chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >input\n').chmod(0o755)
+    before = r.setup('for-each-ref'), r.setup('-C', '../peer', 'for-each-ref')
+    settings = ['color.transport=always']
+    if case in ('first', 'missing-first'):
+        settings.extend(['color.transport.rejected=other', 'color.transport.reset'+('' if case == 'missing-first' else '=bad')])
+    elif case == 'invalid-first':
+        settings.extend(['color.transport.reset=bad', 'color.transport.rejected'])
+    elif case in ('bare', 'group-bare', 'bare-reset'):
+        settings.append('color.transport.reset' if case == 'bare-reset' else 'color.transport.rejected')
+    elif case == 'boolean':
+        settings.append('color.transport=bogus')
+    elif case == 'reset':
+        settings.append('color.transport.reset=bad')
+    else:
+        settings.append('color.transport.rejected=bad')
+    if case in ('error', 'group-error'):
+        settings.extend(['color.push=always', 'color.push.error=green', 'color.push.reset=blue'])
+    args = [word for setting in settings for word in ('-c', setting)]
+    args.extend(['push', '--exec=./receiver'])
+    if case in ('quiet', 'verbose', 'porcelain', 'dry-run', 'no-verify', 'atomic', 'force-with-lease'):
+        args.append('--'+case)
+    if case in ('boolean', 'group-verbose', 'bare-reset'):
+        args.append('-v')
+    target = 'pair' if case.startswith('group') else 'origin'
+    yield step(*args, target, ':topic' if case == 'delete' else 'main:other')
+    assert not (r.root/'calls').exists() and not (r.root/'seen').exists()
+    assert not (r.base/'peer/input').exists()
+    assert before == (r.setup('for-each-ref'), r.setup('-C', '../peer', 'for-each-ref'))
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
 def push_colour_rejected(r, case):
     next(push_colour(r))
     args = []
@@ -18650,6 +18688,27 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'send-pack.colour-config-replaced': lambda r: push_colour_config(r, 'replaced', True),
          'send-pack.colour-config-ignored': lambda r: push_colour_config(r, 'ignored', True),
          'send-pack.colour-config-helper': lambda r: push_colour_config(r, 'helper', True),
+         'push.transport-colour-rejected': lambda r: push_transport_colour(r, 'rejected'),
+         'push.transport-colour-reset': lambda r: push_transport_colour(r, 'reset'),
+         'push.transport-colour-first': lambda r: push_transport_colour(r, 'first'),
+         'push.transport-colour-invalid-first': lambda r: push_transport_colour(r, 'invalid-first'),
+         'push.transport-colour-missing-first': lambda r: push_transport_colour(r, 'missing-first'),
+         'push.transport-colour-bare': lambda r: push_transport_colour(r, 'bare'),
+         'push.transport-colour-bare-reset': lambda r: push_transport_colour(r, 'bare-reset'),
+         'push.transport-colour-boolean': lambda r: push_transport_colour(r, 'boolean'),
+         'push.transport-colour-quiet': lambda r: push_transport_colour(r, 'quiet'),
+         'push.transport-colour-verbose': lambda r: push_transport_colour(r, 'verbose'),
+         'push.transport-colour-porcelain': lambda r: push_transport_colour(r, 'porcelain'),
+         'push.transport-colour-dry-run': lambda r: push_transport_colour(r, 'dry-run'),
+         'push.transport-colour-no-verify': lambda r: push_transport_colour(r, 'no-verify'),
+         'push.transport-colour-atomic': lambda r: push_transport_colour(r, 'atomic'),
+         'push.transport-colour-force-with-lease': lambda r: push_transport_colour(r, 'force-with-lease'),
+         'push.transport-colour-delete': lambda r: push_transport_colour(r, 'delete'),
+         'push.transport-colour-error': lambda r: push_transport_colour(r, 'error'),
+         'push.transport-colour-group': lambda r: push_transport_colour(r, 'group'),
+         'push.transport-colour-group-error': lambda r: push_transport_colour(r, 'group-error'),
+         'push.transport-colour-group-verbose': lambda r: push_transport_colour(r, 'group-verbose'),
+         'push.transport-colour-group-bare': lambda r: push_transport_colour(r, 'group-bare'),
          'push.colour-rejected-error': lambda r: push_colour_rejected(r, 'error'),
          'push.colour-rejected-transport': lambda r: push_colour_rejected(r, 'transport'),
          'push.colour-rejected-both': lambda r: push_colour_rejected(r, 'both'),
