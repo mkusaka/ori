@@ -124,18 +124,30 @@ def check(root, client):
                     assert entry.seen == [prefix+'/peer.git/info/refs?service=git-upload-pack'] and not proxy.seen
                     assert [e[0] for e in backend.events] == ['get', 'post']
                 print(label, 'list direct paired', flush=True)
-        if client == git:
-            return
-        run(client, 'unused-login', secure, 'list', '127.0.0.0/8', True, prompt=True)
-        print('bypassed proxy did not prompt', flush=True)
-        with server(keys, cert=None, redirect=plain.url.replace('127.0.0.1', 'localhost')) as entry:
+        destination = plain.url.replace('127.0.0.1', 'localhost')
+        with server(keys, cert=None, redirect=destination) as entry:
             entry.RequestHandlerClass = Redirect
             start = plain.attempts
-            proxy.seen.clear()
-            p = sp.run([client, '-c', 'http.proxy='+proxy.url, 'ls-remote', entry.url+'/peer.git'], cwd=root,
+            for tool in (git, client):
+                entry.seen.clear()
+                proxy.seen.clear()
+                p = sp.run([tool, '-c', 'http.proxy='+proxy.url, 'ls-remote', entry.url+'/peer.git'], cwd=root,
+                           env=dict(base, no_proxy='127.0.0.0/8'), capture_output=True, timeout=15)
+                assert p.returncode == 128 and not p.stdout
+                assert len(entry.seen) == 1 and plain.attempts == start
+                assert proxy.seen == [('GET', destination+'/peer.git/info/refs?service=git-upload-pack')]
+            print('redirect-denied list proxy paired', flush=True)
+            if client == git:
+                return
+            run(client, 'unused-login', secure, 'list', '127.0.0.0/8', True, prompt=True)
+            print('bypassed proxy did not prompt', flush=True)
+            entry.seen.clear()
+            route = proxy.url.replace('://', '://fixture@')
+            p = sp.run([client, '-c', 'http.proxy='+route, 'ls-remote', entry.url+'/peer.git'], cwd=root,
                        env=dict(base, no_proxy='127.0.0.0/8'), capture_output=True, timeout=15)
             assert p.returncode == 128 and not p.stdout and b'proxy bypass policy' in p.stderr, p.stderr[:150]
             assert len(entry.seen) == 1 and plain.attempts == start and not proxy.seen
+            assert not (home/'prompt').exists()
         print('unavailable proxy route refused before second hop', flush=True)
         pair('retry', secure, 'fetch', '127.0.0.0/8', True)
 

@@ -125,9 +125,12 @@ ranges match literal IPv4 hosts only, not names that resolve to those
 addresses. Use `*` alone to bypass all proxies. If the first connection
 uses an HTTP proxy, a discovery redirect to an excluded host goes direct,
 without proxy credentials. Further redirects can use the same proxy again.
-If the original host bypassed a configured proxy, the worker has no proxy
-settings and refuses a redirect that would require them. SOCKS routes
-cannot switch to direct access. Update `fori-http` alongside `fori`.
+If the original host bypasses a proxy, a redirect can still use a plain
+HTTP proxy configured by `http.proxy` or `remote.<name>.proxy` without
+credentials. A bypassed proxy with a login, a proxy from the environment
+or a SOCKS proxy remains unavailable. Redirects that need an unavailable
+route are refused. SOCKS routes cannot switch to direct access. Update
+`fori-http` alongside `fori`.
 
 For a proxy connection, `GIT_HTTP_PROXY_AUTHMETHOD` overrides
 `remote.<name>.proxyAuthMethod`, which overrides the URL-matched

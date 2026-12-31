@@ -39,6 +39,29 @@ pub(crate) fn validate_proxy(proxy: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn proxy_route(mut proxy: Vec<u8>) -> Result<Vec<u8>> {
+    if proxy.is_empty() {
+        return Ok(proxy);
+    }
+    validate_proxy(&proxy)?;
+    if !proxy.windows(3).any(|w| w == b"://") {
+        proxy = [b"http://".as_slice(), &proxy].concat();
+    }
+    if proxy.len() > 65536 || proxy.iter().any(u8::is_ascii_control) {
+        return Err(Error::invalid("invalid HTTP proxy"));
+    }
+    if fori_net::http_settings::socks_socket(&proxy).map_err(super::transport_error)?.is_none() {
+        let Some(p) = Target::parse(&proxy) else { return Err(Error::unsupported("HTTP proxy scheme")) };
+        if p.secure {
+            return Err(Error::unsupported("HTTP proxy scheme"));
+        }
+        if !p.path.is_empty() || proxy.contains(&b'?') || proxy.contains(&b'#') {
+            return Err(Error::unsupported("HTTP proxy path"));
+        }
+    }
+    Ok(proxy)
+}
+
 // Git interpolates configured paths, not the later GIT_SSL_* overrides.
 fn configured_path(path: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     if !path.starts_with(b"~/") {
@@ -273,34 +296,28 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
     }
     // Git http_init applies the named remote after URL matching. Empty means direct.
     let route = remote_proxy.or(proxy);
+    let method = env::var_os("GIT_HTTP_PROXY_AUTHMETHOD");
     if target.bypass() {
         prefs.bypassed = match route {
             Some(value) => !value.is_empty(),
             None => target.proxy_env().is_some_and(|value| !value.is_empty()),
         };
-    } else {
-        prefs.proxy = route.map(<[u8]>::to_vec).or_else(|| target.proxy_env()).unwrap_or_default();
-        if !prefs.proxy.is_empty() {
-            validate_proxy(&prefs.proxy)?;
-            if !prefs.proxy.windows(3).any(|w| w == b"://") {
-                prefs.proxy = [b"http://".as_slice(), &prefs.proxy].concat();
-            }
-            if prefs.proxy.len() > 65536 || prefs.proxy.iter().any(u8::is_ascii_control) {
-                return Err(Error::invalid("invalid HTTP proxy"));
-            }
-            if fori_net::http_settings::socks_socket(&prefs.proxy).map_err(super::transport_error)?.is_none() {
-                let Some(p) = Target::parse(&prefs.proxy) else { return Err(Error::unsupported("HTTP proxy scheme")) };
-                if p.secure {
-                    return Err(Error::unsupported("HTTP proxy scheme"));
-                }
-                if !p.path.is_empty() || prefs.proxy.contains(&b'?') || prefs.proxy.contains(&b'#') {
-                    return Err(Error::unsupported("HTTP proxy path"));
-                }
-            }
+        // An unused proxy must neither prompt nor break direct access. Keep only a safe fallback.
+        if prefs.follow != 0
+            && let Some(value) = route
+            && value.len() <= 65536
+            && !value.contains(&b'@')
+            && method.as_deref().is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"basic"))
+            && let Ok(proxy) = proxy_route(value.to_vec())
+            && proxy.starts_with(b"http://")
+        {
+            prefs.proxy = proxy;
         }
+    } else {
+        prefs.proxy = proxy_route(route.map(<[u8]>::to_vec).or_else(|| target.proxy_env()).unwrap_or_default())?;
     }
     // Validate only the winning method, before prompting for proxy credentials.
-    let method = env::var_os("GIT_HTTP_PROXY_AUTHMETHOD").filter(|_| !prefs.proxy.is_empty());
+    let method = method.filter(|_| !prefs.proxy.is_empty());
     if method
         .as_deref()
         .map(OsStrExt::as_bytes)

@@ -144,6 +144,7 @@ impl Settings {
             u8::from(self.save_cookies),
             u8::from(self.report_post),
             (u8::from(self.bypassed) << 7)
+                | (u8::from(self.bypassed && !self.proxy.is_empty()) << 6)
                 | match self.proactive {
                     None => 0,
                     Some(true) => 1,
@@ -191,7 +192,10 @@ impl Settings {
         let proxy = read(input)?;
         let proxy_login = read(input)?;
         let bypassed = proactive & 128 != 0;
-        if bypassed && (!proxy.is_empty() || !proxy_login.is_empty()) {
+        let fallback = proactive & 64 != 0;
+        if fallback && (!bypassed || !proxy.starts_with(b"http://") || proxy.contains(&b'@'))
+            || bypassed && (!proxy_login.is_empty() || !fallback && !proxy.is_empty())
+        {
             return Err(invalid("unexpected bypassed proxy settings"));
         }
         let mut headers = Vec::new();
@@ -256,7 +260,7 @@ impl Settings {
             cookie_file,
             save_cookies: save == 1,
             bypassed,
-            proactive: match proactive & 127 {
+            proactive: match proactive & 63 {
                 0 => None,
                 1 => Some(true),
                 2 => Some(false),
@@ -343,6 +347,22 @@ mod tests {
             assert!(parsed.bypassed);
             assert_eq!(parsed.proactive, proactive);
             settings.proxy = b"http://proxy.invalid".to_vec();
+            wire.clear();
+            settings.send(&mut wire)?;
+            let parsed = Settings::receive(&mut wire.as_slice())?;
+            assert!(parsed.bypassed);
+            assert_eq!(parsed.proxy, settings.proxy);
+            assert_eq!(parsed.proactive, proactive);
+            wire[27] &= !64; // The original bypass mode still forbids a proxy field.
+            assert!(Settings::receive(&mut wire.as_slice()).is_err());
+            for route in [b"http://user@proxy.invalid".as_slice(), b"socks4://localhost/socket"] {
+                settings.proxy = route.to_vec();
+                wire.clear();
+                settings.send(&mut wire)?;
+                assert!(Settings::receive(&mut wire.as_slice()).is_err());
+            }
+            settings.proxy = b"http://proxy.invalid".to_vec();
+            settings.proxy_login = b"unexpected".to_vec();
             wire.clear();
             settings.send(&mut wire)?;
             assert!(Settings::receive(&mut wire.as_slice()).is_err());

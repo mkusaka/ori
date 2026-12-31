@@ -183,13 +183,13 @@ impl Rpc {
             )
             .post_buffer(usize::try_from(settings.post_buffer).unwrap_or(usize::MAX))
             .tls(settings.tls)
-            .resolve(&base, settings.resolve)?
-            .configure(&base, &settings.proxy, &settings.headers)?;
+            .resolve(&base, settings.resolve)?;
+        client.bypassed = settings.bypassed;
+        client = client.configure(&base, &settings.proxy, &settings.headers)?;
         client.set_family(settings.family);
         client.retry = settings.retry;
         client.retry_trace = Some(retry_trace);
         client.original_only = settings.original_only;
-        client.bypassed = settings.bypassed;
         let client = if settings.proxy_login.is_empty() {
             client
         } else {

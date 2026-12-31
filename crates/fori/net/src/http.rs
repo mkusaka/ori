@@ -669,12 +669,18 @@ where
         self.origin = Some(base.clone());
         self.socks = super::http_settings::socks_socket(proxy)?;
         if !proxy.is_empty() && self.socks.is_none() {
-            let uri = Uri::try_from(proxy).map_err(|_| invalid("invalid HTTP proxy"))?;
-            validate(&uri)?;
-            if uri.scheme_str() != Some("http") {
-                return Err(unsupported("HTTP proxy scheme"));
+            match Uri::try_from(proxy) {
+                Ok(uri) => {
+                    validate(&uri)?;
+                    if uri.scheme_str() != Some("http") {
+                        return Err(unsupported("HTTP proxy scheme"));
+                    }
+                    self.proxy = Some(uri);
+                }
+                // A malformed fallback is unavailable, not a reason to reject the direct origin.
+                Err(_) if self.bypassed => self.proxy = None,
+                Err(_) => return Err(invalid("invalid HTTP proxy")),
             }
-            self.proxy = Some(uri);
         }
         for line in headers {
             let mut pair = line.splitn(2, |&c| c == b':');
@@ -827,8 +833,11 @@ where
         if !reused {
             // Keep the forward request form and proxy credentials bound to the actual connection.
             let proxy = self.proxy.as_ref().filter(|_| {
-                self.origin.as_ref().is_none_or(|origin| same(origin, url))
-                    || !url.host().is_some_and(super::http_settings::Target::bypass_host)
+                if self.origin.as_ref().is_none_or(|origin| same(origin, url)) {
+                    !self.bypassed
+                } else {
+                    !url.host().is_some_and(super::http_settings::Target::bypass_host)
+                }
             });
             let forward = proxy.is_some() && url.scheme_str() == Some("http");
             *active = Some((url.clone(), self.open(url, proxy).await?, forward));
@@ -1238,9 +1247,9 @@ where
                     if !same(&url, &target) && op.rpc() {
                         return Err(unsupported("cross-origin RPC redirect"));
                     }
-                    // An initially bypassed route has no proxy settings. SOCKS stays fixed.
+                    // Only an available HTTP proxy can switch routes. SOCKS stays fixed.
                     if !same(&url, &target)
-                        && (self.bypassed || self.socks.is_some())
+                        && (self.bypassed && self.proxy.is_none() || self.socks.is_some())
                         && target
                             .host()
                             .is_some_and(|host| super::http_settings::Target::bypass_host(host) != self.bypassed)
