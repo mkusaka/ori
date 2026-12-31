@@ -149,27 +149,38 @@ impl<H: HashKind> Binary<H> {
             // The verified blob matches the worktree image captured before the prompt.
             return Ok(Some(Selection { path, mode: self.mode, tip: None, data, stat }));
         }
+        if !self.full {
+            short_binary_error(path)?;
+            return Ok(None);
+        }
         let mut err = io::stderr().lock();
-        let lines: &[&[u8]] = if self.full {
-            &[
-                b"error: missing binary patch data for '",
-                path,
-                b"'\nerror: binary patch does not apply to '",
-                path,
-                b"'\n",
-            ]
-        } else {
-            &[b"error: cannot apply binary patch to '", path, b"' without full index line\n"]
-        };
-        for part in lines.iter().copied().chain([
-            b"error: ".as_slice(),
+        for part in [
+            b"error: missing binary patch data for '".as_slice(),
             path,
-            b": patch does not apply\nerror: 'git apply' failed\n",
-        ]) {
+            b"'\nerror: binary patch does not apply to '",
+            path,
+            b"'\n",
+        ] {
             err.write_all(part).map_err(output_error)?;
         }
+        binary_failure(&mut err, path)?;
         Ok(None)
     }
+}
+
+pub(crate) fn short_binary_error(path: &[u8]) -> Result<()> {
+    let mut err = io::stderr().lock();
+    for part in [b"error: cannot apply binary patch to '".as_slice(), path, b"' without full index line\n"] {
+        err.write_all(part).map_err(output_error)?;
+    }
+    binary_failure(&mut err, path)
+}
+
+fn binary_failure(err: &mut impl Write, path: &[u8]) -> Result<()> {
+    for part in [b"error: ".as_slice(), path, b": patch does not apply\nerror: 'git apply' failed\n"] {
+        err.write_all(part).map_err(output_error)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check_standalone(args: &[std::ffi::OsString]) -> Result<()> {

@@ -782,6 +782,43 @@ def patch_name_peers(base, trace):
             r.git('fsck --strict')
 
 
+def binary_deletion_peers(base, trace):
+    for table in (False, True):
+        for forward in (False, True):
+            r = Repo(base/str(table)/str(forward), FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            one, two = r.root/'one', r.root/'two'
+            one.write_bytes(b'original\0binary\n')
+            r.git('add one')
+            r.git('commit -qm binary')
+            if forward:
+                r.git('update-index --force-remove one')
+                r.git('commit -qm absent')
+                r.git('add one')
+            else:
+                one.unlink()
+            two.write_bytes(b'unsaved edit\n')
+            before = (r.dot/'index').read_bytes()
+            receipts = []
+
+            def replace():
+                check(one.exists() == forward and (r.dot/'index').read_bytes() == before, forward)
+                peer = r.root/'peer'
+                peer.write_bytes(b'peer\0replacement\n')
+                peer.replace(one)
+                receipts.append(one.stat())
+
+            command = 'restore -ps HEAD^0' if forward else 'checkout -p'
+            r.overlap(f'-c core.abbrev=no {command} -- one two', 'after-create index.lock', 'rev-parse HEAD',
+                      stdin=b'y\ny\n', pause_candidate=True, held=['index.lock'], receipt=replace,
+                      success=(False, True), expected_status=128)
+            check(not r.errors and len(receipts) == 1, r.errors)
+            check(os.path.samestat(receipts[0], one.stat()) and one.read_bytes() == b'peer\0replacement\n', command)
+            check(two.read_bytes() == b'unsaved edit\n' and (r.dot/'index').read_bytes() == before, command)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), command)
+            r.git('fsck --strict')
+            print('binary deletion', table, command, 'PASS peer preserved')
+
+
 def binary_patch_peers(base, trace):
     for command in ('checkout', 'reset', 'restore'):
         reset = command == 'reset'
@@ -1423,6 +1460,7 @@ def main():
         patch_name_peers(root/'patch-names', trace)
         print('Interactive patch labels distinguished escaped names while preserving peer edits')
         binary_patch_peers(root/'binary-patch', trace)
+        binary_deletion_peers(root/'binary-deletion', trace)
         print('Interactive patches left peer replacements of skipped binary files intact')
         corrected_patch_peers(root/'corrected-patch', trace)
         manual_patch_peers(root/'manual-patch', trace)

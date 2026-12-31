@@ -608,6 +608,79 @@ def patch_named_addition(r, command, empty):
         assert r.setup('show', ':' + name) == body
 
 
+def binary_structure(command, direction, case):
+    def scenario(r):
+        staged = direction in ('index', 'index-forward')
+        forward = direction.endswith('forward')
+        addition = case.startswith('add')
+        present = addition != forward
+        name = 'a space\ttab' if case == 'quote' else 'a'
+        data = b'plain bytes\n' if case == 'attr' else b'base\0bytes\n'
+        if case == 'attr':
+            r.write('.gitattributes', b'a -diff\n')
+        sibling = r.write('two', b'original\n')
+        os.utime(sibling, (1577880000,) * 2)
+        if not present:
+            os.utime(r.write(name, data), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'prior')
+        path = r.root/name
+        with ExitStack() as pins:
+            if present:
+                os.utime(r.write(name, data), (1577880010,) * 2)
+                pins.enter_context(path.open('rb'))
+                r.setup('add', *(['-N'] if direction == 'intent' else []), '--', name)
+            else:
+                pins.enter_context(path.open('rb'))
+                path.unlink()
+                if staged:
+                    r.setup('update-index', '--force-remove', name)
+            sibling.write_bytes(b'sibling edit\n')
+            os.utime(sibling, (1577880010,) * 2)
+            pins.enter_context(sibling.open('rb'))
+            if staged:
+                r.setup('add', 'two')
+            before = r.setup('ls-files', '-s', '--', name)
+            original = path.stat() if present else None
+            options = []
+            if case in ('full', 'manual', 'reject', 'add-full'):
+                options += ['-c', 'core.abbrev=no']
+            if case in ('filter', 'add-filter'):
+                options += ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=tee .git/display-input']
+            options += [command, '-Sp' if staged and command == 'restore' else '-p']
+            if forward:
+                options += ['-s', 'prior'] if command == 'restore' else ['prior']
+            if direction == 'work-head':
+                options += ['-s', 'HEAD']
+            if case == 'manual':
+                options.append('--no-auto-advance')
+            answers = {'reject': b'n\ny\n', 'manual': b'y\n>\nn\nq\n'}.get(case, b'y\nn\n')
+            yield step(*options, '--', name, 'two', data=answers)
+            applied = case in ('full', 'manual')
+            on_disk = present != (applied and not staged)
+            assert path.exists() == on_disk
+            if on_disk:
+                assert path.read_bytes() == data
+                if original:
+                    assert os.path.samestat(original, path.stat())
+            if applied and staged:
+                if forward:
+                    assert not r.setup('ls-files', '--', name)
+                else:
+                    assert r.setup('show', ':' + name) == data
+            else:
+                assert r.setup('ls-files', '-s', '--', name) == before
+            selected = addition or case == 'reject'
+            assert sibling.read_bytes() == (b'original\n' if selected and not staged else b'sibling edit\n')
+            assert r.setup('show', ':two') == (b'sibling edit\n' if staged and not selected else b'original\n')
+            assert not (r.root/'.git/index.lock').exists()
+            if case in ('filter', 'add-filter'):
+                display = (r.root/'.git/display-input').read_bytes()
+                assert display.count(b'Binary files ') == 1 and b'/dev/null' in display and b'\0' not in display
+    return scenario
+
+
 def binary_patch(command, case):
     @pin_replaced
     def scenario(r):
@@ -9289,6 +9362,15 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-names-manual': patch_names(cmd, 'manual') for cmd in ('checkout', 'reset')},
          **{f'{cmd}.patch-names-{case}': (lambda r, cmd=cmd, case=case: patch_named_addition(r, cmd, case == 'empty'))
             for cmd in ('checkout', 'restore', 'reset') for case in ('empty', 'addition')},
+         **{f'{cmd}.patch-structure-{direction}-{case}': binary_structure(cmd, direction, case)
+            for cmd, direction in [('checkout', 'work'), ('restore', 'work'), ('restore', 'work-head'),
+                                   ('restore', 'work-forward'), ('reset', 'index'), ('restore', 'index'),
+                                   ('reset', 'index-forward'), ('restore', 'index-forward')]
+            for case in ('short', 'full', 'reject', 'quote', 'attr', 'filter')
+            + (('manual',) if cmd != 'restore' else ())
+            + (('add', 'add-full', 'add-filter') if direction != 'work' else ())},
+         **{f'{cmd}.patch-structure-intent-{case}': binary_structure(cmd, 'intent', case)
+            for cmd in ('checkout', 'restore') for case in ('add', 'add-full', 'add-filter')},
          **{f'{cmd}.patch-binary-{case}': binary_patch(cmd, case)
             for cmd in ('checkout', 'restore', 'reset')
             for case in ('only', 'old', 'new', 'attribute', 'driver', 'macro', 'indexed', 'both')},

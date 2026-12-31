@@ -558,6 +558,7 @@ struct File<H: HashKind> {
     stat: Option<FileStat>,
     recipe: Recipe,
     index: IndexCheck,
+    binary: bool,
     whitespace: Option<Style>,
     before: Vec<u8>,
     after: Vec<u8>,
@@ -607,13 +608,13 @@ fn select<H: HashKind>(
     let (files, _) = collect(ctx, &objects, &snapshot, work.as_ref(), destination, spec, tree)?;
     if expand
         && let Some(rules) = &rules
-        && files.iter().filter_map(Slot::text).any(|file| rules.includes(&file.name))
+        && files.iter().filter_map(Slot::selectable).any(|file| rules.includes(&file.name))
     {
         return Err(Error::unsupported("mixed interactive sparse patch"));
     }
     if expand
         && work.is_some()
-        && (files.len() > 1 || files.iter().filter_map(Slot::text).any(|file| file.stat.is_some()))
+        && (files.len() > 1 || files.iter().filter_map(Slot::selectable).any(|file| file.stat.is_some()))
     {
         return Err(Error::unsupported("multiple or populated excluded worktree patches"));
     }
@@ -630,7 +631,7 @@ fn select<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     let unmerged = files.iter().any(|slot| matches!(slot, Slot::Unmerged(_)));
-    let skipped = !files.iter().any(|slot| slot.text().is_some());
+    let skipped = !files.iter().any(|slot| slot.selectable().is_some());
     if skipped && (!paint.has_filter() || unmerged && work.is_some()) {
         if !unmerged {
             paint.error(ctx.out, &[b"Only binary files changed."])?;
@@ -817,15 +818,15 @@ pub(crate) fn binary_change(
 
 // Skipped records occupy both a navigation position and lines in the display filter.
 enum Slot<H: HashKind> {
-    Text(File<H>),
-    Binary(Vec<u8>, Item<H>, Item<H>),
+    Selectable(File<H>),
+    Binary(Vec<u8>, Option<Item<H>>, Item<H>),
     Unmerged(Vec<u8>),
 }
 
 impl<H: HashKind> Slot<H> {
-    fn text(&self) -> Option<&File<H>> {
+    fn selectable(&self) -> Option<&File<H>> {
         match self {
-            Self::Text(file) => Some(file),
+            Self::Selectable(file) => Some(file),
             _ => None,
         }
     }
@@ -1032,15 +1033,17 @@ fn collect<H: HashKind>(
             let binary = binary_change(ctx, attrs.get(b"diff"), &before, &after)?;
             (binary, style.map(|s| s.resolve(attrs.get(b"whitespace"))).transpose()?)
         };
-        if binary
-            && destination != Destination::Stash
-            && let (Some(a), Some(b)) = (old, new)
-        {
-            let (from, to) = if destination.forward() { (b, a) } else { (a, b) };
-            files.push(Slot::Binary(name.to_vec(), from, to));
-            continue;
-        }
-        if binary || before == after && (!structural || destination == Destination::Stash) {
+        if binary && destination != Destination::Stash {
+            // Only a deletion in the displayed direction has a selectable binary hunk.
+            let (from, to) = if destination.forward() { (new, old) } else { (old, new) };
+            if let Some(to) = to {
+                files.push(Slot::Binary(name.to_vec(), from, to));
+                continue;
+            }
+            if matches!(destination, Destination::Both | Destination::ApplyBoth) || recipe != (None, None) {
+                return Err(Error::unsupported("combined or converted interactive binary deletion"));
+            }
+        } else if binary || before == after && (!structural || destination == Destination::Stash) {
             return Err(Error::unsupported("interactive binary or empty change"));
         }
         let index = if !matches!(destination, Destination::Both | Destination::ApplyBoth) {
@@ -1061,7 +1064,18 @@ fn collect<H: HashKind>(
             std::mem::swap(&mut old, &mut new);
             std::mem::swap(&mut before, &mut after);
         }
-        files.push(Slot::Text(File { name: name.to_vec(), old, new, stat, recipe, index, whitespace, before, after }));
+        files.push(Slot::Selectable(File {
+            name: name.to_vec(),
+            old,
+            new,
+            stat,
+            recipe,
+            index,
+            binary,
+            whitespace,
+            before,
+            after,
+        }));
     }
     Ok((files, updates))
 }
@@ -1324,44 +1338,72 @@ fn interact<H: HashKind>(
         }
         Ok(())
     };
-    let file_header = |path: &[u8], before: Option<Item<H>>, after: Option<Item<H>>| -> Result<_> {
-        let old = before.map_or_else(Id::<H>::null, |v| v.id);
-        let new = after.map_or_else(Id::<H>::null, |v| v.id);
-        let (from, to) = if destination.forward() { (b"b/", b"a/") } else { (b"a/", b"b/") };
-        let from = patch_name(from, path, high);
-        let to = patch_name(to, path, high);
-        let mut header = [b"diff --git ".as_slice(), &from, b" ", &to, b"\n"].concat();
-        if let (None, Some(item)) = (before, after) {
-            writeln!(header, "new file mode {:o}", item.mode).map_err(output_error)?;
-        }
-        if let (Some(item), None) = (before, after) {
-            writeln!(header, "deleted file mode {:o}", item.mode).map_err(output_error)?;
-        }
-        header.extend_from_slice(b"index ");
-        header.extend_from_slice(revision::abbreviated(objects, old, &old.hex(), minimum)?);
-        header.extend_from_slice(b"..");
-        header.extend_from_slice(revision::abbreviated(objects, new, &new.hex(), minimum)?);
-        if let (Some(item), Some(_)) = (before, after) {
-            write!(header, " {:o}", item.mode).map_err(output_error)?;
-        }
-        header.push(b'\n');
-        Ok((header, from, to))
-    };
+    enum Body {
+        Text,
+        Empty,
+        Binary { full: bool },
+    }
+    let file_header =
+        |path: &[u8], before: Option<Item<H>>, after: Option<Item<H>>, binary: bool, empty: bool| -> Result<_> {
+            let old = before.map_or_else(Id::<H>::null, |v| v.id);
+            let new = after.map_or_else(Id::<H>::null, |v| v.id);
+            let (from, to) = if destination.forward() { (b"b/", b"a/") } else { (b"a/", b"b/") };
+            let from = patch_name(from, path, high);
+            let to = patch_name(to, path, high);
+            let mut header = [b"diff --git ".as_slice(), &from, b" ", &to, b"\n"].concat();
+            if let (None, Some(item)) = (before, after) {
+                writeln!(header, "new file mode {:o}", item.mode).map_err(output_error)?;
+            }
+            if let (Some(item), None) = (before, after) {
+                writeln!(header, "deleted file mode {:o}", item.mode).map_err(output_error)?;
+            }
+            header.extend_from_slice(b"index ");
+            let (old_hex, new_hex) = (old.hex(), new.hex());
+            let left = revision::abbreviated(objects, old, &old_hex, minimum)?;
+            let right = revision::abbreviated(objects, new, &new_hex, minimum)?;
+            header.extend_from_slice(left);
+            header.extend_from_slice(b"..");
+            header.extend_from_slice(right);
+            if let (Some(item), Some(_)) = (before, after) {
+                write!(header, " {:o}", item.mode).map_err(output_error)?;
+            }
+            header.push(b'\n');
+            let from = before.map(|_| from.as_slice());
+            let to = after.map(|_| to.as_slice());
+            if binary {
+                for part in [
+                    b"Binary files ".as_slice(),
+                    from.unwrap_or(b"/dev/null"),
+                    b" and ",
+                    to.unwrap_or(b"/dev/null"),
+                    b" differ\n",
+                ] {
+                    header.extend_from_slice(part);
+                }
+            } else if !empty {
+                patch_labels(&mut header, from, to);
+            }
+            Ok((header, left == old_hex.as_bytes() && right == new_hex.as_bytes()))
+        };
     let mut prepare = |ctx: &Context<'_>, file: &File<H>, paint: &mut Paint| -> Result<_> {
         paint.set_style(file.whitespace.unwrap_or_default());
         let mut patch = Vec::new();
-        workspace.unified(&file.before, &file.after, unified, &mut patch)?;
-        let (mut header, from, to) = file_header(&file.name, file.old, file.new)?;
         let empty = file.before.is_empty() && file.after.is_empty();
-        if !empty {
-            patch_labels(&mut header, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
-        }
+        let (mut header, full) = file_header(&file.name, file.old, file.new, file.binary, empty)?;
+        let body = if file.binary {
+            Body::Binary { full }
+        } else if empty {
+            Body::Empty
+        } else {
+            workspace.unified(&file.before, &file.after, unified, &mut patch)?;
+            Body::Text
+        };
         let mut pieces =
             Pieces::new(&patch, None, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
         if !paint.has_filter() {
             pieces.decorate(ctx, paint, &mut header)?;
         }
-        Ok((header, pieces, empty))
+        Ok((header, pieces, body))
     };
     // Manual navigation can revisit any file. Assemble the saved and reversed
     // patches only after the final visit, from the same observed file images.
@@ -1370,20 +1412,17 @@ fn interact<H: HashKind>(
         let mut rendered = Vec::new();
         for file in &files {
             let slot = match file {
-                Slot::Text(file) => {
-                    let (header, mut pieces, empty) = prepare(ctx, file, &mut paint)?;
+                Slot::Selectable(file) => {
+                    let (header, mut pieces, body) = prepare(ctx, file, &mut paint)?;
                     if paint.has_filter() {
                         pieces.render(&paint, &header, &mut rendered);
                     }
-                    Some((header, pieces, empty))
+                    Some((header, pieces, body))
                 }
                 Slot::Binary(name, old, new) => {
                     if paint.has_filter() {
-                        let (header, from, to) = file_header(name, Some(*old), Some(*new))?;
+                        let (header, _) = file_header(name, *old, Some(*new), true, false)?;
                         rendered.extend_from_slice(&paint.render(&header));
-                        for part in [b"Binary files ".as_slice(), &from, b" and ", &to, b" differ\n"] {
-                            rendered.extend_from_slice(part);
-                        }
                     }
                     None
                 }
@@ -1430,7 +1469,10 @@ fn interact<H: HashKind>(
                     pieces.accept_display(header, &mut lines)?;
                 } else {
                     // Binary modifications have a diff header, index line and notice.
-                    let count = if matches!(file, Slot::Binary(..)) { 3 } else { 1 };
+                    let count = match file {
+                        Slot::Binary(_, old, _) => 3 + usize::from(old.is_none()),
+                        _ => 1,
+                    };
                     lines.nth(count - 1).ok_or_else(|| Error::invalid("missing filtered patch lines"))?;
                 }
             }
@@ -1445,7 +1487,7 @@ fn interact<H: HashKind>(
     if manual {
         let mut pos = 0;
         while let Some(slot) = files.get(pos) {
-            let Some(file) = slot.text() else {
+            let Some(file) = slot.selectable() else {
                 pos += 1;
                 continue;
             };
@@ -1463,9 +1505,9 @@ fn interact<H: HashKind>(
     }
     let mut pending = pending.into_iter().flatten();
     for slot in files {
-        let Slot::Text(file) = slot else { continue };
+        let Slot::Selectable(file) = slot else { continue };
         let path = &file.name;
-        let (header, mut pieces, empty) = match pending.next() {
+        let (header, mut pieces, body) = match pending.next() {
             Some(prepared) => prepared,
             None => prepare(ctx, &file, &mut paint)?,
         };
@@ -1484,7 +1526,30 @@ fn interact<H: HashKind>(
             pieces.assemble_reverse()?
         };
         // Empty additions and deletions change existence without changing any bytes.
-        if !hunks.is_empty() || empty && pieces.any_selected() {
+        if let Body::Binary { full } = body
+            && pieces.any_selected()
+        {
+            if full {
+                let item = file.old.ok_or_else(|| Error::invalid("missing binary preimage"))?;
+                if hash_object::<H>(ObjectKind::Blob, &file.before)? != item.id {
+                    return Err(Error::invalid("binary patch object changed"));
+                }
+                choices.push(Replacement {
+                    name: file.name,
+                    before: file.stat.map(|stat| (stat, item)),
+                    recipe: file.recipe,
+                    mode: if forward { 0 } else { item.mode },
+                    data: if forward { Vec::new() } else { file.before },
+                    saved: None,
+                    work_only: false,
+                    allow_same: false,
+                    index_data: None,
+                });
+            } else {
+                crate::add::patch::short_binary_error(path)?;
+            }
+            finish_attempt(ctx)?;
+        } else if !hunks.is_empty() || matches!(body, Body::Empty) && pieces.any_selected() {
             if matches!(destination, Destination::ApplyBoth | Destination::Both)
                 && file.stat.is_none()
                 && file.old.is_some()
