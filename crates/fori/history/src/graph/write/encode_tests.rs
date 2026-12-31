@@ -86,6 +86,28 @@ fn all_commit_chunks_share_one_sorted_pass() -> Test {
 }
 
 #[test]
+fn edge_pointers_count_words_and_only_the_last_parent_is_tagged() -> Test {
+    let image = plan::<Sha256>().encode(false, None)?;
+    let graph = Graph::<Sha256>::parse(image.bytes).ok_or("graph")?;
+    let layer = graph.layers.first().ok_or("layer")?;
+    let data = layer.chunk(&layer.chunks.data).ok_or("CDAT")?;
+    let extra = layer.chunk(&layer.chunks.extra).ok_or("EDGE")?;
+    let read = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().expect("word"));
+    for (rank, first, second) in
+        [(0, super::NONE, super::NONE), (1, 0, super::NONE), (2, 1, 0), (64, 63, HIGH), (128, 127, HIGH | 2)]
+    {
+        let offset = rank * (Sha256::LEN + 16) + Sha256::LEN;
+        assert_eq!(read(&data[offset..offset + 4]), first);
+        assert_eq!(read(&data[offset + 4..offset + 8]), second);
+    }
+    let mut expected = vec![62, HIGH | 61];
+    expected.extend((112..=126).rev());
+    expected.push(HIGH | 111);
+    assert_eq!(extra.chunks(4).map(read).collect::<Vec<_>>(), expected);
+    Ok(())
+}
+
+#[test]
 fn equal_dates_own_distinct_overflow_words_in_output_order() -> Test {
     let mut plan = plan::<Sha256>();
     let stamp = (1u64 << 34) + 17;

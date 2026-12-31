@@ -196,3 +196,41 @@ pub(super) fn translate(start: usize, pos: u32, lookup: impl FnOnce(usize) -> Op
         None => Some(pos),
     }
 }
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ({
+        let n = if count > 2 { count - 1 } else { 0int };
+        &&& ret is Some <==> total + n <= usize::MAX
+        &&& ret is Some ==> ret->Some_0 == total + n
+    }),
+))]
+#[inline]
+pub(super) fn extend(total: usize, count: usize) -> Option<usize> {
+    if count > 2 { total.checked_add(count - 1) } else { Some(total) }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires pos < 0x8000_0000,
+    ensures ret == 0x8000_0000 + pos,
+))]
+#[inline]
+pub(super) fn tagged(pos: u32) -> u32 {
+    #[cfg(verus_only)]
+    proof! {
+        assert((pos | 0x8000_0000u32) == add(pos, 0x8000_0000u32)) by (bit_vector)
+            requires pos < 0x8000_0000u32;
+    }
+    pos | HIGH
+}
+
+// The pointer counts preceding words, not bytes or parent lists.
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires total < 0x8000_0000,
+    ensures ret is Some <==> remaining / 4 <= total,
+        ret is Some ==> ret->Some_0 == 0x8000_0000 + total - remaining / 4,
+))]
+#[inline]
+pub(super) fn pointer(total: usize, remaining: usize) -> Option<u32> {
+    let index = total.checked_sub(remaining / 4)?;
+    Some(tagged(index as u32))
+}

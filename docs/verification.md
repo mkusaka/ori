@@ -3989,6 +3989,30 @@ uses a position vector in place of the field in each production row.
 Controls admit the reserved word, omit the base from a sorted rank and
 redirect base parents to position zero.
 
+### F190–F192 — commit-graph parent word round trip (F148 root)
+
+`graph_ordinals::round_trip` takes F189's translated parents through one
+row of CDAT and EDGE, using production `history/src/graph/parents.rs`:
+
+* F190: `extend` adds no words for up to two parents, otherwise exactly
+  the parent count minus one, with checked addition. `pointer` derives
+  the tagged word index from the total and the remaining **byte** count
+  before the list. `tagged` sets the high bit without losing the position.
+* F191: the adapter encodes absent and direct fields or the first parent
+  and a pointer. Its big-endian witness puts the high bit on only the last
+  extra parent. Production `header`, `list` and `position` accept the
+  fields, stop before any supplied suffix and recover every position.
+* F192: `advance` ends at exactly the writer's next word. The returned
+  vector has the original length and each endpoint still identifies the
+  same discovery row or earlier-layer position in the same order.
+
+This assumes the F189 permutation and valid input positions, a complete
+readable list, fewer than 2^31 total EDGE words and a representable byte
+length. It checks an arbitrary row at an arbitrary prefix length, not
+whole-layer sizing, self-parent rejection, paged reads, native byte
+conversion or the enclosing writer. Controls charge two-parent rows,
+use an eight-byte stride and omit the high bit.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

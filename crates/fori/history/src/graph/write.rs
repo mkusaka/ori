@@ -647,9 +647,7 @@ impl<H: HashKind> Plan<'_, H> {
             let byte = *row.id.as_bytes().first().ok_or_else(invalid)?;
             let bucket = fan.get_mut(usize::from(byte)).ok_or_else(invalid)?;
             *bucket += 1;
-            if row.parents.len() > 2 {
-                extra = extra.checked_add(row.parents.len() - 1).ok_or_else(too_large)?;
-            }
+            extra = parents::extend(extra, row.parents.len()).ok_or_else(too_large)?;
             if corrected && dates::indirect(row.offset()?) {
                 overflow += 1;
             }
@@ -719,13 +717,13 @@ impl<H: HashKind> Plan<'_, H> {
                 [] | [_] => NONE,
                 [_, p] => self.position(*p)?,
                 [_, rest @ ..] => {
-                    let index = extra.checked_sub(edges.len() / 4).ok_or_else(invalid)?;
+                    let pointer = parents::pointer(extra, edges.len()).ok_or_else(invalid)?;
                     let (last, rest) = rest.split_last().ok_or_else(invalid)?;
                     for &p in rest {
                         emit(&mut edges, &self.position(p)?.to_be_bytes())?;
                     }
-                    emit(&mut edges, &(self.position(*last)? | HIGH).to_be_bytes())?;
-                    index as u32 | HIGH
+                    emit(&mut edges, &parents::tagged(self.position(*last)?).to_be_bytes())?;
+                    pointer
                 }
             };
             emit(&mut data, &second.to_be_bytes())?;

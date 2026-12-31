@@ -2205,6 +2205,9 @@ PROOFS = [
         ("slot", GRAPH_PARENTS, "if pos < NONE as usize", "if pos <= NONE as usize", "postcondition not satisfied"),
         ("sorted", GRAPH_PARENTS, "(start + rank) as u32", "rank as u32", "postcondition not satisfied"),
         ("translate", GRAPH_PARENTS, "None => Some(pos),", "None => Some(0),", "postcondition not satisfied"),
+        ("extend", GRAPH_PARENTS, "if count > 2 { total.checked_add(count - 1)", "if count >= 2 { total.checked_add(count - 1)", "postcondition not satisfied"),
+        ("pointer", GRAPH_PARENTS, "total.checked_sub(remaining / 4)?", "total.checked_sub(remaining / 8)?", "postcondition not satisfied"),
+        ("tagged", GRAPH_PARENTS, "    pos | HIGH\n", "    pos\n", "postcondition not satisfied"),
     ]),
     ("F157", "verus", "compat/verify/fori_graph_search.rs", set(), [
         ("bucket", GRAPH_SEARCH, "read(i - 1)? as usize", "read(i)? as usize", "postcondition not satisfied"),
