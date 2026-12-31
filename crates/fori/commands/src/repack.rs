@@ -113,6 +113,14 @@ struct Options {
 }
 
 impl Options {
+    fn configure_bitmap(&mut self, requested: bool, automatic: bool, pack_kept: Option<bool>) {
+        // Bare repositories default to a bitmap only for a full per-pack write.
+        let full = !matches!(self.selection, Selection::Incremental | Selection::Geometric(_));
+        self.bitmap = requested && (!automatic || (full && !self.midx));
+        self.pack_kept = self.selection != Selection::Incremental
+            && pack_kept.unwrap_or(self.bitmap && !automatic && full && !self.midx);
+    }
+
     fn configure_limits(&mut self, ctx: &Context<'_>) -> Result<()> {
         if let Some(value) = ctx.repo.config.raw("pack.packsizelimit") {
             let configured = pack_size(value).ok_or_else(|| Error::invalid("invalid pack.packSizeLimit"))?;
@@ -480,26 +488,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if !keep_names.is_empty() {
         opts.bases = BasePacks::Named(keep_names);
     }
-    // Incremental packing excludes every already packed object, including kept copies.
-    opts.pack_kept = pack_kept.unwrap_or(false) && opts.selection != Selection::Incremental;
     if incremental {
+        opts.pack_kept = pack_kept.unwrap_or(false) && opts.selection != Selection::Incremental;
         opts.midx = false;
         return match ctx.repo.layout.format {
             Format::Sha1 => append_midx::<Sha1>(ctx, opts, bitmap),
             Format::Sha256 => append_midx::<Sha256>(ctx, opts, bitmap),
         };
     }
-    let automatic = !explicit_bitmap && config.write.is_none();
-    if bitmap && !opts.midx {
-        if matches!(opts.selection, Selection::Incremental | Selection::Geometric(_)) {
-            if automatic {
-                bitmap = false;
-            }
-        } else if pack_kept.is_none() && !automatic {
-            opts.pack_kept = true;
-        }
-    }
-    opts.bitmap = bitmap;
+    opts.configure_bitmap(bitmap, !explicit_bitmap && config.write.is_none(), pack_kept);
     match ctx.repo.layout.format {
         Format::Sha1 => prepare::<Sha1>(ctx, opts)?.run(ctx, None),
         Format::Sha256 => prepare::<Sha256>(ctx, opts)?.run(ctx, None),
@@ -673,9 +670,7 @@ pub(super) fn gc<H: HashKind>(
         } else {
             Selection::Loosen
         };
-        opts.bitmap = config.enabled(ctx);
-        // Automatic bare-repository bitmaps do not imply copying kept members.
-        opts.pack_kept = config.pack_kept.unwrap_or(config.write == Some(true));
+        opts.configure_bitmap(config.enabled(ctx), config.write.is_none(), config.pack_kept);
     }
     if opts.filter.is_some() && opts.bitmap {
         return Err(Error::unsupported("filtered gc repack with bitmaps"));
@@ -691,6 +686,9 @@ pub(super) fn gc<H: HashKind>(
     }
     prepare_collection(ctx, opts)
 }
+
+pub(super) const GEOMETRIC_BITMAP_CONFLICT: &str = "Incremental repacks are incompatible with bitmap indexes.  Use\n\
+    --no-write-bitmap-index or disable the pack.writeBitmaps configuration.";
 
 pub(super) fn geometric_task<H: HashKind>(
     ctx: &Context<'_>,
@@ -713,7 +711,7 @@ pub(super) fn geometric_task<H: HashKind>(
     opts.selection = if !full {
         Selection::Geometric(factor)
     } else {
-        opts.expiry = prune::expiry(cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago"))?;
+        opts.expiry = prune::cutoff(cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago"))?;
         if opts.expiry != 0 {
             prune::check_layout(ctx, false)?;
         }
@@ -726,16 +724,23 @@ pub(super) fn geometric_task<H: HashKind>(
         }
     };
     let config = BitmapConfig::read(ctx)?;
-    if config.enabled(ctx) || cfg.get("gc.maxcruftsize").is_some() {
-        return Err(Error::unsupported("geometric maintenance pack layout"));
+    if let Some(value) = cfg.raw("gc.maxcruftsize") {
+        let size = pack_size(value).ok_or_else(|| Error::invalid("invalid gc.maxCruftSize"))?;
+        if opts.selection == Selection::Cruft {
+            opts.cruft_limit = pack_limit(size);
+        }
     }
     // The maintenance threshold ignores kept packs; the selected repack reads the policy.
-    opts.pack_kept = config.pack_kept.unwrap_or(false);
+    opts.configure_bitmap(config.enabled(ctx), config.write.is_none(), config.pack_kept);
     prepare_collection(ctx, opts).map(Some)
 }
 
 fn prepare_collection<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared<H>> {
     opts.configure_limits(ctx)?;
+    // A partial per-pack bitmap is invalid even if alternates would later disable it.
+    if opts.bitmap && !opts.midx && matches!(opts.selection, Selection::Geometric(_)) {
+        return Err(Error::invalid(GEOMETRIC_BITMAP_CONFLICT));
+    }
     let mut prepared = prepare(ctx, opts)?;
     let plan = &mut prepared.plan;
     let opts = &prepared.options;
@@ -836,11 +841,8 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     }
     if opts.bitmap
         && !opts.rollup
-        && (if matches!(opts.selection, Selection::Incremental | Selection::Geometric(_)) {
-            !opts.midx
-        } else {
-            opts.midx && opts.selection == Selection::Cruft
-        })
+        && !opts.midx
+        && matches!(opts.selection, Selection::Incremental | Selection::Geometric(_))
     {
         return Err(Error::unsupported("bitmap layout"));
     }
@@ -945,7 +947,10 @@ fn partial_bitmap<H: HashKind>(
 ) -> Result<(Vec<Id<H>>, bool)> {
     // Caller-named packs may supply bitmap edges, never retirement authority.
     let mut packs = prune_packed::midx_catalogs::<H>(&ctx.repo.layout.objects_dir.join("pack"))?;
-    packs.retain(|p| !retiring.iter().any(|old| old.pack.path == p.path));
+    if !retiring.is_empty() {
+        let removed = retiring.iter().map(|old| old.pack.path.as_path()).collect::<HashSet<_>>();
+        packs.retain(|p| !removed.contains(p.path.as_path()));
+    }
     for pack in &mut packs {
         if Stamp::get(&pack.path.with_extension("promisor"))?.is_some() {
             return Err(Error::unsupported("partial MIDX bitmap sidecars"));
@@ -1274,7 +1279,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             prior.pack.verify_source()?;
         }
     }
-    let partial = opts.bitmap && opts.midx && (!retire || !skip.is_empty());
+    let partial = opts.bitmap && opts.midx && (!retire || !skip.is_empty() || cruft.is_some());
     // The bitmap builder has its own OID lookup and edge storage. Release
     // the marking sets before allocating either of them.
     drop(seen);
@@ -1298,11 +1303,20 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             if store.dirs().nth(1).is_some() {
                 return Err(Error::unsupported("partial MIDX bitmap exclusions"));
             }
+            // The MIDX covers both groups, but the ordinary installer must
+            // never receive the age-bearing rows as part of its selection.
+            let mut combined;
+            let members = if let Some(cruft) = &cruft {
+                combined = [ids.as_slice(), cruft.ids.as_slice()].concat();
+                &mut combined
+            } else {
+                &mut ids
+            };
             midx_ids = Some(partial_bitmap(
                 ctx,
                 store,
                 writer,
-                &mut ids,
+                members,
                 false,
                 &old,
                 replace_pack_bitmaps.then_some(&mut stale_bitmaps),

@@ -3536,6 +3536,109 @@ def check_collect_kept(repo, tool, case):
     git('fsck', '--full', '--strict')
 
 
+def check_geometry_members(directory, expected):
+    # A readable tip bitmap alone does not prove the MIDX indexes the cruft group.
+    raw = (directory / 'multi-pack-index').read_bytes()
+    chunks = {raw[i:i+4]: int.from_bytes(raw[i+4:i+12], 'big') for i in range(12, 12 + 12*raw[6], 12)}
+    names = raw[chunks[b'PNAM']:].split(b'\0')[:int.from_bytes(raw[8:12], 'big')]
+    assert sorted(names) == sorted(p.name.encode() for p in directory.glob('*.idx'))
+    end = chunks[b'OIDF'] + 1024
+    count = int.from_bytes(raw[end-4:end], 'big')
+    width = len(next(iter(expected))) // 2
+    start = chunks[b'OIDL']
+    ids = [raw[i:i+width].hex().encode() for i in range(start, start + count*width, width)]
+    assert ids == sorted(expected), (ids, expected)
+
+
+def check_geometric_bitmap(repo, tool, case):
+    layout, mode = case.removeprefix('geometry-write-').split('-')
+    git = repo.setup
+    seed(repo)
+    directory = repo.root / '.git/objects/pack'
+    partial = layout in ('partial', 'barepartial')
+    bare = layout.startswith('bare')
+    direct = layout in ('direct', 'baredirect', 'bareall')
+    kept = layout in ('kept', 'mixed')
+    midx = mode not in ('pack', 'defaultpack', 'skip')
+    held = {}
+    if partial or kept:
+        git('repack', '-adn')
+        donor, = directory.glob('*.idx')
+        if kept:
+            donor.with_suffix('.keep').write_bytes(b'peer')
+            held = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+        git('commit', '--allow-empty', '-qm', 'tip')
+    tip = git('rev-parse', 'HEAD').strip()
+    live = objects(repo)
+    ages = []
+    if layout in ('mixed', 'cruft', 'direct', 'baredirect', 'rewrite'):
+        stale = git('hash-object', '-w', '--stdin', data=b'old').strip().decode()
+        path = directory.parent / stale[:2] / stale[2:]
+        os.utime(path, (1700000000, 1700000000))
+        ages = [[(stale, 1700000000)]]
+        if layout == 'rewrite':
+            # Equal-sized live donors trigger a full collection. One old
+            # cruft entry expires and must not appear in the new MIDX.
+            expired = git('hash-object', '-w', '--stdin', data=b'expired').strip().decode()
+            os.utime(directory.parent / expired[:2] / expired[2:], (1300000000, 1300000000))
+            git('repack', '--cruft', '-dn')
+            assert cruft_members(repo) == [sorted([(expired, 1300000000), (stale, 1700000000)])]
+            repo.write('a', b'second\n')
+            git('commit', '-qam', 'new')
+            git('repack', '-dn')
+            tip = git('rev-parse', 'HEAD').strip()
+            live = set(git('rev-list', '--objects', '--all', '--no-object-names').splitlines())
+    git('config', 'gc.pruneExpire', '2015-01-01T00:00:00Z')
+    git('config', 'core.multiPackIndex', str(midx).lower())
+    if mode in ('copy', 'skip'):
+        git('config', 'repack.packKeptObjects', str(mode == 'copy').lower())
+    if mode == 'limit':
+        git('config', 'gc.maxCruftSize', '1m')
+    if mode == 'classic':
+        git('config', 'gc.cruftPacks', 'false')
+    if mode not in ('auto', 'defaultpack', 'limit', 'flag'):
+        git('config', 'pack.writeBitmaps', 'true')
+    if mode == 'off':
+        git('config', 'repack.writeBitmaps', 'false')
+    base = []
+    if bare:
+        git('config', 'core.bare', 'true')
+        base = ['-C', '.git']
+    args = ['maintenance', 'run', '--task=geometric-repack']
+    if direct:
+        args = ['repack', '-dn', '-a' if layout == 'bareall' else '--cruft', '--write-midx']
+        if mode == 'flag':
+            args.append('--write-bitmap-index')
+    expected = mode not in ('auto', 'off', 'limit', 'defaultpack', 'skip') or (
+        mode == 'defaultpack' and bare and not partial)
+    for _ in range(2 if mode == 'repeat' else 1):
+        code, out, err = repo.call(tool, [*base, *args])
+        assert (code, out) == (0, b''), (case, code, out, err)
+        assert all((p.stat().st_ino, p.read_bytes()) == image for p, image in held.items()), case
+        assert git(*base, 'rev-parse', 'HEAD').strip() == tip
+        assert (directory / 'multi-pack-index').is_file() == midx
+        assert len(list(directory.glob('multi-pack-index-*.bitmap'))) == int(expected and midx), case
+        assert len(list(directory.glob('pack-*.bitmap'))) == int(expected and not midx), case
+        if midx:
+            git(*base, 'multi-pack-index', 'verify')
+            check_geometry_members(directory, live | {oid.encode() for group in ages for oid, _ in group})
+        if expected:
+            git(*base, 'rev-list', '--test-bitmap', 'HEAD')
+        assert cruft_members(repo) == ages, case
+        indexes = set(directory.glob('*.idx'))
+        assert {idx.with_suffix('.pack') for idx in indexes} == set(directory.glob('*.pack'))
+        assert set(directory.glob('*.keep')) == {p for p in held if p.suffix == '.keep'}
+        ordinary = []
+        for idx in indexes:
+            git(*base, 'verify-pack', str(idx))
+            if idx.with_suffix('.mtimes').exists() or idx in held:
+                continue
+            ordinary.extend(row.split()[1] for row in git(*base, 'show-index', data=idx.read_bytes()).splitlines())
+        copied = mode in ('copy', 'pack')
+        assert sorted(ordinary) == sorted(live if not kept or copied else {tip}), (case, ordinary)
+        git(*base, 'fsck', '--full', '--strict')
+
+
 def check_kept_maintenance(repo, tool, case):
     layout, option = case.removeprefix('maintain-kept-').split('-')
     seed(repo)
@@ -9805,7 +9908,22 @@ def check_cruft_limit(repo, tool, case):
         os.utime(root / oid[:2] / oid[2:], (ages[oid], ages[oid]))
     args = ['repack', '--cruft', '-dn']
     primary = secondary = unit
-    if mode.startswith('gc-'):
+    if mode.startswith('geometry-'):
+        git('config', 'gc.pruneExpire', '2010-01-01T00:00:00Z')
+        git('config', 'pack.writeBitmaps', 'true')
+        if mode != 'geometry-only':
+            git('config', 'pack.packSizeLimit', '2m' if mode == 'geometry-smaller' else '1m')
+        if mode in ('geometry-smaller', 'geometry-only'):
+            primary = 2 * unit
+            git('config', 'gc.maxCruftSize', '1m')
+        elif mode == 'geometry-larger':
+            secondary = 2 * unit
+            git('config', 'gc.maxCruftSize', '2m')
+        if mode == 'geometry-direct':
+            args.append('--write-midx')
+        else:
+            args = ['maintenance', 'run', '--task=geometric-repack']
+    elif mode.startswith('gc-'):
         args = ['gc', '--no-detach']
         git('config', 'gc.pruneExpire', '2010-01-01T00:00:00Z')
         git('config', 'pack.packSizeLimit', '2m' if mode == 'gc-smaller' else '1m')
@@ -9884,8 +10002,13 @@ def check_cruft_limit(repo, tool, case):
         assert (len(ordinary) > 1) == (primary == unit and mode != 'only')
         assert objects(repo) == live | {oid.encode() for oid in ages}
         assert not any(p.name.startswith(('.', 'tmp')) or p.suffix in ('.keep', '.lock') for p in packs.iterdir())
-        if mode == 'midx':
+        if mode == 'midx' or mode.startswith('geometry-'):
             git('multi-pack-index', 'verify')
+        if mode.startswith('geometry-'):
+            assert len(list(packs.glob('multi-pack-index-*.bitmap'))) == 1
+            check_geometry_members(packs, live | {oid.encode() for oid in ages})
+            git('rev-list', '--test-bitmap', 'HEAD')
+            git('fsck', '--full', '--strict')
 
 
 def check_cruft_split(repo, tool):
@@ -11050,6 +11173,19 @@ def main():
                   'tree-checkout',
                   'cruft-input',
                   'partial-bitmap',
+                  *(f'geometry-write-{layout}-{mode}' for layout, modes in (
+                      ('full', ('on', 'pack', 'classic', 'repeat')),
+                      ('partial', ('on', 'limit', 'repeat')),
+                      ('kept', ('on', 'copy', 'pack', 'skip')),
+                      ('mixed', ('on', 'copy')),
+                      ('bare', ('auto', 'on', 'defaultpack', 'pack', 'off')),
+                      ('barepartial', ('auto', 'on', 'defaultpack')),
+                      ('cruft', ('on', 'pack', 'limit')),
+                      ('rewrite', ('on', 'limit')),
+                      ('direct', ('on', 'flag', 'repeat')),
+                      ('baredirect', ('auto', 'flag')),
+                      ('bareall', ('auto', 'flag'))) for mode in modes),
+                  *(f'cruft-limit-geometry-{mode}' for mode in ('both', 'smaller', 'larger', 'direct', 'only')),
                   *(f'maintain-kept-{layout}-{option}' for layout in ('full', 'partial') for option in ('on', 'off', 'key')),
                   'collect-kept-keep-young',
                   *(f'collect-kept-{op}-{policy}' for op in ('gc', 'classic', 'largest', 'maintenance', 'cruft', 'keep')
@@ -11590,6 +11726,8 @@ def main():
                 check_fsck_type(repo, args.fori.resolve())
             elif case.startswith('collect-kept-'):
                 check_collect_kept(repo, args.fori.resolve(), case)
+            elif case.startswith('geometry-write-'):
+                check_geometric_bitmap(repo, args.fori.resolve(), case)
             elif case.startswith('maintain-kept-'):
                 check_kept_maintenance(repo, args.fori.resolve(), case)
             elif case.startswith('kept-config-'):
