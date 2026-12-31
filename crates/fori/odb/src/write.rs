@@ -231,6 +231,23 @@ impl<H: HashKind> Transaction<'_, H> {
     /// Input order is significant. An unchanged index blob needs only the comparison hash.
     pub fn write_blobs(&mut self, blobs: &[(&[u8], Option<Id<H>>)]) -> Result<Vec<Id<H>>> {
         let bytes = blobs.iter().fold(0usize, |n, (data, _)| n.saturating_add(data.len()));
+        if bytes > 256 << 10 {
+            return self.write_parallel(blobs, bytes);
+        }
+        // Hashing this little costs less than starting workers. Leave them the blobs to store.
+        let mut ids = Vec::with_capacity(blobs.len());
+        let mut missing = Vec::new();
+        for &(data, old) in blobs {
+            let id = hash_object(ObjectKind::Blob, data)?;
+            if Some(id) != old && !self.pending.contains_key(&id) && !self.existing(&id)? {
+                missing.push((data, None));
+            }
+            ids.push(id);
+        }
+        self.write_parallel(&missing, bytes)?;
+        Ok(ids)
+    }
+    fn write_parallel(&mut self, blobs: &[(&[u8], Option<Id<H>>)], bytes: usize) -> Result<Vec<Id<H>>> {
         let work = (blobs.len() / 32).max(bytes / (512 << 10));
         let workers = fori_core::threads(work.min(4).min(blobs.len()));
         if workers == 1 {

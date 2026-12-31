@@ -11,7 +11,8 @@ use rustix::{
 };
 use std::ops::Range;
 
-const PAGE: usize = 8192;
+// Every page starts and joins its own workers.
+const PAGE: usize = 65536;
 #[derive(Clone, Copy)]
 pub enum Selection<'a> {
     All(Untracked),

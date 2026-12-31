@@ -3,6 +3,7 @@ use super::Side;
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::Hasher,
+    ops::Range,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,37 +90,91 @@ impl Table {
     pub(super) fn load(&mut self, a: &mut Side, b: &mut Side, old: &[u8], new: &[u8], mode: Whitespace) -> usize {
         self.heads.clear();
         self.entries.clear();
-        for (side, data, second) in [(a, old, false), (b, new, true)] {
+        for side in [&mut *a, &mut *b] {
             side.ids.clear();
             side.offsets.clear();
             side.offsets.push(0);
-            let mut start = 0;
-            for line in data.split_inclusive(|&c| c == b'\n') {
-                let key = mode.trim(line);
-                let hash = mode.hash(key);
-                let head = self.heads.get(&hash).copied();
-                let mut cursor = head;
-                let id = loop {
-                    let Some(index) = cursor else {
-                        let id = self.entries.len();
-                        self.entries.push(Class { second, start, end: start + key.len(), next: head });
-                        self.heads.insert(hash, id);
-                        break id;
-                    };
-                    let entry = &self.entries[index];
-                    let bytes = if entry.second { new } else { old };
-                    if bytes.get(entry.start..entry.end).is_some_and(|other| mode.same(key, other)) {
-                        break index;
-                    }
-                    cursor = entry.next;
-                };
-                side.ids.push(id);
-                start += line.len();
-                side.offsets.push(start);
-            }
+        }
+        self.intern(a, old, new, false, 0..old.len(), mode);
+        // Equal bytes are of the same class under every mode. Take the lines
+        // shared at both ends from the first side instead of hashing them again.
+        let (head, tail) = shared(old, new);
+        let first = a.offsets.partition_point(|&offset| offset <= head) - 1;
+        b.ids.extend_from_slice(&a.ids[..first]);
+        b.offsets.extend_from_slice(&a.offsets[1..=first]);
+        self.intern(b, old, new, true, head..new.len() - tail, mode);
+        let last = a.offsets.partition_point(|&offset| offset < old.len() - tail);
+        b.ids.extend_from_slice(&a.ids[last..]);
+        b.offsets.extend(a.offsets[last + 1..].iter().map(|offset| new.len() - (old.len() - offset)));
+        for side in [a, b] {
             side.changed.clear();
             side.changed.resize(side.ids.len(), false);
         }
         self.entries.len()
+    }
+    fn intern(&mut self, side: &mut Side, old: &[u8], new: &[u8], second: bool, range: Range<usize>, mode: Whitespace) {
+        let mut start = range.start;
+        let data = if second { new } else { old };
+        for line in data[range].split_inclusive(|&c| c == b'\n') {
+            let key = mode.trim(line);
+            let hash = mode.hash(key);
+            let head = self.heads.get(&hash).copied();
+            let mut cursor = head;
+            let id = loop {
+                let Some(index) = cursor else {
+                    let id = self.entries.len();
+                    self.entries.push(Class { second, start, end: start + key.len(), next: head });
+                    self.heads.insert(hash, id);
+                    break id;
+                };
+                let entry = &self.entries[index];
+                let bytes = if entry.second { new } else { old };
+                if bytes.get(entry.start..entry.end).is_some_and(|other| mode.same(key, other)) {
+                    break index;
+                }
+                cursor = entry.next;
+            };
+            side.ids.push(id);
+            start += line.len();
+            side.offsets.push(start);
+        }
+    }
+}
+
+/// Lengths of the whole lines that both texts have at their start and end.
+fn shared(old: &[u8], new: &[u8]) -> (usize, usize) {
+    const CHUNK: usize = 4096;
+    let blocks = old.chunks(CHUNK).zip(new.chunks(CHUNK)).take_while(|(a, b)| a == b).map(|(a, _)| a.len());
+    let mut head = blocks.sum::<usize>();
+    head += old[head..].iter().zip(&new[head..]).take_while(|(a, b)| a == b).count();
+    head = memchr::memrchr(b'\n', &old[..head]).map_or(0, |i| i + 1);
+    let (old, new) = (&old[head..], &new[head..]);
+    let blocks = old.rchunks(CHUNK).zip(new.rchunks(CHUNK)).take_while(|(a, b)| a == b).map(|(a, _)| a.len());
+    let mut tail = blocks.sum::<usize>();
+    let rest = old[..old.len() - tail].iter().rev().zip(new[..new.len() - tail].iter().rev());
+    tail += rest.take_while(|(a, b)| a == b).count();
+    let end = &old[old.len() - tail..];
+    (head, memchr::memchr(b'\n', end).map_or(0, |i| end.len() - i - 1))
+}
+
+#[test]
+fn shared_ends_keep_every_class() {
+    // Compare with interning all of the second side.
+    let texts =
+        ["", "a", "a\n", "a\nb\n", "b\na\n", "a\nb", "a\na\nb\na\n", "a\nc\nb\na\n", "b\n\na", "\n", "\n\n", "a \nb\n"];
+    let long = |s: &str| format!("{}{s}{}", "x\ny\n".repeat(3000), "z\n".repeat(5000));
+    let texts: Vec<_> = texts.iter().map(|s| s.to_string()).chain(texts.iter().map(|s| long(s))).collect();
+    for mode in [Whitespace::Exact, Whitespace::IgnoreAll, Whitespace::IgnoreSpaceAtEol] {
+        for (old, new) in texts.iter().flat_map(|a| texts.iter().map(move |b| (a.as_bytes(), b.as_bytes()))) {
+            let (mut table, mut a, mut b) = (Table::default(), Side::default(), Side::default());
+            let classes = table.load(&mut a, &mut b, old, new, mode);
+            let (mut plain, mut c, mut d) = (Table::default(), Side::default(), Side::default());
+            c.offsets.push(0);
+            d.offsets.push(0);
+            plain.intern(&mut c, old, new, false, 0..old.len(), mode);
+            plain.intern(&mut d, old, new, true, 0..new.len(), mode);
+            assert_eq!(classes, plain.entries.len());
+            assert_eq!((&a.ids, &a.offsets, &b.ids, &b.offsets), (&c.ids, &c.offsets, &d.ids, &d.offsets));
+        }
     }
 }
