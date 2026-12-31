@@ -217,10 +217,27 @@ class Durability(unittest.TestCase):
                 events.extend([('write', '.git/index.lock'), ('rename', '.git/index')])
         events.extend([('write', '.git/refs/heads/main.lock'), ('write', '.git/logs/HEAD'),
                        ('write', '.git/logs/refs/heads/main'), ('rename', '.git/refs/heads/main')])
-        self.assertEqual(d.check(events, 'commit', 0, None, True), {'loose-object', 'index', 'reference', 'reflog'})
-        for i in range(len(events)):
-            with self.subTest(dropped=events[i]), self.assertRaises(RuntimeError):
-                d.check(events[:i]+events[i+1:], 'commit', 0, None, True)
+        draft = d.MESSAGE+'.lock'
+        message = [('write', draft), ('close', draft), ('rename', d.MESSAGE)]
+        native = events[:4]+message+events[4:]
+        for client, trace in ((False, events), (True, native)):
+            self.assertEqual(d.check(trace, 'commit', 0, None, client), {'loose-object', 'index', 'reference', 'reflog'})
+            for i in range(len(trace)):
+                with self.subTest(native=client, dropped=trace[i]), self.assertRaises(RuntimeError):
+                    d.check(trace[:i]+trace[i+1:], 'commit', 0, None, client)
+            with self.assertRaises(RuntimeError):
+                d.check(trace, 'commit', 0, None, not client)
+        for wrong in (message[::-1], message*2, message[:1]+message, message[:2]+[('link', d.MESSAGE)],
+                      [('write', d.MESSAGE), *message], [message[0], (d.HARD, draft), *message[1:]]):
+            with self.subTest(message=wrong), self.assertRaises(RuntimeError):
+                d.check(events[:4]+wrong+events[4:], 'commit', 0, None, True)
+        for offset in (2, 3, 5, 6):
+            with self.assertRaises(RuntimeError):
+                d.check(events[:offset]+message+events[offset:], 'commit', 0, None, True)
+        with self.assertRaises(RuntimeError):
+            d.check(events[:4]+message[:2]+events[4:], 'commit', 0, None, False)
+        with self.assertRaisesRegex(RuntimeError, 'missing barrier'):
+            d.check(native[:5]+[(d.HARD, draft)]+native[5:], 'commit', 16, 'fsync', True)
 
     def test_graph_publication_needs_its_own_draft_and_destination(self):
         graph = '.git/objects/info/commit-graph'

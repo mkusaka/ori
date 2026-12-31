@@ -682,6 +682,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if writer == 'refs-migrate':
                 before = migration_state(r)
             native_site = not oracle and opts.fori != opts.upstream and io_site
+            migration_input = None
+            if (native_site and writer == 'refs-migrate' and io_site[0] == 'close'
+                    and io_site[1] > 1 and io_site[2] == '.git/config.lock'):
+                import migration_switch
+                migration_input = io_errors.physical_tree(r.root)
             absorb = native_site and io_errors.absorption_site(writer, io_site[0], io_site[2])
             if absorb:
                 admin = r.root/'sub/.git'
@@ -888,6 +893,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 raise RuntimeError('left driver temporary')
             if writer == 'refs-migrate' and migration_state(r) != before:
                 raise RuntimeError('changed refs or reflogs during migration')
+            if migration_input is not None:
+                del migration_input[lock.relative_to(r.root)]  # The fixture checked and released its foreign lock.
+                retained_store = migration_switch.reservation_failure(r, cmd, migration_input, io_site, p)
         elif fault:
             if not mac and trace.count('(INJECTED)') != len(fault[0]):
                 raise RuntimeError(('missed operation error', fault, p.stderr))
@@ -1139,6 +1147,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         with inputs:
                             retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if migration_input is not None:
+                        migration_switch.reservation_retry(r, cmd, retained_store, retry)
                     if volume is not None and transition and not retry.returncode:
                         writers.volume_recovered(r, writer, tip, volume_input, retry)
                     if volume is not None and transition and retry.returncode:

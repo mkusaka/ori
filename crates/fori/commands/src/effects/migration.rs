@@ -128,7 +128,8 @@ impl Prepared<'_> {
             }
             return Err(error);
         }
-        lock.verify(&root.join("config"))?;
+        let config = root.join("config");
+        lock.verify(&config)?;
         stage.keep = true;
         let result = (|| {
             for key in &new {
@@ -159,7 +160,7 @@ impl Prepared<'_> {
             }
             Ok(())
         })();
-        lock.finish(&root.join("config"), result, || {
+        let format = lock.finish(&config, result, || {
             let mut restored = true;
             for (key, shared) in installed.into_iter().rev() {
                 let undo = stage.check_root().and_then(|()| {
@@ -182,8 +183,13 @@ impl Prepared<'_> {
             stage.keep = false;
             Ok(())
         })?;
-        // Config now selects the complete new store. Never roll it back.
-        // Assemble the old image in the stage and check it before deletion.
+        // Never roll back a published switch. Retain the old image if either store changed during publication.
+        stage.check_root()?;
+        if inventory_with_stubs(root, tables, &stage.dir)? != stage.entries
+            || inventory_with_stubs(root, !tables, &stage.dir)? != old
+        {
+            return Err(Error::invalid("reference store changed after config publication"));
+        }
         for key in old.keys().filter(|p| p.components().count() == 1) {
             let shared = new.contains(key.as_os_str());
             if tables || !shared {
@@ -191,12 +197,18 @@ impl Prepared<'_> {
                 if !same(&root.join(key), &old[key]) || (shared && !stage.matches(key, key)) {
                     return Err(Error::invalid("replaced migration entry"));
                 }
+                format.check(&config)?;
                 rename(&root.join(key), &stage.dir.join(key), shared)?;
             }
         }
+        if inventory(root, tables)? != stage.entries {
+            return Err(Error::invalid("reference store changed during migration cleanup"));
+        }
         stage.entries = old;
         stage.verify(!tables)?;
-        stage.cleanup()
+        format.check(&config)?;
+        stage.cleanup()?;
+        format.unlock()
     }
 }
 fn inspect(path: &Path) -> io::Result<fs::Metadata> {

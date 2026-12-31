@@ -33,6 +33,7 @@ def policies():
 
 PACKED = '.git/packed-refs.new'
 LIST = '.git/reftable/tables.list'
+MESSAGE = '.git/COMMIT_EDITMSG'
 
 
 def publications(command, events, links, writes, lists, native):
@@ -72,10 +73,22 @@ def publications(command, events, links, writes, lists, native):
         'update-ref': ['.git/refs/heads/new'], 'pack-refs': ['.git/packed-refs'],
         'commit-graph': ['.git/objects/info/commit-graph'],
     }[command]
+    if command == 'commit':
+        if native:
+            expected.insert(2, MESSAGE)
+        elif any(path == MESSAGE+'.lock' for _, path in events):
+            raise RuntimeError(('unexpected Git commit message lock', events))
     loose = [p for p in writes if p.startswith('.git/objects/') and not p.endswith('/commit-graph.lock')]
     actual = ['object' if re.fullmatch(obj, p) else p for p in targets]
     if actual != expected or len(loose) != expected.count('object'):
         raise RuntimeError(('unexpected publication schedule', command, events))
+    if command == 'commit' and native:
+        # This lock is not a core.fsync component. Its checked close still precedes publication.
+        draft = MESSAGE+'.lock'
+        sequence = [('write', draft), ('close', draft), ('rename', MESSAGE)]
+        if (events[links[1][0]+1:links[2][0]+1] != sequence
+                or [row for row in events if row[1] in (draft, MESSAGE)] != sequence):
+            raise RuntimeError(('wrong commit message publication', events))
     previous = -1
     objects = iter(loose)
     for (end, path), role in zip(links, expected):

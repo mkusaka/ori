@@ -20,6 +20,7 @@ from index_preimages import check_indexes
 from journal_locks import check_journals
 from marker_reservations import check_reservations
 from migration_drafts import check_migration_drafts
+from migration_switch import check_switch
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from path_overlap import trial
 from upkeep_linked import scenario
@@ -194,6 +195,7 @@ if __name__ == '__main__':
         check_drafts(base / 'drafts', trace)
         check_config_drafts(base / 'config-drafts', trace)
         check_migration_drafts(base / 'migration-drafts', trace)
+        check_switch(base / 'migration-switch', trace)
         check_messages(base / 'messages', trace)
         check_indexes(base / 'index', trace)
         check_hook_indexes(base / 'hook-indexes')

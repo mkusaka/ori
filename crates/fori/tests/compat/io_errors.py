@@ -796,6 +796,14 @@ def controls(trace, base):
     held = ('close', 1, '.git/reftable/0x00000000000a-0x00000000000a-#.ref.lock')
     early, _, late = purposes([guard, held, guard])
     assert early != late == list(purposes([held, guard]))[-1]
+    config = ('rename', 4, '.git/config')
+    close = ('close', 6, '.git/config.lock')
+    reservation = ('close', close[2], 'post-switch reservation')
+    assert list(purposes([config, close], 'refs-migrate'))[-1] == reservation
+    for trace in ([close, config], [config, close, ('write', 7, close[2]), close, config],
+                  [config, ('write', 7, close[2]), close]):
+        assert reservation not in purposes(trace, 'refs-migrate')
+    assert reservation not in purposes([config, close], 'config-set')
     check_pop_compaction()
     check_fetch_compaction()
     check_retry_tables()
@@ -906,6 +914,11 @@ def purposes(events, writer=None):
             # Do not pair that close with an earlier check that found no work.
             yield op, path, frozenset(held)
             held.clear()
+        elif (writer == 'refs-migrate' and op == 'close' and path == '.git/config.lock' and pos
+              and events[pos-1][::2] == ('rename', '.git/config')
+              and not any(p in ('.git/config', path) for _, _, p in events[pos+1:])):
+            # The empty reservation after the final switch is not a config writer close.
+            yield op, path, 'post-switch reservation'
         elif writer == 'remote' and path == '.git/config.lock' and op == 'write':
             # One config replacement can be split over several writes in Git.
             yield op, path, counts['rename', path[:-5]] + 1

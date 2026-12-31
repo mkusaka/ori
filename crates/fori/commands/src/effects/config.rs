@@ -18,9 +18,10 @@ pub(super) struct FormatLock {
 }
 
 impl FormatLock {
-    pub(super) fn verify(&self, path: &Path) -> Result<()> {
-        check_draft(&self.lock, &self.owner, &self.replacement)?;
-        verify(path, path, &self.original, Some(&self.metadata))
+    pub(super) fn verify(&self, path: &Path) -> Result<fs::File> {
+        let pin = check_draft(&self.lock, &self.owner, &self.replacement)?;
+        verify(path, path, &self.original, Some(&self.metadata))?;
+        Ok(pin)
     }
 
     pub(super) fn finish(
@@ -28,7 +29,7 @@ impl FormatLock {
         path: &Path,
         installed: Result<()>,
         rollback: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<PublishedFormat> {
         let checked = installed.and_then(|()| self.verify(path));
         // Keep config.lock through the last reverse move. A peer can also have
         // selected the newly installed store directly, in which case it must stay.
@@ -40,16 +41,46 @@ impl FormatLock {
             }
             rollback()
         };
-        if let Err(error) = checked {
-            let id = (self.owner.dev(), self.owner.ino());
-            if !self.lock.path().symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == id) {
-                eprintln!("warning: lost config lock; keeping both reference stores");
-            } else if let Err(why) = undo() {
-                eprintln!("warning: rollback failed: {why}");
+        let pin = match checked {
+            Ok(pin) => pin,
+            Err(error) => {
+                let id = (self.owner.dev(), self.owner.ino());
+                if !self.lock.path().symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == id) {
+                    eprintln!("warning: lost config lock; keeping both reference stores");
+                } else if let Err(why) = undo() {
+                    eprintln!("warning: rollback failed: {why}");
+                }
+                return Err(error);
             }
-            return Err(error);
+        };
+        self.lock.commit_or_rollback(undo)?;
+        // Publication released the lock. A peer may have selected the old store again.
+        let (lock, reservation) = Lock::take(path, FileMode::Normal)?.close_empty_sealed()?;
+        let published = pin.metadata().map_err(|e| Error::io("inspect published config", path, e))?;
+        fori_core::verify_file(path, &self.owner, &self.replacement)?;
+        let format = PublishedFormat { lock, reservation, published, _pin: pin };
+        format.check(path)?;
+        Ok(format)
+    }
+}
+
+pub(super) struct PublishedFormat {
+    lock: ClosedLock,
+    reservation: fs::Metadata,
+    published: fs::Metadata,
+    _pin: fs::File,
+}
+
+impl PublishedFormat {
+    pub(super) fn check(&self, path: &Path) -> Result<()> {
+        if !unchanged(self.lock.path(), &self.reservation) || !unchanged(path, &self.published) {
+            return Err(Error::invalid("config changed after migration; keeping both reference stores"));
         }
-        self.lock.commit_or_rollback(undo)
+        Ok(())
+    }
+
+    pub(super) fn unlock(self) -> Result<()> {
+        self.lock.unlock()
     }
 }
 
@@ -66,16 +97,20 @@ fn format_keys(bytes: &[u8]) -> Result<Vec<FormatKey>> {
     Ok(keys)
 }
 
-fn check_draft(lock: &ClosedLock, owner: &fs::Metadata, expected: &[u8]) -> Result<()> {
-    fori_core::verify_file(lock.path(), owner, expected)?;
-    if !lock
-        .path()
-        .symlink_metadata()
-        .is_ok_and(|m| m.nlink() == 1 && super::Stamp::from_metadata(&m) == super::Stamp::from_metadata(owner))
-    {
+fn unchanged(path: &Path, owner: &fs::Metadata) -> bool {
+    path.symlink_metadata().is_ok_and(|m| {
+        m.nlink() == 1
+            && m.mode() == owner.mode()
+            && super::Stamp::from_metadata(&m) == super::Stamp::from_metadata(owner)
+    })
+}
+
+fn check_draft(lock: &ClosedLock, owner: &fs::Metadata, expected: &[u8]) -> Result<fs::File> {
+    let pin = fori_core::pin_verified_file(lock.path(), owner, expected)?;
+    if !unchanged(lock.path(), owner) {
         return Err(Error::invalid("config draft changed before publication"));
     }
-    Ok(())
+    Ok(pin)
 }
 
 fn write_draft(
