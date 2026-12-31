@@ -1443,7 +1443,7 @@ def family_preflight(base, cli, trace, table):
     print(algo, 'family preflight preserved receipt and avoided earlier contact; retry PASS', flush=True)
 
 
-def staged_mixed_tags(base, cli, trace, table):
+def staged_mixed_tags(base, cli, trace, table, *, successor=False):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
     r.git('clone -q --no-local . ../source')
@@ -1460,6 +1460,26 @@ def staged_mixed_tags(base, cli, trace, table):
     r.git('remote add -t middle two ../source')
     r.git('remote add -t middle other ../source/.')
     r.git('remote add -t main last last:src')
+    first = [tip]
+    extra = []
+    if successor:
+        # The second listing includes main via HEAD but not the sibling.
+        # Do not leak that independent private tip with the shared one.
+        r.git('-C ../source checkout -qb sibling main~2')
+        r.git('-C ../source commit --allow-empty -qm sibling')
+        sibling = r.git('-C ../source rev-parse HEAD')
+        first.append(sibling)
+        r.git('remote set-branches --add one sibling')
+        r.git('-C ../source checkout -qb next main')
+        (base/'source'/'fresh').write_bytes(b'new content\n')
+        r.git('-C ../source add fresh')
+        r.git('-C ../source commit -qm successor')
+        extra.append(r.git('-C ../source rev-parse HEAD'))
+        fresh = r.git('-C ../source rev-parse HEAD:fresh')
+        r.git('-C ../source checkout -q main')
+        for name in ('two', 'other'):
+            r.git('remote set-branches --add '+name+' next')
+    private = first+[middle, tag]+extra+([fresh] if successor else [])
     receipt = r.dot/'FETCH_HEAD'
     receipt.write_bytes(b'previous\n')
     before = r.git('for-each-ref')
@@ -1469,7 +1489,7 @@ def staged_mixed_tags(base, cli, trace, table):
 set -eu
 test "$1" = last
 cp ../packets ../planned
-for oid in "$TIP" "$MIDDLE" "$TAG"; do
+for oid in $PRIVATE_IDS; do
     if git --no-lazy-fetch cat-file -e "$oid" 2>/dev/null; then exit 2; fi
 done
 test "$(cat .git/FETCH_HEAD)" = previous
@@ -1480,8 +1500,8 @@ exec git-upload-pack ../source
 ''')
     ssh.chmod(0o755)
     packets = base/'packets'
-    r.env.update(GIT_SSH=str(ssh.resolve()), GIT_SSH_VARIANT='simple', TIP=tip.decode(), MIDDLE=middle.decode(),
-                 TAG=tag.decode(), GIT_TRACE_PACKET=str(packets.resolve()))
+    r.env.update(GIT_SSH=str(ssh.resolve()), GIT_SSH_VARIANT='simple', PRIVATE_IDS=b' '.join(private).decode(),
+                 GIT_TRACE_PACKET=str(packets.resolve()))
     stop = base/'stop'
     stop.touch()
     for mode, setting in [('other', None), ('service', 'remote.two.uploadpack=git-upload-pack'),
@@ -1503,23 +1523,29 @@ exec git-upload-pack ../source
         planned = (base/'planned').read_bytes()
         wants = [line.split(b'upload-pack< want ')[1].split()[0] for line in planned.splitlines() if b'upload-pack< want ' in line]
         if mode in ('disconnect', 'retry'):
-            assert wants == [tip, tag] and b'upload-pack< have '+tip in planned, (mode, wants)
+            assert wants == first+extra+[tag] and b'upload-pack< have '+tip in planned, (mode, wants)
         else:
-            assert wants == [tip, middle, tag] and b'upload-pack< have '+tip not in planned, (mode, wants)
+            assert wants == first+[middle]+extra+[tag] and b'upload-pack< have '+tip not in planned, (mode, wants)
+        if successor:
+            assert b'upload-pack< have '+sibling not in planned, mode
         assert (r.dot/'config').read_bytes() == config
         assert not list(r.dot.rglob('*.lock')) and not list(r.dot.rglob('*.keep'))
         if mode == 'retry':
             assert not result.returncode, result
             assert r.git('rev-parse one/main') == r.git('rev-parse last/main') == tip
             assert r.git('rev-parse two/middle') == middle and r.git('rev-parse release') == tag
-            assert [line.split(b'\t')[0] for line in receipt.read_bytes().splitlines()] == [tip, middle, tag, tip]
+            if successor:
+                assert r.git('rev-parse one/sibling') == sibling and r.git('rev-parse two/next') == extra[0]
+                assert r.git('--no-lazy-fetch cat-file blob two/next:fresh') == b'new content'
+            expected = first+[middle]+extra+[tag, tip]
+            assert [line.split(b'\t')[0] for line in receipt.read_bytes().splitlines()] == expected
         else:
             assert result.returncode and r.git('for-each-ref') == before, result
             assert receipt.read_bytes() == b'previous\n' and not list(r.packs.iterdir())
-            for oid in (tip, middle, tag):
+            for oid in private:
                 assert r.run('--no-lazy-fetch cat-file -e '+oid.decode()).returncode
         r.git('--no-lazy-fetch fsck --full --strict')
-        print(algo, 'staged mixed tags', mode, 'PASS', flush=True)
+        print(algo, 'staged successor' if successor else 'staged mixed tags', mode, 'PASS', flush=True)
 
 
 def staged_alias_promises(base, cli, trace, table):
@@ -1921,6 +1947,7 @@ def check(base, cli):
         staged_alias_boundary(base/('alias-boundary'+str(table)), cli, trace, table)
         staged_alias_promises(base/('alias-promises'+str(table)), cli, trace, table)
         staged_mixed_tags(base/('mixed-tags'+str(table)), cli, trace, table)
+        staged_mixed_tags(base/('successor'+str(table)), cli, trace, table, successor=True)
         family_preflight(base/('family'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)

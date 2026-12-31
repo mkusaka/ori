@@ -334,7 +334,7 @@ pub(crate) fn fetch_seeded<H: HashKind>(
     tips: impl Iterator<Item = Id<H>>,
     seeds: Vec<Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
-    let haves = Haves { seeds, restricted: None, include: Default::default() };
+    let haves = Haves::seeded(seeds);
     fetch_with_haves(options, session, depth, refs, store, tips, &haves)
 }
 
@@ -365,7 +365,7 @@ pub(crate) fn fetch_pack<H: HashKind>(
     store: &ObjectStore<H>,
     advertised: Plumbing<'_, H>,
 ) -> Result<(Option<ReceivedPack<H>>, bool)> {
-    let haves = Haves { seeds: Vec::new(), restricted: None, include: Default::default() };
+    let haves = Haves::seeded(Vec::new());
     let tips = advertised.selected.iter().map(|(_, id)| *id).collect();
     match receive(options, session, depth, refs, store, (tips, Sources::Advertised(advertised)), &haves)? {
         Receipt::DepthRejected(installed, error) => {
@@ -469,8 +469,8 @@ impl<H: HashKind> Haves<H> {
         Ok(Self { seeds: Vec::new(), restricted, include: negotiate::Offers::includes(include)? })
     }
 
-    pub(crate) fn staged_branch(id: Id<H>) -> Self {
-        Self { seeds: vec![id], restricted: None, include: Default::default() }
+    pub(crate) fn seeded(seeds: Vec<Id<H>>) -> Self {
+        Self { seeds, restricted: None, include: Default::default() }
     }
 
     pub(crate) fn backfill(

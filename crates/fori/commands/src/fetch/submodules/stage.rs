@@ -82,7 +82,7 @@ pub(super) struct Serial<H: HashKind> {
 struct Producer<H: HashKind> {
     scratch: Arc<Claimed>,
     cut: Vec<Id<H>>,
-    offer: Option<(Vec<u8>, Id<H>)>,
+    offers: Option<(Vec<u8>, HashSet<Id<H>>)>,
 }
 
 // Only direct local peers with ordinary negotiation on both sides can use
@@ -147,16 +147,14 @@ impl<H: HashKind> Serial<H> {
         {
             let cut = plan.shallow.as_ref().map(|b| b.original.clone()).unwrap_or_default();
             // updates::decide verified that branch sources name commits.
-            let offer = plan
-                .rows
-                .iter()
-                .find(|row| {
-                    plan.can_offer
-                        && row.source.starts_with(b"refs/heads/")
+            let offers = plan.can_offer.then(|| {
+                let tracked = plan.rows.iter().filter(|row| {
+                    row.source.starts_with(b"refs/heads/")
                         && row.dest.as_ref().is_some_and(|name| name.starts_with(b"refs/remotes/"))
-                })
-                .map(|row| (plan.url.clone(), row.new));
-            self.producer = Some(Producer { scratch: plan.scratch.clone(), cut, offer });
+                });
+                (plan.url.clone(), tracked.map(|row| row.new).collect())
+            });
+            self.producer = Some(Producer { scratch: plan.scratch.clone(), cut, offers });
         }
     }
 }
@@ -335,8 +333,8 @@ pub(super) fn prepare<H: HashKind>(
             return Ok(None);
         }
     }
-    // Missing automatic tags may need a pack even when every branch
-    // connects. Verify the covered map and the negotiation root together.
+    // Even an entirely new branch may build on staged history. Verify
+    // the covered map and all negotiation roots together.
     let mut local = false;
     let mut mixed = None;
     if let Some((prior, candidate)) = candidate
@@ -347,27 +345,31 @@ pub(super) fn prepare<H: HashKind>(
         let mut present = Vec::new();
         candidate.probe(&ids, &mut present)?;
         let complete = !present.contains(&false);
-        // Require the same URL and a fresh advertisement of the prior tip.
-        let branch = if !complete
+        let mut seeds = Vec::new();
+        if !complete
             && negotiate
-            && let Some((url, id)) = &prior.offer
+            && let Some((url, branches)) = &prior.offers
             && *url == remote.url
-            && rows.iter().zip(&present).all(|(row, found)| *found || row.entry == Entry::AutoTag)
-            && list.advertised().any(|(_, tip)| tip == *id)
+            && rows.iter().zip(&present).all(|(row, found)| {
+                *found || row.source.starts_with(b"refs/heads/") || row.source.starts_with(b"refs/tags/")
+            })
         {
-            Some(*id)
-        } else {
-            None
-        };
-        if let Some(id) = branch {
+            // Intersect in advertisement order, never in hash order. A
+            // matching HEAD does not authorize offering sibling branches.
+            let mut seen = HashSet::new();
+            seeds.extend(
+                list.advertised().filter_map(|(_, id)| (branches.contains(&id) && seen.insert(id)).then_some(id)),
+            );
+        }
+        if !seeds.is_empty() {
             let mut found = present.into_iter();
             ids.retain(|_| found.next() == Some(true));
-            ids.push(id);
+            ids.extend_from_slice(&seeds);
         }
-        if complete || branch.is_some() {
+        if complete || !seeds.is_empty() {
             match receive::verify_reused(&options, &*refs, &candidate, &ids, cut) {
                 Ok(true) => {
-                    mixed = branch.map(receive::Haves::staged_branch);
+                    mixed = (!complete).then(|| receive::Haves::seeded(seeds));
                     store = candidate;
                     local = complete;
                 }
@@ -422,8 +424,7 @@ pub(super) fn prepare<H: HashKind>(
             rows.extend(extra);
         }
     }
-    // A tag-only reply can still change a named want. Prove the combined
-    // map in private before allowing the first peer to publish anything.
+    // A named want can change. Verify the combined map before any peer publishes.
     if mixed.is_some() && !receive::verify_reused(&options, &*refs, &store, &tips, cut)? {
         return Err(Error::invalid("shallow boundary changed during grouped fetch"));
     }

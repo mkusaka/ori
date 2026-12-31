@@ -5117,6 +5117,113 @@ def staged_interior(r, mode, version='2', *, shallow=False, partial=False, loose
     r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
 
 
+def staged_successor(r, mode, version='2', *, partial=False, shallow=False):
+    clone_source(r)
+    c = ('-C', '../client')
+    dot = r.base/'client/.git'
+    r.setup('init', '-qb', 'local', '../client')
+    if shallow:
+        missing = r.setup('rev-parse', 'HEAD').strip()
+        r.setup('commit', '--allow-empty', '-qm', 'boundary')
+    base = r.setup('rev-parse', 'HEAD').strip()
+    depth = ['--depth=1'] if shallow else []
+    if partial:
+        r.setup('config', 'uploadpack.allowFilter', 'true')
+        r.setup(*c, 'fetch-pack', '--from-promisor', '--no-progress', *depth, '../repo', 'refs/heads/main')
+        r.setup(*c, 'update-ref', 'refs/heads/local', base.decode())
+    else:
+        r.setup(*c, 'fetch', '-qu', *depth, '../repo', 'main:local')
+    if shallow:
+        cut = dot/'shallow'
+        inode = cut.stat().st_ino
+    (dot/'modules').mkdir()
+    r.write('payload', b'promised\n')
+    r.setup('add', 'payload')
+    r.setup('commit', '-qm', 'inner')
+    r.setup('branch', 'inner')
+    inner = r.setup('rev-parse', 'HEAD').strip()
+    payload = r.setup('rev-parse', 'HEAD:payload').strip()
+    r.setup('commit', '-qm', 'tip', '--allow-empty')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    first = [('main', tip)]
+    second = [('inner', inner)] if mode not in ('only', 'tag-only') else []
+    wants = [tip]
+    offers = [base, tip, base]
+    if mode in ('multi', 'reverse'):
+        side = r.setup('commit-tree', base.decode()+':', '-p', base.decode(), '-m', 'side').strip()
+        r.setup('branch', 'side', side.decode())
+        first.append(('side', side))
+        if mode == 'reverse':
+            first.reverse()
+        second.append(('side', side))
+        wants.append(side)
+        offers[-1] = side
+    if mode not in ('explicit', 'tag-only', 'all'):
+        # A new tree contains both a new blob and an inherited payload.
+        # Only the former should arrive from the unfiltered second alias.
+        r.write('fresh', b'new object\n')
+        r.setup('add', 'fresh')
+        tree = r.setup('write-tree').strip()
+        successor = r.setup('commit-tree', tree.decode(), '-p', 'main', '-m', 'next').strip()
+        r.setup('branch', 'next', successor.decode())
+        second.append(('next', successor))
+        wants.append(successor)
+        if mode == 'two':
+            other = r.setup('commit-tree', 'inner:', '-p', 'inner', '-m', 'other').strip()
+            r.setup('branch', 'other', other.decode())
+            second.append(('other', other))
+            wants.append(other)
+    for peer, targets in [('one', first), ('two', second)]:
+        r.setup(*c, 'remote', 'add', peer, '../repo')
+        r.setup(*c, 'config', '--unset-all', 'remote.'+peer+'.fetch')
+        for name, _ in targets:
+            r.setup(*c, 'config', '--add', 'remote.'+peer+'.fetch', '+refs/heads/'+name+':refs/remotes/'+peer+'/'+name)
+    if partial:
+        r.setup(*c, 'config', 'remote.one.promisor', 'true')
+        r.setup(*c, 'config', 'remote.one.partialclonefilter', 'blob:none')
+    tags = []
+    if mode in ('explicit', 'tag-only', 'all', 'auto'):
+        r.setup(*c, 'config', 'remote.one.tagOpt', '--no-tags')
+        r.setup('tag', '-a', '-m', 'release', 't', 'main')
+        tag = r.setup('rev-parse', 't').strip()
+        wants.append(tag)
+        if mode in ('explicit', 'tag-only'):
+            r.setup(*c, 'config', 'remote.two.tagOpt', '--no-tags')
+            r.setup(*c, 'config', '--add', 'remote.two.fetch', '+refs/tags/t:refs/tags/copy')
+            tags.append(('copy', tag))
+        else:
+            if mode == 'all':
+                r.setup(*c, 'config', 'remote.two.tagOpt', '--tags')
+            tags.append(('t', tag))
+    if mode in ('noop', 'skipping'):
+        r.setup(*c, 'config', 'fetch.negotiationAlgorithm', mode)
+        offers = [] if mode == 'noop' else [base, tip]
+    if mode == 'packed':
+        r.setup(*c, 'config', 'fetch.unpackLimit', '1')
+    config = (dot/'config').read_bytes()
+    trace = yield from fetch_packets(r, *c, '-c', 'protocol.version='+version, 'fetch', '-q', '--jobs=1',
+                                     '--no-auto-maintenance', '--multiple', 'one', 'two')
+    for key, expected in [(b'fetch> want ', wants), (b'fetch> have ', offers)]:
+        actual = [line.split(key)[1].split()[0] for line in trace.splitlines() if key in line]
+        assert actual == expected, (mode, key, actual, expected)
+    assert (dot/'config').read_bytes() == config
+    assert trace.count(b'fetch> filter blob:none') == int(partial)
+    assert len(list((dot/'objects/pack').glob('*.promisor'))) == (2 if partial else 0)
+    assert r.call(r.git, [*c, '--no-lazy-fetch', 'cat-file', '-e', payload.decode()])[0] == int(partial)
+    if mode not in ('explicit', 'tag-only', 'all'):
+        assert r.setup(*c, '--no-lazy-fetch', 'cat-file', 'blob', 'two/next:fresh') == b'new object\n'
+    if shallow:
+        assert cut.stat().st_ino == inode and cut.read_bytes() == base+b'\n'
+        assert r.call(r.git, [*c, '--no-lazy-fetch', 'cat-file', '-e', missing.decode()])[0] != 0
+    for prefix, targets in [('refs/remotes/one/', first), ('refs/remotes/two/', second), ('refs/tags/', tags)]:
+        for name, oid in targets:
+            assert r.setup(*c, 'rev-parse', prefix+name).strip() == oid
+    receipt = (dot/'FETCH_HEAD').read_bytes().splitlines()
+    assert [line.split(b'\t')[0] for line in receipt] == [oid for _, oid in first+second+tags], receipt
+    assert not list(dot.rglob('*.keep')) and not list(dot.rglob('*.lock'))
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def staged_alias_tags(r, mode, version='2'):
     clone_source(r)
     c = ('-C', '../client')
@@ -16709,6 +16816,21 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
          'fetch.family-tags': lambda r: family_backfill(r, False),
          'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.successor-branch': lambda r: staged_successor(r, 'branch'),
+         'fetch.successor-partial': lambda r: staged_successor(r, 'branch', partial=True),
+         'fetch.successor-legacy': lambda r: staged_successor(r, 'branch', '0', partial=True),
+         'fetch.successor-cut': lambda r: staged_successor(r, 'branch', shallow=True, partial=True),
+         'fetch.successor-only': lambda r: staged_successor(r, 'only'),
+         'fetch.successor-multi': lambda r: staged_successor(r, 'multi', partial=True),
+         'fetch.successor-reverse': lambda r: staged_successor(r, 'reverse'),
+         'fetch.successor-two': lambda r: staged_successor(r, 'two', '1'),
+         'fetch.successor-packed': lambda r: staged_successor(r, 'packed'),
+         'fetch.successor-noop': lambda r: staged_successor(r, 'noop'),
+         'fetch.successor-skip': lambda r: staged_successor(r, 'skipping'),
+         'fetch.successor-explicit': lambda r: staged_successor(r, 'explicit'),
+         'fetch.successor-tag-only': lambda r: staged_successor(r, 'tag-only', partial=True),
+         'fetch.successor-all': lambda r: staged_successor(r, 'all', partial=True),
+         'fetch.successor-auto': lambda r: staged_successor(r, 'auto'),
          'fetch.serial-mixed-partial': lambda r: staged_interior(r, 'mixed', partial=True),
          'fetch.serial-mixed-legacy': lambda r: staged_interior(r, 'mixed', '0', partial=True),
          'fetch.serial-mixed-cut': lambda r: staged_interior(r, 'mixed', shallow=True, partial=True),
