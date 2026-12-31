@@ -1,10 +1,6 @@
 //! Plan removals against one index image. Write the replacement before
 //! unlinking anything, and only publish it after the worktree phase.
-use crate::{
-    Context, ExitStatus, add, output_error, revision,
-    stage::{self, Snapshot},
-    working,
-};
+use crate::{Context, ExitStatus, add, output_error, revision, stage::Snapshot, working};
 use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_repo::{PathMatch, Pathspec};
 use fori_work::Untracked;
@@ -275,7 +271,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
             }
             continue;
         }
-        if !opts.force && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
+        if !opts.force && !entry.flags.intent_to_add && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
             source.cleaner.preflight(entry.path)?;
         }
         files.push((entry, *actual, false));
@@ -314,7 +310,10 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
     }
     if !opts.force {
         let head = revision::head::<H>(&ctx.repo.layout)?;
-        stage::changes(&objects, head.id, &base.index, false, |change| {
+        // rm compares the actual index entry with HEAD, not the porcelain diff.
+        let trees = crate::show::Trees::new(&objects);
+        let tree = head.id.map(|id| trees.parent_tree(id)).transpose()?;
+        fori_diff::staged(&trees, tree, &base.index, fori_diff::Intent::Show, |change| {
             if let Ok(i) = files.binary_search_by(|(e, _, _)| e.path.cmp(change.path))
                 && let Some(file) = files.get_mut(i)
             {
@@ -389,9 +388,15 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
             && file.mode & 0o170000 != 0o040000
             && (!opts.cached || staged)
         {
-            let read = cleaner.read(entry.path, &file, &mut data)?;
-            let modified = working::mode(&read.stat, Some(entry.mode), policy)? != entry.mode
-                || hash_object(ObjectKind::Blob, &data)? != entry.id;
+            // An intent entry never matches the worktree, even if a clean filter
+            // would reduce the only copy of the file to the empty placeholder.
+            let modified = if entry.flags.intent_to_add {
+                true
+            } else {
+                let read = cleaner.read(entry.path, &file, &mut data)?;
+                working::mode(&read.stat, Some(entry.mode), policy)? != entry.mode
+                    || hash_object(ObjectKind::Blob, &data)? != entry.id
+            };
             if modified && staged {
                 if !opts.cached || !entry.flags.intent_to_add {
                     both.push(entry.path);
