@@ -4165,6 +4165,115 @@ def check_fsck_log_labels(repo, tool, case):
     git('fsck', '--full', '--strict')
 
 
+def check_fsck_saved_stage(repo, tool, case):
+    mode = case.removeprefix('fsck-stage-')
+    seed(repo)
+    git = repo.setup
+    link = mode.endswith('link')
+    saved = git('hash-object', '-w', '--stdin', data=b'saved conflict version').strip()
+    spare = git('hash-object', '-w', '--stdin', data=b'not in the index').strip()
+    paths = [repo.root / '.git/objects' / oid[:2].decode() / oid[2:].decode() for oid in (saved, spare)]
+    for path in paths:
+        os.utime(path, (1500000000, 1500000000))
+    prefix = []
+    if mode.startswith('linked-'):
+        git('worktree', 'add', '-q', '--detach', 'other', 'HEAD')
+        prefix = ['-C', 'other']
+    stage = b'120000' if link else b'100644'
+    git(*prefix, 'update-index', '--index-info', data=stage + b' ' + saved + b' 3\tresolved\n')
+    git(*prefix, 'update-index', '--force-remove', 'resolved')
+    undo = git(*prefix, 'ls-files', '--resolve-undo')
+    assert saved in undo and saved not in git(*prefix, 'ls-files', '--stage')
+    backup = repo.root / 'saved'
+    for absent in (False, True):
+        if absent:
+            paths[0].rename(backup)
+        before = verification_image(repo)
+        for flag in ('--full', '--connectivity-only', '--no-full'):
+            args = ['fsck', flag, '--name-objects']
+            expected = repo.call(repo.git, args)
+            assert expected[0] == (8 if absent and not link else 0), (case, args, expected)
+            assert spare in expected[1] and (saved in expected[1]) == (link and not absent), expected
+            actual = repo.call(tool, args)
+            assert actual[:2] == expected[:2], (case, args, expected, actual)
+            if absent and not link:
+                assert b'resolve-undo' in actual[2] and saved in actual[2], actual
+            assert verification_image(repo) == before
+    backup.rename(paths[0])
+    # fsck ignores saved symlink stages. Native retention is deliberately
+    # conservative: diagnostics must not remove them from the prune root set.
+    if not link or tool != repo.git:
+        candidate(repo, tool, 'prune', '--expire=now')
+        assert paths[0].exists() and not paths[1].exists()
+        candidate(repo, tool, 'repack', '-adn')
+        assert git('cat-file', 'blob', saved.decode()) == b'saved conflict version'
+        assert git(*prefix, 'ls-files', '--resolve-undo') == undo
+    git('fsck', '--full', '--strict')
+
+
+def check_fsck_index_promise(repo, tool, case):
+    mode = case.removeprefix('fsck-promise-')
+    seed(repo)
+    git = repo.setup
+    repo.write('dir/file', b'nested')
+    git('add', 'dir')
+    git('commit', '-qm', 'subdir')
+    tip, tree, sub, blob = git('rev-parse', 'HEAD', 'HEAD^{tree}', 'HEAD:dir', 'HEAD:a').splitlines()
+    objects = repo.root / '.git/objects'
+    undo = mode.startswith('undo')
+    if undo:
+        # Resolve an index conflict without modifying the saved stage objects.
+        file_mode = b'120000' if mode == 'undo-link' else b'100755' if mode == 'undo-exec' else b'100644'
+        stages = (1, 2, 3) if mode == 'undo-repeat' else (2,)
+        rows = b''.join(file_mode + b' ' + blob + b' %d\tconflict\n' % stage for stage in stages)
+        git('update-index', '--index-info', data=rows)
+        git('update-index', '--force-remove', 'conflict')
+        if mode != 'undo-entry':
+            git('update-index', '--force-remove', 'a')
+        assert git('ls-files', '--resolve-undo').count(blob) == len(stages)
+    if mode == 'invalidated':
+        # The root is invalidated but the nested cache tree is still valid.
+        git('update-index', '--force-remove', 'a')
+    missing = {
+        'root': [tree], 'sub': [sub], 'both': [tree, sub], 'invalidated': [sub],
+        'root-blob': [tree, blob], 'complete': [], 'undo-present': [],
+    }.get(mode, [blob])
+    members = [oid for oid in (tip, tree, sub) if oid not in missing]
+    pack = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(members) + b'\n').strip().decode()
+    git('prune-packed')
+    repo.write(f'.git/objects/pack/pack-{pack}.promisor', b'')
+    git('config', 'remote.origin.promisor', 'true')
+    git('config', 'remote.origin.partialclonefilter', 'blob:none')
+    saved = []
+    for oid in missing:
+        name = oid.decode()
+        path = objects / name[:2] / name[2:]
+        backup = repo.root / name
+        path.rename(backup)
+        saved.append((path, backup))
+    before = verification_image(repo)
+    required = mode not in ('blob', 'complete', 'undo-link', 'undo-present')
+    for flag in ('--full', '--connectivity-only', '--no-full'):
+        for extra in ([], ['--name-objects', '--unreachable']):
+            args = ['fsck', flag, *extra]
+            expected = repo.call(repo.git, args)
+            status = 10 if mode == 'root-blob' else 8 if required else 0
+            assert expected[0] == status, (case, args, expected)
+            actual = repo.call(tool, args)
+            assert actual[:2] == expected[:2], (case, args, expected, actual)
+            if required:
+                source = b'resolve-undo' if undo else b'cache-tree'
+                for result in (expected, actual):
+                    assert missing[0] in result[2] and source in result[2], (case, args, result)
+                    if mode == 'both':
+                        assert sub not in result[2], result
+            assert verification_image(repo) == before
+    for path, backup in saved:
+        backup.rename(path)
+    git('fsck', '--full', '--strict')
+    candidate(repo, tool, 'fsck', '--full', '--strict')
+
+
 def check_fsck_log_retention(repo, tool, case):
     mode = case.removeprefix('fsck-retain-')
     seed(repo)
@@ -10473,6 +10582,9 @@ def main():
                     'old-hex', 'new-hex', 'separator', 'open', 'close', 'first', 'zone', 'sign', 'tab', 'nul',
                     'zero', 'signed', 'future', 'negative', 'overflow', 'resume', 'stash', 'branch', 'linked')),
                   *(f'fsck-label-{mode}' for mode in ('main', 'linked', 'shared', 'private')),
+                  *(f'fsck-stage-{mode}' for mode in ('file', 'link', 'linked-file', 'linked-link')),
+                  *(f'fsck-promise-{mode}' for mode in ('root', 'sub', 'both', 'invalidated', 'root-blob',
+                    'complete', 'blob', 'undo', 'undo-entry', 'undo-exec', 'undo-repeat', 'undo-link', 'undo-present')),
                   'fsck-retain-head', 'fsck-retain-branch',
                   *(f'fsck-recovery-{mode}' for mode in ('blob', 'empty', 'peer', 'unknown', 'commit')),
                   *(f'fsck-delta-{layout}-{damage}' for layout in ('ofs', 'ref', 'mixed', 'forward')
@@ -10966,6 +11078,10 @@ def main():
                 check_fsck_log(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-label-'):
                 check_fsck_log_labels(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-stage-'):
+                check_fsck_saved_stage(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-promise-'):
+                check_fsck_index_promise(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-retain-'):
                 check_fsck_log_retention(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-recovery-'):

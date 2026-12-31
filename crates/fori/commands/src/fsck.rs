@@ -203,6 +203,21 @@ pub(super) fn index_roots<H: HashKind>(
     path: &Path,
     mut visit: impl FnMut(Id<H>, ObjectKind, IndexSource<'_>),
 ) -> Result<()> {
+    // Retention must include every saved stage and all descendants even if
+    // fsck would stop checking a cache-tree branch at a missing parent.
+    visit_index(store, dir, path, false, |id, kind, source| {
+        visit(id, kind, source);
+        Ok(true)
+    })
+}
+
+fn visit_index<H: HashKind>(
+    store: &ObjectStore<H>,
+    dir: &Path,
+    path: &Path,
+    diagnostic: bool,
+    mut visit: impl FnMut(Id<H>, ObjectKind, IndexSource<'_>) -> Result<bool>,
+) -> Result<()> {
     let Some(bytes) = optional(path)? else { return Ok(()) };
     let image = Image::<H>::open_with(bytes, Default::default(), false, |id| {
         let base = dir.join(format!("sharedindex.{id}"));
@@ -212,16 +227,17 @@ pub(super) fn index_roots<H: HashKind>(
     for slot in image.slots() {
         let entry = image.entry(slot)?;
         if let Some(kind) = stored_kind(entry.mode) {
-            visit(entry.id, kind, IndexSource::Entry(entry.path));
+            visit(entry.id, kind, IndexSource::Entry(entry.path))?;
         }
     }
     for row in image.resolve_undo() {
         let row = row?;
         for (stage, item) in row.stages.into_iter().enumerate() {
             if let Some((mode, id)) = item
+                && (!diagnostic || mode & 0o170000 == 0o100000)
                 && let Some(kind) = stored_kind(mode)
             {
-                visit(id, kind, IndexSource::Undo(stage, row.path));
+                visit(id, kind, IndexSource::Undo(stage, row.path))?;
             }
         }
     }
@@ -234,14 +250,16 @@ pub(super) fn index_roots<H: HashKind>(
             Err(err) => return Err(err),
         }
         for id in trees.built.into_inner() {
-            visit(id, ObjectKind::Tree, IndexSource::CacheTree);
+            visit(id, ObjectKind::Tree, IndexSource::CacheTree)?;
         }
     }
     let mut stack = Vec::new();
     stack.extend(image.cache_tree()?);
     while let Some(node) = stack.pop() {
-        if let Some((_, id)) = node.valid {
-            visit(id, ObjectKind::Tree, IndexSource::CacheTree);
+        if let Some((_, id)) = node.valid
+            && !visit(id, ObjectKind::Tree, IndexSource::CacheTree)?
+        {
+            continue;
         }
         stack.extend(node.children);
     }
@@ -983,35 +1001,27 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             } else {
                 index.strip_prefix(&ctx.cwd).unwrap_or(&index).as_os_str().as_bytes()
             };
-            let mut corrupt = None;
-            index_roots::<H>(&store, dir, &index, |id, expected, source| {
-                if corrupt.is_some() {
-                    return;
-                }
+            visit_index(&store, dir, &index, true, |id, expected, source| {
                 let node = lookup(&mut inventory.nodes, id);
                 node.cache_tree |= matches!(source, IndexSource::CacheTree);
                 if !node.present
                     && let Some(damage) = node.damaged
                 {
                     if matches!(source, IndexSource::Entry(_)) {
-                        return;
+                        return Ok(false);
                     }
                     if damage == Damage::Decode {
-                        corrupt = Some(Error::corrupt(format!("packed object {id} is corrupt")));
-                        return;
+                        return Err(Error::corrupt(format!("packed object {id} is corrupt")));
                     }
                 }
                 if opts.connectivity && node.present && matches!(source, IndexSource::CacheTree) {
                     match reader.header(&id) {
                         Ok((kind, _)) => node.kind = Some(kind),
-                        Err(err) if reader.corrupt_entry(&err) => {
-                            corrupt = Some(err);
-                            return;
-                        }
+                        Err(err) if reader.corrupt_entry(&err) => return Err(err),
                         Err(err) => {
                             let _ = writeln!(stderr().lock(), "error: invalid cache-tree {id}: {err}");
                             inventory.errors |= 8;
-                            return;
+                            return Ok(false);
                         }
                     }
                 }
@@ -1027,36 +1037,42 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                         }
                         Err(err) if reader.corrupt_entry(&err) => {
                             if !matches!(source, IndexSource::Entry(_)) {
-                                corrupt = Some(err);
+                                return Err(err);
                             }
-                            return;
+                            return Ok(false);
                         }
-                        Err(err) if matches!(err.reason(), fori_core::Reason::Io { .. }) => {
-                            corrupt = Some(err);
-                            return;
-                        }
+                        Err(err) if matches!(err.reason(), fori_core::Reason::Io { .. }) => return Err(err),
                         Err(_) => (),
                     }
                 }
-                if !node.present && node.promised {
-                    return;
-                }
                 if !node.present && matches!(source, IndexSource::Entry(_)) {
-                    // The index marks the blob reachable before any tree walks.
+                    // Only ordinary entries can rely on a promise. Git parses
+                    // cache trees and saved regular stages before marking them.
+                    if node.promised {
+                        return Ok(true);
+                    }
                     node.reachable = true;
                     node.kind = Some(expected);
                     inventory.errors |= 2;
                 } else if !node.present || node.kind.is_some_and(|kind| kind != expected) {
-                    let _ = writeln!(stderr().lock(), "error: invalid {} {id} in index", expected.name());
+                    let location = match source {
+                        IndexSource::CacheTree => "cache-tree",
+                        IndexSource::Undo(..) => "resolve-undo",
+                        IndexSource::Entry(_) => "entry",
+                    };
+                    let _ = writeln!(
+                        stderr().lock(),
+                        "error: {id}: invalid sha1 pointer in {location} of {}",
+                        index.display()
+                    );
                     inventory.errors |= 8;
+                    return Ok(false);
                 } else {
                     node.kind = Some(expected);
                     roots.push(id);
                 }
+                Ok(true)
             })?;
-            if let Some(err) = corrupt {
-                return Err(err);
-            }
         }
     }
     drop(reader);
