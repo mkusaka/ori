@@ -5048,6 +5048,142 @@ exit 1
     check((root/'.git').is_file() and not (root/'one').exists(), 'incorrect rejected checkout state')
 
 
+def worktree_result_peer(base, trace, table, mode, change):
+    r = Repo(base/mode/change, FORI, trace, table)
+    root, admin = r.base/'linked', r.dot/'worktrees/linked'
+    saved, receipt = r.base/'saved', r.base/'receipt'
+    locked = mode == 'locked'
+    attached = mode in ('branch', 'locked')
+    if mode == 'reuse':
+        root.mkdir()
+    r.git('branch other')
+    r.env.update(PEER_GIT=str(GIT), DEST=str(root), ADMIN=str(admin), SAVED=str(saved), RECEIPT=str(receipt))
+    actions = {
+        'head': 'peer update-ref HEAD HEAD^',
+        'attach': 'peer symbolic-ref HEAD refs/heads/other',
+        'detach': 'peer update-ref --no-deref HEAD HEAD',
+        'index': 'mv "$ADMIN/index" "$SAVED"',
+        'corrupt': 'mv "$ADMIN/index" "$SAVED"; echo peer >"$ADMIN/index"',
+        'gitfile': 'mv .git "$SAVED"; cp "$SAVED" .git',
+        'common': 'mv "$ADMIN/commondir" "$SAVED"; cp "$SAVED" "$ADMIN/commondir"',
+        'stub': 'mv "$ADMIN/HEAD" "$SAVED"; cp "$SAVED" "$ADMIN/HEAD"',
+        'heads': 'mv "$ADMIN/refs/heads" "$SAVED"; cp "$SAVED" "$ADMIN/refs/heads"',
+        'backlink': 'echo peer >"$ADMIN/gitdir"',
+        'marker': 'echo peer >"$ADMIN/locked"',
+        'unlock': 'rm "$ADMIN/locked"',
+        'admin': 'mv "$ADMIN" "$SAVED"; cp -R "$SAVED" "$ADMIN"',
+        'root': 'cd ..; mv "$DEST" "$SAVED"; cp -R "$SAVED" "$DEST"',
+        'staged': 'echo saved >pending; peer add pending; echo local >pending',
+        'unrelated': 'peer branch unrelated HEAD^; echo local >pending',
+        'veto': 'peer update-ref HEAD HEAD^; exit 7',
+        'clean': ':',
+    }
+    hook = r.dot/'hooks/post-checkout'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('''#!/bin/sh
+set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+peer () { "$PEER_GIT" -c core.hooksPath=/dev/null "$@"; }
+test "$PWD" = "$DEST" || test "$(pwd -P)" = "$(cd "$DEST" && pwd -P)"
+echo "$1 $2 $3" >>"$RECEIPT"
+''' + actions[change] + '\n')
+    hook.chmod(0o755)
+    flags = '-b topic' if attached else '--detach'
+    if locked:
+        flags += ' --relative-paths --lock --reason keep'
+    if mode != 'branch':
+        flags += ' -q'
+    result = r.run('worktree add ' + flags + ' ../linked HEAD', exe=FORI)
+    check(receipt.read_text().split() == ['0' * len(r.b), r.b, '1'], (mode, change, result.stderr))
+    check((root/'one').read_bytes() == b'one\n' and (root/'two').read_bytes() == b'two\n', (mode, change))
+    check((admin/'locked').exists() == (locked and change != 'unlock'), (mode, change))
+    if locked and change != 'unlock':
+        check((admin/'locked').read_bytes() == (b'peer\n' if change == 'marker' else b'keep\n'), change)
+    if change in ('index', 'corrupt'):
+        index = admin/'index'
+        check(index.read_bytes() == b'peer\n' if change == 'corrupt' else not index.exists(), change)
+        saved.replace(index)
+    if change in ('root', 'admin', 'gitfile', 'common', 'stub', 'heads'):
+        current = {'root': root, 'admin': admin, 'gitfile': root/'.git', 'common': admin/'commondir',
+                   'stub': admin/'HEAD', 'heads': admin/'refs/heads'}[change]
+        check(saved.stat().st_ino != current.stat().st_ino, change)
+    if change == 'backlink':
+        check((admin/'gitdir').read_bytes() == b'peer\n', change)
+        (admin/'gitdir').write_bytes(os.fsencode(root/'.git') + b'\n')
+    if change in ('staged', 'unrelated'):
+        check((root/'pending').read_bytes() == b'local\n', change)
+        if change == 'staged':
+            check(r.git('show :pending', cwd=root) == b'saved', change)
+        else:
+            check(r.oid('unrelated') == r.a, change)
+    branch = b'refs/heads/topic' if attached and change != 'detach' else b''
+    if change == 'attach':
+        branch = b'refs/heads/other'
+    check(r.run('symbolic-ref -q HEAD', cwd=root).stdout.strip() == branch, (mode, change))
+    check(r.git('rev-parse HEAD', cwd=root).decode() == (r.a if change in ('head', 'veto') else r.b), change)
+    check(not list(r.dot.rglob('*.lock')), change)
+    r.git('fsck --strict', cwd=root)
+    r.git('fsck --strict')
+    expected = 7 if change == 'veto' else 0 if change in ('clean', 'staged', 'unrelated') else 128
+    check(result.returncode == expected and b'not supported by fori yet' not in result.stderr,
+          (mode, change, result.returncode, result.stderr))
+
+
+def worktree_index_result(base, trace, table, reuse, change):
+    r = Repo(base/str(reuse)/change, FORI, trace, table)
+    admin, root = r.dot/'worktrees/linked', r.base/'linked'
+    if reuse:
+        root.mkdir()
+    saved, receipt = r.base/'saved', r.base/'receipt'
+    r.env.update(ADMIN=str(admin), SAVED=str(saved), RECEIPT=str(receipt))
+    hook = r.dot/'hooks/post-index-change'
+    hook.parent.mkdir(exist_ok=True)
+    action = {'missing': ':', 'corrupt': 'echo peer >"$ADMIN/index"', 'copy': 'cp "$SAVED" "$ADMIN/index"'}
+    hook.write_text('''#!/bin/sh
+set -e
+test ! -e "$SAVED" || exit 0
+mv "$ADMIN/index" "$SAVED"
+''' + action[change] + '\n')
+    hook.chmod(0o755)
+    post = r.dot/'hooks/post-checkout'
+    post.write_text('#!/bin/sh\necho done >"$RECEIPT"\n')
+    post.chmod(0o755)
+    result = r.run('worktree add -q --detach ../linked HEAD', exe=FORI)
+    check(saved.is_file() and (root/'.git').is_file(), (reuse, change, result.stderr))
+    if change == 'copy':
+        check(result.returncode == 0 and receipt.read_bytes() == b'done\n', (reuse, change, result.stderr))
+        check((root/'two').read_bytes() == b'two\n' and not (admin/'locked').exists(), change)
+    else:
+        index = admin/'index'
+        check(index.read_bytes() == b'peer\n' if change == 'corrupt' else not index.exists(), change)
+        check(result.returncode == 128 and b'retained' in result.stderr and not receipt.exists(),
+              (reuse, change, result.returncode, result.stderr))
+        check((admin/'locked').read_bytes() == b'initializing\n' and not (root/'one').exists()
+              and not (root/'two').exists(), change)
+        saved.replace(index)
+    check(not list(r.base.glob('.fori-stage-*')) and not list(r.dot.rglob('*.lock')), change)
+    r.git('fsck --strict', cwd=root)
+    r.git('fsck --strict')
+
+
+def worktree_result_peers(base, trace, table):
+    for reuse in (False, True):
+        for change in ('missing', 'corrupt', 'copy'):
+            worktree_index_result(base/'index-hook', trace, table, reuse, change)
+    for mode in ('new', 'reuse', 'branch', 'locked'):
+        cases = ['head', 'attach', 'gitfile', 'index', 'staged', 'clean']
+        if mode in ('new', 'locked'):
+            cases += ['admin', 'root', 'backlink', 'common', 'corrupt', 'unrelated', 'veto']
+        if mode in ('branch', 'locked'):
+            cases.append('detach')
+        if mode == 'locked':
+            cases += ['marker', 'unlock']
+            if table:
+                cases += ['stub', 'heads']
+        for case in cases:
+            worktree_result_peer(base, trace, table, mode, case)
+
+
 def pending_checkout_peer(base, trace, table, event, change, reuse=False):
     r = Repo(base, FORI, trace, table)
     root, admin = base/'linked', r.dot/'worktrees/linked'
@@ -5889,6 +6025,7 @@ def retire_refs(base, trace, table):
             pending_orphan_peer(base/'unborn'/str(late)/change, trace, table, change, late)
     for change in ('nothing', 'index', 'ref', 'orig', 'lock', 'todo', 'message', 'inherit', 'config', 'patterns'):
         pending_reset_rejected(base/'reset-veto'/change, trace, table, change)
+    worktree_result_peers(base/'completed', trace, table)
     pending_rejected(base/'pending'/'rejected', trace, table)
     for event in ('reference-transaction', 'post-index-change'):
         for change in ('staged', 'busy', 'marker', 'backlink', 'gitfile', 'common', 'head', 'private'):

@@ -7064,6 +7064,38 @@ def worktree_add_inherit(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_add_hook_result(r, empty):
+    seed(r)
+    if empty:
+        r.setup('rm', '-q', '-r', '.')
+        r.setup('commit', '-qm', 'empty')
+    tip = r.setup('rev-parse', 'HEAD')
+    r.env['PEER_GIT'] = r.git
+    r.write('.git/hooks/post-checkout', b'''#!/bin/sh
+set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+peer () { "$PEER_GIT" -c core.hooksPath=/dev/null "$@"; }
+peer update-ref refs/worktree/side HEAD
+echo "$2" >note
+peer add note
+echo local >note
+exit "$HOOK_STATUS"
+''').chmod(0o755)
+    for name, status in (('active', '0'), ('veto', '7')):
+        r.env['HOOK_STATUS'] = status
+        root = r.base/name
+        if name == 'veto':
+            root.mkdir()
+        path = '../' + name
+        yield step('worktree', 'add', '-q', '--lock', '--reason', 'keep', '--relative-paths', '-b', name, path)
+        assert r.setup('-C', path, 'symbolic-ref', 'HEAD') == b'refs/heads/' + name.encode() + b'\n'
+        assert r.setup('-C', path, 'rev-parse', 'refs/worktree/side') == tip
+        assert r.setup('-C', path, 'show', ':note') == tip and (root/'note').read_bytes() == b'local\n'
+        assert (r.root/'.git/worktrees'/name/'locked').read_bytes() == b'keep\n'
+        r.setup('-C', path, 'fsck', '--strict')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_add_post_checkout(r):
     seed(r)
     r.env['PEER_GIT'] = r.git
@@ -11268,6 +11300,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.add-ambiguous': worktree_add_ambiguous,
          'worktree.add-branch-errors': worktree_add_branch_errors,
          'worktree.add-post-checkout': worktree_add_post_checkout,
+         'worktree.add-hook-branch': lambda r: worktree_add_hook_result(r, False),
+         'worktree.add-hook-empty': lambda r: worktree_add_hook_result(r, True),
          'worktree.add-inherit': worktree_add_inherit,
          'worktree.add-unrelated-peer': worktree_add_unrelated_peer,
          'worktree.add-private-peer': worktree_add_private_peer,

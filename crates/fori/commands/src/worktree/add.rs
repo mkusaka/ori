@@ -1,7 +1,8 @@
 //! Create an independent registration and populate its index through the same
 //! one-tree checkout as reset --hard. Never backdate the new worktree files.
 use super::{Context, Error, ExitStatus, HashKind, RefName, RefStore, Result, fs, refs};
-use crate::effects::registration::Pending;
+use crate::effects::registration::{Pending, unchanged};
+use crate::prune_packed::Stamp;
 use crate::{branch, effects::hooks::Hook, reset, revision};
 use fori_refs::{Change, Edit, Expected, Follow};
 use fori_repo::{RefStorage, Repository};
@@ -294,6 +295,22 @@ fn check_failed_checkout<H: HashKind>(
         return Err(Error::invalid("new worktree index changed"));
     }
     Ok(original.is_some())
+}
+
+// Both index and checkout hooks can stage files, but must leave a usable index.
+fn check_result_index<H: HashKind>(path: &Path, verified: Option<Stamp>) -> Result<Stamp> {
+    let Some(current) = Stamp::get(path)? else {
+        return Err(Error::invalid("missing worktree index after checkout"));
+    };
+    if Some(current) != verified {
+        let snapshot = crate::stage::Snapshot::<H>::read_for_lookup(path)
+            .map_err(|e| Error::invalid(format!("invalid worktree index after checkout: {e}")))?;
+        snapshot.index.verify_checksum()?;
+        if !current.matches(path) || snapshot.metadata.as_ref().map(Stamp::from_metadata) != Some(current) {
+            return Err(Error::invalid("worktree index changed during verification"));
+        }
+    }
+    Ok(current)
 }
 
 fn orphan_hint(ctx: &Context<'_>, branch: Option<&OsStr>, path: &std::path::Path) -> Result<()> {
@@ -1003,7 +1020,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 check_cleanup(&dir, &*child_store, before_orig)
             })
         };
-        let check_after = |pending: &mut Pending, child: &Context<'_>, failed: bool| {
+        let mut verified_index = None;
+        let mut check_after = |pending: &mut Pending, child: &Context<'_>, failed: bool| {
             pending.check_checkout(false, || {
                 check_head()?;
                 let original_log = failed
@@ -1020,6 +1038,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                         inherited.as_deref(),
                         patterns.as_deref(),
                     )?;
+                } else {
+                    verified_index = Some(check_result_index::<H>(&child.repo.layout.index_file, None)?);
                 }
                 Ok(())
             })
@@ -1090,17 +1110,52 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             if status != ExitStatus::Success {
                 return Ok(status);
             }
-            // The refresh in a reused directory can run post-index-change after publication.
-            if let Err(error) = check_head() {
-                pending.finish(true)?;
-                return Err(Error::invalid(format!("{error}; worktree retained at {}", dir.display())));
-            }
-            // Post-checkout failure must retain the finished registration.
+            // A refresh hook in a reused directory runs after publication.
+            // Keep the identity verified by finish across post-checkout, too.
+            let index = &child.repo.layout.index_file;
+            let capture = || -> Result<_> {
+                let pin = |path: &Path| {
+                    fori_core::open_parent_nofollow(path).map_err(|e| Error::io("pin worktree directory", path, e))
+                };
+                let mut paths = vec![child.cwd.join(".git"), dir.join("gitdir"), dir.join("commondir")];
+                if locked {
+                    paths.push(dir.join("locked"));
+                }
+                if storage == RefStorage::Reftable || refs_dir != dir {
+                    paths.extend([dir.join("HEAD"), dir.join("refs/heads")]);
+                }
+                let mut links = Vec::new();
+                for path in paths {
+                    let stamp = Stamp::get(&path)?.ok_or_else(|| Error::invalid("missing worktree metadata"))?;
+                    links.push((path, stamp));
+                }
+                let before = check_result_index::<H>(index, verified_index)?;
+                check_head()?;
+                Ok((pin(&child.cwd)?, pin(&dir)?, links, before))
+            };
+            let (root_pin, admin_pin, links, before) = match capture() {
+                Ok(result) => result,
+                Err(error) => {
+                    pending.finish(true)?;
+                    return Err(Error::invalid(format!("{error}; worktree retained at {}", dir.display())));
+                }
+            };
             pending.finish(locked)?;
             let old = fori_core::Id::<H>::null().hex();
             let (_, code) =
                 child.hook_status(Hook::WorktreeCheckout(old.as_str(), hook_id.unwrap_or(id).hex().as_str()))?;
-            return Ok(if code == 0 { ExitStatus::Success } else { ExitStatus::Code(code) });
+            if code != 0 {
+                return Ok(ExitStatus::Code(code));
+            }
+            if !unchanged(&child.cwd, &root_pin)
+                || !unchanged(&dir, &admin_pin)
+                || links.iter().any(|(path, stamp)| !stamp.matches(path))
+            {
+                return Err(Error::invalid("worktree registration changed after checkout"));
+            }
+            check_result_index::<H>(index, Some(before))?;
+            check_head()?;
+            return Ok(ExitStatus::Success);
         }
     }
     pending.finish(locked)?;
