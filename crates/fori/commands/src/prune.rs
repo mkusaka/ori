@@ -992,6 +992,48 @@ pub(super) fn recent<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> 
     Ok(ids)
 }
 
+// A prepared update can already have validated its target without publishing
+// a ref or reflog entry. Its reservation, not the draft contents, is the signal.
+fn check_ref_writers(ctx: &Context<'_>) -> Result<()> {
+    let layout = &ctx.repo.layout;
+    let busy = || Error::invalid("cannot prune during a reference transaction");
+    let mut pending = Vec::new();
+    for dir in fsck::worktrees(layout)? {
+        match layout.ref_storage {
+            fori_repo::RefStorage::Reftable => {
+                if Stamp::get(&dir.join("reftable/tables.list.lock"))?.is_some() {
+                    return Err(busy());
+                }
+            }
+            fori_repo::RefStorage::Files => {
+                if Stamp::get(&dir.join("HEAD.lock"))?.is_some() || Stamp::get(&dir.join("packed-refs.lock"))?.is_some()
+                {
+                    return Err(busy());
+                }
+                pending.push(dir.join("refs"));
+            }
+        }
+    }
+    while let Some(dir) = pending.pop() {
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Err(Error::invalid("invalid refs directory during prune")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io("stat", dir, e)),
+        }
+        for entry in fs::read_dir(&dir).map_err(|e| Error::io("list refs", &dir, e))? {
+            let entry = entry.map_err(|e| Error::io("list refs", &dir, e))?;
+            if entry.file_name().as_bytes().ends_with(b".lock") {
+                return Err(busy());
+            }
+            if entry.file_type().map_err(|e| Error::io("stat ref", entry.path(), e))?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 // A writer can have stored blobs that only its unpublished index mentions.
 // Don't parse its draft: it can still be empty or partially written.
 fn index_generations(ctx: &Context<'_>) -> Result<Vec<(PathBuf, Option<Stamp>)>> {
@@ -1227,6 +1269,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     if Stamp::get(&shallow)? != prior {
         return Err(Error::invalid("shallow boundary changed"));
     }
+    if !opts.dry && !victims.is_empty() {
+        check_ref_writers(ctx)?;
+    }
     walk(roots(ctx, &store)?, &mut live)?;
     victims.retain(|(id, _, _)| !live.contains(id));
     let order = if opts.dry { Vec::new() } else { removal_order(&store, &victims)? };
@@ -1280,8 +1325,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     } else {
         None
     };
-    if !order.is_empty() && indexes.as_ref() != Some(&index_generations(ctx)?) {
-        return Err(Error::invalid("index reachability changed during prune"));
+    if !order.is_empty() {
+        check_ref_writers(ctx)?;
+        if indexes.as_ref() != Some(&index_generations(ctx)?) {
+            return Err(Error::invalid("index reachability changed during prune"));
+        }
     }
     let mut touched = prune_packed::Touched::default();
     for slot in order {

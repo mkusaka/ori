@@ -68,6 +68,11 @@ def publish(r, case, oid):
         check(r.git('rev-parse refs/tags/peer@{1}') == oid.encode(), 'missing log root')
     elif case == 'index':
         r.git('update-index --add --cacheinfo 100644,' + oid + ',peer')
+    elif case == 'ref-lock':
+        if r.git('rev-parse --show-ref-format') == b'reftable':
+            (r.dot / 'reftable/tables.list.lock').touch()
+        else:
+            (r.dot / 'refs/tags/peer.lock').write_text(oid + '\n')
     elif case == 'draft':
         r.env['GIT_INDEX_FILE'] = str(r.dot / 'index.lock')
         try:
@@ -135,7 +140,9 @@ def blocked(r, case, ids):
         if other:
             check(r.git('cat-file blob ' + other) == b'independent peer', 'lost unrelated object')
     else:
-        if case == 'draft':
+        if case == 'ref-lock':
+            check(status == 128 and b'reference transaction' in err, (case, status, err))
+        elif case == 'draft':
             check(status == 128 and b'index is locked' in err, (case, status, err))
         else:
             check(status == 128 and (b'reachability changed' in err or b'shallow boundary changed' in err), (case, status))
@@ -194,7 +201,7 @@ def run(base, kind, native):
         loose(seed, oid.decode()).unlink()
     ids = ids[:small]
     for case in ('stable', 'unrelated', 'log', 'index', 'linked', 'tree', 'operation', 'pack', 'unindexed',
-                 'fresh', 'keep', 'shallow', 'sequencer', 'draft', 'replacement'):
+                 'fresh', 'keep', 'shallow', 'sequencer', 'draft', 'replacement', 'ref-lock'):
         blocked(Repo(base / case, FORI, {}, table, seed=seed), case, ids)
 
 

@@ -254,6 +254,9 @@ jobs:
       - name: Protect loose objects staged while recent-object hooks run
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_recent.py" --kind '${{ matrix.kind }}' --native
+      - name: Protect objects during prepared reference transactions
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_ref_transaction.py" --kind '${{ matrix.kind }}' --native
       - name: Protect blobs before a concurrent index publication
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_index.py" --kind '${{ matrix.kind }}' --native
