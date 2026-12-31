@@ -76,8 +76,14 @@ static void gate(const char *kind, const char *path) {
         if (getpid() != getsid(0)) { errno = saved; return; }
         // Count each kind independently in a fresh process.
         static _Atomic unsigned int count;
-        if (!op || !*op || (!strcmp(op,kind) &&
-                atomic_fetch_add(&count,1)+1 == strtoul(getenv("OV_NTH"),NULL,10))) {
+        // OV_NTH may list several ordinals of the kind, for one stop each.
+        int stop = !op || !*op;
+        if (!stop && !strcmp(op,kind)) {
+            unsigned long at = atomic_fetch_add(&count,1)+1;
+            for (const char *p = getenv("OV_NTH"); p; p = strchr(p,','), p = p ? p+1 : p)
+                stop |= strtoul(p,NULL,10) == at;
+        }
+        if (stop) {
             char line[64];
             int n = snprintf(line,sizeof line,"%s\n",kind);
             if (n <= 0 || n >= sizeof line || write(atoi(fd),line,n) != n) _exit(125);
