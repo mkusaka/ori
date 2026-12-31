@@ -5,34 +5,6 @@ use fori_core::{Error, Result};
 use fori_repo::{Config, Scope, Source};
 use std::{ops::Range, path::Path};
 
-/// One command transition. Git gives an interactive editor the real path,
-/// not a lockfile: it may itself run a config writer or save by rename.
-pub(super) enum Transition<'a> {
-    Editor,
-    Rewrite(Request<'a>),
-}
-
-impl Transition<'_> {
-    pub(super) fn execute(
-        self,
-        ctx: &super::Command<'_>,
-        path: &Path,
-        display: &Path,
-        comment: Option<&[u8]>,
-    ) -> Result<Outcome> {
-        match self {
-            Self::Editor => {
-                super::editor::edit_config(ctx.config, ctx.cwd, path)?;
-                Ok(Outcome::Changed)
-            }
-            Self::Rewrite(request) => {
-                let timeout = ctx.config.integer("core.configlocktimeout", 1000)?;
-                effects::config::apply(path, request, timeout, display, comment)
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum LocalPair<'a> {
     Check(&'a [u8]),

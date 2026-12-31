@@ -77,6 +77,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         },
         action,
         args,
+        |cmd| ctx.repo.child_env(cmd),
     )
 }
 
@@ -92,6 +93,13 @@ pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> 
         &mut Command { config: input.as_ref().unwrap_or(&ctx.config), layout: None, cwd: &ctx.cwd, out: ctx.out },
         action,
         args,
+        |cmd| {
+            fori_core::child::prepare_path(cmd);
+            cmd.env("GIT_PREFIX", "");
+            if let Some(parameters) = fori_repo::child_parameters(&ctx.overrides) {
+                cmd.env("GIT_CONFIG_PARAMETERS", parameters);
+            }
+        },
     )
 }
 
@@ -202,7 +210,12 @@ fn blob<H: fori_core::HashKind>(ctx: &Context<'_>, name: &[u8], data: &mut Vec<u
     Ok(())
 }
 
-fn execute(ctx: &mut Command<'_>, action: Action, args: Args<'_>) -> Result<ExitStatus> {
+fn execute(
+    ctx: &mut Command<'_>,
+    action: Action,
+    args: Args<'_>,
+    prepare: impl FnOnce(&mut std::process::Command),
+) -> Result<ExitStatus> {
     let explicit = location(ctx, args.location)?;
     let matcher = match Matcher::new(args.pattern, args.fixed) {
         Ok(matcher) => matcher,
@@ -233,10 +246,10 @@ fn execute(ctx: &mut Command<'_>, action: Action, args: Args<'_>) -> Result<Exit
     let key = args.operands.first().copied().unwrap_or_default();
     let other = args.operands.get(1).copied();
     let value;
-    let transition = match action {
-        Action::Edit => edit::Transition::Editor,
+    let request = match action {
+        Action::Edit => return editor::edit_config(ctx.config, ctx.base(), &path, prepare),
         _ if args.operands.is_empty() => return Ok(ExitStatus::Usage),
-        Action::Rename | Action::Remove => edit::Transition::Rewrite(Request::Section { old: key, new: other }),
+        Action::Rename | Action::Remove => Request::Section { old: key, new: other },
         _ => {
             if args.color
                 && let Some(v) = other
@@ -245,18 +258,12 @@ fn execute(ctx: &mut Command<'_>, action: Action, args: Args<'_>) -> Result<Exit
                     .map_err(|_| Error::invalid(format!("cannot parse color '{}'", String::from_utf8_lossy(v))))?;
             }
             value = other.map(|v| convert(args.kind, Some(v), key, String::new)).transpose()?;
-            edit::Transition::Rewrite(Request::Pair {
-                key,
-                value: value.as_deref(),
-                matcher,
-                all: args.all,
-                append: args.append,
-            })
+            Request::Pair { key, value: value.as_deref(), matcher, all: args.all, append: args.append }
         }
     };
     let display = path.strip_prefix(ctx.cwd).unwrap_or(&path);
-    let outcome = match transition.execute(ctx, &path, display, args.comment) {
-        Err(e) if action == Action::Edit => return Err(e),
+    let timeout = ctx.config.integer("core.configlocktimeout", 1000)?;
+    let outcome = match crate::effects::config::apply(&path, request, timeout, display, args.comment) {
         Ok(outcome) => outcome,
         Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => {
             eprintln!("error: could not lock config file {}: File exists", display.display());

@@ -1,6 +1,13 @@
-use crate::Context;
+use crate::{Context, ExitStatus};
 use fori_core::{Error, Result};
-use std::{ffi::OsString, fs, os::unix::ffi::OsStringExt, path::Path};
+use std::{
+    ffi::OsString,
+    fs,
+    io::ErrorKind,
+    os::unix::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 pub(crate) fn comment<'a>(ctx: &'a Context<'_>) -> Result<&'a [u8]> {
     comment_prefix(&ctx.repo.config)
@@ -27,8 +34,68 @@ pub(crate) fn program(config: &fori_repo::Config) -> Result<OsString> {
         .ok_or_else(|| Error::invalid("Terminal is dumb, but EDITOR unset"))
 }
 
-pub(super) fn edit_config(config: &fori_repo::Config, cwd: &Path, path: &Path) -> Result<()> {
-    launch(program(config)?, cwd, path, None)
+// An editor may save by rename. Resolve even a dangling final link so it
+// creates the target instead of replacing the link. Only the leaf may be absent.
+fn config_target(path: &Path) -> Result<PathBuf> {
+    let mut target = path.to_owned();
+    for _ in 0..=33 {
+        let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+            return target.canonicalize().map_err(|e| Error::io("resolve config", &target, e));
+        };
+        let dir = parent.canonicalize().map_err(|e| Error::io("resolve config", parent, e))?;
+        let file = dir.join(name);
+        match file.read_link() {
+            Ok(link) => target = dir.join(link),
+            Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => return Ok(file),
+            Err(e) => return Err(Error::io("resolve config", file, e)),
+        }
+    }
+    Err(Error::invalid("too many nested symlinks in config path"))
+}
+
+pub(super) fn edit_config(
+    config: &fori_repo::Config,
+    cwd: &Path,
+    path: &Path,
+    prepare: impl FnOnce(&mut Command),
+) -> Result<ExitStatus> {
+    // show_editor runs Git's default config callback even with GIT_EDITOR set.
+    for (index, entry @ (_, key, value)) in config.entries().enumerate() {
+        match key {
+            b"core.editor" if value.is_none() => return Err(Error::invalid("missing value for 'core.editor'")),
+            b"core.autocrlf" if value.is_some_and(|v| v.eq_ignore_ascii_case(b"input")) => (),
+            b"core.filemode"
+            | b"core.trustctime"
+            | b"core.quotepath"
+            | b"core.symlinks"
+            | b"core.ignorecase"
+            | b"core.bare"
+            | b"core.ignorestat"
+            | b"core.autocrlf"
+            | b"core.precomposeunicode" => {
+                super::boolean(key, value)?;
+            }
+            _ => crate::validate_advice_entry(config, cwd, index, entry, false)?,
+        }
+    }
+    let editor = match program(config) {
+        Ok(editor) => editor,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return Ok(ExitStatus::Negative);
+        }
+    };
+    if editor == ":" {
+        return Ok(ExitStatus::Success);
+    }
+    let target = config_target(path)?;
+    match invoke(&editor, cwd, &target, prepare) {
+        Ok(()) => Ok(ExitStatus::Success),
+        Err(e) => {
+            eprintln!("error: {e}");
+            Ok(ExitStatus::Negative)
+        }
+    }
 }
 
 pub(crate) fn launch(editor: OsString, cwd: &Path, path: &Path, ctx: Option<&Context<'_>>) -> Result<()> {
@@ -39,13 +106,19 @@ fn launch_in(editor: OsString, cwd: &Path, path: &Path, repo: Option<&fori_repo:
     if editor == ":" {
         return Ok(());
     }
-    let mut command = fori_core::child::shell(&editor, true);
+    invoke(&editor, cwd, path, |cmd| {
+        if let Some(repo) = repo {
+            repo.child_env(cmd);
+        }
+    })
+}
+
+fn invoke(editor: &std::ffi::OsStr, cwd: &Path, path: &Path, prepare: impl FnOnce(&mut Command)) -> Result<()> {
+    let mut command = fori_core::child::shell(editor, true);
     command.arg(path).current_dir(cwd);
-    if let Some(repo) = repo {
-        repo.child_env(&mut command);
-    }
+    prepare(&mut command);
     let status = fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", path, e))?;
-    fori_core::child::report_signal(&editor, status);
+    fori_core::child::report_signal(editor, status);
     if !status.success() {
         return Err(Error::invalid("there was a problem with the editor"));
     }
