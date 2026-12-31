@@ -3383,6 +3383,161 @@ def check_noop_bitmap(repo, tool):
     git('rev-list', '--test-bitmap', 'HEAD')
 
 
+def check_unrelated_kept(repo, tool, case):
+    seed(repo)
+    git = repo.setup
+    oid = git('hash-object', '-w', '--stdin', data=b'unrelated')
+    git('pack-objects', '.git/objects/pack/pack', data=oid)
+    git('prune-packed')
+    directory = repo.root / '.git/objects/pack'
+    kept, = directory.glob('*.idx')
+    kept.with_suffix('.keep').write_bytes(b'untouched\n')
+    before = {p: stamp for p, stamp in verification_image(repo).items() if p.parent == directory}
+    flag = '--keep-pack=' + kept.with_suffix('.pack').name if case.endswith('named') else '--no-pack-kept-objects'
+    candidate(repo, tool, 'repack', '-adnb', flag)
+    after = verification_image(repo)
+    assert all(after.get(path) == stamp for path, stamp in before.items())
+    added, = set(directory.glob('*.idx')) - {kept}
+    assert added.with_suffix('.bitmap').is_file()
+    assert oid.strip() not in git('show-index', data=added.read_bytes())
+    git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--full', '--strict')
+
+
+def check_local_kept(repo, tool, case):
+    location, mode = case.removeprefix('local-kept-').split('-')
+    seed(repo)
+    git = repo.setup
+    root = repo.root / '.git/objects'
+    directory = root / 'pack'
+    alternate = repo.root / 'borrowed'
+    (alternate / 'pack').mkdir(parents=True)
+    blob = git('rev-parse', 'HEAD:a').strip()
+    name = blob.decode()
+    source = root / name[:2] / name[2:]
+    if location == 'packed':
+        git('pack-objects', 'borrowed/pack/pack', data=blob + b'\n')
+        source.unlink()
+    elif location != 'empty':
+        destination = alternate / name[:2] / name[2:]
+        destination.parent.mkdir()
+        destination.write_bytes(source.read_bytes())
+        if location == 'loose':
+            source.unlink()
+    repo.write('.git/objects/info/alternates', b'../../borrowed\n')
+    git('repack', '-adln')
+    base, = directory.glob('*.idx')
+    marker = base.with_suffix('.keep')
+    marker.write_bytes(b'local donor\n')
+    git('commit', '--allow-empty', '-qm', 'second')
+    flags = {'bitmap': ['-b'], 'on': ['--pack-kept-objects'], 'both': ['-b', '--pack-kept-objects'],
+             'off': ['-b', '--no-pack-kept-objects'], 'config': ['-b']}[mode]
+    if mode == 'config':
+        git('config', 'repack.packKeptObjects', 'false')
+    protected = {path: stamp for path, stamp in verification_image(repo).items()
+                 if alternate in path.parents or path.parent == directory}
+    candidate(repo, tool, 'repack', '-adln', *flags)
+    after = verification_image(repo)
+    assert all(after.get(path) == stamp for path, stamp in protected.items()), case
+    added, = set(directory.glob('*.idx')) - {base}
+    actual = {line.split()[1] for line in git('show-index', data=added.read_bytes()).splitlines()}
+    expected = {git('rev-parse', 'HEAD').strip()}
+    if mode not in ('off', 'config'):
+        expected.update(git('rev-parse', 'HEAD^', 'HEAD^{tree}').splitlines())
+        if location == 'empty':
+            expected.add(blob)
+    assert actual == expected, (case, actual, expected)
+    assert not list(directory.glob('*.bitmap'))
+    git('verify-pack', str(added))
+    git('fsck', '--full', '--strict')
+
+
+def check_repack_kept(repo, tool, case):
+    mode = case.removeprefix('repack-kept-')
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    base, = directory.glob('*.idx')
+    marker = base.with_suffix('.keep')
+    if mode not in ('named', 'named-on', 'named-config', 'mixed'):
+        marker.write_bytes(b'preserve this donor\n')
+    named = mode.startswith(('named', 'both')) or mode == 'mixed'
+    keep = ['--keep-pack=' + base.with_suffix('.pack').name] if named else []
+    protected = {base}
+    if mode == 'mixed':
+        git('commit', '--allow-empty', '-qm', 'marked')
+        git('repack', '-dn')
+        marked, = set(directory.glob('*.idx')) - protected
+        marked.with_suffix('.keep').write_bytes(b'include but retain\n')
+        protected.add(marked)
+    original = {path: (path.stat().st_ino, path.read_bytes()) for index in protected
+                for path in (index, index.with_suffix('.pack'), index.with_suffix('.keep')) if path.exists()}
+    if not mode.startswith('idle'):
+        git('commit', '--allow-empty', '-qm', 'new tip')
+    if mode == 'retire':
+        git('repack', '-dn')
+        donor, = set(directory.glob('*.idx')) - protected
+        git('commit', '--allow-empty', '-qm', 'after donor')
+    on = '--pack-kept-objects'
+    off = '--no-pack-kept-objects'
+    flags = {
+        'on': [on], 'off': [off], 'last-on': [off, on], 'last-off': [on, off],
+        'bitmap': ['-b'], 'bitmap-off': ['-b', off], 'bitmap-on': ['-b', on],
+        'config': [], 'config-off': ['-b'], 'override-on': [on], 'override-off': [off],
+        'named': ['-b'], 'named-on': [on], 'named-config': ['-b'], 'both': ['-b'],
+        'both-on': [on, '-b'], 'mixed': [on, '-b'], 'retire': [on], 'loosen': [on],
+        'incremental': [on], 'incremental-config': [], 'midx': ['-b', '-m', on],
+        'midx-off': ['-b', '-m', off], 'idle': [on], 'idle-off': ['-b', off],
+        'bad': [off],
+    }[mode]
+    if mode in ('config', 'override-off', 'named-config', 'incremental-config'):
+        git('config', 'repack.packKeptObjects', 'true')
+    elif mode in ('config-off', 'override-on'):
+        git('config', 'repack.packKeptObjects', 'false')
+    elif mode == 'bad':
+        git('config', 'repack.packKeptObjects', 'not-a-boolean')
+    selection = '-dn' if mode.startswith('incremental') else '-Adn' if mode == 'loosen' else '-adn'
+    args = ['repack', selection, *flags, *keep]
+    if mode == 'bad':
+        before = verification_image(repo)
+        code, out, err = repo.call(tool, args)
+        assert code == 128 and not out and err and verification_image(repo) == before, (case, code, out, err)
+        return
+    candidate(repo, tool, *args)
+    for path, (inode, content) in original.items():
+        assert path.read_bytes() == content, (case, path)
+        # Git can reinstall identical output at the same name on an idle rewrite.
+        if tool != repo.git or mode != 'idle' or path.suffix == '.keep':
+            assert path.stat().st_ino == inode, (case, path)
+    assert marker.exists() == (mode not in ('named', 'named-on', 'named-config', 'mixed'))
+    if mode == 'retire':
+        assert not donor.exists() and not donor.with_suffix('.pack').exists()
+
+    def members(index):
+        return {line.split()[1] for line in git('show-index', data=index.read_bytes()).splitlines()}
+
+    wanted = set(git('rev-list', '--objects', '--all', '--no-object-names').splitlines())
+    if named or mode.startswith('incremental') or mode in ('off', 'last-off', 'bitmap-off', 'config-off',
+                                                          'override-off', 'midx-off', 'idle-off'):
+        wanted -= members(base)
+    added = set(directory.glob('*.idx')) - protected
+    if mode.startswith('idle'):
+        assert not added
+    else:
+        index, = added
+        assert members(index) == wanted, (case, members(index), wanted)
+        git('verify-pack', str(index))
+    if '-m' in flags:
+        git('multi-pack-index', 'verify')
+        assert base.name.encode() in (directory / 'multi-pack-index').read_bytes()
+    bitmap = mode in ('bitmap', 'bitmap-on', 'midx', 'midx-off')
+    assert len(list(directory.glob('*.bitmap'))) == int(bitmap), case
+    if bitmap:
+        git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--full', '--strict')
+
+
 def check_kept_bitmap(repo, tool):
     seed(repo)
     git = repo.setup
@@ -10454,6 +10609,13 @@ def main():
                   'tree-checkout',
                   'cruft-input',
                   'partial-bitmap',
+                  'unrelated-kept-named', 'unrelated-kept-marker',
+                  *(f'local-kept-{location}-{mode}' for location in ('loose', 'packed', 'duplicate', 'empty')
+                    for mode in ('bitmap', 'on', 'both', 'off', 'config')),
+                  *(f'repack-kept-{mode}' for mode in ('on', 'off', 'last-on', 'last-off', 'bitmap', 'bitmap-off',
+                    'bitmap-on', 'config', 'config-off', 'override-on', 'override-off', 'named', 'named-on',
+                    'named-config', 'both', 'both-on', 'mixed', 'retire', 'loosen', 'incremental', 'incremental-config',
+                    'midx', 'midx-off', 'idle', 'idle-off', 'bad')),
                   'kept-bitmap',
                   'noop-bitmap',
                   'gc-worktrees',
@@ -10967,6 +11129,12 @@ def main():
                 check_borrowed_geometry(repo, args.fori.resolve())
             elif case == 'fsck-type':
                 check_fsck_type(repo, args.fori.resolve())
+            elif case.startswith('unrelated-kept-'):
+                check_unrelated_kept(repo, args.fori.resolve(), case)
+            elif case.startswith('local-kept-'):
+                check_local_kept(repo, args.fori.resolve(), case)
+            elif case.startswith('repack-kept-'):
+                check_repack_kept(repo, args.fori.resolve(), case)
             elif case == 'kept-bitmap':
                 check_kept_bitmap(repo, args.fori.resolve())
             elif case == 'pack-islands':

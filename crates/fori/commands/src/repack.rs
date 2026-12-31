@@ -158,6 +158,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let cfg = &ctx.repo.config;
     let mut opts = Options::defaults(ctx)?;
     let mut bitmap = write_bitmaps(ctx)?;
+    let mut pack_kept = cfg.raw("repack.packkeptobjects").map(fori_repo::config_boolean).transpose()?;
     let mut cruft = false;
     let mut explicit_expiration = false;
     let mut keep = false;
@@ -186,7 +187,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--dry-run" => dry = true,
             raw if let Some(value) = raw.strip_prefix(b"--filter-to=") => external = Some(value),
             raw if let Some(value) = raw.strip_prefix(b"--filter=") => filters.push(value),
-            b"--pack-kept-objects" => opts.pack_kept = true,
+            b"--pack-kept-objects" | b"--no-pack-kept-objects" => pack_kept = Some(arg == "--pack-kept-objects"),
             b"--path-walk" | b"--no-path-walk" => path_walk = Some(arg == "--path-walk"),
             raw if let Some(value) = raw.strip_prefix(b"--max-pack-size=") => {
                 let Some(size) = pack_size(Some(value)) else { return Ok(ExitStatus::Usage) };
@@ -299,8 +300,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("pack size limit with special repack layout"));
     }
     let kept_geometry = geometry.is_some() && !incremental && !cruft && !opts.local;
-    if opts.pack_kept && ((filters.is_empty() && !kept_geometry) || dropping) {
-        return Err(Error::unsupported("pack-kept-objects without a repack filter"));
+    let ordinary = !incremental && !cruft && !keep && geometry.is_none();
+    if pack_kept == Some(true) && (dropping || (filters.is_empty() && !kept_geometry && !ordinary)) {
+        return Err(Error::unsupported("pack-kept-objects with special repack layout"));
     }
     if dropping && external.is_some() {
         return Err(Error::invalid("options '--drop-filtered' and '--filter-to' cannot be used together"));
@@ -456,6 +458,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if !keep_names.is_empty() {
         opts.bases = BasePacks::Named(keep_names);
     }
+    // Incremental packing excludes every already packed object, including kept copies.
+    opts.pack_kept = pack_kept.unwrap_or(false) && opts.selection != Selection::Incremental;
     if incremental {
         opts.midx = false;
         return match ctx.repo.layout.format {
@@ -468,7 +472,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if bitmap && !opts.midx {
         if automatic && matches!(opts.selection, Selection::Incremental | Selection::Geometric(_)) {
             bitmap = false;
-        } else if !automatic && matches!(opts.selection, Selection::All | Selection::Loosen) {
+        } else if pack_kept.is_none() && !automatic && matches!(opts.selection, Selection::All | Selection::Loosen) {
             opts.pack_kept = true;
         }
     }
@@ -626,6 +630,9 @@ pub(super) fn gc<H: HashKind>(
 ) -> Result<Prepared<H>> {
     let mut opts = Options::defaults(ctx)?;
     let cfg = &ctx.repo.config;
+    if cfg.get("repack.packkeptobjects").is_some() {
+        return Err(Error::unsupported("repack layout settings"));
+    }
     opts.quiet = true;
     opts.delete = true;
     opts.local = true;
@@ -695,7 +702,7 @@ pub(super) fn geometric_task<H: HashKind>(
             Selection::Loosen
         }
     };
-    if write_bitmaps(ctx)? || cfg.get("gc.maxcruftsize").is_some() {
+    if write_bitmaps(ctx)? || cfg.get("gc.maxcruftsize").is_some() || cfg.get("repack.packkeptobjects").is_some() {
         return Err(Error::unsupported("geometric maintenance pack layout"));
     }
     prepare(ctx, opts).map(Some)
@@ -756,8 +763,8 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     if opts.bitmap && opts.local && !opts.rollup && store.dirs().nth(1).is_some() {
         let _ =
             writeln!(io::stderr().lock(), "warning: disabling bitmap writing, as some objects are not being packed");
+        // Git resolves kept-object selection before disabling local bitmaps.
         opts.bitmap = false;
-        opts.pack_kept = false;
     }
     if opts.bitmap
         && !opts.rollup
@@ -774,9 +781,7 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     if storage.shared_repository != 0 && (opts.selection != Selection::Incremental || opts.delete || opts.midx) {
         return Err(Error::unsupported("shared repack layout"));
     }
-    if (opts.pack_limit.is_none() && cfg.get("pack.packsizelimit").is_some())
-        || cfg.get("repack.packkeptobjects").is_some()
-    {
+    if opts.pack_limit.is_none() && cfg.get("pack.packsizelimit").is_some() {
         return Err(Error::unsupported("repack layout settings"));
     }
     let partial = crate::fsck::has_promisor(ctx)?;
@@ -979,6 +984,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     }
     let mut old = Vec::new();
     let mut skip = HashSet::new();
+    // Duplicating .keep members never overrides --keep-pack or --local.
+    // Keep the complete skip set for retirement and filtered complements.
+    let mut excluded = HashSet::new();
     let mut ages = cruft::Ages::<H>::default();
     let mut packs = if retire && opts.selection == Selection::All {
         prune_packed::repack_catalogs::<H>(&dir)?
@@ -1074,7 +1082,11 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             if fori_odb::temporary_pack(&pack.path) {
                 continue;
             }
-            pack.mark(&mut skip)?;
+            if opts.pack_kept && bases.contains(&pack.path) {
+                pack.mark(&mut excluded)?;
+            } else {
+                pack.mark(&mut skip)?;
+            }
         } else {
             if opts.selection == Selection::Cruft
                 || times.is_some()
@@ -1102,13 +1114,14 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     }
     // Traversal must continue through borrowed commits even for --local:
     // some of their dependencies may only exist here.
+    let omit = if opts.pack_kept { &mut excluded } else { &mut skip };
     for alternate in store.dirs().skip(1) {
         if opts.local {
             count_objects::loose_files::<H>(alternate, |_, id| {
                 if let Some(id) = id
                     && (seen.contains(&id) || opts.selection == Selection::Cruft && ages.age(&id).is_some())
                 {
-                    skip.insert(id);
+                    omit.insert(id);
                 }
                 Ok(())
             })?;
@@ -1117,7 +1130,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             for pack in catalogs::<H>(&alternate.join("pack"))? {
                 for id in ids.iter().chain(ages.ids().filter(|_| opts.selection == Selection::Cruft)) {
                     if pack.catalog.find(id)?.is_some() {
-                        skip.insert(*id);
+                        omit.insert(*id);
                     }
                 }
             }
@@ -1141,8 +1154,16 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             Ok(())
         })?;
     }
-    if !opts.pack_kept {
-        ids.retain(|id| !skip.contains(id));
+    let marked_count = ids.len();
+    if !omit.is_empty() {
+        ids.retain(|id| !omit.contains(id));
+    }
+    // A kept pack outside the walk does not make its bitmap incomplete.
+    let write_bitmap = opts.bitmap && (opts.midx || ids.len() == marked_count);
+    if skip.is_empty() {
+        skip = excluded;
+    } else {
+        skip.extend(excluded);
     }
     if u32::try_from(ids.len()).is_err() {
         return Err(Error::unsupported("too many objects for one pack"));
@@ -1184,7 +1205,6 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         }
     }
     let partial = opts.bitmap && opts.midx && (!retire || !skip.is_empty());
-    let write_bitmap = opts.bitmap && (opts.midx || opts.pack_kept || skip.is_empty());
     // The bitmap builder has its own OID lookup and edge storage. Release
     // the marking sets before allocating either of them.
     drop(seen);
