@@ -138,7 +138,7 @@ def design(batch, algo, refs):
                 rows.append(dict(row, id='paced-' + row['id'], ops=' '.join(paced), paced=True))
     if batch == 'upkeep':
         rows = [dict(id='upkeep-' + size, size=size, ops='upkeep') for size in ('small', 'go', 'linux')]
-    if batch == 'local':
+    if batch in ('local', 'many'):
         rows.append(dict(id='many', size='many', ops='many'))
     if not rows or len(rows) * 10 > 256:
         raise ValueError('invalid DESIGN batch')

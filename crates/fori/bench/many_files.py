@@ -19,6 +19,7 @@ def fixture(root, git, snapshot, tiny):
     os.chdir(repo)
     git('init', '-qb', 'main')
     git('config', 'gc.auto', '0')
+    git('config', 'maintenance.auto', 'false')
     n = 10 if tiny else 100
     for i in range(n):
         folder = Path(str(i))

@@ -263,6 +263,7 @@ def packed_replay(git, label, directory):
     os.chdir(directory)
     git("init", "-q", "-b", "topic")
     git("config", "gc.auto", "0")
+    git("config", "maintenance.auto", "false")
     sp.run(
         [os.environ["FORI_SERVER"], "fast-import", "--quiet"],
         input=history(1),
