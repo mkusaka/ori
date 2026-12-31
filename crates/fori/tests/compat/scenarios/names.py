@@ -2320,6 +2320,27 @@ def invalid_tags(r):
     yield step('show-ref')
 
 
+def relocate_settings(r):
+    seed(r)
+    r.setup('branch', 'team.topic')
+    r.setup('config', 'branch.team.topic.remote', '.')
+    r.setup('config', 'branch.team.topic.merge', 'refs/heads/main')
+    r.setup('config', '--add', 'branch.team.topic.merge', 'refs/heads/other')
+    r.setup('config', 'branch.team.topic.description', 'original')
+    r.setup('config', 'branch.team.topic.extra.description', 'unrelated')
+    r.setup('config', 'branch.backup.description', 'existing')
+    r.setup('worktree', 'add', '-q', '../linked', 'team.topic')
+    yield step('branch', '-c', 'team.topic', 'backup')
+    yield step('config', '--get-all', 'branch.backup.description')
+    yield step('branch', '-m', 'team.topic', 'team.next')
+    yield step('-C', '../linked', 'symbolic-ref', 'HEAD')
+    yield step('config', '--get-all', 'branch.team.next.merge')
+    yield step('config', '--get-regexp', '^branch[.]')
+    yield step('branch', '-M', 'backup', 'team.topic')
+    yield step('config', '--get-regexp', '^branch[.]')
+    yield step('show-ref', '--heads')
+
+
 def relocate_destinations(r):
     seed(r)
     r.setup('branch', 'source')
@@ -5335,6 +5356,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.mark-dangling': mark_dangling, 'names.create-marks': create_marks,
          'names.relocate-previous': relocate_previous, 'names.relocate-marks': relocate_marks,
          'names.relocate-errors': relocate_errors,
+         'names.relocate-settings': relocate_settings,
          'names.create-push-mapping': create_push_mapping,
          'names.check-branch-config': check_branch_config, 'names.check-ref-usage': check_ref_usage,
          'names.rejected-branch-marks': rejected_branch_marks, 'names.check-branch-scope': check_branch_scope,

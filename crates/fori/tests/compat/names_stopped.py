@@ -3664,6 +3664,102 @@ def relocation_destination(base, trace, table, algorithm):
         r.git('fsck --full --strict')
 
 
+def relocation_config(base, trace, table, algorithm):
+    for case, mode, peer in (
+        ('early-source', '-m', 'config branch.topic.description peer'),
+        ('early-target', '-c', 'config branch.moved.remote peer'),
+        ('early-merge', '-c', 'config --add branch.topic.merge refs/heads/peer'),
+        ('early-unrelated', '-m', 'config branch.topic.extra.description peer'),
+        ('late-source', '-c', 'config branch.topic.description peer'),
+        ('late-target', '-m', 'config branch.moved.description peer'),
+        ('late-merge', '-m', 'config --add branch.topic.merge refs/heads/peer'),
+        ('late-unrelated', '-c', 'config branch.other.description peer'),
+        ('recreated', '-m', 'branch topic HEAD~'),
+        ('copy-source', '-c', 'branch -f topic HEAD~'),
+        ('copy-alias', '-c', 'symbolic-ref refs/heads/topic refs/heads/main'),
+        ('target-tip', '-m', 'branch -f moved HEAD~'),
+        ('target-alias', '-c', 'symbolic-ref refs/heads/moved refs/heads/main'),
+    ):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        if FORI == r.upstream:
+            return  # Native publication guards; Git performs the peer edit.
+        r.git('branch topic')
+        r.git('config branch.topic.description original')
+        r.git('config branch.topic.remote .')
+        r.git('config branch.topic.merge refs/heads/main')
+        command = f'branch {mode} topic moved'
+        early = case.startswith('early-')
+        unrelated = case.endswith('-unrelated')
+        gate = 'create config.lock'
+        if early:
+            gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
+        history = r.git('reflog show --format=%H:%gs topic')
+        observed = []
+
+        def state():
+            return (r.git('for-each-ref --format=%(refname):%(objectname):%(symref)'),
+                    r.git('symbolic-ref HEAD'), (r.dot / 'config').read_bytes())
+
+        status = r.overlap(command, gate, peer, pause_candidate=True, success=(unrelated, True),
+                           receipt=lambda: observed.append(state()), expected_stdout=b'')
+        check(status == (0 if unrelated else 128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+        if unrelated:
+            key = 'topic.extra' if early else 'other'
+            check(r.git(f'config branch.{key}.description') == b'peer', case)
+            check(r.git('config branch.moved.description') == b'original' and r.oid('moved') == r.b, case)
+        else:
+            check(observed == [state()], (case, 'lost peer update'))
+            if early:
+                check(b'branch configuration changed during relocation' in r.gated_stderr, case)
+                check(not r.git('branch --list moved') and history == r.git('reflog show --format=%H:%gs topic'), case)
+                # No reference was published. A fresh command must use the new configuration.
+                r.run(command, exe=FORI).check_returncode()
+                check(r.oid('moved') == r.b, case)
+                if case == 'early-source':
+                    check(r.git('config branch.moved.description') == b'peer', case)
+                elif case == 'early-merge':
+                    check(r.git('config --get-all branch.moved.merge') == b'refs/heads/main\nrefs/heads/peer', case)
+                else:
+                    check(b'peer' in r.git('config --get-all branch.moved.remote').splitlines(), case)
+            else:
+                reason = (b'branch configuration changed during cleanup' if case.startswith('late-') else
+                          b'branch source recreated during rename' if case == 'recreated' else
+                          b'branch source changed during copy' if case.startswith('copy-') else
+                          b'branch destination changed during relocation')
+                check(r.git('branch --list moved') and reason in r.gated_stderr, (case, r.gated_stderr))
+                if case == 'late-source':
+                    r.run('branch -C topic moved', exe=FORI).check_returncode()
+                    check(r.git('config branch.moved.description') == b'peer', case)
+        check(not list(r.dot.rglob('*.lock')) and not (r.dot / 'logs/refs/.tmp-renamed-log').exists(), case)
+        r.git('fsck --full --strict')
+
+
+def relocation_checkout(base, trace, table, algorithm):
+    for case, peer in (('tip', 'update-ref refs/heads/moved TIP'),
+                       ('alias', 'symbolic-ref refs/heads/moved refs/heads/other'),
+                       ('removed', 'update-ref -d refs/heads/moved')):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        if FORI == r.upstream:
+            return
+        r.git('branch other')
+        r.git('config branch.main.description original')
+        gate = 'after-rename ' + str(r.dot / ('reftable/tables.list' if table else 'refs/heads/moved'))
+        observed = []
+
+        def state():
+            return (r.git('for-each-ref --format=%(refname):%(objectname):%(symref)'),
+                    r.git('symbolic-ref --no-recurse HEAD'), (r.dot / 'config').read_bytes(),
+                    r.git('reflog show --all --format=%gD:%H:%gs'))
+
+        status = r.overlap('branch -m main moved', gate, peer.replace('TIP', r.a), pause_candidate=True,
+                           success=(False, True), receipt=lambda: observed.append(state()), expected_stdout=b'')
+        check(status == (128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+        check(b'branch destination changed during relocation' in r.gated_stderr, (case, r.gated_stderr))
+        check(observed == [state()] and r.git('symbolic-ref HEAD') == b'refs/heads/main', case)
+        check(not r.git('branch --list main') and not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
 def relocation_selection(base, trace, table, algorithm):
     for case, command, peer in (
         ('previous', 'branch -m @{-1} moved', 'checkout -q other'),
@@ -4006,6 +4102,8 @@ if __name__ == '__main__':
                 literal_upstream_races(root / f'literal-{algo}-{tables}', trace, tables, algo)
                 relocation_destination(root / f'destination-{algo}-{tables}', trace, tables, algo)
                 relocation_selection(root / f'relocate-{algo}-{tables}', trace, tables, algo)
+                relocation_config(root / f'relocate-config-{algo}-{tables}', trace, tables, algo)
+                relocation_checkout(root / f'relocate-checkout-{algo}-{tables}', trace, tables, algo)
                 head_branch_races(root / f'head-{algo}-{tables}', trace, tables, algo)
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
                 unborn_creation(root / f'unborn-{algo}-{tables}', trace, tables, algo)

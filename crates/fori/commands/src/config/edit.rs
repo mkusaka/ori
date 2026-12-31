@@ -40,8 +40,12 @@ pub(crate) enum Request<'a> {
         new: Option<&'a [u8]>,
     },
     Copy {
+        path: &'a Path,
+        expected: &'a Config,
         old: &'a [u8],
         new: &'a [u8],
+        remove_source: bool,
+        check: &'a dyn Fn() -> Result<()>,
     },
     RemoveBranches {
         path: &'a Path,
@@ -259,21 +263,16 @@ fn rewrite_run(
             return Ok(Outcome::Changed);
         }
         Request::RemoveBranches { path, expected, selected, absent } => {
-            let mut current = Config::default();
-            current.parse(Source { scope: Scope::Local, file: None }, bytes)?;
-            let chosen = |key: &[u8]| key.rsplitn(2, |&b| b == b'.').nth(1).is_some_and(|s| selected.contains(s));
-            let original = expected.entries().filter_map(|(src, key, value)| {
-                (src.scope == Scope::Local && src.file.as_deref() == Some(path) && chosen(key)).then_some((key, value))
-            });
-            let locked = current.entries().filter_map(|(_, key, value)| chosen(key).then_some((key, value)));
-            if !original.eq(locked) {
-                return Err(Error::invalid("branch configuration changed during cleanup"));
-            }
+            check_branches(bytes, path, expected, |name| selected.contains(name))?;
             absent()?;
             return rewrite_sections(bytes, |name| selected.contains(name), None, false, out);
         }
         Request::Section { old, new } => return rewrite_section(bytes, old, new, false, out),
-        Request::Copy { old, new } => return rewrite_section(bytes, old, Some(new), true, out),
+        Request::Copy { path, expected, old, new, remove_source, check } => {
+            check_branches(bytes, path, expected, |name| name == old || name == new)?;
+            check()?;
+            return rewrite_section(bytes, old, Some(new), !remove_source, out);
+        }
         Request::Pair { key, value, matcher, all, append } => (key, value, matcher, all, append),
     };
     let normalized = canonical(key)?;
@@ -621,6 +620,20 @@ fn local_default_preserves_existing_entries() -> std::result::Result<(), Box<dyn
         assert_eq!(fs::metadata(&path)?.ino(), original.metadata()?.ino());
         assert_eq!(fs::read_to_string(&path)?, peer);
         assert!(!path.with_extension("lock").exists());
+    }
+    Ok(())
+}
+
+fn check_branches(bytes: &[u8], path: &Path, expected: &Config, selected: impl Fn(&[u8]) -> bool) -> Result<()> {
+    let mut current = Config::default();
+    current.parse(Source { scope: Scope::Local, file: None }, bytes)?;
+    let chosen = |key: &[u8]| key.rsplitn(2, |&b| b == b'.').nth(1).is_some_and(&selected);
+    let original = expected.entries().filter_map(|(src, key, value)| {
+        (src.scope == Scope::Local && src.file.as_deref() == Some(path) && chosen(key)).then_some((key, value))
+    });
+    let locked = current.entries().filter_map(|(_, key, value)| chosen(key).then_some((key, value)));
+    if !original.eq(locked) {
+        return Err(Error::invalid("branch configuration changed during cleanup"));
     }
     Ok(())
 }

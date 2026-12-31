@@ -138,8 +138,14 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     }
     let prefix = if opts.copy { b"Branch: copied ".as_slice() } else { b"Branch: renamed " };
     let message = [prefix, &old, b" to ", &new].concat();
+    let old_section = [b"branch.".as_slice(), old_short].concat();
+    let new_section = [b"branch.".as_slice(), new_short].concat();
     let mut late = None;
     let mut check_selection = || {
+        let sections = [old_section.clone(), new_section.clone()].into();
+        if !super::deletion::unchanged(ctx, &sections, false, false, false)? {
+            return Err(Error::invalid("branch configuration changed during relocation"));
+        }
         if opts.names.len() == 1 && store.resolve(RefName::new(b"HEAD")?)?.name != head.name {
             return Err(Error::invalid("checkout changed during branch relocation"));
         }
@@ -200,10 +206,41 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             eprintln!("warning: renamed a misnamed branch '{branch}' away");
         }
     }
+    // Another writer can acquire either name after the branch locks are released.
+    // Never attach a checkout or transfer settings to a replacement branch.
+    let check_branches = || {
+        let target = store.read(dest)?;
+        let valid = match id {
+            Some(id) => matches!(target, Some(Target::Direct(current, _)) if current == id),
+            None => &target == destination,
+        };
+        if !valid {
+            return Err(Error::invalid("branch destination changed during relocation"));
+        }
+        if old != new {
+            let current = store.read(src)?;
+            if opts.copy {
+                if !matches!(current, Some(Target::Direct(tip, _)) if Some(tip) == id) {
+                    return Err(Error::invalid("branch source changed during copy"));
+                }
+            } else if current.is_some() && !same_slot(ctx, &old, &new)? {
+                return Err(Error::invalid("branch source recreated during rename"));
+            }
+        }
+        Ok(())
+    };
     // The branch is already published. A locked HEAD must not prevent
     // other worktrees from following it to its new name.
     let mut failed = false;
     for (store, root) in heads {
+        check_branches().map_err(|error| {
+            if id.is_some() && old != new {
+                eprintln!("warning: branch rename was published; check HEAD and branch settings before continuing");
+                error.after_ref_publication()
+            } else {
+                error
+            }
+        })?;
         let edit = Edit {
             name: RefName::new(b"HEAD")?,
             // refs_update_symref reports the null old ID to transaction hooks.
@@ -239,17 +276,45 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     if opts.copy && old == new {
         return late.map_or(Ok(ExitStatus::Success), Err);
     }
-    let old = [b"branch.".as_slice(), old_short].concat();
-    let new = [b"branch.".as_slice(), new_short].concat();
-    let request = if opts.copy {
-        config::Request::Copy { old: &old, new: &new }
-    } else {
-        config::Request::Section { old: &old, new: Some(&new) }
+    let path = ctx.repo.layout.common_dir.join("config");
+    let request = config::Request::Copy {
+        path: &path,
+        expected: &ctx.repo.config,
+        old: &old_section,
+        new: &new_section,
+        remove_source: opts.rename,
+        check: &check_branches,
     };
-    config::edit_local(ctx, request).inspect_err(|_| {
-        if let Some(error) = &late {
-            eprintln!("error: {error}");
+    config::edit_local(ctx, request).map_err(|error| {
+        if let Some(previous) = &late {
+            eprintln!("error: {previous}");
         }
+        if old == new {
+            return error;
+        }
+        eprintln!("warning: branch change was published; check branch settings before repeating it");
+        error.after_ref_publication()
     })?;
     late.map_or(Ok(ExitStatus::Success), Err)
+}
+
+// A case-only rename on a folding volume can still resolve through the old
+// spelling. Two hard-linked directory entries are not the same branch slot.
+fn same_slot(ctx: &Context<'_>, old: &[u8], new: &[u8]) -> Result<bool> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let layout = &ctx.repo.layout;
+    if layout.ref_storage != fori_repo::RefStorage::Files {
+        return Ok(false);
+    }
+    let identity = |name: &[u8]| {
+        let path = layout.ref_dirs().1.join(std::ffi::OsStr::from_bytes(name));
+        match path.symlink_metadata() {
+            Ok(m) if m.is_file() && m.nlink() == 1 => Ok(Some((m.dev(), m.ino()))),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::io("inspect branch alias", &path, e)),
+        }
+    };
+    let Some(old) = identity(old)? else { return Ok(false) };
+    Ok(identity(new)? == Some(old))
 }
