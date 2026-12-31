@@ -66,6 +66,28 @@ Dispatch `fori-bench.yml` with `operations: hour`, or use a branch such as
 - Go: `status-clean`, `commit-a`, `switch-far`, `fetch-ssh-little`, `clone-ssh`
   cover the worktree, recording, sibling writes, loose receive and a full checkout.
 
+The ten rows do not measure the Worktrees or Upkeep groups. For a separate
+warm hour supplement, use `fori-ci/bench-groups-hour-1` at the same commit.
+From `bench/`, preview the plan with:
+
+```sh
+GITHUB_REF_NAME=fori-ci/bench-groups-hour-1 python3 shards.py bench --runners
+```
+
+This selects two small SHA-1/files
+shards per replica, five replicas per OS, 20 pairs per operation:
+
+- Worktrees: add, list, remove and simultaneous status, add and commit in
+  20 linked worktrees. The list row batches five starts per arm.
+- Upkeep: gc, repack and commit-graph write, not pack plumbing. The summary
+  excludes unfinished checkpoints and failed pack-size or peak-memory checks.
+
+Read the final workflow summary by OS and machine. Do not pass these archives
+into the ten-row preview or `hour_compare.py`; they have different schedules.
+A missing or invalid replica makes the run incomplete. Even a complete small
+panel lacks Go worktrees, larger upkeep fixtures and other storage formats;
+`join.py --design` excludes the supplement. Use the DESIGN batches for acceptance.
+
 On standard `fori-ci/bench-hour-*` pushes, the `hour-linux` job publishes
 `hour-linux.md` as soon as the Linux matrix succeeds, without waiting for
 Mac runners. It checks the ten Linux receipts, operation and pair counts,
@@ -377,14 +399,6 @@ durations are printed for unmatched jobs. Look for these labels:
 - `boundary_lookup` finds packed offsets, `boundary_sort` orders and
   deduplicates them, and `boundary_parse` checks headers, delta prefixes
   and pack identity. `boundary_retry` means individual checks were needed.
-  An unordered batch of 8,192–65,535 edges spanning less than 64 MiB can
-  sort the distances from its lowest offset in two radix passes. This
-  uses at most 32 KiB of counts plus four bytes per edge, released before
-  parsing. Large descending runs only need reversal. Other inputs use
-  the standard comparison sort. Count edges
-  before deduplication for sort eligibility, but distinct target offsets
-  for worker selection. Neither the pack size nor the number of headers
-  including incidental bases establishes which sort ran.
 
 These regions can repeat; a failed fast path still costs work. They omit
 streaming, ref and receipt updates and other command overhead. Trace2 itself

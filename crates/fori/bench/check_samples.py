@@ -70,7 +70,28 @@ def join_panels(output, panels, errors):
             print('Join failed. See the job log and raw samples.', file=output)
 
 
+def check_hour_groups(samples, candidate):
+    # These two summaries also use this module's inventory and receipt checks.
+    import bench
+    from hour_preview import model
+    from upkeep_samples import check_rows
+
+    if samples.parent.name.endswith('-hour-upkeep'):
+        check_rows(samples, 'small')
+        expected = {f'small/{cmd}': ('Upkeep', 1) for cmd in ('gc', 'repack', 'commit-graph')}
+    elif samples.parent.name.endswith('-hour-worktrees'):
+        expected = {f'small/{label}/plain': (group, starts)
+                    for group, label, _, _, starts in bench.OPS if group == 'Worktrees'}
+    else:
+        raise ValueError('unexpected hour supplement shard')
+    model(samples, expected, candidate)
+
+
 def summarize(root, replicas, shards, results, commit, ref, download, run, producers):
+    if ref.startswith('fori-ci/bench-groups-hour-'):
+        from shards import hour_groups, runners
+        if shards != hour_groups() or replicas != runners(ref):
+            raise ValueError('expected both hour supplement shards and five replicas per OS')
     panels, errors = inventory(root, replicas, shards, results)
     return report(panels, errors, commit, ref, download, run, producers)
 
@@ -82,16 +103,18 @@ def report(panels, errors, commit, ref, download, run, producers, *, check_rows=
                 verified = []
                 for samples in files:
                     try:
-                        verify(samples, run, commit, producers[system])
+                        candidate = verify(samples, run, commit, producers[system])
                     except (KeyError, OSError, TypeError, ValueError) as error:
                         errors.append(f'{samples.parent.name}: invalid client receipt: {error}')
                         continue
-                    if check_rows:
-                        try:
+                    try:
+                        if check_rows:
                             check_rows(samples, system)
-                        except (KeyError, OSError, TypeError, ValueError) as error:
-                            errors.append(f'{samples.parent.name}: invalid sample: {error}')
-                            continue
+                        if ref.startswith('fori-ci/bench-groups-hour-'):
+                            check_hour_groups(samples, candidate)
+                    except (KeyError, OSError, TypeError, ValueError) as error:
+                        errors.append(f'{samples.parent.name}: invalid sample: {error}')
+                        continue
                     verified.append(samples)
                 panels[system] = verified
             join_panels(tables, panels, errors)
@@ -110,7 +133,9 @@ def header(commit, ref, errors):
         print('\n**Incomplete benchmark run. Diagnostic only; do not use for acceptance.**')
         for error in errors:
             print(error, file=sys.stderr)
-    if ref.startswith('fori-ci/bench-hour-perf13-'):
+    if ref.startswith('fori-ci/bench-groups-hour-'):
+        print('Warm Worktrees and Upkeep supplement: small SHA-1/files only, not a DESIGN verdict.')
+    elif ref.startswith('fori-ci/bench-hour-perf13-'):
         print('Diagnostic only: two jobs per OS, not five independent replicas.')
     elif ref.startswith('fori-ci/ops-compact-status-'):
         print('Preliminary 95% intervals: 3 Linux jobs, 2 macOS jobs per panel; not five independent replicas.')

@@ -111,6 +111,99 @@ class BenchInventory(unittest.TestCase):
     def receipt(self, directory, system):
         record(directory, self.clients[system], self.root, directory.name, '123', 'a' * 40, self.producers[system])
 
+    def test_hour_supplement_schedule_is_separate_from_the_fixed_ten(self):
+        rows = plan('fori-ci/bench-groups-hour-1', 'hour')
+        self.assertEqual(rows['runners'], [dict(os=system, job=i, pairs=20)
+                                           for system in (LINUX, MAC) for i in range(1, 6)])
+        self.assertEqual(rows['shards'], [
+            dict(id='hour-worktrees', size='small', hour=True, algo='sha1', refs='files',
+                 ops='worktree-add worktree-list worktree-remove status-20 add-20 commit-20'),
+            dict(id='hour-upkeep', size='small', hour=True, algo='sha1', refs='files', ops='upkeep'),
+        ])
+        original = plan('fori-ci/bench-hour-1')
+        self.assertEqual(original, plan('main', 'hour'))
+        self.assertEqual(original, plan('fori-ci/bench-hour-pilot-hosted-1'))
+        self.assertEqual(sum(len(s['ops'].split()) for s in original['shards']), 10)
+        self.assertEqual({s['id'] for s in original['shards']}, {'hour-linux', 'hour-go'})
+
+    def test_hour_supplement_is_not_an_extra_design_replica(self):
+        from unittest.mock import patch
+        import join
+
+        runs = [dict(head_sha='x', head_branch='fori-ci/bench-groups-hour-1', path='fori-bench.yml'),
+                dict(id=42, head_sha='x', head_branch='fori-ci/bench-design-local-sha1-files-1',
+                     path='fori-bench.yml')]
+        replies = [json.dumps([dict(workflow_runs=runs)]), json.dumps([dict(artifacts=[])])]
+        with patch.object(join.sp, 'check_output', side_effect=replies) as api:
+            self.assertEqual(list(join.artifacts('x')), [])
+            self.assertEqual(api.call_count, 2)
+            self.assertIn('runs/42/artifacts?', api.call_args.args[0][-1])
+
+    def test_hour_supplement_rejects_a_short_plan(self):
+        ref = 'fori-ci/bench-groups-hour-1'
+        rows = plan(ref)
+        for n, k in [(9, 2), (10, 1)]:
+            self.replicas = rows['runners'][:n]
+            self.shards = rows['shards'][:k]
+            with self.assertRaisesRegex(ValueError, 'five replicas'):
+                self.summary(ref)
+
+    def test_hour_supplement_joins_only_completed_shards(self):
+        from unittest.mock import patch
+
+        ref = 'fori-ci/bench-groups-hour-1'
+        plan_rows = plan(ref)
+        self.replicas = plan_rows['runners']
+        self.shards = plan_rows['shards']
+        for path in self.root.glob('raw-*'):
+            path.rename(self.root / ('old-' + path.name))
+        arm = dict(wall_ns=1000, cpu_s=0.000001, rss_bytes=1024)
+        for replica in self.replicas:
+            system = replica['os']
+            for shard in self.shards:
+                directory = self.root / f"raw-{system}-{replica['job']}-{shard['id']}"
+                directory.mkdir()
+                upkeep = shard['ops'] == 'upkeep'
+                labels = ['gc', 'repack', 'commit-graph'] if upkeep else shard['ops'].split()
+                rows = []
+                for label in labels:
+                    row = dict(name='small/' + label, group='Upkeep' if upkeep else 'Worktrees',
+                               starts=5 if label == 'worktree-list' else 1, reference='plain', cold=False,
+                               host=dict(cpu='common'), state='ok', pairs=[dict(a=arm, b=arm)] * 20)
+                    if upkeep:
+                        row.update(size_ok=True, memory_ok=True, rss_limit=2147483648)
+                    else:
+                        row['name'] += '/plain'
+                    rows.append(row)
+                (directory / 'samples.json').write_text(json.dumps(rows))
+                self.receipt(directory, system)
+        with patch.dict(os.environ, GITHUB_REF_NAME=ref):
+            code, output, errors = self.summary(ref)
+            self.assertEqual((code, errors), (0, ''))
+            self.assertIn('not a DESIGN verdict', output)
+            for group in ('Worktrees', 'Upkeep'):
+                self.assertEqual(output.count(f'**{group} / plain**'), 2)
+            for op in ('small/worktree-list/plain', 'small/commit-20/plain', 'small/gc', 'small/commit-graph'):
+                self.assertEqual(output.count(op + ' (5 jobs)'), 2)
+
+            # Return authentic receipts for bad data, not simply invalid digests.
+            for system, shard, change in [(MAC, 'upkeep', dict(memory_ok=False)),
+                                          (LINUX, 'worktrees', dict(starts=5))]:
+                directory = self.root / f'raw-{system}-1-hour-{shard}'
+                path = directory / 'samples.json'
+                rows = json.loads(path.read_bytes())
+                rows[0].update(change)
+                path.write_text(json.dumps(rows))
+                (directory / 'client.json').unlink()
+                self.receipt(directory, system)
+            code, output, errors = self.summary(ref)
+            self.assertEqual(code, 1)
+            self.assertIn('Incomplete benchmark run', output)
+            self.assertIn('failed or incomplete upkeep checks', errors)
+            self.assertIn('incomplete warm measurement', errors)
+            self.assertIn('small/gc (4 jobs)', output)
+            self.assertIn('small/status-20/plain (4 jobs)', output)
+
     def test_receipt_cli_matches_native_manifest_through_release_link(self):
         crate = self.root / 'crates/fori'
         crate.mkdir(parents=True)

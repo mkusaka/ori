@@ -112,7 +112,7 @@ def artifacts(commit):
         workflow = Path(run["path"]).name
         # Diagnostic schedules are not additional DESIGN replicas.
         if workflow == 'fori-bench.yml' and (run.get('head_branch') or '').startswith(
-                ('fori-ci/bench-push-', 'fori-ci/bench-age-')):
+                ('fori-ci/bench-push-', 'fori-ci/bench-age-', 'fori-ci/bench-groups-hour-')):
             continue
         if workflow not in ("fori-bench.yml", "fori-upkeep.yml"):
             continue

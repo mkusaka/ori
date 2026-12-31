@@ -116,6 +116,15 @@ def hour(all_groups=False):
     ]
 
 
+def hour_groups():
+    # Keep the ten-row hour and its historical comparisons unchanged.
+    linked = ' '.join(label for group, label, *_ in bench.OPS if group == 'Worktrees')
+    return [
+        dict(id='hour-' + name, size='small', ops=ops, hour=True, algo='sha1', refs='files')
+        for name, ops in [('worktrees', linked), ('upkeep', 'upkeep')]
+    ]
+
+
 def design(batch, algo, refs):
     if algo not in ('sha1', 'sha256') or refs not in ('files', 'reftable'):
         raise ValueError('invalid storage')
@@ -226,6 +235,8 @@ if __name__ == "__main__":
     elif args.mode == 'bench' and ref.startswith('fori-ci/bench-push-'):
         rows = plan('bench', 'push-local-uptodate push-ssh-uptodate push-local-one push-ssh-one '
                              'fetch-local-none fetch-ssh-none')
+    elif args.mode == 'bench' and ref.startswith('fori-ci/bench-groups-hour-'):
+        rows = hour_groups()
     elif args.mode == 'bench' and ref.startswith('fori-ci/bench-hour-perf13-'):
         rows = hour(all_groups=True)
     elif args.mode == 'bench' and (selected.strip() == 'hour' or ref.startswith('fori-ci/bench-hour-')):
