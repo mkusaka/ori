@@ -546,9 +546,7 @@ fn prepare<'a>(
     }
     if opts.sparse
         && (opts.init.bare
-            || opts.no_checkout
             || recursive
-            || opts.filter.is_some()
             || std::env::var_os("GIT_INDEX_FILE").is_some()
             || std::env::var_os("GIT_WORK_TREE").is_some())
     {
@@ -1614,6 +1612,8 @@ fn download<'a, H: HashKind>(
         {
             trees.push(crate::revision::tree(&store, id, &mut data)?);
         }
+        // The initial sparse cone needs every tree for the index, but only root blobs for checkout.
+        let sparse_root = trees.first().copied().filter(|_| opts.sparse);
         let mut seen: HashSet<_> = trees.iter().copied().collect();
         let mut blobs = Vec::new();
         while !trees.is_empty() {
@@ -1631,7 +1631,8 @@ fn download<'a, H: HashKind>(
                                 trees.push(item.id);
                             }
                         }
-                        _ => blobs.push(item.id),
+                        _ if sparse_root.is_none_or(|root| root == id) => blobs.push(item.id),
+                        _ => (),
                     }
                 }
             }
