@@ -1,4 +1,4 @@
-"""Candidate-only checks for revoked --force-if-includes evidence."""
+"""Candidate-only checks for changes to --force-if-includes evidence."""
 import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from push_signing import configure_key
 from run import Repo
 from scenarios.nested import recursive_push
-from scenarios.transfer import lease_peer, record_push_input
+from scenarios.transfer import lease_peer, protected_group, record_push_input
 
 
 def trial(upstream, client, kind, case):
@@ -92,6 +92,78 @@ git update-ref refs/remotes/origin/topic published'''
         assert not list(r.base.rglob('*.lock'))
 
 
+def discovery_trial(upstream, client, kind, case):
+    with TemporaryDirectory() as directory:
+        r = Repo(Path(directory), upstream, kind)
+        old = protected_group(r)
+        main = r.setup('rev-parse', 'main')
+        target = 'origin'
+        flags = ['--exec=./gate', '--force-with-lease=topic', '--force-if-includes']
+        specs = ['base:topic']
+        tracking = 'refs/remotes/origin/topic'
+        edit = 'git branch topic published'
+        if case == 'advance':
+            specs = ['main:topic']
+        elif case == 'delete':
+            specs = [':topic']
+        elif case in ('mixed', 'atomic'):
+            specs.append('main:new')
+            if case == 'atomic':
+                flags.append('--atomic')
+        elif case == 'config':
+            flags.pop()
+            r.setup('config', 'push.useForceIfIncludes', 'true')
+        elif case == 'all':
+            flags[1] = '--force-with-lease'
+        elif case == 'no-verify':
+            flags.append('--no-verify')
+        elif case in ('pattern', 'literal'):
+            tracking = 'refs/cache/topic'
+            rule = '+refs/heads/*:refs/cache/*' if case == 'pattern' else '+refs/heads/topic:'+tracking
+            r.setup('config', '--replace-all', 'remote.origin.fetch', rule)
+            r.setup('update-ref', tracking, 'published')
+        elif case in ('group', 'hook'):
+            target = 'pair'
+            if case == 'hook':
+                hook = b'#!/bin/sh\nset -e\ncat >>feed\nif test "$2" = ../peer; then git branch topic published; fi\n'
+                r.write('.git/hooks/pre-push', hook).chmod(0o755)
+                edit = 'true'
+        elif case == 'urls':
+            for peer in ('../peer', '../other'):
+                r.setup('config', '--add', 'remote.origin.pushurl', peer)
+        elif case == 'ancestor':
+            r.setup('branch', 'topic', 'base')
+            edit = 'git update-ref refs/heads/topic main'
+        script = '#!/bin/sh\nset -e\necho "$1" >>calls\nif test "$1" = ../peer; then '+edit+'; fi\n'
+        r.write('gate', script.encode()+b'exec git receive-pack "$@"\n').chmod(0o755)
+        code, out, err = r.call(client, ['push', '--porcelain', *flags, target, *specs])
+        visits = 2 if case in ('group', 'hook', 'urls') else 1
+        assert code == 1 and out.count(b'[rejected] (remote ref updated since checkout)') == visits, (code, out, err)
+        assert (r.root/'calls').read_bytes().splitlines() == [b'../peer', b'../other'][:visits]
+        assert r.setup('rev-parse', 'topic') == (main if case == 'ancestor' else old)
+        assert r.setup('rev-parse', tracking) == old
+        assert r.setup('rev-parse', 'other/topic') == old
+        for peer in ('../peer', '../other'):
+            assert r.setup('-C', peer, 'rev-parse', 'topic') == old
+            path = r.root/peer/'input'
+            if case == 'mixed' and peer == '../peer':
+                assert path.read_bytes() == b'0'*len(main.strip())+b' '+main.strip()+b' refs/heads/new\n'
+                assert r.setup('rev-parse', 'origin/new') == main
+            else:
+                assert not path.exists()
+                assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/new')
+            r.setup('-C', peer, 'fsck', '--strict')
+        if case != 'no-verify':
+            assert b'refs/heads/topic' not in (r.root/'feed').read_bytes()
+        if case == 'grant':
+            # A new invocation can use the entry created by the first one.
+            code, out, err = r.call(client, ['push', *flags[1:], 'origin', *specs])
+            assert code == 0, (out, err)
+            assert r.setup('-C', '../peer', 'rev-parse', 'topic') == r.setup('rev-parse', 'base')
+        r.setup('fsck', '--strict')
+        assert not list(r.base.rglob('*.lock'))
+
+
 def recursive_trial(upstream, client, kind, case):
     with TemporaryDirectory() as directory:
         r = Repo(Path(directory), upstream, kind)
@@ -137,7 +209,14 @@ if __name__ == '__main__':
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
     parser.add_argument('--kind', default='sha1-files')
+    parser.add_argument('--discovery', action='store_true', help='check grants before the advertisement')
     args = parser.parse_args()
+    if args.discovery:
+        for case in ('grant', 'delete', 'advance', 'mixed', 'atomic', 'config', 'all', 'no-verify',
+                     'pattern', 'literal', 'group', 'hook', 'urls', 'ancestor'):
+            discovery_trial(args.upstream.resolve(), args.fori.resolve(), args.kind, case)
+            print(args.kind, case, 'discovery could not grant integration evidence')
+        raise SystemExit(0)
     for case in ('drop', 'delete', 'advance', 'expire', 'reset', 'window', 'ancestor', 'config', 'all',
                  'mixed', 'atomic', 'signer', 'signed-hook', 'no-verify'):
         trial(args.upstream.resolve(), args.fori.resolve(), args.kind, case)

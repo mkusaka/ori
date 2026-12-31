@@ -1063,13 +1063,44 @@ fn push_url<H: HashKind>(
     if !opts.dry && !tracking.is_empty() {
         fori_repo::Hooks::check_tracking_jobs(&ctx.repo)?;
     }
+    let graph = || {
+        if shallow.is_empty() {
+            return ranges::history(ctx, &store);
+        }
+        let mut overrides = ranges::replacements(ctx)?;
+        ranges::read_grafts(ctx, &mut overrides)?;
+        for &id in &shallow {
+            overrides.shallow(id);
+        }
+        Ok(fori_history::History::new(&store, overrides))
+    };
+    // A receiver can add a reflog entry while advertising the same tracked
+    // commit. Only evidence already present before contact can grant a lease.
+    let integration = |observed: &HashMap<Vec<u8>, Id<H>>| -> Result<HashSet<Vec<u8>>> {
+        let mut accepted = HashSet::new();
+        if includes && !opts.force && !observed.is_empty() && leases.uses_tracking() {
+            let mut history = graph()?;
+            let mut scratch = Vec::new();
+            for name in leases.integration_candidates(&*refs)? {
+                if !patterns.excluded(&name)
+                    && let Some(local) = tracking_name(&fetch, &name, &mut scratch)?
+                    && let Some(&old) = observed.get(local.as_bytes())
+                    && send::includes(&*refs, &store, Some(&mut history), &name, local, old, false)?
+                {
+                    accepted.insert(name);
+                }
+            }
+        }
+        Ok(accepted)
+    };
     let pin_leases = opts.depth == 0 && opts.recursion == Recursion::No && preview.is_some() && leases.uses_tracking();
     if opts.preview && receive.is_some() {
         // A custom receiver cannot run in preview. Pin the local evidence
         // before any earlier URL's hook or receiver can grant a new lease.
         if pin_leases && let Some(saved) = preview.as_deref_mut() {
             let tracking = transfer::updates::tracking(&*refs, &[], &fetch)?;
-            saved.custom = Some(plan.local_selection(&sources, tracking)?);
+            let integrated = integration(&tracking)?;
+            saved.custom = Some(plan.local_selection(&sources, tracking, integrated)?);
         }
         return Ok(ExitStatus::Success);
     }
@@ -1078,6 +1109,7 @@ fn push_url<H: HashKind>(
     } else {
         transfer::updates::tracking(&*refs, &[], tracking)?
     };
+    let initial = integration(&observed)?;
     let controls = transfer::Controls {
         verbose: opts.verbosity,
         quiet: opts.quiet,
@@ -1214,17 +1246,6 @@ fn push_url<H: HashKind>(
     // Selection, lease checks and the outgoing pack must agree on where
     // history ends, even when discovery blocked behind another writer.
     let mut session = checked(session, Ok(()))?;
-    let graph = || {
-        if shallow.is_empty() {
-            return ranges::history(ctx, &store);
-        }
-        let mut overrides = ranges::replacements(ctx)?;
-        ranges::read_grafts(ctx, &mut overrides)?;
-        for &id in &shallow {
-            overrides.shallow(id);
-        }
-        Ok(fori_history::History::new(&store, overrides))
-    };
     let tag_history = if follow_tags {
         let mut history = graph()?;
         plan.follow_tags(&store, &mut history, &advertised)?;
@@ -1233,7 +1254,8 @@ fn push_url<H: HashKind>(
         None
     };
     let prior = preview.as_deref().filter(|_| pin_leases && !opts.preview);
-    let changed_sources = match prior.and_then(|saved| saved.custom.as_ref()) {
+    let custom = prior.and_then(|saved| saved.custom.as_ref());
+    let changed_sources = match custom {
         Some(selection) => selection.changed(&plan, &patterns)?,
         None => HashSet::new(),
     };
@@ -1352,7 +1374,11 @@ fn push_url<H: HashKind>(
                 local
             };
             let walk = needed.map(|_| &mut history);
-            if send::includes(&*refs, &store, walk, name, local, old, !opts.preview)? && needed.is_some() {
+            if send::includes(&*refs, &store, walk, name, local, old, !opts.preview)?
+                && needed.is_some()
+                && initial.contains(name)
+                && custom.is_none_or(|saved| saved.integrated.contains(name))
+            {
                 integrated.insert(name);
             }
         }

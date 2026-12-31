@@ -120,7 +120,7 @@ fn implicit_deletions_require_absence() -> Result<(), Box<dyn std::error::Error>
     {
         let mut before = Plan::default();
         before.select(&refs, rules, false, false)?;
-        let saved = before.local_selection(&[], HashMap::new())?;
+        let saved = before.local_selection(&[], HashMap::new(), Default::default())?;
         assert_eq!(saved.changed(plan, rules)?.contains(name), blocked);
     }
     shadowed.verify_deletions(&refs, &changes, &literal)?;

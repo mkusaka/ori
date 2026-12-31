@@ -284,6 +284,7 @@ pub(crate) struct Plan<H: HashKind> {
 // in argument order and the local candidates for advertisement-dependent rows.
 pub(crate) struct LocalSelection<H: HashKind> {
     pub(crate) tracking: HashMap<Vec<u8>, Id<H>>,
+    pub(crate) integrated: HashSet<Vec<u8>>,
     singles: Vec<(Vec<u8>, Id<H>)>,
     implicit: HashMap<Vec<u8>, Id<H>>,
 }
@@ -744,13 +745,14 @@ impl<H: HashKind> Plan<H> {
         &self,
         sources: &[(Source<'_, H>, Option<usize>)],
         tracking: HashMap<Vec<u8>, Id<H>>,
+        integrated: HashSet<Vec<u8>>,
     ) -> Result<LocalSelection<H>> {
         let singles = sources.iter().map(|(s, _)| (s.full.as_deref().unwrap_or(s.src).to_vec(), s.id)).collect();
         let mut implicit = HashMap::new();
         for row in self.pending.iter().map(|(row, _)| row).chain(&self.tags).chain(&self.rows) {
             implicit.insert(self.name(&row.source)?.to_vec(), row.id);
         }
-        Ok(LocalSelection { tracking, singles, implicit })
+        Ok(LocalSelection { tracking, integrated, singles, implicit })
     }
 
     pub(crate) fn patterns(
@@ -979,6 +981,27 @@ impl<'a, H: HashKind> Leases<'a, H> {
 
     pub(crate) fn tracks(&self, name: &[u8]) -> bool {
         matches!(self.selected(name), Some(Lease::Tracking))
+    }
+
+    // Until the advertisement arrives, a named lease can cover any of its
+    // ref expansions. A blanket lease can only have evidence in existing logs.
+    pub(crate) fn integration_candidates(&self, refs: &dyn RefStore<H>) -> Result<Vec<Vec<u8>>> {
+        let mut names = if self.all {
+            refs.reflog_names()?
+        } else {
+            let mut names = Vec::new();
+            #[expect(clippy::iter_over_hash_type)] // Expanded names are sorted before use.
+            for (&name, (_, lease)) in &self.named {
+                if matches!(lease, Lease::Tracking) {
+                    names.extend(revision::REF_RULES.iter().map(|&(prefix, suffix)| [prefix, name, suffix].concat()));
+                }
+            }
+            names.sort_unstable();
+            names.dedup();
+            names
+        };
+        names.retain(|name| name.starts_with(b"refs/") && self.tracks(name));
+        Ok(names)
     }
 
     pub(crate) fn expected<'r>(

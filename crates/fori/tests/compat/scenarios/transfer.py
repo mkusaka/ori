@@ -10801,6 +10801,77 @@ def push_includes_window(r):
     assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'base')
 
 
+def push_includes_discovery(r, case):
+    old = lease_peer(r)
+    base = r.setup('rev-parse', 'base')
+    dest = 'refs/heads/topic'
+    tracking = 'refs/remotes/origin/topic'
+    flags = ['--force-with-lease=topic', '--force-if-includes']
+    specs = ['base:topic']
+    edit = 'git branch topic published'
+    if case in ('force', 'plus', 'exact', 'disabled', 'other'):
+        if case == 'force':
+            flags.append('--force')
+        elif case == 'plus':
+            specs = ['+base:topic']
+        elif case == 'exact':
+            flags = ['--force-with-lease=topic:published', '--force-with-lease', '--force-if-includes']
+        elif case == 'disabled':
+            flags.append('--no-force-if-includes')
+        else:
+            flags[0] = '--force-with-lease=other'
+            specs = ['main:topic']
+    elif case in ('missing', 'stale', 'current'):
+        if case == 'stale':
+            r.setup('update-ref', tracking, 'base')
+        elif case == 'current':
+            specs = ['published:topic']
+        else:
+            edit = 'git branch unrelated main'
+    else:
+        r.setup('branch', 'topic', 'main')
+        edit = 'git update-ref refs/heads/topic base'
+        if case == 'restored':
+            edit = 'git update-ref -d refs/heads/topic && git branch topic published'
+        elif case == 'packed':
+            edit = 'git pack-refs --all'
+        elif case == 'all':
+            flags[0] = '--force-with-lease'
+        elif case == 'full':
+            flags[0] = '--force-with-lease='+dest
+        elif case == 'heads':
+            flags[0] = '--force-with-lease=heads/topic'
+        elif case == 'remap':
+            tracking = 'refs/cache/topic'
+            r.setup('config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/cache/*')
+            r.setup('update-ref', tracking, 'published')
+        elif case == 'delete':
+            specs = [':topic']
+        elif case == 'dry':
+            flags.append('--dry-run')
+    script = '#!/bin/sh\nset -e\necho "$1" >>calls\n'+edit+'\nexec git receive-pack "$@"\n'
+    r.write('gate', script.encode()).chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >>input\n').chmod(0o755)
+    yield step('push', '--porcelain', '--exec=./gate', *flags, 'origin', *specs)
+    assert (r.root/'calls').read_bytes() == b'../peer\n'
+    expected = base
+    if case in ('stale', 'missing', 'current', 'dry'):
+        expected = old
+    elif case == 'delete':
+        expected = b''
+    elif case == 'other':
+        expected = r.setup('rev-parse', 'main')
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)', dest) == expected
+    assert r.setup('for-each-ref', '--format=%(objectname)', tracking) == (base if case == 'stale' else expected)
+    path = r.root/'../peer/input'
+    if expected == old:
+        assert not path.exists()
+    else:
+        new = expected.strip() or b'0'*len(old.strip())
+        assert path.read_bytes() == old.strip()+b' '+new+b' refs/heads/topic\n'
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
 def push_includes_refresh(r, case):
     old = lease_peer(r)
     base = r.setup('rev-parse', 'base')
@@ -17377,6 +17448,22 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.includes-delete': push_includes_delete,
          'push.includes-policy': push_includes_policy,
          'push.includes-window': push_includes_window,
+         'push.includes-discovery-force': lambda r: push_includes_discovery(r, 'force'),
+         'push.includes-discovery-plus': lambda r: push_includes_discovery(r, 'plus'),
+         'push.includes-discovery-exact': lambda r: push_includes_discovery(r, 'exact'),
+         'push.includes-discovery-disabled': lambda r: push_includes_discovery(r, 'disabled'),
+         'push.includes-discovery-other': lambda r: push_includes_discovery(r, 'other'),
+         'push.includes-discovery-missing': lambda r: push_includes_discovery(r, 'missing'),
+         'push.includes-discovery-stale': lambda r: push_includes_discovery(r, 'stale'),
+         'push.includes-discovery-current': lambda r: push_includes_discovery(r, 'current'),
+         'push.includes-discovery-restored': lambda r: push_includes_discovery(r, 'restored'),
+         'push.includes-discovery-packed': lambda r: push_includes_discovery(r, 'packed'),
+         'push.includes-discovery-all': lambda r: push_includes_discovery(r, 'all'),
+         'push.includes-discovery-full': lambda r: push_includes_discovery(r, 'full'),
+         'push.includes-discovery-heads': lambda r: push_includes_discovery(r, 'heads'),
+         'push.includes-discovery-remap': lambda r: push_includes_discovery(r, 'remap'),
+         'push.includes-discovery-delete': lambda r: push_includes_discovery(r, 'delete'),
+         'push.includes-discovery-dry': lambda r: push_includes_discovery(r, 'dry'),
          'push.includes-refresh-exact': lambda r: push_includes_refresh(r, 'exact'),
          'push.includes-refresh-force': lambda r: push_includes_refresh(r, 'force'),
          'push.includes-refresh-plus': lambda r: push_includes_refresh(r, 'plus'),
