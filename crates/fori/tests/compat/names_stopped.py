@@ -1648,6 +1648,36 @@ def compaction_input(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def stream_rejection_phase(base, table, algorithm):
+    from select import select
+    import subprocess as sp
+    from overlap import TIMEOUT
+
+    r = Repo(base, FORI, {}, table, algorithm=algorithm)
+    r.git('branch topic')
+    for close in (b'abort\n', b'', b'commit\n'):
+        with sp.Popen([FORI, 'update-ref', '--stdin', '--batch-updates'], cwd=r.root, env=r.env,
+                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
+            try:
+                p.stdin.write(b'verify refs/heads/topic HEAD~\ncreate refs/heads/sibling HEAD\nprepare\n')
+                check(select([p.stdout], [], [], TIMEOUT)[0] and p.stdout.readline() == b'prepare: ok\n', close)
+                check(not select([p.stderr], [], [], 0)[0], 'premature rejection')
+                check(r.run('show-ref --exists refs/heads/sibling').returncode == 2, close)
+                out, err = p.communicate(close, timeout=TIMEOUT)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        check(p.returncode == 0 and r.oid('topic') == r.b and not list(r.dot.rglob('*.lock')), close)
+        if close == b'commit\n':
+            check(out == f'rejected refs/heads/topic (null) {r.a} incorrect old value provided\ncommit: ok\n'.encode(), out)
+            check(err == f"error: cannot lock ref 'refs/heads/topic': is at {r.b} but expected {r.a}\n".encode(), err)
+            check(r.oid('sibling') == r.b, close)
+        else:
+            check(not err and out == (b'abort: ok\n' if close else b''), (out, err))
+            check(r.run('show-ref --exists refs/heads/sibling').returncode == 2, close)
+    r.git('fsck --full --strict')
+
+
 def stream_revision_peer(base, table, algorithm):
     import select
     import subprocess as sp
@@ -3241,6 +3271,7 @@ if __name__ == '__main__':
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):
             for tables in (False, True):
+                stream_rejection_phase(root / f'stream-rejection-{tables}' / algo, tables, algo)
                 stream_revision_peer(root / f'stream-revision-{tables}' / algo, tables, algo)
                 description_peer(root / f'description-{tables}' / algo, tables, algo)
                 symbolic_delete_peer(root / f'symbolic-delete-{tables}' / algo, tables, algo)

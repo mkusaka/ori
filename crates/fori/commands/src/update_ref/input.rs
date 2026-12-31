@@ -1,53 +1,73 @@
 //! Resolve each command before accepting more input. Only names and values survive until prepare.
 use super::{Change, Context, Edit, Error, ExitStatus, Expected, Follow, HashKind, Options, RefName, Result, revision};
 use fori_core::Id;
+use std::borrow::Cow;
 mod stream;
 pub(super) use stream::run;
 
-fn extra(command: &[u8]) -> Result<usize> {
-    match command {
-        b"update" => Ok(2),
-        b"symref-update" => Ok(3),
-        b"create" | b"delete" | b"verify" | b"symref-create" | b"symref-delete" | b"symref-verify" => Ok(1),
-        b"option" => Ok(0),
-        _ => Err(Error::invalid(format!("unknown command: {}", String::from_utf8_lossy(command)))),
-    }
+// Leave the separator and unconsumed suffix intact. Git only unquotes a field
+// when its turn comes; a malformed later argument cannot mask an earlier error.
+struct Fields<'a> {
+    tail: &'a [u8],
+    nul: bool,
 }
 
-// Decode a whole record before borrowing its fields. A quoted path may
-// contain literal spaces or escaped newlines, but never a NUL.
-fn quoted(mut input: &[u8], suffix: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let rest = if input.starts_with(b"\"") {
-            let bad = || Error::invalid(format!("badly quoted argument: {}{suffix}", String::from_utf8_lossy(input)));
-            let start = out.len();
-            let rest = fori_core::unquote_into(input, &mut out).ok_or_else(bad)?;
-            if out.get(start..).ok_or_else(bad)?.contains(&0) {
+fn diagnostic(input: &[u8]) -> String {
+    String::from_utf8_lossy(input).replace(|c: char| c.is_ascii_control() && !matches!(c, '\t' | '\n'), "?")
+}
+
+fn space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+impl<'a> Fields<'a> {
+    fn word(&mut self) -> Result<Cow<'a, [u8]>> {
+        if !self.nul && self.tail.starts_with(b"\"") {
+            let mut out = Vec::new();
+            let bad = || Error::invalid(format!("badly quoted argument: {}", diagnostic(self.tail)));
+            let rest = fori_core::unquote_into(self.tail, &mut out).ok_or_else(bad)?;
+            if out.contains(&0) {
                 return Err(bad());
             }
-            rest
-        } else {
-            let end = input.iter().position(|&b| b == b' ').unwrap_or(input.len());
-            let (word, rest) = input.split_at_checked(end).ok_or_else(|| Error::invalid("invalid input"))?;
-            out.extend_from_slice(word);
-            rest
-        };
-        if rest.is_empty() {
-            return Ok(out);
+            if rest.first().is_some_and(|&b| !space(b)) {
+                return Err(Error::invalid(format!(
+                    "unexpected character after quoted argument: {}",
+                    diagnostic(self.tail)
+                )));
+            }
+            self.tail = rest;
+            return Ok(Cow::Owned(out));
         }
-        input = rest.strip_prefix(b" ").ok_or_else(|| {
-            Error::invalid(format!(
-                "unexpected character after quoted argument: {}{suffix}",
-                String::from_utf8_lossy(input)
-            ))
-        })?;
-        out.push(0);
+        let end = self.tail.iter().position(|&b| if self.nul { b == 0 } else { space(b) });
+        let (word, rest) = self.tail.split_at(end.unwrap_or(self.tail.len()));
+        self.tail = rest;
+        Ok(Cow::Borrowed(word))
+    }
+
+    fn next(&mut self, oid: Option<(&str, &str, &str)>) -> Result<Option<Cow<'a, [u8]>>> {
+        if self.nul {
+            if let Some(rest) = self.tail.strip_prefix(b"\0").filter(|s| !s.is_empty()) {
+                self.tail = rest;
+                return self.word().map(Some);
+            }
+        } else if let Some(rest) = self.tail.strip_prefix(b" ") {
+            self.tail = rest;
+            return self.word().map(Some);
+        } else if self.tail == b"\n" {
+            return Ok(None);
+        } else if !self.tail.is_empty() {
+            let prefix = oid.map_or_else(String::new, |(cmd, name, _)| format!("{cmd} {name}: "));
+            return Err(Error::invalid(format!("{prefix}expected SP but got: {}", diagnostic(self.tail))));
+        }
+        if let Some((cmd, name, which)) = oid {
+            return Err(Error::invalid(format!("{cmd} {name}: unexpected end of input when reading <{which}-oid>")));
+        }
+        Ok(None)
     }
 }
 
 fn refname(value: &[u8]) -> Result<RefName<'_>> {
-    RefName::new(value).map_err(|_| Error::invalid(format!("invalid ref format: {}", String::from_utf8_lossy(value))))
+    RefName::new(value).map_err(|_| Error::invalid(format!("invalid ref format: {}", diagnostic(value))))
 }
 
 enum Value<H: HashKind> {
@@ -81,126 +101,116 @@ impl<H: HashKind> Pending<H> {
     }
 }
 
-fn parse<H: HashKind>(
-    ctx: &Context<'_>,
-    fields: &[&[u8]],
-    nul: bool,
-    truncated: bool,
-    no_deref: bool,
-) -> Result<Pending<H>> {
+fn parse<H: HashKind>(ctx: &Context<'_>, command: &[u8], mut fields: Fields<'_>, no_deref: bool) -> Result<Pending<H>> {
     use Value::{Oid, Symbolic};
-    let [command, name, rest @ ..] = fields else {
-        return Err(Error::invalid("missing ref name"));
-    };
     let cmd = String::from_utf8_lossy(command);
-    if matches!(*command, b"symref-verify" | b"symref-delete") && !no_deref {
+    if matches!(command, b"symref-verify" | b"symref-delete") && !no_deref {
         return Err(Error::invalid(format!("{cmd}: cannot operate with deref mode")));
     }
+    let name = fields.word()?;
     if name.is_empty() {
         return Err(Error::invalid(format!("{cmd}: missing <ref>")));
     }
-    let label = String::from_utf8_lossy(name);
-    let name = refname(name)?;
-    let mut count = extra(command)?;
-    if (nul || truncated) && rest.len() < count && !command.starts_with(b"symref-") {
-        let which = if rest.is_empty() && matches!(*command, b"update" | b"create") { "new" } else { "old" };
-        return Err(Error::invalid(format!("{cmd} {label}: unexpected end of input when reading <{which}-oid>")));
-    }
-    if matches!(*command, b"create" | b"update")
-        && (rest.is_empty() || (nul && *command == b"create" && rest.first().is_some_and(|v| v.is_empty())))
-    {
-        return Err(Error::invalid(format!("{cmd} {label}: missing <new-oid>")));
-    }
-    // An empty old-kind ends a text command; binary records reserve both old fields.
-    if !nul && matches!((*command, rest), (b"symref-update", [_, b"", ..])) {
-        count = 2;
-    }
-    let (rest, excess) = rest.split_at(rest.len().min(count));
-    // Only a NUL-delimited empty old OID omits the compare-and-swap.
-    let rest = match (*command, rest) {
-        (b"update" | b"delete" | b"verify", [args @ .., b""]) if nul => args,
-        _ => rest,
-    };
-    let resolve = |value: &[u8], which: &str| -> Result<Id<H>> {
-        if value.is_empty() {
-            if nul && which == "new" {
-                eprintln!("warning: {cmd} {label}: missing <new-oid>, treating as zero");
-            }
-            return Ok(Id::null());
-        }
+    refname(&name)?;
+    let label = String::from_utf8_lossy(&name);
+    let resolve = |value: &[u8], field: &str| -> Result<Id<H>> {
         revision::resolve::<H>(ctx, value).map(|object| object.id).map_err(|err| {
             if !matches!(err.reason(), fori_core::Reason::Invalid(_)) {
                 return err;
             }
-            let value = String::from_utf8_lossy(value);
-            let field = if *command == b"symref-update" { "oid".to_owned() } else { format!("<{which}-oid>") };
-            Error::invalid(format!("{cmd} {label}: invalid {field}: {value}"))
+            Error::invalid(format!("{cmd} {label}: invalid {field}: {}", diagnostic(value)))
         })
     };
-    let symbolic = |value| refname(value).map(|name| Symbolic(name.as_bytes().into()));
-    let zero = || Some(Oid(Id::null()));
-    let (new, old) = match (*command, rest) {
-        (b"update", [new, old @ ..]) => {
-            (Some(Oid(resolve(new, "new")?)), old.first().map(|v| resolve(v, "old").map(Oid)).transpose()?)
-        }
-        (b"create", [new]) => {
-            let id = resolve(new, "new")?;
-            if id.is_null() {
-                return Err(Error::invalid(format!("{cmd} {label}: zero <new-oid>")));
-            }
-            (Some(Oid(id)), zero())
-        }
-        (b"delete", []) => (zero(), None),
-        (b"delete", [old]) => {
-            let id = resolve(old, "old")?;
-            if id.is_null() {
-                return Err(Error::invalid(format!("{cmd} {label}: zero <old-oid>")));
-            }
-            (zero(), Some(Oid(id)))
-        }
-        (b"verify", []) => (None, zero()),
-        (b"verify", [old]) => (None, Some(Oid(resolve(old, "old")?))),
-        (b"symref-create" | b"symref-update", [] | [b"", ..]) => {
-            return Err(Error::invalid(format!("{cmd} {label}: missing <new-target>")));
-        }
-        (b"symref-create", [new]) => (Some(symbolic(new)?), zero()),
-        (b"symref-update", [new, args @ ..]) => {
-            let target = symbolic(new)?;
-            let old = match args {
-                [] | [b""] | [b"", b""] => None,
-                [_] | [_, b""] => return Err(Error::invalid(format!("{cmd} {label}: expected old value"))),
-                [b"oid", old] => Some(Oid(resolve(old, "old")?)),
-                [b"ref", old] => Some(symbolic(old).map_err(|_| {
-                    Error::invalid(format!("{cmd} {label}: invalid ref: {}", String::from_utf8_lossy(old)))
-                })?),
-                [arg, ..] => {
-                    return Err(Error::invalid(format!(
-                        "{cmd} {label}: invalid arg '{}' for old value",
-                        String::from_utf8_lossy(arg)
-                    )));
+    let oid = |fields: &mut Fields<'_>, which: &str| -> Result<Option<Id<H>>> {
+        let Some(value) = fields.next(Some((&cmd, &label, which)))? else { return Ok(None) };
+        if value.is_empty() {
+            if fields.nul {
+                if command != b"update" || which != "new" {
+                    return Ok(None);
                 }
+                eprintln!("warning: {cmd} {label}: missing <new-oid>, treating as zero");
+            }
+            return Ok(Some(Id::null()));
+        }
+        resolve(&value, if which == "new" { "<new-oid>" } else { "<old-oid>" }).map(Some)
+    };
+    let symbolic = |value: Cow<'_, [u8]>| {
+        refname(&value)?;
+        Ok::<_, Error>(Symbolic(value.into_owned().into_boxed_slice()))
+    };
+    let zero = || Some(Oid(Id::null()));
+    let (new, old) = match command {
+        b"update" | b"create" => {
+            let id =
+                oid(&mut fields, "new")?.ok_or_else(|| Error::invalid(format!("{cmd} {label}: missing <new-oid>")))?;
+            let old = if command == b"create" {
+                if id.is_null() {
+                    return Err(Error::invalid(format!("{cmd} {label}: zero <new-oid>")));
+                }
+                zero()
+            } else {
+                oid(&mut fields, "old")?.map(Oid)
+            };
+            (Some(Oid(id)), old)
+        }
+        b"delete" | b"verify" => {
+            let old = oid(&mut fields, "old")?;
+            if command == b"verify" {
+                (None, Some(Oid(old.unwrap_or_else(Id::null))))
+            } else if old.is_some_and(|id| id.is_null()) {
+                return Err(Error::invalid(format!("{cmd} {label}: zero <old-oid>")));
+            } else {
+                (zero(), old.map(Oid))
+            }
+        }
+        b"symref-create" | b"symref-update" => {
+            let target = fields
+                .next(None)?
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| Error::invalid(format!("{cmd} {label}: missing <new-target>")))?;
+            let target = symbolic(target)?;
+            let old = if command == b"symref-create" {
+                zero()
+            } else if let Some(kind) = fields.next(None)?.filter(|v| !v.is_empty()) {
+                let old = fields
+                    .next(None)?
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| Error::invalid(format!("{cmd} {label}: expected old value")))?;
+                Some(match kind.as_ref() {
+                    b"oid" => Oid(resolve(&old, "oid")?),
+                    b"ref" => {
+                        RefName::new(&old)
+                            .map_err(|_| Error::invalid(format!("{cmd} {label}: invalid ref: {}", diagnostic(&old))))?;
+                        Symbolic(old.into_owned().into_boxed_slice())
+                    }
+                    arg => {
+                        return Err(Error::invalid(format!(
+                            "{cmd} {label}: invalid arg '{}' for old value",
+                            diagnostic(arg)
+                        )));
+                    }
+                })
+            } else {
+                // Binary records reserve both fields even when no comparison is requested.
+                if fields.nul && fields.tail == b"\0\0" {
+                    fields.tail = b"\0";
+                }
+                None
             };
             (Some(target), old)
         }
-        (b"symref-delete", [] | [b""]) => (zero(), None),
-        (b"symref-delete", [old]) => (zero(), Some(symbolic(old)?)),
-        (b"symref-verify", [] | [b""]) => (None, zero()),
-        (b"symref-verify", [old]) => (None, Some(symbolic(old)?)),
+        b"symref-delete" | b"symref-verify" => {
+            let old = fields.next(None)?.filter(|v| !v.is_empty()).map(symbolic).transpose()?;
+            if command == b"symref-verify" { (None, old.or_else(zero)) } else { (zero(), old) }
+        }
         _ => return Err(Error::invalid("invalid update-ref input command")),
     };
-    if !excess.is_empty() || truncated {
-        let mut tail = Vec::new();
-        if !excess.is_empty() {
-            tail.push(b' ');
-            tail.extend(excess.join(&b' '));
-            if !truncated {
-                tail.push(b'\n');
-            }
-        }
-        return Err(Error::invalid(format!("{cmd} {label}: extra input: {}", String::from_utf8_lossy(&tail))));
+    let complete = if fields.nul { matches!(fields.tail, b"" | b"\0") } else { fields.tail == b"\n" };
+    if !complete {
+        return Err(Error::invalid(format!("{cmd} {label}: extra input: {}", diagnostic(fields.tail))));
     }
     let follow = if no_deref { Follow::NoDeref } else { Follow::Dereference };
-    Ok(Pending { name: name.as_bytes().into(), new, old, follow })
+    Ok(Pending { name: name.into_owned().into_boxed_slice(), new, old, follow })
 }
 
 fn accepted<H: HashKind>(

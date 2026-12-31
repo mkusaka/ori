@@ -184,6 +184,7 @@ pub(crate) struct Rejected {
     pub slot: usize,
     pub name: Vec<u8>,
     pub reason: &'static str,
+    pub error: Error,
 }
 
 struct RefHook<'a, 'b, H: HashKind> {
@@ -199,8 +200,7 @@ struct RefHook<'a, 'b, H: HashKind> {
 impl<H: HashKind> TransactionHook for RefHook<'_, '_, H> {
     fn reject(&mut self, slot: usize, name: &[u8], reason: &'static str, error: Error) -> Result<()> {
         let Some(rows) = &mut self.rejected else { return Err(error) };
-        eprintln!("error: {error}");
-        rows.push(Rejected { slot, name: name.to_vec(), reason });
+        rows.push(Rejected { slot, name: name.to_vec(), reason, error });
         Ok(())
     }
 

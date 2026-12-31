@@ -4080,6 +4080,56 @@ def update_options(r):
     yield step('show-ref', '--branches')
 
 
+def stream_fields(r):
+    seed(r)
+    r.setup('branch', 'keep')
+    for line in (b'update bad..name "broken', b'delete "" "broken', b'update refs/heads/out missing "broken',
+                 b'symref-delete "broken', b'symref-verify "broken', b'symref-update refs/heads/link bad..ref "broken',
+                 b'create refs/heads/out HEAD "broken', b'create refs/heads/out HEAD  "late\\n"',
+                 b'verify "refs/heads/keep" HEAD "extra value"', b'update "refs/heads/out"\tHEAD',
+                 b'update refs/heads/out HEAD\r', b'create refs/heads/out "HEAD"\tmore',
+                 b'update refs/heads/out "HEAD"junk', b'create refs/heads/out "HEAD\\a"',
+                 b'symref-create refs/heads/link\trefs/heads/keep', b'symref-update refs/heads/link refs/heads/keep\toid HEAD'):
+        yield step('update-ref', '--stdin', data=b'delete refs/heads/keep\n' + line + b'\n')
+    yield step('update-ref', '--stdin', data=b'update refs/heads/out missing')
+    yield step('update-ref', '--stdin', '-z', data=b'update refs/heads/out\0missing\0')
+    yield step('update-ref', '--stdin', data=b'create "refs/heads/one" "ma\\151n"\ncommit\nstart\n'
+               b'symref-update "refs/heads/link" "refs/heads/one"\ncommit\n')
+    yield step('symbolic-ref', 'refs/heads/link')
+    yield step('show-ref', '--branches')
+
+
+def stream_controls(r):
+    seed(r)
+    r.setup('branch', 'keep')
+    for phase in (b'start\nabort\n', b'start\ndelete refs/heads/keep\nprepare\n'):
+        for tail in (b'\n', b' invalid\n', b'commit extra\n', b'bad command\n', b'create "broken\n', b'option unknown\n'):
+            yield step('update-ref', '--stdin', data=phase + tail)
+    yield step('update-ref', '--stdin', '-z', data=b'start\0prepare\0bad\0')
+    yield step('update-ref', '--stdin', '-z', data=b'commit\0unknown\0')
+    yield step('show-ref', '--verify', 'refs/heads/keep')
+
+
+def stream_rejected(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'topic')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/topic')
+    args = ('update-ref', '--stdin', '--batch-updates')
+    for line in (b'verify refs/heads/topic HEAD~', b'verify refs/heads/missing HEAD', b'verify refs/heads/topic',
+                 b'option no-deref\nverify HEAD HEAD~', b'option no-deref\nverify refs/heads/link HEAD~',
+                 b'option no-deref\nsymref-verify refs/heads/topic refs/heads/main',
+                 b'option no-deref\nsymref-verify refs/heads/link refs/heads/main', b'delete refs/heads/topic HEAD~'):
+        yield step(*args, data=line + b'\n')
+    yield step(*args, '-z', data=b'verify refs/heads/topic\0HEAD~\0create refs/heads/kept\0HEAD\0')
+    prepared = b'start\nverify refs/heads/topic HEAD~\ncreate refs/heads/sibling HEAD\nprepare\n'
+    for close in (b'abort\n', b'', b'unknown\n', b'commit\n'):
+        yield step(*args, data=prepared + close)
+    yield step(*args, data=b'start\ncreate refs/heads/topic HEAD^{tree}\nabort\n')
+    yield step('update-ref', '--stdin', data=b'start\nverify refs/heads/topic HEAD~\nprepare\n')
+    yield step('show-ref', '--branches')
+
+
 def stream_order(r):
     seed(r)
     r.setup('branch', 'keep')
@@ -4638,7 +4688,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.symref-conflicts': symref_conflicts,
          'names.symbolic-options': symbolic_options,
          'names.update-options': update_options,
-         'names.stream-order': stream_order,
+         'names.stream-fields': stream_fields, 'names.stream-controls': stream_controls,
+         'names.stream-rejected': stream_rejected, 'names.stream-order': stream_order,
          'names.stream-option': stream_option,
          'names.stream-incomplete': stream_incomplete,
          'names.stream-symbolic': stream_symbolic,

@@ -1,22 +1,51 @@
-use super::{Change, Context, Edit, Error, ExitStatus, Expected, HashKind, Id, Options, Result, extra, parse};
+use super::{
+    Change, Context, Edit, Error, ExitStatus, Expected, Fields, HashKind, Id, Options, Result, diagnostic, parse,
+};
 use crate::effects::{hooks::Hook, refs};
 use std::io::{self, BufRead, Write};
 
-// Keep the original terminator for diagnostics quoting the input line.
-fn record(input: &mut impl BufRead, end: u8, data: &mut Vec<u8>) -> Result<Option<&'static str>> {
+// Recognize and frame the command before checking transaction state, but do not
+// interpret any arguments until the state permits it.
+fn record<'a>(input: &mut impl BufRead, nul: bool, data: &'a mut Vec<u8>) -> Result<Option<(&'a [u8], Fields<'a>)>> {
+    let end = if nul { 0 } else { b'\n' };
+    let mut read = |data: &mut Vec<u8>| input.read_until(end, data).map_err(|e| Error::io("read", "stdin", e));
     data.clear();
-    let len = input.read_until(end, data).map_err(|e| Error::io("read", "stdin", e))?;
-    if len == 0 {
+    if read(data)? == 0 {
         return Ok(None);
     }
-    let terminated = data.last() == Some(&end);
-    if terminated {
-        data.pop();
-    } else if end == b'\n' && !data.contains(&b' ') {
-        // A truncated commit must not release a prepared transaction as successful.
-        return Err(Error::invalid(format!("unknown command: {}", String::from_utf8_lossy(data))));
+    let line = if nul { data.strip_suffix(b"\0").unwrap_or(data) } else { data.as_slice() };
+    if line.is_empty() || line == b"\n" && !nul {
+        return Err(Error::invalid("empty command in input"));
     }
-    Ok(Some(if terminated && end == b'\n' { "\n" } else { "" }))
+    if !nul && line.contains(&0) {
+        return Err(Error::invalid("NUL in update-ref input"));
+    }
+    if line.first().copied().is_some_and(super::space) {
+        return Err(Error::invalid(format!("whitespace before command: {}", diagnostic(line))));
+    }
+    let unknown = || Error::invalid(format!("unknown command: {}", diagnostic(line)));
+    let Some(space) = line.iter().position(|&b| b == b' ') else {
+        let command = if nul { line } else { line.strip_suffix(b"\n").ok_or_else(unknown)? };
+        if !matches!(command, b"start" | b"prepare" | b"commit" | b"abort") {
+            return Err(unknown());
+        }
+        return Ok(Some((&data[..command.len()], Fields { tail: &[], nul })));
+    };
+    let count = match &line[..space] {
+        b"update" => 2,
+        b"symref-update" => 3,
+        b"create" | b"delete" | b"verify" | b"symref-create" | b"symref-delete" | b"symref-verify" => 1,
+        b"option" => 0,
+        _ => return Err(unknown()),
+    };
+    if nul {
+        for _ in 0..count {
+            if read(data)? == 0 {
+                break;
+            }
+        }
+    }
+    Ok(Some((&data[..space], Fields { tail: &data[space + 1..], nul })))
 }
 
 fn reply(out: &mut impl Write, command: &str) -> Result<()> {
@@ -37,11 +66,24 @@ fn object_error<H: HashKind>(err: Error, edits: &[Edit<'_, H>]) -> Error {
 }
 
 pub(super) fn rejected<H: HashKind>(out: &mut impl Write, edit: &Edit<'_, H>, name: &[u8], reason: &str) -> Result<()> {
-    let new = if let Change::Set(id) = edit.change { id } else { Id::null() };
+    // An absent OID is distinct from a supplied zero (notably verify vs delete).
+    let zero = Id::<H>::null().hex();
+    let (new_hex, old_hex);
+    let new = match edit.change {
+        Change::Verify => "(null)",
+        Change::Set(id) => {
+            new_hex = id.hex();
+            new_hex.as_str()
+        }
+        _ => zero.as_str(),
+    };
     let old = match edit.expected {
-        Expected::Any => "(null)".to_owned(),
-        Expected::Id(id) | Expected::Direct(id) => id.hex().as_str().to_owned(),
-        _ => Id::<H>::null().hex().as_str().to_owned(),
+        Expected::Any => "(null)",
+        Expected::Id(id) | Expected::Direct(id) => {
+            old_hex = id.hex();
+            old_hex.as_str()
+        }
+        _ => zero.as_str(),
     };
     out.write_all(b"rejected ")
         .and_then(|()| out.write_all(name))
@@ -76,23 +118,20 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
     let result = (|| {
         let mut input = io::stdin().lock();
         let mut output = io::stdout().lock();
-        let end = if options.nul { 0 } else { b'\n' };
         let mut line = Vec::new();
         let mut pending = Vec::new();
-        let mut arguments = [Vec::new(), Vec::new(), Vec::new()];
         let mut objects = None;
         let mut closed = false;
         let mut started = false;
         // `option no-deref` belongs to the next edit, not the transaction.
         let mut no_deref = options.immediate;
         loop {
-            let suffix = record(&mut input, end, &mut line)?;
-            let eof = suffix.is_none();
-            if eof && closed {
-                break;
-            }
-            if let Some(suffix) = suffix {
-                if line == b"start" {
+            let next = record(&mut input, options.nul, &mut line)?;
+            let eof = next.is_none();
+            let mut command = match next {
+                None if closed => break,
+                None => b"".as_slice(),
+                Some((b"start", _)) => {
                     if started {
                         return Err(Error::invalid("cannot restart ongoing transaction"));
                     }
@@ -101,67 +140,30 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     reply(&mut output, "start")?;
                     continue;
                 }
-                if closed {
-                    return Err(Error::invalid("transaction is closed"));
+                Some(_) if closed => return Err(Error::invalid("transaction is closed")),
+                Some((cmd @ (b"prepare" | b"commit" | b"abort"), _)) => cmd,
+                Some((b"option", fields)) => {
+                    let value = fields.tail.strip_suffix(b"\0").unwrap_or(fields.tail);
+                    let expected = if options.nul { b"no-deref".as_slice() } else { b"no-deref\n" };
+                    if value != expected {
+                        return Err(Error::invalid(format!("option unknown: {}", diagnostic(value))));
+                    }
+                    no_deref = true;
+                    continue;
                 }
-                if !matches!(line.as_slice(), b"prepare" | b"commit" | b"abort") {
-                    if line.is_empty() {
-                        return Err(Error::invalid("empty command in input"));
-                    }
-                    if !options.nul && line.contains(&0) {
-                        return Err(Error::invalid("NUL in update-ref input"));
-                    }
-                    if line.first().is_some_and(u8::is_ascii_whitespace) {
-                        return Err(Error::invalid(format!(
-                            "whitespace before command: {}{suffix}",
-                            String::from_utf8_lossy(&line)
-                        )));
-                    }
-                    let unknown =
-                        || Error::invalid(format!("unknown command: {}{suffix}", String::from_utf8_lossy(&line)));
-                    let mut parts = line.splitn(2, |&b| b == b' ');
-                    let command = parts.next().ok_or_else(unknown)?;
-                    let name = parts.next().ok_or_else(unknown)?;
-                    let count = extra(command).map_err(|_| unknown())?;
-                    let truncated = !options.nul && suffix.is_empty();
-                    if command == b"option" {
-                        if name != b"no-deref" || truncated {
-                            return Err(Error::invalid(format!(
-                                "option unknown: {}{suffix}",
-                                String::from_utf8_lossy(name)
-                            )));
-                        }
-                        no_deref = true;
-                        continue;
-                    }
-                    let decoded;
-                    let mut fields = Vec::with_capacity(count + 2);
-                    if options.nul {
-                        fields.extend([command, name]);
-                        for arg in arguments.iter_mut().take(count) {
-                            if record(&mut input, end, arg)?.is_none() {
-                                break;
-                            }
-                            fields.push(arg.as_slice());
-                        }
-                    } else if line.contains(&b'"') {
-                        decoded = super::quoted(&line, suffix)?;
-                        fields.extend(decoded.split(|b| *b == 0));
-                    } else {
-                        fields.extend(line.split(|b| *b == b' '));
-                    }
+                Some((cmd, fields)) => {
                     // A subsequent start acknowledgement lets a peer change any named revision.
-                    let row = parse::<H>(ctx, &fields, options.nul, truncated, no_deref)?;
+                    let row = parse::<H>(ctx, cmd, fields, no_deref)?;
                     no_deref = options.immediate;
-                    if super::accepted(ctx, &mut objects, &row, options.batch, command == b"create", &mut output)? {
+                    if super::accepted(ctx, &mut objects, &row, options.batch, cmd == b"create", &mut output)? {
                         pending.push(row);
                     }
                     continue;
                 }
-            }
+            };
             objects = None;
             let mut edits = pending.iter().map(|row| row.edit(options.message)).collect::<Result<Vec<_>>>()?;
-            let aborting = line == b"abort" || (eof && started);
+            let aborting = command == b"abort" || (eof && started);
             let linked = if aborting { None } else { super::super::linked_store(ctx, &mut edits)? };
             let store = linked.as_deref().unwrap_or(&*store);
             if aborting {
@@ -178,28 +180,30 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                 let held = proposal.prepare(store).map_err(|error| {
                     // An explicit commit includes preparation; implicit EOF has no command prefix.
                     if !eof && matches!(error.reason(), fori_core::Reason::Invalid(_)) {
-                        Error::invalid(format!("{}: {error}", String::from_utf8_lossy(&line)))
+                        Error::invalid(format!("{}: {error}", String::from_utf8_lossy(command)))
                     } else {
                         error
                     }
                 })?;
-                if line == b"prepare" {
+                if command == b"prepare" {
                     reply(&mut output, "prepare")?;
-                    if record(&mut input, end, &mut line)?.is_none() {
+                    let Some((close, _)) = record(&mut input, options.nul, &mut line)? else {
                         held.abort();
                         break;
-                    }
-                    if !matches!(line.as_slice(), b"commit" | b"abort") {
+                    };
+                    if !matches!(close, b"commit" | b"abort") {
                         return Err(Error::invalid("prepared transactions can only be closed"));
                     }
+                    command = close;
                 }
-                if line == b"abort" {
+                if command == b"abort" {
                     held.abort();
                     reply(&mut output, "abort")?;
                 } else {
                     held.commit()?;
                     for row in proposal.rejections() {
                         let edit = edits.get(row.slot).ok_or_else(|| Error::invalid("unknown rejected edit"))?;
+                        eprintln!("error: {}", row.error);
                         rejected(&mut output, edit, &row.name, row.reason)?;
                     }
                     if !eof {
