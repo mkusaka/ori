@@ -2823,6 +2823,110 @@ def occupied_aliases(base, trace, table, algorithm):
     print('occupied aliases', algorithm, 'files folding protected', flush=True)
 
 
+def unborn_creation(base, trace, table, algorithm):
+    for case, peer in (
+        ('current', 'checkout -q --orphan topic'),
+        ('linked', 'worktree add -q --orphan -b topic ../linked'),
+        ('alias', 'checkout -q --orphan TOPIC'),
+        ('other', 'checkout -q --orphan other'),
+        ('leave', 'checkout -q main'),
+    ):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        if FORI == r.upstream:
+            return  # Native publication guard; Git performs the concurrent checkout.
+        if case == 'leave':
+            r.git('checkout -q --orphan topic')
+        if case == 'linked':
+            r.git('mktree')  # The empty worktree index references this tree during strict fsck.
+        folding = not table and (r.dot / 'refs/heads/MAIN').exists()
+        r.git('config core.ignoreCase ' + ('false' if folding else 'true'))
+        clean = case == 'other' or (case == 'alias' and not folding)
+        gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
+        worktree = '-C ../linked ' if case == 'linked' else ''
+        observed = []
+
+        def checkout():
+            return (r.git(worktree + 'symbolic-ref HEAD'), r.git(worktree + 'ls-files --stage'),
+                    r.run(worktree + 'rev-parse --verify HEAD').stdout, (r.dot / 'config').read_bytes())
+
+        status = r.overlap('branch topic main~', gate, peer, pause_candidate=True, success=(clean, True),
+                           receipt=lambda: observed.append(checkout()), expected_stdout=b'')
+        check(status == (0 if clean else 128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+        check(observed == [checkout()] and not list(r.dot.rglob('*.lock')), case)
+        if clean:
+            check(r.oid('topic') == r.a, case)
+        else:
+            reason = (b'HEAD changed during update' if case == 'leave' and not table
+                      else b'checkout changed during branch creation')
+            check(reason in r.gated_stderr, (case, r.gated_stderr))
+            check(r.run('show-ref --exists refs/heads/topic').returncode == 2, case)
+            check(r.run('reflog exists refs/heads/topic').returncode == 1, case)
+        r.git('fsck --full --strict')
+
+
+def recursive_preparation(base, trace, table, algorithm):
+    # The parent and beta are already prepared when alpha starts taking locks.
+    for case, peer in (
+        ('parent', 'checkout -q topic'),
+        ('unborn', 'checkout -q --orphan topic'),
+        ('inherit', 'config --add branch.main.merge refs/heads/peer'),
+        ('sibling', '-C beta config --add branch.main.merge refs/heads/peer'),
+        ('child', '-C beta checkout -q topic'),
+        ('deinit', 'submodule deinit -q -f beta'),
+        ('unrelated', 'config other.key keep'),
+    ):
+        if table and case in ('parent', 'unborn'):
+            continue  # The parent stack lock excludes the peer HEAD writer.
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        if FORI == r.upstream:
+            return
+        # Only a files child allows a concurrent checkout under its branch lock.
+        child_table = table and case != 'child'
+        fmt = 'reftable' if child_table else 'files'
+        r.env['GIT_DEFAULT_REF_FORMAT'] = fmt
+        for sub in ('alpha', 'beta'):
+            r.git('-c protocol.file.allow=always submodule add -q ./ ' + sub)
+            check(r.git(f'-C {sub} rev-parse --show-ref-format') == fmt.encode(), sub)
+        r.git('commit -qm register')
+        r.git('config submodule.propagateBranches true')
+        for prefix in ('', '-C alpha ', '-C beta '):
+            if case != 'unborn' or prefix:
+                r.git(prefix + 'branch topic HEAD~')
+            r.git(prefix + 'config branch.main.remote .')
+            r.git(prefix + 'config branch.main.merge refs/heads/other')
+        slot = 'refs/heads/topic.lock'
+        child_lock = 'reftable/tables.list.lock' if child_table else slot
+        gate = 'create ' + str(r.dot / 'modules/alpha' / child_lock)
+        held = ('reftable/tables.list.lock' if table else slot, 'modules/beta/' + child_lock)
+        clean = case == 'unrelated'
+        observed = []
+
+        def state():
+            image = []
+            for directory in ('.git', '.git/modules/alpha', '.git/modules/beta'):
+                git = '--git-dir=' + directory + ' '
+                image.append((r.git(git + 'show-ref'), r.git(git + 'symbolic-ref HEAD'),
+                              r.git(git + 'reflog show --all --format=%gD:%H:%gs'),
+                              (r.root / directory / 'config').read_bytes()))
+            return image
+
+        status = r.overlap('branch --recurse-submodules -ftinherit topic main', gate, peer, held=held,
+                           pause_candidate=True, success=(clean, True), receipt=lambda: observed.append(state()))
+        check(status == (0 if clean else 128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+        if clean:
+            check(r.oid('topic') == r.oid('main') and r.git('config other.key') == b'keep', case)
+            for sub in ('alpha', 'beta'):
+                check(r.git(f'-C {sub} rev-parse topic') == r.git(f'rev-parse main:{sub}'), sub)
+        else:
+            reasons = {'parent': b'cannot force update', 'unborn': b'checkout changed during branch creation',
+                       'child': b'submodule branch became occupied', 'deinit': b'submodule changed during branch creation'}
+            check(reasons.get(case, b'branch configuration changed during inheritance') in r.gated_stderr,
+                  (case, r.gated_stderr))
+            check(observed == [state()], (case, 'published stale branch or tracking config'))
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
 def overwrite_races(base, trace, table, algorithm):
     for case, command, peer in (
         ('start-shadow', 'branch -f topic source', 'tag source'),
@@ -3740,6 +3844,7 @@ if __name__ == '__main__':
             partial_link(root / 'partial' / target, injection, target)
         for target in ('update', 'table', 'lock', 'rollback', 'clean-rollback'):
             replaced_table(root / 'replacement' / target, injection, target)
+        print('table replacement: early refusal, manifest guard, second-link EIO with peer and clean rollback', flush=True)
         trace = build_trace(root)
         for algo in ('sha1', 'sha256'):
             prune_generation(root / 'prune-generation' / algo, trace, algo)
@@ -3813,5 +3918,7 @@ if __name__ == '__main__':
                 relocation_selection(root / f'relocate-{algo}-{tables}', trace, tables, algo)
                 head_branch_races(root / f'head-{algo}-{tables}', trace, tables, algo)
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
+                unborn_creation(root / f'unborn-{algo}-{tables}', trace, tables, algo)
+                recursive_preparation(root / f'propagate-{algo}-{tables}', trace, tables, algo)
                 overwrite_races(root / f'overwrite-{algo}-{tables}', trace, tables, algo)
         print('Stopped branch changes passed in all four formats')

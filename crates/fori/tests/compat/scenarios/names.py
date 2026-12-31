@@ -3219,6 +3219,25 @@ def start_errors(r):
     yield step('reflog', 'show', '--format=%H %gs', 'existing')
 
 
+def start_unborn(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('checkout', '-q', '--orphan', 'topic')
+    yield step('branch', 'other', 'main')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('branch', 'topic', 'main~')
+    yield step('rev-parse', 'HEAD')
+    yield step('branch', '-f', 'topic', 'main')
+    yield step('reflog', 'show', '--format=%H:%gs', 'topic')
+    r.setup('mktree')
+    r.setup('worktree', 'add', '-q', '--orphan', '-b', 'blank', '../blank')
+    yield step('branch', '--track', 'blank', 'main')
+    yield step('-C', '../blank', 'rev-parse', 'HEAD')
+    yield step('branch', '-f', 'blank', 'main~')
+    yield step('worktree', 'list', '--porcelain')
+    yield step('show-ref', '--heads')
+
+
 def start_implicit(r):
     seed(r)
     r.setup('branch', 'existing')
@@ -5267,6 +5286,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.fork-push-order': fork_push_order,
          'names.fork-validation': fork_validation,
          'names.start-ambiguity': start_ambiguity, 'names.start-implicit': start_implicit,
+         'names.start-unborn': start_unborn,
          'names.start-expressions': start_expressions, 'names.start-errors': start_errors,
          'names.branch-writer-scope': branch_writer_scope,
          'names.fork-patterns': fork_patterns,

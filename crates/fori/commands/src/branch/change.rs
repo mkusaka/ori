@@ -248,6 +248,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
         None => None,
     };
     let existing = before.is_some();
+    let unborn = if existing { Vec::new() } else { protected::Protected::unborn(ctx, &*store, &full)? };
     let start = rest.first().copied().unwrap_or_else(|| head.name.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD"));
     let point = start::Start::<H>::read(ctx, short, start, opts.track)?;
     let id = point.commit;
@@ -259,7 +260,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     };
     let message = [prefix, start].concat();
     let edit = update.edit(name, if existing { Follow::Dereference } else { Follow::NoDeref }, &message);
-    let check = || {
+    let mut check = || {
         if rest.is_empty() && store.resolve(head_name)?.name != head.name {
             return Err(Error::invalid("checkout changed during branch creation"));
         }
@@ -270,12 +271,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
         if selector {
             check_selection(ctx, &*store, &mut settings, &head.name, &[(input, &full)])?;
         }
-        if let Some(expected) = before {
+        if let Some(expected) = &before {
             let changed = || Error::invalid("branch changed during force update");
             let first = store.read(name)?.ok_or_else(changed)?;
-            if protected::Reset::read(ctx, &*store, name, first, selector)? != expected {
+            if protected::Reset::read(ctx, &*store, name, first, selector)? != *expected {
                 return Err(changed());
             }
+        } else if protected::Protected::unborn(ctx, &*store, &full)? != unborn {
+            return Err(Error::invalid("checkout changed during branch creation"));
         }
         Ok(())
     };
@@ -285,7 +288,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
         recursive::plan(ctx, id, opts, short, upstream, &mut children, 0)?;
         refs::publish_with(ctx, &*store, &[edit], opts.log, || {
             check()?;
-            recursive::publish(&mut children, name, opts.log, &ctx.overrides)
+            recursive::publish(&mut children, name, opts.log, &ctx.overrides, &mut check)
         })?;
         if let Some(plan) = point.tracking {
             let status = plan.install_branch(ctx, short, opts.quiet)?;

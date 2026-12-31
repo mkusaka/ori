@@ -10,7 +10,7 @@ use std::{
     fs,
     io::ErrorKind,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 type Occupant = (PathBuf, bool);
@@ -129,9 +129,38 @@ impl Protected {
         self.insert([b"refs/heads/".as_slice(), name].concat())
     }
 
+    // Git allows creating the branch of an existing unborn checkout. Only
+    // guard checkouts of this slot; an unrelated worktree can move freely.
+    pub(super) fn unborn<H: HashKind>(
+        ctx: &Context<'_>,
+        store: &dyn RefStore<H>,
+        name: &[u8],
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let layout = &ctx.repo.layout;
+        let root = (layout.ref_storage == fori_repo::RefStorage::Files).then(|| layout.ref_dirs().1);
+        let mut owners = Vec::new();
+        for wt in registrations(ctx)? {
+            if wt.bare {
+                continue;
+            }
+            let head = store.resolve(RefName::new(&wt.head)?)?;
+            if head.id.is_some() {
+                continue;
+            }
+            if head.name != name {
+                let Some(id) = Self::identity(root, &head.name)? else { continue };
+                if Self::identity(root, name)? != Some(id) {
+                    continue;
+                }
+            }
+            owners.push((wt.dir, wt.root));
+        }
+        Ok(owners)
+    }
+
     // Use actual storage identities, not core.ignoreCase or the checkout's filesystem.
-    fn identity(&self, name: &[u8]) -> Result<Option<(u64, u64)>> {
-        let Some(root) = &self.root else { return Ok(None) };
+    fn identity(root: Option<&Path>, name: &[u8]) -> Result<Option<(u64, u64)>> {
+        let Some(root) = root else { return Ok(None) };
         if !name.starts_with(b"refs/heads/") || RefName::for_deletion(name).is_err() {
             return Ok(None);
         }
@@ -150,7 +179,7 @@ impl Protected {
 
     fn insert(&mut self, name: Vec<u8>) -> Result<()> {
         let owner = self.owners.len() - 1;
-        if let Some(id) = self.identity(&name)? {
+        if let Some(id) = Self::identity(self.root.as_deref(), &name)? {
             self.files.entry(id).or_insert(owner);
         }
         self.names.entry(name).or_insert(owner);
@@ -159,7 +188,11 @@ impl Protected {
 
     pub(super) fn get(&self, name: &[u8]) -> Result<Option<Occupant>> {
         let exact = self.names.get(name);
-        let alias = if self.files.is_empty() { None } else { self.identity(name)?.and_then(|id| self.files.get(&id)) };
+        let alias = if self.files.is_empty() {
+            None
+        } else {
+            Self::identity(self.root.as_deref(), name)?.and_then(|id| self.files.get(&id))
+        };
         Ok(exact.into_iter().chain(alias).min().map(|&i| self.owners[i].clone()))
     }
 }

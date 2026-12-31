@@ -95,6 +95,7 @@ pub(super) fn publish<H: HashKind>(
     name: RefName<'_>,
     log: bool,
     overrides: &[std::ffi::OsString],
+    parents: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     let Some(mut entry) = children.pop() else { return Ok(()) };
     if Repository::resolve_child_git_dir(&entry.cwd)?.as_ref() != Some(&entry.repo.layout.git_dir) {
@@ -112,7 +113,10 @@ pub(super) fn publish<H: HashKind>(
         follow: Follow::NoDeref,
         message: message.as_bytes(),
     };
-    refs::publish_with(&child, &*store, &[edit], log, || {
+    let check = || {
+        if Repository::resolve_child_git_dir(&child.cwd)?.as_ref() != Some(&child.repo.layout.git_dir) {
+            return Err(Error::invalid("submodule changed during branch creation"));
+        }
         if in_use(&child, &*store, name.as_bytes())?.is_some() {
             return Err(Error::invalid("submodule branch became occupied during creation"));
         }
@@ -120,7 +124,19 @@ pub(super) fn publish<H: HashKind>(
             let short = name.as_bytes().strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
             plan.check_source(&child, short, true)?;
         }
-        publish(children, name, log, overrides)
+        Ok(())
+    };
+    refs::publish_with(&child, &*store, &[edit], log, || {
+        check()?;
+        // A later preparation can block or run hooks. Recheck every earlier
+        // repository while all locks are held, before the first commit.
+        if children.is_empty() {
+            return parents();
+        }
+        publish(children, name, log, overrides, &mut || {
+            check()?;
+            parents()
+        })
     })?;
     entry.repo = child.repo;
     children.push(entry);
