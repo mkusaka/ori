@@ -644,6 +644,44 @@ def intent_patch_peers(base, trace):
             r.git('fsck --strict')
 
 
+def resolution_peers(base, trace):
+    for cmd, answers in [('checkout -p HEAD', b'y\ny\ny\ny\n'), ('restore -ps HEAD', b'y\ny\n')]:
+        for dispute in ('resolution', 'index'):
+            table = dispute == 'index'
+            r = Repo(base/cmd/dispute, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            index = r.dot/'index'
+            clean = index.read_bytes()
+            ours, theirs = r.oid(':one'), r.oid(':two')
+            r.git('update-index --force-remove one')
+            r.git('update-index --index-info', f'100644 {ours} 2\tone\n100644 {theirs} 3\tone\n'.encode())
+            before = index.read_bytes()
+            one, two = r.root/'one', r.root/'two'
+            one.write_bytes(b'pending resolution\n')
+            two.write_bytes(b'sibling edit\n')
+            original, sibling = one.stat(), two.stat()
+            target = index if table else one
+            receipt = []
+
+            def replace():
+                check(index.read_bytes() == before and one.read_bytes() == b'pending resolution\n', cmd)
+                peer = r.root/'peer'
+                peer.write_bytes(clean if table else b'newer resolution\n')
+                peer.replace(target)
+                receipt.append(target.stat())
+
+            r.overlap(cmd + ' -- one two', 'after-create index.lock', 'rev-parse HEAD', stdin=answers,
+                      pause_candidate=True, held=['index.lock'], receipt=replace, success=(False, True),
+                      expected_status=128)
+            check(not r.errors and len(receipt) == 1 and os.path.samestat(receipt[0], target.stat()), (cmd, r.errors))
+            check(index.read_bytes() == (clean if table else before), cmd)
+            check(one.read_bytes() == (b'pending resolution\n' if table else b'newer resolution\n'), cmd)
+            check(not table or os.path.samestat(original, one.stat()), cmd)
+            check(os.path.samestat(sibling, two.stat()) and two.read_bytes() == b'sibling edit\n', cmd)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), cmd)
+            r.git('fsck --strict')
+            print('patch resolution', cmd, dispute, 'PASS peer preserved')
+
+
 def empty_patch_peers(base, trace):
     for command in ('checkout', 'restore', 'reset'):
         reset = command == 'reset'
@@ -1381,6 +1419,7 @@ def main():
         print('Interactive intent-to-add selections preserved peer indexes and worktree edits')
         empty_patch_peers(root/'empty-patch', trace)
         print('Interactive empty additions and deletions preserved disputed paths and indexes')
+        resolution_peers(root/'resolution', trace)
         patch_name_peers(root/'patch-names', trace)
         print('Interactive patch labels distinguished escaped names while preserving peer edits')
         binary_patch_peers(root/'binary-patch', trace)

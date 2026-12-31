@@ -2947,6 +2947,56 @@ def patch_conflict(cmd, case, flags, accept):
     return scenario
 
 
+TREE_CONFLICTS = {
+    'restore -ps HEAD': 'work-head', 'restore -ps prior': 'work-source',
+    'restore -SWp': 'both-head', 'restore -SWps prior': 'both-source',
+    'checkout -p HEAD': 'both-head', 'checkout -p prior': 'both-source',
+    'restore -Sp': 'index-head', 'restore -Sps prior': 'index-source',
+    'reset -p': 'index-head', 'reset -p prior': 'index-source',
+}
+
+
+def patch_tree_conflict(r, command, kind, case):
+    a = r.write('a', b'first\n')
+    b = r.write('b', b'second\n')
+    os.utime(b, (1577880000,) * 2)
+    r.setup('add', 'a', 'b')
+    r.setup('commit', '-qm', 'base')
+    r.setup('branch', 'prior')
+    ours, theirs = (r.setup('rev-parse', ':' + name).strip() for name in ['a', 'b'])
+    r.setup('update-index', '--force-remove', 'a')
+    r.setup('update-index', '--index-info', data=b'100644 ' + ours + b' 2\ta\n100644 ' + theirs + b' 3\ta\n')
+    stages = r.setup('ls-files', '-u')
+    assert len(stages.splitlines()) == 2
+    pending = b'first\n' if case == 'same' else b'pending resolution\n'
+    a.write_bytes(pending)
+    original = a.stat()
+    index_only = kind.startswith('index')
+    if index_only:
+        b.write_bytes(b'staged sibling\n')
+        os.utime(b, (1577880010,) * 2)
+        r.setup('add', 'b')
+    b.write_bytes(b'unsaved sibling\n')
+    sibling = b.stat()
+    paths = {'only': ['a'], 'outside': ['b'], 'missing': ['absent']}.get(case, ['a', 'b'])
+    # Combined checkout also asks about a worktree-only fallback for the dirty sibling.
+    answers = {'first': b'y\nn\n', 'second': b'n\ny\ny\n', 'quit': b'q\n'}.get(case, b'y\ny\ny\ny\n')
+    with a.open('rb'), b.open('rb'):
+        yield step(*command.split(), '--', *paths, data=answers)
+        assert r.setup('ls-files', '-u') == stages and not r.setup('ls-files', '--resolve-undo')
+        assert not (r.root/'.git/index.lock').exists()
+        take_a = not index_only and (case in ('only', 'both') or case == 'first' and kind.startswith('work'))
+        assert a.read_bytes() == (b'first\n' if take_a else pending)
+        if not take_a:
+            assert os.path.samestat(original, a.stat())
+        take_b = case in ('outside', 'both', 'same') or case == ('first' if index_only else 'second')
+        assert r.setup('show', ':b') == (b'staged sibling\n' if index_only and not take_b else b'second\n')
+        if index_only or not take_b:
+            assert os.path.samestat(sibling, b.stat()) and b.read_bytes() == b'unsaved sibling\n'
+        else:
+            assert b.read_bytes() == b'second\n'
+
+
 def patch_unmerged(r, cmd, case):
     conflict(r)
     resolution = r.write('a', b'pending resolution\n')
@@ -8955,6 +9005,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-conflict-{case}': patch_conflict(cmd, case, flags, accept)
             for cmd, extra in PATCH_CONFLICT_EXTRA.items()
             for case, (flags, accept) in (PATCH_CONFLICT | extra).items()},
+         **{f'{command.split()[0]}.patch-resolution-{kind}-{case}': partial(
+                patch_tree_conflict, command=command, kind=kind, case=case)
+            for command, kind in TREE_CONFLICTS.items()
+            for case in ('only', 'outside', 'missing', 'first', 'second', 'quit', 'both', 'same')},
          **{f'{cmd}.patch-unmerged-{case}': lambda r, cmd=cmd, case=case: patch_unmerged(r, cmd, case)
             for cmd in ('checkout', 'restore')
             for case in ('only', 'mixed', 'outside', 'clean', 'decline') + (('manual',) if cmd == 'checkout' else ())},

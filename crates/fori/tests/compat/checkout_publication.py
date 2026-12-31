@@ -13,7 +13,7 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 def path_inputs(base, trace, kind):
     table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both',
-                     'force-tree', 'checkout-source-list', 'cleared-source-list')
+                     'force-tree', 'checkout-source-list', 'cleared-source-list', 'patch-resolution-both')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     names = ('one', 'two')
     if kind == 'patch-names':
@@ -39,6 +39,8 @@ def path_inputs(base, trace, kind):
            'force-path': 'checkout one -qf two --no-guess',
            'force-tree': 'checkout HEAD one --force two',
            'patch-selection': 'restore -qSWp --no-st --so HEAD --no-source -- one two',
+           'patch-resolution-work': 'restore -ps HEAD -- one two',
+           'patch-resolution-both': 'checkout -p HEAD -- one two',
            'patch-side': 'checkout -qf2p --no-force -- one two',
            'patch-style': 'restore --conflict diff3 --no-merge -W3p -- one two',
            'patch-manual': 'checkout -p one --no-auto-advance two',
@@ -52,6 +54,7 @@ def path_inputs(base, trace, kind):
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
                'patch-binary': b'y\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
+               'patch-resolution-work': b'y\ny\n', 'patch-resolution-both': b'y\ny\ny\ny\n',
                'patch-side': b'y\ny\n', 'patch-style': b'y\ny\n',
                'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
@@ -76,6 +79,12 @@ def path_inputs(base, trace, kind):
         extra = '--no-st'
     if kind in ('force-path', 'force-tree'):
         extra = '-qf' if kind == 'force-path' else '--force'
+    if kind.startswith('patch-resolution-'):
+        ours, theirs = seed.oid(':one'), seed.oid(':two')
+        seed.git('update-index --force-remove one')
+        seed.git('update-index --index-info', f'100644 {ours} 2\tone\n100644 {theirs} 3\tone\n'.encode())
+        stages = seed.git('ls-files -u')
+        check(len(stages.splitlines()) == 2, stages)
     if kind in ('patch-side', 'patch-style'):
         extra = '--no-force' if kind == 'patch-side' else 'diff3'
     if extra:
@@ -116,8 +125,10 @@ def path_inputs(base, trace, kind):
                        for op, name in [('write', names[0]), ('close', names[1])])
     if kind in ('selection-both', 'force-tree') or kind.endswith('-source-list'):
         check([control.git('show :' + name) for name in names] == [b'one', b'two'], cmd)
+    if kind.startswith('patch-resolution-'):
+        check(control.git('ls-files -u') == stages and not control.git('ls-files --resolve-undo'), cmd)
     if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names', 'patch-list', 'patch-selection',
-                'patch-side', 'patch-style'):
+                'patch-side', 'patch-style', 'patch-resolution-work', 'patch-resolution-both'):
         # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('write', 'close'))
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -645,6 +656,38 @@ def restore_selection_preflight(base, trace, table):
             check(not list(r.dot.glob('.fori-stage-*')), cmd)
             writers.check_locks(r)
     r.git('fsck --strict')
+
+
+def resolution_preflight(base, trace, table):
+    # An unsupported later conflict must not consume the earlier sibling's answer.
+    for name in ('two', 'untracked'):
+        r = Repo(base/name, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        ours, theirs = r.oid(':one'), r.oid(':two')
+        r.git('update-index --force-remove ' + name)
+        r.git('update-index --index-info', f'100644 {ours} 2\t{name}\n100644 {theirs} 3\t{name}\n'.encode())
+        conflict, sibling = r.root/name, r.root/'one'
+        if name == 'two':
+            conflict.unlink()
+        else:
+            conflict.write_bytes(b'pending resolution\n')
+        sibling.write_bytes(b'unsaved sibling\n')
+        original = sibling.stat()
+        index = r.dot/'index'
+        before = index.read_bytes()
+        answers = r.root/'answers'
+        answers.write_bytes(b'y\n' * 4)
+        for command in ('checkout -p HEAD', 'restore -ps HEAD', 'restore -SWp'):
+            cmd = command + ' -- one ' + name
+            with answers.open('rb') as stream:
+                p = subprocess.run(argv(FORI, cmd), cwd=r.root, env=r.env, stdin=stream, capture_output=True)
+                check(p.returncode == 128 and not p.stdout and stream.tell() == 0, (cmd, p))
+                check(b'interactive unmerged addition or deletion' in p.stderr, p.stderr)
+            check(index.read_bytes() == before and os.path.samestat(original, sibling.stat()), cmd)
+            check(sibling.read_bytes() == b'unsaved sibling\n', cmd)
+            check(not conflict.exists() if name == 'two' else conflict.read_bytes() == b'pending resolution\n', cmd)
+            writers.check_locks(r)
+        r.git('fsck --strict')
+    print('patch resolution preflight', table, 'PASS unread answers')
 
 
 def patch_list_preflight(base, trace, table):
@@ -3089,6 +3132,7 @@ if __name__ == '__main__':
             discard_deleted(root/f'discard-deleted-{table}', trace, table)
         for table in (False, True):
             restore_selection_preflight(root/f'restore-selection-{table}', trace, table)
+            resolution_preflight(root/f'resolution-{table}', trace, table)
             patch_list_preflight(root/f'patch-list-{table}', trace, table)
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
             reset_patch_inputs(root/f'reset-manual-{table}', trace, table, manual=True)
@@ -3114,7 +3158,7 @@ if __name__ == '__main__':
                      'restore-optional', 'checkout-optional',
                      'selection-both', 'force-path', 'force-tree', 'checkout-source-list', 'restore-source-list',
                      'cleared-source-list', 'missing-source-list',
-                     'patch-selection', 'patch-side', 'patch-style',
+                     'patch-selection', 'patch-side', 'patch-style', 'patch-resolution-work', 'patch-resolution-both',
                      'overlay-work', 'overlay-both', 'patch-unlock',
                      'patch-options', 'patch-list', 'patch-manual', 'patch-binary',
                      'patch-names'):

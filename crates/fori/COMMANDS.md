@@ -49,6 +49,16 @@ ambiguous on `checkout` because of `--track`. Use `--ignore-u` for
 `--ignore-unmerged` on `restore`. Interactive sparse checkout still refuses
 `--ignore-skip-worktree-bits`.
 
+### Interactive conflict resolution
+
+`restore -p --source=<tree>` compares regular files with the selected tree,
+including pending conflict resolutions. `checkout -p <tree>` and
+`restore -p --staged --worktree` ask before applying a selected resolution
+only to the worktree. The conflict stages stay intact. Index-only patches
+(`reset -p`, `restore -p --staged`) skip unresolved paths, as do worktree
+patches without a tree. Interactive tree comparisons still refuse structural
+changes to unresolved files.
+
 ### Optional path lists
 
 `checkout` and `restore` resolve tree sources before opening a path list.

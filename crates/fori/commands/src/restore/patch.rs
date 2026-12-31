@@ -545,13 +545,19 @@ impl Destination {
     }
 }
 
+enum IndexCheck {
+    NotNeeded,
+    Different(Vec<u8>),
+    Unmerged,
+}
+
 struct File<H: HashKind> {
     name: Vec<u8>,
     old: Option<Item<H>>,
     new: Option<Item<H>>,
     stat: Option<FileStat>,
     recipe: Recipe,
-    index: Option<Vec<u8>>,
+    index: IndexCheck,
     whitespace: Option<Style>,
     before: Vec<u8>,
     after: Vec<u8>,
@@ -597,10 +603,11 @@ fn select<H: HashKind>(
         crate::merge::preflight::patch_index(ctx, &snapshot.index)?;
     }
     let snapshot = if expand { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
-    let refresh = (destination == Destination::Work && tree.is_none() && snapshot.index.conflicts().len() != 0)
-        .then_some(&snapshot.index);
+    let refresh = (snapshot.index.conflicts().len() != 0).then_some(&snapshot.index);
     let mut unmerged = false;
-    if let Some(index) = refresh {
+    if (work.is_none() || tree.is_none())
+        && let Some(index) = refresh
+    {
         for slot in index.conflicts() {
             if spec.matches(index.path(slot)?, None)? {
                 unmerged = true;
@@ -619,8 +626,10 @@ fn select<H: HashKind>(
         return Err(Error::unsupported("multiple or populated excluded worktree patches"));
     }
     let advise = expand && crate::sparse_checkout::advise_expansion(ctx)?;
-    // Git refreshes the entire index, even when the patch pathspec excludes the conflicts.
-    if let Some(index) = refresh {
+    // Index-only modes skip the initial refresh, but still refresh after each application.
+    if work.is_some()
+        && let Some(index) = refresh
+    {
         crate::stage::needs_merge(ctx.out, index)?;
     }
     if files.iter().all(Option::is_none) {
@@ -874,20 +883,29 @@ fn collect<H: HashKind>(
         if e.is_some() {
             current = cursor.advance()?;
         }
-        if e.is_some_and(|e| e.stage != 0) {
-            // Keep one nonselectable navigation slot per unmerged path, not one per stage.
-            if destination == Destination::Work
-                && tree.is_none()
-                && current.is_none_or(|next| next.path != name)
-                && spec.matches(name, None)?
-            {
-                files.push(None);
+        let unmerged = e.is_some_and(|entry| entry.stage != 0);
+        if unmerged {
+            // Only a tree-to-worktree diff can offer the pending resolution as a hunk.
+            let mut regular = e.is_some_and(|entry| matches!(entry.mode, 0o100644 | 0o100755));
+            while let Some(entry) = current.filter(|next| next.path == name) {
+                regular &= matches!(entry.mode, 0o100644 | 0o100755);
+                current = cursor.advance()?;
             }
+            if destination == Destination::Stash || !spec.matches(name, None)? {
+                continue;
+            }
+            if work.is_none() || tree.is_none() {
+                files.push(None);
+                continue;
+            }
+            if !regular {
+                return Err(Error::unsupported("interactive unmerged mode change"));
+            }
+        } else if e.is_some_and(|e| e.mode == fori_diff::DIRECTORY) || !spec.matches(name, None)? {
             continue;
         }
-        if e.is_some_and(|e| e.mode == fori_diff::DIRECTORY) || !spec.matches(name, None)? {
-            continue;
-        }
+        // Never use a conflict stage as a clean stat, comparison blob or refresh target.
+        let e = e.filter(|_| !unmerged);
         let index = e.map(|v| Item { mode: v.mode, id: v.id });
         let intent = e.is_some_and(|entry| entry.flags.intent_to_add);
         if intent && old.is_some() {
@@ -943,10 +961,10 @@ fn collect<H: HashKind>(
                 }
             }
             if let Some(file) = stat {
-                if index.is_none() || file.mode & 0o170000 != 0o100000 {
+                if (!unmerged && index.is_none()) || file.mode & 0o170000 != 0o100000 {
                     return Err(Error::unsupported("interactive converted or obstructed path"));
                 }
-                let mode = working::mode(&file, index.map(|v| v.mode), policy)?;
+                let mode = working::mode(&file, index.or(old).map(|v| v.mode), policy)?;
                 let read = cleaner.read(name, &file, &mut after)?;
                 if read.stat != file || read.filter_ran && work.stat(path)? != stat {
                     return Err(Error::invalid("file changed during patch preparation"));
@@ -991,6 +1009,9 @@ fn collect<H: HashKind>(
             objects.read(&new.id, &mut after)?;
         }
         let structural = old.is_none() != new.is_none();
+        if unmerged && structural {
+            return Err(Error::unsupported("interactive unmerged addition or deletion"));
+        }
         let (binary, whitespace) = if destination == Destination::Stash {
             (is_binary(&before) || is_binary(&after), None)
         } else {
@@ -1005,15 +1026,19 @@ fn collect<H: HashKind>(
         if binary || before == after && (!structural || destination == Destination::Stash) {
             return Err(Error::unsupported("interactive binary or empty change"));
         }
-        let index = if matches!(destination, Destination::Both | Destination::ApplyBoth) && new != index {
+        let index = if !matches!(destination, Destination::Both | Destination::ApplyBoth) {
+            IndexCheck::NotNeeded
+        } else if unmerged {
+            IndexCheck::Unmerged
+        } else if new != index {
             let Some(entry) = index.filter(|entry| new.is_some_and(|item| item.mode == entry.mode)) else {
                 return Err(Error::unsupported("interactive unstaged addition, deletion or mode"));
             };
             let mut bytes = Vec::new();
             crate::merge::read_blob(objects, entry.id, &mut bytes)?;
-            Some(bytes)
+            IndexCheck::Different(bytes)
         } else {
-            None
+            IndexCheck::NotNeeded
         };
         if destination.forward() {
             std::mem::swap(&mut old, &mut new);
@@ -1138,15 +1163,12 @@ impl WhitespaceErrors {
     }
 }
 
-fn worktree_fallback(ctx: &mut Context<'_>, input: &mut impl io::BufRead, manual: bool) -> Result<bool> {
+fn worktree_fallback(ctx: &mut Context<'_>, input: &mut impl io::BufRead) -> Result<bool> {
     ctx.line(b"The selected hunks do not apply to the index!")?;
     if crate::add::patch::answer(ctx.out, input, b"Apply them to the worktree anyway? ")? == b'y' {
         return Ok(true);
     }
     ctx.line(b"Nothing was applied.\n")?;
-    if !manual {
-        ctx.line(b"")?;
-    }
     Ok(false)
 }
 
@@ -1273,6 +1295,15 @@ fn interact<H: HashKind>(
     let all = option == Some(b"error-all");
     let both = matches!(destination, Destination::Both | Destination::ApplyBoth);
     let check_policy = if explicit { whitespace } else { Whitespace::Ignore };
+    let finish_attempt = |ctx: &mut Context<'_>| -> Result<()> {
+        if let Some(index) = refresh {
+            crate::stage::needs_merge(ctx.out, index)?;
+        }
+        if !manual {
+            ctx.line(b"")?;
+        }
+        Ok(())
+    };
     let mut prepare = |ctx: &Context<'_>, file: &File<H>, paint: &mut Paint| -> Result<_> {
         paint.set_style(file.whitespace.unwrap_or_default());
         let mut patch = Vec::new();
@@ -1424,15 +1455,13 @@ fn interact<H: HashKind>(
                 errors.report(check)?;
             }
             if whitespace == Whitespace::Error && errors.count != 0 {
-                if !both || worktree_fallback(ctx, &mut input, manual)? {
+                if !both || worktree_fallback(ctx, &mut input)? {
                     errors.report(whitespace)?;
                     if !both {
                         eprintln!("error: 'git apply' failed");
                     }
-                    if !manual {
-                        ctx.line(b"")?;
-                    }
                 }
+                finish_attempt(ctx)?;
                 if quit {
                     break;
                 }
@@ -1454,7 +1483,8 @@ fn interact<H: HashKind>(
             };
             let mut work_only = false;
             let mut index_data = None;
-            if let Some(index) = file.index {
+            let mut fallback = false;
+            if let IndexCheck::Different(index) = file.index {
                 let applied =
                     crate::apply::selected_with_rules(&index, &hunks, !forward, true, &rules)?.map(|(bytes, _)| bytes);
                 if let Ok(bytes) = &applied
@@ -1465,15 +1495,25 @@ fn interact<H: HashKind>(
                     }
                 } else {
                     index_failure(path, applied.err())?;
-                    if !worktree_fallback(ctx, &mut input, manual)? {
-                        if quit {
-                            break;
-                        }
-                        continue;
-                    }
+                    fallback = true;
                     // Restoring the indexed bytes still refreshes the matching stat.
                     work_only = mode == 0 || data != index;
                 }
+            } else if matches!(file.index, IndexCheck::Unmerged) {
+                let mut err = io::stderr().lock();
+                err.write_all(b"error: ")
+                    .and_then(|()| err.write_all(path))
+                    .and_then(|()| err.write_all(b": does not exist in index\n"))
+                    .map_err(output_error)?;
+                fallback = true;
+                work_only = true;
+            }
+            if fallback && !worktree_fallback(ctx, &mut input)? {
+                finish_attempt(ctx)?;
+                if quit {
+                    break;
+                }
+                continue;
             }
             errors.report(whitespace)?;
             if !work_only && both {
@@ -1496,11 +1536,8 @@ fn interact<H: HashKind>(
                 allow_same,
                 index_data,
             });
-            if let Some(index) = refresh {
-                crate::stage::needs_merge(ctx.out, index)?;
-            }
-        }
-        if !manual {
+            finish_attempt(ctx)?;
+        } else if !manual {
             ctx.line(b"")?;
         }
         if quit {
