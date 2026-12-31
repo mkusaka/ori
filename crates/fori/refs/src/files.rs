@@ -536,6 +536,14 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     fn present(&self, names: &[RefName<'_>]) -> Result<Vec<bool>> {
         self.presence(names, || self.packed())
     }
+    fn read_for_update(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
+        if !crate::transaction::writable(name) {
+            return Err(Error::unsupported("updating special reference"));
+        }
+        crate::publish::check_path(&self.path(name, false)?, name, false)?;
+        self.read(name)
+    }
+
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         self.read_with(name, || {
             Ok(PackedRefs::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel)))

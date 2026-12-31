@@ -1560,6 +1560,7 @@ def grown_stack(base, trace, algorithm, adopt, replacement=None):
     before = set(directory.glob('*.ref'))
     expected = {}
     foreign = base / 'foreign'
+    retained = {}
 
     def image():
         return {p.name: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()
@@ -1569,7 +1570,14 @@ def grown_stack(base, trace, algorithm, adopt, replacement=None):
         # Let Git append multiple updates, optionally on top of the new compacted
         # table. Neither a longer list nor the old input locks prove adoption.
         draft, = set(directory.glob('*.ref')) - before
+        if replacement == 'early-table':
+            staging, = directory.glob('tmp_fori_*')
+            check(staging.samefile(draft) and draft.stat().st_nlink == 2, draft)
+            retained[staging] = staging.stat().st_ino, staging.read_bytes()
+        elif replacement == 'table':
+            check(draft.stat().st_nlink == 1 and not list(directory.glob('tmp_fori_*')), draft)
         saved = base / 'guard'
+        owner = lock.stat().st_ino
         lock.rename(saved)
         try:
             if adopt:
@@ -1595,8 +1603,16 @@ def grown_stack(base, trace, algorithm, adopt, replacement=None):
         finally:
             saved.rename(lock)
 
-    status = r.overlap('pack-refs --all', 'after-link ref', 'rev-parse HEAD', pause_candidate=True,
-                       held=('reftable/tables.list.lock',), receipt=append, success=(False, True))
+        if replacement != 'lock':
+            check(lock.stat().st_ino == owner, replacement)
+
+    # Compaction drops the initial list lock before staging. Only the next
+    # unlink, with a new list lock and a single-link table, reaches rollback.
+    late = replacement == 'table'
+    gate = 'after-unlink tables.list.lock' if late else 'after-link ref'
+    status = r.overlap('pack-refs --all', gate, 'rev-parse HEAD', pause_candidate=True,
+                       held=() if late else ('reftable/tables.list.lock',), success=(False, True),
+                       receipt=None if late else append, next_gate=('', append) if late else None)
     check(status == (128, 0) and not r.errors, (status, r.errors))
     check(image() == expected, (adopt, replacement, r.gated_stderr))
     if replacement == 'lock':
@@ -1604,10 +1620,13 @@ def grown_stack(base, trace, algorithm, adopt, replacement=None):
         lock.unlink()  # Release only the test peer's guard.
     else:
         check(b'rollback failed' not in r.gated_stderr, r.gated_stderr)
-    if replacement == 'table':
+    if replacement in ('early-table', 'table'):
         check(any(p.samefile(foreign) for p in directory.glob('*.ref')), replacement)
-        check(b'leaving unpublished table' in r.gated_stderr, r.gated_stderr)
-    check(set(directory.iterdir()) == {directory / name for name in expected}, replacement)
+        check((b'changed during link publication' in r.gated_stderr) == (not late), r.gated_stderr)
+        check((b'leaving unpublished table' in r.gated_stderr) == late, r.gated_stderr)
+    for path, stamp in retained.items():
+        check(path.stat().st_nlink == 1 and (path.stat().st_ino, path.read_bytes()) == stamp, path)
+    check(set(directory.iterdir()) == {directory / name for name in expected} | set(retained), replacement)
     check(r.oid('topic') == r.b and r.oid('peer') == r.a, adopt)
     check(r.git('reflog show --format=%H:%gs peer').splitlines() ==
           [(tip + ':peer').encode() for tip in (r.a, r.b, r.a)], adopt)
@@ -2096,6 +2115,88 @@ def symbolic_log_peer(base, algorithm):
         if case == 'delete':
             r.git('branch peer')
         check(r.oid('peer') == r.b, case)
+        r.git('fsck --full --strict')
+
+
+def single_destination_peer(base, trace, table, algorithm):
+    # Equal tip IDs do not authorize a write through a different checkout or alias.
+    link = 'refs/heads/link'
+    redirect = 'symbolic-ref refs/heads/link refs/heads/twin'
+    checkout = 'checkout -q twin'
+    replace = 'update-ref --no-deref refs/heads/link HEAD~'
+    pack = 'pack-refs --all'
+    cases = [
+        ('checkout-delete', 'update-ref -d HEAD HEAD', checkout, 1),
+        ('checkout-set', 'update-ref HEAD HEAD~ HEAD', checkout, 128),
+        ('checkout-link', 'symbolic-ref HEAD refs/heads/other', checkout, 1),
+        ('alias-delete', 'update-ref -d refs/heads/link HEAD', redirect, 1),
+        ('alias-update', 'refs update refs/heads/link HEAD~ HEAD', redirect, 1),
+        ('refs-delete', 'refs delete refs/heads/link HEAD', redirect, 1),
+        ('intermediate', 'update-ref -d refs/heads/link', 'symbolic-ref refs/heads/mid refs/heads/main', 1),
+        ('raw', 'update-ref --no-deref refs/heads/link HEAD~ HEAD', redirect, 128),
+        ('raw-delete', 'refs delete --no-deref refs/heads/link', replace, 1),
+        ('link-set', 'symbolic-ref refs/heads/link refs/heads/other', replace, 1),
+        ('link-new', 'symbolic-ref refs/heads/link refs/heads/other', redirect, 1),
+        ('direct', 'update-ref refs/heads/link HEAD', replace, 128),
+        ('absent', 'update-ref -d refs/heads/link', replace, 1),
+        ('new-hop', 'refs create refs/heads/link HEAD', 'symbolic-ref refs/heads/link refs/heads/missing', 1),
+        ('terminal', 'refs delete refs/heads/link', 'update-ref refs/heads/twin HEAD~', 1),
+        ('pack', 'update-ref refs/heads/link HEAD~ HEAD', pack, 0),
+        ('pack-link', 'symbolic-ref refs/heads/link refs/heads/other', pack, 0),
+        ('unrelated', 'refs update refs/heads/link HEAD~ HEAD', 'branch unrelated', 0),
+        ('raw-terminal', 'update-ref --no-deref refs/heads/link HEAD~', 'update-ref refs/heads/twin HEAD~', 0),
+    ]
+    if not table:
+        cases.extend([('operand', 'update-ref -d HEAD source', checkout, 1),
+                      ('refs-operand', 'refs delete HEAD source', checkout, 1)])
+    seed = Repo(base / 'seed', FORI, trace, table, algorithm=algorithm)
+    seed.git('branch twin')
+    seed.git('branch other HEAD~')
+    for case, cmd, peer, status in cases:
+        if FORI == seed.upstream and status:
+            continue  # Additional native protection, not a Git parity assertion.
+        r = Repo(base / case, FORI, trace, table, seed=seed)
+        if case in ('direct', 'pack', 'pack-link'):
+            r.git('branch link')
+        elif case == 'intermediate':
+            r.git('symbolic-ref refs/heads/inner refs/heads/main')
+            r.git('symbolic-ref refs/heads/mid refs/heads/inner')
+            r.git('symbolic-ref refs/heads/link refs/heads/mid')
+        elif case in ('terminal', 'raw-terminal'):
+            r.git(redirect)
+        elif case not in ('link-new', 'absent', 'new-hop'):
+            r.git('symbolic-ref refs/heads/link refs/heads/main')
+        name = 'HEAD' if peer == checkout else link
+        gate = 'create ' + ('tables.list.lock' if table else name + '.lock')
+        if case.endswith('operand'):
+            r.git('branch source')
+            gate = 'open refs/heads/source'
+
+        def state():
+            raw = r.run('symbolic-ref -q --no-recurse ' + name)
+            return (r.git('for-each-ref --format=%(refname):%(objectname):%(symref)'),
+                    r.git('reflog show --all --format=%gD:%H:%gs'), r.git('symbolic-ref HEAD'),
+                    raw.returncode, raw.stdout)
+
+        saved = []
+        result = r.overlap(cmd, gate, peer, pause_candidate=True, success=(not status, True),
+                           expected_stdout=b'', receipt=lambda: saved.append(state()))
+        check(result == (status, 0) and not r.errors, (case, result, r.errors, r.gated_stderr))
+        if status:
+            check(b'reference changed during operation' in r.gated_stderr, (case, r.gated_stderr))
+            check(saved == [state()], case)
+            if case == 'new-hop':
+                check(r.git('symbolic-ref ' + link) == b'refs/heads/missing', case)
+                r.git('branch missing')
+        elif case == 'pack-link':
+            check(r.git('symbolic-ref ' + link) == b'refs/heads/other', case)
+        else:
+            check(r.oid(link) == r.a, case)
+            if case == 'raw-terminal':
+                check(r.run('symbolic-ref -q ' + link).returncode == 1 and r.oid('twin') == r.a, case)
+            if case == 'unrelated':
+                check(r.oid('unrelated') == r.b and r.oid('main') == r.a, case)
+        check(not list(r.dot.rglob('*.lock')), case)
         r.git('fsck --full --strict')
 
 
@@ -4151,6 +4252,7 @@ if __name__ == '__main__':
                 description_peer(root / f'description-{tables}' / algo, tables, algo)
                 if not tables:
                     symbolic_log_peer(root / 'symbolic-log' / algo, algo)
+                single_destination_peer(root / f'single-{tables}' / algo, trace, tables, algo)
                 symbolic_delete_peer(root / f'symbolic-delete-{tables}' / algo, tables, algo)
                 exclude_during_input(root / f'exclude-{tables}' / algo, tables, algo)
                 filter_during_input(root / f'filter-{tables}' / algo, tables, algo)
@@ -4177,7 +4279,7 @@ if __name__ == '__main__':
         for algo in ('sha1', 'sha256'):
             for adopt in (False, True):
                 grown_stack(root / f'grown-{algo}-{adopt}', trace, algo, adopt)
-            for replacement in ('lock', 'table'):
+            for replacement in ('lock', 'early-table', 'table'):
                 grown_stack(root / f'grown-{algo}-{replacement}', trace, algo, False, replacement)
         for case in ('partial', 'invalid', 'empty', 'oversized', 'same-size', 'adopt', 'alias', 'ignorable',
                      'fifo', 'symlink'):

@@ -3,9 +3,62 @@ mod migrate;
 mod verify;
 use crate::{Context, ExitStatus, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
-use fori_refs::RefName;
+use fori_refs::{Edit, Follow, RefName, RefStore, Target};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 pub(crate) use verify::verify as verify_stores;
+
+// Record each hop, not just the final spelling: a redirect can keep the same
+// terminal ID and name. Packing a direct ref only changes its peel metadata.
+#[derive(PartialEq)]
+pub(super) struct Destination<H: HashKind> {
+    id: Option<fori_core::Id<H>>,
+    links: Vec<Vec<u8>>,
+}
+
+impl<H: HashKind> Destination<H> {
+    pub(super) fn read(store: &dyn RefStore<H>, name: RefName<'_>, follow: Follow) -> Result<Self> {
+        let mut links = Vec::new();
+        let first = store.read_for_update(name)?;
+        let id = match first {
+            Some(Target::Direct(id, _)) => Some(id),
+            None => None,
+            Some(Target::Symbolic(next)) if follow == Follow::NoDeref => {
+                links.push(next);
+                None
+            }
+            Some(Target::Symbolic(_)) => {
+                fori_refs::Resolved::follow(name, first, |next| {
+                    links.push(next.as_bytes().to_vec());
+                    store.read_for_update(next)
+                })?
+                .id
+            }
+        };
+        Ok(Self { id, links })
+    }
+}
+
+pub(super) fn publish_single<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    edit: Edit<'_, H>,
+    log: bool,
+    before: Result<Destination<H>>,
+) -> Result<()> {
+    // Preserve the caller's expected value and hook payload. Let preparation
+    // diagnose broken refs as usual, but never publish after a failed read.
+    let check = || {
+        if before? != Destination::read(store, edit.name, edit.follow)? {
+            return Err(Error::invalid("reference changed during operation"));
+        }
+        Ok(())
+    };
+    if matches!(edit.change, fori_refs::Change::Symbolic(_)) {
+        crate::effects::refs::publish_with(ctx, store, &[edit], log, check)
+    } else {
+        crate::effects::refs::publish_named_with(ctx, store, edit, log, check)
+    }
+}
 
 // Read-only callers distinguish an unresolvable name from a store or I/O error.
 pub(super) fn unresolved(error: &Error) -> bool {

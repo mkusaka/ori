@@ -204,6 +204,22 @@ fn listing_keeps_one_merge_across_pages_but_not_between_scans() -> Result<(), Bo
 }
 
 #[test]
+fn destination_reads_require_writer_paths() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-destination-{}", std::process::id()));
+    fs::create_dir_all(root.join("refs/heads"))?;
+    let store = Files::<fori_core::Sha1>::new(&root, &root);
+    let name = RefName::new(b"refs/heads/topic")?;
+    assert!(store.read_for_update(name)?.is_none());
+    fs::write(root.join("refs/heads/topic"), format!("{}\n", "ab".repeat(20)))?;
+    assert_eq!(store.read_for_update(name)?, store.read(name)?);
+    std::os::unix::fs::symlink("heads", root.join("refs/redirect"))?;
+    assert!(store.read_for_update(RefName::new(b"refs/redirect/topic")?).is_err());
+    assert!(store.read_for_update(RefName::new(b"config")?).is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn raw_existence_never_authorizes_resolution_or_repairs() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-raw-exists-{}", std::process::id()));
     fs::create_dir(&root)?;

@@ -1,5 +1,5 @@
 //! Ref edits are validated here; expected values are checked by the backend under lock.
-use crate::{Context, ExitStatus, effects::refs::publish, revision};
+use crate::{Context, ExitStatus, refs::Destination, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
@@ -241,6 +241,13 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
         _ => return usage_error(false),
     };
     let follow = if opts.immediate { Follow::NoDeref } else { Follow::Dereference };
+    // Resolving an operand can itself walk history while another client checks out.
+    // Defer errors to keep operand and destination diagnostics in Git's order.
+    let refs = crate::effects::refs::store::<H>(ctx)?;
+    let before = RefName::for_deletion(name)
+        .ok()
+        .filter(|name| !name.is_pseudo() && !matches!(name.split_scope().0, fori_refs::Scope::Linked(_)))
+        .map(|name| Destination::read(&*refs, name, follow));
     let resolve = |value: &[u8], kind: &str| {
         revision::resolve::<H>(ctx, value).map(|r| r.id).map_err(|e| {
             if revision::is_missing(&e) {
@@ -279,10 +286,10 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
         Err(error) if opts.delete => return Ok(refusal(error)),
         Err(error) => return Err(failed(error)),
     };
-    let refs = crate::effects::refs::store::<H>(ctx)?;
     let mut edit = Edit { name, expected, change, follow, message: opts.message };
     let refs = linked_store(ctx, std::slice::from_mut(&mut edit))?.unwrap_or(refs);
-    match crate::effects::refs::publish_named(ctx, &*refs, edit, opts.create_log) {
+    let before = before.unwrap_or_else(|| Destination::read(&*refs, edit.name, follow));
+    match crate::refs::publish_single(ctx, &*refs, edit, opts.create_log, before) {
         Err(e)
             if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
                 && matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "entry too large") =>
@@ -396,12 +403,15 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     }
     let edit =
         Edit { name: reference, expected: Expected::Any, change, follow: Follow::NoDeref, message: opts.message };
-    // Keep the hook's null old ID, but never delete a peer's replacement.
+    // Keep the hook's null old ID, but never replace a peer's new record.
     let result = match observed {
         Some(before) => {
             crate::effects::refs::publish_observed(ctx, &*refs, edit, &ctx.repo.config.reflog_ident()?, Some(&before))
         }
-        None => publish(ctx, &*refs, &[edit], false),
+        None => {
+            let before = Destination::read(&*refs, reference, Follow::NoDeref);
+            crate::refs::publish_single(ctx, &*refs, edit, false, before)
+        }
     };
     match result {
         Ok(()) => Ok(ExitStatus::Success),

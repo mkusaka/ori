@@ -116,6 +116,10 @@ pub trait RefStore<H: HashKind> {
         self.reflog(name)
     }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>>;
+    /// Observe an edit destination before locking, with the writer's path restrictions.
+    fn read_for_update(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
+        self.read(name)
+    }
 
     /// First raw child under any of these refs, excluding only exact planned
     /// removals. For writer preflight, never a substitute for locked checks.

@@ -139,25 +139,30 @@ impl Plan<'_> {
                 Err(e) => Err(e),
             }
         };
-        let (change, expected) = match self.update {
+        let store = refs::store::<H>(ctx)?;
+        let observe = || super::Destination::read(&*store, self.name, self.follow);
+        let (before, change, expected) = match self.update {
             Update::Rename(dest) => return rename::<H>(ctx, self.name, qualified(dest)?, self.message),
             Update::Create(value) => {
+                let before = observe();
                 let id = resolve(value, "")?;
                 if id.is_null() {
                     return Err(Error::invalid("cannot create reference with null new object ID"));
                 }
-                (Change::Set(id), Expected::Missing)
+                (before, Change::Set(id), Expected::Missing)
             }
             Update::Set(value, old) => {
+                let before = observe();
                 let id = resolve(value, "new ")?;
                 let expected = match old.map(|v| resolve(v, "old ")).transpose()? {
                     None => Expected::Any,
                     Some(id) if id.is_null() => Expected::Missing,
                     Some(id) => Expected::Id(id),
                 };
-                (if id.is_null() { Change::Delete } else { Change::Set(id) }, expected)
+                (before, if id.is_null() { Change::Delete } else { Change::Set(id) }, expected)
             }
             Update::Delete(old) => {
+                let before = observe();
                 let expected = match old.map(|v| resolve(v, "old ")).transpose()? {
                     None => Expected::Any,
                     Some(id) if id.is_null() => {
@@ -165,12 +170,11 @@ impl Plan<'_> {
                     }
                     Some(id) => Expected::Id(id),
                 };
-                (Change::Delete, expected)
+                (before, Change::Delete, expected)
             }
         };
-        let store = refs::store::<H>(ctx)?;
         let edit = Edit { name: self.name, expected, change, follow: self.follow, message: self.message };
-        match refs::publish_named(ctx, &*store, edit, self.log) {
+        match super::publish_single(ctx, &*store, edit, self.log, before) {
             Ok(()) => Ok(ExitStatus::Success),
             Err(e) if matches!(e.reason(), Reason::Unsupported(_)) => Err(e),
             Err(e) => {
