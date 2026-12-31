@@ -1008,9 +1008,6 @@ impl<H: HashKind> Horizon<H> {
     pub(super) fn capture(ctx: &Context<'_>, expiry: u64, archive: Option<PathBuf>) -> Result<Self> {
         let mut result = Self { archive, ..Self::empty() };
         if expiry != 0 {
-            if ctx.repo.config.raw("gc.recentobjectshook").is_some() {
-                result.recent = recent(ctx, &ctx.objects::<H>()?)?;
-            }
             count_objects::loose_files::<H>(&ctx.repo.layout.objects_dir, |path, id| {
                 if let Some(id) = id
                     && let Some(stamp) = Stamp::get(path)?
@@ -1021,6 +1018,10 @@ impl<H: HashKind> Horizon<H> {
                 }
                 Ok(())
             })?;
+            // A writer can stage new objects while the hook is blocked.
+            if ctx.repo.config.raw("gc.recentobjectshook").is_some() {
+                result.recent = recent(ctx, &ctx.objects::<H>()?)?;
+            }
         }
         Ok(result)
     }
@@ -1090,7 +1091,7 @@ fn storage_roots<H: HashKind>(
 }
 
 fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Option<Horizon<H>>) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
+    let mut store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     crate::refs::verify_stores::<H>(ctx, false)?;
     let mut pending = roots(ctx, &store)?;
@@ -1104,22 +1105,32 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     if prior.is_some() {
         boundaries.shallow.extend(crate::transfer::shallow::read::<H>(&shallow)?);
     }
-    if opts.expiry == 0 && opts.tips.is_empty() {
+    for tip in opts.tips {
+        let id = revision::resolve::<H>(ctx, tip)
+            .map_err(|err| {
+                if revision::is_missing(&err) {
+                    Error::invalid(format!("unrecognized argument: {}", String::from_utf8_lossy(tip)))
+                } else {
+                    err
+                }
+            })?
+            .id;
+        // Full object names can resolve without an object, even on the no-expiry path.
+        if !store.contains(&id)? {
+            return Err(Error::invalid(format!("unable to parse object: {}", String::from_utf8_lossy(tip))));
+        }
+        pending.push(id);
+    }
+    if opts.expiry == 0 {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
-    if let Some(limit) = &horizon {
-        pending.extend_from_slice(&limit.recent);
-    } else {
-        pending.extend(recent(ctx, &store)?);
-    }
-    for tip in opts.tips {
-        pending.push(revision::resolve::<H>(ctx, tip)?.id);
-    }
+    let mut loose = false;
     let mut possible = HashMap::new();
     let mut ordered = Vec::new();
     count_objects::loose_files::<H>(root, |path, id| {
         let Some(id) = id else { return Ok(()) };
         let Some(stamp) = Stamp::get(path)? else { return Ok(()) };
+        loose = true;
         if stamp.older_than_or_equal(opts.expiry)
             && horizon.as_ref().is_none_or(|h| h.files.get(&id) == Some(&stamp))
             && available(path)
@@ -1133,9 +1144,25 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         }
         Ok(())
     })?;
+    // Bound the removal plan before calling out. storage_roots treats later
+    // arrivals and replacements as roots, including their older dependencies.
+    if let Some(limit) = &horizon {
+        pending.extend_from_slice(&limit.recent);
+    } else if loose
+        && ctx.repo.config.raw("gc.recentobjectshook").is_some()
+        && (!possible.is_empty() || !prune_packed::catalogs::<H>(&root.join("pack"))?.is_empty())
+    {
+        pending.extend(recent(ctx, &store)?);
+        let fresh = ctx.objects::<H>()?;
+        if !fresh.dirs().eq(store.dirs()) || check_promisor::<H>(ctx)? != partial {
+            return Err(Error::invalid("object storage changed during recent objects hook"));
+        }
+        store = fresh;
+    }
     if possible.is_empty() {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
+    let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     if !storage_roots(&store, &possible, partial, &mut boundaries, &mut pending)? {
         // Repack already published replacements and pruned verified duplicates.
         // Keep every loose copy if an unindexed pack could depend on it.
