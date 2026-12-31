@@ -7,6 +7,7 @@ use fori_core::{Format, HashKind, Id};
 
 mod bloom;
 mod bounds;
+mod dates;
 mod pages;
 mod parents;
 mod search;
@@ -346,17 +347,13 @@ impl<H: HashKind> Layer<H> {
     fn corrected_date(&self, local: usize, time: u64) -> Option<u64> {
         let c = &self.chunks;
         let offset = word(self.bytes.row(&c.dates, local, 4)?, 0)?;
-        let delta = if offset >= HIGH {
-            wide(self.bytes.row(&c.overflow, (offset & !HIGH) as usize, 8)?, 0)?
-        } else {
-            u64::from(offset)
-        };
-        time.checked_add(delta)
+        dates::corrected(time, offset, |i| wide(self.bytes.row(&c.overflow, i, 8)?, 0))
     }
 
     fn dates(&self, local: usize, data: &[u8], corrected: bool) -> Option<(u64, u64)> {
-        let time = wide(data, 1)? & ((1u64 << 34) - 1);
-        let generation = if corrected { self.corrected_date(local, time)? } else { u64::from(word(data, 2)? >> 2) };
+        let packed = wide(data, 1)?;
+        let time = dates::time(packed);
+        let generation = if corrected { self.corrected_date(local, time)? } else { dates::level(packed) };
         Some((time, generation))
     }
 
@@ -557,8 +554,7 @@ impl<H: HashKind> Graph<H> {
             let chunks = &layer.chunks;
             if self.corrected
                 && let Some(offset) = layer.bytes.row(&chunks.dates, local, 4).and_then(|row| word(row, 0))
-                && offset >= HIGH
-                && (offset & !HIGH) as usize >= chunks.overflow.len() / 8
+                && dates::missing(offset, chunks.overflow.len())
             {
                 return Err(fori_core::Error::invalid(if chunks.overflow.start == 0 {
                     "commit-graph requires overflow generation data but has none"

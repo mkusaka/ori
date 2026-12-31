@@ -3760,6 +3760,33 @@ native I/O, `memcmp`, other chunks or cross-layer uniqueness. Controls
 accept a duplicate, drop the predecessor and force full reads through the
 paged window limit.
 
+### F163–F165 — commit-graph generation words and corrected dates (F163 root)
+
+`compat/verify/fori_graph_dates.rs` checks production `history/src/graph/dates.rs`
+with `bounds.rs`. The proof starts at decoded integer words, not file I/O.
+
+* F163: `pack`, `time` and `level` separate the 30-bit topological level
+  from the low 34 timestamp bits in CDAT. The level equals the high word
+  shifted right twice. `offset` subtracts the **stored** time, rejecting
+  underflow even when the original timestamp extends beyond 34 bits.
+* F164: the writer uses `indirect` for both sizing and emission. Offsets
+  below 2³¹ fit directly in GDA2. For larger offsets, `pointer` derives
+  the high-bit-tagged GDO2 ordinal from the remaining bytes **before**
+  writing the eight-byte delta. `index` recovers it. `missing` agrees
+  with `bounds::row` even when the last word is truncated.
+* F165: `corrected` needs no overflow read for a direct offset. Otherwise
+  its callback must supply the selected word or report failure. Addition
+  cannot wrap. The adapter writes one row after an arbitrary overflow
+  prefix, appends an arbitrary suffix and recovers the original corrected
+  date using the resulting table.
+
+The round trip requires a representable level, a corrected date at least
+as large as the stored time, and an exact overflow count below 2³¹ whose
+byte size fits `usize`. It does not prove how the graph computes the date
+or counts all rows, native byte conversion, error reporting or publication.
+Controls shift the level by 33, count four-byte overflow rows and read the
+first overflow word regardless of the pointer.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -1,6 +1,6 @@
 //! Verification reads commits directly. Using a History backed by the graph
 //! under test would make the comparison circular.
-use super::{Graph, HIGH, Layer, NONE};
+use super::{Graph, HIGH, Layer, NONE, dates};
 use crate::Commit;
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
@@ -17,7 +17,6 @@ mod parent_tests;
 mod repack_tests;
 
 const MAX_LEVEL: u32 = (1 << 30) - 1;
-const DATE_MASK: u64 = (1 << 34) - 1;
 
 #[derive(Clone, Copy, Default)]
 struct Generation {
@@ -667,7 +666,7 @@ impl<H: HashKind> Plan<'_, H> {
             if row.parents.len() > 2 {
                 extra = extra.checked_add(row.parents.len() - 1).ok_or_else(too_large)?;
             }
-            if corrected && row.offset()? >= u64::from(HIGH) {
+            if corrected && dates::indirect(row.offset()?) {
                 overflow += 1;
             }
         }
@@ -746,16 +745,16 @@ impl<H: HashKind> Plan<'_, H> {
                 }
             };
             emit(&mut data, &second.to_be_bytes())?;
-            let packed = u64::from(row.generation.level) << 34 | (row.time & DATE_MASK);
+            let packed = dates::pack(row.generation.level, row.time);
             emit(&mut data, &packed.to_be_bytes())?;
             if corrected {
                 let delta = row.offset()?;
-                let value = if delta < u64::from(HIGH) {
-                    delta as u32
-                } else {
-                    let index = overflow.checked_sub(wide.len() / 8).ok_or_else(invalid)?;
+                let value = if dates::indirect(delta) {
+                    let pointer = dates::pointer(overflow, wide.len()).ok_or_else(invalid)?;
                     emit(&mut wide, &delta.to_be_bytes())?;
-                    HIGH | index as u32
+                    pointer
+                } else {
+                    delta as u32
                 };
                 emit(&mut dates, &value.to_be_bytes())?;
             }
@@ -795,7 +794,7 @@ impl<H: HashKind> Row<H> {
     }
 
     fn offset(&self) -> Result<u64> {
-        self.generation.date.checked_sub(self.time & DATE_MASK).ok_or_else(invalid)
+        dates::offset(self.time, self.generation.date).ok_or_else(invalid)
     }
 }
 

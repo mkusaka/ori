@@ -87,6 +87,7 @@ PACK_ENTRY = "crates/fori/odb/src/pack/entry.rs"
 GRAPH_BOUNDS = "crates/fori/history/src/graph/bounds.rs"
 GRAPH_PARENTS = "crates/fori/history/src/graph/parents.rs"
 GRAPH_SEARCH = "crates/fori/history/src/graph/search.rs"
+GRAPH_DATES = "crates/fori/history/src/graph/dates.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_STAT = "crates/fori/index/src/stat.rs"
 INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
@@ -2209,6 +2210,11 @@ PROOFS = [
         ("accept", GRAPH_SEARCH, "matches!(compare(prev, id), Ordering::Less)", "matches!(compare(prev, id), Ordering::Less | Ordering::Equal)", "postcondition not satisfied"),
         ("validate", "compat/verify/fori_graph_search.rs", "previous = Some(id);", "previous = None;", "invariant not satisfied at end of loop body"),
         ("window", "compat/verify/graph_views.rs", "bounds::window(&chunk,l..h,w,paged)", "bounds::window(&chunk,l..h,w,true)", "postcondition not satisfied"),
+    ]),
+    ("F163", "verus", "compat/verify/fori_graph_dates.rs", set(), [
+        ("pack", GRAPH_DATES, "u64::from(depth) << 34", "u64::from(depth) << 33", "postcondition not satisfied"),
+        ("pointer", GRAPH_DATES, "total.checked_sub(remaining / 8)?", "total.checked_sub(remaining / 4)?", "postcondition not satisfied"),
+        ("corrected", GRAPH_DATES, "Some(i) => read(i)?", "Some(i) => read(0)?", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

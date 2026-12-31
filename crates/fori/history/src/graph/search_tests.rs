@@ -170,6 +170,42 @@ fn clipped_nonzero_bucket_keeps_absolute_indices_and_skips_empty_neighbors() -> 
 }
 
 #[test]
+fn corrected_dates_use_the_stored_time_and_only_the_selected_overflow_word() -> Test {
+    let mut layer = layer::<Sha1>(1024, &[1, 2, 3, 4], false)?;
+    let Image::Full(mut data) = layer.bytes else { return Err("expected full layer".into()) };
+    let start = data.len();
+    for word in [0x7fff_ffffu32, 0x8000_0001, 0x8000_0000, 0x8000_0002] {
+        data.extend(word.to_be_bytes());
+    }
+    layer.chunks.dates = start..data.len();
+    // The second wide word straddles a page. The third has only seven bytes.
+    let start = 16384 - 12;
+    data.resize(start, 0);
+    let stamp = (1u64 << 34) - 1;
+    data.extend(u64::MAX.to_be_bytes());
+    data.extend((u64::MAX - stamp).to_be_bytes());
+    data.extend([0; 7]);
+    layer.chunks.overflow = start..data.len();
+    let mut row = [0; 16];
+    row[8..].copy_from_slice(&u64::MAX.to_be_bytes());
+    for paged in [false, true] {
+        layer.bytes = image(data.clone(), paged)?;
+        GETS.set(0);
+        assert_eq!(layer.dates(3, &row, false), Some((stamp, (1 << 30) - 1)));
+        assert_eq!(GETS.get(), 0);
+        assert_eq!(layer.dates(0, &row, true), Some((stamp, stamp + 0x7fff_ffff)));
+        assert_eq!(GETS.get(), 1);
+        assert_eq!(layer.dates(1, &row, true), Some((stamp, u64::MAX)));
+        assert_eq!(GETS.get(), 3);
+        assert_eq!(layer.dates(2, &row, true), None);
+        assert_eq!(layer.dates(3, &row, true), None);
+        assert_eq!(GETS.get(), 6);
+        assert_eq!(layer.dates(0, &row[..15], false), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn chunk_directory_bounds_a_crossing_row_before_the_next_chunk() -> Test {
     let mut header = b"CGPH\x01\x02\x03\0".to_vec();
     for (tag, offset) in [(b"OIDL", 4080u64), (b"TEST", 4144), (b"CDAT", 4144), (b"\0\0\0\0", 4192)] {
