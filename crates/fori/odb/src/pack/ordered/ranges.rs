@@ -27,6 +27,158 @@ fn reads(offsets: &[u64], ends: &[usize]) -> io::Result<(u64, u64, u64)> {
     Ok((calls, total, largest))
 }
 
+const CLUSTER: [u64; 9] = [12, 16012, 32012, 48012, 64012, 66012, 82012, 98012, 110012];
+
+#[test]
+fn paired_reads_skip_the_widest_feasible_gap() -> io::Result<()> {
+    assert_eq!(plan(CLUSTER[0], &CLUSTER[1..]), (48012, Some(110012)));
+    // Forcing the old greedy cut gives the original two read requests.
+    let greedy = reads(&CLUSTER, &[5, 9])?;
+    let paired = reads(&CLUSTER, &[9])?;
+    eprintln!("ordered bytes {} -> {} in {} calls", greedy.1, paired.1, paired.0);
+    assert_eq!((greedy.0, greedy.1), (2, 108000 + 2 * PREFIX as u64));
+    assert_eq!((paired.0, paired.1), (2, greedy.1 - 14000));
+    Ok(())
+}
+
+#[test]
+fn paired_endpoints_match_all_legal_splits() {
+    // Independent greedy endpoints, followed by exhaustive two-span cuts.
+    fn greedy(rows: &[u64]) -> usize {
+        let mut count = 1;
+        while count < rows.len()
+            && rows[count] - rows[0] + PREFIX as u64 <= SPAN as u64
+            && rows[count] - rows[count - 1] <= MAX_GAP
+        {
+            count += 1;
+        }
+        count
+    }
+    let mut state = 13u64;
+    let mut moved = 0;
+    for n in 1..=96 {
+        for _ in 0..32 {
+            let mut rows = vec![12];
+            for i in 1..n {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let step = match state >> 60 {
+                    0 => 1,
+                    1 => PREFIX as u64 - 1,
+                    2 => PREFIX as u64,
+                    3 => MAX_GAP,
+                    4 => MAX_GAP + 1,
+                    _ => 1 + state % MAX_GAP,
+                };
+                rows.push(rows[i - 1] + step);
+            }
+            let count = greedy(&rows);
+            let last = rows[count - 1];
+            let expected = if count == n || !(PREFIX as u64..MAX_GAP).contains(&(rows[count] - last)) {
+                (last, None)
+            } else {
+                let stop = count + greedy(&rows[count..]);
+                let cut = (1..=count)
+                    .filter(|&at| greedy(&rows[at..stop]) == stop - at)
+                    .max_by_key(|&at| rows[at] - rows[at - 1])
+                    .expect("greedy split fits");
+                moved += usize::from(cut != count);
+                (rows[cut - 1], Some(rows[stop - 1]))
+            };
+            assert_eq!(plan(rows[0], &rows[1..]), expected);
+            let shift = u64::MAX - rows[n - 1];
+            for pos in &mut rows {
+                *pos += shift;
+            }
+            assert_eq!(plan(rows[0], &rows[1..]), (expected.0 + shift, expected.1.map(|end| end + shift)));
+        }
+    }
+    eprintln!("{moved} improved splits in 3072 layouts");
+    assert!(moved > 0);
+}
+
+#[test]
+fn a_header_in_the_prefix_does_not_force_a_second_span() -> io::Result<()> {
+    let mut rows = [12, 16012, 32012, 48012, 64012, 65420, 65547];
+    assert_eq!(plan(rows[0], &rows[1..]), (65420, None));
+    assert_eq!(reads(&rows, &[rows.len()])?.0, 1);
+    rows[6] += 1;
+    assert_eq!(plan(rows[0], &rows[1..]), (48012, Some(65548)));
+    assert_eq!(reads(&rows, &[rows.len()])?.0, 2);
+    Ok(())
+}
+
+#[test]
+fn continuation_covering_the_next_header_keeps_the_remaining_plan() -> io::Result<()> {
+    let file = File::open(std::env::current_exe()?)?;
+    let end = 110012 + 31;
+    let mut scan = Scan::buffered(&file, end);
+    scan.position(CLUSTER[0], &CLUSTER[1..]);
+    scan.fill_buf()?;
+    scan.position(48012, &CLUSTER[4..]);
+    // A long prefix ends just before the next target; its final refill
+    // already includes the next header, but not the rest of that span.
+    let mut prefix = vec![0; 15999];
+    scan.read_exact(&mut prefix)?;
+    let calls = scan.calls;
+    for (i, &pos) in CLUSTER.iter().enumerate().skip(4) {
+        scan.position(pos, &CLUSTER[i + 1..]);
+        let mut expected = [0; 31];
+        let mut actual = [0; 31];
+        file.read_exact_at(&mut expected, pos)?;
+        scan.read_exact(&mut actual)?;
+        assert_eq!(actual, expected);
+        assert_eq!(scan.calls, calls + u64::from(i != 4));
+    }
+    assert!(scan.fill_buf()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn shifted_splits_keep_delta_continuations_and_worker_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+    use fori_core::{FileMode, Sha1, TempFile};
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let mut data = vec![0; 240_000];
+    let mut offsets = Vec::new();
+    let mut expected = Vec::new();
+    for base in [0, 120_000] {
+        for pos in CLUSTER {
+            let at = base + pos;
+            offsets.push(at);
+            if pos == 48012 {
+                // A requested REF delta exactly at the shortened first endpoint.
+                // Empty stored blocks carry its size prefix past two refills.
+                let mut entry = vec![0x74];
+                entry.extend_from_slice(&[0x55; 20]);
+                entry.extend_from_slice(b"\x78\x01");
+                entry.extend_from_slice(&[0, 0, 0, 255, 255].repeat(900));
+                entry.extend_from_slice(b"\x01\x04\0\xfb\xff\x01\x01\x01b\0\x6f\0\x66");
+                data[at as usize..][..entry.len()].copy_from_slice(&entry);
+                expected.push(Link::Ref(64012));
+            } else {
+                data[at as usize] = 0x30;
+                expected.push(Link::Whole(ObjectKind::Blob));
+            }
+        }
+    }
+    file.file().write_all_at(&data, 0)?;
+    let parse = || {
+        let mut scan = Scan::buffered(file.file(), data.len() as u64);
+        let slots = scan.parallel::<Sha1>(&offsets, 2, |id| {
+            assert_eq!(id.as_bytes(), &[0x55; 20]);
+            Ok(64012)
+        })?;
+        assert_eq!(scan.calls, 8);
+        Ok::<_, Error>(slots.into_iter().map(Slot::unvisited).collect::<Vec<_>>())
+    };
+    assert_eq!(parse()?, expected);
+    for pos in [48012 + 21, 64012, 168012 + 21, 184012] {
+        file.file().write_all_at(&[0], pos)?;
+        assert!(parse().is_err(), "accepted corruption at {pos}");
+        file.file().write_all_at(&[data[pos as usize]], pos)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn skewed_ranges_reduce_the_largest_scan_in_either_direction() -> io::Result<()> {
     for reverse in [false, true] {

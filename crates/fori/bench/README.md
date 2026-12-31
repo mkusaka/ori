@@ -421,6 +421,11 @@ Compare them with the receiver totals below, not by subtracting across probes.
 Older rows omit both fields. The read planner groups offsets within 64 KiB,
 skips gaps over 16 KiB and asks for 128 bytes past the last offset. That
 allowance is not a validation limit; a slow-to-inflate prefix can need more.
+Within a cluster the scanner can move the split between two planned reads
+to skip a larger gap. Both reads must still cover their last header plus
+128 bytes. It keeps the original split if the first read could already
+include the next header. Compare `boundary_scan_bytes` and `boundary_scan_reads`
+together: long prefixes and short reads can still require extra calls.
 
 For `fetch-ssh-little`, `transfer_profile.py` records a `timeline` for each
 client in a separate restored fetch. `spans_us` uses Trace2 timestamps

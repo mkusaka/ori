@@ -120,6 +120,46 @@ impl Work {
     }
 }
 
+// Offsets are sorted and deduplicated before the scan. Leave room for the
+// last header's prefix even when the next object starts in the same span.
+fn span(start: u64, following: &[u64]) -> (u64, &[u64]) {
+    let mut last = start;
+    for (i, &next) in following.iter().enumerate() {
+        if next - start > (SPAN - PREFIX) as u64 || next - last > MAX_GAP {
+            return (last, &following[i..]);
+        }
+        last = next;
+    }
+    (last, &[])
+}
+
+// Two greedy reads fix the outer endpoints. Move their split only if
+// skipping a larger gap saves bytes without pushing a header into a third read.
+fn plan(start: u64, following: &[u64]) -> (u64, Option<u64>) {
+    let (last, rest) = span(start, following);
+    let Some((&next, tail)) = rest.split_first() else { return (last, None) };
+    let mut widest = next - last;
+    // A header inside the prefix may need no second read at all. A large
+    // gap at or above the limit cannot be improved by moving the split.
+    if !(PREFIX as u64..MAX_GAP).contains(&widest) {
+        return (last, None);
+    }
+    let (end, _) = span(next, tail);
+    let mut split = last;
+    let first = &following[..following.len() - rest.len()];
+    for (i, &right) in first.iter().enumerate().rev() {
+        if end - right > (SPAN - PREFIX) as u64 {
+            break;
+        }
+        let left = if i == 0 { start } else { first[i - 1] };
+        if right - left > widest {
+            widest = right - left;
+            split = left;
+        }
+    }
+    (split, Some(end))
+}
+
 pub(super) struct Scan<'a> {
     pub(super) work: Option<&'a Work>,
     region: Region<'a>,
@@ -128,6 +168,7 @@ pub(super) struct Scan<'a> {
     filled: usize,
     used: usize,
     last: u64,
+    second: Option<u64>,
     pub(super) calls: u64,
     pub(super) bytes: u64,
     deferred: Option<Vec<(u64, usize)>>,
@@ -136,7 +177,18 @@ pub(super) struct Scan<'a> {
 impl<'a> Scan<'a> {
     pub(super) fn buffered(file: &'a File, end: u64) -> Self {
         let region = Region { file, pos: 0, end };
-        Self { work: None, region, buffer: Vec::new(), filled: 0, used: 0, last: 0, calls: 0, bytes: 0, deferred: None }
+        Self {
+            work: None,
+            region,
+            buffer: Vec::new(),
+            filled: 0,
+            used: 0,
+            last: 0,
+            second: None,
+            calls: 0,
+            bytes: 0,
+            deferred: None,
+        }
     }
 
     pub(super) fn parallel<H: HashKind>(
@@ -239,15 +291,13 @@ impl<'a> Scan<'a> {
         self.used = 0;
         self.filled = 0;
         self.region.pos = pos;
-        // Keep the plan across short reads so each offset is considered once.
+        // Keep both endpoints across short reads. A long delta prefix may
+        // already have brought some or all of the second span into the buffer.
         if pos > self.last {
-            self.last = pos;
-            for &next in following {
-                // Skip large intervening objects rather than copying them.
-                if next - pos > (SPAN - PREFIX) as u64 || next - self.last > MAX_GAP {
-                    break;
-                }
-                self.last = next;
+            if let Some(end) = self.second.take().filter(|&end| pos <= end) {
+                self.last = end;
+            } else {
+                (self.last, self.second) = plan(pos, following);
             }
         }
     }
