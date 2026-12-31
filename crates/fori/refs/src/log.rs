@@ -310,6 +310,7 @@ impl<H: HashKind> Files<H> {
         let path = self.path(name, true)?;
         crate::publish::check_path(&reference, name, false)?;
         crate::publish::check_path(&path, name, true)?;
+        use crate::publish::check_reservation;
         let mut hold = self.loose_timeout.take_loose(&reference, name, false, self.shared)?;
         let output_lock = || fori_core::Lock::take(&path, fori_core::FileMode::Normal);
         // Read the witnessed image only after both locks, and rewrite that same image.
@@ -327,11 +328,14 @@ impl<H: HashKind> Files<H> {
             if !path.try_exists().map_err(|e| Error::io("inspect reflog", &path, e))? {
                 return Ok(());
             }
-            let _reference = hold.close()?;
-            let guard = match locked {
-                Some((lock, _)) => lock.close()?,
-                None => fori_core::Lock::take(&path, fori_core::FileMode::Normal)?.close()?,
-            };
+            let (hold, owner) = hold.close_empty_sealed()?;
+            let (guard, stamp) = match locked {
+                Some((lock, _)) => lock,
+                None => fori_core::Lock::take(&path, fori_core::FileMode::Normal)?,
+            }
+            .close_empty_sealed()?;
+            check_reservation(&hold, &owner)?;
+            check_reservation(&guard, &stamp)?;
             match fs::remove_file(&path) {
                 Ok(()) => crate::published(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -389,9 +393,7 @@ impl<H: HashKind> Files<H> {
             previous = entry.new;
         }
         if cleanup {
-            let _reference = hold.close()?;
-            let _log = output.close()?;
-            return self.remove_last_stash(&reference, &path);
+            return self.remove_last_stash(&reference, &path, [hold.close_empty_sealed()?, output.close_sealed()?]);
         }
         crate::publish::adjust(output.file(), &path, self.shared)?;
         let advance = update && !previous.is_null() && matches!(self.read(name)?, Some(Target::Direct(..)));
@@ -402,22 +404,20 @@ impl<H: HashKind> Files<H> {
                 fori_core::fsync_with(hold.file(), method).map_err(|e| Error::io("sync reference", &reference, e))?;
             }
         }
-        let hold = hold.close()?;
+        let (hold, owner) = if advance { hold.close_sealed()? } else { hold.close_empty_sealed()? };
         if let Some(method) = self.sync {
             fori_core::fsync_with(output.file(), method).map_err(|e| Error::io("sync reflog", &path, e))?;
         }
-        let restore = advance && name.as_bytes() == b"refs/stash";
-        let installed = if restore {
-            Some(output.file().metadata().map_err(|e| Error::io("stat reflog", &path, e))?)
-        } else {
-            None
-        };
+        let (output, stamp) = output.close_sealed()?;
+        let installed = (advance && name.as_bytes() == b"refs/stash").then(|| (stamp, hold.path().to_owned()));
+        // Closing the log can block after we closed the reference draft.
+        check_reservation(&hold, &owner)?;
         output.commit()?;
         crate::published();
         if advance {
             hold.commit_or_rollback(|| {
                 use std::os::unix::fs::MetadataExt;
-                let Some(expected) = installed else { return Ok(()) };
+                let Some((expected, guard)) = installed else { return Ok(()) };
                 // The ref lock still excludes stash pushes. Do not undo a replaced log.
                 let mut prior = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?;
                 prior.write_all(&log.0).map_err(|e| Error::io("restore reflog", &path, e))?;
@@ -425,7 +425,8 @@ impl<H: HashKind> Files<H> {
                 if let Some(method) = self.sync {
                     fori_core::fsync_with(prior.file(), method).map_err(|e| Error::io("sync reflog", &path, e))?;
                 }
-                let prior = prior.close()?;
+                let (prior, _) = prior.close_sealed()?;
+                crate::publish::check_generation(&guard, &owner)?;
                 let current = fs::symlink_metadata(&path).map_err(|e| Error::io("stat reflog", &path, e))?;
                 let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
                 if stamp(&current) != stamp(&expected) {

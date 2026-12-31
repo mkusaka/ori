@@ -62,10 +62,26 @@ struct Update {
     log: PathBuf,
     log_depth: usize,
     lock: Option<ClosedLock>,
-    owner: Option<fs::Metadata>,
+    owner: fs::Metadata,
     action: Action,
     record: Option<(bool, Vec<u8>)>,
 }
+impl Update {
+    fn check_lock(&self) -> Result<()> {
+        // Branch relocation can transfer this reservation to Destination.
+        if let Some(lock) = &self.lock {
+            check_reservation(lock, &self.owner)?;
+        }
+        Ok(())
+    }
+}
+
+type Reservation = (ClosedLock, fs::Metadata);
+
+pub(crate) fn check_reservation(lock: &ClosedLock, owner: &fs::Metadata) -> Result<()> {
+    check_generation(lock.path(), owner)
+}
+
 enum Action {
     Publish,
     Symlink(PathBuf, fn(bool)),
@@ -128,13 +144,26 @@ struct Destination {
     restore: Option<(Draft, usize)>,
     log: Option<(ClosedLock, PathBuf, fs::Metadata)>,
     replaced: Option<SavedLog>,
-    reference: Option<(ClosedLock, fs::Metadata)>,
+    reference: Option<Reservation>,
     // Equal tips still need the destination guard while replacing the log.
-    hold: Option<ClosedLock>,
+    hold: Option<Reservation>,
     nested: Option<Nested>,
 }
 
 impl Destination {
+    fn check_locks(&self) -> Result<()> {
+        for (lock, owner) in self.reference.iter().chain(&self.hold) {
+            check_reservation(lock, owner)?;
+        }
+        if let Some((log, _, owner)) = &self.log {
+            check_reservation(log, owner)?;
+        }
+        if let Some(nested) = &self.nested {
+            nested.check_locks()?;
+        }
+        Ok(())
+    }
+
     fn rollback(&mut self, shared: i32, installed: Option<(PathBuf, fs::Metadata)>) {
         if let Some((draft, depth)) = self.restore.take()
             && let Err(e) = create_in(&draft.path, depth, false, shared, || draft.link(&draft.path))
@@ -173,6 +202,7 @@ impl Destination {
         if let Some(nested) = self.nested.take() {
             nested.publish(shared)?;
         }
+        self.check_locks().inspect_err(|_| self.rollback(shared, None))?;
         let installed = self.publish_log().inspect_err(|_| self.rollback(shared, None))?;
         let validate = || {
             if let Some((path, stamp)) = &installed {
@@ -210,7 +240,7 @@ struct Nested {
     reference: Draft,
     log: Option<Draft>,
     // Only a collapse can reserve the destination before the deletion hook.
-    collapse: Option<(ClosedLock, ClosedLock)>,
+    collapse: Option<[Reservation; 2]>,
 }
 
 struct Draft {
@@ -257,6 +287,15 @@ fn only_child(root: &Path, source: &Path) -> Result<()> {
 }
 
 impl Nested {
+    fn check_locks(&self) -> Result<()> {
+        if let Some(guards) = &self.collapse {
+            for (lock, owner) in guards {
+                check_reservation(lock, owner)?;
+            }
+        }
+        Ok(())
+    }
+
     fn publish(self, shared: i32) -> Result<()> {
         let name = RefName::new(&self.name)?;
         let path = &self.reference.path;
@@ -264,6 +303,7 @@ impl Nested {
         let mut installed = None;
         let mut log_guard = None;
         let mut publish = || -> Result<()> {
+            self.check_locks()?;
             let lock = |target: &Path, log| {
                 if expand {
                     create_in(target, depth(name, log), log, shared, || Lock::take(target, FileMode::Normal))?
@@ -426,7 +466,7 @@ pub struct Prepared<'a> {
     packed: Option<Box<PackedDelete>>,
     rewrite: Option<Box<BranchRewrite>>,
     destination: Option<Box<Destination>>,
-    replay: Vec<ClosedLock>,
+    replay: Vec<Reservation>,
     hook: Option<&'a mut dyn TransactionHook>,
     lines: Vec<u8>,
     created: NewParents,
@@ -619,10 +659,13 @@ struct Appended<'a> {
     bytes: &'a [u8],
 }
 
-fn check_generation(path: &Path, stamp: &fs::Metadata) -> Result<()> {
-    let current = path.symlink_metadata().map_err(|e| Error::io("inspect reflog update", path, e))?;
-    if !crate::files::same_generation(&current, stamp) {
-        return Err(Error::invalid(format!("{} changed during reflog update", path.display())));
+pub(crate) fn check_generation(path: &Path, stamp: &fs::Metadata) -> Result<()> {
+    let current = path.symlink_metadata().map_err(|e| Error::io("inspect reference update", path, e))?;
+    if !crate::files::same_generation(&current, stamp)
+        || current.mode() != stamp.mode()
+        || current.nlink() != stamp.nlink()
+    {
+        return Err(Error::invalid(format!("{} changed during reference update", path.display())));
     }
     Ok(())
 }
@@ -787,10 +830,10 @@ impl BranchRewrite {
     fn publish(&self, backup: &Update, branch: &mut Update, shared: i32) -> Result<()> {
         let missing = || Error::invalid("missing branch rewrite guard");
         let guard = backup.lock.as_ref().ok_or_else(missing)?.path();
-        let owner = backup.owner.as_ref().ok_or_else(missing)?;
+        let owner = &backup.owner;
         let lock = branch.lock.take().ok_or_else(missing)?;
         let path = lock.path().to_owned();
-        let draft = branch.owner.as_ref().ok_or_else(missing)?;
+        let draft = &branch.owner;
         let check = || {
             for item in [backup, &*branch] {
                 check_components(&item.path, item.log_depth - 2, false)?;
@@ -877,11 +920,20 @@ impl Prepared<'_> {
         Ok(())
     }
     pub fn commit(mut self) -> Result<()> {
+        // A hook or interactive pause may outlive any of the reservations.
+        // Check even verification-only rows before the first sibling is visible.
+        for item in &self.updates {
+            item.check_lock()?;
+        }
+        for (log, owner) in &self.replay {
+            check_reservation(log, owner)?;
+        }
         self.resolve_symbolic_logs()?;
         if let Some(check) = self.check_new.take() {
             check()?;
         }
         if let Some(dest) = &self.destination {
+            dest.check_locks()?;
             if let Some((draft, _)) = &dest.restore {
                 check_draft(draft.file.path(), &draft.stamp)?;
             }
@@ -898,7 +950,7 @@ impl Prepared<'_> {
             packed.guard.check(packed.replacement.as_ref())?;
         }
         let mut hook = self.hook.take();
-        for log in self.replay.drain(..) {
+        for (log, _) in self.replay.drain(..) {
             log.commit()?;
             crate::published();
         }
@@ -911,7 +963,13 @@ impl Prepared<'_> {
         let mut pending = Vec::new();
         for item in updates {
             if let Some(record) = &item.record {
-                let guard = item.lock.as_ref().map(ClosedLock::path).zip(item.owner.as_ref());
+                let guard = if matches!(item.action, Action::Hold) {
+                    // An implicit HEAD row follows the published tip. It is not speculative.
+                    item.check_lock()?;
+                    None
+                } else {
+                    item.lock.as_ref().map(|lock| (lock.path(), &item.owner))
+                };
                 append(&item.log, item.log_depth, record, guard, self.shared, &mut pending)
                     .inspect_err(|_| rollback_appends(&mut pending))?;
                 crate::published();
@@ -920,6 +978,7 @@ impl Prepared<'_> {
                 pending.iter().try_for_each(Appended::check).inspect_err(|_| rollback_appends(&mut pending))?;
                 let lock = item.lock.take().ok_or_else(|| Error::invalid("missing reference lock"))?;
                 let linked = if let Action::Symlink(target, notice) = &item.action {
+                    check_reservation(&lock, &item.owner).inspect_err(|_| rollback_appends(&mut pending))?;
                     let linked = publish_link(&lock, &item.path, target);
                     notice(linked);
                     linked
@@ -943,6 +1002,7 @@ impl Prepared<'_> {
         let mut hidden = Vec::new();
         for item in &self.updates {
             if let Action::Delete(depth) = item.action {
+                item.check_lock()?;
                 if self.destination.is_some() {
                     // The old log was already hidden. A new entry belongs to a peer.
                     expect_absent(&item.log)?;
@@ -984,6 +1044,11 @@ impl Prepared<'_> {
         }
         for item in &self.updates {
             if matches!(item.action, Action::Delete(_)) {
+                // A packed transaction's committed hook can run before loose removal.
+                item.check_lock()?;
+                if let Some(dest) = &self.destination {
+                    dest.check_locks()?;
+                }
                 unlink(&item.path)?;
                 crate::published();
             }
@@ -1180,13 +1245,12 @@ impl<H: HashKind> Files<H> {
         for item in &mut prepared.updates {
             if item.log == src && same && rename || item.log == dst && matches!(item.action, Action::Publish) {
                 let lock = item.lock.take().ok_or_else(|| Error::invalid("missing destination lock"))?;
-                let stamp = lock.path().symlink_metadata().map_err(|e| Error::io("inspect lock", lock.path(), e))?;
-                destination.reference = Some((lock, stamp));
+                destination.reference = Some((lock, item.owner.clone()));
                 if matches!(item.action, Action::Publish) {
                     item.action = Action::Hold;
                 }
             } else if item.log == dst {
-                destination.hold = item.lock.take();
+                destination.hold = item.lock.take().map(|lock| (lock, item.owner.clone()));
             }
             if same && !rename && item.log != dst {
                 if let Some((_, line)) = &mut item.record {
@@ -1196,14 +1260,13 @@ impl<H: HashKind> Files<H> {
                 item.record = None;
             }
         }
-        if let Some(log) = self.transfer_log(
+        if let Some((log, stamp)) = self.transfer_log(
             destination.saved.as_ref().map_or(&src, |s| &s.saved),
             &dst,
             dest.name,
             create,
             &log_record(id, id, committer, dest.message),
         )? {
-            let stamp = log.path().symlink_metadata().map_err(|e| Error::io("inspect reflog lock", log.path(), e))?;
             destination.replaced = SavedLog::backup(
                 &dst,
                 self.common.join("logs/refs/.tmp-replaced-log"),
@@ -1255,10 +1318,10 @@ impl<H: HashKind> Files<H> {
             let reference = self.path(dest.name, false)?;
             let log = self.path(dest.name, true)?;
             check_path(&log, dest.name, true)?;
-            let guard = (
-                self.loose_timeout.take_loose(&reference, dest.name, false, self.shared)?.close()?,
-                self.loose_timeout.take_loose(&log, dest.name, true, self.shared)?.close()?,
-            );
+            let guard = [
+                self.loose_timeout.take_loose(&reference, dest.name, false, self.shared)?.close_empty_sealed()?,
+                self.loose_timeout.take_loose(&log, dest.name, true, self.shared)?.close_empty_sealed()?,
+            ];
             let prefix = [dest.name.as_bytes(), b"/"].concat();
             let mut children = std::collections::BTreeMap::new();
             self.overlay(&prefix, false, &mut children, &mut BTreeSet::new())?;
@@ -1318,7 +1381,7 @@ impl<H: HashKind> Files<H> {
         name: RefName<'_>,
         create: bool,
         record: &[u8],
-    ) -> Result<Option<ClosedLock>> {
+    ) -> Result<Option<Reservation>> {
         let input = match fs::File::open(src) {
             Ok(file) => Some(file),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -1331,7 +1394,7 @@ impl<H: HashKind> Files<H> {
                 io::copy(&mut input, &mut log).map_err(|e| Error::io("copy reflog", dst, e))?;
             }
             log.write_all(record).map_err(|e| Error::io("write reflog", dst, e))?;
-            return Ok(Some(log.close()?));
+            return Ok(Some(log.close_sealed()?));
         }
         Ok(None)
     }
@@ -1369,13 +1432,13 @@ impl<H: HashKind> Files<H> {
         check_path(&path, name, false)?;
         check_path(&log, name, true)?;
         prepared.created.remember(&path, name)?;
-        let lock = self.loose_timeout.take_loose(&path, name, false, self.shared)?.close()?;
+        let (lock, owner) = self.loose_timeout.take_loose(&path, name, false, self.shared)?.close_empty_sealed()?;
         prepared.updates.push(Update {
             path,
             log,
             log_depth: depth(name, true),
             lock: Some(lock),
-            owner: None,
+            owner,
             action: Action::Hold,
             record: Some((true, log_record(old, new, tx.committer, message))),
         });
@@ -1565,7 +1628,8 @@ impl<H: HashKind> Files<H> {
                 if edit.follow == Follow::Dereference
                     && let Some(Target::Symbolic(next)) = raw
                 {
-                    chain.push((current, lock_stamp(&lock)?, lock.close()?));
+                    let (held, owner) = lock.close_empty_sealed()?;
+                    chain.push((current, owner, held));
                     current = next;
                     continue;
                 }
@@ -1698,7 +1762,7 @@ impl<H: HashKind> Files<H> {
                     log: self.path(alias, true)?,
                     log_depth: depth(alias, true),
                     lock: Some(held),
-                    owner: Some(owner),
+                    owner,
                     action: Action::Alias,
                     record: record(&n),
                 });
@@ -1715,12 +1779,21 @@ impl<H: HashKind> Files<H> {
             }
             let index = prepared.updates.len();
             let publish = matches!(action, Action::Publish | Action::Symlink(..));
+            let (lock, owner) = if slot == 0 && prepared.rewrite.is_some() {
+                // BranchRewrite pins and links this inode, intentionally changing its ctime.
+                let owner = lock_stamp(&lock)?;
+                (lock.close()?, owner)
+            } else if publish || recreate.is_some() {
+                lock.close_sealed()?
+            } else {
+                lock.close_empty_sealed()?
+            };
             prepared.updates.push(Update {
                 path,
                 log: self.path(name, true)?,
                 log_depth: depth(name, true),
-                owner: publish.then(|| lock_stamp(&lock)).transpose()?,
-                lock: Some(lock.close()?),
+                owner,
+                lock: Some(lock),
                 record: if publish { record(&current) } else { None },
                 action,
             });
@@ -1729,7 +1802,7 @@ impl<H: HashKind> Files<H> {
                 crate::transaction::check_implicit_head(tx.edits, &current)?;
                 let path = self.path(head, false)?;
                 check_path(&self.path(head, true)?, head, true)?;
-                let held = self.loose_timeout.take(&path)?.close()?;
+                let (held, owner) = self.loose_timeout.take(&path)?.close_empty_sealed()?;
                 if self.read(head)? != head_target {
                     return Err(Error::invalid("HEAD changed during update"));
                 }
@@ -1738,7 +1811,7 @@ impl<H: HashKind> Files<H> {
                     log: self.path(head, true)?,
                     log_depth: depth(head, true),
                     lock: Some(held),
-                    owner: None,
+                    owner,
                     action: Action::Hold,
                     record: record(b"HEAD"),
                 });
@@ -2012,15 +2085,21 @@ fn remove_empty_tree(path: &Path) -> Result<()> {
 impl<H: HashKind> Files<H> {
     // Caller holds both the loose ref and log locks. Never expose a stale
     // packed stash when removing its last loose value.
-    pub(crate) fn remove_last_stash(&self, reference: &Path, log: &Path) -> Result<()> {
+    pub(crate) fn remove_last_stash(&self, reference: &Path, log: &Path, guards: [Reservation; 2]) -> Result<()> {
         let mut packed = self.stage_deletes(&[b"refs/stash".to_vec()], &mut None)?;
+        for (lock, stamp) in &guards {
+            check_reservation(lock, stamp)?;
+        }
         if let Some(file) = packed.replacement.take() {
             packed.guard.install(file)?;
         } else {
             packed.guard.check(None)?;
         }
+        let [(ref_lock, ref_owner), (log_lock, log_owner)] = guards;
+        check_reservation(&ref_lock, &ref_owner)?;
         unlink(reference)?;
         crate::published();
+        check_reservation(&log_lock, &log_owner)?;
         unlink(log)?;
         crate::published();
         Ok(())

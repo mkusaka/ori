@@ -99,9 +99,7 @@ impl<H: HashKind> Files<H> {
     }
 
     fn lock_packed_at(&self, path: PathBuf) -> Result<PackedGuard> {
-        let lock = self.packed_timeout.take(&path)?;
-        let owner = lock.file().metadata().map_err(|e| Error::io("inspect packed lock", lock.path(), e))?;
-        let lock = lock.close()?;
+        let (lock, owner) = self.packed_timeout.take(&path)?.close_empty_sealed()?;
         let original = generation(&path)?;
         Ok(PackedGuard { common: self.common.clone(), path, lock, owner, original })
     }
@@ -400,8 +398,7 @@ impl<H: HashKind> Files<H> {
                 Err(e) if matches!(e.reason(), Reason::Locked(_)) || e.is_not_found() => continue,
                 Err(e) => return Err(e),
             };
-            let owner = lock.file().metadata().map_err(|e| Error::io("inspect prune lock", lock.path(), e))?;
-            let lock = lock.close()?;
+            let (lock, owner) = lock.close_empty_sealed()?;
             check_path(&file, name, false)?;
             unchanged(lock.path(), Some(&owner))?;
             let matches_tip = || -> Result<bool> {

@@ -1733,6 +1733,177 @@ def stream_rejection_phase(base, table, algorithm):
     r.git('fsck --full --strict')
 
 
+def loose_transaction_state(r):
+    return {p.relative_to(r.dot): p.read_bytes() for p in r.dot.rglob('*')
+            if p.is_file() and not p.name.endswith('.lock')
+            and p.relative_to(r.dot).parts[0] in ('HEAD', 'refs', 'packed-refs', 'logs')}
+
+
+def deferred_log_close(base, trace, algorithm):
+    for case in ('tip', 'log', 'last', 'drop', 'rollback', 'restore'):
+        r = Repo(base / case, FORI, trace, False, algorithm=algorithm)
+        if FORI == r.upstream:
+            return  # Native deferred close boundaries.
+        for label in (['old'] if case == 'last' else ['old', 'new']):
+            (r.root / 'tracked').write_text(label)
+            r.git('add tracked')
+            r.git('stash push -q')
+        ref = r.dot / 'refs/stash'
+        log = r.dot / 'logs/refs/stash'
+        original = ref.read_bytes(), log.read_bytes()
+        rollback = case in ('rollback', 'restore')
+        lock = (ref if case in ('tip', 'last') else log).with_suffix('.lock')
+        hit = r.base / 'failure'
+        events = r.base / 'events'
+        events.touch()
+        r.env.update(OV_IO_LOG=str(events), OV_INDEX_CLOSE='1')
+        if rollback:
+            r.env.update(OV_IO_OP='rename', OV_IO_LEAF=str(ref), OV_IO_ERR=str(errno.EIO),
+                         OV_IO_NTH='1', OV_IO_HIT=str(hit))
+        gate = '/' + str(lock.relative_to(r.root))
+        command = 'reflog drop refs/stash' if case == 'drop' else 'stash drop'
+
+        def peer():
+            if case != 'restore':
+                lock.write_bytes(b'peer\n')
+
+        # The second log close belongs to compensation after the failed tip rename.
+        status = r.overlap(command, 'index-close ' + gate, 'rev-parse HEAD', pause_candidate=True,
+                           receipt=None if rollback else peer, next_gate=(gate, peer) if rollback else None,
+                           success=(False, True))
+        check(status == (128, 0) and not r.errors and hit.exists() == rollback,
+              (case, status, r.errors, r.gated_stderr))
+        if case == 'rollback':
+            check(b'rollback failed' in r.gated_stderr and ref.read_bytes() == original[0], case)
+            check(log.read_bytes() == original[1].splitlines(keepends=True)[0], case)
+        else:
+            check((ref.read_bytes(), log.read_bytes()) == original, case)
+        if case != 'restore':
+            check(lock.read_bytes() == b'peer\n', case)
+            lock.unlink()
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
+def reservation_hooks(base, algorithm):
+    for case in ('move', 'collapse', 'hold', 'pack', 'prune', 'late'):
+        r = Repo(base / case, FORI, {}, False, algorithm=algorithm)
+        if FORI == r.upstream:
+            return  # Native protection of disputed drafts and reservations.
+        source = 'victim/child' if case == 'collapse' else 'victim'
+        dest = 'victim' if case == 'collapse' else 'target'
+        r.git(f'branch {source} HEAD~')
+        command = f'branch -m {source} {dest}'
+        key = 'refs/heads/' + dest
+        if case == 'hold':
+            r.git('branch target HEAD~')
+            command = 'branch -M victim target'
+        if case in ('pack', 'prune'):
+            command = 'pack-refs --all'
+            key = 'packed-refs' if case == 'pack' else 'refs/heads/victim'
+        if case == 'late':
+            # The packed commit notification runs before the loose unlink.
+            r.git('pack-refs --all')
+            r.git('update-ref refs/heads/victim HEAD')
+            command = 'update-ref -d refs/heads/victim HEAD'
+            key = 'refs/heads/victim'
+        path = r.dot / key
+        lock = r.dot / (key + '.lock')
+        phase = 'committed' if case == 'late' else 'prepared'
+        action = (f'mv .git/{key}.lock parked && echo {r.a} >.git/{key}' if case == 'late'
+                  else f'echo {r.b} >.git/{key}.lock')
+        hook = r.dot / 'hooks/reference-transaction'
+        hook.write_text(f'#!/bin/sh\ncat >/dev/null\nif test "$1" = {phase} && test -f .git/{key}.lock; '
+                        f'then {action}; fi\n')
+        hook.chmod(0o755)
+        before = loose_transaction_state(r)
+        p = r.run(command, exe=FORI)
+        if case == 'late':
+            check(p.returncode == 1 and (r.root / 'parked').is_file(), (case, p))
+            check(path.read_bytes() == r.a.encode() + b'\n', case)
+        else:
+            check(p.returncode == 128 and lock.read_bytes() == r.b.encode() + b'\n', (case, p))
+            lock.unlink()
+            if case != 'prune':
+                check(loose_transaction_state(r) == before, (case, 'changed source or log'))
+            else:
+                check(path.read_bytes() == r.a.encode() + b'\n', case)
+        check(r.oid(source) == r.a and not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
+def reservation_peer(base, algorithm):
+    from select import select
+    import subprocess as sp
+    from overlap import TIMEOUT
+
+    # Removing an apparently stale lock can let a second writer in during prepare.
+    for case in ('delete', 'verify', 'same', 'update', 'alias', 'implicit', 'packed',
+                 'edit', 'replace', 'link', 'abort', 'unrelated'):
+        r = Repo(base / case, FORI, {}, False, algorithm=algorithm)
+        if FORI == r.upstream:
+            return  # Displaced-lock handling is a native guarantee.
+        r.git('branch victim HEAD~')
+        if case == 'packed':
+            r.git('pack-refs --all')
+        if case == 'alias':
+            r.git('symbolic-ref refs/heads/alias refs/heads/victim')
+        edit = {'delete': 'delete refs/heads/victim HEAD~',
+                'packed': 'delete refs/heads/victim HEAD~',
+                'verify': 'verify refs/heads/victim HEAD~',
+                'same': 'update refs/heads/victim HEAD~ HEAD~',
+                'alias': 'update refs/heads/alias HEAD HEAD~',
+                'implicit': 'update refs/heads/main HEAD~ HEAD'}.get(case, 'update refs/heads/victim HEAD HEAD~')
+        target = {'alias': 'refs/heads/alias', 'implicit': 'HEAD'}.get(case, 'refs/heads/victim')
+        lock = r.dot / (target + '.lock')
+        parked = r.root / 'parked'
+        keep = case in ('edit', 'replace', 'link', 'abort')
+
+        with sp.Popen([FORI, 'update-ref', '--stdin'], cwd=r.root, env=r.env,
+                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
+            try:
+                p.stdin.write(f'create refs/heads/first HEAD\n{edit}\nprepare\n'.encode())
+                check(select([p.stdout], [], [], TIMEOUT)[0] and p.stdout.readline() == b'prepare: ok\n', case)
+                check(lock.is_file(), case)
+                if case in ('edit', 'abort'):
+                    lock.write_bytes(r.a.encode() + b'\n')
+                elif case == 'link':
+                    os.link(lock, parked)
+                elif case == 'unrelated':
+                    r.git('branch other HEAD~')
+                else:
+                    lock.rename(parked)
+                    if case == 'replace':
+                        lock.write_bytes(parked.read_bytes())
+                    elif case == 'alias':
+                        r.git('symbolic-ref refs/heads/alias refs/heads/main')
+                    elif case == 'implicit':
+                        r.git('symbolic-ref HEAD refs/heads/victim')
+                    else:
+                        r.git('update-ref refs/heads/victim HEAD')
+                if keep:
+                    receipt = lock.stat().st_ino, lock.read_bytes(), lock.stat().st_nlink
+                saved = loose_transaction_state(r)
+                out, err = p.communicate(b'abort\n' if case == 'abort' else b'commit\n', timeout=TIMEOUT)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        if case == 'unrelated':
+            check((p.returncode, out, err) == (0, b'commit: ok\n', b''), (case, out, err))
+            check(r.oid('first') == r.oid('victim') == r.b and r.oid('other') == r.a, case)
+        else:
+            if case == 'abort':
+                check((p.returncode, out) == (0, b'abort: ok\n'), (case, out, err))
+            else:
+                check(p.returncode == 128 and not out and b'fatal:' in err, (case, p.returncode, out, err))
+            check(loose_transaction_state(r) == saved, (case, 'changed peer or sibling'))
+        if keep:
+            check((lock.stat().st_ino, lock.read_bytes(), lock.stat().st_nlink) == receipt, case)
+            lock.unlink()
+        check(not list(r.dot.rglob('*.lock')) and not (r.dot / 'packed-refs.new').exists(), case)
+        r.git('fsck --full --strict')
+
+
 def namespace_peer(base, algorithm):
     from select import select
     import subprocess as sp
@@ -1750,11 +1921,6 @@ def namespace_peer(base, algorithm):
         if case == 'single':
             data = b'create refs/heads/base HEAD\nprepare\n'
 
-        def state():
-            return {p.relative_to(r.dot): p.read_bytes() for p in r.dot.rglob('*')
-                    if p.is_file() and not p.name.endswith('.lock')
-                    and p.relative_to(r.dot).parts[0] in ('HEAD', 'refs', 'packed-refs', 'logs')}
-
         with sp.Popen(args, cwd=r.root, env=r.env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
             try:
                 p.stdin.write(data)
@@ -1767,7 +1933,7 @@ def namespace_peer(base, algorithm):
                     check(not (r.dot / 'refs/heads' / peer).exists(), case)
                     check(not (r.dot / 'refs/heads/base').exists(), case)
                     check(not (r.dot / 'logs/refs/heads/base').exists(), case)
-                saved = state()
+                saved = loose_transaction_state(r)
                 out, err = p.communicate(b'commit\n', timeout=TIMEOUT)
             finally:
                 if p.poll() is None:
@@ -1777,7 +1943,7 @@ def namespace_peer(base, algorithm):
             check(all(r.oid(key) == r.b for key in ('first', 'base', 'last')), case)
         else:
             check(p.returncode == 128 and not out and err.startswith(b'fatal:'), (case, out, err))
-            check(state() == saved, (case, 'partial publication'))
+            check(loose_transaction_state(r) == saved, (case, 'partial publication'))
         check(r.oid(peer) == r.a and not list(r.dot.rglob('*.lock')), case)
         r.git('fsck --full --strict')
 
@@ -3357,6 +3523,8 @@ if __name__ == '__main__':
         faults.mkdir()
         injection = build_trace(faults, io_errors=True)
         cleanup_error(root / 'cleanup', injection)
+        for algorithm in ('sha1', 'sha256'):
+            deferred_log_close(root / 'deferred-log' / algorithm, injection, algorithm)
         for target in ('tables.list', 'tables.list.lock', 'tables.list.prev'):
             paired_peer(root / 'paired-peer' / target, injection, target)
         paired_cleanup(root / 'paired-cleanup', injection)
@@ -3422,6 +3590,8 @@ if __name__ == '__main__':
                 stream_hook_peer(root / f'stream-hook-{tables}' / algo, tables, algo)
                 stream_rejection_phase(root / f'stream-rejection-{tables}' / algo, tables, algo)
                 if not tables:
+                    reservation_hooks(root / 'reservation-hooks' / algo, algo)
+                    reservation_peer(root / 'reservation-peer' / algo, algo)
                     namespace_peer(root / 'namespace-peer' / algo, algo)
                 stream_revision_peer(root / f'stream-revision-{tables}' / algo, tables, algo)
                 description_peer(root / f'description-{tables}' / algo, tables, algo)
