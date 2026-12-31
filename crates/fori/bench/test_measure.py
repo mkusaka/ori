@@ -349,7 +349,7 @@ class Measurement(unittest.TestCase):
                 patch.object(bench, 'launcher'), patch.object(bench, 'machine', return_value={'cpu': 'test'}), \
                 patch.object(bench, 'fixture', wraps=bench.fixture) as fixture, \
                 patch.object(bench, 'measure', return_value=dict(wall_ns=1)), \
-                patch.object(bench, 'prime_cache', side_effect=lambda root, a, cmd, out, save: ({}, save('uc'))), \
+                patch.object(bench, 'prime_cache', side_effect=lambda root, a, cmd, out, save, name='uc': ({}, save(name))), \
                 patch.object(sys, 'argv', ['bench', '--a', git, '--b', git, '--json', 'samples.json',
                                            '--ops', 'status-clean', '--sizes', 'small', 'go', '--cache', 'packs']):
             bench.main()

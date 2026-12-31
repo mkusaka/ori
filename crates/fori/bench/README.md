@@ -1024,11 +1024,13 @@ and comparing object IDs, not by requiring identical compression.
 `run.c` times spawn through wait4 from a small parent. Each pair randomizes
 which arm starts first, reversing the order in the next pair. Setup, restoration,
 output checks and the launcher build are outside the samples. Stock and
-untracked-cache Git are compared to plain fori. The launcher environment uses
+untracked-cache Git are compared to fori under the same configuration: with
+`core.untrackedCache=true` each client starts from the cache it wrote itself.
+Samples before 2027 gave only Git a cache. The launcher environment uses
 normal optional locking for both clients. Before sampling a cache control,
-Git primes the index after the directory timestamp second, then runs status
-on a restored snapshot. `cache_probe` records both untimed Trace2 directory
-counts; missing `UNTR`, changed output or no reduction in `opendir` fails
+each client primes the index after the directory timestamp second, then runs
+status on a restored snapshot. `cache_probe` and `own_cache_probe` record both
+untimed Trace2 directory counts; missing `UNTR`, changed output or no reduction in `opendir` fails
 setup. This checks the starting index, not cache use by every command.
 Ratios are medians of paired
 Git/fori wall ratios; group means weight each measured row equally. The interval

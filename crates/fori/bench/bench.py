@@ -240,7 +240,7 @@ def snapshot(root, ref):
     return restore
 
 
-def prime_cache(root, binary, args, expected, save=None):
+def prime_cache(root, binary, args, expected, save=None, name='untrackedCache'):
     # Git can invalidate every cached directory if its mtime shares the index second.
     time.sleep(1.05)
     rows = {}
@@ -254,7 +254,7 @@ def prime_cache(root, binary, args, expected, save=None):
         rows[step] = {e['key']: e['value'] for e in map(json.loads, events.read_text().splitlines())
                       if e.get('category') == 'read_directory' and 'key' in e}
         if step == 'prime' and save:
-            restore = save('untrackedCache')
+            restore = save(name)
             restore()
     if int(rows['reuse']['opendir']) >= int(rows['prime']['opendir']):
         raise RuntimeError(f'no reuse: {rows}')
@@ -807,7 +807,7 @@ def main():
                 ):
                     commands = [command(p) for p in (A, B)]
                     if ref == 'untrackedCache':
-                        # Priming gives Git an index newer than every file. Give the other client one too.
+                        # Each client primes and reuses its own cache, from the same settled index.
                         time.sleep(1.05)
                         git('update-index', '--force-write-index')
                         settled = save('settled')
@@ -815,7 +815,10 @@ def main():
                         expected = git('--no-optional-locks', *status)
                         git('config', 'core.untrackedCache', 'true')
                         cache_probe, restore = prime_cache(root, A, status, expected, save)
-                        restores = (restore, settled)
+                        settled()
+                        git('config', 'core.untrackedCache', 'true')
+                        own_probe, own = prime_cache(root, B, status, expected, save, 'ownCache')
+                        restores = (restore, own)
                     elif ref == 'watcher':
                         restores = watcher(root)
                         commands[0][1:1] = ['-c', 'core.fsmonitor=true']
@@ -837,7 +840,7 @@ def main():
                             state="ok",
                         )
                         if ref == 'untrackedCache':
-                            row['cache_probe'] = cache_probe
+                            row.update(cache_probe=cache_probe, own_cache_probe=own_probe)
                         try:
                             run(row, commands, data, restores, args, faults=compare_cold)
                         finally:
