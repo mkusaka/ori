@@ -2463,6 +2463,45 @@ fn splice_promotes_only_for_extended_rows_that_survive_the_cuts() -> Result<()> 
 }
 
 #[test]
+fn splice_directory_cut_suppresses_interior_smudges_but_keeps_the_next_one() -> Result<()> {
+    let rows = ["a", "dir/b", "dir/c", "dir/d", "h", "y", "z"].map(|name| (name.as_bytes(), 0));
+    let timestamp = Timestamp { sec: 3, nsec: 0 };
+    let stat = StatData { mtime: timestamp, size: 17, ..Default::default() };
+    let initial = WriteOptions { allow_null: true, ..Default::default() };
+    let refresh = rows.map(|(path, _)| Edit::Stat(path, stat));
+    let mut bytes = Vec::new();
+    entries(4, &rows)?.splice(&refresh, &initial)?.with_acceleration(true, 3).write(None, &mut bytes)?;
+    let index = Index::<Sha1>::parse(bytes)?;
+    let a = index.row(0)?;
+    let h = index.row(4)?;
+    let edits = [
+        Edit::Put(Entry { path: b"dir", ..a }),
+        Edit::Put(Entry { stage: 1, ..h }),
+        Edit::Put(Entry { stage: 3, ..h }),
+        Edit::Put(Entry { path: b"x", ..a }),
+    ];
+    let opts = WriteOptions { timestamp, racily_dirty: &[b"dir/b", b"dir/c", b"dir/d", b"h", b"y"], ..initial };
+    let plan = index.splice(&edits, &opts)?.with_acceleration(true, 3);
+    let mut out = Vec::new();
+    let marks = plan.write_with_offsets(None, &mut out)?;
+    let parsed = Index::<Sha1>::parse(out)?;
+    parsed.verify_checksum()?;
+    assert_eq!(parsed.blocks()?, [0, 3, 6]);
+    // The insertion before y consumes no source row, so y still needs its stat smudge.
+    let expected: &[(&[u8], u8, u32)] =
+        &[(b"a", 0, 17), (b"dir", 0, 17), (b"h", 1, 17), (b"h", 3, 17), (b"x", 0, 17), (b"y", 0, 0), (b"z", 0, 17)];
+    assert_eq!(marks.len(), expected.len());
+    assert_eq!(parsed.len(), expected.len());
+    for (i, &key) in expected.iter().enumerate() {
+        let row = parsed.row(i)?;
+        assert_eq!((row.path, row.stage, row.stat.size), key);
+        assert_eq!(row, plan.entry(i)?);
+        assert_eq!(parsed.offset(i)?, marks[i] as usize);
+    }
+    Ok(())
+}
+
+#[test]
 fn splice_ordinals_skip_deleted_smudges_and_keep_both_replacement_stages() -> Result<()> {
     let image = entries(4, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0), (b"e", 0)])?;
     let timestamp = Timestamp { sec: 1, nsec: 0 };

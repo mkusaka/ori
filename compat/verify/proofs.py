@@ -1816,6 +1816,9 @@ PROOFS = [
         ("visit", INDEX_VISIT, "Ok(next) => next,", "Ok(next) => return Ok(next),", "postcondition not satisfied"),
         ("entry", INDEX_PLAN, "row(range.start + (n - piece.first))", "row(n)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
         ("check", "compat/verify/mixed_rows.rs", "same(prior, prev)", "same(prior, prior)", "precondition not satisfied"),
+        ("build", INDEX_CUTS, "cut.range.end, cut.smudge)", "cut.range.end, false)", "invariant not satisfied at end of loop body"),
+        ("build", INDEX_CUTS, "next = after;", "next = cut.range.end;", "invariant not satisfied at end of loop body"),
+        ("check", "compat/verify/cut_rows.rs", "cuts::build(edits, rows.len(), extended)", "cuts::build(&[], rows.len(), extended)", "assertion failed"),
     ]),
     ("F75", "verus", "compat/verify/fori_arena.rs", set(), [
         ("expand", INDEX_ARENA, "let start = names.len();", "let start = 0usize;", "postcondition not satisfied"),

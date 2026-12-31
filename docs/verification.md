@@ -3414,6 +3414,33 @@ changed stages, deletions and raw ranges, including a two-byte strip after
 a long insertion, and checks all rows against plan lookup and explicit
 expected paths, stages and modes.
 
+### F132 — derive the replayed v4 rows from source cuts (F56/F70)
+
+`compat/verify/cut_rows.rs` calls production `splice::cuts::build` and
+passes its pieces and count to F131. The comparison sequence uses only
+original rows and ordered cuts, not the output plan. It keeps uncovered
+gaps and the final tail, appends ordinary replacements in cut order, and
+applies a stat smudge only if no earlier range covered that source slot.
+An insertion consumes no source row. Equal-start replacements can emit
+several stages even though their source ranges overlap.
+
+`frontier` relates the compiler's source cursor to F56's `untouched`
+predicate at or beyond the latest cut start. `compile` establishes the
+exact sequence, count and admissible pieces at each step. `agree` connects
+those pieces to the rows actually projected by the visitor. A count above
+the 32-bit limit stops before replay. Otherwise the comparison uses the
+same logical vector as F131, including on an offset failure; only successful
+emission establishes the sequential readback result.
+
+Cuts must be in bounds and sorted by start, smudges one row wide, and the
+sum of source and cut counts must fit `usize`. Source and supplied entries
+need valid stages and NUL-free paths. F131's source and decoder contracts
+still apply. The extension-flag callback is total and deterministic; v4
+replay does not depend on its result. This does not check how path edits
+become sorted cuts, choose racy paths, or validate the edits. The regression
+covers a directory deletion spanning several smudges, two replacement
+stages, and an insertion immediately before a surviving smudge.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

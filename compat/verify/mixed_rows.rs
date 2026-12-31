@@ -5,19 +5,19 @@ use vstd::prelude::*;
 
 verus! {
 
-spec fn readable(e: Entry) -> bool {
+pub(super) open spec fn readable(e: Entry) -> bool {
     &&& e.stage <= 3
     &&& forall|j: int| 0 <= j < e.path.len() ==> #[trigger] e.path@[j] != 0
 }
 
-spec fn allowed(rows: Seq<Entry>, s: Source<Entry>) -> bool {
+pub(super) open spec fn allowed(rows: Seq<Entry>, s: Source<Entry>) -> bool {
     match s {
         Source::Raw(r) => r.start < r.end <= rows.len(),
         Source::Changed(e) => readable(e),
     }
 }
 
-spec fn valid(rows: Seq<Entry>, pieces: Seq<Piece<Entry>>, count: usize) -> bool {
+pub(super) open spec fn valid(rows: Seq<Entry>, pieces: Seq<Piece<Entry>>, count: usize) -> bool {
     &&& plan::valid(pieces, count)
     &&& count <= u32::MAX
     &&& forall|i: int| 0 <= i < rows.len() ==> #[trigger] readable(rows[i])
@@ -28,7 +28,7 @@ spec fn next(pieces: Seq<Piece<Entry>>, count: usize, n: int) -> int {
     if n == pieces.len() { count as int } else { pieces[n].first as int }
 }
 
-spec fn placed(rows: Seq<Entry>, image: Seq<Entry>, p: Piece<Entry>) -> bool {
+pub(super) open spec fn placed(rows: Seq<Entry>, image: Seq<Entry>, p: Piece<Entry>) -> bool {
     &&& p.first + plan::width(p.source) <= image.len()
     &&& match p.source {
         Source::Raw(r) => image.subrange(p.first as int, p.first + (r.end - r.start)) ==
@@ -37,7 +37,7 @@ spec fn placed(rows: Seq<Entry>, image: Seq<Entry>, p: Piece<Entry>) -> bool {
     }
 }
 
-spec fn projected(rows: Seq<Entry>, pieces: Seq<Piece<Entry>>, image: Seq<Entry>, n: int) -> bool {
+pub(super) open spec fn projected(rows: Seq<Entry>, pieces: Seq<Piece<Entry>>, image: Seq<Entry>, n: int) -> bool {
     &&& forall|j: int| 0 <= j < n ==> #[trigger] placed(rows, image, pieces[j])
     &&& forall|i: int| 0 <= i < image.len() ==> #[trigger] readable(image[i])
 }
@@ -195,16 +195,17 @@ fn same(a: &[u8], b: &[u8]) -> (yes: bool)
     true
 }
 
-fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_starts: &[usize],
+pub(super) fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_starts: &[usize],
     empty: &'a [u8], pieces: &[Piece<Entry<'a>>], count: usize, requested: usize,
     mut out: Vec<u8>, extensions: &[u8], decode: impl Fn([u8; 4]) -> u32 + Copy,
-    find: impl Fn(&[u8]) -> Option<usize> + Copy)
+    find: impl Fn(&[u8]) -> Option<usize> + Copy) -> (result: Vec<Entry<'a>>)
     requires source(bytes@, rows@, offsets@, cut, old_starts@, empty),
         valid(rows@, pieces@, count), out.len() == 12,
         forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
         forall|a: [u8; 4], v: u32| #[trigger] decode.ensures((a,), v) ==> v == stat_words::be(a@, 0),
         forall|s: &[u8]| #[trigger] find.requires((s,)),
         forall|s: &[u8], v: Option<usize>| #[trigger] find.ensures((s,), v) ==> compressed::first(s@, v),
+    ensures result.len() == count, projected(rows@, pieces@, result@, pieces.len() as int),
 {
     let image = project(rows, pieces, count);
     let width = block::width(count, requested);
@@ -237,14 +238,14 @@ fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_
                 if !raw_range::write(bytes, rows, offsets, cut, old_starts, empty, r.start, r.end,
                     &image, width, equal, &mut out, &mut marks, &mut pairs) {
                     assert(out.len() + cut > u32::MAX);
-                    return;
+                    return image;
                 }
             },
             Source::Changed(e) => {
                 assert(image@[p.first as int] == *e);
                 if !one(&image, 0, width, empty, &mut out, &mut marks, &mut pairs) {
                     assert(out.len() > u32::MAX);
-                    return;
+                    return image;
                 }
             },
         }
@@ -258,5 +259,6 @@ fn check<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_
     let tail = replay(&out, &image, count, empty, 0, width, Ghost(last), Ghost(marks@),
         Ghost(pairs@), decode, find);
     assert(tail@ =~= extensions@);
+    image
 }
 }

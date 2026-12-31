@@ -61,6 +61,10 @@ mod plan;
 #[path = "../../crates/fori/index/src/splice/visit.rs"]
 mod visit;
 mod mixed_rows;
+#[path = "../../crates/fori/index/src/splice/cuts.rs"]
+mod cuts;
+mod cut_order;
+mod cut_rows;
 use flags::Flags;
 use stat::StatData;
 use vstd::prelude::*;
