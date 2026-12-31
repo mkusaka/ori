@@ -815,15 +815,40 @@ def push_signing(lines):
     return 'sha1-files parent and child signatures, stale coverage and three child preflight refusals'
 
 
+def push_exit(lines):
+    expected = []
+    for kind in ('sha1-files', 'sha256-reftable'):
+        expected.extend(f'{kind} {case} verified both receipts and preserved competing tracking edit'
+                        for case in ('create', 'advance', 'same', 'delete'))
+        expected.extend(f'{kind} {case} kept tracking unchanged after publication'
+                        for case in ('single', 'partial', 'batch', 'same', 'push', 'wrong-ref', 'message',
+                                     'option', 'control', 'no-name'))
+    check(lines == expected, 'missing or unexpected receiver exit or invalid report')
+    return '8 competing tracking edits and 20 invalid receiver reports after publication'
+
+
+def push_dry(lines):
+    expected = []
+    for kind in ('sha1-files', 'sha256-reftable'):
+        expected.extend(f'{kind} {case} verified recursive dry-run feeds without publication'
+                        for case in ('normal', 'skip', 'first-veto', 'last-veto', 'child-veto', 'success'))
+        expected.extend(f'{kind} {case} kept child and later receivers behind the atomic refusal'
+                        for case in ('repair', 'veto', 'skip', 'signed', 'optional', 'reset'))
+    check(lines == expected, 'missing or unexpected recursive push preview or atomic boundary')
+    return '12 recursive dry runs and 12 live atomic boundaries'
+
+
 def push_includes(lines):
     revoked = 'drop delete advance expire reset window ancestor config all mixed atomic signer signed-hook no-verify'
+    discovery = 'grant delete advance mixed atomic config all no-verify pattern literal group hook urls ancestor'
     expected = []
     for kind in ('sha1-files', 'sha256-reftable'):
         expected.extend(f'{kind} {case} revoked integration evidence prevented publication' for case in revoked.split())
         expected.extend(f'{kind} {case} verified recursive publication boundary'
                         for case in ('parent', 'child', 'dry', 'only'))
+        expected.extend(f'{kind} {case} discovery could not grant integration evidence' for case in discovery.split())
     check(lines == expected, 'missing or unexpected force-if-includes receipts')
-    return '28 revoked integration checks and 8 recursive publication boundaries'
+    return '28 revoked integration checks, 8 recursive publication boundaries and 28 discovery checks'
 
 
 def push_leases(lines):
@@ -900,6 +925,7 @@ def audit(path, runner_os='Linux', *, require_folded=False, require_publication=
                         'push-signing.txt': push_signing, 'push-capabilities.txt': push_capabilities,
                         'push-groups.txt': push_groups,
                         'push-leases.txt': push_leases, 'push-includes.txt': push_includes,
+                        'push-dry.txt': push_dry, 'push-exit.txt': push_exit,
                         'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
                         'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,

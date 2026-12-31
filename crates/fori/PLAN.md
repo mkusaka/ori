@@ -16,7 +16,9 @@ Verify commandless pushes in all four formats with `--require-flush-exits`. Comp
 
 Verify remote group lease and signing policy in all four formats with `--require-group-push`. A failed mixed batch can still publish the unrelated ref. Check the receiving and tracking refs in addition to the exit. Require the four Linux group signing controls separately.
 
-Check `--require-includes-exits` on all 56 paired commands per format (72 with discovery), including the initial refusals before an explicit or newly supported push. Require separate native evidence for revoked integration and recursive publication. Do not infer parent success from a completed child.
+Check `--require-includes-exits` on all 56 paired commands per format (72 with discovery), including the initial refusals before an explicit or newly supported push. Require separate native evidence for discovery, revoked integration and recursive publication. Do not infer parent success from a completed child.
+
+Use `--require-atomic-push` for 24 paired fatal exits per format. Check recursive previews, live atomic refusals and tracking edits after publication separately. Measure both helper selection steps before extending either schedule.
 
 Check `--require-lease-exits` against both assigned comparisons in each format. The 18 later destination cases must include eight paired rejections. All 14 source cases must succeed. Keep the candidate-only preflight checks separate.
 

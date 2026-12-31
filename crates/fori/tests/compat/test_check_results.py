@@ -406,6 +406,32 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'require a comparison job'):
             checks.audit(self.directory, HEAD, ARM, require_includes=True)
 
+    def test_atomic_push_requires_fatal_exits_in_both_assigned_archives(self):
+        names = [name for name in run.cases if name.startswith(('push.atomic-demand-', 'push.atomic-skip-'))]
+        self.assertEqual(len(names), 24)
+        rows = [self.row | dict(scenario=name, steps=1, atomic_push_exits=[128, 128],
+                                timing=dict(workers=1, start_ns=i, elapsed_ns=1))
+                for i, name in enumerate(names, 1)]
+        for i, row in enumerate(rows):
+            for pair in ([0, 0], [1, 1], [128, 1], [1, 128], [128], [128.0, 128]):
+                with self.subTest(row=i, pair=pair), self.assertRaisesRegex(ValueError, row['scenario']):
+                    checks.atomic_push(rows[:i] + [row | dict(atomic_push_exits=pair)] + rows[i+1:])
+            with self.assertRaisesRegex(ValueError, row['scenario']):
+                checks.atomic_push(rows[:i] + rows[i+1:])
+        with patch.dict(checks.results.cases, {name: None for name in names}):
+            self.save_pair(rows, rows)
+            self.audit(require_atomic=True, against_self=True)
+            self.assertEqual(self.output.getvalue().count('Atomic push:'), 2)
+            old = deepcopy(rows)
+            del old[-1]['atomic_push_exits']
+            for native, control in ((old, rows), (rows, old)):
+                self.save_pair(native, control)
+                self.audit(against_self=True)
+                with self.assertRaisesRegex(ValueError, 'expected paired exit'):
+                    self.audit(require_atomic=True, against_self=True)
+        with self.assertRaisesRegex(ValueError, 'atomic push exits require a comparison job'):
+            checks.audit(self.directory, HEAD, ARM, require_atomic=True)
+
     def test_later_lease_exits_are_checked_in_each_assigned_comparison(self):
         names = [name for name in run.cases if name.startswith(('push.lease-series-', 'push.lease-source-'))]
         self.assertEqual(len(names), 32)
@@ -508,7 +534,7 @@ class SavedCheck(unittest.TestCase):
         for name in ('push.child-sign-only', 'push.child-cap-sign-veto', 'push.child-track-move',
                      'push.flush-ssh', 'send-pack.flush-exit', 'push.group-includes-mixed', 'push.group-sign-only',
                      'push.group-unrelated', 'push.lease-source-tag', 'push.lease-series-revoke', 'push.lease-other',
-                     'push.includes-missing'):
+                     'push.includes-missing', 'push.atomic-demand-live', 'push.atomic-skip-required', 'push.atomic-new'):
             repos = [Mock(git='git'), Mock(git='git')]
             for repo, status in zip(repos, (1, 128)):
                 repo.call.return_value = (status, b'', b'')
@@ -518,6 +544,8 @@ class SavedCheck(unittest.TestCase):
                 result, _ = run.run_steps(self.directory.parent, repos, 'fori', lambda r: [(('push',), b'')], row)
             self.assertEqual(result, 'different')
             self.assertEqual(row.get('includes_exits'), [[1, 128]] if name == 'push.includes-missing' else None)
+            atomic = name in ('push.atomic-demand-live', 'push.atomic-skip-required')
+            self.assertEqual(row.get('atomic_push_exits'), [1, 128] if atomic else None)
             child = name in ('push.child-sign-only', 'push.child-cap-sign-veto')
             self.assertEqual(row.get('child_push_exits'), [1, 128] if child else None)
             self.assertEqual(row.get('flush_exits'), [1, 128] if '.flush-' in name else None)

@@ -297,7 +297,8 @@ class RestoredChecks(unittest.TestCase):
                 self.assertEqual(log.read_text().splitlines(), ['oracle'] if client == 'oracle' else ['oracle', 'candidate'])
 
     def test_helper_selection_failure_does_not_hide_later_clients_or_suites(self):
-        script = self.command(self.overlap, 'Check helper options, reference bytes and branch selection')
+        first = self.command(self.overlap, 'Check helper options, reference bytes and branch selection')
+        second = self.command(self.overlap, 'Check helper HEAD selection and export options')
         stub = 'python3() { echo "$1 $2 <$3>" >&2; [[ $2:$3 != "$FAIL" ]]; }\n'
         suites = ('helper_options', 'helper_ref_bytes', 'export_branches', 'import_selected',
                   'import_default', 'import_branches', 'import_duplex', 'import_tags', 'import_private',
@@ -306,18 +307,21 @@ class RestoredChecks(unittest.TestCase):
                   'import_exact', 'import_exact_set', 'import_exact_default', 'import_mixed', 'import_exact_guess',
                   'export_shared', 'helper_push_options', 'export_options')
         for failed, client in [('helper_options', 'oracle'), ('helper_options', 'candidate'),
-                               ('import_revision', 'oracle'), ('import_unresolved_head', 'candidate'),
+                               ('import_revision', 'oracle'), ('import_local_revision', 'oracle'),
+                               ('import_unresolved_head', 'candidate'),
                                ('import_guess', 'oracle'), ('import_exact_set', 'candidate'),
                                ('import_exact_default', 'candidate'), ('import_mixed', 'oracle'),
                                ('import_exact_guess', 'oracle'), ('import_exact_guess', 'candidate'),
                                ('export_options', 'candidate'), ('', None)]:
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 prefix = 'cd "$WORK"\n' + stub
-                self.assertEqual(self.shell(prefix + script, WORK=tmp, RUNNER_OS='macOS').returncode, 0)
-                self.assertFalse(list(Path(tmp).iterdir()))
                 failure = f'crates/fori/net/tls/{failed}.py:{client}'
-                result = self.shell(prefix + script, WORK=tmp, RUNNER_OS='Linux', FAIL=failure)
-                self.assertEqual(result.returncode, int(client is not None), result.stderr)
+                for script in (first, second):
+                    self.assertEqual(self.shell(prefix + script, WORK=tmp, RUNNER_OS='macOS').returncode, 0)
+                self.assertFalse(list(Path(tmp).iterdir()))
+                for script, group in ((first, suites[:14]), (second, suites[14:])):
+                    result = self.shell(prefix + script, WORK=tmp, RUNNER_OS='Linux', FAIL=failure)
+                    self.assertEqual(result.returncode, int(failed in group), result.stderr)
                 for suite in suites:
                     log = Path(tmp) / (suite.replace('_', '-') + '.txt')
                     self.assertEqual(log.read_text().splitlines(),
@@ -345,7 +349,7 @@ tee() {
                 self.assertEqual((Path(tmp)/'receive-close.txt').read_text().splitlines(), expected[2:])
 
     def test_helper_log_write_failure_keeps_later_evidence_but_fails_the_step(self):
-        script = self.command(self.overlap, 'Check helper options, reference bytes and branch selection')
+        script = self.command(self.overlap, 'Check helper HEAD selection and export options')
         stub = '''python3() { echo "$3"; }
 tee() {
   if [[ $2 == import-mixed.txt ]]; then

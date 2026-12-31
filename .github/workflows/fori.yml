@@ -430,6 +430,8 @@ jobs:
             push-groups.txt
             push-leases.txt
             push-includes.txt
+            push-dry.txt
+            push-exit.txt
             helper-archive.txt
             damaged.txt
             damaged.jsonl
@@ -558,8 +560,23 @@ jobs:
             result=0
             for suite in helper_options helper_ref_bytes export_branches import_selected import_default \
                          import_branches import_duplex import_tags import_private import_namespaces import_tag_checkout \
-                         import_bare import_unknown import_revision import_local_revision import_direct_head \
-                         import_unresolved_head import_guess import_exact import_exact_set import_exact_default \
+                         import_bare import_unknown import_revision; do
+              log=${suite//_/-}.txt
+              for client in "$FORI_GIT" "$FORI"; do
+                python3 -Bu "crates/fori/net/tls/$suite.py" "$client" 2>&1 | tee -a "$log" || result=1
+              done
+            done
+            exit "$result"
+          fi
+      - name: Check helper HEAD selection and export options
+        if: *checkpoints
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            result=0
+            for suite in import_local_revision import_direct_head import_unresolved_head import_guess \
+                         import_exact import_exact_set import_exact_default \
                          import_mixed import_exact_guess export_shared helper_push_options export_options; do
               log=${suite//_/-}.txt
               for client in "$FORI_GIT" "$FORI"; do
@@ -631,6 +648,36 @@ jobs:
             for kind in sha1-files sha256-reftable; do
               python3 -Bu crates/fori/tests/compat/push_includes.py --upstream "$FORI_GIT" --fori "$FORI" \
                 --kind "$kind" 2>&1 | tee -a push-includes.txt || result=1
+              python3 -Bu crates/fori/tests/compat/push_includes.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" --discovery 2>&1 | tee -a push-includes.txt || result=1
+            done
+            exit "$result"
+          fi
+      - name: Check recursive push previews and atomic publication boundaries
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            result=0
+            for kind in sha1-files sha256-reftable; do
+              python3 -Bu crates/fori/tests/compat/push_dry.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" 2>&1 | tee -a push-dry.txt || result=1
+              python3 -Bu crates/fori/tests/compat/push_dry.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" --atomic-boundary 2>&1 | tee -a push-dry.txt || result=1
+            done
+            exit "$result"
+          fi
+      - name: Check tracking edits and receiver reports after publication
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            result=0
+            for kind in sha1-files sha256-reftable; do
+              python3 -Bu crates/fori/tests/compat/push_exit.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" 2>&1 | tee -a push-exit.txt || result=1
             done
             exit "$result"
           fi
