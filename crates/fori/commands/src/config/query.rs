@@ -1,16 +1,38 @@
 mod render;
 mod url;
-use super::{Args, File, Matcher, canonical, convert};
+use super::{Args, File, Matcher, args::ColorQuery, canonical, convert};
 use crate::{ExitStatus, output_error};
 use fori_core::{Error, Result};
 use fori_repo::{Config, Scope, Source};
 use render::Row;
 use std::{
     fs,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, IsTerminal, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
 };
+
+fn color_enabled(config: &Config, key: &[u8], tty: Option<bool>) -> Result<bool> {
+    // Validate all three slots in declaration order, even when a stronger one already won.
+    let (mut exact, mut diff, mut ui) = (None, None, None);
+    for (_, name, value) in config.entries() {
+        let slot = match name {
+            _ if name == key => &mut exact,
+            b"diff.color" => &mut diff,
+            b"color.ui" => &mut ui,
+            _ => continue,
+        };
+        *slot = Some(crate::colour::forced(value).map_err(|_| super::bad_boolean(name, value.unwrap_or_default()))?);
+    }
+    if key == b"color.diff" {
+        exact = exact.or(diff);
+    }
+    if let Some(enabled) = exact.or(ui).flatten() {
+        return Ok(enabled);
+    }
+    let terminal = tty.unwrap_or_else(|| std::io::stdout().is_terminal());
+    Ok((terminal || fori_repo::env_bool("GIT_PAGER_IN_USE", false)?) && crate::colour::color_terminal())
+}
 
 pub(super) fn run(
     ctx: &mut super::Command<'_>,
@@ -47,9 +69,16 @@ pub(super) fn run(
         let mut output = Output { args, out: ctx.out, cwd, explicit, list: false };
         return url::get(&mut output, config, key, url);
     }
-    if args.color_raw {
-        let output = Output { args, out: ctx.out, cwd, explicit, list: false };
-        return output.raw_color(config, key.unwrap_or_default());
+    if let (Some(query), Some(key)) = (args.color_query, key) {
+        let ColorQuery::Enabled(tty) = query else {
+            return Output { args, out: ctx.out, cwd, explicit, list: false }.raw_color(config, key);
+        };
+        let enabled = color_enabled(config, key, tty)?;
+        if tty.is_some() {
+            writeln!(ctx.out, "{enabled}").map_err(output_error)?;
+            return Ok(ExitStatus::Success);
+        }
+        return Ok(if enabled { ExitStatus::Success } else { ExitStatus::Failure });
     }
     // The parser already indexed the last value for every normalized key.
     // Keep the full scan for typed values (earlier matches can fail), filters,
@@ -230,7 +259,7 @@ impl Output<'_, '_> {
             }
             self.put(separator)?;
         }
-        let named = self.list || args.names || args.only_names;
+        let named = self.list || args.names;
         if named {
             self.put(name)?;
         }

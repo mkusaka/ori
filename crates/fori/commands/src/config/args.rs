@@ -49,6 +49,12 @@ pub(super) enum Location<'a> {
     Worktree,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ColorQuery {
+    Value,
+    Enabled(Option<bool>),
+}
+
 #[derive(Default)]
 pub(super) struct Args<'a> {
     pub location: Location<'a>,
@@ -70,7 +76,7 @@ pub(super) struct Args<'a> {
     pub kind: Option<Kind>,
     pub default: Option<&'a [u8]>,
     pub color: bool,
-    pub color_raw: bool,
+    pub color_query: Option<ColorQuery>,
 }
 
 impl<'a> Args<'a> {
@@ -181,14 +187,10 @@ impl<'a> Args<'a> {
                     opts.kind = None;
                     opts.color = false;
                 }
-                b"--get-colorbool" if action.is_none() && opts.fixed => {
-                    eprintln!("error: --fixed-value only applies with 'value-pattern'");
-                    return Ok(None);
-                }
-                b"--get-color" if action.is_none() => {
+                b"--get-color" | b"--get-colorbool" if action.is_none() || opts.color_query.is_some() => {
                     action = Some(Get);
-                    opts.color = true;
-                    opts.color_raw = true;
+                    opts.color_query =
+                        Some(if key == b"--get-color" { ColorQuery::Value } else { ColorQuery::Enabled(None) });
                 }
                 b"--show-origin" => opts.origin = true,
                 b"--show-scope" => opts.scope = true,
@@ -246,11 +248,9 @@ impl<'a> Args<'a> {
         let implicit_set = action.is_none()
             && matches!(opts.operands.as_slice(), [key] if key.contains(&b'=') && super::canonical(key).is_err());
         let action = action.unwrap_or(if opts.operands.len() == 1 && !implicit_set { Get } else { Set });
-        if opts.color_raw && opts.operands.len() == 2 {
-            opts.default = opts.operands.pop();
-        }
-        if modern && opts.color && opts.operands.first().is_some_and(|k| k.is_empty()) && opts.default.is_some() {
-            opts.color_raw = true;
+        if opts.color_query.is_some() && selected.is_some() {
+            eprintln!("error: --get-color and variable type are incoherent");
+            return Ok(None);
         }
         if opts.includes.is_some() && modern && !matches!(action, Get | List) {
             return Ok(None);
@@ -267,29 +267,53 @@ impl<'a> Args<'a> {
                 )));
             }
         }
-        if urlmatch {
-            if opts.only_names {
-                eprintln!("error: --name-only is only applicable to --list or --get-regexp");
-                return Ok(None);
-            }
+        if !modern && opts.only_names && action != List && !opts.regexp {
+            eprintln!("error: --name-only is only applicable to --list or --get-regexp");
+            return Ok(None);
+        }
+        if urlmatch || opts.color_query.is_some() {
             if opts.origin {
                 eprintln!("error: --show-origin is only applicable to --get, --get-all, --get-regexp, and --list");
                 return Ok(None);
             }
-            if opts.operands.len() != 2 {
-                return Ok(None);
+            if urlmatch {
+                if opts.operands.len() != 2 {
+                    return Ok(None);
+                }
+                opts.url = opts.operands.pop();
             }
-            opts.url = opts.operands.pop();
         }
         if modern && opts.url.is_some() && opts.fixed && opts.pattern.is_none() {
             return Err(Error::invalid("--fixed-value only applies with 'value-pattern'"));
         }
-        if opts.default.is_some() && (action != Get || opts.all || opts.url.is_some()) {
+        if opts.default.is_some() && (action != Get || opts.all || opts.url.is_some() || opts.color_query.is_some()) {
             if modern {
                 return Err(Error::invalid("--default= cannot be used with --all or --url="));
             }
             eprintln!("error: --default is only applicable to --get");
             return Ok(None);
+        }
+        if (opts.color_query.is_some() || urlmatch) && opts.fixed {
+            eprintln!("error: --fixed-value only applies with 'value-pattern'");
+            return Ok(None);
+        }
+        if let Some(query) = opts.color_query {
+            if !(1..=2).contains(&opts.operands.len()) {
+                eprintln!("error: wrong number of arguments, should be from 1 to 2");
+                return Ok(None);
+            }
+            if opts.operands.len() == 2 {
+                let extra = opts.operands.pop();
+                match query {
+                    ColorQuery::Value => opts.default = extra,
+                    ColorQuery::Enabled(_) => {
+                        opts.color_query = Some(ColorQuery::Enabled(Some(super::boolean(b"command line", extra)?)));
+                    }
+                }
+            }
+        } else if modern && opts.color && opts.operands.first().is_some_and(|k| k.is_empty()) && opts.default.is_some()
+        {
+            opts.color_query = Some(ColorQuery::Value);
         }
         if opts.url.is_some() {
             if action != Get {
@@ -297,10 +321,6 @@ impl<'a> Args<'a> {
             }
             if modern && (opts.regexp || opts.all || opts.pattern.is_some()) {
                 return Err(Error::invalid("--url= cannot be used with --all, --regexp or --value"));
-            }
-            if opts.fixed {
-                eprintln!("error: --fixed-value only applies with 'value-pattern'");
-                return Ok(None);
             }
             if opts.pattern.is_some() {
                 return Ok(None);

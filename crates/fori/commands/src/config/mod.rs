@@ -31,6 +31,16 @@ impl<'a> Command<'a> {
     }
 }
 
+// The dispatcher needs this before it wraps stdout. Never infer actions from operand text.
+pub(crate) fn auto_pager(args: &[OsString]) -> Result<Option<bool>> {
+    Ok(Args::parse(args)?.map(|(action, opts)| match action {
+        Action::List => true,
+        Action::Get if opts.modern => !opts.color,
+        Action::Get => opts.all || opts.url.is_some(),
+        _ => false,
+    }))
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some((action, mut args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
     if matches!(args.location, Location::Worktree) {
@@ -71,6 +81,26 @@ pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> 
         action,
         args,
     )
+}
+
+#[test]
+fn pager_follows_the_action_not_its_operands() -> Result<()> {
+    for (words, page) in [
+        ("--get-colorbool -- --list yes", false),
+        ("--file --list --get-color demo.slot red", false),
+        ("--get demo.slot", false),
+        ("--get-all demo.slot", true),
+        ("--get-regexp demo", true),
+        ("--get-urlmatch demo https://example.org", true),
+        ("get --type=color demo.slot", false),
+        ("get --type=color --no-type demo.slot", true),
+        ("list --type=color", true),
+        ("set demo.slot --list", false),
+    ] {
+        let args: Vec<_> = words.split_ascii_whitespace().map(OsString::from).collect();
+        assert_eq!(auto_pager(&args)?, Some(page), "{words}");
+    }
+    Ok(())
 }
 
 fn input_config(
@@ -166,7 +196,7 @@ fn execute(ctx: &mut Command<'_>, action: Action, args: Args<'_>) -> Result<Exit
     };
     if matches!(action, Action::Get | Action::Set | Action::Unset)
         && !args.regexp
-        && !args.color_raw
+        && args.color_query.is_none()
         && args.url.is_none()
         && let Some(key) = args.operands.first()
         && validate_key(key).is_err()
@@ -473,6 +503,18 @@ pub(super) fn path_value<'a>(cwd: &std::path::Path, raw: &'a [u8]) -> Result<Opt
     Ok(Some(path))
 }
 
+fn boolean(key: &[u8], input: Option<&[u8]>) -> Result<bool> {
+    fori_repo::config_boolean(input).map_err(|_| bad_boolean(key, input.unwrap_or_default()))
+}
+
+fn bad_boolean(key: &[u8], value: &[u8]) -> Error {
+    Error::invalid(format!(
+        "bad boolean config value '{}' for '{}'",
+        String::from_utf8_lossy(value),
+        String::from_utf8_lossy(key)
+    ))
+}
+
 fn convert<'a>(
     kind: Option<args::Kind>,
     input: Option<&'a [u8]>,
@@ -493,13 +535,7 @@ fn convert<'a>(
         return Ok(Cow::Borrowed(b"true"));
     }
     if kind == Some(Kind::Bool) || kind != Some(Kind::Int) && boolean_word(value) {
-        let boolean = fori_repo::config_boolean(input).map_err(|_| {
-            Error::invalid(format!(
-                "bad boolean config value '{}' for '{}'",
-                String::from_utf8_lossy(value),
-                String::from_utf8_lossy(key)
-            ))
-        })?;
+        let boolean = boolean(key, input)?;
         return Ok(Cow::Borrowed(if boolean { b"true" } else { b"false" }));
     }
     if kind == Some(Kind::BoolOrStr) {

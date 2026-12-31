@@ -23,6 +23,21 @@ impl Context<'_> {
         Palette::base(config, self.paging, if use_ui { config.raw("color.ui") } else { None }, false)
     }
 }
+// A true boolean requests automatic color, not unconditional color.
+pub(crate) fn forced(value: Option<&[u8]>) -> Result<Option<bool>> {
+    match value {
+        Some(v) if v.eq_ignore_ascii_case(b"always") => Ok(Some(true)),
+        Some(v) if v.eq_ignore_ascii_case(b"never") => Ok(Some(false)),
+        Some(v) if v.eq_ignore_ascii_case(b"auto") => Ok(None),
+        _ if fori_repo::config_boolean(value)? => Ok(None),
+        _ => Ok(Some(false)),
+    }
+}
+
+pub(crate) fn color_terminal() -> bool {
+    env::var_os("TERM").is_some_and(|term| term != "dumb")
+}
+
 impl Palette {
     fn base(config: &fori_repo::Config, paging: bool, setting: Option<Option<&[u8]>>, stderr: bool) -> Result<Self> {
         let pager = !stderr
@@ -32,15 +47,8 @@ impl Palette {
         let terminal =
             if stderr { std::io::stderr().is_terminal() } else { !paging && std::io::stdout().is_terminal() };
         let interactive = terminal || pager;
-        let automatic = (terminal || pager && config.boolean("color.pager", true)?)
-            && env::var_os("TERM").is_some_and(|term| term != "dumb");
-        let enabled = match setting {
-            None => automatic,
-            Some(Some(v)) if v.eq_ignore_ascii_case(b"always") => true,
-            Some(Some(v)) if v.eq_ignore_ascii_case(b"never") => false,
-            Some(Some(v)) if v.eq_ignore_ascii_case(b"auto") => automatic,
-            Some(v) => fori_repo::config_boolean(v)? && automatic,
-        };
+        let automatic = (terminal || pager && config.boolean("color.pager", true)?) && color_terminal();
+        let enabled = forced(setting.flatten())?.unwrap_or(automatic);
         Ok(Palette { enabled, automatic, interactive, slots: None })
     }
 

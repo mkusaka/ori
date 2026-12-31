@@ -4,7 +4,7 @@ use fori_repo::{DiscoverOptions, Repository};
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io::Write,
+    io::{IsTerminal, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
 };
@@ -622,6 +622,12 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     let init = matches!(name, b"init" | b"init-db");
     if bare && !init && !bare_transfer {
         return Err(Error::unsupported("global bare repository override"));
+    }
+    if name == b"config" && pagination.is_none() && std::io::stdout().is_terminal() {
+        let Some(auto) = crate::config::auto_pager(args.as_slice())? else { return Ok(ExitStatus::Usage) };
+        if !auto {
+            pagination = Some(false);
+        }
     }
     let select_pager = |config: &fori_repo::Config, args: &[OsString], base: &Path| {
         let mut pager = crate::pager::select(config, name, args, pagination, base)?;

@@ -28,7 +28,8 @@ fn default_on(name: &[u8], args: &[OsString]) -> bool {
         }
         b"tag" => args.is_empty() || has("-l") || has("--list"),
         b"diff" | b"grep" => !has("--quiet") && !has("--exit-code"),
-        b"config" => has("--list") || has("-l") || args.first().is_some_and(|a| a == "list"),
+        // The dispatcher already excluded non-paged config actions using the config parser.
+        b"config" => true,
         _ => false,
     }
 }
@@ -53,7 +54,7 @@ pub(super) fn select(
     }
     let mut selected = None;
     // git.c checks pager.<cmd> only during setup. Delayed builtins
-    // request it themselves only when displaying a list.
+    // request it themselves only for selected actions.
     if forced.is_none()
         && (matches!(
             name,
@@ -66,7 +67,7 @@ pub(super) fn select(
                 | b"stripspace"
                 | b"verify-pack"
                 | b"version"
-        ) || matches!(name, b"branch" | b"tag" | b"config") && !default_on(name, args))
+        ) || matches!(name, b"branch" | b"tag") && !default_on(name, args))
     {
         return Ok(None);
     }
