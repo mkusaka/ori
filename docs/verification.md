@@ -4013,6 +4013,32 @@ whole-layer sizing, self-parent rejection, paged reads, native byte
 conversion or the enclosing writer. Controls charge two-parent rows,
 use an eight-byte stride and omit the high bit.
 
+### F193–F195 — whole-layer EDGE sizing and ownership (F148 root)
+
+`graph_ordinals::layer` composes F192 over the supplied discovery rows.
+Each row is a vector of global parent positions. The output order must be
+an in-bounds permutation of all rows; no order of parent counts is assumed.
+
+* F193: `size` applies production `parents::extend` in discovery order.
+  `erase` and `reorder` prove the same total in output order by removing
+  one row index at a time, preserving repeated widths. EDGE sizing succeeds
+  exactly when the word count is below 2^31 and four times that count fits
+  in `usize`. This is not a bound on the rest of the file.
+* F194: `rank` counts the words before a sorted row. `owner` proves each
+  word belongs to exactly one row with at least three parents. Direct rows
+  may share a cursor but cannot own a word.
+* F195: `assemble` computes cursors forward and joins the byte witnesses
+  on return. F192 now reads each list with the actual following lists as
+  its suffix. Every word represents the corresponding non-first parent
+  of its owner and only the last has its high bit set. The complete vector
+  passes production `parents::complete` at the discovery total.
+
+The recursive assembly and copying are verification-only. The same F189
+position bounds apply. This does not verify native sorting, plan creation,
+whole-file allocation, native byte conversions or the enclosing writer.
+Controls count a direct first parent as extra, double the completion stride
+and repeat the first suffix word instead of preserving following lists.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -2208,6 +2208,9 @@ PROOFS = [
         ("extend", GRAPH_PARENTS, "if count > 2 { total.checked_add(count - 1)", "if count >= 2 { total.checked_add(count - 1)", "postcondition not satisfied"),
         ("pointer", GRAPH_PARENTS, "total.checked_sub(remaining / 4)?", "total.checked_sub(remaining / 8)?", "postcondition not satisfied"),
         ("tagged", GRAPH_PARENTS, "    pos | HIGH\n", "    pos\n", "postcondition not satisfied"),
+        ("extend", GRAPH_PARENTS, "total.checked_add(count - 1)", "total.checked_add(count)", "postcondition not satisfied"),
+        ("complete", GRAPH_PARENTS, "cursor.checked_mul(4) == Some(bytes)", "cursor.checked_mul(8) == Some(bytes)", "postcondition not satisfied"),
+        ("append", "compat/verify/graph_ordinals.rs", "words.push(suffix[i]);", "words.push(suffix[0]);", "assertion failed"),
     ]),
     ("F157", "verus", "compat/verify/fori_graph_search.rs", set(), [
         ("bucket", GRAPH_SEARCH, "read(i - 1)? as usize", "read(i)? as usize", "postcondition not satisfied"),

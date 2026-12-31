@@ -108,6 +108,34 @@ fn edge_pointers_count_words_and_only_the_last_parent_is_tagged() -> Test {
 }
 
 #[test]
+fn edge_ownership_survives_discovery_rotation_and_adjacent_equal_widths() -> Test {
+    let mut graph = plan::<Sha1>();
+    // Ranks 63 and 64 each contribute two words. Rank 128 contributes
+    // sixteen more after a run of direct parents.
+    let first = graph.edges.len();
+    graph.edges.extend([128 - 62, 128 - 60, 128 - 59]);
+    graph.rows[128 - 63].parents = first..graph.edges.len();
+    let original = graph.encode(false, None)?;
+    let count = graph.rows.len();
+    graph.rows.rotate_left(65);
+    for slot in &mut graph.edges {
+        *slot = ((*slot as usize + count - 65) % count) as u32;
+    }
+    graph.order.clear();
+    graph.sort_positions()?;
+    let rotated = graph.encode(false, None)?;
+    assert_eq!(original.bytes, rotated.bytes);
+    let parsed = Graph::<Sha1>::parse(rotated.bytes).ok_or("graph")?;
+    let layer = parsed.layers.first().ok_or("layer")?;
+    assert_eq!(layer.chunks.extra.len(), 20 * 4);
+    for (rank, parents) in [(63, vec![62, 60, 59]), (64, vec![63, 62, 61]), (128, (111..=127).rev().collect())] {
+        let entry = parsed.find(id(rank + 1))?.ok_or("commit")?;
+        assert_eq!(entry.parents().collect::<Vec<_>>(), parents);
+    }
+    Ok(())
+}
+
+#[test]
 fn equal_dates_own_distinct_overflow_words_in_output_order() -> Test {
     let mut plan = plan::<Sha256>();
     let stamp = (1u64 << 34) + 17;
