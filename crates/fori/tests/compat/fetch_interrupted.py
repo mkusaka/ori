@@ -1548,6 +1548,83 @@ exec git-upload-pack ../source
         print(algo, 'staged successor' if successor else 'staged mixed tags', mode, 'PASS', flush=True)
 
 
+def staged_pair_retry(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.git('clone -q --no-local . ../source')
+    r.git('-C ../source checkout -qb side')
+    r.git('-C ../source commit --allow-empty -qm side')
+    side = r.git('-C ../source rev-parse HEAD')
+    r.git('-C ../source checkout -q main')
+    r.git('-C ../source commit --allow-empty -qm tip')
+    tip = r.git('-C ../source rev-parse HEAD')
+    r.git('-C ../source checkout -qb next')
+    r.git('-C ../source commit --allow-empty -qm next')
+    new = r.git('-C ../source rev-parse HEAD')
+    r.git('-C ../source checkout -q main')
+    r.git('remote add -t side first ../source/.')
+    r.git('remote add -t main second ../source')
+    r.git('remote add -t main -t side covered ../source')
+    r.git('remote add -t main -t side -t next mixed ../source')
+    r.git('remote add -t main last last:src')
+    (r.dot/'modules').mkdir()
+    receipt = r.dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    refs = r.git('for-each-ref')
+    config = (r.dot/'config').read_bytes()
+    ssh = base/'ssh'
+    ssh.write_text('''#!/bin/sh
+set -eu
+test "$1" = last
+cp ../packets ../planned
+for id in $STAGED_IDS; do
+    if git --no-lazy-fetch cat-file -e "$id" 2>/dev/null; then exit 2; fi
+done
+test -z "$(git for-each-ref refs/remotes)"
+test "$(cat .git/FETCH_HEAD)" = previous
+touch ../private
+if test -f ../stop; then exit 1; fi
+exec git-upload-pack ../source
+''')
+    ssh.chmod(0o755)
+    packets = base/'packets'
+    r.env.update(GIT_SSH=str(ssh.resolve()), GIT_SSH_VARIANT='simple', STAGED_IDS=b' '.join([side, tip, new]).decode(),
+                 GIT_TRACE_PACKET=str(packets.resolve()))
+    stop = base/'stop'
+    stop.touch()
+    for mode in ('mixed', 'covered', 'retry'):
+        if mode == 'retry':
+            stop.unlink()
+        packets.write_bytes(b'')
+        peer = 'mixed' if mode == 'mixed' else 'covered'
+        result = r.run('-c protocol.version=2 fetch -q --jobs=1 --multiple first second '+peer+' last', exe=cli)
+        assert (base/'private').exists(), result
+        (base/'private').unlink()
+        planned = (base/'planned').read_bytes()
+        wants = [line.split(b'upload-pack< want ')[1].split()[0] for line in planned.splitlines() if b'upload-pack< want ' in line]
+        # The older side pack is local-only. A partial request must not
+        # offer side, even when the new peer advertises that exact ID.
+        assert b'upload-pack< have '+side not in planned, mode
+        if mode == 'mixed':
+            assert wants == [side, tip, new, side] and b'upload-pack< have '+tip in planned, wants
+        else:
+            assert wants == [side, tip], wants
+        assert (r.dot/'config').read_bytes() == config
+        assert not list(r.dot.rglob('*.lock')) and not list(r.dot.rglob('*.keep'))
+        if mode == 'retry':
+            assert not result.returncode, result
+            assert r.git('rev-parse first/side') == r.git('rev-parse covered/side') == side
+            assert r.git('rev-parse second/main') == r.git('rev-parse covered/main') == r.git('rev-parse last/main') == tip
+            assert [line.split(b'\t')[0] for line in receipt.read_bytes().splitlines()] == [side, tip, tip, side, tip]
+        else:
+            assert result.returncode and r.git('for-each-ref') == refs, result
+            assert receipt.read_bytes() == b'previous\n' and not list(r.packs.iterdir())
+            for oid in (side, tip, new):
+                assert r.run('--no-lazy-fetch cat-file -e '+oid.decode()).returncode
+        r.git('--no-lazy-fetch fsck --full --strict')
+        print(algo, 'staged pair', mode, 'PASS', flush=True)
+
+
 def staged_alias_promises(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -1946,6 +2023,7 @@ def check(base, cli):
         staged_alias_retry(base/('interior-cut'+str(table)), cli, trace, table, interior=True, peer_cut=True)
         staged_alias_boundary(base/('alias-boundary'+str(table)), cli, trace, table)
         staged_alias_promises(base/('alias-promises'+str(table)), cli, trace, table)
+        staged_pair_retry(base/('pair'+str(table)), cli, trace, table)
         staged_mixed_tags(base/('mixed-tags'+str(table)), cli, trace, table)
         staged_mixed_tags(base/('successor'+str(table)), cli, trace, table, successor=True)
         family_preflight(base/('family'+str(table)), cli, trace, table)

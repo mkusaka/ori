@@ -71,8 +71,8 @@ pub(crate) struct Pending<H: HashKind> {
     children: Vec<Child<H>>,
 }
 
-// Tag names accumulate even when no download was needed. Only one
-// independent pack store is available for object reuse.
+// Tag names accumulate even when no download was needed. Keep at most
+// two stores for local reads, never a chain of dependent alternates.
 #[derive(Default)]
 pub(super) struct Serial<H: HashKind> {
     tags: HashSet<Vec<u8>>,
@@ -81,6 +81,7 @@ pub(super) struct Serial<H: HashKind> {
 
 struct Producer<H: HashKind> {
     scratch: Arc<Claimed>,
+    companion: Option<Arc<Claimed>>,
     cut: Vec<Id<H>>,
     offers: Option<(Vec<u8>, HashSet<Id<H>>)>,
 }
@@ -140,12 +141,19 @@ impl<H: HashKind> Serial<H> {
                 }
             }
         }
-        if !plan.reused
-            && !plan.packs.is_empty()
-            && can_share(&plan.opts)
-            && plan.shallow.as_ref().is_none_or(|b| !b.changed())
-        {
+        if !plan.packs.is_empty() && can_share(&plan.opts) && plan.shallow.as_ref().is_none_or(|b| !b.changed()) {
             let cut = plan.shallow.as_ref().map(|b| b.original.clone()).unwrap_or_default();
+            // A mixed download used only the primary. Retain that dependency
+            // and replace the previous companion, never promote the consumer.
+            if plan.reused {
+                if let Some(prior) = &mut self.producer
+                    && prior.cut == cut
+                {
+                    prior.companion = Some(plan.scratch.clone());
+                }
+                return;
+            }
+            let companion = self.producer.take().filter(|prior| prior.cut == cut).map(|prior| prior.scratch);
             // updates::decide verified that branch sources name commits.
             let offers = plan.can_offer.then(|| {
                 let tracked = plan.rows.iter().filter(|row| {
@@ -154,7 +162,7 @@ impl<H: HashKind> Serial<H> {
                 });
                 (plan.url.clone(), tracked.map(|row| row.new).collect())
             });
-            self.producer = Some(Producer { scratch: plan.scratch.clone(), cut, offers });
+            self.producer = Some(Producer { scratch: plan.scratch.clone(), companion, cut, offers });
         }
     }
 }
@@ -243,7 +251,7 @@ pub(super) fn prepare<H: HashKind>(
     let refs = effects::refs::store::<H>(ctx)?;
     let scratch = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
     scratch.packs()?;
-    let mut store = staged_store::<H>(ctx, &scratch, None)?;
+    let mut store = staged_store::<H>(ctx, &scratch, &[])?;
     let mut haves = receive::Haves::resolve(ctx, &store, &opts.restrict, &opts.include)?;
     // A wider v2 listing would seed unrelated common tips. Keep the
     // complete listing where pruning needs to check remote membership.
@@ -279,10 +287,12 @@ pub(super) fn prepare<H: HashKind>(
     let candidate = serial
         .and_then(|s| s.producer.as_ref())
         .filter(|prior| share && prior.cut == cut)
-        .map(|prior| staged_store(ctx, &scratch, Some(&prior.scratch)).map(|store| (prior, store)))
+        .map(|prior| {
+            let sources = [Some(&*prior.scratch), prior.companion.as_deref()];
+            staged_store(ctx, &scratch, &sources).map(|store| (prior, store))
+        })
         .transpose()?;
-    // Select tags against the prior pack even if a new annotated tag
-    // requires an independent transfer.
+    // Select tags against both stores even if the transfer needs a new pack.
     let view = candidate.as_ref().map_or(&store, |(_, store)| store);
     let plan = opts.plan(&list, remote, &specs, &configured, view, &mut session)?;
     // find_non_local_tags skips names, not target IDs. Explicit mappings
@@ -337,7 +347,7 @@ pub(super) fn prepare<H: HashKind>(
     // the covered map and all negotiation roots together.
     let mut local = false;
     let mut mixed = None;
-    if let Some((prior, candidate)) = candidate
+    if let Some((prior, mut candidate)) = candidate
         && !rows.is_empty()
         && !rows.iter().any(|row| row.virtual_tree(empty))
     {
@@ -350,9 +360,6 @@ pub(super) fn prepare<H: HashKind>(
             && negotiate
             && let Some((url, branches)) = &prior.offers
             && *url == remote.url
-            && rows.iter().zip(&present).all(|(row, found)| {
-                *found || row.source.starts_with(b"refs/heads/") || row.source.starts_with(b"refs/tags/")
-            })
         {
             // Intersect in advertisement order, never in hash order. A
             // matching HEAD does not authorize offering sibling branches.
@@ -361,12 +368,23 @@ pub(super) fn prepare<H: HashKind>(
                 list.advertised().filter_map(|(_, id)| (branches.contains(&id) && seen.insert(id)).then_some(id)),
             );
         }
-        if !seeds.is_empty() {
+        // The companion may be from another peer. Recompute coverage
+        // without it before any wire negotiation or backfill.
+        if !seeds.is_empty() && prior.companion.is_some() {
+            candidate = staged_store(ctx, &scratch, &[Some(&prior.scratch)])?;
+            present.clear();
+            candidate.probe(&ids, &mut present)?;
+        }
+        let eligible = !seeds.is_empty()
+            && rows.iter().zip(&present).all(|(row, found)| {
+                *found || row.source.starts_with(b"refs/heads/") || row.source.starts_with(b"refs/tags/")
+            });
+        if eligible {
             let mut found = present.into_iter();
             ids.retain(|_| found.next() == Some(true));
             ids.extend_from_slice(&seeds);
         }
-        if complete || !seeds.is_empty() {
+        if complete || eligible {
             match receive::verify_reused(&options, &*refs, &candidate, &ids, cut) {
                 Ok(true) => {
                     mixed = (!complete).then(|| receive::Haves::seeded(seeds));
@@ -677,11 +695,15 @@ fn collect<H: HashKind>(children: &[Child<H>], downloads: &mut crate::switch::ne
     }
 }
 
-fn staged_store<H: HashKind>(ctx: &Context<'_>, scratch: &Claimed, prior: Option<&Claimed>) -> Result<ObjectStore<H>> {
+fn staged_store<H: HashKind>(
+    ctx: &Context<'_>,
+    scratch: &Claimed,
+    sources: &[Option<&Claimed>],
+) -> Result<ObjectStore<H>> {
     let layout = &ctx.repo.layout;
     let mut alternates = layout.alternates.clone();
     alternates.insert(0, layout.objects_dir.clone());
-    if let Some(prior) = prior {
+    for prior in sources.iter().flatten() {
         prior.directory_handle()?;
         alternates.push(prior.path().to_owned());
     }
@@ -698,7 +720,7 @@ fn invalidate_head<H: HashKind>(ctx: &Context<'_>, opts: &Options) -> Result<()>
 
 impl<H: HashKind> Pending<H> {
     pub(crate) fn store(&self, ctx: &Context<'_>) -> Result<ObjectStore<H>> {
-        staged_store(ctx, &self.scratch, None)
+        staged_store(ctx, &self.scratch, &[])
     }
 
     pub(crate) fn publish_pull(self, ctx: &mut Context<'_>) -> Result<()> {

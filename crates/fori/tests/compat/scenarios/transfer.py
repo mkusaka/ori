@@ -5117,6 +5117,101 @@ def staged_interior(r, mode, version='2', *, shallow=False, partial=False, loose
     r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
 
 
+def staged_pair(r, mode, version='2', *, partial=False, shallow=False):
+    clone_source(r)
+    c = ('-C', '../client')
+    dot = r.base/'client/.git'
+    r.setup('init', '-qb', 'local', '../client')
+    if shallow:
+        missing = r.setup('rev-parse', 'HEAD').strip()
+        r.setup('commit', '--allow-empty', '-qm', 'cut')
+    base = r.setup('rev-parse', 'HEAD').strip()
+    depth = ['--depth=1'] if shallow else []
+    if partial:
+        r.setup('config', 'uploadpack.allowFilter', 'true')
+        r.setup(*c, 'fetch-pack', '--from-promisor', '--no-progress', *depth, '../repo', 'refs/heads/main')
+        r.setup(*c, 'update-ref', 'refs/heads/local', base.decode())
+    else:
+        r.setup(*c, 'fetch', '-qu', *depth, '../repo', 'main:local')
+    if shallow:
+        cut = dot/'shallow'
+        inode = cut.stat().st_ino
+    (dot/'modules').mkdir()
+    r.write('new', b'first history\n')
+    r.setup('add', 'new')
+    r.setup('commit', '-qm', 'inner')
+    r.setup('branch', 'inner')
+    inner = r.setup('rev-parse', 'HEAD').strip()
+    blob = r.setup('rev-parse', 'HEAD:new').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'outer')
+    r.setup('branch', 'outer')
+    outer = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'main')
+    main = r.setup('rev-parse', 'HEAD').strip()
+    # The second pack can depend on the first, or be independent of it.
+    parent = 'main' if mode == 'dependent' else base.decode()
+    side = r.setup('commit-tree', parent+':', '-p', parent, '-m', 'side').strip()
+    r.setup('branch', 'side', side.decode())
+    targets = [('inner', inner), ('side', side)]
+    if mode == 'many':
+        targets.append(('outer', outer))
+    if mode == 'first':
+        targets = targets[:1]
+    if mode == 'second':
+        targets = targets[1:]
+    if mode == 'tree':
+        targets = [('tree', r.setup('rev-parse', 'inner:').strip()), ('side', side)]
+        r.setup('update-ref', 'refs/extra/tree', targets[0][1].decode())
+    groups = [('one', [('main', main)]), ('mid', [('side', side)]), ('two', targets)]
+    if mode == 'repeat':
+        groups.append(('last', [('outer', outer), ('side', side)]))
+    for peer, refs in groups:
+        url = '../repo/.' if peer == 'mid' and mode in ('independent', 'first', 'tags') else '../repo'
+        r.setup(*c, 'remote', 'add', peer, url)
+        r.setup(*c, 'config', '--unset-all', 'remote.'+peer+'.fetch')
+        for name, _ in refs:
+            source = 'refs/extra/tree' if name == 'tree' else 'refs/heads/'+name
+            r.setup(*c, 'config', '--add', 'remote.'+peer+'.fetch', '+'+source+':refs/remotes/'+peer+'/'+name)
+    if partial:
+        r.setup(*c, 'config', 'remote.one.promisor', 'true')
+        r.setup(*c, 'config', 'remote.one.partialclonefilter', 'blob:none')
+    tags = []
+    if mode in ('tags', 'follow'):
+        for peer in ('one', 'mid'):
+            r.setup(*c, 'config', 'remote.'+peer+'.tagOpt', '--no-tags')
+        # Neither branch selected last reaches outer. Its lightweight tag
+        # is visible only through the first private store.
+        tags = [('a', outer), ('z', side)]
+        for name, oid in tags:
+            r.setup('tag', name, oid.decode())
+    if mode == 'packed':
+        r.setup(*c, 'config', 'fetch.unpackLimit', '1')
+    if mode == 'restrict':
+        r.setup(*c, 'config', 'remote.two.negotiationRestrict', 'local')
+    config = (dot/'config').read_bytes()
+    trace = yield from fetch_packets(r, *c, '-c', 'protocol.version='+version, 'fetch', '-q', '--jobs=1',
+                                     '--no-auto-maintenance', '--multiple', *(peer for peer, _ in groups))
+    wants = [line.split(b'fetch> want ')[1].split()[0] for line in trace.splitlines() if b'fetch> want ' in line]
+    assert wants == [main, side], (mode, wants)
+    assert trace.count(b'fetch> filter blob:none') == int(partial)
+    assert (dot/'config').read_bytes() == config
+    assert r.call(r.git, [*c, '--no-lazy-fetch', 'cat-file', '-e', blob.decode()])[0] == int(partial)
+    assert len(list((dot/'objects/pack').glob('*.promisor'))) == (2 if partial else 0)
+    if shallow:
+        assert cut.stat().st_ino == inode and cut.read_bytes() == base+b'\n'
+        assert r.call(r.git, [*c, '--no-lazy-fetch', 'cat-file', '-e', missing.decode()])[0] != 0
+    for peer, refs in groups:
+        for name, oid in refs:
+            assert r.setup(*c, 'rev-parse', 'refs/remotes/'+peer+'/'+name).strip() == oid
+    for name, oid in tags:
+        assert r.setup(*c, 'rev-parse', 'refs/tags/'+name).strip() == oid
+    receipt = (dot/'FETCH_HEAD').read_bytes().splitlines()
+    expected = [oid for _, refs in groups for _, oid in refs]+[oid for _, oid in tags]
+    assert [line.split(b'\t')[0] for line in receipt] == expected, receipt
+    assert not list(dot.rglob('*.keep')) and not list(dot.rglob('*.lock'))
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def staged_successor(r, mode, version='2', *, partial=False, shallow=False):
     clone_source(r)
     c = ('-C', '../client')
@@ -17018,6 +17113,22 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
          'fetch.family-tags': lambda r: family_backfill(r, False),
          'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.pair-both': lambda r: staged_pair(r, 'both'),
+         'fetch.pair-legacy': lambda r: staged_pair(r, 'both', '0'),
+         'fetch.pair-first': lambda r: staged_pair(r, 'first'),
+         'fetch.pair-second': lambda r: staged_pair(r, 'second'),
+         'fetch.pair-independent': lambda r: staged_pair(r, 'independent', partial=True),
+         'fetch.pair-dependent': lambda r: staged_pair(r, 'dependent', partial=True),
+         'fetch.pair-partial': lambda r: staged_pair(r, 'both', partial=True),
+         'fetch.pair-cut': lambda r: staged_pair(r, 'both', shallow=True),
+         'fetch.pair-cut-partial': lambda r: staged_pair(r, 'both', '0', partial=True, shallow=True),
+         'fetch.pair-repeat': lambda r: staged_pair(r, 'repeat'),
+         'fetch.pair-tags': lambda r: staged_pair(r, 'tags'),
+         'fetch.pair-follow': lambda r: staged_pair(r, 'follow', partial=True),
+         'fetch.pair-many': lambda r: staged_pair(r, 'many', '1'),
+         'fetch.pair-tree': lambda r: staged_pair(r, 'tree'),
+         'fetch.pair-restrict': lambda r: staged_pair(r, 'restrict'),
+         'fetch.pair-packed': lambda r: staged_pair(r, 'packed'),
          'fetch.successor-branch': lambda r: staged_successor(r, 'branch'),
          'fetch.successor-partial': lambda r: staged_successor(r, 'branch', partial=True),
          'fetch.successor-legacy': lambda r: staged_successor(r, 'branch', '0', partial=True),
