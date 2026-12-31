@@ -1,5 +1,6 @@
-//! Local copies have no incoming pack verification. Check every reachable
-//! object before publishing refs, reading each tree frontier in pack order.
+//! Local copies have no incoming pack verification. Where the source moved or
+//! is borrowed from, check every reachable object before publishing refs,
+//! reading each tree frontier in pack order.
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{History, Peel, peel_with};
 use fori_odb::{Batch, Body, ObjectStore};

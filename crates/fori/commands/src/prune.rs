@@ -111,7 +111,7 @@ pub(super) fn mark_for_pack<H: HashKind>(
     {
         // Even a checksummed graph can have wrong links. Never let a
         // graph shortcut omit a single member of the retiring pack.
-        let attempt = expand(store, roots.clone(), seen, verified, Some(&graph), None);
+        let attempt = expand(store, roots.clone(), seen, verified, Some(&graph), None, None);
         drop(graph);
         if let Ok(ids) = attempt
             && seen.len() >= index.count()
@@ -120,15 +120,29 @@ pub(super) fn mark_for_pack<H: HashKind>(
             ids
         } else {
             seen.clear();
-            expand(store, roots, seen, verified, None, None)?
+            expand(store, roots, seen, verified, None, None, None)?
         }
     } else {
-        expand(store, roots, seen, verified, None, None)?
+        expand(store, roots, seen, verified, None, None, None)?
     };
-    for id in expand(store, operations, seen, verified, None, None)? {
+    for id in expand(store, operations, seen, verified, None, None, None)? {
         seen.remove(&id);
     }
     Ok(ids)
+}
+
+/// What an incremental repack has to place. As in Git's pack-objects
+/// --unpacked, the tree of a packed commit is not walked. It selects objects to
+/// add to a new pack and authorizes no deletion.
+pub(super) fn mark_unpacked<H: HashKind>(
+    store: &ObjectStore<H>,
+    ctx: &Context<'_>,
+    expire_logs: bool,
+    seen: &mut HashSet<Id<H>>,
+) -> Result<Vec<Id<H>>> {
+    let roots = plan_roots(ctx, store, expire_logs, &mut Vec::new())?;
+    let packed = store.pack_membership()?;
+    expand(store, roots, seen, None, None, None, Some(&packed))
 }
 
 pub(super) fn mark_shallow<H: HashKind>(
@@ -145,8 +159,8 @@ pub(super) fn mark_shallow<H: HashKind>(
     }
     let mut operations = Vec::new();
     let roots = plan_roots(ctx, store, false, &mut operations)?;
-    let ids = expand(store, roots, seen, None, None, Some(&boundaries))?;
-    for id in expand(store, operations, seen, None, None, Some(&boundaries))? {
+    let ids = expand(store, roots, seen, None, None, Some(&boundaries), None)?;
+    for id in expand(store, operations, seen, None, None, Some(&boundaries), None)? {
         seen.remove(&id);
     }
     Ok(ids)
@@ -231,7 +245,7 @@ pub(super) fn mark<H: HashKind>(
     pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
-    expand(store, pending, seen, None, None, None)
+    expand(store, pending, seen, None, None, None, None)
 }
 
 #[derive(Default)]
@@ -240,21 +254,22 @@ struct Boundaries<H: HashKind> {
     promisor: HashSet<Id<H>>,
 }
 
+/// Whether a commit is already in a pack.
+type Lookup<'a, H> = &'a dyn Fn(&Id<H>) -> Result<bool>;
+
 fn expand<H: HashKind>(
     store: &ObjectStore<H>,
-    pending: Vec<Id<H>>,
+    mut pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
     verified: Option<&PackIndex<H>>,
     graph: Option<&Graph<H>>,
     boundaries: Option<&Boundaries<H>>,
+    packed_commit: Option<Lookup<'_, H>>,
 ) -> Result<Vec<Id<H>>> {
     let mut reader = store.reader();
     let mut bytes = Vec::new();
     let mut order = Vec::new();
-    let mut pending: Vec<_> = pending.into_iter().map(|id| (id, None)).collect();
-    let mut blobs = Vec::new();
-    let mut links = Vec::new();
-    while let Some((id, expected)) = pending.pop() {
+    while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;
         }
@@ -268,32 +283,36 @@ fn expand<H: HashKind>(
         if packed == Some(ObjectKind::Commit)
             && let (Some(graph), Some(index)) = (graph, verified)
         {
-            links.clear();
-            // No graph edge can authorize a loose or borrowed object.
-            if graph.repack_links(id, &mut links)
-                && links.iter().all(|link| index.find(link).is_ok_and(|pos| pos.is_some()))
-            {
-                pending.extend(links.iter().map(|link| (*link, None)));
-                continue;
+            let start = pending.len();
+            if graph.repack_links(id, &mut pending) {
+                // No graph edge can authorize a loose or borrowed object.
+                if pending.iter().skip(start).all(|link| index.find(link).is_ok_and(|pos| pos.is_some())) {
+                    continue;
+                }
+                pending.truncate(start);
             }
         }
-        // As in Git, the entry of a tree names a blob; only its presence is left to
-        // check. Reading a tree or commit tells its kind without parsing it twice.
-        let kind = match (packed, expected) {
-            (None, Some(ObjectKind::Blob)) => {
-                blobs.push(id);
-                continue;
-            }
-            (None, None) => Some(reader.header(&id)?.0),
-            _ => packed,
+        // Ask every object for its type: the mode of a tree entry that names it
+        // proves nothing, and a tree taken for a blob would lose its contents.
+        let kind = match packed {
+            Some(kind) => kind,
+            None => reader.header(&id)?.0,
         };
-        if kind != Some(ObjectKind::Blob) {
+        if kind != ObjectKind::Blob {
             let actual = reader.read(&id, &mut bytes)?;
-            if kind.is_some_and(|kind| kind != actual) {
+            if kind != actual {
                 return Err(Error::corrupt("object type changed while marking"));
             }
+            let parents_only = actual == ObjectKind::Commit
+                && match packed_commit {
+                    Some(packed) => packed(&id)?,
+                    None => false,
+                };
             let mut error = None;
             fsck::links(actual, &bytes, false, |child, expected| {
+                if parents_only && expected == ObjectKind::Tree {
+                    return;
+                }
                 // A boundary excuses a missing edge, never a locally stored dependency.
                 if boundaries.is_some_and(|b| {
                     b.promisor.contains(&id)
@@ -305,18 +324,12 @@ fn expand<H: HashKind>(
                         Err(err) => error = Some(err),
                     }
                 }
-                pending.push((child, Some(expected)));
+                pending.push(child);
             })?;
             if let Some(err) = error {
                 return Err(err);
             }
         }
-    }
-    let mut present = Vec::new();
-    store.probe(&blobs, &mut present)?;
-    for (id, _) in blobs.iter().zip(present).filter(|(_, present)| !present) {
-        // Not in one listing of the store: ask again as for any other object.
-        reader.header(id)?;
     }
     Ok(order)
 }
@@ -1260,8 +1273,21 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         return Err(Error::invalid("unindexed pack during prune"));
     }
     let mut live = HashSet::new();
-    let walk = |pending, seen: &mut HashSet<_>| expand(&store, pending, seen, None, None, Some(&boundaries));
-    walk(pending, &mut live)?;
+    let walk = |pending, seen: &mut HashSet<_>| expand(&store, pending, seen, None, None, Some(&boundaries), None);
+    // prune -n only lists, so a bitmap may answer for it, as in Git. It never
+    // selects what is deleted: then every link is read.
+    let listed = if opts.dry && prior.is_none() && !partial {
+        let mut history = crate::ranges::history(ctx, &store)?;
+        crate::pack_objects::bitmap_closure(ctx, &store, &mut history, &pending, &[], None).ok().flatten()
+    } else {
+        None
+    };
+    match listed {
+        Some(ids) => live.extend(ids),
+        None => {
+            walk(pending, &mut live)?;
+        }
+    }
     let mut path = PathBuf::new();
     let mut victims = Vec::new();
     for id in ordered {
@@ -1274,7 +1300,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             walk(vec![id], &mut live)?;
             continue;
         }
-        if let Some(kind) = prune_packed::inspect_candidate(&store, &path, &id)? {
+        // As in Git, listing reads only the type; removal checks the whole copy.
+        let kind =
+            if opts.dry { Some(store.header(&id)?.0) } else { prune_packed::inspect_candidate(&store, &path, &id)? };
+        if let Some(kind) = kind {
             victims.push((id, stamp, kind));
         } else {
             walk(vec![id], &mut live)?;
@@ -1317,7 +1346,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             return Err(changed());
         }
         pending.extend(roots(ctx, &fresh)?);
-        expand(&fresh, pending, &mut live, None, None, Some(&boundaries))?;
+        expand(&fresh, pending, &mut live, None, None, Some(&boundaries), None)?;
         if Stamp::get(&shallow)? != prior {
             return Err(Error::invalid("shallow boundary changed"));
         }

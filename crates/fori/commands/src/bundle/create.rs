@@ -230,6 +230,8 @@ pub(super) fn run<H: HashKind>(
         return Ok(ExitStatus::Failure);
     }
     let selection = Selection::<H>::parse(ctx, args)?;
+    // Git locks the output before it walks anything.
+    let lock = (path != "-").then(|| Lock::take(&ctx.cwd.join(path), FileMode::Normal)).transpose()?;
     let version = version.unwrap_or(if format == Format::Sha1 && selection.filter.is_none() { 2 } else { 3 });
     if version == 2 && selection.filter.is_some() {
         return Err(Error::invalid("filtered bundles require version 3"));
@@ -240,11 +242,21 @@ pub(super) fn run<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
     let mut seen = HashSet::new();
-    let bases = pack_objects::closure(&store, &mut history, &selection.exclude, &mut seen)?;
+    // As in Git, a bitmap gives the objects to send without a walk of the
+    // excluded history. `seen` is then what is not bundled.
+    let selected = match selection.filter {
+        None => pack_objects::bitmap_closure(ctx, &store, &mut history, &selection.tips, &selection.exclude, None)?,
+        Some(_) => None,
+    };
+    let mut bases = match selected {
+        Some(_) => Vec::new(),
+        None => pack_objects::closure(&store, &mut history, &selection.exclude, &mut seen)?,
+    };
+    let included: Option<HashSet<_>> = selected.as_ref().map(|ids| ids.iter().copied().collect());
     let mut names = HashSet::new();
     let mut refs = Vec::new();
     for (name, id) in selection.refs {
-        if seen.contains(&id) || !names.insert(name.clone()) {
+        if included.as_ref().map_or(seen.contains(&id), |ids| !ids.contains(&id)) || !names.insert(name.clone()) {
             continue;
         }
         refs.extend_from_slice(id.hex().as_bytes());
@@ -255,10 +267,25 @@ pub(super) fn run<H: HashKind>(
     if refs.is_empty() {
         return Err(Error::invalid("Refusing to create empty bundle."));
     }
-    let ids = match &selection.filter {
-        Some(filter) => pack_objects::filtered_closure(ctx, &store, &mut history, &selection.tips, &mut seen, filter)?,
-        None => pack_objects::closure(&store, &mut history, &selection.tips, &mut seen)?,
+    let ids = match (selected, &selection.filter) {
+        (Some(ids), _) => ids,
+        (None, Some(filter)) => {
+            pack_objects::filtered_closure(ctx, &store, &mut history, &selection.tips, &mut seen, filter)?
+        }
+        (None, None) => pack_objects::closure(&store, &mut history, &selection.tips, &mut seen)?,
     };
+    // Without a walk of the excluded side, its boundary is the parents of
+    // bundled commits that are not bundled themselves.
+    if let Some(included) = included.filter(|_| !selection.exclude.is_empty()) {
+        let mut reader = store.reader();
+        let mut buf = Vec::new();
+        for id in &ids {
+            if reader.header(id)?.0 == ObjectKind::Commit {
+                reader.read(id, &mut buf)?;
+                bases.extend(Commit::<H>::parse(&buf)?.parents().filter(|parent| !included.contains(parent)));
+            }
+        }
+    }
     let mut header = format!("# v{version} git bundle\n").into_bytes();
     if version == 3 {
         writeln!(header, "@object-format={}", format.name()).map_err(output_error)?;
@@ -303,7 +330,6 @@ pub(super) fn run<H: HashKind>(
     header.push(b'\n');
     let storage = ctx.storage()?;
     let opts = PackOptions {
-        preserve_order: true,
         thin: true,
         delta_base_offset: true,
         compression: storage.pack_compression,
@@ -313,14 +339,17 @@ pub(super) fn run<H: HashKind>(
         depth: usize::try_from(ctx.repo.config.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?,
         ..Default::default()
     };
-    if path == "-" {
+    if let Some(mut lock) = lock {
+        lock.write_all(&header).map_err(output_error)?;
+        // Reused entries arrive one at a time.
+        let mut out = std::io::BufWriter::with_capacity(1 << 17, &mut lock);
+        store.write_pack(&ids, &bases, &opts, &mut out)?;
+        out.flush().map_err(output_error)?;
+        drop(out);
+        lock.commit()?;
+    } else {
         ctx.out.write_all(&header).map_err(output_error)?;
         store.write_pack(&ids, &bases, &opts, &mut ctx.out)?;
-    } else {
-        let mut lock = Lock::take(&ctx.cwd.join(path), FileMode::Normal)?;
-        lock.write_all(&header).map_err(output_error)?;
-        store.write_pack(&ids, &bases, &opts, &mut lock)?;
-        lock.commit()?;
     }
     if progress {
         pack_objects::progress("Writing", ids.len());

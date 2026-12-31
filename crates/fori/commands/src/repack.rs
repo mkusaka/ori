@@ -1083,6 +1083,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     // retiring pack avoids chasing chains to identify blobs, without
     // multiplying the walk cost by the number of packs on a miss.
     let single = packs.len() == 1;
+    let aged = packs.iter().any(|p| p.path.with_extension("mtimes").exists());
     let candidate = if retire {
         packs.iter_mut().filter(|p| !bases.contains(&p.path) && unmarked(&p.path)).max_by_key(|p| p.catalog.count())
     } else {
@@ -1090,6 +1091,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     };
     let mut ids = if let Some(stamp) = opts.shallow {
         prune::mark_shallow(store, ctx, &mut seen, stamp)?
+    } else if opts.selection == Selection::Incremental && !opts.bitmap && !opts.midx && opts.filter.is_none() && !aged {
+        prune::mark_unpacked(store, ctx, opts.expire_logs, &mut seen)?
     } else if let Some(pack) = candidate {
         if single && opts.selection == Selection::All && !opts.bitmap && opts.filter.is_none() {
             pack.prepare_source()?;

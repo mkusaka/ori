@@ -1002,6 +1002,10 @@ impl<H: HashKind> Reader<'_, H> {
         (&mut self.scratch.loose_path, &mut self.scratch.output, &mut self.scratch.state)
     }
 
+    pub fn store(&self) -> &ObjectStore<H> {
+        self.store
+    }
+
     /// A received link needs a stored copy, not just a readable staging file.
     pub fn stored_header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
         let info = self.header(id)?;

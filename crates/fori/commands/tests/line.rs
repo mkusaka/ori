@@ -54,6 +54,8 @@ fn main() -> Test {
         Fixture::new(hash)?.partial_commit(true)?;
         Fixture::new(hash)?.worktree_edits()?;
         Fixture::new(hash)?.nested_clean()?;
+        Fixture::new(hash)?.prune_blob_mode_tree()?;
+        Fixture::new(hash)?.bitmap_bundle()?;
         Fixture::new(hash)?.remove_gitlink()?;
         Fixture::new(hash)?.index_info()?;
         Fixture::new(hash)?.commit_editor()?;
@@ -163,6 +165,31 @@ impl Fixture {
         let out = self.command(true)?.args(args).output()?;
         assert!(out.status.success(), "{args:?}: {out:?}");
         Ok(out)
+    }
+
+    /// A bundle whose objects partly come from a reachability bitmap states
+    /// the prerequisite upstream states and holds a complete history.
+    fn bitmap_bundle(&self) -> Test {
+        self.write("b", b"two\n")?;
+        self.setup(&["add", "b"])?;
+        self.setup(&["commit", "-qm", "second"])?;
+        self.setup(&["repack", "-adbq"])?;
+        self.write("c", b"three\n")?;
+        self.setup(&["add", "c"])?;
+        self.setup(&["commit", "-qm", "third"])?;
+        let header = |name: &str| -> Test<Vec<u8>> {
+            let bytes = fs::read(self.dir.join(name))?;
+            let end = bytes.windows(2).position(|pair| pair == b"\n\n").ok_or("bundle header")?;
+            Ok(bytes[..end].to_vec())
+        };
+        self.setup(&["bundle", "create", "-q", "upstream", "main~2..main"])?;
+        self.driver(&["bundle", "create", "-q", "range", "main~2..main"])?;
+        assert_eq!(header("range")?, header("upstream")?);
+        self.setup(&["bundle", "verify", "-q", "range"])?;
+        self.driver(&["bundle", "create", "-q", "all", "main"])?;
+        self.setup(&["clone", "-q", "--bare", "all", "copy"])?;
+        self.setup(&["-C", "copy", "fsck", "--full"])?;
+        Ok(())
     }
 
     fn standalone_queries(&self) -> Test {

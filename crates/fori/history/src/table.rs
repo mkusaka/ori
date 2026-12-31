@@ -388,6 +388,21 @@ impl<H: HashKind> fori_odb::Connectivity<H> for History<'_, H> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
         // An external pack link must exist as stored. A replacement or a
         // commit-graph entry is not evidence that the named object exists.
+        // A partial clone lacks most blobs. Do not list the packs again for
+        // each: probe does so only after they changed. Ask twice, since an
+        // object may move from loose to a new pack during the first answer.
+        if expected == ObjectKind::Blob {
+            let mut present = Vec::new();
+            for _ in 0..2 {
+                self.reader.store().probe(&[*id], &mut present)?;
+                if present == [true] {
+                    break;
+                }
+            }
+            if present != [true] {
+                return Err(fori_core::Reason::Missing(id.to_string()).into());
+            }
+        }
         if self.reader.stored_header(id)?.0 != expected {
             return Err(Error::corrupt("wrong object type in pack link"));
         }

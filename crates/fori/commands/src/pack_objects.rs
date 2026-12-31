@@ -743,34 +743,56 @@ fn select<H: HashKind>(
             && !plan.exclude_promisor
             && plan.filter.is_none()
             && haves.iter().chain(&selection.ids).all(|id| matches!(store.header(id), Ok((ObjectKind::Commit, _))));
-        let excluded = walk(
-            store,
-            &mut history,
-            &haves,
-            &mut seen,
-            (plan.opts.thin && plan.bitmaps).then_some(&mut selection.hints),
-            |_| Ok(true),
-            if sparse { Walk::SparseHave } else { Walk::Have },
-        )?;
-        // Thin exclusion needs the entire HAVE closure. Without bitmap reuse,
-        // only the boundary trees are candidates for external deltas; do
-        // not let an unrelated buried ancestor influence compression.
-        selection.bases = if plan.opts.thin && !plan.bitmaps {
-            drop(excluded);
-            walk(
+        // Git walks neither side of what its bitmaps cover.
+        let bitmap = if plan.stdout
+            && plan.bitmaps
+            && !plan.unpacked
+            && !plan.incremental
+            && !plan.exclude_promisor
+            && !plan.best_effort
+            && plan.filter.is_none()
+        {
+            bitmap_closure(ctx, store, &mut history, &selection.ids, &haves, Some(&mut selection.hints))?
+        } else {
+            None
+        };
+        if bitmap.is_some() {
+            // Git marks no preferred bases here; the boundary trees are cheap.
+            if plan.opts.thin {
+                selection.bases =
+                    walk(store, &mut history, &haves, &mut HashSet::new(), None, |_| Ok(true), Walk::Boundary)?;
+                available_bases(store, &mut selection.bases)?;
+            }
+        } else {
+            let excluded = walk(
                 store,
                 &mut history,
                 &haves,
-                &mut HashSet::new(),
-                Some(&mut selection.hints),
+                &mut seen,
+                (plan.opts.thin && plan.bitmaps).then_some(&mut selection.hints),
                 |_| Ok(true),
-                Walk::Boundary,
-            )?
-        } else {
-            excluded
-        };
-        if plan.opts.thin {
-            available_bases(store, &mut selection.bases)?;
+                if sparse { Walk::SparseHave } else { Walk::Have },
+            )?;
+            // Thin exclusion needs the entire HAVE closure. Without bitmap reuse,
+            // only the boundary trees are candidates for external deltas; do
+            // not let an unrelated buried ancestor influence compression.
+            selection.bases = if plan.opts.thin && !plan.bitmaps {
+                drop(excluded);
+                walk(
+                    store,
+                    &mut history,
+                    &haves,
+                    &mut HashSet::new(),
+                    Some(&mut selection.hints),
+                    |_| Ok(true),
+                    Walk::Boundary,
+                )?
+            } else {
+                excluded
+            };
+            if plan.opts.thin {
+                available_bases(store, &mut selection.bases)?;
+            }
         }
         let mode = match &plan.filter {
             None if plan.best_effort => {
@@ -782,27 +804,7 @@ fn select<H: HashKind>(
             None => Walk::Required,
         };
         // Bitmap enumeration is independent of whether compressed ranges can be reused.
-        selection.ids = if plan.stdout
-            && plan.path_walk
-            && plan.bitmaps
-            && history.allows_bitmap()
-            && haves.is_empty()
-            && !plan.unpacked
-            && !plan.incremental
-            && !plan.exclude_promisor
-            && plan.filter.is_none()
-            && let [tip] = selection.ids.as_slice()
-            && let Ok(Some(index)) = fori_history::Bitmap::open(
-                store,
-                Some(*tip),
-                ctx.repo.config.boolean("core.multipackindex", true)?,
-                true,
-                false,
-            )
-            && index.indexed()
-        {
-            let ids = index.reachable(true)?;
-            fori_core::trace::number("bitmap", "bitmap/hits", 1);
+        selection.ids = if let Some(ids) = bitmap {
             ids
         } else {
             walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.hints), include, mode)?
@@ -942,6 +944,60 @@ fn include_tags<H: HashKind>(
         }
         Ok(())
     })
+}
+
+/// The closure of `wants` without that of `haves`, walking only what a
+/// reachability bitmap does not cover, as pack-objects does in Git. It chooses
+/// what to send, never what to delete. None: there is no usable bitmap.
+pub(crate) fn bitmap_closure<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    wants: &[Id<H>],
+    haves: &[Id<H>],
+    names: Option<&mut Hints<H>>,
+) -> Result<Option<Vec<Id<H>>>> {
+    if !history.allows_bitmap() {
+        return Ok(None);
+    }
+    let midx = ctx.repo.config.boolean("core.multipackindex", true)?;
+    let Ok(Some(index)) = fori_history::Bitmap::open(store, None, midx, true, true) else { return Ok(None) };
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    let mut bytes = Vec::new();
+    for (roots, names) in [(haves, None), (wants, names)] {
+        // Only what the second pass adds is wanted.
+        result.clear();
+        let (mut commits, mut others) = (Vec::new(), Vec::new());
+        for &root in roots {
+            let mut id = root;
+            loop {
+                let kind = match index.kind(&id) {
+                    Some(kind) => kind,
+                    None => store.header(&id)?.0,
+                };
+                match kind {
+                    ObjectKind::Commit => commits.push(id),
+                    ObjectKind::Tag => {
+                        if seen.insert(id) {
+                            result.push(id);
+                            store.read(&id, &mut bytes)?;
+                            id = Tag::<H>::parse(&bytes)?.target;
+                            continue;
+                        }
+                    }
+                    ObjectKind::Tree | ObjectKind::Blob => others.push(id),
+                }
+                break;
+            }
+        }
+        let mut trees = Vec::new();
+        let (covered, walked) = index.closure(&commits, store, &mut trees)?;
+        result.extend(covered.into_iter().chain(walked).filter(|&id| seen.insert(id)));
+        trees.extend(others);
+        result.extend(walk(store, history, &trees, &mut seen, names, |_| Ok(true), Walk::Required)?);
+    }
+    Ok(Some(result))
 }
 
 pub(crate) fn closure<H: HashKind>(

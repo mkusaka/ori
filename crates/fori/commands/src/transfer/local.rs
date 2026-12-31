@@ -5,6 +5,7 @@ pub(crate) use crate::effects::local::borrow_objects;
 use fori_core::{Error, Result};
 use std::{
     fs::{self, Metadata},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -33,18 +34,32 @@ pub(crate) fn template_alternates(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn clone_objects(src: &Path, dst: &Path, link: bool, require_link: bool) -> Result<()> {
+/// False when the source may have changed while it was copied, or borrows
+/// from elsewhere: the copy then has to be checked for completeness. Git makes
+/// no such check; a repack or prune beside the clone must still not break it.
+pub(crate) fn clone_objects(src: &Path, dst: &Path, link: bool, require_link: bool) -> Result<bool> {
     if !metadata(src)?.is_dir() || !metadata(dst)?.is_dir() || dst.starts_with(src) || src.starts_with(dst) {
         return Err(Error::invalid("invalid local object directory"));
     }
     let mut destination = LocalObjects::new(link, require_link);
     let mut pending = vec![PathBuf::new()];
+    // Every directory as it was before it was listed.
+    let mut listed = Vec::new();
+    let mut alone = true;
+    // A second change within one tick of the clock leaves the same time behind.
+    let settled = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MIN, |now| now.as_secs() as i64 - 2);
+    let stamp = |m: &Metadata| (m.ino(), m.mtime(), m.mtime_nsec());
     while let Some(rel) = pending.pop() {
         let dir = src.join(&rel);
         let target = dst.join(&rel);
-        if !metadata(&dir)?.is_dir() || !metadata(&target)?.is_dir() {
+        let before = metadata(&dir)?;
+        if !before.is_dir() || !metadata(&target)?.is_dir() {
             return Err(Error::invalid("invalid object subdirectory"));
         }
+        alone &= before.mtime() < settled;
+        listed.push((dir.clone(), stamp(&before)));
         for item in fs::read_dir(&dir).map_err(|e| Error::io("read directory", &dir, e))? {
             let item = item.map_err(|e| Error::io("read directory", &dir, e))?;
             let name = item.file_name();
@@ -60,6 +75,7 @@ pub(crate) fn clone_objects(src: &Path, dst: &Path, link: bool, require_link: bo
             // The clone planner resolved relative alternates against the
             // source database before initialization. Never link its file.
             if rel == Path::new("info") && name == "alternates" {
+                alone = false;
                 continue;
             }
             if info.is_dir() {
@@ -76,5 +92,5 @@ pub(crate) fn clone_objects(src: &Path, dst: &Path, link: bool, require_link: bo
             destination.install(&from, &to, &info)?;
         }
     }
-    Ok(())
+    Ok(alone && listed.iter().all(|(dir, then)| metadata(dir).is_ok_and(|now| stamp(&now) == *then)))
 }

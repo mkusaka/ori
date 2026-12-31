@@ -311,6 +311,9 @@ fn groups(data: &[u8], base: usize, objects: usize, entries: usize) -> Result<(u
     Ok((start, result))
 }
 
+/// Covered objects, then walked commits.
+type Pair<H> = (Vec<Id<H>>, Vec<Id<H>>);
+
 #[derive(Default)]
 pub struct Bitmap<H: HashKind> {
     groups: Vec<Group>,
@@ -577,6 +580,44 @@ impl<H: HashKind> Bitmap<H> {
         trees: &mut Vec<Id<H>>,
         mut include: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
     ) -> Result<usize> {
+        let (covered, walked) = self.cover(tips, store, trees)?;
+        let visited: std::collections::HashSet<_> = walked.iter().collect();
+        let mut count = walked.len();
+        for (&id, &(kind, pos)) in &self.positions {
+            if covered[pos / 64] & (1 << (pos % 64)) != 0 {
+                match kind {
+                    0 if !visited.contains(&id) => count += 1,
+                    1 => include(id, ObjectKind::Tree)?,
+                    2 => include(id, ObjectKind::Blob)?,
+                    _ => (),
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    /// The type of an object the bitmap has a position for.
+    pub fn kind(&self, id: &Id<H>) -> Option<ObjectKind> {
+        let &(kind, _) = self.positions.get(id)?;
+        [ObjectKind::Commit, ObjectKind::Tree, ObjectKind::Blob, ObjectKind::Tag].get(usize::from(kind)).copied()
+    }
+
+    /// The closure of commits `tips`: the objects the bitmaps cover, in pack
+    /// order within each type, and the commits that had to be walked. The
+    /// trees of the walked commits are appended to `trees`, unexpanded.
+    pub fn closure(&self, tips: &[Id<H>], store: &ObjectStore<H>, trees: &mut Vec<Id<H>>) -> Result<Pair<H>> {
+        let (covered, walked) = self.cover(tips, store, trees)?;
+        let mut found: Vec<_> = self
+            .positions
+            .iter()
+            .filter(|&(_, &(_, pos))| covered[pos / 64] & (1 << (pos % 64)) != 0)
+            .map(|(&id, &(kind, pos))| (kind, pos, id))
+            .collect();
+        found.sort_unstable_by_key(|&(kind, pos, _)| (kind, pos));
+        Ok((found.into_iter().map(|(_, _, id)| id).collect(), walked))
+    }
+
+    fn cover(&self, tips: &[Id<H>], store: &ObjectStore<H>, trees: &mut Vec<Id<H>>) -> Result<(Vec<u64>, Vec<Id<H>>)> {
         let mut covered = vec![0u64; self.positions.len().div_ceil(64)];
         let mut mask = vec![0u64; covered.len()];
         // Each member releases its waiting groups once. Avoid scanning every
@@ -597,6 +638,7 @@ impl<H: HashKind> Bitmap<H> {
         // another group, or make a later commit bitmap redundant.
         let mut frontier: Vec<_> = tips.iter().rev().copied().collect();
         let mut visited = std::collections::HashSet::new();
+        let mut walked = Vec::new();
         let mut initial = true;
         let mut buf = Vec::new();
         while !frontier.is_empty() {
@@ -672,25 +714,15 @@ impl<H: HashKind> Bitmap<H> {
                     return Err(invalid());
                 }
                 let commit = crate::Commit::<H>::parse(&buf)?;
+                walked.push(id);
                 trees.push(commit.tree);
                 frontier.extend(commit.parents());
-            }
-        }
-        let mut count = visited.len();
-        for (&id, &(kind, pos)) in &self.positions {
-            if covered[pos / 64] & (1 << (pos % 64)) != 0 {
-                match kind {
-                    0 if !visited.contains(&id) => count += 1,
-                    1 => include(id, ObjectKind::Tree)?,
-                    2 => include(id, ObjectKind::Blob)?,
-                    _ => (),
-                }
             }
         }
         fori_core::trace::number("bitmap", "bitmap/hits", hits);
         fori_core::trace::number("bitmap", "pseudo_merges_satisfied", satisfied);
         fori_core::trace::number("bitmap", "pseudo_merges_cascades", cascades);
-        Ok(count)
+        Ok((covered, walked))
     }
 
     pub fn indexed(&self) -> bool {

@@ -156,7 +156,7 @@ impl<'a, H: HashKind> Received<'a, H> {
             offsets: progress.offsets,
             ids: progress.ids,
             cache: progress.cache,
-            limit: self.store.options.delta_cache_bytes.unwrap_or(8 << 20),
+            limit: self.store.options.delta_cache_bytes.unwrap_or(96 << 20),
         };
         let compression = self.options.compression.or(self.store.options.compression).unwrap_or(1);
         let items = &mut self.batch.items;
@@ -268,7 +268,7 @@ impl<H: HashKind> Verified<'_, H> {
             offsets: Default::default(),
             ids: Default::default(),
             cache: Default::default(),
-            limit: store.options.delta_cache_bytes.unwrap_or(8 << 20),
+            limit: store.options.delta_cache_bytes.unwrap_or(96 << 20),
         };
         for (key, item) in batch.items.iter().enumerate() {
             let (id, _) = item.resolved.ok_or_else(super::invalid)?;
@@ -383,7 +383,7 @@ impl<H: HashKind> ObjectStore<H> {
         let mut producer = super::flight::Producer::new(
             temp.file(),
             options.workers.unwrap_or(4),
-            self.options.delta_cache_bytes.unwrap_or(8 << 20),
+            self.options.delta_cache_bytes.unwrap_or(96 << 20),
         )?;
         let limit = options.max_input_size;
         let batch = if limit == 0 {

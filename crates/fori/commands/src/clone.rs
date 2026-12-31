@@ -1438,13 +1438,15 @@ fn download<'a, H: HashKind>(
         if let Some(session) = session {
             session.finish().map_err(transfer::transport_error)?;
         }
-        if !opts.shared {
-            local::clone_objects(src, &ctx.repo.layout.objects_dir, !opts.copy, opts.local == Some(true))?;
-        }
+        // A shared clone reads the source in place.
+        let unchanged = !opts.shared
+            && local::clone_objects(src, &ctx.repo.layout.objects_dir, !opts.copy, opts.local == Some(true))?;
         if !init.quiet {
             eprintln!("done.");
         }
-        connectivity::check(&store, &tips)?;
+        if !unchanged {
+            connectivity::check(&store, &tips)?;
+        }
         None
     } else {
         let mut session = session.ok_or_else(|| Error::invalid("missing clone service"))?;

@@ -460,6 +460,8 @@ impl<H: HashKind> Resolver<'_, H> {
         let mut order = local.iter().any(|s| matches!(s, CopyState::Local)).then(outgoing::Order::default);
         let mut all_local = !local.is_empty();
         let mut virtual_tree = false;
+        // Blobs a promisor owes: trees name the same ones over and over.
+        let mut owed = std::collections::HashSet::new();
         let mut check = |links: &mut C, kind, source: &Id<H>, delta, id, expected| {
             if !options.strict && !fetch {
                 return Ok(());
@@ -505,6 +507,8 @@ impl<H: HashKind> Resolver<'_, H> {
                 Ok(())
             } else if parent {
                 links.check_parent(source, &id)
+            } else if expected == ObjectKind::Blob && owed.contains(&id) {
+                Ok(())
             } else {
                 match links.check(&id, expected) {
                     Err(e)
@@ -512,6 +516,7 @@ impl<H: HashKind> Resolver<'_, H> {
                             && expected == ObjectKind::Blob
                             && matches!(e.reason(), fori_core::Reason::Missing(_)) =>
                     {
+                        owed.insert(id);
                         Ok(())
                     }
                     result => result,

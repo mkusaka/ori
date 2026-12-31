@@ -2,6 +2,28 @@ use super::{Fixture, Test, fs};
 use std::os::unix::fs::symlink;
 
 impl Fixture {
+    /// One tree names another both as a blob and as a tree. Whatever prune
+    /// makes of that, the objects inside must survive.
+    pub(super) fn prune_blob_mode_tree(&self) -> Test {
+        let id = |args: &[&str]| -> Test<String> { Ok(String::from_utf8(self.setup(args)?.stdout)?.trim().into()) };
+        self.write("inner", b"only inside the tree\n")?;
+        let blob = id(&["hash-object", "-w", "inner"])?;
+        self.setup(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},d/x")])?;
+        let tree = id(&["write-tree", "--prefix=d/"])?;
+        self.setup(&["update-index", "--force-remove", "d/x"])?;
+        let raw = (0..tree.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&tree[at..at + 2], 16))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.write("outer", &[b"40000 a\0", &raw[..], b"100644 b\0", &raw[..]].concat())?;
+        let outer = id(&["hash-object", "-t", "tree", "--literally", "-w", "outer"])?;
+        let commit = id(&["commit-tree", &outer, "-m", "mixed modes"])?;
+        self.setup(&["update-ref", "refs/heads/mixed", &commit])?;
+        self.command(true)?.args(["prune", "--expire=now"]).output()?;
+        self.setup(&["cat-file", "-e", &blob])?;
+        Ok(())
+    }
+
     pub(super) fn nested_clean(&self) -> Test {
         self.setup(&["init", "-q", "nested"])?;
         self.write("nested/item", b"child\n")?;
