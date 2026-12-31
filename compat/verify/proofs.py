@@ -2221,6 +2221,9 @@ PROOFS = [
         ("indirect", GRAPH_DATES, "delta >= u64::from(HIGH)", "delta > u64::from(HIGH)", "postcondition not satisfied"),
         ("append", "compat/verify/graph_overflow.rs", "words.push(word);", "words.push(word & 0x7fff_ffff);", "assertion failed"),
         ("missing", GRAPH_DATES, "i >= bytes / 8", "i > bytes / 8", "postcondition not satisfied"),
+        ("suspend", GRAPH_DATES, "frames.push((remaining.start, maximum))", "frames.push((remaining.end, maximum))", "postcondition not satisfied"),
+        ("resume", GRAPH_DATES, "edges.end.checked_sub(edges.start), Some(1)", "edges.end.checked_sub(edges.start), Some(2)", "postcondition not satisfied"),
+        ("resume", GRAPH_DATES, "Some(merge(saved, parent))", "Some(parent)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

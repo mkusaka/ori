@@ -5,7 +5,7 @@ use vstd::prelude::*;
 verus! {
 // Neither bound alone is enough: the maximum must actually be attained.
 // The two witnesses need not be the same parent.
-spec fn maxima(p: Seq<Generation>, n: int, g: Generation) -> bool {
+pub(super) open spec fn maxima(p: Seq<Generation>, n: int, g: Generation) -> bool {
     &&& 0 <= n <= p.len()
     &&& forall|i: int| 0 <= i < n ==> (#[trigger] p[i]).level <= g.level && p[i].date <= g.date
     &&& n == 0 ==> g.level == 0 && g.date == 0
@@ -13,7 +13,7 @@ spec fn maxima(p: Seq<Generation>, n: int, g: Generation) -> bool {
     &&& n > 0 ==> exists|j: int| 0 <= j < n && (#[trigger] p[j]).date == g.date
 }
 
-proof fn extend(p: Seq<Generation>, n: int, saved: Generation, next: Generation)
+pub(super) proof fn extend(p: Seq<Generation>, n: int, saved: Generation, next: Generation)
     requires maxima(p,n,saved), n < p.len(),
         next.level == if saved.level >= p[n].level { saved.level } else { p[n].level },
         next.date == if saved.date >= p[n].date { saved.date } else { p[n].date },
@@ -29,7 +29,7 @@ proof fn extend(p: Seq<Generation>, n: int, saved: Generation, next: Generation)
     }
 }
 
-fn fold(p: &[Generation], start: usize, end: usize, saved: Generation) -> (g: Generation)
+pub(super) fn fold(p: &[Generation], start: usize, end: usize, saved: Generation) -> (g: Generation)
     requires start <= end <= p@.len(), maxima(p@,start as int,saved),
     ensures maxima(p@,end as int,g),
 {
@@ -54,24 +54,23 @@ fn resume(p: &[Generation], edge: usize) -> (g: Generation)
     ensures maxima(p@,p@.len() as int,g),
 {
     let zero = Generation { level: 0, date: 0 };
-    if p.len() == 1 {
-        let parent = p[0];
-        proof { extend(p@,0,zero,parent); }
-        return parent;
-    }
     let saved = fold(p,0,edge,zero);
     if edge == p.len() { return saved; }
-    let next = dates::merge(saved,p[edge]);
-    proof { extend(p@,edge as int,saved,next); }
-    fold(p,edge+1,p.len(),next)
+    let mut frames = Vec::new();
+    let remaining = edge+1..p.len();
+    dates::suspend(&mut frames,p.len(),&remaining,saved);
+    let mut exhausted = 0..0;
+    let g = super::graph_frames::restore(p,0,edge,saved,&mut frames,&mut exhausted);
+    assert(frames@.len() == 0);
+    g
 }
 
-spec fn overflow(p: Seq<Generation>) -> bool {
+pub(super) open spec fn overflow(p: Seq<Generation>) -> bool {
     exists|i: int| 0 <= i < p.len() && (#[trigger] p[i]).date == u64::MAX
 }
 
 // State the result without a supplied maximum or a particular traversal order.
-spec fn child(p: Seq<Generation>, stamp: u64, g: Generation) -> bool {
+pub(super) open spec fn child(p: Seq<Generation>, stamp: u64, g: Generation) -> bool {
     &&& 1 <= g.level <= 0x3fff_ffff
     &&& g.date >= stamp && g.date >= 1
     &&& forall|i: int| 0 <= i < p.len() ==> {
@@ -91,6 +90,14 @@ fn finish(p: &[Generation], edge: usize, stamp: u64) -> (result: Option<Generati
         result is Some ==> child(p@,stamp,result->Some_0),
 {
     let maximum = resume(p,edge);
+    complete(p,stamp,maximum)
+}
+
+pub(super) fn complete(p: &[Generation], stamp: u64, maximum: Generation) -> (result: Option<Generation>)
+    requires maxima(p@,p@.len() as int,maximum),
+    ensures result is None <==> overflow(p@),
+        result is Some ==> child(p@,stamp,result->Some_0),
+{
     let level = dates::next_level(maximum.level);
     let date = dates::next_date(stamp,maximum.date);
     proof {

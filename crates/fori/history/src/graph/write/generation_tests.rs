@@ -138,6 +138,28 @@ fn saturated_levels_do_not_saturate_corrected_dates_on_resume() -> Result<()> {
 }
 
 #[test]
+fn linear_returns_leave_outer_and_inner_merge_cursors_distinct() -> Result<()> {
+    // Both merges suspend in the middle. The inner suffix supplies the date,
+    // the outer suffix the depth, and neither linear row needs its own frame.
+    let mut graph = plan(&[vec![1, 2, 3], vec![], vec![4], vec![], vec![5, 6, 7], vec![], vec![8], vec![], vec![]]);
+    graph.rows[1].generation = Generation { level: 4, date: 500 };
+    graph.rows[3].generation = Generation { level: 20, date: 1 };
+    graph.rows[5].generation = Generation { level: 8, date: 10 };
+    graph.rows[7].generation = Generation { level: 2, date: 700 };
+    PEAK.set(0);
+    EDGES.set(0);
+    graph.generations()?;
+    assert_eq!(EDGES.get(), 8);
+    assert_eq!(PEAK.get(), 2 * size_of::<(usize, Generation)>());
+    assert!(graph.order.is_empty());
+    for (i, level, date) in [(4, 9, 701), (2, 10, 702), (0, 21, 703)] {
+        let g = graph.rows[i].generation;
+        assert_eq!((g.level, g.date), (level, date));
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_parent_cycles_and_date_overflow_still_fail() {
     for parents in [vec![vec![0]], vec![vec![1, 2], vec![], vec![3], vec![1, 0]]] {
         assert_eq!(plan(&parents).generations().unwrap_err().to_string(), "corrupt data: cycle in commit ancestry");

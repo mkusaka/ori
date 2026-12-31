@@ -3808,9 +3808,9 @@ commit-graph writer and verifier in `history/src/graph/dates.rs`.
   The separate check for mixed zero and nonzero generations is outside
   this predicate.
 
-The parent sequence is supplied, not reconstructed from DFS frames. This
-checks neither traversal, cycle detection and base-layer resolution nor
-whole-table allocation and publication. Controls discard a saved date,
+F166–F168 take a resolved parent sequence. F172–F174 check the saved
+continuations separately. Neither proof covers the entire traversal, cycle
+detection, base-layer resolution, whole-table allocation or publication. Controls discard a saved date,
 saturate instead of rejecting overflow, and allow a tie in corrected mode.
 
 ### F169–F171 — overflow sizing and ownership across row orders (F163 root)
@@ -3837,6 +3837,32 @@ byte size. It does not assume an overflow count or distinct dates. Native
 sorting, the enclosing writer loops, byte conversion and I/O are not proved.
 Controls move the indirect threshold, clear a tag after emission and admit
 an out-of-range pointer at the end of GDO2.
+
+### F172–F174 — nested generation continuations (F163 root)
+
+`compat/verify/graph_frames.rs` checks `history/src/graph/dates.rs` as
+used by `Plan::generations` in `graph/write.rs`.
+
+* F172: production `suspend` pushes the next absolute edge and both saved
+  maxima only for a merge. `resume` pops exactly that frame, restores
+  the upper bound from the child's edge range and merges the completed
+  parent. A missing frame fails. A single-parent return leaves the stack
+  and the exhausted cursor untouched.
+* F173: `restore` starts with an arbitrary exhausted cursor, not necessarily
+  one pointing into the child's edge array. For a merge the resumed range
+  starts exactly after the suspended edge. Folding its suffix yields the
+  maxima for the whole child and exhausts the cursor again.
+* F174: `walk` nests these transitions along an arbitrary supplied path.
+  Each completion fills the pending parent slot of the next row. Success
+  restores the original stack and yields the F167 result at every level.
+  Early failure identifies a parent date overflow in the next unfinished
+  row; there is no rollback claim for the temporary stack on failure.
+
+The path supplies valid absolute ranges, one in-range suspended edge per
+row, the other resolved parents and a completed leaf. The proof does not
+establish that DFS selects this path or that it visits every graph row.
+Controls save the wrong edge, treat a merge as linear and lose the saved
+maxima on return.
 
 ## Properties
 

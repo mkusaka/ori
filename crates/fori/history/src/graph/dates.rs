@@ -1,4 +1,5 @@
 //! CDAT stores a 30-bit level and a 34-bit time. GDA2 offsets count from that stored time.
+use std::ops::Range;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
@@ -23,6 +24,51 @@ pub(super) struct Generation {
 #[inline]
 pub(super) fn merge(saved: Generation, parent: Generation) -> Generation {
     Generation { level: saved.level.max(parent.level), date: saved.date.max(parent.date) }
+}
+
+#[cfg_attr(verus_only, verus_spec(
+    ensures final(frames)@ == if count > 1 { old(frames)@.push((remaining.start, maximum)) } else { old(frames)@ },
+))]
+#[inline]
+pub(super) fn suspend(
+    frames: &mut Vec<(usize, Generation)>,
+    count: usize,
+    remaining: &Range<usize>,
+    maximum: Generation,
+) {
+    if count > 1 {
+        frames.push((remaining.start, maximum));
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures edges.end == edges.start + 1 ==> ret == Some(parent) && final(frames)@ == old(frames)@ &&
+            *final(remaining) == *old(remaining),
+        edges.end != edges.start + 1 && old(frames)@.len() == 0 ==> ret is None &&
+            final(frames)@ == old(frames)@ && *final(remaining) == *old(remaining),
+        edges.end != edges.start + 1 && old(frames)@.len() > 0 ==> {
+            let (next, saved) = old(frames)@.last();
+            &&& final(frames)@ == old(frames)@.drop_last()
+            &&& final(remaining).start == next && final(remaining).end == edges.end
+            &&& ret is Some
+            &&& ret->Some_0.level == if saved.level >= parent.level { saved.level } else { parent.level }
+            &&& ret->Some_0.date == if saved.date >= parent.date { saved.date } else { parent.date }
+        },
+))]
+#[inline]
+pub(super) fn resume(
+    frames: &mut Vec<(usize, Generation)>,
+    edges: &Range<usize>,
+    remaining: &mut Range<usize>,
+    parent: Generation,
+) -> Option<Generation> {
+    if matches!(edges.end.checked_sub(edges.start), Some(1)) {
+        // The exhausted range is also correct for this child.
+        return Some(parent);
+    }
+    let (next, saved) = frames.pop()?;
+    *remaining = next..edges.end;
+    Some(merge(saved, parent))
 }
 
 #[cfg_attr(verus_only, verus_spec(ret =>

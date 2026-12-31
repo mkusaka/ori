@@ -278,11 +278,10 @@ impl<'a, H: HashKind> Plan<'a, H> {
                         }
                         if parent.level == 0 {
                             path.push(index);
-                            if self.rows.get(index).ok_or_else(invalid)?.parents.len() > 1 {
-                                merges.push((range.start, maximum));
-                                #[cfg(test)]
-                                generation_tests::observe(&merges);
-                            }
+                            let count = self.rows.get(index).ok_or_else(invalid)?.parents.len();
+                            dates::suspend(&mut merges, count, &range, maximum);
+                            #[cfg(test)]
+                            generation_tests::observe(&merges);
                             index = local;
                             let row = self.rows.get_mut(index).ok_or_else(invalid)?;
                             row.generation.level = HIGH;
@@ -304,15 +303,8 @@ impl<'a, H: HashKind> Plan<'a, H> {
                     let parent = row.generation;
                     index = child;
                     let edges = &self.rows.get(index).ok_or_else(invalid)?.parents;
-                    if edges.len() == 1 {
-                        // The exhausted range is also correct for this child.
-                        maximum = parent;
-                        continue;
-                    }
-                    let (next, saved) = merges.pop().ok_or_else(invalid)?;
-                    range = next..edges.end;
-                    maximum = saved;
-                    parent
+                    maximum = dates::resume(&mut merges, edges, &mut range, parent).ok_or_else(invalid)?;
+                    continue;
                 };
                 maximum = dates::merge(maximum, parent);
             }
