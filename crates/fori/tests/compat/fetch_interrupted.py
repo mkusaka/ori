@@ -1443,6 +1443,85 @@ def family_preflight(base, cli, trace, table):
     print(algo, 'family preflight preserved receipt and avoided earlier contact; retry PASS', flush=True)
 
 
+def staged_mixed_tags(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.git('clone -q --no-local . ../source')
+    r.git('-C ../source commit --allow-empty -qm middle')
+    r.git('-C ../source branch middle')
+    r.git('-C ../source tag -a -m release release')
+    middle = r.git('-C ../source rev-parse HEAD')
+    tag = r.git('-C ../source rev-parse release')
+    r.git('-C ../source commit --allow-empty -qm tip')
+    tip = r.git('-C ../source rev-parse HEAD')
+    (r.dot/'modules').mkdir()
+    r.git('remote add -t main one ../source')
+    r.git('config remote.one.tagOpt --no-tags')
+    r.git('remote add -t middle two ../source')
+    r.git('remote add -t middle other ../source/.')
+    r.git('remote add -t main last last:src')
+    receipt = r.dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    before = r.git('for-each-ref')
+    config = (r.dot/'config').read_bytes()
+    ssh = base/'ssh'
+    ssh.write_text('''#!/bin/sh
+set -eu
+test "$1" = last
+cp ../packets ../planned
+for oid in "$TIP" "$MIDDLE" "$TAG"; do
+    if git --no-lazy-fetch cat-file -e "$oid" 2>/dev/null; then exit 2; fi
+done
+test "$(cat .git/FETCH_HEAD)" = previous
+test -z "$(git for-each-ref refs/remotes refs/tags)"
+touch ../private
+if test -f ../stop; then exit 1; fi
+exec git-upload-pack ../source
+''')
+    ssh.chmod(0o755)
+    packets = base/'packets'
+    r.env.update(GIT_SSH=str(ssh.resolve()), GIT_SSH_VARIANT='simple', TIP=tip.decode(), MIDDLE=middle.decode(),
+                 TAG=tag.decode(), GIT_TRACE_PACKET=str(packets.resolve()))
+    stop = base/'stop'
+    stop.touch()
+    for mode, setting in [('other', None), ('service', 'remote.two.uploadpack=git-upload-pack'),
+                          ('producer', 'remote.one.uploadpack=git-upload-pack'), ('include', 'remote.two.negotiationInclude=HEAD'),
+                          ('hidden', 'fetch.hideRefs=refs/remotes/one'), ('restrict', 'remote.two.negotiationRestrict=main'),
+                          ('unadvertised', None), ('disconnect', None), ('retry', None)]:
+        if mode == 'unadvertised':
+            r.git('-C ../source config uploadpack.hideRefs HEAD')
+        if mode == 'retry':
+            stop.unlink()
+        packets.write_bytes(b'')
+        args = ['-c', setting] if setting else []
+        peer = 'other' if mode == 'other' else 'two'
+        result = r.run([*args, '-c', 'protocol.version=2', 'fetch', '-q', '--jobs=1', '--multiple', 'one', peer, 'last'], exe=cli)
+        if mode == 'unadvertised':
+            r.git('-C ../source config --unset uploadpack.hideRefs')
+        assert (base/'private').exists(), (mode, result)
+        (base/'private').unlink()
+        planned = (base/'planned').read_bytes()
+        wants = [line.split(b'upload-pack< want ')[1].split()[0] for line in planned.splitlines() if b'upload-pack< want ' in line]
+        if mode in ('disconnect', 'retry'):
+            assert wants == [tip, tag] and b'upload-pack< have '+tip in planned, (mode, wants)
+        else:
+            assert wants == [tip, middle, tag] and b'upload-pack< have '+tip not in planned, (mode, wants)
+        assert (r.dot/'config').read_bytes() == config
+        assert not list(r.dot.rglob('*.lock')) and not list(r.dot.rglob('*.keep'))
+        if mode == 'retry':
+            assert not result.returncode, result
+            assert r.git('rev-parse one/main') == r.git('rev-parse last/main') == tip
+            assert r.git('rev-parse two/middle') == middle and r.git('rev-parse release') == tag
+            assert [line.split(b'\t')[0] for line in receipt.read_bytes().splitlines()] == [tip, middle, tag, tip]
+        else:
+            assert result.returncode and r.git('for-each-ref') == before, result
+            assert receipt.read_bytes() == b'previous\n' and not list(r.packs.iterdir())
+            for oid in (tip, middle, tag):
+                assert r.run('--no-lazy-fetch cat-file -e '+oid.decode()).returncode
+        r.git('--no-lazy-fetch fsck --full --strict')
+        print(algo, 'staged mixed tags', mode, 'PASS', flush=True)
+
+
 def staged_alias_promises(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -1841,6 +1920,7 @@ def check(base, cli):
         staged_alias_retry(base/('interior-cut'+str(table)), cli, trace, table, interior=True, peer_cut=True)
         staged_alias_boundary(base/('alias-boundary'+str(table)), cli, trace, table)
         staged_alias_promises(base/('alias-promises'+str(table)), cli, trace, table)
+        staged_mixed_tags(base/('mixed-tags'+str(table)), cli, trace, table)
         family_preflight(base/('family'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)

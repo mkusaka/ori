@@ -449,7 +449,7 @@ pub(crate) fn try_fetch<H: HashKind>(
 }
 
 pub(crate) struct Haves<H: HashKind> {
-    // Only verified first-pack seeds can also bound the tag backfill walk.
+    // Mapped negotiation seeds are not physical connectivity stops.
     seeds: Vec<Id<H>>,
     restricted: Option<Vec<Id<H>>>,
     include: negotiate::Offers<H>,
@@ -467,6 +467,10 @@ impl<H: HashKind> Haves<H> {
             .transpose()?;
         let include = negotiate::resolve(ctx, store, include.iter().map(Vec::as_slice), true)?;
         Ok(Self { seeds: Vec::new(), restricted, include: negotiate::Offers::includes(include)? })
+    }
+
+    pub(crate) fn staged_branch(id: Id<H>) -> Self {
+        Self { seeds: vec![id], restricted: None, include: Default::default() }
     }
 
     pub(crate) fn backfill(
@@ -613,8 +617,9 @@ fn receive<H: HashKind>(
     let negotiate = !options.refetch && options.algorithm != Algorithm::Noop;
     // connected.c omits --all on depth requests. An existing ref can point
     // into the very history whose completeness we must establish.
+    let physical = if rows.is_empty() { seeds.as_slice() } else { &[] };
     let haves =
-        if negotiate && depth.is_none() { local_haves(options, refs, store, &excluded, seeds)? } else { Vec::new() };
+        if negotiate && depth.is_none() { local_haves(options, refs, store, &excluded, physical)? } else { Vec::new() };
     // A partial repository's own refs are not proof of a complete subtree.
     let stops = if options.existing_promises { &[][..] } else { &haves[..] };
     // Use the captured cut for both the local walk and the request, without
@@ -662,7 +667,14 @@ fn receive<H: HashKind>(
             && (plumbing.is_some() || matches!(session, Download::Wire(_)))
             && (verbose || present.contains(&true) && (plumbing.is_some() || present.contains(&false)))
         {
-            common = Some(negotiate::complete(&mut walk, listing, (&wants, &mut present), verbose, options.algorithm)?);
+            common = Some(negotiate::complete(
+                &mut walk,
+                listing,
+                (&wants, &mut present),
+                seeds,
+                verbose,
+                options.algorithm,
+            )?);
         }
         if options.borrowed && !check_objects {
             // No incoming pack can vouch for a tip satisfied entirely by the cache.
@@ -789,7 +801,7 @@ fn receive<H: HashKind>(
         match common {
             Some(ids) => ids,
             None if restricted.is_some() => {
-                negotiate::complete(&mut walk, listing, (&[], &mut []), false, options.algorithm)?
+                negotiate::complete(&mut walk, listing, (&[], &mut []), seeds, false, options.algorithm)?
             }
             None => negotiate::common_tips(&mut walk, listing, &offers, options.algorithm)?,
         }

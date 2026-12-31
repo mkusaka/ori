@@ -667,6 +667,7 @@ pub(super) fn complete<H: HashKind>(
     walk: &mut Walk<'_, '_, H>,
     listing: &super::map::Listing<H>,
     (wants, present): (&[Id<H>], &mut [bool]),
+    seeds: &[Id<H>],
     verbose: bool,
     algorithm: Algorithm,
 ) -> Result<Known<H>> {
@@ -680,7 +681,7 @@ pub(super) fn complete<H: HashKind>(
     let mut roots = Vec::new();
     let mut buf = Vec::new();
     let mut chain = Vec::new();
-    for id in tips(walk.ctx, store, walk.refs, None, &[])? {
+    for id in tips(walk.ctx, store, walk.refs, None, seeds)? {
         if complete.contains(&id) {
             continue;
         }

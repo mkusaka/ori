@@ -4934,7 +4934,7 @@ def named_http(r, mode):
         assert not list((r.root/'.git').rglob('*.lock'))
 
 
-def staged_interior(r, mode, version='2', *, shallow=False, partial=False, loose=False):
+def staged_interior(r, mode, version='2', *, shallow=False, partial=False, loose=False, mixed=None):
     clone_source(r)
     client = ('-C', '../client')
     dot = r.base/'client/.git'
@@ -4977,7 +4977,7 @@ def staged_interior(r, mode, version='2', *, shallow=False, partial=False, loose
     r.setup('commit', '-qm', 'tip', '--allow-empty')
     tip = r.setup('rev-parse', 'HEAD').strip()
     targets = [('refs/heads/inner', inner)]
-    if mode == 'same':
+    if mode == 'same' or mixed == 'same':
         targets = [('refs/heads/main', tip)]
     elif mode in ('tree', 'blob'):
         name = 'refs/interior/'+mode
@@ -4986,6 +4986,8 @@ def staged_interior(r, mode, version='2', *, shallow=False, partial=False, loose
         targets = [(name, oid)]
     elif mode == 'many':
         targets.extend([('refs/heads/old', base), ('refs/heads/outer', outer)])
+    elif mixed == 'many':
+        targets.append(('refs/heads/outer', outer))
     elif mode == 'alias':
         targets *= 2
     elif mode == 'repair':
@@ -5035,6 +5037,13 @@ def staged_interior(r, mode, version='2', *, shallow=False, partial=False, loose
                 r.setup(*client, 'tag', 't', 'local')
             elif mode == 'mixed':
                 tags.insert(1, ('t', r.setup('rev-parse', 'refs/tags/t').strip()))
+                if mixed == 'two':
+                    r.setup('tag', '-a', '-m', 'second', 'u', 'inner')
+                    tags.insert(2, ('u', r.setup('rev-parse', 'refs/tags/u').strip()))
+                if mixed in ('noop', 'skipping'):
+                    r.setup(*client, 'config', 'fetch.negotiationAlgorithm', mixed)
+                if mixed == 'packed':
+                    r.setup(*client, 'config', 'fetch.unpackLimit', '1')
     if mode == 'hidden':
         r.setup(*client, 'config', 'fetch.hideRefs', 'refs/remotes/one')
     if mode == 'packed':
@@ -5068,7 +5077,12 @@ def staged_interior(r, mode, version='2', *, shallow=False, partial=False, loose
         assert wants == [tip, other], wants
         assert r.setup(*client, '--no-lazy-fetch', 'cat-file', 'blob', blob.decode()) == b'separate\n'
     elif mode == 'mixed':
-        assert wants[0] == tip and wants.count(tags[1][1]) == 1, wants
+        # Only the annotation objects are absent. The earlier tracked tip
+        # is advertised again as HEAD and participates in negotiation.
+        assert wants == [tip]+[oid for name, oid in tags if name in ('t', 'u')], wants
+        haves = [line.split(b'fetch> have ')[1] for line in trace.splitlines() if b'fetch> have ' in line]
+        expected = {'noop': [], 'skipping': [base, tip]}.get(mixed, [base, tip, inner])
+        assert haves == expected, (mixed, haves, expected)
     else:
         assert wants == [tip], (mode, wants)
         haves = [line.split(b'fetch> have ')[1] for line in trace.splitlines() if b'fetch> have ' in line]
@@ -16538,6 +16552,17 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
          'fetch.family-tags': lambda r: family_backfill(r, False),
          'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.serial-mixed-partial': lambda r: staged_interior(r, 'mixed', partial=True),
+         'fetch.serial-mixed-legacy': lambda r: staged_interior(r, 'mixed', '0', partial=True),
+         'fetch.serial-mixed-cut': lambda r: staged_interior(r, 'mixed', shallow=True, partial=True),
+         'fetch.serial-mixed-v1': lambda r: staged_interior(r, 'mixed', '1'),
+         'fetch.serial-mixed-many': lambda r: staged_interior(r, 'mixed', mixed='many'),
+         'fetch.serial-mixed-same': lambda r: staged_interior(r, 'mixed', mixed='same'),
+         'fetch.serial-mixed-two': lambda r: staged_interior(r, 'mixed', mixed='two'),
+         'fetch.serial-mixed-two-partial': lambda r: staged_interior(r, 'mixed', mixed='two', partial=True),
+         'fetch.serial-mixed-skip': lambda r: staged_interior(r, 'mixed', mixed='skipping'),
+         'fetch.serial-mixed-noop': lambda r: staged_interior(r, 'mixed', mixed='noop'),
+         'fetch.serial-mixed-packed': lambda r: staged_interior(r, 'mixed', mixed='packed'),
          'fetch.serial-partial-same': lambda r: staged_interior(r, 'same', partial=True),
          'fetch.serial-partial-inner': lambda r: staged_interior(r, 'inner', '0', partial=True),
          'fetch.serial-partial-three': lambda r: staged_interior(r, 'three', partial=True),

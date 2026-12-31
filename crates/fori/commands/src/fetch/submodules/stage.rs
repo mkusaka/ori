@@ -56,6 +56,7 @@ pub(crate) struct Pending<H: HashKind> {
     pub(super) opts: Options,
     scratch: Arc<Claimed>,
     reused: bool,
+    can_offer: bool,
     shallow: Option<transfer::shallow::Boundary<H>>,
     packs: Vec<ReceivedPack<H>>,
     rows: Vec<Row<H>>,
@@ -75,7 +76,27 @@ pub(crate) struct Pending<H: HashKind> {
 #[derive(Default)]
 pub(super) struct Serial<H: HashKind> {
     tags: HashSet<Vec<u8>>,
-    producer: Option<(Arc<Claimed>, Vec<Id<H>>)>,
+    producer: Option<Producer<H>>,
+}
+
+struct Producer<H: HashKind> {
+    scratch: Arc<Claimed>,
+    cut: Vec<Id<H>>,
+    offer: Option<(Vec<u8>, Id<H>)>,
+}
+
+// Only direct local peers with ordinary negotiation on both sides can use
+// a staged branch as a negotiation hint. Object-only reuse is separate.
+fn can_offer(ctx: &Context<'_>, opts: &Options, remote: &config::Remote<'_>) -> Result<bool> {
+    use fori_net::endpoint::Endpoint;
+    let config = &ctx.repo.config;
+    Ok(!opts.dry_run
+        && opts.restrict.is_empty()
+        && opts.include.is_empty()
+        && config.raw("fetch.hiderefs").is_none()
+        && config.raw("transfer.hiderefs").is_none()
+        && matches!(Endpoint::parse(&remote.url), Ok(Endpoint::Local(_) | Endpoint::File(_)))
+        && opts.service(config, remote)?.is_none())
 }
 
 // A private alternate may supply blob promises, but never missing history
@@ -125,7 +146,17 @@ impl<H: HashKind> Serial<H> {
             && plan.shallow.as_ref().is_none_or(|b| !b.changed())
         {
             let cut = plan.shallow.as_ref().map(|b| b.original.clone()).unwrap_or_default();
-            self.producer = Some((plan.scratch.clone(), cut));
+            // updates::decide verified that branch sources name commits.
+            let offer = plan
+                .rows
+                .iter()
+                .find(|row| {
+                    plan.can_offer
+                        && row.source.starts_with(b"refs/heads/")
+                        && row.dest.as_ref().is_some_and(|name| name.starts_with(b"refs/remotes/"))
+                })
+                .map(|row| (plan.url.clone(), row.new));
+            self.producer = Some(Producer { scratch: plan.scratch.clone(), cut, offer });
         }
     }
 }
@@ -245,16 +276,17 @@ pub(super) fn prepare<H: HashKind>(
     }
     // Compare the original order, not the canonical private shallow file.
     let cut = shallow.as_ref().map_or(&[][..], |b| b.original.as_slice());
+    let share = serial.is_some() && can_share(&opts) && matches!(session, transfer::source::Download::Wire(_));
+    let negotiate = share && can_offer(ctx, &opts, remote)?;
     let candidate = serial
         .and_then(|s| s.producer.as_ref())
-        .filter(|(_, prior_cut)| {
-            can_share(&opts) && prior_cut == cut && matches!(session, transfer::source::Download::Wire(_))
-        })
-        .map(|(prior, _)| staged_store(ctx, &scratch, Some(prior)))
+        .filter(|prior| share && prior.cut == cut)
+        .map(|prior| staged_store(ctx, &scratch, Some(&prior.scratch)).map(|store| (prior, store)))
         .transpose()?;
     // Select tags against the prior pack even if a new annotated tag
     // requires an independent transfer.
-    let plan = opts.plan(&list, remote, &specs, &configured, candidate.as_ref().unwrap_or(&store), &mut session)?;
+    let view = candidate.as_ref().map_or(&store, |(_, store)| store);
+    let plan = opts.plan(&list, remote, &specs, &configured, view, &mut session)?;
     // find_non_local_tags skips names, not target IDs. Explicit mappings
     // still require their own receipt and update checks.
     let skip_planned = |rows: &mut Vec<updates::Mapped<'_, H>>| {
@@ -303,21 +335,41 @@ pub(super) fn prepare<H: HashKind>(
             return Ok(None);
         }
     }
-    // Never negotiate against a private alternate. Reject a mixed map in
-    // one batch, then verify the union of the remaining roots in one walk.
-    let mut reused = false;
-    if let Some(candidate) = candidate
+    // Missing automatic tags may need a pack even when every branch
+    // connects. Verify the covered map and the negotiation root together.
+    let mut local = false;
+    let mut mixed = None;
+    if let Some((prior, candidate)) = candidate
         && !rows.is_empty()
         && !rows.iter().any(|row| row.virtual_tree(empty))
     {
-        let ids: Vec<_> = rows.iter().map(|row| row.new).collect();
+        let mut ids: Vec<_> = rows.iter().map(|row| row.new).collect();
         let mut present = Vec::new();
         candidate.probe(&ids, &mut present)?;
-        if !present.contains(&false) {
+        let complete = !present.contains(&false);
+        // Require the same URL and a fresh advertisement of the prior tip.
+        let branch = if !complete
+            && negotiate
+            && let Some((url, id)) = &prior.offer
+            && *url == remote.url
+            && rows.iter().zip(&present).all(|(row, found)| *found || row.entry == Entry::AutoTag)
+            && list.advertised().any(|(_, tip)| tip == *id)
+        {
+            Some(*id)
+        } else {
+            None
+        };
+        if let Some(id) = branch {
+            let mut found = present.into_iter();
+            ids.retain(|_| found.next() == Some(true));
+            ids.push(id);
+        }
+        if complete || branch.is_some() {
             match receive::verify_reused(&options, &*refs, &candidate, &ids, cut) {
                 Ok(true) => {
+                    mixed = branch.map(receive::Haves::staged_branch);
                     store = candidate;
-                    reused = true;
+                    local = complete;
                 }
                 Ok(false) => {}
                 Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {}
@@ -325,12 +377,20 @@ pub(super) fn prepare<H: HashKind>(
             }
         }
     }
-    let received = if reused {
+    let received = if local {
         session.finish().map_err(transfer::transport_error).map(|()| None)
     } else {
         let listing = (!by_id).then_some(&list);
-        receive::try_fetch(&options, (session, listing), opts.depth.clone(), &*refs, &store, (&mut rows, empty), &haves)
-            .and_then(receive::Receipt::into_pack)
+        receive::try_fetch(
+            &options,
+            (session, listing),
+            opts.depth.clone(),
+            &*refs,
+            &store,
+            (&mut rows, empty),
+            mixed.as_ref().unwrap_or(&haves),
+        )
+        .and_then(receive::Receipt::into_pack)
     };
     if depth == 0 && received.as_ref().is_err_and(super::super::wire_failure) {
         invalidate_head::<H>(ctx, &opts)?;
@@ -339,7 +399,7 @@ pub(super) fn prepare<H: HashKind>(
     // The server may have resolved a named want to a newer tip.
     let mut tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect::<Vec<_>>();
     let backfill;
-    if plan.follow_tags && !reused {
+    if plan.follow_tags && !local {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
         let mut extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
         skip_planned(&mut extra);
@@ -361,6 +421,11 @@ pub(super) fn prepare<H: HashKind>(
             tips.extend(ids);
             rows.extend(extra);
         }
+    }
+    // A tag-only reply can still change a named want. Prove the combined
+    // map in private before allowing the first peer to publish anything.
+    if mixed.is_some() && !receive::verify_reused(&options, &*refs, &store, &tips, cut)? {
+        return Err(Error::invalid("shallow boundary changed during grouped fetch"));
     }
     if !required.is_empty() {
         let mut found = Vec::new();
@@ -524,9 +589,10 @@ pub(super) fn prepare<H: HashKind>(
     }
     Ok(Some(Pending {
         replay,
+        can_offer: negotiate,
         opts,
         scratch: Arc::new(scratch),
-        reused,
+        reused: local || mixed.is_some(),
         shallow,
         packs,
         rows: rows.iter().map(Row::own).collect(),
