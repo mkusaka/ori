@@ -24,7 +24,7 @@ def mappings(kind):
     return exact
 
 
-def serve(mode):
+def serve(mode, *, mapped=False):
     kind, case = mode.split('-', 1)
     root = Path(os.environ['HOME'])
     inp, out = sys.stdin.buffer, sys.stdout.buffer
@@ -43,7 +43,7 @@ def serve(mode):
             specs.reverse()
         if case == 'missing-map':
             specs.remove(MAIN+b':'+DEST[MAIN])
-        if case == 'head-map':
+        if mapped or case == 'head-map':
             specs.append(HEAD+b':'+PRIVATE+b'default')
         for spec in specs:
             out.write(b'refspec '+spec+b'\n')
@@ -61,7 +61,7 @@ def serve(mode):
                     rows = {MAIN: new}
                 if case in ('mixed', 'shift'):
                     rows[MAIN] = b'?'
-                if case in ('unknown', 'unmatched', 'missing', 'foreign'):
+                if case in ('unknown', 'unmatched', 'missing', 'foreign', 'deferred-wrong', 'no-match'):
                     rows = dict.fromkeys(ROWS, b'?')
                 if case == 'mismatch':
                     rows[SIDE] = new
@@ -69,7 +69,8 @@ def serve(mode):
                 lines = [oid+b' '+name for name, oid in rows.items()]
                 if case == 'reverse':
                     lines.reverse()
-                out.write(b':object-format '+os.environ['FORMAT'].encode()+b'\n'+head+b' HEAD\n')
+                lines.insert(len(lines) if case == 'last' else 0, head+b' HEAD')
+                out.write(b':object-format '+os.environ['FORMAT'].encode()+b'\n')
                 out.write(b'\n'.join(lines)+b'\n\n')
             elif cmd == b'import HEAD':
                 names = []
@@ -78,8 +79,12 @@ def serve(mode):
                     names.append(line[7:])
                 key = {frozenset([MAIN]): 'main', frozenset([ALIAS]): 'alias', frozenset([SIDE]): 'side',
                        frozenset(ROWS): 'full', frozenset(ROWS[:-1]): 'heads'}[frozenset(names)]
-                if case in ('shift', 'missing', 'foreign', 'extra', 'substitute'):
-                    key = 'alias' if case == 'substitute' else case
+                if case in ('shift', 'missing', 'foreign', 'extra', 'wrong', 'only', 'no-match', 'wrong-branch'):
+                    key = case
+                if case == 'substitute':
+                    key = 'alias'
+                if case == 'deferred-wrong':
+                    key = 'wrong'
                 stream = (root/(kind+'-'+key)).read_bytes()
                 out.write(stream[:-5] if case == 'cut' else stream)
                 out.flush()
@@ -92,11 +97,7 @@ def serve(mode):
             out.flush()
 
 
-def check(root, client, fmt):
-    git, env, setup, invoke, old, new = fixture(root, fmt)
-    env['DRIVER'] = str(Path(__file__).resolve())
-    copy = root/'copy'
-    tips = {ALIAS: new, MAIN: new, SIDE: old, BASE: old}
+def prepare(root, setup, old, new):
     for kind in ('exact', 'branches', 'tags', 'one'):
         options = [b'--refspec='+spec for spec in mappings(kind)]
 
@@ -118,12 +119,18 @@ def check(root, client, fmt):
             (root/'exact-shift').write_bytes(stream(*ROWS))
             setup('-C', 'source', 'update-ref', MAIN, new, old)
 
+
+def comparisons(root, client, fmt, driver, *, mapped=False):
+    git, env, setup, invoke, old, new = fixture(root, fmt)
+    env['DRIVER'] = str(Path(driver).resolve())
+    copy = root/'copy'
+
     def pair(kind, case, default, branch, *flags):
         setup('config', '--global', 'init.defaultBranch', default)
         single = '--single-branch' in flags
         bare = '--bare' in flags or '--mirror' in flags
         wanted = [branch] if single or kind == 'one' else ROWS[:-1] if '--no-tags' in flags else ROWS
-        ids = tips.copy()
+        ids = {ALIAS: new, MAIN: new, SIDE: old, BASE: old}
         if case == 'shift':
             ids[MAIN] = old
         selected = SIDE if 'topic' in flags else branch
@@ -132,15 +139,18 @@ def check(root, client, fmt):
             destinations.update({name: PRIVATE+name[5:] for name in ROWS[:-1]})
         if kind == 'tags':
             destinations[BASE] = PRIVATE+b'tags/base'
+        expected = [destinations[n]+b' '+ids[n] for n in wanted]
+        if mapped:
+            expected.append(PRIVATE+b'default '+ids[branch])
         states = []
         for tool in (git, client):
             result, names = invoke(tool, kind+'-'+case, flags)
             assert result.returncode == 0, (tool.name, kind, case, names, result.stderr[:180])
-            assert names[0] == HEAD and sorted(names[1:]) == sorted(wanted), names
+            assert names == [HEAD]+(list(reversed(wanted)) if case == 'reverse' else wanted), names
             assert setup('-C', 'copy', 'symbolic-ref', HEAD).strip() == selected
             assert setup('-C', 'copy', 'rev-parse', HEAD).strip() == ids[selected]
             private = setup('-C', 'copy', 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/private')
-            assert private.splitlines() == sorted(destinations[n]+b' '+ids[n] for n in wanted), private
+            assert private.splitlines() == sorted(expected), private
             refs = setup('-C', 'copy', 'for-each-ref', '--format=%(refname) %(objectname) %(symref)')
             if bare:
                 assert b'refs/remotes/' not in refs and not (copy/'data').exists()
@@ -157,6 +167,13 @@ def check(root, client, fmt):
         assert states[0] == states[1], (kind, case, flags, states)
         print(fmt, kind, case, default, branch, flags, 'paired', flush=True)
 
+    return git, env, setup, invoke, old, new, pair
+
+
+def check(root, client, fmt):
+    git, env, setup, invoke, old, new, pair = comparisons(root, client, fmt, __file__)
+    prepare(root, setup, old, new)
+    copy = root/'copy'
     for kind in ('exact', 'branches', 'tags'):
         pair(kind, 'plain', 'main', MAIN)
         pair(kind, 'plain', 'other', ALIAS, '--single-branch')
@@ -174,11 +191,11 @@ def check(root, client, fmt):
         return
 
     setup('config', '--global', 'init.defaultBranch', 'main')
-    for case, flags in [('absent', []), ('unknown-head', []), ('head-map', []), ('missing-map', []),
+    for case, flags in [('absent', []), ('unknown-head', []), ('missing-map', []),
                         ('missing-map', ['--single-branch']), ('unknown', ['--single-branch']), ('plain', ['--revision=HEAD'])]:
         result, names = invoke(client, 'exact-'+case, flags)
         assert result.returncode == 128 and not names and not copy.exists(), (case, names, result.stderr[:180])
-    for case in ('unmatched', 'missing', 'foreign', 'mismatch', 'extra', 'substitute', 'cut', 'late'):
+    for case in ('head-map', 'unmatched', 'missing', 'foreign', 'mismatch', 'extra', 'substitute', 'cut', 'late'):
         single = case in ('extra', 'substitute')
         result, names = invoke(client, 'exact-'+case, ['--single-branch'] if single else [])
         assert result.returncode == 128 and not copy.exists(), (case, result.stderr[:180])

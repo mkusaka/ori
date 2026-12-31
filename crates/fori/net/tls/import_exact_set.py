@@ -163,8 +163,8 @@ def check(root, client, fmt):
         assert result.returncode == 128 and not copy.exists(), (mode, result.stderr[:180])
         assert calls.read_bytes().splitlines() == [b'capabilities'], (mode, calls.read_bytes())
     print(fmt, 'twelve invalid mapping sets rejected at capabilities', flush=True)
-    for mode, flags in [('unmapped', ['--revision=main']), ('plain', []), ('plain', ['--single-branch']),
-                        ('plain', ['--mirror']), ('plain', ['--revision='+new.decode()])]:
+    for mode, flags in [('unmapped', ['--revision=main']), ('unmapped', []), ('unmapped', ['--single-branch']),
+                        ('unmapped', ['--mirror']), ('plain', ['--revision='+new.decode()])]:
         result, names = invoke(client, mode, flags)
         assert result.returncode == 128 and not names and not copy.exists(), (mode, names, result.stderr[:180])
     for mode in ('extra', 'substitute', 'wrong-head', 'public', 'mismatch', 'cut', 'late'):

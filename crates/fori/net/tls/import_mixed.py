@@ -54,7 +54,7 @@ def serve(mode):
             mappings.pop()
         if case == 'fallback':
             out.write(b'connect\n')
-        if case in ('direct', 'symbolic'):
+        if case in ('direct', 'symbolic', 'unmatched'):
             mappings.append(HEAD+b':'+EXACT[HEAD])
         if case == 'unused':
             prefix = TAGS if kind == 'branches' else HEADS
@@ -78,6 +78,8 @@ def serve(mode):
                 if case == 'mismatch':
                     rows[BASE] = new
                 head = new if case in ('direct', 'no-head-map') else b'@'+MAIN
+                if case == 'unmatched':
+                    head = b'1'*len(new)
                 out.write(b':object-format '+os.environ['FORMAT'].encode()+b'\n'+head+b' HEAD\n')
                 for name, oid in rows.items():
                     out.write(oid+b' '+name+b'\n')
@@ -177,7 +179,7 @@ def check(root, client, fmt):
         pair('symbolic', [MAIN], '--revision=HEAD')
         if client == git:
             continue
-        for case, flags in [('no-head-map', ['--revision=HEAD']), ('direct', []), ('direct', ['--single-branch'])]:
+        for case, flags in [('no-head-map', ['--revision=HEAD']), ('unmatched', []), ('unmatched', ['--single-branch'])]:
             result, names = invoke(client, kind+'-'+case, flags)
             assert result.returncode == 128 and not names and not copy.exists(), (case, names, result.stderr[:150])
         for case in ('missing', 'wrong', 'short', 'mismatch', 'extra', 'late'):

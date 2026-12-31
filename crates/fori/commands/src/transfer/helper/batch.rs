@@ -321,12 +321,8 @@ impl Batch {
             let spec = crate::transfer::refspec::Spec::fetch(raw)?;
             mappings.insert(spec.source, spec);
         }
-        // Inferring a branch cannot account for a separate private result for HEAD itself.
         let maps_head = mappings.contains_key(b"HEAD".as_slice());
-        if maps_head && selected.is_none() && head.is_none() {
-            return Err(Error::unsupported("selection outside exact helper mapping"));
-        }
-        let import_head = maps_head && selected.as_deref() == Some(b"HEAD");
+        let head_only = maps_head && selected.as_deref() == Some(b"HEAD");
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
         // Single-branch requests need a name now. A full import can resolve '?' before choosing.
         let mut deferred = None;
@@ -345,18 +341,21 @@ impl Batch {
             _ => None,
         };
         let head = head.or(inferred);
-        let checkout = selected.as_deref().or(head).filter(|name| import_head || *name != b"HEAD");
+        let checkout = selected.as_deref().or(head).filter(|name| head_only || *name != b"HEAD");
         if checkout.is_none() && deferred.is_none() {
             return Err(Error::unsupported("remote import HEAD"));
         }
         let mut remaining = 64 * 1024;
         let mut expected = HashMap::new();
         let mut request = Vec::new();
-        if inferred.is_some() || deferred.is_some() {
-            // HEAD has no private mapping. Only the matching branch may supply its verified tip.
+        let guessing = inferred.is_some() || deferred.is_some();
+        if guessing && !maps_head {
             request.extend_from_slice(b"import HEAD\n");
         }
-        for branch in refs.iter().filter(|r| (r.name == b"HEAD") == import_head) {
+        // A mapped direct HEAD needs its own verified result, even when a branch shares its ID.
+        let mapped_head = advertised.filter(|_| head_only || (guessing && maps_head));
+        let branches = refs.iter().filter(|r| !head_only && r.name != b"HEAD");
+        for branch in mapped_head.into_iter().chain(branches) {
             let skip = single && Some(branch.name.as_slice()) != checkout;
             if branch.name.starts_with(b"refs/tags/") {
                 if skip || matches!(selection, Some(Snapshot::All { skip_tags: true, .. })) {
@@ -365,7 +364,7 @@ impl Batch {
                 if !mapped || branch.peeled.is_some() {
                     return Err(Error::unsupported("remote import tag"));
                 }
-            } else if !import_head {
+            } else if branch.name != b"HEAD" {
                 if !branch.name.starts_with(b"refs/heads/") || branch.symref.is_some() {
                     return Err(Error::unsupported("remote import branch"));
                 }
@@ -463,7 +462,7 @@ impl Batch {
         if !mapped && current.as_ref() != Some(&target) {
             return Err(mismatch());
         }
-        if import_head {
+        if head_only {
             // The verified private result already became HEAD. Do not synthesize another row.
             source.helper_refspecs = private;
             return Ok(source);
@@ -472,8 +471,16 @@ impl Batch {
         let matching_head =
             checkout.starts_with(b"refs/heads/") && direct.is_some_and(|r| r.hex.eq_ignore_ascii_case(&target));
         if mapped {
-            // The private namespace leaves the scratch HEAD unborn. Advertise only the verified source tip.
-            source.header.refs.push((b"HEAD".to_vec(), target));
+            if mapped_head.is_none() {
+                source.header.refs.push((b"HEAD".to_vec(), target));
+            } else if single {
+                // Clone narrows the listing to this branch. Both results verified the same tip.
+                for spec in &mut private {
+                    if let Some(dst) = spec.strip_prefix(b"HEAD:") {
+                        *spec = [checkout, b":", dst].concat();
+                    }
+                }
+            }
             source.helper_refspecs = private;
         } else if matches!(selection, Some(Snapshot::Revision { .. })) && selected.is_some() {
             // Without a helper refspec Git's importer writes the requested branch itself.
