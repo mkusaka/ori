@@ -4345,6 +4345,69 @@ def check_fsck_frame(repo, tool, case):
     candidate(repo, tool, 'fsck', '--full', '--strict')
 
 
+def check_sidecar_scope(repo, tool, case):
+    layout, damage = case.removeprefix('sidecar-scope-').split('-')
+    seed(repo)
+    git = repo.setup
+    git('-c', 'pack.writeReverseIndex=true', 'repack', '-adn',
+        '--write-bitmap-index' if layout == 'pack' else '--no-write-bitmap-index')
+    directory = repo.root / '.git/objects/pack'
+    per_pack = layout in ('pack', 'reverse')
+    if not per_pack:
+        git('multi-pack-index', 'write', '--bitmap', *([] if layout == 'flat' else ['--incremental']))
+    sidecar, = directory.rglob('*.rev' if layout == 'reverse' else '*.bitmap')
+    if layout in ('base', 'tip'):
+        git('commit', '--allow-empty', '-m', 'second layer')
+        git('repack', '-dn')
+        git('multi-pack-index', 'write', '--incremental', '--bitmap')
+        other, = (p for p in directory.rglob('*.bitmap') if p != sidecar)
+        if layout == 'tip':
+            sidecar = other
+    git('fsck', '--full', '--strict')
+    saved = repo.root / 'original.sidecar'
+    sidecar.rename(saved)
+    data = bytearray(saved.read_bytes())
+    if damage == 'directory':
+        sidecar.mkdir()
+    elif damage == 'link':
+        sidecar.symlink_to(saved)
+    elif damage != 'missing':
+        if damage == 'short':
+            data = data[:4]
+        else:
+            data[8 if damage == 'body' else -1] ^= 1
+        sidecar.write_bytes(data)
+    before = verification_image(repo)
+    active = layout != 'base' and damage not in ('missing', 'link')
+    for args in (['multi-pack-index', 'verify'], ['multi-pack-index', 'verify', '--progress'],
+                 ['fsck', '--full'], ['fsck-objects', '--no-full'], ['fsck', '--connectivity-only'],
+                 ['-c', 'core.multiPackIndex=false', 'fsck', '--full']):
+        expected = repo.call(repo.git, args)
+        if args[0] == 'multi-pack-index' or args[-1] == '--connectivity-only':
+            assert expected[:2] == (0, b''), (case, args, expected)
+        elif args[-1] == '--full':
+            checked = active and (args[0] != '-c' or per_pack)
+            # Reverse indexes are size-checked before mapping. A directory's
+            # size varies by filesystem and can equal the expected file size.
+            mapped = damage == 'directory' and (layout != 'reverse' or sidecar.stat().st_size == len(data))
+            status = (128 if mapped else 1) if checked else 0
+            assert expected[:2] == (status, b''), (case, args, expected)
+        actual = repo.call(tool, args)
+        assert actual[:2] == expected[:2], (case, args, expected, actual)
+        if b'invalid checksum' in expected[2]:
+            # Git names the owning .pack for reverse-index checksum failures.
+            name = sidecar.stem if layout == 'reverse' else sidecar.name
+            assert name.encode() in actual[2] and b'invalid checksum' in actual[2], (case, args, actual)
+        assert verification_image(repo) == before
+    if damage == 'directory':
+        sidecar.rmdir()
+    elif damage != 'missing':
+        sidecar.unlink()
+    saved.rename(sidecar)
+    candidate(repo, tool, 'multi-pack-index', 'verify')
+    git('fsck', '--full', '--strict')
+
+
 def check_midx_frame(repo, tool, case):
     mode = case.removeprefix('midx-frame-')
     seed(repo)
@@ -10132,6 +10195,8 @@ def main():
                   *(f'fsck-frame-{damage}-{source}' for damage in ('signature', 'version', 'count', 'short',
                     'append', 'trailer') for source in ('alone', 'sole', 'peer', 'flat', 'layer')),
                   *(f'fsck-frame-trailer-{source}' for source in ('older', 'disabled', 'loose')),
+                  *(f'sidecar-scope-{layout}-{damage}' for layout in ('pack', 'reverse', 'flat', 'layer', 'base', 'tip')
+                    for damage in ('body', 'checksum', 'short', 'directory', 'link', 'missing')),
                   *(f'midx-frame-{mode}' for mode in ('signature', 'version', 'count', 'short', 'cut', 'append',
                     'trailer', 'bitmap', 'base', 'tip', 'duplicate', 'unused', 'unindexed', 'body')),
                   *(f'verify-queued-{mode}' for mode in ('absent', 'shared', 'wrong', 'line', 'only', 'module',
@@ -10615,6 +10680,8 @@ def main():
                 check_fsck_entry(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-frame-'):
                 check_fsck_frame(repo, args.fori.resolve(), case)
+            elif case.startswith('sidecar-scope-'):
+                check_sidecar_scope(repo, args.fori.resolve(), case)
             elif case.startswith('midx-frame-'):
                 check_midx_frame(repo, args.fori.resolve(), case)
             elif case.startswith('verify-queued-'):

@@ -38,6 +38,24 @@ fn incremental_lookup_reopens_the_chain_and_checks_each_layer() -> Test {
         assert_eq!(bytes, wanted[1].1);
         fs::write(&chain, good)?;
         store.verify_multi_pack_index(&objects)?;
+
+        // Explicit inspection reports only the active path. Every storage
+        // consumer still validates the complete prefix, including older bitmaps.
+        let names = fs::read_to_string(&chain)?;
+        let paths: Vec<_> = names.lines().map(|sum| dir.join(format!("multi-pack-index-{sum}.bitmap"))).collect();
+        assert_eq!(paths.len(), 2);
+        let expected = (2, 2, Some(paths[1].clone()));
+        for path in &paths {
+            assert!(!path.exists());
+            fs::write(path, b"short")?;
+            assert_eq!(store.verify_multi_pack_entries(&objects)?, expected);
+            assert!(store.verify_multi_pack_index(&objects).is_err());
+            assert!(store.multi_pack_layout(&objects, |_, _, _| {}).is_err());
+            assert!(store.visit_multi_pack_paths(&objects, |_, _| {}).is_err());
+            assert_eq!(fs::read(path)?, b"short");
+            fs::remove_file(path)?;
+            store.verify_multi_pack_index(&objects)?;
+        }
         Ok(())
     }
     check::<Sha1>()?;

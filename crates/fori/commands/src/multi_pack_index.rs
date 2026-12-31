@@ -680,7 +680,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         )));
     }
     if matches!(action, Action::Verify) {
-        return verify(ctx, &store, dir, progress);
+        return verify(&store, dir, progress, |_| Ok(()));
     }
     let Action::Write(WriteOptions { preferred, bitmap, stdin_packs, snapshot }) = action else {
         let writer = Writer::prepare(ctx, dir, false)?;
@@ -834,13 +834,16 @@ pub(super) fn cleanup_sidecars<H: HashKind>(dir: &Path, installed: Stamp, files:
 }
 
 pub(super) fn verify<H: HashKind>(
-    ctx: &Context<'_>,
     store: &ObjectStore<H>,
     dir: &Path,
     progress: bool,
+    bitmap: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<ExitStatus> {
     match store.verify_multi_pack_entries(dir) {
-        Ok((packs, count)) => {
+        Ok((packs, count, tip)) => {
+            if let Some(path) = tip {
+                bitmap(&path)?;
+            }
             if progress && packs != 0 {
                 let mut stderr = io::stderr().lock();
                 let _ = writeln!(stderr, "Looking for referenced packfiles: {packs}, done.");
@@ -879,11 +882,7 @@ pub(super) fn verify<H: HashKind>(
                 Ok(ExitStatus::Failure)
             }
             Reason::Corrupt(message) => {
-                if let Some(file) = message.strip_prefix("invalid bitmap checksum: ") {
-                    crate::fsck::bitmap_error(ctx, &dir.join("pack").join(file));
-                } else {
-                    let _ = writeln!(io::stderr().lock(), "{message}");
-                }
+                let _ = writeln!(io::stderr().lock(), "{message}");
                 Ok(ExitStatus::Failure)
             }
             _ => {

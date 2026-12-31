@@ -13,6 +13,18 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+// Keep the rejected descriptor's size for fsck without restatting a mutable path.
+#[derive(Debug)]
+pub(crate) struct DirectorySize(pub u64);
+
+impl std::fmt::Display for DirectorySize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("non-regular pack file")
+    }
+}
+
+impl std::error::Error for DirectorySize {}
+
 /// Read-only pack and sidecar access follows symlinks to regular files, like Git.
 /// Publication and adoption must instead use `fori_core::open_regular`.
 pub fn open_pack_file(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
@@ -20,9 +32,11 @@ pub fn open_pack_file(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = File::from(open(path, flags, Mode::empty())?);
     let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::IsADirectory, DirectorySize(meta.len())));
+    }
     if !meta.is_file() {
-        let kind = if meta.is_dir() { io::ErrorKind::IsADirectory } else { io::ErrorKind::InvalidInput };
-        return Err(io::Error::new(kind, "non-regular pack file"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "non-regular pack file"));
     }
     Ok((file, meta))
 }

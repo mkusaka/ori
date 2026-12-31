@@ -104,7 +104,7 @@ impl<H: HashKind> Verified<'_, H> {
     pub fn fsck_index(&self, index: &PackIndex<H>, mut found: impl FnMut(Id<H>, ObjectKind)) -> Result<Option<Error>> {
         let mut sidecar = None;
         self.0.batch.check_index(index, None, |err| {
-            sidecar = Some(err);
+            sidecar = Some(index.fsck_reverse_error(err));
             Ok(())
         })?;
         for item in &self.0.batch.items {
@@ -218,6 +218,26 @@ impl<H: HashKind> Batch<H> {
 }
 
 impl<H: HashKind> PackIndex<H> {
+    /// Check the optional reverse sidecar under fsck's diagnostic policy.
+    pub fn fsck_reverse_index(&self) -> Result<()> {
+        self.verify_reverse_index().map_err(|err| self.fsck_reverse_error(err))
+    }
+
+    fn fsck_reverse_error(&self, err: Error) -> Error {
+        // Git rejects a wrong-sized reverse index before it tries to map it.
+        // Only a directory of exactly the expected size reaches that fatal step.
+        if let fori_core::Reason::Io { source, .. } = err.reason()
+            && let Some(size) = source.get_ref().and_then(|e| e.downcast_ref::<crate::table::DirectorySize>())
+            && size.0 != 12 + 2 * H::LEN as u64 + 4 * self.count() as u64
+        {
+            return Error::corrupt(format!(
+                "reverse-index file {} has invalid size",
+                self.path.with_extension("rev").display()
+            ));
+        }
+        err
+    }
+
     /// Check the optional reverse sidecar without inflating the pack.
     pub fn verify_reverse_index(&self) -> Result<()> {
         self.reverse()?;

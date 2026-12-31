@@ -395,6 +395,32 @@ impl<H: HashKind> Inventory<H> {
         self.errors |= 1;
     }
 
+    fn sidecar_error(&mut self, err: Error) -> Result<()> {
+        if matches!(err.reason(), fori_core::Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::IsADirectory)
+        {
+            return Err(err);
+        }
+        self.corrupt(err);
+        Ok(())
+    }
+
+    fn bitmap(&mut self, ctx: &Context<'_>, path: &Path) -> Result<()> {
+        if let Err(err) = fori_odb::verify_bitmap_checksum::<H>(path) {
+            match err.reason() {
+                fori_core::Reason::Corrupt(_) => {
+                    let _ = writeln!(
+                        stderr().lock(),
+                        "error: bitmap file '{}' has invalid checksum",
+                        diagnose::location(ctx, path).display()
+                    );
+                    self.errors |= 1;
+                }
+                _ => return self.sidecar_error(err),
+            }
+        }
+        Ok(())
+    }
+
     fn found(&mut self, id: Id<H>, kind: Option<ObjectKind>) {
         let node = lookup(&mut self.nodes, id);
         if !node.present && kind != Some(ObjectKind::Blob) {
@@ -490,22 +516,13 @@ impl<H: HashKind> Inventory<H> {
                     }
                 }
                 if !connectivity {
-                    let bitmap = pack.with_extension("bitmap");
-                    if let Err(err) = fori_odb::verify_bitmap_checksum::<H>(&bitmap) {
-                        if matches!(err.reason(), fori_core::Reason::Corrupt(_)) {
-                            bitmap_error(ctx, &bitmap);
-                            self.errors |= 1;
-                        } else {
-                            self.corrupt(err);
-                        }
-                    }
+                    self.bitmap(ctx, &pack.with_extension("bitmap"))?;
                     if !opts.full {
                         if pack.with_extension("rev").try_exists().map_err(|e| Error::io("stat", &pack, e))? {
                             let data = fori_odb::read_pack_index(&path).map_err(|e| Error::io("read", &path, e))?;
-                            if let Err(err) =
-                                PackIndex::<H>::parse(pack, data).and_then(|idx| idx.verify_reverse_index())
+                            if let Err(err) = PackIndex::<H>::parse(pack, data).and_then(|idx| idx.fsck_reverse_index())
                             {
-                                self.corrupt(err);
+                                self.sidecar_error(err)?;
                             }
                         }
                         continue;
@@ -522,7 +539,7 @@ impl<H: HashKind> Inventory<H> {
                     });
                     match checked {
                         Ok(None) => (),
-                        Ok(Some(err)) => self.corrupt(err),
+                        Ok(Some(err)) => self.sidecar_error(err)?,
                         Err(err) => {
                             self.corrupt(err);
                             // An unreadable index can also prevent further diagnostics.
@@ -791,14 +808,6 @@ impl<H: HashKind> Inventory<H> {
     }
 }
 
-pub(super) fn bitmap_error(ctx: &Context<'_>, path: &Path) {
-    let _ = writeln!(
-        stderr().lock(),
-        "error: bitmap file '{}' has invalid checksum",
-        diagnose::location(ctx, path).display()
-    );
-}
-
 fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let mut policy = Fsck::default();
@@ -839,7 +848,10 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         let check_graph = ctx.repo.config.boolean("core.commitgraph", true)?;
         let check_midx = ctx.repo.config.boolean("core.multipackindex", true)?;
         for dir in store.dirs().take(if opts.full { usize::MAX } else { 1 }) {
-            if check_midx && crate::multi_pack_index::verify(ctx, &store, dir, opts.progress)? != ExitStatus::Success {
+            if check_midx
+                && crate::multi_pack_index::verify(&store, dir, opts.progress, |path| inventory.bitmap(ctx, path))?
+                    != ExitStatus::Success
+            {
                 inventory.errors |= 1;
             }
             if check_graph

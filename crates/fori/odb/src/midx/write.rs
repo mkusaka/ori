@@ -6,7 +6,12 @@ use std::collections::{BinaryHeap, HashMap};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+enum Bitmaps<'a> {
+    VerifyAll,
+    ReportTip(&'a mut Option<PathBuf>),
+}
 
 fn reverse_marks(count: usize) -> Vec<u64> {
     vec![0; count.div_ceil(64)]
@@ -47,13 +52,17 @@ impl<H: HashKind> ObjectStore<H> {
 
     /// Explicit verification also opens the packs selected by object rows.
     /// A duplicate name with no rows needs its index checked, but not its body.
-    pub fn verify_multi_pack_entries(&self, object_dir: &Path) -> Result<(usize, u64)> {
+    /// Report the active optional bitmap for fsck without opening it. Storage
+    /// consumers instead validate every associated bitmap before using a layer.
+    pub fn verify_multi_pack_entries(&self, object_dir: &Path) -> Result<(usize, u64, Option<PathBuf>)> {
         let mut checked = std::collections::HashSet::new();
         let mut count = 0u64;
         let mut frames = Ok(());
+        let mut bitmap = None;
         let packs = self.visit_layers(
             object_dir,
             None,
+            Bitmaps::ReportTip(&mut bitmap),
             |_, index, slot| {
                 count += 1;
                 if frames.is_ok() && checked.insert(slot) {
@@ -64,7 +73,7 @@ impl<H: HashKind> ObjectStore<H> {
             |_| (),
         )?;
         frames?;
-        Ok((packs.len(), count))
+        Ok((packs.len(), count, bitmap))
     }
 
     /// Return pack checksums in MIDX order and report each selected object
@@ -99,6 +108,7 @@ impl<H: HashKind> ObjectStore<H> {
         let paths = self.visit_layers(
             object_dir,
             through,
+            Bitmaps::VerifyAll,
             |id, index, _| visit(id, &index.path),
             |sum, layer, base| {
                 // Git checks newest first. Keep validating newer layers at their
@@ -123,6 +133,7 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_layers(
             object_dir,
             None,
+            Bitmaps::VerifyAll,
             |_, _, _| {},
             |sum, layer, _| {
                 layer_end(sum, layer.count, layer.packs.len());
@@ -145,6 +156,7 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_layers(
             object_dir,
             None,
+            Bitmaps::VerifyAll,
             |_, _, _| {},
             |sum, layer, base| {
                 let preferred = if sum == tip {
@@ -174,6 +186,7 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_layers(
             object_dir,
             through,
+            Bitmaps::VerifyAll,
             |id, index, _| visit(id, index.checksum()),
             |sum, layer, _| {
                 if let Some(order) = order.as_deref_mut()
@@ -192,6 +205,7 @@ impl<H: HashKind> ObjectStore<H> {
         &self,
         object_dir: &Path,
         through: Option<Id<H>>,
+        mut bitmaps: Bitmaps<'_>,
         mut visit: impl FnMut(Id<H>, &PackIndex<H>, usize),
         mut layer_end: impl FnMut(Id<H>, &Layer, usize) -> Result<()>,
         member: impl Fn(&PackIndex<H>) -> T,
@@ -214,7 +228,7 @@ impl<H: HashKind> ObjectStore<H> {
         let mut packs = Vec::new();
         let mut prefix = 0usize;
         for layer in &midx.layers {
-            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?.into_iter().map(&member));
+            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut bitmaps, &mut visit)?.into_iter().map(&member));
             let data = layer.data.all()?;
             let checksum = Id::from_bytes(data.get(data.len().saturating_sub(H::LEN)..).ok_or_else(invalid)?)
                 .ok_or_else(invalid)?;
@@ -247,7 +261,7 @@ impl<H: HashKind> ObjectStore<H> {
                 continue;
             }
             let mut names = Vec::new();
-            Self::verify_layer(layer, indexes, &dir, &mut |id, _, _| names.push(id))?;
+            Self::verify_layer(layer, indexes, &dir, &mut Bitmaps::VerifyAll, &mut |id, _, _| names.push(id))?;
             return Ok(names);
         }
         Err(invalid())
@@ -271,7 +285,7 @@ impl<H: HashKind> ObjectStore<H> {
         let data = layer.data.all()?;
         let first = layer.packs.get(slot).copied().flatten().ok_or_else(invalid)?;
         indexes.get(first).ok_or_else(invalid)?;
-        Self::verify_layer(layer, indexes, dir, &mut |id, index, pack| {
+        Self::verify_layer(layer, indexes, dir, &mut Bitmaps::VerifyAll, &mut |id, index, pack| {
             visit(id, index.checksum(), pack == first);
         })?;
         let binding =
@@ -298,7 +312,7 @@ impl<H: HashKind> ObjectStore<H> {
             indexes.get(pack).ok_or_else(invalid)?;
             unused.insert(pack);
         }
-        Self::verify_layer(layer, indexes, dir, &mut |_, _, pack| {
+        Self::verify_layer(layer, indexes, dir, &mut Bitmaps::VerifyAll, &mut |_, _, pack| {
             unused.remove(&pack);
         })?;
         let paths = unused.into_iter().map(|pack| Ok(indexes.get(pack).ok_or_else(invalid)?.path.clone()));
@@ -309,6 +323,7 @@ impl<H: HashKind> ObjectStore<H> {
         midx: &Layer,
         indexes: &'a [super::Slot<H>],
         dir: &Path,
+        bitmaps: &mut Bitmaps<'_>,
         visit: &mut impl FnMut(Id<H>, &PackIndex<H>, usize),
     ) -> Result<Vec<&'a PackIndex<H>>> {
         let end = midx.data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
@@ -364,10 +379,16 @@ impl<H: HashKind> ObjectStore<H> {
             return Err(Error::corrupt("incorrect checksum"));
         }
         let bitmap = format!("multi-pack-index-{sum}.bitmap");
-        crate::bitmap::verify_checksum::<H>(&dir.join(&bitmap)).map_err(|err| match err.reason() {
-            fori_core::Reason::Corrupt(_) => Error::corrupt(format!("invalid bitmap checksum: {bitmap}")),
-            _ => err,
-        })?;
+        match bitmaps {
+            Bitmaps::VerifyAll => {
+                crate::bitmap::verify_checksum::<H>(&dir.join(&bitmap)).map_err(|err| match err.reason() {
+                    fori_core::Reason::Corrupt(_) => Error::corrupt(format!("invalid bitmap checksum: {bitmap}")),
+                    _ => err,
+                })?
+            }
+            // Layers are visited oldest first. Only the last bitmap is active.
+            Bitmaps::ReportTip(tip) => **tip = Some(dir.join(bitmap)),
+        }
         midx.packs
             .iter()
             .map(|slot| {
