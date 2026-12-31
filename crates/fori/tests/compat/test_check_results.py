@@ -100,7 +100,8 @@ class SavedCheck(unittest.TestCase):
         rows.sort(key=lambda row: row['part'])
         jobs, artifacts = [], []
         for part in (1, 2, 0):
-            steps = (['Refuse compatibility-format writers before touching state or stdin', self.steps[1]] if part
+            steps = (['Run ./crates/fori/ci', self.steps[0],
+                      'Refuse compatibility-format writers before touching state or stdin', self.steps[1]] if part
                      else ['Download comparison part 1', 'Download comparison part 2', 'Join native comparison parts'])
             jobs.append(self.job | dict(id=12+part, name=self.job['name'] + (f' part {part}' if part else ''),
                                         steps=[dict(name=s, conclusion='success') for s in (*steps, UPLOAD)]))
@@ -126,16 +127,46 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'joined report differs'):
             checks.check_parts(self.directory, jobs, artifacts, self.artifact['name'], self.job['name'],
                                KIND, rows[::-1], successful=True)
-        jobs[1]['conclusion'] = jobs[1]['steps'][1]['conclusion'] = 'failure'
+        for index in (0, 1):
+            with patch.dict(jobs[index]['steps'][1], conclusion='skipped'):
+                with self.assertRaisesRegex(ValueError, 'need setup'):
+                    checks.check_parts(self.directory, jobs, artifacts, self.artifact['name'], self.job['name'],
+                                       KIND, rows, successful=True)
+        jobs[1]['conclusion'] = jobs[1]['steps'][-2]['conclusion'] = 'failure'
         with self.assertRaisesRegex(ValueError, 'failed part'):
             checks.check_parts(self.directory, jobs, artifacts, self.artifact['name'], self.job['name'],
                                KIND, rows, successful=True)
+
+    def test_only_secondary_arm_sample_builds_without_restoring_clients(self):
+        kind = 'sha256-reftable'
+        name, owner, steps = checks.assignment(ARM, kind)
+        x64 = checks.assignment('ubuntu-24.04', kind)[1]
+        jobs = [self.job | dict(name=x64)]
+        artifacts, rows = [], []
+        for part in (1, 2):
+            labels = ['Run ./crates/fori/ci', 'Refuse compatibility-format writers before touching state or stdin',
+                      steps[1], UPLOAD]
+            jobs.append(self.job | dict(id=12+part, name=f'{owner} part {part}',
+                                        steps=[dict(name=s, conclusion='success') for s in labels]))
+            shard = f'{name}-part-{part}'
+            path = self.directory / (shard + '.zip')
+            rows.append(dict(part=part))
+            with ZipFile(path, 'w') as archive:
+                archive.writestr('run.json', json.dumps(rows[-1:]))
+            artifacts.append(self.artifact | dict(id=34+part, name=shard, size_in_bytes=path.stat().st_size,
+                                                  digest='sha256:' + sha256(path.read_bytes()).hexdigest()))
+        checks.check_parts(self.directory, jobs, artifacts, name, owner, kind, rows, successful=True)
+        with self.assertRaisesRegex(ValueError, 'need setup'):
+            checks.check_parts(self.directory, jobs[1:], artifacts, name, owner, kind, rows, successful=True)
+        jobs[-1]['steps'].insert(1, dict(name=steps[0], conclusion='success'))
+        with self.assertRaisesRegex(ValueError, 'unexpected restoration'):
+            checks.check_parts(self.directory, jobs, artifacts, name, owner, kind, rows, successful=True)
 
     def test_review_every_assignment_from_one_snapshot(self):
         self.save_matrix()
         with patch.object(checks, 'snapshots', wraps=checks.snapshots) as load:
             checks.audit(self.directory, HEAD, ARM, 'all', require_hg=True, against_self=True)
-        load.assert_called_once_with(self.directory, HEAD)
+        load.assert_called_once_with(self.directory, HEAD, main=False)
         text = self.output.getvalue()
         self.assertEqual(text.count('job conclusion=success'), 8)
         self.assertEqual(text.count('checked against Git control'), 4)
@@ -820,6 +851,81 @@ class SavedCheck(unittest.TestCase):
         self.save()
         with self.assertRaisesRegex(ValueError, 'Git self-comparison'):
             checks.audit(self.directory, HEAD, 'self', KIND)
+
+    def main_job(self, kind):
+        name, owner, steps = checks.assignment(ARM, kind)
+        self.job.update(workflow_name='fori', head_branch='main', name=owner.removeprefix('ci / '))
+        self.artifact['name'] = name
+        self.artifact['workflow_run']['head_branch'] = 'main'
+        self.steps = [*steps, UPLOAD]
+        self.save()
+
+    def test_direct_main_requires_explicit_workflow_branch_and_job(self):
+        self.main_job(KIND)
+        self.audit(main=True)
+        with self.assertRaisesRegex(ValueError, 'wrong workflow'):
+            self.audit()
+        for changes in (dict(workflow_name='fori branch'), dict(head_branch='fori-ci/check'),
+                        dict(run_attempt=2), dict(name='ci / ' + self.job['name'])):
+            with patch.dict(self.job, changes):
+                self.save()
+                with self.assertRaises(ValueError):
+                    self.audit(main=True)
+        self.artifact['workflow_run']['head_branch'] = 'fori-ci/check'
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'wrong artifact run'):
+            self.audit(main=True)
+        for platform, paired in [(ARM, True), ('self', False)]:
+            with self.assertRaisesRegex(ValueError, 'no Git self-comparison'):
+                checks.audit(self.directory, HEAD, platform, KIND, main=True, against_self=paired)
+
+    def test_main_overlap_failure_keeps_damage_review_independent(self):
+        self.main_job(None)
+        self.job['steps'][-2]['conclusion'] = self.job['conclusion'] = 'failure'
+        (self.directory / 'jobs.json').write_text(json.dumps(dict(total_count=1, jobs=[self.job])))
+        with patch.object(checks.overlap_results, 'audit', side_effect=AssertionError('writer failed')) as writer, \
+                patch.object(checks.damage_results, 'audit') as damage:
+            with self.assertRaisesRegex(AssertionError, 'writer failed'):
+                checks.audit(self.directory, HEAD, ARM, main=True)
+            damage.assert_called_once_with(writer.call_args.args[0])
+            damage.side_effect = ValueError('missing seed')
+            with self.assertRaisesRegex(AssertionError, 'writer failed; damage: missing seed'):
+                checks.audit(self.directory, HEAD, ARM, main=True)
+            writer.side_effect = damage.side_effect = None
+            with self.assertRaisesRegex(ValueError, 'failed job despite clean archive'):
+                checks.audit(self.directory, HEAD, ARM, main=True)
+        self.assertIn('overlap-ubuntu-24.04-arm job conclusion=failure', self.output.getvalue())
+
+    def test_helper_times_require_two_completed_linux_steps_and_verified_archive(self):
+        self.main_job(None)
+        self.job.update(started_at='2026-12-30T23:45:00Z', completed_at='2026-12-31T00:30:00Z')
+        first = dict(name='Check helper options, reference bytes and branch selection', conclusion='success',
+                     started_at='2026-12-30T23:59:59Z', completed_at='2026-12-31T00:03:10Z')
+        second = dict(name='Check helper HEAD selection and export options', conclusion='success',
+                      started_at='2026-12-31T00:03:10Z', completed_at='2026-12-31T00:11:12Z')
+        def review(steps):
+            job = self.job | dict(steps=self.job['steps'][:1] + steps + self.job['steps'][1:])
+            (self.directory / 'jobs.json').write_text(json.dumps(dict(total_count=1, jobs=[job])))
+            checks.audit(self.directory, HEAD, ARM, main=True, require_helper_times=True)
+
+        with patch.object(checks.overlap_results, 'audit'), patch.object(checks.damage_results, 'audit'):
+            review([first, second])
+            self.assertIn('191/600s, HEAD through export 482/600s', self.output.getvalue())
+            for steps in ([first], [second], [second, first], [first, first, second],
+                          [first | dict(conclusion='skipped'), second], [first, second | dict(conclusion='failure')],
+                          [first | dict(started_at='2026-12-30T23:44:59Z'), second],
+                          [first, second | dict(started_at='2026-12-31T00:03:09Z')],
+                          [first, second | dict(completed_at='2026-12-31T00:30:01Z')],
+                          [first, second | dict(completed_at=second['started_at'])]):
+                with self.assertRaises(ValueError):
+                    review(steps)
+            (self.directory / (self.artifact['name'] + '.zip')).write_bytes(b'not the archive')
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                review([first, second])
+        self.assertEqual(self.output.getvalue().count('Linux helper steps:'), 1)
+        for platform, kind in [('macos-26', None), ('self', KIND), (ARM, KIND)]:
+            with self.assertRaisesRegex(ValueError, 'Linux overlap'):
+                checks.audit(self.directory, HEAD, platform, kind, require_helper_times=True)
 
     def test_failed_overlap_is_diagnosed_but_cannot_pass(self):
         name, owner, steps = checks.assignment(ARM, None)

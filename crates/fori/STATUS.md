@@ -18,7 +18,7 @@ The [writer run at `7cc28933`](https://github.com/mkusaka/ori/actions/runs/52811
 
 [macOS at `7cc28933`](https://github.com/mkusaka/ori/actions/runs/52811262243/job/163572007080) passed 1,821 of 1,854 trials on SHA-1 reftable and all 1,208 on SHA-1 files. All 33 reftable failures involved `filter-branch` refusing to overwrite its backup on retry. Compaction was pending in 31 cases and complete in two. Only 24 faults had matching Git sites. Git's list-lock write was number 13 on macOS and 17 on Linux ARM. These failures are not evidence that recovery succeeded.
 
-[Linux ARM shard 0 at `868d9299`](https://github.com/mkusaka/ori/actions/runs/52882306311/job/163723127409) passed its 48 assigned durability checks after the commit trace correction. Of 5,136 writer trials, 5,069 passed and 67 were classified GC differences. This shard alone covers 48 of 284 durability checks and four of 36 retirement selections.
+At `868d9299`, Linux ARM shards [0](https://github.com/mkusaka/ori/actions/runs/52882306311/job/163723127409), [1](https://github.com/mkusaka/ori/actions/runs/52882306311/job/163723127445) and [3](https://github.com/mkusaka/ori/actions/runs/52882306311/job/163723127510) passed their 144 assigned durability checks after the commit trace correction. Of 15,081 writer trials, 14,947 passed and 134 were classified GC differences. The three archives cover 144 of 284 durability checks and 14 of 36 retirement selections, including all 32 SHA-256 reftable migration controls on shard 3.
 
 [Linux ARM shard 0 at `4aaef4dd`](https://github.com/mkusaka/ori/actions/runs/52869671843/job/163682160855) recorded 5,069 passes and 67 classified GC differences in 5,136 writer trials. [Shard 1](https://github.com/mkusaka/ori/actions/runs/52869671843/job/163682160810) recorded 5,067 passes and 67 classified GC differences in 5,134 trials. Both durability checks stopped before the first receipt: the expected commit sequence omitted the native `COMMIT_EDITMSG` replacement between index and commit object publication. The ordinary results do not establish durability.
 
@@ -83,6 +83,8 @@ A local Git 2.98.0 self-comparison reproduced this split. Equal-length clone pat
 The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
 
 ## Command safety checks
+
+The [Linux ARM overlap job at `db738f20`](https://github.com/mkusaka/ori/actions/runs/52887954442/job/163743418582) stopped in the branch rollback test. Replacing the first linked table now stops publication before the test can inject an error on the second link. The job did not verify that rollback or the remaining branch controls. The separate damage report covered 2,288 repositories and 13,728 commands.
 
 At [`868d9299`](https://github.com/mkusaka/ori/actions/runs/52882300307), the [Linux ARM SHA-1 files job](https://github.com/mkusaka/ori/actions/runs/52882300307/job/163723246246) reached the 60-minute limit without a native report. Each of the other three native formats had one difference among 9,068 scenarios: `tools.web-unavailable` step 2 returned 126 in Git and 1 in fori. Their eight worker slots were occupied for more than 99.9% of the measured pool intervals (3,143–3,196 seconds). This measures scheduled work, not CPU use.
 

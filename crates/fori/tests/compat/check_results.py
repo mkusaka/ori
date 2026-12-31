@@ -1,5 +1,6 @@
-"""Verify a completed fori-ci/check job and optionally its independent Git control."""
+"""Verify an assigned branch or main job and optionally its independent Git control."""
 import argparse
+from datetime import datetime
 from pathlib import Path
 import re
 from zipfile import BadZipFile
@@ -29,7 +30,7 @@ def assignment(platform, kind):
         'Check release clients and overlap output paths', 'Verify overlap schedules and transport checkpoints']
 
 
-def snapshots(directory, head):
+def snapshots(directory, head, *, main=False):
     if not re.fullmatch('[0-9a-f]{40}', head) or not re.fullmatch('[1-9][0-9]*', directory.name):
         raise ValueError('need a numbered run directory and exact head')
     run = int(directory.name)
@@ -38,9 +39,10 @@ def snapshots(directory, head):
             raise ValueError(f'oversized {key} snapshot')
     jobs = snapshot(directory, 'jobs')
     # Artifact metadata does not identify which attempt produced the bytes.
+    workflow = 'fori' if main else 'fori branch'
     if any(type(j['run_id']) is not int or type(j['run_attempt']) is not int
            or (j['run_id'], j['run_attempt'], j['head_sha']) != (run, 1, head)
-           or j['workflow_name'] != 'fori branch' for j in jobs):
+           or j['workflow_name'] != workflow or (main and j['head_branch'] != 'main') for j in jobs):
         raise ValueError('wrong workflow, run, head or attempt')
     manifest = snapshot(directory, 'artifacts')
     for rows in (jobs, manifest):
@@ -74,19 +76,48 @@ def evidence(jobs, manifest, name, owner, required):
     artifact = artifacts[0]
     source = artifact['workflow_run']
     if (type(source['id']) is not int or source['id'] != job['run_id'] or source['head_sha'] != job['head_sha']
-            or not source['head_branch'].startswith('fori-ci/check')
+            or (source['head_branch'] != 'main' if job['workflow_name'] == 'fori'
+                else not source['head_branch'].startswith('fori-ci/check'))
             or any(j['head_branch'] != source['head_branch'] for j in jobs)):
         raise ValueError(f'{name}: wrong artifact run, branch or head')
     return job, artifact
 
 
+HELPER_STEPS = ('Check helper options, reference bytes and branch selection',
+                'Check helper HEAD selection and export options')
+
+
+def helper_times(job):
+    steps = [step for step in job['steps'] if step['name'] in HELPER_STEPS]
+    stamp = '%Y-%m-%dT%H:%M:%SZ'
+    previous = datetime.strptime(job['started_at'], stamp)
+    end = datetime.strptime(job['completed_at'], stamp)
+    durations = []
+    for step in steps:
+        start = datetime.strptime(step['started_at'], stamp)
+        finish = datetime.strptime(step['completed_at'], stamp)
+        if not previous <= start < finish <= end:
+            raise ValueError(f"failed or invalid helper interval: {step['name']}")
+        durations.append(int((finish - start).total_seconds()))
+        previous = finish
+    return durations
+
+
 def check_parts(directory, jobs, manifest, name, owner, kind, rows, *, successful):
     offset = 0
+    # Only the extra ARM sample on an x64-primary run builds clients in the job.
+    x64 = owner.replace('ubuntu-24.04-arm', 'ubuntu-24.04')
+    sample = kind == 'sha256-reftable' and any(j['name'] == x64 for j in jobs)
+    setup = ['Run ./crates/fori/ci']
+    if not sample:
+        setup.append('Run bash crates/fori/ci/compat_clients.sh restore')
     for part in (1, 2):
         shard = f'{name}-part-{part}'
         job, artifact = evidence(jobs, manifest, shard, f'{owner} part {part}', [
-            'Refuse compatibility-format writers before touching state or stdin',
+            *setup, 'Refuse compatibility-format writers before touching state or stdin',
             f"Run bash crates/fori/ci/compare.sh run '{kind}'"])
+        if sample and any(s['name'] == 'Run bash crates/fori/ci/compat_clients.sh restore' for s in job['steps']):
+            raise ValueError(f'{shard}: unexpected restoration for ARM sample')
         if successful and job['conclusion'] != 'success':
             raise ValueError(f'{shard}: failed part despite successful join')
         with zip_evidence(shard, {shard: directory / (shard + '.zip')}, artifact) as (_, stream):
@@ -357,7 +388,11 @@ def compare_self(native, control, kind, *, require_usage):
 def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False,
           against_self=False, require_child_push=False, require_flush_exits=False, require_group_push=False,
           require_lease_exits=False, require_includes=False, require_publication=None, require_atomic=False,
-          require_destinations=False):
+          require_destinations=False, main=False, require_helper_times=False):
+    if require_helper_times and (kind or not platform.startswith('ubuntu-')):
+        raise ValueError('helper durations require a Linux overlap job')
+    if main and (against_self or platform == 'self'):
+        raise ValueError('main has no Git self-comparison')
     if against_self and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('Git control comparison needs a Linux native comparison')
     if require_folded and kind:
@@ -382,7 +417,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
         raise ValueError('diff usage requires a comparison job')
     if require_hg and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('the GNU Hg diagnostic check needs a Linux native comparison')
-    jobs, manifest = snapshots(directory, head)
+    jobs, manifest = snapshots(directory, head, main=main)
     errors = []
     panels = results.KINDS if kind == 'all' else (kind,)
     targets = (platform, 'self') if against_self else (platform,)
@@ -395,7 +430,8 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
                                              require_child_push=require_child_push, require_flush_exits=require_flush_exits,
                                              require_group_push=require_group_push, require_lease_exits=require_lease_exits,
                                              require_includes=require_includes, require_publication=require_publication,
-                                             require_atomic=require_atomic, require_destinations=require_destinations)
+                                             require_atomic=require_atomic, require_destinations=require_destinations,
+                                             require_helper_times=require_helper_times)
             except REVIEW_ERRORS as exc:
                 if kind != 'all':
                     raise
@@ -413,11 +449,16 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
 
 def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False,
                require_child_push=False, require_flush_exits=False, require_group_push=False, require_lease_exits=False,
-               require_includes=False, require_publication=None, require_atomic=False, require_destinations=False):
+               require_includes=False, require_publication=None, require_atomic=False, require_destinations=False,
+               require_helper_times=False):
     name, owner, phases = assignment(platform, kind)
+    if jobs and jobs[0]['workflow_name'] == 'fori':
+        owner = owner.removeprefix('ci / ')
     split = platform == 'ubuntu-24.04-arm' and kind and any(j['name'].startswith(owner + ' part ') for j in jobs)
     if split:
         phases = ['Download comparison part 1', 'Download comparison part 2', 'Join native comparison parts']
+    if require_helper_times:
+        phases[1:1] = HELPER_STEPS
     job, artifact = evidence(jobs, manifest, name, owner, phases)
     rows = None
     with zip_evidence(name, {name: directory / (name + '.zip')}, artifact) as (_, stream):
@@ -452,11 +493,24 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
             if require_destinations:
                 destination_exits(rows)
         else:
-            overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux',
-                                  require_folded=require_folded, require_publication=require_publication)
-            damage_results.audit(stream)
+            # A failed writer control does not invalidate the independent damaged-repository reads.
+            errors = []
+            try:
+                overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux',
+                                      require_folded=require_folded, require_publication=require_publication)
+            except REVIEW_ERRORS as exc:
+                errors.append(str(exc))
+            try:
+                damage_results.audit(stream)
+            except REVIEW_ERRORS as exc:
+                errors.append(f'damage: {exc}')
+            if errors:
+                raise AssertionError('; '.join(errors))
     if job['conclusion'] != 'success':
         raise ValueError(f'{owner}: failed job despite clean archive')
+    if require_helper_times:
+        first, second = helper_times(job)
+        print(f'Linux helper steps: options through revision {first}/600s, HEAD through export {second}/600s')
     return rows
 
 
@@ -464,12 +518,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--head', required=True)
+    parser.add_argument('--main', action='store_true', help='require the direct fori workflow on main instead of a branch check')
     parser.add_argument('platform', choices=('self', *PLATFORMS))
     parser.add_argument('kind', nargs='?', choices=(*results.KINDS, 'all'),
                         help='one format, all four formats, or omit for an overlap job')
     parser.add_argument('--require-gnu-hg', action='store_true', help='require exact invalid Date line diagnostics')
     parser.add_argument('--require-diff-usage', action='store_true', help='verify exact diff usage and option errors')
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
+    parser.add_argument('--require-helper-times', action='store_true', help='report both Linux overlap helper durations')
     parser.add_argument('--require-child-push', action='store_true',
                         help='verify paired exit statuses for recursive signing and capability checks')
     parser.add_argument('--require-publication-drafts', choices=('recovery', 'locks'),
@@ -491,7 +547,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     try:
         audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
-              require_folded=args.require_folded, against_self=args.against_self,
+              require_folded=args.require_folded, against_self=args.against_self, main=args.main,
+              require_helper_times=args.require_helper_times,
               require_child_push=args.require_child_push, require_flush_exits=args.require_flush_exits,
               require_group_push=args.require_group_push, require_lease_exits=args.require_lease_exits,
               require_includes=args.require_includes_exits, require_publication=args.require_publication_drafts,

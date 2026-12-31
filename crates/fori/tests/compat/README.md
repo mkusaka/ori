@@ -46,7 +46,11 @@ python3 -B check_results.py "$run" ubuntu-24.04 --head "$head"
 python3 -B check_results.py "$run" macos-26 --head "$head"
 ```
 
-For [split Linux ARM comparisons](../../ci/README.md#join-native-linux-arm-comparisons), also save both `compat-ubuntu-24.04-arm-KIND-part-1.zip` and `compat-ubuntu-24.04-arm-KIND-part-2.zip`. The reader checks both assignments and requires the complete report to match the two archives in order. Neither part is a complete comparison. Use `--part 1` or `--part 2` with `run.py` or `results.py` only for a single unfiltered timed part.
+For the direct `fori` workflow on `main`, add `--main`. This requires the direct job names, `main` on every job and the matching artifact, and the same run, first attempt and full commit checks. A branch-check job cannot substitute for a direct job or vice versa. `main` does not run the independent Git control. Both modes review the damage report even if a stopped writer or another overlap check failed. Neither a clean damage report nor a clean writer log overrides a failed job.
+
+For a Linux overlap job after the helper split, add `--require-helper-times`. The two durations come from consecutive groups of helper checks in the same successful job. Both intervals must be positive, ordered, non-overlapping and inside the job. The reader reports each against its own 600-second limit only after checking the archive. Do not infer a budget from a missing step, an earlier combined job, or the no-op steps on macOS.
+
+For [split Linux ARM comparisons](../../ci/README.md#join-native-linux-arm-comparisons), also save both `compat-ubuntu-24.04-arm-KIND-part-1.zip` and `compat-ubuntu-24.04-arm-KIND-part-2.zip`. The reader checks both assignments and requires the complete report to match the two archives in order. Both primary ARM jobs must restore the clients before checking the writers. Only the separate SHA-256 reftable sample alongside the corresponding x64 job builds clients locally. Neither part is a complete comparison. Use `--part 1` or `--part 2` with `run.py` or `results.py` only for a single unfiltered timed part.
 
 The first two commands check `upstream-self-sha1-files.zip` and `compat-ubuntu-24.04-arm-sha1-files.zip`. Replace the format with `all` to check all four formats from one pair of metadata snapshots. Without a format the last two check `overlap-ubuntu-24.04.zip` and `overlap-macos-26.zip`. The matrix assignment selects the expected log set. The platform name is not evidence of the CPU model or case folding.
 

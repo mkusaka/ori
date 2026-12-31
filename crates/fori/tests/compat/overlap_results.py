@@ -49,6 +49,16 @@ def reference_pairs(lines):
 def stopped_branches(lines, *, require_folded=False):
     expected = [f'linked draft controls {algorithm} damage 16 replacement 8 obstruction 3'
                 for algorithm in ('sha1', 'sha256')]
+    # Preserve the failing function and line, not absolute paths or exception payloads.
+    if 'Traceback (most recent call last):' in lines:
+        frames = []
+        for line in lines:
+            match = re.fullmatch(r'  File "(?:.*/)?(names_stopped|linked_drafts)\.py", line ([0-9]{1,6}), in ([a-zA-Z0-9_<>]{1,64})', line)
+            if match:
+                module, number, function = match.groups()
+                frames.append(f'{module}.py:{number} {function}')
+        location = ' -> '.join(frames[-3:]) or 'unknown location'
+        raise AssertionError(f'stopped branch traceback: {location}')
     check(len(lines) == 7 and lines[:2] == expected, 'missing or unexpected stopped branch controls')
     aliases = []
     for i, algorithm in enumerate(('sha1', 'sha256')):

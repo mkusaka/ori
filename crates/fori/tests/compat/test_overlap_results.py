@@ -1225,6 +1225,22 @@ class Evidence(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, f'wrong rebase receipt for reference pair {n}'):
                     reference_pairs(rows)
 
+    def test_stopped_traceback_reports_only_bounded_source_frames(self):
+        trace = ['Traceback (most recent call last):',
+                 '  File "private/names_stopped.py", line 4, in <module>',
+                 '  File "private/names_stopped.py", line 12, in branch_races',
+                 '  File "private/linked_drafts.py", line 73, in inspect',
+                 '  File "private/linked_drafts.py", line 19, in check',
+                 '  File "private/other.py", line 50, in unrelated',
+                 'AssertionError: ' + 'private' * 500]
+        for prefix in ([], stopped()[:2], stopped()):
+            with self.assertRaises(AssertionError) as caught:
+                stopped_branches(prefix + trace)
+            self.assertEqual(str(caught.exception), 'stopped branch traceback: names_stopped.py:12 branch_races'
+                             ' -> linked_drafts.py:73 inspect -> linked_drafts.py:19 check')
+        with self.assertRaisesRegex(AssertionError, 'unknown location'):
+            stopped_branches(trace[:1] + trace[-2:])
+
     def test_stopped_branch_controls(self):
         rows = stopped()
         self.assertIn('sha1 files distinct names', stopped_branches(rows))
