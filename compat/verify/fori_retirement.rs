@@ -38,4 +38,14 @@ fn recheck<E: Copy>(current: bool, index: Result<bool, E>, bitmap: Result<bool, 
         ensures b == bitmap,
     { bitmap })
 }
+
+fn obsolete(active: bool, current: bool, marked: bool) -> (ret: Option<bool>)
+    ensures ret == (if active { Some(false) } else if current { Some(!marked) } else { None }),
+{
+    retirement::sidecar(active, || -> (c: bool)
+        ensures c == current,
+    { current }, || -> (m: bool)
+        ensures m == marked,
+    { marked })
+}
 }

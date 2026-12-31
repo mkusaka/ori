@@ -813,22 +813,24 @@ pub(super) fn cleanup_sidecars<H: HashKind>(dir: &Path, installed: Stamp, files:
     let active = format!("multi-pack-index-{sum}");
     let chain = dir.join("multi-pack-index.d/multi-pack-index-chain");
     for (old, stamp) in files {
-        if old.file_stem().is_some_and(|stem| stem == OsStr::new(&active)) {
-            continue;
-        }
-        if !installed.matches(&path)
-            || !matches!(Stamp::get(&chain), Ok(None))
-            || !matches!(Stamp::get(&chain.with_extension("lock")), Ok(None))
-        {
-            return;
-        }
-        if old.file_name().is_some_and(|name| name.as_bytes().starts_with(b"pack-"))
-            && ["keep", "promisor"].iter().any(|ext| !matches!(Stamp::get(&old.with_extension(ext)), Ok(None)))
-        {
-            continue;
-        }
-        if stamp.matches(&old) {
-            let _ = fs::remove_file(old);
+        let remove = crate::repack::retirement::sidecar(
+            old.file_stem().is_some_and(|stem| stem == OsStr::new(&active)),
+            || {
+                installed.matches(&path)
+                    && matches!(Stamp::get(&chain), Ok(None))
+                    && matches!(Stamp::get(&chain.with_extension("lock")), Ok(None))
+            },
+            || {
+                old.file_name().is_some_and(|name| name.as_bytes().starts_with(b"pack-"))
+                    && ["keep", "promisor"].iter().any(|ext| !matches!(Stamp::get(&old.with_extension(ext)), Ok(None)))
+            },
+        );
+        match remove {
+            None => return,
+            Some(true) if stamp.matches(&old) => {
+                let _ = fs::remove_file(old);
+            }
+            Some(_) => {}
         }
     }
 }
@@ -1455,4 +1457,42 @@ fn expire_packs<H: HashKind>(
         entry.retire(repack::ReplacementProof::Retained { packs: &retained, published })?;
     }
     Ok(ExitStatus::Success)
+}
+
+#[cfg(test)]
+#[test]
+fn sidecar_cleanup_keeps_what_is_still_claimed() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("fori-midx-sidecars-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let index = dir.join("multi-pack-index");
+    fs::write(&index, [0; 20])?;
+    let installed = Stamp::get(&index)?.ok_or("no index")?;
+    let file = |name: &str| -> std::result::Result<_, Box<dyn std::error::Error>> {
+        let path = dir.join(name);
+        fs::write(&path, b"old")?;
+        let stamp = Stamp::get(&path)?.ok_or("no file")?;
+        Ok((path, stamp))
+    };
+    let active = file(&format!("multi-pack-index-{}.bitmap", "0".repeat(40)))?;
+    let (marked, changed, stale) =
+        (file("pack-a.bitmap")?, file("multi-pack-index-a.rev")?, file("multi-pack-index-b.rev")?);
+    file("pack-a.keep")?;
+    fs::write(&changed.0, b"replaced")?;
+    let chain = dir.join("multi-pack-index.d/multi-pack-index-chain");
+    fs::create_dir(dir.join("multi-pack-index.d"))?;
+    let kept = [active, marked, changed, stale];
+    let run = |installed| cleanup_sidecars::<fori_core::Sha1>(&dir, installed, kept.to_vec());
+
+    // A chain, or another index than the one installed, ends the cleanup.
+    fs::write(&chain, b"peer")?;
+    run(installed);
+    assert!(kept.iter().all(|(path, _)| path.exists()));
+    fs::remove_file(chain)?;
+    run(kept[0].1);
+    assert!(kept.iter().all(|(path, _)| path.exists()));
+
+    run(installed);
+    assert_eq!(kept.map(|(path, _)| path.exists()), [true, true, true, false]);
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }

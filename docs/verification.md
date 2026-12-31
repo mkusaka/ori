@@ -224,14 +224,17 @@ check and unlink. Linux confirmation is pending.
 ### F03 — geometric selection and retirement checks
 
 `compat/verify/fori_retirement.rs` imports the functions in
-`crates/fori/commands/src/repack/retirement.rs`. Verus checks three decisions used
-by `commands/src/repack.rs`:
+`crates/fori/commands/src/repack/retirement.rs`. Verus checks the decisions used
+by `commands/src/repack.rs` and `multi_pack_index.rs`:
 
 * `geometry` classifies a pack by inventory slot before sorting. `borrowed` starts
   at the local count; `protected` covers borrowed and marked packs. After sorting,
   `geometric` selects ranks strictly below the cut for copying. Only selected local,
   unmarked packs with retirement enabled qualify for removal. The harness composes
   these functions for arbitrary inventory positions, ranks and cutoffs.
+* `sidecar`, used by the multi-pack-index sidecar cleanup, never removes the active
+  layer's file or a marked pack's, and abandons the cleanup as soon as another index
+  or a chain appears.
 * For `Repacked` and `Retained`, `ReplacementProof::current` uses `replacement` for
   each pack. A matching source path always fails. A different path requires a
   successful verification callback.

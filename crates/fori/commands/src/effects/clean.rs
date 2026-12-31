@@ -261,3 +261,70 @@ impl Contents {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[test]
+fn keeps_what_changed_after_the_inventory() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::fs::File;
+    let root = std::env::temp_dir().join(format!("fori-clean-peers-{}", std::process::id()));
+    let (tree, sub) = (root.join("tree"), root.join("tree/sub"));
+    std::fs::create_dir_all(root.join("admin"))?;
+    let parent = OwnedFd::from(File::open(&root)?);
+    let plan = || -> std::result::Result<_, Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(&sub)?;
+        std::fs::write(sub.join("file"), b"old")?;
+        std::fs::write(tree.join(".git"), b"gitdir: ../admin\n")?;
+        let dir = OwnedFd::from(File::open(&tree)?);
+        Ok((Contents::linked(&dir, &File::open(root.join("admin"))?)?, dir))
+    };
+    let remove = |plan: &Contents| plan.remove(&parent, OsStr::new("tree"));
+
+    // A replaced file.
+    let (contents, _) = plan()?;
+    std::fs::write(root.join("peer"), b"peer")?;
+    std::fs::rename(root.join("peer"), sub.join("file"))?;
+    assert!(remove(&contents).is_err());
+    assert_eq!(std::fs::read(sub.join("file"))?, b"peer");
+
+    // A new name in a directory: nothing in it may go.
+    let (contents, _) = plan()?;
+    std::fs::write(sub.join("late"), b"peer")?;
+    assert!(remove(&contents).is_err());
+    assert_eq!(std::fs::read(sub.join("file"))?, b"old");
+    std::fs::remove_file(sub.join("late"))?;
+
+    // Peers that act while the nested repository is being cleared. Clear the
+    // directory first, then its sibling file.
+    let during = |peer: &dyn Fn() -> std::io::Result<()>| -> std::result::Result<bool, Box<dyn std::error::Error>> {
+        std::fs::write(tree.join("late"), b"old")?;
+        let (mut contents, dir) = plan()?;
+        contents.entries.retain(Option::is_some);
+        contents
+            .entries
+            .retain(|e| e.as_ref().is_some_and(|e| e.directory || &contents.names[e.name.clone()] == b"late"));
+        contents.entries.sort_by_key(|e| e.as_ref().is_some_and(|e| !e.directory));
+        for entry in contents.entries.iter_mut().flatten().filter(|e| e.directory) {
+            entry.nested = Some(0);
+        }
+        contents.entries.push(None);
+        let clear = || {
+            std::fs::remove_file(sub.join("file"))?;
+            peer()
+        };
+        Ok(contents.clear_submodule(&dir, &mut |_, _| clear().map_err(|e| Error::io("peer", &sub, e))).is_err())
+    };
+    // A replaced sibling.
+    assert!(during(&|| {
+        std::fs::write(root.join("peer"), b"peer")?;
+        std::fs::rename(root.join("peer"), tree.join("late"))
+    })?);
+    assert_eq!(std::fs::read(tree.join("late"))?, b"peer");
+    // The cleared directory itself replaced.
+    assert!(during(&|| {
+        std::fs::rename(&sub, root.join("moved"))?;
+        std::fs::create_dir(&sub)
+    })?);
+    assert!(sub.is_dir());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

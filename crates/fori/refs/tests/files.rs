@@ -2096,3 +2096,78 @@ fn files_sha1() -> Test {
 fn files_sha256() -> Test {
     compare::<Sha256>("sha256")
 }
+
+#[cfg(unix)]
+#[test]
+fn a_reservation_replaced_by_the_packed_hook_keeps_the_loose_reference() -> Test {
+    struct Replace(PathBuf);
+    impl TransactionHook for Replace {
+        fn run(&mut self, phase: Phase, _: &[u8]) -> fori_core::Result<()> {
+            // The packed rewrite reports before the loose file is removed.
+            if matches!(phase, Phase::Committed) && self.0.exists() {
+                let fail = |e| fori_core::Error::io("replace", &self.0, e);
+                fs::remove_file(&self.0).map_err(fail)?;
+                fs::write(&self.0, b"peer").map_err(fail)?;
+            }
+            Ok(())
+        }
+    }
+    let repo = fixture("sha1", false, "replaced-by-hook")?;
+    repo.git(&["branch", "gone"]);
+    repo.git(&["pack-refs", "--all"]);
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let name = RefName::new(b"refs/heads/gone")?;
+    let id = store.resolve(name)?.id.ok_or("missing test ref")?;
+    fs::write(root.join("refs/heads/gone"), [id.hex().as_bytes(), b"\n"].concat())?;
+    let edits = [Edit { name, change: Change::Delete, expected: Expected::Any, follow: Follow::NoDeref, message: b"" }];
+    let mut hook = Replace(root.join("refs/heads/gone.lock"));
+    let tx = Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Existing,
+        hook: Some(&mut hook),
+    };
+    assert!(store.prepare(tx)?.commit().is_err());
+    assert!(root.join("refs/heads/gone").exists());
+    assert_eq!(fs::read(root.join("refs/heads/gone.lock"))?, b"peer");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_reservation_publishes_and_deletes_nothing() -> Test {
+    let repo = fixture("sha1", false, "replaced-reservation")?;
+    repo.git(&["branch", "kept"]);
+    repo.git(&["branch", "gone"]);
+    repo.git(&["pack-refs", "--all"]);
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let main = RefName::new(b"refs/heads/main")?;
+    let side = RefName::new(b"refs/heads/kept")?;
+    let gone = RefName::new(b"refs/heads/gone")?;
+    let old = store.resolve(main)?.id.ok_or("missing test ref")?;
+    let tree = String::from_utf8(repo.git(&["write-tree"]))?;
+    let new = Id::<Sha1>::parse(repo.git(&["commit-tree", "-m", "next", tree.trim()]).trim_ascii())?;
+    let edit = |name, change| Edit { name, change, expected: Expected::Any, follow: Follow::NoDeref, message: b"" };
+    let edits = [edit(main, Change::Set(new)), edit(side, Change::Verify), edit(gone, Change::Delete)];
+    for lock in ["refs/heads/kept.lock", "refs/heads/gone.lock", "packed-refs.lock"] {
+        let tx = Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Existing,
+            hook: None,
+        };
+        let prepared = store.prepare(tx)?;
+        let path = root.join(lock);
+        fs::remove_file(&path)?;
+        fs::write(&path, b"peer")?;
+        assert!(prepared.commit().is_err(), "{lock}");
+        assert_eq!(fs::read(&path)?, b"peer", "{lock}");
+        fs::remove_file(path)?;
+        for name in [main, side, gone] {
+            assert_eq!(store.resolve(name)?.id, Some(old), "{lock}");
+        }
+    }
+    Ok(())
+}

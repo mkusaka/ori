@@ -5,7 +5,7 @@ pub(super) mod cruft;
 mod filtered;
 pub(super) mod islands;
 mod promisor;
-mod retirement;
+pub(crate) mod retirement;
 mod rollup;
 #[cfg(test)]
 mod tests;

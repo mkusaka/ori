@@ -85,3 +85,25 @@ fn rechecks_stop_at_the_first_refusal_or_error() {
     assert_eq!(unpublished(true, || Ok(true), || Ok::<_, u8>(false)), Ok(false));
     assert_eq!(unpublished(true, || Ok(true), || Ok::<_, u8>(true)), Ok(true));
 }
+
+/// What to do with a file that the installed multi-pack-index no longer names:
+/// `None` abandons the cleanup, `Some(true)` removes it.
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires
+        !active ==> current.requires(()),
+        !active && current.ensures((), true) ==> marked.requires(()),
+    ensures
+        active ==> ret == Some(false),
+        !active && ret is None ==> current.ensures((), false),
+        !active && ret is Some ==> current.ensures((), true) && marked.ensures((), !(ret->Some_0)),
+))]
+#[inline]
+pub(crate) fn sidecar<C: FnOnce() -> bool, M: FnOnce() -> bool>(active: bool, current: C, marked: M) -> Option<bool> {
+    if active {
+        Some(false)
+    } else if current() {
+        Some(!marked())
+    } else {
+        None
+    }
+}
