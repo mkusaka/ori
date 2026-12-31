@@ -280,6 +280,49 @@ pub(crate) struct Plan<H: HashKind> {
     pub errors: Vec<String>,
 }
 
+// A custom receiver cannot advertise in preflight. Keep the resolved operands
+// in argument order and the local candidates for advertisement-dependent rows.
+pub(crate) struct LocalSelection<H: HashKind> {
+    pub(crate) tracking: HashMap<Vec<u8>, Id<H>>,
+    singles: Vec<(Vec<u8>, Id<H>)>,
+    implicit: HashMap<Vec<u8>, Id<H>>,
+}
+
+impl<H: HashKind> LocalSelection<H> {
+    // Called before exclusions: explicit expansions still occupy the first
+    // slots. A failed expansion already prevents publication of the plan.
+    pub(crate) fn changed(&self, plan: &Plan<H>, patterns: &Patterns<'_>) -> Result<HashSet<Vec<u8>>> {
+        let mut changed = HashSet::new();
+        for (index, row) in plan.rows.iter().enumerate() {
+            let source = plan.name(&row.source)?;
+            let dest = plan.name(&row.dest)?;
+            let same = if let Some((name, id)) = self.singles.get(index) {
+                name == source && *id == row.id
+            } else {
+                row.id.is_null() || self.implicit.get(source) == Some(&row.id)
+            };
+            if !same {
+                changed.insert(dest.to_vec());
+            }
+        }
+        // A removed wildcard source must not become a prune command.
+        let mut mapped = Vec::new();
+        for guard in &plan.absent {
+            let dest = plan.name(&guard.dest)?;
+            if self.implicit.contains_key(&guard.source) && guard.blocks(patterns, dest, &mut mapped)? {
+                changed.insert(dest.to_vec());
+            }
+        }
+        Ok(changed)
+    }
+}
+
+impl Absence {
+    fn blocks(&self, patterns: &Patterns<'_>, dest: &[u8], mapped: &mut Vec<u8>) -> Result<bool> {
+        Ok(self.required || !patterns.routed_elsewhere(&self.source, dest, mapped)?)
+    }
+}
+
 fn presence<'a, H: HashKind>(refs: &dyn RefStore<H>, sources: impl Iterator<Item = &'a [u8]>) -> Result<Vec<bool>> {
     let names = sources.map(RefName::qualified).collect::<Result<Vec<_>>>()?;
     let present = refs.present(&names)?;
@@ -534,10 +577,7 @@ impl<H: HashKind> Plan<H> {
         let present = presence(refs, checks.clone().map(|guard| guard.source.as_slice()))?;
         let mut mapped = Vec::new();
         for (guard, exists) in checks.zip(present) {
-            if exists
-                && (guard.required
-                    || !patterns.routed_elsewhere(&guard.source, &self.names[guard.dest.clone()], &mut mapped)?)
-            {
+            if exists && guard.blocks(patterns, self.name(&guard.dest)?, &mut mapped)? {
                 return Err(Error::invalid("local ref appeared before implicit push deletion"));
             }
         }
@@ -698,6 +738,19 @@ impl<H: HashKind> Plan<H> {
             }
             Ok(())
         })
+    }
+
+    pub(crate) fn local_selection(
+        &self,
+        sources: &[(Source<'_, H>, Option<usize>)],
+        tracking: HashMap<Vec<u8>, Id<H>>,
+    ) -> Result<LocalSelection<H>> {
+        let singles = sources.iter().map(|(s, _)| (s.full.as_deref().unwrap_or(s.src).to_vec(), s.id)).collect();
+        let mut implicit = HashMap::new();
+        for row in self.pending.iter().map(|(row, _)| row).chain(&self.tags).chain(&self.rows) {
+            implicit.insert(self.name(&row.source)?.to_vec(), row.id);
+        }
+        Ok(LocalSelection { tracking, singles, implicit })
     }
 
     pub(crate) fn patterns(

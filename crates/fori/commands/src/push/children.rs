@@ -154,7 +154,7 @@ pub(super) struct Preview<H: HashKind> {
     pub(super) sole_child: bool,
     pub(super) capability_error: Option<&'static str>,
     pub(super) atomic_error: Option<Error>,
-    pub(super) custom_tracking: Option<HashMap<Vec<u8>, Id<H>>>,
+    pub(super) custom: Option<super::send::LocalSelection<H>>,
     // Different URLs of one remote need not advertise the same destinations.
     selections: VecDeque<HashMap<Vec<u8>, Command<H>>>,
     // When the child itself recurses, keep one descendant plan per URL, even if empty.
@@ -176,8 +176,8 @@ impl<H: HashKind> Preview<H> {
     }
 
     pub(super) fn allows_lease(&self, local: &[u8], source: &[u8], change: &super::Update<'_, H>) -> bool {
-        if let Some(tracking) = &self.custom_tracking {
-            return tracking.get(local).copied().unwrap_or_else(Id::null) == change.old;
+        if let Some(selection) = &self.custom {
+            return selection.tracking.get(local).copied().unwrap_or_else(Id::null) == change.old;
         }
         self.selections
             .front()

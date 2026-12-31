@@ -1068,7 +1068,8 @@ fn push_url<H: HashKind>(
         // A custom receiver cannot run in preview. Pin the local evidence
         // before any earlier URL's hook or receiver can grant a new lease.
         if pin_leases && let Some(saved) = preview.as_deref_mut() {
-            saved.custom_tracking = Some(transfer::updates::tracking(&*refs, &[], &fetch)?);
+            let tracking = transfer::updates::tracking(&*refs, &[], &fetch)?;
+            saved.custom = Some(plan.local_selection(&sources, tracking)?);
         }
         return Ok(ExitStatus::Success);
     }
@@ -1231,6 +1232,11 @@ fn push_url<H: HashKind>(
     } else {
         None
     };
+    let prior = preview.as_deref().filter(|_| pin_leases && !opts.preview);
+    let changed_sources = match prior.and_then(|saved| saved.custom.as_ref()) {
+        Some(selection) => selection.changed(&plan, &patterns)?,
+        None => HashSet::new(),
+    };
     // Git filters the entire destination list, including unmatched advertisements.
     plan.exclude(&patterns);
     let destinations = || listing.advertised().filter(|(name, _)| !patterns.excluded(name));
@@ -1325,7 +1331,6 @@ fn push_url<H: HashKind>(
         }
     }
     let stale = stale_leases(&*refs, expectations.values(), false)?;
-    let prior = preview.as_deref().filter(|_| pin_leases && !opts.preview);
     let mut rows = Vec::with_capacity(plan.rows.len());
     for candidate in &plan.rows {
         let name = plan.name(&candidate.dest)?;
@@ -1351,7 +1356,7 @@ fn push_url<H: HashKind>(
         let source = plan.name(&candidate.source)?;
         if decision.send()
             && let (Some(saved), Some(local)) = (prior, check)
-            && !saved.allows_lease(local.as_bytes(), source, &change)
+            && (changed_sources.contains(name) || !saved.allows_lease(local.as_bytes(), source, &change))
         {
             decision = Decision::Reject(b"stale info");
         }

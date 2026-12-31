@@ -10567,6 +10567,75 @@ if test "$2" = ../peer; then '''+edit.encode()+b'; fi\n'
     assert r.setup('rev-parse', tracking) == (old if dry else base)
 
 
+def custom_lease_source(r, case):
+    old = protected_group(r)
+    base = r.setup('rev-parse', 'base')
+    main = r.setup('rev-parse', 'main')
+    r.setup('branch', 'send', 'base')
+    flags = ['--force-with-lease=topic']
+    specs = ['send:topic']
+    first = second = base
+    edit = 'git update-ref refs/heads/unrelated main'
+    if case in ('force', 'plus', 'exact', 'restored'):
+        edit = 'git update-ref refs/heads/send main'
+        second = main
+        if case == 'force':
+            flags.append('--force')
+        elif case == 'plus':
+            specs = ['+send:topic']
+        elif case == 'exact':
+            flags = ['--force-with-lease=topic:published', '--force-with-lease']
+        else:
+            edit += ' && git update-ref refs/heads/send base'
+            second = base
+    elif case == 'packed':
+        edit = 'git pack-refs --all'
+    elif case == 'excluded':
+        specs = ['main:skip', 'send:topic', '^refs/heads/skip']
+        edit = 'git update-ref refs/heads/main published'
+    elif case in ('pattern', 'prune'):
+        specs = ['refs/heads/out/*:refs/heads/*']
+        if case == 'pattern':
+            r.setup('branch', 'out/topic', 'base')
+        else:
+            flags.append('--prune')
+            first = second = b''
+    elif case == 'matching':
+        r.setup('branch', 'topic', 'base')
+        specs = [':']
+    elif case == 'delete':
+        specs = [':topic']
+        first = second = b''
+    elif case == 'revision':
+        specs = ['main~2:topic']
+    elif case == 'head':
+        specs = ['HEAD:topic']
+        first = second = main
+    elif case == 'tag':
+        r.setup('tag', 'snapshot', 'base')
+        specs = ['snapshot:topic']
+    elif case == 'dry':
+        flags.append('--dry-run')
+        first = second = old
+    script = b'''#!/bin/sh
+set -e
+echo "$1" >>calls
+if test "$1" = ../peer; then '''+edit.encode()+b'''; fi
+exec git receive-pack "$@"
+'''
+    r.write('receiver', script).chmod(0o755)
+    yield step('push', '--porcelain', '--exec=./receiver', *flags, 'pair', *specs)
+    assert (r.root/'calls').read_bytes() == b'../peer\n../other\n'
+    check_group_tips(r, (first, second), ['origin', 'other'])
+    for peer, tip in (('../peer', first), ('../other', second)):
+        path = r.root/peer/'input'
+        if tip == old:
+            assert not path.exists()
+        else:
+            new = tip.strip() or b'0'*len(old.strip())
+            assert path.read_bytes() == old.strip()+b' '+new+b' refs/heads/topic\n'
+
+
 def group_includes(r, case):
     old = protected_group(r)
     r.setup('config', 'push.useForceIfIncludes', 'true')
@@ -17013,6 +17082,20 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.lease-reset-invalid': lambda r: push_lease_reset_invalid(r, False),
          'push.lease-reset-send': lambda r: push_lease_reset_invalid(r, True),
          'push.lease-urls': push_lease_urls,
+         'push.lease-source-force': lambda r: custom_lease_source(r, 'force'),
+         'push.lease-source-plus': lambda r: custom_lease_source(r, 'plus'),
+         'push.lease-source-exact': lambda r: custom_lease_source(r, 'exact'),
+         'push.lease-source-restored': lambda r: custom_lease_source(r, 'restored'),
+         'push.lease-source-packed': lambda r: custom_lease_source(r, 'packed'),
+         'push.lease-source-excluded': lambda r: custom_lease_source(r, 'excluded'),
+         'push.lease-source-pattern': lambda r: custom_lease_source(r, 'pattern'),
+         'push.lease-source-prune': lambda r: custom_lease_source(r, 'prune'),
+         'push.lease-source-matching': lambda r: custom_lease_source(r, 'matching'),
+         'push.lease-source-delete': lambda r: custom_lease_source(r, 'delete'),
+         'push.lease-source-revision': lambda r: custom_lease_source(r, 'revision'),
+         'push.lease-source-head': lambda r: custom_lease_source(r, 'head'),
+         'push.lease-source-tag': lambda r: custom_lease_source(r, 'tag'),
+         'push.lease-source-dry': lambda r: custom_lease_source(r, 'dry'),
          'push.lease-series-unrelated': lambda r: lease_series(r, 'unrelated'),
          'push.lease-series-restored': lambda r: lease_series(r, 'restored'),
          'push.lease-series-packed': lambda r: lease_series(r, 'packed'),

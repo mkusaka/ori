@@ -113,6 +113,16 @@ fn implicit_deletions_require_absence() -> Result<(), Box<dyn std::error::Error>
     later.patterns(&refs, &remote, &effective, true)?;
     assert_eq!(later.rows.len(), 1);
     fs::write(root.join("refs/heads/other-out"), format!("{old}\n"))?;
+    // A source present in a custom preflight can disappear before discovery.
+    // Its old destination, not every reverse match, is protected from pruning.
+    for (plan, rules, blocked) in
+        [(&shadowed, &literal, false), (&later, &effective, true), (&overlap, &patterns, true)]
+    {
+        let mut before = Plan::default();
+        before.select(&refs, rules, false, false)?;
+        let saved = before.local_selection(&[], HashMap::new())?;
+        assert_eq!(saved.changed(plan, rules)?.contains(name), blocked);
+    }
     shadowed.verify_deletions(&refs, &changes, &literal)?;
     assert!(later.verify_deletions(&refs, &changes, &effective).is_err());
     for plan in [&mapped, &overlap] {
