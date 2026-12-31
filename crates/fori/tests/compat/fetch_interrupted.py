@@ -2139,6 +2139,94 @@ exec git upload-pack --stateless-rpc "$@"
     print('reftable' if table else 'files', command, 'retained peer boundary; clean retry PASS', flush=True)
 
 
+def competing_pull(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    for staged in (False, True):
+        for mode in ('replace', 'description', 'append', 'extra', 'group', 'branch', 'detach', 'advance', 'rebase'):
+            root = base/str(staged)/mode
+            r = overlap.Repo(root, cli, trace, table, algorithm=algo)
+            r.git('clone -q . ../source')
+            r.git('remote add origin ../source')
+            r.git('config remote.origin.followRemoteHEAD never')
+            r.git('branch side')
+            old = r.git('rev-parse HEAD')
+            rival = r.commit('rival').encode()
+            r.git('branch rival-tip')
+            r.git('reset -q --hard HEAD^')
+            (root/'source/incoming').write_bytes(b'incoming\n')
+            r.git('-C ../source add incoming')
+            r.git('-C ../source commit -qm incoming')
+            incoming = r.git('-C ../source rev-parse HEAD')
+            if staged:
+                (r.dot/'modules').mkdir()
+            before = r.git('write-tree')
+            receipt = r.dot/'FETCH_HEAD'
+            cmd = 'pull -q --ff-only origin main'
+            if mode == 'append':
+                receipt.write_bytes(old+b'\tnot-for-merge\tprevious\n')
+                cmd = 'pull -q --ff-only --append origin main'
+            if mode == 'group':
+                r.git('remote add other ../source')
+                r.git('config branch.main.remote origin')
+                r.git('config branch.main.merge refs/heads/main')
+                cmd = 'pull -q --ff-only --all'
+            if mode in ('branch', 'rebase'):
+                change = 'git -c core.hooksPath=/dev/null symbolic-ref HEAD refs/heads/side'
+            elif mode == 'detach':
+                change = 'git -c core.hooksPath=/dev/null update-ref --no-deref HEAD HEAD'
+            elif mode == 'advance':
+                change = 'git -c core.hooksPath=/dev/null update-ref refs/heads/main rival-tip'
+            else:
+                oid = incoming if mode == 'description' else rival
+                peer = oid+b'\t\tpeer description\n'
+                (root/'peer').write_bytes(peer)
+                change = 'cat ../peer '+('>>' if mode == 'extra' else '>')+'.git/FETCH_HEAD'
+            if mode == 'rebase':
+                # Rebase preflight rejects reference hooks. Switch at contact instead.
+                hook = root/'serve'
+                cmd = 'pull -q --rebase --upload-pack=../serve origin main'
+                hook.write_text(f'''#!/bin/sh
+set -e
+{change}
+touch ../changed
+exec git-upload-pack "$@"
+''')
+            else:
+                hook = r.dot/'hooks/reference-transaction'
+                hook.parent.mkdir(exist_ok=True)
+                hook.write_text(f'''#!/bin/sh
+set -e
+if test "$1" = committed && grep -q 'refs/remotes/origin/main$'; then
+    {change}
+    touch ../changed
+fi
+''')
+            hook.chmod(0o755)
+            result = r.run(cmd, exe=cli)
+            assert (root/'changed').exists() and result.returncode, result
+            assert b'changed during pull' in result.stderr, result
+            assert r.git('rev-parse origin/main') == incoming
+            assert r.git('rev-parse main') == (rival if mode == 'advance' else old)
+            assert r.git('rev-parse side') == old and r.git('write-tree') == before
+            assert not (r.root/'incoming').exists() and not (r.root/'rival').exists()
+            assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+            if mode in ('branch', 'rebase'):
+                assert r.git('symbolic-ref HEAD') == b'refs/heads/side'
+            elif mode == 'detach':
+                assert r.run('symbolic-ref -q HEAD').returncode == 1 and r.git('rev-parse HEAD') == old
+            elif mode != 'advance':
+                assert peer in receipt.read_bytes()
+            hook.unlink()
+            if mode == 'advance':
+                r.git('update-ref refs/heads/main '+old.decode()+' '+rival.decode())
+            r.git('symbolic-ref HEAD refs/heads/main')
+            retry = r.run('pull -q --ff-only origin main', exe=cli)
+            assert not retry.returncode and r.git('rev-parse HEAD') == incoming, retry
+            assert (r.root/'incoming').read_bytes() == b'incoming\n' and not r.git('status --porcelain')
+            r.git('--no-lazy-fetch fsck --strict --full')
+            print(algo, 'staged' if staged else 'ordinary', mode, 'pull peer and retry PASS', flush=True)
+
+
 def shallow_pull_retry(base, cli, trace, table):
     r = overlap.Repo(base, cli, trace, table, algorithm='sha256' if table else 'sha1')
     r.git('clone -q . ../source')
@@ -2336,6 +2424,7 @@ def check(base, cli):
         staged_mixed_tags(base/('mixed-tags'+str(table)), cli, trace, table)
         staged_mixed_tags(base/('successor'+str(table)), cli, trace, table, successor=True)
         family_preflight(base/('family'+str(table)), cli, trace, table)
+        competing_pull(base/('pull-peer'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
         competing_tags(base/('tags'+str(table)), cli, trace, table)

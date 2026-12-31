@@ -90,12 +90,17 @@ pub(crate) fn pull<H: HashKind>(
     checked: CheckedPull<'_>,
     action: &[u8],
     recursive: bool,
+    expected: (&[u8], Option<Id<H>>),
+    receipt: &[u8],
 ) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
     let resolved = store.resolve(RefName::new(b"HEAD")?)?;
+    if (resolved.name.as_slice(), resolved.id) != expected {
+        return Err(Error::invalid("HEAD changed during pull"));
+    }
     let mut opts = checked.opts;
     opts.action = Some(action);
-    execute(ctx, store, resolved, opts, checked.diff, recursive)
+    execute(ctx, store, resolved, opts, checked.diff, recursive, Some(receipt))
 }
 
 fn requires_staged_refusal(opts: &Options<'_>) -> bool {
@@ -159,8 +164,7 @@ fn failed_strategy<H: HashKind>(
 
 mod octopus;
 type Fetched<H> = Vec<(Id<H>, Vec<u8>)>;
-fn fetched<H: HashKind>(ctx: &Context<'_>) -> Result<Fetched<H>> {
-    let raw = crate::bounded::fetch_head(ctx)?;
+fn fetched<H: HashKind>(raw: &[u8]) -> Result<Fetched<H>> {
     let mut selected = Vec::new();
     for line in raw.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
         let mut fields = line.splitn(3, |b| *b == b'\t');
@@ -321,7 +325,7 @@ fn standalone<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<E
         *targets = options::upstream(&ctx.repo.config, &*store, &resolved.name)?;
         Ok(targets)
     })?;
-    execute(ctx, store, resolved, opts, None, false)
+    execute(ctx, store, resolved, opts, None, false, None)
 }
 
 fn execute<H: HashKind>(
@@ -331,6 +335,7 @@ fn execute<H: HashKind>(
     request: Options<'_>,
     prepared: Option<crate::diff_tree::LogDiff>,
     recursive: bool,
+    receipt: Option<&[u8]>,
 ) -> Result<ExitStatus> {
     let mut opts: Options<'_> = request;
     let action = opts.action;
@@ -344,7 +349,11 @@ fn execute<H: HashKind>(
         crate::working::check_write_config(ctx)?;
     }
     let objects = ctx.objects::<H>()?;
-    let mut tips = if opts.name == b"FETCH_HEAD" { fetched::<H>(ctx)? } else { Vec::new() };
+    let mut tips = match (opts.name, receipt) {
+        (b"FETCH_HEAD", Some(raw)) => fetched::<H>(raw)?,
+        (b"FETCH_HEAD", None) => fetched::<H>(&crate::bounded::fetch_head(ctx)?)?,
+        _ => Vec::new(),
+    };
     // If every fetched commit is already integrated, use the ordinary
     // up-to-date path (including ORIG_HEAD and operation-state checks).
     if tips.len() > 1

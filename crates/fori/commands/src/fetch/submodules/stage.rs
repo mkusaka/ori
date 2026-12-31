@@ -756,6 +756,15 @@ impl<H: HashKind> Pending<H> {
     }
 
     pub(super) fn publish(self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<ExitStatus> {
+        self.publish_recorded(ctx, out, None)
+    }
+
+    pub(super) fn publish_recorded(
+        self,
+        ctx: &Context<'_>,
+        out: &mut Vec<u8>,
+        mut expected: Option<&mut Vec<u8>>,
+    ) -> Result<ExitStatus> {
         let refs = effects::refs::store::<H>(ctx)?;
         let store = ctx.objects::<H>()?;
         let mut rows = self.rows.iter().map(Row::borrow).collect::<Result<Vec<_>>>()?;
@@ -841,22 +850,29 @@ impl<H: HashKind> Pending<H> {
             .collect::<Result<Vec<_>>>()?;
         let write_head = !self.opts.dry_run && !self.opts.no_head;
         // The by-ID fetch replaces the child's receipt, not its tracking updates.
-        let receipt = || match &retry {
-            Some((retry, ids)) => super::super::fetch_head_with_tracking(ctx, ids, &retry.url, false, &rows),
-            None => fetch_head(ctx, &rows, &self.url, self.opts.append),
+        let mut receipt = || match &retry {
+            Some((retry, ids)) => super::super::fetch_head_with_tracking(ctx, ids, &retry.url, false, &rows, None),
+            None => super::super::fetch_head_with_tracking(
+                ctx,
+                &rows,
+                &self.url,
+                self.opts.append,
+                &[],
+                expected.as_deref_mut(),
+            ),
         };
         let defer = write_head && updates::prunes_branch(&deletions);
         if write_head && !defer {
             receipt()?;
         }
-        let prune_receipt = || {
+        let mut prune_receipt = || {
             if defer {
                 receipt()?;
             }
             Ok(())
         };
         if !self.opts.atomic && !self.opts.dry_run && !deletions.is_empty() {
-            updates::publish_tracking_with(ctx, &*refs, &deletions, &[], prune_receipt)?;
+            updates::publish_tracking_with(ctx, &*refs, &deletions, &[], &mut prune_receipt)?;
             deletions.clear();
         }
         updates::publish(ctx, &*refs, &self.action, &rows, &deletions, mode, prune_receipt)?;

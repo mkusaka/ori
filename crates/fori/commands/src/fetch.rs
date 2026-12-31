@@ -35,9 +35,12 @@ pub(crate) enum Integration {
     Rebase,
 }
 
+// The publication lock also orders the receipt fragments of a grouped pull.
+type Batch = Arc<Mutex<Option<Vec<u8>>>>;
+
 #[derive(Clone, Default)]
 struct Options {
-    batch: Option<Arc<Mutex<()>>>,
+    batch: Option<Batch>,
     no_auto_gc: bool,
     upload: Option<OsString>,
     family: Option<Family>,
@@ -137,16 +140,23 @@ pub(crate) fn preflight_recursion(ctx: &Context<'_>, requested: Option<bool>) ->
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PullFetch<H: HashKind> {
+    pub(crate) deferred: Option<submodules::Pending<H>>,
+    pub(crate) receipt: Option<Vec<u8>>,
+}
+
 pub(crate) fn run_as<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
     action: &[u8],
     integrate: Integration,
-    deferred: &mut Option<submodules::Pending<H>>,
+    pull: &mut PullFetch<H>,
 ) -> Result<ExitStatus> {
     fori_core::trace::builtin("fetch", args);
+    pull.receipt = Some(Vec::new());
     let opts = Options { integrate, strict_children: true, ..Default::default() };
-    fori_core::trace::with_packet_identity("fetch", || execute_for(ctx, args, action, true, opts, deferred))
+    fori_core::trace::with_packet_identity("fetch", || execute_for(ctx, args, action, true, opts, pull))
 }
 
 fn execute(
@@ -155,12 +165,12 @@ fn execute(
     action: &[u8],
     inherited: bool,
     integrate: Integration,
-    batch: Option<Arc<Mutex<()>>>,
+    batch: Option<Batch>,
 ) -> Result<ExitStatus> {
     let opts = Options { integrate, batch, ..Default::default() };
     match ctx.repo.layout.format {
-        Format::Sha1 => execute_for::<Sha1>(ctx, args, action, inherited, opts, &mut None),
-        Format::Sha256 => execute_for::<Sha256>(ctx, args, action, inherited, opts, &mut None),
+        Format::Sha1 => execute_for::<Sha1>(ctx, args, action, inherited, opts, &mut PullFetch::default()),
+        Format::Sha256 => execute_for::<Sha256>(ctx, args, action, inherited, opts, &mut PullFetch::default()),
     }
 }
 
@@ -170,7 +180,7 @@ fn execute_for<H: HashKind>(
     action: &[u8],
     inherited: bool,
     mut opts: Options,
-    deferred: &mut Option<submodules::Pending<H>>,
+    pull: &mut PullFetch<H>,
 ) -> Result<ExitStatus> {
     let mut probe = false;
     let mut set_upstream = false;
@@ -382,6 +392,17 @@ fn execute_for<H: HashKind>(
     opts.no_recurse = opts.recursion == Some(Mode::No) || opts.porcelain;
     opts.configure(config)?;
     opts.write_graph = write_graph.unwrap_or(config.boolean("fetch.writecommitgraph", false)?);
+    if opts.append
+        && !opts.dry_run
+        && let Some(receipt) = &mut pull.receipt
+    {
+        // An append includes only the receipt that preceded this contact.
+        match crate::bounded::fetch_head(ctx) {
+            Ok(data) => *receipt = data,
+            Err(error) if error.is_not_found() => (),
+            Err(error) => return Err(error),
+        }
+    }
     // Even an empty remote group can truncate FETCH_HEAD before starting a transfer.
     transfer::negotiate::Algorithm::parse(ctx)?;
     // Validate once per dispatch, not once per candidate in the group preview.
@@ -491,7 +512,7 @@ fn execute_for<H: HashKind>(
                 opts.recursion = opts.forward_recursion(config);
                 opts.no_recurse = opts.recursion == Some(Mode::No);
             }
-            return multiple(ctx, &opts, &names, stdin, inherited.then_some(action));
+            return multiple(ctx, &opts, &names, stdin, inherited.then_some(action), &mut pull.receipt);
         }
     }
     let mut rest = positional.into_iter();
@@ -501,7 +522,7 @@ fn execute_for<H: HashKind>(
         }
         // No default remote: Git dispatches an empty fetch_multiple.
         forced_updates(config, &mut opts, show_forced)?;
-        return multiple(ctx, &opts, &[], stdin, inherited.then_some(action));
+        return multiple(ctx, &opts, &[], stdin, inherited.then_some(action), &mut pull.receipt);
     };
     // --all with one eligible remote and --multiple without operands both
     // use fetch_one. Only this path prepares the caller's transport options.
@@ -634,8 +655,8 @@ fn execute_for<H: HashKind>(
     automatic_filter(config, &mut opts, &mut peer)?;
     let request = Request { action, opts, remote: &remote, specs, configured, observed, follow };
     let mut output = Vec::new();
-    let status = fetch::<H>(ctx, request, peer, &mut output, deferred)?;
-    if deferred.is_some() {
+    let status = fetch::<H>(ctx, request, peer, &mut output, pull)?;
+    if pull.deferred.is_some() {
         return Ok(status);
     }
     ctx.out.write_all(&output).map_err(crate::output_error)?;
@@ -867,6 +888,7 @@ fn multiple(
     names: &[OsString],
     stdin: bool,
     inherited: Option<&[u8]>,
+    receipt: &mut Option<Vec<u8>>,
 ) -> Result<ExitStatus> {
     if opts.filter.is_some() || opts.auto_filter {
         return Err(Error::invalid("--filter can only be used with the remote configured in extensions.partialclone"));
@@ -878,7 +900,7 @@ fn multiple(
         return Err(Error::invalid("--stdin can only be used when fetching from one remote"));
     }
     let maintenance = maintenance_options(ctx, opts)?;
-    let status = fetch_many(ctx, opts, names, inherited)?;
+    let status = fetch_many(ctx, opts, names, inherited, receipt)?;
     if opts.write_graph {
         match ctx.repo.layout.format {
             Format::Sha1 => write_graph::<Sha1>(ctx, None),
@@ -898,6 +920,7 @@ fn fetch_many(
     opts: &Options,
     names: &[OsString],
     inherited: Option<&[u8]>,
+    receipt: &mut Option<Vec<u8>>,
 ) -> Result<ExitStatus> {
     if opts.integrate != Integration::None {
         return Err(Error::unsupported("recursive pull from multiple remotes"));
@@ -916,10 +939,10 @@ fn fetch_many(
     if !names.is_empty() {
         match ctx.repo.layout.format {
             Format::Sha1 if submodules::needed::<Sha1>(ctx, opts)? => {
-                return submodules::multiple::<Sha1>(ctx, opts, names, inherited, jobs);
+                return submodules::multiple::<Sha1>(ctx, opts, names, inherited, jobs, receipt.as_mut());
             }
             Format::Sha256 if submodules::needed::<Sha256>(ctx, opts)? => {
-                return submodules::multiple::<Sha256>(ctx, opts, names, inherited, jobs);
+                return submodules::multiple::<Sha256>(ctx, opts, names, inherited, jobs, receipt.as_mut());
             }
             _ => (),
         }
@@ -944,7 +967,7 @@ fn fetch_many(
             ctx.line(&[b"Fetching ".as_slice(), name.as_bytes()].concat())?;
         }
     }
-    let batch = Arc::new(Mutex::new(()));
+    let batch = Arc::new(Mutex::new(receipt.take()));
     let results = parallel::remotes(ctx, names, jobs, |ctx, name| {
         let batch = Some(batch.clone());
         let mut child = child.clone();
@@ -959,6 +982,7 @@ fn fetch_many(
             None => execute(ctx, &child, &action(b"fetch", &child), false, Integration::None, batch),
         }
     })?;
+    *receipt = batch.lock().map_err(|_| Error::invalid("fetch worker failed"))?.take();
     let mut status = ExitStatus::Success;
     for (i, result) in results {
         let code = match result {
@@ -1076,13 +1100,13 @@ fn fetch<H: HashKind>(
     request: Request<'_, H>,
     peer: transfer::source::Peer,
     out: &mut Vec<u8>,
-    deferred: &mut Option<submodules::Pending<H>>,
+    pull: &mut PullFetch<H>,
 ) -> Result<ExitStatus> {
     // An override without explicit sources is a map error, never a default
     // fetch (or prune) in a staged submodule transaction.
     let missing_sources = request.opts.refmap && request.specs.is_empty();
     if !missing_sources && submodules::needed::<H>(ctx, &request.opts)? {
-        return submodules::fetch::<H>(ctx, request, peer, out, deferred);
+        return submodules::fetch::<H>(ctx, request, peer, out, pull);
     }
     let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
     let refs = effects::refs::store::<H>(ctx)?;
@@ -1322,12 +1346,17 @@ fn fetch<H: HashKind>(
     let widths = display_widths(ctx, &store, &opts, &rows)?;
     // Two remotes can select the same tag. Keep both receipts, but only
     // install it once. A different value must still fail the original CAS.
-    let _publication =
+    let mut publication =
         opts.batch.as_ref().map(|lock| lock.lock()).transpose().map_err(|_| Error::invalid("fetch worker failed"))?;
+    let receipt = publication.as_deref_mut().unwrap_or(&mut pull.receipt);
     // A rejected atomic plan never reaches the locked prune callback.
     let clear_on_prepare = opts.atomic && defer_clear && !rejected;
     if write_head && !clear_on_prepare && !(opts.atomic && opts.append) {
-        fetch_head(ctx, if opts.atomic { &[] } else { &rows }, &remote.url, opts.append)?;
+        if opts.atomic {
+            fetch_head::<H>(ctx, &[], &remote.url, opts.append)?;
+        } else {
+            fetch_head_with_tracking(ctx, &rows, &remote.url, opts.append, &[], receipt.as_mut())?;
+        }
     }
     if opts.batch.is_some() {
         let current = effects::refs::store::<H>(ctx)?;
@@ -1452,7 +1481,7 @@ fn fetch<H: HashKind>(
         }
         if write_head && opts.atomic {
             // A non-appending atomic fetch already cleared FETCH_HEAD before commit.
-            fetch_head(ctx, &rows, &remote.url, true)?;
+            fetch_head_with_tracking(ctx, &rows, &remote.url, true, &[], receipt.as_mut())?;
         }
     }
     if !(opts.atomic && rejected)
@@ -1951,7 +1980,7 @@ fn check_receipt_tips<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>]) -
 }
 
 fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8], append: bool) -> Result<()> {
-    fetch_head_with_tracking(ctx, rows, url, append, &[])
+    fetch_head_with_tracking(ctx, rows, url, append, &[], None)
 }
 
 fn fetch_head_with_tracking<H: HashKind>(
@@ -1960,14 +1989,19 @@ fn fetch_head_with_tracking<H: HashKind>(
     url: &[u8],
     append: bool,
     original: &[Decided<'_, H>],
+    expected: Option<&mut Vec<u8>>,
 ) -> Result<()> {
     let file = effects::fetch_head::FetchHead::open(&ctx.repo.layout.git_dir, append)?;
     // A concurrent immediate prune can retire loose tips while opening FETCH_HEAD.
     check_receipt_tips(ctx, original)?;
     check_receipt_tips(ctx, rows)?;
+    // Keep the exact bytes submitted by pull, not a later view of the path.
+    let mut scratch = Vec::new();
+    let recording = expected.is_some();
+    let data = expected.unwrap_or(&mut scratch);
+    let start = data.len();
     let anonymous = transfer::anonymize(url);
     let url = display_url(&anonymous);
-    let mut data = Vec::new();
     for row in rows.iter().filter(|r| r.entry != Entry::Tracking) {
         data.extend_from_slice(row.new.hex().as_bytes());
         data.extend_from_slice(if row.entry == Entry::Merge { b"\t\t" } else { b"\tnot-for-merge\t" });
@@ -1994,6 +2028,9 @@ fn fetch_head_with_tracking<H: HashKind>(
             }
         }
         data.push(b'\n');
+        if recording && data.len() > 64 << 20 {
+            return Err(Error::invalid("input exceeds byte limit"));
+        }
     }
-    file.publish(&data)
+    file.publish(&data[start..])
 }

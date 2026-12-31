@@ -265,13 +265,21 @@ enum Target<H: HashKind> {
     Multiple,
 }
 
+fn check_head<H: HashKind>(ctx: &Context<'_>, name: &[u8], id: Option<Id<H>>) -> Result<()> {
+    let current = refs::store::<H>(ctx)?.resolve(RefName::new(b"HEAD")?)?;
+    if current.name != name || current.id != id {
+        return Err(Error::invalid("HEAD changed during pull"));
+    }
+    Ok(())
+}
+
 fn target<H: HashKind>(
     ctx: &Context<'_>,
     opts: &Options,
     unborn: bool,
     colors: &crate::colour::Palette,
+    data: &[u8],
 ) -> Result<Option<Target<H>>> {
-    let data = crate::bounded::fetch_head(ctx)?;
     let mut heads = data.split(|&b| b == b'\n').filter_map(|line| {
         let mut fields = line.splitn(3, |&b| b == b'\t');
         let hex = fields.next()?;
@@ -466,8 +474,8 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     } else {
         fetch::Integration::Merge
     };
-    let mut deferred = None;
-    match fetch::run_as::<H>(ctx, &opts.fetch, &action, integration, &mut deferred) {
+    let mut fetched = fetch::PullFetch::default();
+    match fetch::run_as::<H>(ctx, &opts.fetch, &action, integration, &mut fetched) {
         Ok(ExitStatus::Success) if opts.dry => return Ok(ExitStatus::Success),
         Ok(ExitStatus::Success) => (),
         Ok(_) => return Ok(ExitStatus::Failure),
@@ -477,9 +485,21 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             return Ok(ExitStatus::Failure);
         }
     }
-    let target = match deferred.as_ref().and_then(|plan| plan.replay) {
-        Some(next) => Some(Target::Single(next)),
-        None => target::<H>(ctx, &opts, head.id.is_none(), &colors)?,
+    let fetch::PullFetch { deferred, receipt } = fetched;
+    if !update_current && head.id.is_some() {
+        check_head(ctx, &head.name, head.id)?;
+    }
+    // Deferred replay has no public receipt yet. Otherwise keep the same
+    // bounded bytes for both candidate selection and merge metadata.
+    let (target, published) = match deferred.as_ref().and_then(|plan| plan.replay) {
+        Some(next) => (Some(Target::Single(next)), Vec::new()),
+        None => {
+            let data = crate::bounded::fetch_head(ctx)?;
+            if receipt.as_deref() != Some(data.as_slice()) {
+                return Err(Error::invalid("FETCH_HEAD changed during pull"));
+            }
+            (target::<H>(ctx, &opts, head.id.is_none(), &colors, &data)?, data)
+        }
     };
     let Some(next) = target else {
         missing::explain(ctx, &opts, head.name.strip_prefix(b"refs/heads/"));
@@ -489,7 +509,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         if update_current || opts.recurse {
             return Err(Error::invalid("cannot integrate multiple heads with recursion or a local branch update"));
         }
-        return merge::pull::<H>(ctx, checked, &action, false).map_err(after_fetch);
+        return merge::pull::<H>(ctx, checked, &action, false, (&head.name, head.id), &published).map_err(after_fetch);
     };
     let objects = match &deferred {
         Some(plan) => plan.store(ctx)?,
@@ -518,11 +538,10 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         refs::publish(ctx, &*refs::store::<H>(ctx)?, &[edit], false)?;
         return Ok(ExitStatus::Success);
     };
+    if update_current {
+        check_head(ctx, &head.name, Some(next))?;
+    }
     let before = if update_current && before != next {
-        let current = refs::store::<H>(ctx)?.resolve(RefName::new(b"HEAD")?)?;
-        if current.name != head.name || current.id != Some(next) {
-            return Err(Error::invalid("HEAD changed during pull"));
-        }
         eprintln!(
             "warning: fetch updated the current branch head.\nfast-forwarding your working tree from\ncommit {}.",
             before.hex().as_str()
@@ -598,8 +617,10 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         for (arg, id) in opts.rebase_args.iter_mut().rev().zip([upstream, next]) {
             *arg = id.to_string().into();
         }
+        check_head(ctx, &head.name, Some(before))?;
         rebase::execute(ctx, &opts.rebase_args, &action, deferred, checked.upkeep())
     } else {
-        merge::pull::<H>(ctx, checked, &action, opts.recurse).map_err(after_fetch)
+        merge::pull::<H>(ctx, checked, &action, opts.recurse, (&head.name, Some(before)), &published)
+            .map_err(after_fetch)
     }
 }

@@ -487,6 +487,7 @@ pub(super) fn multiple<H: HashKind>(
     names: &[OsString],
     inherited: Option<&[u8]>,
     jobs: usize,
+    mut receipt: Option<&mut Vec<u8>>,
 ) -> Result<ExitStatus> {
     use std::os::unix::ffi::OsStrExt;
     let plan = |ctx: &mut Context<'_>, name: &OsString, serial: Option<&stage::Serial<H>>| {
@@ -581,7 +582,7 @@ pub(super) fn multiple<H: HashKind>(
     }
     let mut status = ExitStatus::Success;
     for plan in plans {
-        if plan.publish(ctx, &mut out)? != ExitStatus::Success {
+        if plan.publish_recorded(ctx, &mut out, receipt.as_deref_mut())? != ExitStatus::Success {
             status = ExitStatus::Failure;
         }
     }
@@ -594,7 +595,7 @@ pub(super) fn fetch<H: HashKind>(
     request: Request<'_, H>,
     peer: transfer::source::Peer,
     out: &mut Vec<u8>,
-    deferred: &mut Option<Pending<H>>,
+    pull: &mut super::PullFetch<H>,
 ) -> Result<ExitStatus> {
     let clear = !request.opts.dry_run && !request.opts.no_head && !request.opts.append;
     let url = &request.remote.url;
@@ -605,9 +606,9 @@ pub(super) fn fetch<H: HashKind>(
         return Ok(ExitStatus::Failure);
     };
     if pending.replay.is_some() {
-        *deferred = Some(pending);
+        pull.deferred = Some(pending);
     } else {
-        return pending.publish(ctx, out);
+        return pending.publish_recorded(ctx, out, pull.receipt.as_mut());
     }
     Ok(ExitStatus::Success)
 }

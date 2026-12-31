@@ -9088,6 +9088,54 @@ def pull_partial(r):
     r.setup('-C', '../partial', 'fsck', '--full', '--strict')
 
 
+def pull_receipt(r, mode):
+    seed(r)
+    old = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.setup('remote', 'add', 'origin', '../source')
+    r.setup('config', 'remote.origin.followRemoteHEAD', 'never')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.write('../source/added', b'incoming\n')
+    r.setup('-C', '../source', 'add', 'added')
+    r.setup('-C', '../source', 'commit', '-qm', 'incoming')
+    new = r.setup('-C', '../source', 'rev-parse', 'HEAD').strip()
+    receipt = r.root/'.git/FETCH_HEAD'
+    args = ['pull', '-q', '--ff-only']
+    prefix = b''
+    candidate = new
+    if mode.startswith('staged'):
+        (r.root/'.git/modules').mkdir()
+    if mode.endswith('group'):
+        r.setup('remote', 'add', 'second', '../source')
+        r.setup('config', 'remote.second.followRemoteHEAD', 'never')
+        args.extend(['--all', '--jobs=1'])
+    elif mode.endswith('tag'):
+        r.setup('-C', '../source', 'tag', '-am', 'release', 'release')
+        candidate = r.setup('-C', '../source', 'rev-parse', 'release').strip()
+        args.extend(['origin', 'tag', 'release'])
+    elif mode.endswith('append'):
+        prefix = old+b'\tnot-for-merge\tprevious\n'
+        receipt.write_bytes(prefix)
+        args.extend(['--append', 'origin', 'main'])
+    elif mode == 'detached':
+        r.setup('checkout', '-q', '--detach')
+        args.extend(['origin', 'main'])
+    if mode == 'standalone':
+        r.setup('fetch', '-q', 'origin', 'main')
+        r.env['GIT_REFLOG_ACTION'] = 'integrate receipt'
+        args = ['merge', '-q', '--ff-only', 'FETCH_HEAD']
+    yield step(*args)
+    assert r.setup('rev-parse', 'HEAD').strip() == new and (r.root/'added').read_bytes() == b'incoming\n'
+    data = receipt.read_bytes()
+    assert data.startswith(prefix)
+    assert [line.split(b'\t')[0] for line in data.splitlines() if b'\t\t' in line] == [candidate], data
+    assert r.setup('rev-parse', 'main').strip() == (old if mode == 'detached' else new)
+    if mode == 'standalone':
+        assert r.setup('reflog', '-1', '--format=%gs') == b'integrate receipt: Fast-forward\n'
+    r.setup('--no-lazy-fetch', 'fsck', '--strict', '--full')
+
+
 def pull_current(r, dirty=False, options=()):
     seed(r)
     r.setup('checkout', '-qb', 'second')
@@ -18360,6 +18408,14 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'remote.update': remote_update, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.alternates': push_alternates,
          'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
+         'pull.receipt-append': lambda r: pull_receipt(r, 'append'),
+         'pull.receipt-tag': lambda r: pull_receipt(r, 'tag'),
+         'pull.receipt-group': lambda r: pull_receipt(r, 'group'),
+         'pull.receipt-staged-append': lambda r: pull_receipt(r, 'staged-append'),
+         'pull.receipt-staged-tag': lambda r: pull_receipt(r, 'staged-tag'),
+         'pull.receipt-staged-group': lambda r: pull_receipt(r, 'staged-group'),
+         'pull.receipt-detached': lambda r: pull_receipt(r, 'detached'),
+         'pull.receipt-standalone': lambda r: pull_receipt(r, 'standalone'),
          'pull.current': pull_current, 'pull.current-dirty': lambda r: pull_current(r, dirty=True),
          'pull.multi': pull_multi, 'pull.missing': pull_missing, 'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),
          'pull.rewritten': pull_rewritten, 'pull.rewritten-ssh': lambda r: pull_rewritten(r, ssh=True),
