@@ -48,6 +48,7 @@ def path_inputs(base, trace, kind):
            'patch-binary-delete': '-c core.abbrev=no restore -ps HEAD^0 -- one two',
            'patch-binary-both': '-c core.abbrev=no checkout -p HEAD^0 -- one two',
            'patch-binary-fallback': '-c core.abbrev=no restore -SWps HEAD^0 -- one two',
+           'patch-binary-wide': '-c core.abbrev=no restore -SWps HEAD^0 -- one two',
            'patch-names': ['checkout', '-p', '--', *names],
            'hard': 'reset --hard HEAD'}[kind]
     if kind.endswith('-optional'):
@@ -57,7 +58,8 @@ def path_inputs(base, trace, kind):
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
                'patch-binary': b'y\ny\n', 'patch-binary-delete': b'y\ny\n',
-               'patch-binary-both': b'y\ny\n', 'patch-binary-fallback': b'y\ny\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
+               'patch-binary-both': b'y\ny\n', 'patch-binary-fallback': b'y\ny\ny\n',
+               'patch-binary-wide': b'y\ny\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
                'patch-resolution-work': b'y\ny\n', 'patch-resolution-both': b'y\ny\ny\ny\n',
                'patch-side': b'y\ny\n', 'patch-style': b'y\ny\n',
                'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
@@ -77,10 +79,13 @@ def path_inputs(base, trace, kind):
     extra = {'patch-options': '-U1', 'patch-manual': '--no-auto-advance', 'patch-binary': 'picture'}.get(kind)
     if kind == 'patch-binary':
         (seed.dot/'info/attributes').write_bytes(b'picture -diff\n')
-    binary_delete = kind in ('patch-binary-delete', 'patch-binary-both', 'patch-binary-fallback')
+    binary_delete = kind in ('patch-binary-delete', 'patch-binary-both', 'patch-binary-fallback', 'patch-binary-wide')
     if binary_delete:
         seed.git('update-index --force-remove one')
         seed.git('commit -qm absent')
+        if kind == 'patch-binary-wide':
+            (seed.dot/'info/attributes').write_bytes(b'one -diff working-tree-encoding=UTF-16LE\n')
+            (seed.root/'one').write_bytes('one\n'.encode('utf-16le'))
         if kind == 'patch-binary-both':
             (seed.root/'one').write_bytes(b'unsaved\0binary\n')
         seed.git('add one')
@@ -114,7 +119,10 @@ def path_inputs(base, trace, kind):
         r = Repo(base/key, FORI, trace, table, seed=seed)
         a, b = [r.root/n for n in names]
         r.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
-        a.write_bytes(b'unsaved\0binary\n' if binary_delete else b'unsaved first\n')
+        if kind == 'patch-binary-wide':
+            a.write_bytes('unsaved wide edit\n'.encode('utf-16le'))
+        else:
+            a.write_bytes(b'unsaved\0binary\n' if binary_delete else b'unsaved first\n')
         if kind in ('linked', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both', 'force-tree',
                     'cleared-source-list'):
             b.unlink()
@@ -134,7 +142,7 @@ def path_inputs(base, trace, kind):
             check(not control.git('ls-files one') and not p.stderr, p)
         else:
             check(control.git('show :one') == b'one', cmd)
-        if kind == 'patch-binary-fallback':
+        if kind in ('patch-binary-fallback', 'patch-binary-wide'):
             check(b'Apply them to the worktree anyway?' in p.stdout and b'does not match' in p.stderr, p)
         check(control.git('show :two') == b'two', cmd)
     else:
@@ -536,6 +544,87 @@ def patch_policy_inputs(base, trace, table):
         check(not list(r.dot.glob('.fori-stage-*')), site)
         writers.check_locks(r)
         verify(r, r.run(cmd, answers, exe=FORI))
+
+
+def patch_conversion_stats(base, trace):
+    for table in (False, True):
+        for case in ('canonical', 'raw', 'other'):
+            r = Repo(base/str(table)/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            path = r.root/'one'
+            path.write_bytes(b'original\r\n' if case == 'raw' else b'original\n')
+            os.utime(path, (1577880000,) * 2)
+            r.git('add one')
+            r.git('commit -qm original')
+            # A blob stored before the rule was installed need not survive a clean round trip.
+            (r.dot/'info/attributes').write_bytes(b'one -diff text eol=crlf\n')
+            if case == 'other':
+                path.write_bytes(b'different\r\n')
+                r.git('add one')
+            staged = r.git('ls-files -s one')
+            index = (r.dot/'index').read_bytes()
+            with path.open('rb'):
+                path.unlink()
+                p = r.run('-c core.abbrev=no restore -ps HEAD -- one', b'y\n', exe=FORI)
+                check(not p.returncode and path.read_bytes() == b'original\r\n', (case, p))
+                check(staged == r.git('ls-files -s one'), case)
+                check(((r.dot/'index').read_bytes() != index) == (case == 'canonical'), case)
+                check(not (r.dot/'index.lock').exists(), case)
+            r.git('fsck --strict')
+
+
+def patch_removal_rules(base, trace):
+    for table in (False, True):
+        for case in ('display', 'late', 'plain', 'only', 'same', 'driver'):
+            r = Repo(base/str(table)/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            one, two = r.root/'one', r.root/'two'
+            rules = r.dot/'info/attributes'
+            r.git('rm -q one')
+            r.git('commit -qm absent')
+            plain = case in ('plain', 'only')
+            initial = b'one -diff' if plain else b'one -diff text eol=crlf'
+            if case == 'driver':
+                initial += b' filter=view'
+            rules.write_bytes(initial + b'\ntwo filter=view\n')
+            one.write_bytes(b'local\n' if plain else b'local\r\n')
+            two.write_bytes(b'sibling edit\n')
+            r.git('add one two')
+            if plain:
+                one.write_bytes(b'unsaved local\r\n')
+            before = (r.dot/'index').read_bytes()
+            files = [(p, p.stat(), p.read_bytes()) for p in (one, two)]
+            changed = initial if case == 'same' else b'one -diff text eol=lf'
+            (r.dot/'replacement').write_bytes(changed + b'\ntwo filter=view\n')
+            swap = 'mv .git/replacement .git/info/attributes'
+            display = 'printf display >>.git/events; cat'
+            smudge = 'printf smudge >>.git/events; cat'
+            if case == 'late':
+                smudge += '; ' + swap
+            else:
+                display += '; ' + swap
+            r.git(['config', 'filter.view.smudge', smudge])
+            args = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=' + display,
+                    '-c', 'core.abbrev=no', 'restore', '-SWps', 'HEAD^0', '--', 'one']
+            if case != 'only':
+                args.append('two')
+            p = r.run(args, b'y\ny\ny\n' if plain else b'y\ny\n', exe=FORI)
+            events = r.dot/'events'
+            if case == 'driver':
+                check(not events.exists() and not p.stdout and b'driver-filtered' in p.stderr, p)
+            else:
+                check(events.read_bytes() == (b'display' if case == 'only' else b'displaysmudge'), (case, p))
+                check(rules.read_bytes() == changed + b'\ntwo filter=view\n', case)
+            if case == 'same':
+                check(not p.returncode and not one.exists() and not r.git('ls-files one'), p)
+                check(two.read_bytes() == b'two\n' and r.git('show :two') == b'two', p)
+            else:
+                check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (case, p))
+                if case != 'driver':
+                    check(b'attributes changed before patch removal' in p.stderr, p)
+                for path, stat, data in files:
+                    check(os.path.samestat(stat, path.stat()) and path.read_bytes() == data, (case, path))
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
+            r.git('fsck --strict')
+            print('patch removal rules', table, case, 'PASS')
 
 
 def patch_display_inputs(base, trace):
@@ -3204,6 +3293,8 @@ if __name__ == '__main__':
             patch_editor_inputs(root/f'patch-editor-{table}', trace, table)
             patch_policy_inputs(root/f'patch-policy-{table}', trace, table)
         patch_display_inputs(root/'patch-display', trace)
+        patch_removal_rules(root/'patch-removal-rules', trace)
+        patch_conversion_stats(root/'patch-conversion-stats', trace)
         patch_name_preflight(root/'patch-names-preflight', trace)
         binary_patch_inputs(root/'binary-patch', trace)
         print('Interactive checkout, restore and reset preserved binary inputs and applied forced text')
@@ -3215,7 +3306,7 @@ if __name__ == '__main__':
                      'patch-selection', 'patch-side', 'patch-style', 'patch-resolution-work', 'patch-resolution-both',
                      'overlay-work', 'overlay-both', 'patch-unlock',
                      'patch-options', 'patch-list', 'patch-manual', 'patch-binary', 'patch-binary-delete',
-                     'patch-binary-both', 'patch-binary-fallback',
+                     'patch-binary-both', 'patch-binary-fallback', 'patch-binary-wide',
                      'patch-names'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')

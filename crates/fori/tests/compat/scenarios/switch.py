@@ -608,6 +608,70 @@ def patch_named_addition(r, command, empty):
         assert r.setup('show', ':' + name) == body
 
 
+def converted_binary(command, conversion, case):
+    def scenario(r):
+        rule = {'crlf': 'text eol=crlf', 'ident': 'ident', 'wide': 'working-tree-encoding=UTF-16LE',
+                'latin': 'working-tree-encoding=ISO-8859-1'}[conversion]
+        r.write('.git/info/attributes', f'a -diff {rule}\n'.encode())
+
+        def canonical(label):
+            return label + b' caf\xc3\xa9 $Id$\n'
+
+        def display(label):
+            data = canonical(label)
+            if conversion == 'crlf':
+                return data.replace(b'\n', b'\r\n')
+            if conversion == 'ident':
+                oid = r.setup('hash-object', '--stdin', data=data).strip()
+                return data.replace(b'$Id$', b'$Id: ' + oid + b' $')
+            return data.decode().encode('latin1' if conversion == 'latin' else 'utf-16le')
+
+        forward = case in ('add', 'dirty', 'keep')
+        work_only = case in ('work', 'keep')
+        path = r.root/'a'
+        sibling = r.write('two', b'original\n')
+        os.utime(sibling, (1577880000,) * 2)
+        if not forward:
+            os.utime(r.write('a', display(b'base')), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'prior')
+        if forward or case == 'staged':
+            os.utime(r.write('a', display(b'staged')), (1577880010,) * 2)
+            r.setup('add', 'a')
+        with path.open('rb'), sibling.open('rb'):
+            if not forward:
+                path.unlink()
+                if case == 'missing':
+                    r.setup('update-index', '--force-remove', 'a')
+            elif case != 'add':
+                os.utime(r.write('a', display(b'dirty')), (1577880020,) * 2)
+            sibling.write_bytes(b'local edit\n')
+            os.utime(sibling, (1577880010,) * 2)
+            r.setup('add', 'two')
+            source = 'prior' if forward else 'HEAD'
+            args = ['checkout', '-p', source] if command == 'checkout' else [
+                'restore', '-p' if work_only else '-SWp', '-s', source]
+            fallback = not work_only and case not in ('add', 'missing')
+            answers = b'y\ny\ny\n' if fallback else b'y\ny\n'
+            if case == 'decline':
+                answers = b'y\nn\ny\n'
+            yield step('-c', 'core.abbrev=' + ('7' if case == 'short' else 'no'), *args, '--', 'a', 'two', data=answers)
+            if forward or case in ('short', 'decline'):
+                assert not path.exists()
+            else:
+                assert path.read_bytes() == display(b'base')
+            if case == 'add':
+                assert not r.setup('ls-files', '--', 'a')
+            else:
+                assert r.setup('show', ':a') == canonical(b'staged' if forward or case == 'staged' else b'base')
+            assert sibling.read_bytes() == b'original\n'
+            assert r.setup('show', ':two') == (b'local edit\n' if work_only else b'original\n')
+            assert not (r.root/'.git/index.lock').exists()
+            yield step('status', '--porcelain=v2', '-z')
+    return scenario
+
+
 def combined_binary(command, kind, case):
     def scenario(r):
         forward = kind in ('add', 'dirty', 'intent')
@@ -9508,6 +9572,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-names-manual': patch_names(cmd, 'manual') for cmd in ('checkout', 'reset')},
          **{f'{cmd}.patch-names-{case}': (lambda r, cmd=cmd, case=case: patch_named_addition(r, cmd, case == 'empty'))
             for cmd in ('checkout', 'restore', 'reset') for case in ('empty', 'addition')},
+         **{f'{cmd}.patch-converted-binary-{conversion}-{case}': converted_binary(cmd, conversion, case)
+            for cmd in ('checkout', 'restore') for conversion in ('crlf', 'ident', 'latin', 'wide')
+            for case in ('same', 'staged', 'missing', 'add', 'dirty', 'decline', 'short')
+            + (('work', 'keep') if cmd == 'restore' else ())},
          **{f'{cmd}.patch-combined-binary-{kind}-{case}': combined_binary(cmd, kind, case)
             for cmd in ('checkout', 'restore') for kind in ('same', 'missing', 'staged', 'add', 'dirty', 'intent')
             for case in ('short', 'short-no', 'full', 'skip', 'filter')

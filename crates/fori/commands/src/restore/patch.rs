@@ -22,6 +22,7 @@ struct Replacement<H: HashKind> {
     name: Vec<u8>,
     before: Option<(FileStat, Item<H>)>,
     recipe: Recipe,
+    input_eol: &'static str,
     mode: u32,
     data: Vec<u8>,
     saved: Option<Vec<u8>>,
@@ -53,14 +54,15 @@ fn install<H: HashKind>(
     let mut refresh = Vec::new();
     let mut observed = Vec::new();
     let mut missing = Vec::new();
+    let local_rules = || {
+        fori_work::Cleaner::with_blobs(
+            &ctx.repo,
+            &snapshot.index,
+            checkout_index::blobs(objects, "expected attribute blob"),
+        )
+    };
     let mut rules = (!staged && destination != Destination::Stash && choices.iter().any(|c| c.recipe == (None, None)))
-        .then(|| {
-            fori_work::Cleaner::with_blobs(
-                &ctx.repo,
-                &snapshot.index,
-                checkout_index::blobs(objects, "expected attribute blob"),
-            )
-        })
+        .then(local_rules)
         .transpose()?;
     for choice in &choices {
         let path = RepoPath::new(&choice.name)?;
@@ -182,7 +184,55 @@ fn install<H: HashKind>(
                     return Err(Error::invalid("attributes changed during patch conversion"));
                 }
             }
+            if !staged && choices.iter().any(|c| c.before.is_none() && c.recipe.0.is_some()) {
+                let mut cleaner = local_rules()?;
+                let mut index = snapshot.index.cursor();
+                let outputs = choices.iter().filter(|c| c.mode != 0);
+                for ((choice, bytes), same) in outputs.zip(&converted).zip(&mut refresh) {
+                    if choice.before.is_some() || choice.recipe.0.is_none() || choice.recipe.1.is_some() {
+                        continue;
+                    }
+                    let Some(entry) = index.get(&choice.name, 0)? else { continue };
+                    if entry.flags.intent_to_add || entry.flags.skip_worktree || entry.mode != choice.mode {
+                        continue;
+                    }
+                    // Only refresh a missing file if its actual output cleans back to the staged blob.
+                    // Require a loaded parent so the proof cannot discover a new filter on a second lookup.
+                    if let Some(end) = choice.name.iter().rposition(|&b| b == b'/')
+                        && cleaner.stat_cached(&choice.name[..end])?.is_none()
+                    {
+                        continue;
+                    }
+                    let attrs = cleaner.attributes(&choice.name, false)?;
+                    if matches!(attrs.get(b"filter"), fori_repo::Attribute::Value(_)) {
+                        continue;
+                    }
+                    let mut canonical = bytes.to_vec();
+                    cleaner.convert_input(&choice.name, &mut canonical)?;
+                    if hash_object::<H>(ObjectKind::Blob, &canonical)? == entry.id {
+                        updates.push(
+                            &choice.name,
+                            Action::Stage(0, entry.id, entry.mode, Default::default(), entry.flags),
+                        );
+                        *same = true;
+                    }
+                }
+            }
             bodies = converted.iter().map(AsRef::as_ref).collect();
+        }
+    }
+    // Removals have no output in Prepared. Recheck their input rules after prompts and sibling filters.
+    if work.is_some() && destination != Destination::Stash && choices.iter().any(|c| c.mode == 0) {
+        let mut cleaner = local_rules()?;
+        let config = &ctx.repo.policies()?.conversion;
+        for choice in choices.iter().filter(|c| c.mode == 0) {
+            let attrs = cleaner.checkout_attributes(&choice.name)?;
+            // A clean-only rule such as text eol=lf need not change the checkout recipe.
+            if fori_work::eol_attr(&attrs) != choice.input_eol
+                || checkout_index::recipe(&attrs, config)? != choice.recipe
+            {
+                return Err(Error::invalid("attributes changed before patch removal"));
+            }
         }
     }
     let publish = !updates.is_empty();
@@ -558,6 +608,7 @@ struct File<H: HashKind> {
     new: Option<Item<H>>,
     stat: Option<FileStat>,
     recipe: Recipe,
+    input_eol: &'static str,
     index: IndexCheck,
     binary: bool,
     whitespace: Option<Style>,
@@ -819,7 +870,7 @@ pub(crate) fn binary_change(
 
 // Skipped records occupy both a navigation position and lines in the display filter.
 enum Slot<H: HashKind> {
-    Selectable(File<H>),
+    Selectable(Box<File<H>>),
     Binary(Vec<u8>, Option<Item<H>>, Item<H>),
     Unmerged(Vec<u8>),
 }
@@ -933,6 +984,7 @@ fn collect<H: HashKind>(
         let mut after = Vec::new();
         let mut stat = None;
         let mut recipe = (None, None);
+        let mut input_eol = "";
         let skipped = e.is_some_and(|entry| entry.flags.skip_worktree);
         if let Some(work) = &work
             && !skipped
@@ -967,7 +1019,9 @@ fn collect<H: HashKind>(
                 }
             } else {
                 let config = &ctx.repo.policies()?.conversion;
-                recipe = checkout_index::recipe(&cleaner.checkout_attributes(name)?, config)?;
+                let attrs = cleaner.checkout_attributes(name)?;
+                recipe = checkout_index::recipe(&attrs, config)?;
+                input_eol = fori_work::eol_attr(&attrs);
                 if conflicted_rules && recipe.1.is_some() {
                     return Err(Error::unsupported("interactive filter with conflicted attributes"));
                 }
@@ -1041,8 +1095,8 @@ fn collect<H: HashKind>(
                 files.push(Slot::Binary(name.to_vec(), from, to));
                 continue;
             }
-            if recipe != (None, None) {
-                return Err(Error::unsupported("converted interactive binary deletion"));
+            if recipe.1.is_some() {
+                return Err(Error::unsupported("driver-filtered interactive binary deletion"));
             }
         } else if binary || before == after && (!structural || destination == Destination::Stash) {
             return Err(Error::unsupported("interactive binary or empty change"));
@@ -1074,18 +1128,19 @@ fn collect<H: HashKind>(
             std::mem::swap(&mut old, &mut new);
             std::mem::swap(&mut before, &mut after);
         }
-        files.push(Slot::Selectable(File {
+        files.push(Slot::Selectable(Box::new(File {
             name: name.to_vec(),
             old,
             new,
             stat,
             recipe,
+            input_eol,
             index,
             binary,
             whitespace,
             before,
             after,
-        }));
+        })));
     }
     Ok((files, updates))
 }
@@ -1588,6 +1643,7 @@ fn interact<H: HashKind>(
                     name: file.name,
                     before: file.stat.map(|stat| (stat, item)),
                     recipe: file.recipe,
+                    input_eol: file.input_eol,
                     mode: if forward { 0 } else { item.mode },
                     data: if forward { Vec::new() } else { file.before },
                     saved: None,
@@ -1704,6 +1760,7 @@ fn interact<H: HashKind>(
                 name: file.name,
                 before,
                 recipe: file.recipe,
+                input_eol: file.input_eol,
                 mode,
                 data,
                 saved,
