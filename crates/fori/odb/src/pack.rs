@@ -1194,11 +1194,17 @@ impl<H: HashKind> Reader<'_, H> {
             // Keep a window per pinned descriptor for interleaved batch requests.
             let slot = if self.pin { i.min(PINNED) } else { 0 };
             // Bound descriptors per snapshot. A descriptor pinned for batch display stays
-            // valid across a rename, without sharing seek positions between readers.
+            // valid across a rename, without sharing seek positions between readers. Any
+            // other verified read outside a display command is evidence that the object is still stored under this
+            // name, so check that it is the same file. Opening it again costs far more.
             let local;
-            let opened = if (self.pin || !VERIFY)
-                && let Some(opened) = idx.opened.get()
-            {
+            let current = |opened: &&OpenedPack| {
+                self.pin
+                    || !VERIFY
+                    || self.store.shows()
+                    || fs::metadata(&idx.path).is_ok_and(|meta| opened.stamp == meta.into())
+            };
+            let opened = if let Some(opened) = idx.opened.get().filter(current) {
                 opened
             } else {
                 let (file, meta) = match crate::open_pack_file(&idx.path) {
@@ -1233,11 +1239,13 @@ impl<H: HashKind> Reader<'_, H> {
                     }
                 };
                 let pack = OpenedPack { file, end, stamp };
-                if (self.pin || !VERIFY) && i < PINNED {
-                    idx.opened.get_or_init(|| pack)
-                } else {
-                    local = pack;
-                    &local
+                match if i < PINNED { idx.opened.set(pack) } else { Err(pack) } {
+                    Ok(()) => idx.opened.get().ok_or_else(invalid)?,
+                    // Another image, or another reader, already has the shared place.
+                    Err(pack) => {
+                        local = pack;
+                        &local
+                    }
                 }
             };
             if self.lookup == Lookup::BatchHeader && offset > opened.end {

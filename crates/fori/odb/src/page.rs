@@ -76,6 +76,10 @@ impl<H: HashKind> Reader<'_, H> {
     }
 
     pub fn stream(&mut self, id: &Id<H>, out: &mut impl Write) -> Result<ObjectKind> {
+        // As in Git, a command that only shows history does not hash packed bodies again.
+        if self.store.shows() {
+            return self.get::<false, _>(id, Some(out), |_, _, _| Ok(())).map(|(kind, _)| kind);
+        }
         self.get::<true, _>(id, Some(out), |_, _, _| Ok(())).map(|(kind, _)| kind)
     }
 
@@ -181,7 +185,7 @@ impl<H: HashKind> Reader<'_, H> {
                 }
                 Ok(())
             };
-            let result = if display {
+            let result = if display || self.store.shows() {
                 self.display_bytes(id, &mut batch.bytes, fit)
             } else {
                 self.get::<true, _>(id, Some(&mut batch.bytes), fit)

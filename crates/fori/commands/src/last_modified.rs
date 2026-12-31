@@ -1,6 +1,6 @@
 use crate::{Context, ExitStatus, output_error, ranges, revision, stage::Store};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_diff::{ReadTrees, TreeIter, quote_path, tree_to_tree};
+use fori_diff::{ReadTrees, TreeIter, quote_path, tree_to_tree_bounded};
 use fori_history::{History, Peel, Position, peel};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -24,7 +24,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let objects = ctx.objects::<H>()?;
+    let objects = ctx.display_objects::<H>()?;
     let mut history = ranges::history(ctx, &objects)?;
     let mut range = ranges::Range::default();
     let mut opts = Options::default();
@@ -134,6 +134,13 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     opts.collect(&store, history.get(tip)?.tree, &mut Vec::new(), &mut names, 0)?;
     let ids: HashMap<&[u8], usize> = names.iter().enumerate().map(|(i, name)| (name.as_slice(), i)).collect();
     let rank = ranks(&names)?;
+    // An unlisted directory only matters as one changed entry.
+    let mut parents_of = HashSet::new();
+    for name in &names {
+        for end in memchr::memchr_iter(b'/', name) {
+            parents_of.insert(name.get(..end).ok_or_else(bad)?);
+        }
+    }
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut line = Vec::new();
     let mut pending = Pending::default();
@@ -150,7 +157,8 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             parents.extend_from_slice(commit.parents);
             for &parent in &parents {
                 let mut changed = HashSet::new();
-                tree_to_tree(&store, Some(history.get(parent)?.tree), Some(tree), |change| {
+                let (old, listed) = (history.get(parent)?.tree, |dir: &[u8]| parents_of.contains(dir));
+                tree_to_tree_bounded(&store, Some(old), Some(tree), 2048, listed, |change| {
                     let mut path = change.path;
                     loop {
                         if let Some(&i) = ids.get(path) {

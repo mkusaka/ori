@@ -1,8 +1,8 @@
 //! Reusable interning without storing borrowed keys in the workspace.
 use super::Side;
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
-    hash::Hasher,
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
     ops::Range,
 };
 
@@ -52,22 +52,48 @@ impl Whitespace {
         })
     }
     fn hash(self, s: &[u8]) -> u64 {
-        let mut state = DefaultHasher::new();
+        // Equal lines are compared byte by byte; this only has to spread them.
+        let mix = |state: u64, word: u64| {
+            let wide = u128::from(state ^ word) * u128::from(0x9e37_79b9_7f4a_7c15_u64);
+            (wide as u64) ^ (wide >> 64) as u64
+        };
+        let mut state = mix(0x2545_f491_4f6c_dd1d, s.len() as u64);
         match self {
             Self::IgnoreAll | Self::IgnoreChange => {
-                for c in self.normalized(s) {
-                    state.write_u8(c);
-                }
+                state = self.normalized(s).fold(1, |state, c| mix(state.rotate_left(5), u64::from(c)));
             }
-            _ => state.write(s),
+            _ => {
+                let (words, rest) = s.as_chunks::<8>();
+                for word in words {
+                    state = mix(state.rotate_left(5), u64::from_ne_bytes(*word));
+                }
+                let mut last = [0; 8];
+                last[..rest.len()].copy_from_slice(rest);
+                state = mix(state.rotate_left(5), u64::from_ne_bytes(last));
+            }
         }
-        state.finish()
+        state
     }
     fn same(self, x: &[u8], y: &[u8]) -> bool {
         x == y || matches!(self, Self::IgnoreAll | Self::IgnoreChange) && self.normalized(x).eq(self.normalized(y))
     }
     pub(super) fn blank(self, s: &[u8]) -> bool {
         if self == Self::Exact { s.len() <= 1 } else { s.iter().copied().all(space) }
+    }
+}
+
+/// The key is the hash of a line already.
+#[derive(Default)]
+struct Hashed(u64);
+impl Hasher for Hashed {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = bytes.iter().fold(self.0, |state, &c| state.rotate_left(8) ^ u64::from(c));
+    }
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
@@ -79,7 +105,7 @@ struct Class {
 }
 #[derive(Default)]
 pub(super) struct Table {
-    heads: HashMap<u64, usize>,
+    heads: HashMap<u64, usize, BuildHasherDefault<Hashed>>,
     entries: Vec<Class>,
 }
 impl Table {

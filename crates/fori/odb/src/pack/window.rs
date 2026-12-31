@@ -17,6 +17,49 @@ pub(super) struct Window<H: HashKind> {
     start: u64,
     bytes: Vec<u8>,
     previous: Option<(u64, Vec<u8>)>,
+    blocks: Blocks,
+}
+
+/// Many jumps mean that most of the pack is wanted in another order. Then keep
+/// whole blocks: a system call for each object costs more than its bytes.
+#[derive(Default)]
+struct Blocks {
+    misses: usize,
+    kept: std::collections::HashMap<u64, Vec<u8>>,
+    order: std::collections::VecDeque<u64>,
+}
+impl Blocks {
+    const SIZE: u64 = 64 * 1024;
+    const PATIENCE: usize = 128;
+    // ponytail: first in, first out, 64 MiB for each pack and reader.
+    const LIMIT: usize = 1024;
+
+    fn load(&mut self, region: &Region<'_>) -> bool {
+        let block = region.pos / Self::SIZE;
+        if self.kept.contains_key(&block) {
+            return true;
+        }
+        let mut bytes = Vec::new();
+        if self.order.len() == Self::LIMIT
+            && let Some(old) = self.order.pop_front()
+        {
+            bytes = self.kept.remove(&old).unwrap_or_default();
+        }
+        let start = block * Self::SIZE;
+        bytes.resize((region.end - start).min(Self::SIZE) as usize, 0);
+        // A short or failed read is left to the ordinary window.
+        if region.file.read_exact_at(&mut bytes, start).is_err() {
+            return false;
+        }
+        self.kept.insert(block, bytes);
+        self.order.push_back(block);
+        true
+    }
+    fn span(&self, region: &Region<'_>) -> &[u8] {
+        let bytes = self.kept.get(&(region.pos / Self::SIZE)).map_or(&[][..], Vec::as_slice);
+        let bytes = bytes.get((region.pos % Self::SIZE) as usize..).unwrap_or_default();
+        &bytes[..bytes.len().min(usize::try_from(region.end - region.pos).unwrap_or(usize::MAX))]
+    }
 }
 #[derive(Default)]
 pub(super) struct Scratch<H: HashKind> {
@@ -106,6 +149,7 @@ impl<H: HashKind> Window<H> {
         self.start = pos;
         self.bytes = bytes;
         self.previous = None;
+        self.blocks = Blocks::default();
         self.trace(pos, self.bytes.len());
     }
 
@@ -122,6 +166,7 @@ impl<H: HashKind> Window<H> {
         if self.stamp.as_ref() != Some(stamp) {
             self.stamp = Some(stamp.clone());
             self.pack = None;
+            self.blocks = Blocks::default();
         }
     }
 
@@ -130,6 +175,7 @@ impl<H: HashKind> Window<H> {
             self.pack = Some(pack);
             self.bytes.clear();
             self.previous = None;
+            self.blocks = Blocks::default();
         }
         Cursor { window: self, region, refills: None, tree_span: None }
     }
@@ -245,6 +291,10 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             return Ok(self.current_span());
         }
         let w = &mut self.window;
+        w.blocks.misses += usize::from(pos.abs_diff(w.start) > 2 * Blocks::SIZE);
+        if w.blocks.misses > Blocks::PATIENCE && w.blocks.load(&self.region) {
+            return Ok(w.blocks.span(&self.region));
+        }
         // Consecutive reads are a scan or a large object. A jump is often
         // a tree followed by its parent just before it in the same page.
         const SCAN: usize = 65536;
@@ -456,6 +506,7 @@ fn measuring_the_current_span_never_loads_or_switches_windows() -> io::Result<()
         start: 100,
         bytes: vec![1, 2, 3, 4],
         previous: Some((104, vec![5, 6])),
+        blocks: Blocks::default(),
     };
     for (pos, end, expected) in [(99, 110, &[][..]), (101, 103, &[2, 3]), (102, 110, &[3, 4]), (104, 110, &[])] {
         let cursor = window.cursor(Id::null(), Region { file: &file, pos, end });
@@ -1056,4 +1107,28 @@ impl<H: HashKind> Read for Cursor<'_, H> {
         self.consume(n);
         Ok(n)
     }
+}
+
+#[test]
+fn many_jumps_are_served_from_blocks() -> io::Result<()> {
+    use fori_core::Sha1;
+    let path = std::env::current_exe()?;
+    let (file, bytes) = (std::fs::File::open(&path)?, std::fs::read(path)?);
+    let end = bytes.len().min(5 << 20) as u64;
+    let mut window = Window::<Sha1>::default();
+    let mut pos = 12;
+    for _ in 0..4000 {
+        pos = (pos * 7919 + 104_729) % end;
+        let mut cursor = window.cursor(Id::null(), Region { file: &file, pos, end });
+        let mut actual = vec![0; 200.min((end - pos) as usize)];
+        cursor.read_exact(&mut actual)?;
+        assert_eq!(actual, bytes[pos as usize..][..actual.len()]);
+    }
+    let blocks = &window.blocks;
+    assert!(blocks.misses > Blocks::PATIENCE && blocks.kept.len() == blocks.order.len());
+    assert!(blocks.kept.len() as u64 <= end.div_ceil(Blocks::SIZE));
+    // Another image never sees the old bytes.
+    window.cursor(Id::parse(&[b'1'; 40]).map_err(io::Error::other)?, Region { file: &file, pos: 12, end });
+    assert!(window.blocks.kept.is_empty());
+    Ok(())
 }

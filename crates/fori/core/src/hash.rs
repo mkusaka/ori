@@ -114,9 +114,16 @@ impl FileDigest<Sha256> for sha2::Sha256 {
 }
 
 /// The name of an object, or a checksum of the same kind.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct Id<H: HashKind>(H::Bytes);
+
+/// The name is a hash already; its first bytes are enough for a table.
+impl<H: HashKind> Hash for Id<H> {
+    fn hash<S: std::hash::Hasher>(&self, state: &mut S) {
+        state.write_u64(self.as_bytes().first_chunk().map_or(0, |bytes| u64::from_ne_bytes(*bytes)));
+    }
+}
 
 impl<H: HashKind> Id<H> {
     /// All zero: "no object" in references and in the index.

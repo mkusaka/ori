@@ -2157,12 +2157,31 @@ impl LogDiff {
         let promisor = ctx.filter(|ctx| trees.display_only && crate::submodule::children::partial(&ctx.repo));
         output.batches.defer = promisor.is_some();
         if let Some(path) = follow {
-            tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| {
-                if c.path == path || c.after.is_none() {
-                    output.queue.add(c, false);
+            // Most commits leave the path alone or only edit it. Look for possible
+            // sources elsewhere in the tree when it is new or gone.
+            let mut kept = true;
+            let above = |dir: &[u8]| path.strip_prefix(dir).is_some_and(|rest| rest.starts_with(b"/"));
+            fori_diff::tree_to_tree_bounded(trees, before, Some(tree), self.opts.max_depth, above, |c| {
+                if c.path == path {
+                    let file = |item: Option<fori_diff::Item<H>>| item.is_some_and(|item| item.mode != 0o040000);
+                    kept = file(c.before) && file(c.after);
+                    if kept {
+                        output.queue.add(c, false);
+                    }
                 }
                 Ok(())
             })?;
+            if kept && output.queue.pairs.is_empty() {
+                return Ok(Receipt::default());
+            }
+            if !kept {
+                tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| {
+                    if c.path == path || c.after.is_none() {
+                        output.queue.add(c, false);
+                    }
+                    Ok(())
+                })?;
+            }
             let q = &mut output.queue;
             // Only a newly added target needs the full parent source set.
             // Its source may still exist, even outside the current pathspec.

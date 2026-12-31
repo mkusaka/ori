@@ -635,37 +635,48 @@ impl Options {
         out: &mut Matches,
         files: impl Fn(usize, &[T], &mut Matches) -> Result<()> + Sync,
     ) -> Result<()> {
-        let n = if self.threads == 0 { fori_core::file_threads(paths.len()) } else { self.threads.min(32) };
+        // Searching a file costs far more than its metadata. Git always starts eight threads.
+        let auto = || fori_core::file_threads(paths.len()).max(fori_core::threads(paths.len() / 32).min(8));
+        let n = if self.threads == 0 { auto() } else { self.threads.min(32) };
         if n <= 1 || paths.len() < 2 {
             return files(0, paths, out);
         }
-        let files = &files;
-        std::thread::scope(|scope| {
+        // Sizes differ widely. Let each worker take the next small run, not a fixed share.
+        let size = paths.len().div_ceil(n * 8).max(8);
+        let runs: Vec<_> = paths.chunks(size).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut pages = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(run) = runs.get(i) else { return Ok::<_, Error>(pages) };
+                let mut page = Matches::default();
+                files(i.saturating_mul(size), run, &mut page)?;
+                pages.push((i, page));
+            }
+        };
+        let mut pages = std::thread::scope(|scope| -> Result<Vec<(usize, Matches)>> {
             let mut workers = Vec::new();
-            let size = paths.len().div_ceil(n);
-            for (i, chunk) in paths.chunks(size).enumerate() {
-                let start = i.saturating_mul(size);
-                workers.push(
-                    std::thread::Builder::new()
-                        .spawn_scoped(scope, move || {
-                            let mut page = Matches::default();
-                            files(start, chunk, &mut page)?;
-                            Ok::<_, Error>(page)
-                        })
-                        .map_err(|e| Error::io("start grep worker", "grep", e))?,
-                );
+            for _ in 0..n.min(runs.len()) {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, work);
+                workers.push(worker.map_err(|e| Error::io("start grep worker", "grep", e))?);
             }
+            let mut pages = Vec::new();
             for worker in workers {
-                let page = worker.join().map_err(|_| Error::invalid("grep worker failed"))??;
-                if out.shown && page.shown {
-                    out.bytes.extend_from_slice(self.separator());
-                }
-                out.shown |= page.shown;
-                out.hit |= page.hit;
-                out.bytes.extend_from_slice(&page.bytes);
+                pages.extend(worker.join().map_err(|_| Error::invalid("grep worker failed"))??);
             }
-            Ok(())
-        })
+            Ok(pages)
+        })?;
+        pages.sort_unstable_by_key(|(i, _)| *i);
+        for (_, page) in pages {
+            if out.shown && page.shown {
+                out.bytes.extend_from_slice(self.separator());
+            }
+            out.shown |= page.shown;
+            out.hit |= page.hit;
+            out.bytes.extend_from_slice(&page.bytes);
+        }
+        Ok(())
     }
 }
 

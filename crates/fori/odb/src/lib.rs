@@ -242,13 +242,16 @@ impl<H: HashKind> Reader<'_, H> {
     pub fn header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
         self.get::<false, _>(id, None::<&mut io::Sink>, |_, _, _| Ok(()))
     }
-    /// Verify packed bodies before exposing a display answer, including deltas.
+    /// Packed bodies are hashed before they are exposed, unless the store only shows them, as in Git.
     pub fn display<W: Write>(
         &mut self,
         id: &Id<H>,
         out: &mut W,
         prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<()> {
+        if self.store.shows() {
+            return self.get::<false, _>(id, Some(out), prefix).map(|_| ());
+        }
         self.get::<true, _>(id, Some(out), prefix).map(|_| ())
     }
 }
@@ -258,7 +261,7 @@ impl<H: HashKind> ObjectStore<H> {
         self.stream(id, into)
     }
     pub fn stream(&self, id: &Id<H>, out: &mut impl Write) -> Result<ObjectKind> {
-        self.with_reader(|reader| reader.get::<true, _>(id, Some(out), |_, _, _| Ok(()))).map(|(kind, _)| kind)
+        self.with_reader(|reader| reader.stream(id, out))
     }
     pub fn header(&self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
         self.with_reader(|reader| reader.header(id))
@@ -278,17 +281,28 @@ impl<H: HashKind> ObjectStore<H> {
         if !require_stored && *id == self.empty_tree {
             return Ok(true);
         }
+        let packed = |catalog: &pack::Catalog<H>| -> Result<bool> {
+            for idx in catalog.iter() {
+                if idx.find(id)?.is_some() && (!require_stored || !temporary_pack(&idx.path)) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let catalog = self.indexes(false)?;
+        // Without a decision to come, a pack listed once is enough, as in Git.
+        if self.shows() && !require_stored && packed(&catalog)? {
+            return Ok(true);
+        }
         if self.loose_exists(id, &mut PathBuf::new())? {
             return Ok(true);
         }
-        let catalog = self.indexes(false)?;
-        let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
-        for idx in catalog.iter() {
-            if idx.find(id)?.is_some() && (!require_stored || !temporary_pack(&idx.path)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        packed(&if catalog.changed() { self.indexes(true)? } else { catalog })
+    }
+
+    /// Opened by Context::display_objects: nothing is written or removed because of an answer.
+    fn shows(&self) -> bool {
+        self.packs.report.is_some()
     }
 
     fn loose_exists(&self, id: &Id<H>, path: &mut PathBuf) -> Result<bool> {

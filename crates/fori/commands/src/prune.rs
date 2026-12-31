@@ -242,7 +242,7 @@ struct Boundaries<H: HashKind> {
 
 fn expand<H: HashKind>(
     store: &ObjectStore<H>,
-    mut pending: Vec<Id<H>>,
+    pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
     verified: Option<&PackIndex<H>>,
     graph: Option<&Graph<H>>,
@@ -251,7 +251,10 @@ fn expand<H: HashKind>(
     let mut reader = store.reader();
     let mut bytes = Vec::new();
     let mut order = Vec::new();
-    while let Some(id) = pending.pop() {
+    let mut pending: Vec<_> = pending.into_iter().map(|id| (id, None)).collect();
+    let mut blobs = Vec::new();
+    let mut links = Vec::new();
+    while let Some((id, expected)) = pending.pop() {
         if !seen.insert(id) {
             continue;
         }
@@ -265,30 +268,36 @@ fn expand<H: HashKind>(
         if packed == Some(ObjectKind::Commit)
             && let (Some(graph), Some(index)) = (graph, verified)
         {
-            let start = pending.len();
-            if graph.repack_links(id, &mut pending) {
-                // No graph edge can authorize a loose or borrowed object.
-                if pending.iter().skip(start).all(|link| index.find(link).is_ok_and(|pos| pos.is_some())) {
-                    continue;
-                }
-                pending.truncate(start);
+            links.clear();
+            // No graph edge can authorize a loose or borrowed object.
+            if graph.repack_links(id, &mut links)
+                && links.iter().all(|link| index.find(link).is_ok_and(|pos| pos.is_some()))
+            {
+                pending.extend(links.iter().map(|link| (*link, None)));
+                continue;
             }
         }
-        let kind = match packed {
-            Some(kind) => kind,
-            None => reader.header(&id)?.0,
+        // As in Git, the entry of a tree names a blob; only its presence is left to
+        // check. Reading a tree or commit tells its kind without parsing it twice.
+        let kind = match (packed, expected) {
+            (None, Some(ObjectKind::Blob)) => {
+                blobs.push(id);
+                continue;
+            }
+            (None, None) => Some(reader.header(&id)?.0),
+            _ => packed,
         };
-        if kind != ObjectKind::Blob {
+        if kind != Some(ObjectKind::Blob) {
             let actual = reader.read(&id, &mut bytes)?;
-            if kind != actual {
+            if kind.is_some_and(|kind| kind != actual) {
                 return Err(Error::corrupt("object type changed while marking"));
             }
             let mut error = None;
-            fsck::links(kind, &bytes, false, |child, expected| {
+            fsck::links(actual, &bytes, false, |child, expected| {
                 // A boundary excuses a missing edge, never a locally stored dependency.
                 if boundaries.is_some_and(|b| {
                     b.promisor.contains(&id)
-                        || kind == ObjectKind::Commit && expected == ObjectKind::Commit && b.shallow.contains(&id)
+                        || actual == ObjectKind::Commit && expected == ObjectKind::Commit && b.shallow.contains(&id)
                 }) {
                     match store.contains(&child) {
                         Ok(true) => (),
@@ -296,12 +305,18 @@ fn expand<H: HashKind>(
                         Err(err) => error = Some(err),
                     }
                 }
-                pending.push(child);
+                pending.push((child, Some(expected)));
             })?;
             if let Some(err) = error {
                 return Err(err);
             }
         }
+    }
+    let mut present = Vec::new();
+    store.probe(&blobs, &mut present)?;
+    for (id, _) in blobs.iter().zip(present).filter(|(_, present)| !present) {
+        // Not in one listing of the store: ask again as for any other object.
+        reader.header(id)?;
     }
     Ok(order)
 }
