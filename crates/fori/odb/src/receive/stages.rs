@@ -80,12 +80,7 @@ impl<'a, H: HashKind> Received<'a, H> {
         tips: Option<&[fori_core::Id<H>]>,
         recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
     ) -> Result<Verified<'a, H>> {
-        let mut checks = super::fsck::Checks {
-            store: self.store,
-            inspection: None,
-            index_pack_promisor: None,
-            missing_modules: Vec::new(),
-        };
+        let mut checks = super::fsck::Checks::new(self.store);
         self.verify_inner(&mut checks, links, tips, recover)
     }
 
@@ -96,19 +91,16 @@ impl<'a, H: HashKind> Received<'a, H> {
         links: &mut impl Connectivity<H>,
         has_promisor: impl Fn() -> Result<bool>,
     ) -> Result<(Verified<'a, H>, Vec<fori_core::Id<H>>)> {
-        let mut checks = super::fsck::Checks {
-            store: self.store,
-            inspection: None,
-            index_pack_promisor: Some(&has_promisor),
-            missing_modules: Vec::new(),
-        };
+        let mut checks = super::fsck::Checks::new(self.store);
+        checks.index_pack_promisor = Some(&has_promisor);
         let verified = self.verify_inner(&mut checks, links, None, |_| Ok(None))?;
         Ok((verified, checks.missing_modules))
     }
 
     /// Read-only pack inspection may skip structurally unusable duplicate packs.
     /// Keep the receipt borrowed: publication requires normal verification.
-    /// Report any missing .gitmodules IDs after index validation and statistics.
+    /// The reporting callback may run before a queued external blob check fails.
+    /// Only the final result indicates success.
     pub fn inspect<T>(
         self,
         connected: bool,
@@ -116,14 +108,12 @@ impl<'a, H: HashKind> Received<'a, H> {
     ) -> Result<T> {
         let indexes = self.store.inspection_indexes()?;
         let mut links = InspectionLinks { store: self.store, indexes: indexes.clone(), external: false };
-        let mut checks = super::fsck::Checks {
-            store: self.store,
-            inspection: Some(&indexes),
-            index_pack_promisor: None,
-            missing_modules: Vec::new(),
-        };
+        let mut checks = super::fsck::Checks::new(self.store);
+        checks.inspection = Some(&indexes);
         let verified = self.verify_inner(&mut checks, &mut links, connected.then_some(&[]), |_| Ok(None))?;
-        report(&verified, links.external, &checks.missing_modules)
+        let output = report(&verified, links.external, &checks.missing_modules)?;
+        checks.queued?;
+        Ok(output)
     }
 
     fn verify_inner(

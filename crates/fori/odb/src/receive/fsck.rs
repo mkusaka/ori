@@ -430,6 +430,13 @@ pub(super) struct Checks<'a, H: HashKind> {
     pub(super) inspection: Option<&'a crate::pack::Catalog<H>>,
     pub(super) index_pack_promisor: Option<&'a dyn Fn() -> Result<bool>>,
     pub(super) missing_modules: Vec<Id<H>>,
+    pub(super) queued: Result<()>,
+}
+
+impl<'a, H: HashKind> Checks<'a, H> {
+    pub(super) fn new(store: &'a crate::ObjectStore<H>) -> Self {
+        Self { store, inspection: None, index_pack_promisor: None, missing_modules: Vec::new(), queued: Ok(()) }
+    }
 }
 
 impl<H: HashKind> Resolver<'_, H> {

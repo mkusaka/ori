@@ -839,12 +839,11 @@ pub(super) fn verify<H: HashKind>(
     dir: &Path,
     progress: bool,
 ) -> Result<ExitStatus> {
-    let mut count = 0u64;
-    match store.visit_multi_pack_index(dir, |_, _| count += 1) {
-        Ok(packs) => {
-            if progress && !packs.is_empty() {
+    match store.verify_multi_pack_entries(dir) {
+        Ok((packs, count)) => {
+            if progress && packs != 0 {
                 let mut stderr = io::stderr().lock();
-                let _ = writeln!(stderr, "Looking for referenced packfiles: {}, done.", packs.len());
+                let _ = writeln!(stderr, "Looking for referenced packfiles: {packs}, done.");
                 let _ = writeln!(stderr, "Verifying OID order in multi-pack-index: {}, done.", count.saturating_sub(1));
                 let _ = writeln!(stderr, "Verifying object offsets: {count}, done.");
             }

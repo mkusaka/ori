@@ -3917,6 +3917,161 @@ def check_verify_missing_modules(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def check_midx_frame(repo, tool, case):
+    mode = case.removeprefix('midx-frame-')
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    pack, = directory.glob('*.pack')
+    flags = ['--incremental'] if mode in ('base', 'tip') else []
+    if flags:
+        git('multi-pack-index', 'write', *flags)
+    if mode in ('duplicate', 'unused'):
+        alias = directory / ('pack-' + '1' * len(git('rev-parse', 'HEAD').strip()) + '.pack')
+        for suffix in ('.pack', '.idx'):
+            shutil.copyfile(pack.with_suffix(suffix), alias.with_suffix(suffix))
+        flags.append('--preferred-pack=' + pack.name)
+        if mode == 'unused':
+            pack = alias
+    if mode in ('base', 'tip', 'unindexed'):
+        oid = git('hash-object', '-w', '--stdin', data=b'extra object')
+        name = git('pack-objects', '.git/objects/pack/pack', data=oid).strip().decode()
+        if mode != 'base':
+            pack = directory / f'pack-{name}.pack'
+        if mode == 'unindexed':
+            flags = ['--stdin-packs']
+    if mode == 'bitmap':
+        flags.append('--bitmap')
+    selection = b''
+    if mode == 'unindexed':
+        other, = [p for p in directory.glob('*.pack') if p != pack]
+        selection = other.with_suffix('.idx').name.encode() + b'\n'
+    git('multi-pack-index', 'write', *flags, data=selection)
+    args = ['multi-pack-index', 'verify']
+    git(*args)
+    original = pack.read_bytes()
+    data = bytearray(original)
+    if mode == 'short':
+        data = data[:10]
+    elif mode == 'cut':
+        data = data[:-5]
+    elif mode == 'append':
+        data += b'broken'
+    else:
+        data[{'signature': 0, 'version': 7, 'count': 11, 'body': 15}.get(mode, -1)] ^= 4
+    saved = repo.root / 'saved.pack'
+    pack.rename(saved)
+    pack.write_bytes(data)
+    before = verification_image(repo)
+    expected = 0 if mode in ('body', 'unused', 'unindexed') else 1
+    for flag in ([], ['--progress']):
+        code, out, err = repo.call(tool, args + flag)
+        assert (code, out) == (expected, b''), (mode, code, out, err)
+        assert verification_image(repo) == before
+    if mode == 'short' and tool != repo.git:
+        pack.unlink()
+        os.mkfifo(pack)
+        inode = pack.stat().st_ino
+        result = subprocess.run([tool, *args], cwd=repo.root, env=repo.env, capture_output=True, timeout=10)
+        assert result.returncode == 1 and not result.stdout and pack.stat().st_ino == inode
+    pack.unlink()
+    saved.rename(pack)
+    candidate(repo, tool, *args)
+    git('fsck', '--strict', '--full')
+
+
+def check_verify_queued(repo, tool, case):
+    mode = case.removeprefix('verify-queued-')
+    seed(repo)
+    git = repo.setup
+    bad_module = b'[submodule "sub"]\npath = -bad\n'
+    bad_attr = b'x' * 2048 + b'\n'
+    module = mode in ('module', 'module-wrong', 'multiple', 'in-pack', 'packed', 'skip', 'warn', 'ignore')
+    body = bad_module if module else bad_attr
+    invalid = git('hash-object', '-w', '--stdin', data=body).strip()
+    if mode == 'packed':
+        git('pack-objects', '.git/objects/pack/pack', data=invalid + b'\n')
+        text = invalid.decode()
+        (repo.root / '.git/objects' / text[:2] / text[2:]).unlink()
+    missing = git('hash-object', '--stdin', data=b'missing').strip()
+    target = invalid
+    if mode in ('wrong', 'module-wrong'):
+        target = git('rev-parse', 'HEAD^{tree}').strip()
+    elif mode in ('absent', 'shared'):
+        target = missing if mode == 'shared' else git('hash-object', '--stdin', data=b'absent').strip()
+    trees = []
+
+    def add(name, oid):
+        raw = b'100644 ' + name + b'\0' + bytes.fromhex(oid.decode())
+        trees.append(git('hash-object', '-w', '--literally', '-t', 'tree', '--stdin', data=raw))
+
+    required = mode in ('strict', 'connected', 'strict-missing', 'connected-missing')
+    if mode not in ('strict', 'connected', 'only'):
+        add(b'.gitmodules', missing)
+    add(b'.gitmodules' if module else b'.gitattributes', target)
+    if mode == 'multiple':
+        add(b'.gitattributes', git('hash-object', '-w', '--stdin', data=bad_attr).strip())
+    extra = invalid + b'\n' if mode == 'in-pack' else b''
+    data = git('pack-objects', '--stdout', '--window=0', data=b''.join(trees) + extra)
+    if mode in ('delta', 'forward'):
+        order = [0, 1] if mode == 'delta' else [1, 0]
+        data = literal_delta_pack(repo, [oid.strip() for oid in trees], order, {1: 0}, set(), 'tree')
+    repo.write('queued.pack', data)
+    git('index-pack', '--rev-index', 'queued.pack')
+    args = ['index-pack', '--threads=1', '--rev-index']
+    valid = mode in ('warn', 'ignore', 'skip')
+    flag = '--strict' if mode.startswith('strict') else '--fsck-objects'
+    if mode.startswith('connected'):
+        args.append('--check-self-contained-and-connected')
+    if mode == 'skip':
+        repo.write('skip', invalid + b'\n')
+        flag += '=skipList=skip'
+    elif mode in ('warn', 'ignore'):
+        flag += '=gitmodulesPath=' + mode
+    index_error = mode in ('checksum', 'reverse', 'no-index', 'short-index', 'other-index')
+    if index_error:
+        path = repo.root / ('queued.rev' if mode == 'reverse' else 'queued.idx')
+        original = path.read_bytes()
+        path.unlink()
+        if mode == 'other-index':
+            repo.write('other.pack', git('pack-objects', '--stdout', data=git('rev-parse', 'HEAD')))
+            git('index-pack', 'other.pack')
+            (repo.root / 'other.idx').rename(path)
+        elif mode == 'short-index':
+            path.write_bytes(b'bad')
+        elif mode != 'no-index':
+            path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    before = verification_image(repo)
+    for verify in ('--verify', '--verify-stat-only', '--verify-stat'):
+        command = [*args, verify, flag, 'queued.pack']
+        expected, output, diagnostic = repo.call(repo.git, command)
+        assert expected == (0 if valid else 128), (mode, command, expected, diagnostic)
+        early = mode in ('in-pack', 'strict-missing', 'connected-missing', 'short-index', 'no-index')
+        if early:
+            assert not output, (mode, output)
+        else:
+            if not required and not index_error and mode != 'only':
+                assert output.endswith(missing + b'\n'), (mode, output)
+            else:
+                assert missing + b'\n' not in output
+            if verify != '--verify':
+                assert b'non delta:' in output, (mode, output)
+        code, out, err = repo.call(tool, command)
+        assert (code, out) == (expected, output), (mode, command, code, out, expected, output, err)
+        if mode == 'warn':
+            assert b'gitmodulespath' in err.lower()
+        assert verification_image(repo) == before
+    if index_error:
+        path.unlink(missing_ok=True)
+        path.write_bytes(original)
+    for tree in trees:
+        text = tree.strip().decode()
+        (repo.root / '.git/objects' / text[:2] / text[2:]).unlink()
+    git('verify-pack', 'queued.pack')
+    git('fsck', '--strict', '--full')
+
+
 def check_index_modules(repo, tool, case):
     mode = case.removeprefix('index-modules-')
     seed(repo)
@@ -9536,6 +9691,12 @@ def main():
                     for mode in ('packed', 'loose', 'alternate', 'frame', 'directory', 'missing', 'wrong', 'error',
                                  'warn', 'ignore', 'skip', 'local', 'local-error')),
                   *(f'verify-modules-{mode}' for mode in ('order', 'stats', 'skip', 'warn', 'ignore', 'mixed', 'delta', 'forward')),
+                  *(f'midx-frame-{mode}' for mode in ('signature', 'version', 'count', 'short', 'cut', 'append',
+                    'trailer', 'bitmap', 'base', 'tip', 'duplicate', 'unused', 'unindexed', 'body')),
+                  *(f'verify-queued-{mode}' for mode in ('absent', 'shared', 'wrong', 'line', 'only', 'module',
+                    'module-wrong', 'multiple', 'packed', 'in-pack', 'skip', 'warn', 'ignore', 'strict', 'connected',
+                    'strict-missing', 'connected-missing', 'delta', 'forward', 'checksum', 'reverse', 'no-index',
+                    'short-index', 'other-index')),
                   *(f'index-modules-{mode}' for mode in ('stdin', 'file', 'custom', 'named', 'tail', 'keep', 'fix',
                     'end', 'v1', 'no-rev', 'warn', 'ignore', 'error', 'skip', 'present', 'mixed', 'delta', 'forward',
                     'strict', 'connected', 'marked', 'marked-keep', 'partial', 'partial-keep', 'remote', 'bad-config',
@@ -10001,6 +10162,10 @@ def main():
                 check_verify_special(repo, args.fori.resolve(), case)
             elif case.startswith('verify-modules-'):
                 check_verify_missing_modules(repo, args.fori.resolve(), case)
+            elif case.startswith('midx-frame-'):
+                check_midx_frame(repo, args.fori.resolve(), case)
+            elif case.startswith('verify-queued-'):
+                check_verify_queued(repo, args.fori.resolve(), case)
             elif case.startswith('index-modules-'):
                 check_index_modules(repo, args.fori.resolve(), case)
             elif case.startswith('verify-links-'):

@@ -775,6 +775,11 @@ fn delta_size(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflat
     Ok(delta::sizes(&mut &prefix[..n])?.1)
 }
 
+pub(super) fn verify_frame<H: HashKind>(index: &Index<H>) -> Result<()> {
+    let (file, metadata) = crate::open_pack_file(&index.path).map_err(|e| Error::io("open pack", &index.path, e))?;
+    pack_end(&file, metadata, index, None, &Frames::Required).map(|_| ())
+}
+
 fn pack_end<H: HashKind>(
     file: &File,
     metadata: fs::Metadata,

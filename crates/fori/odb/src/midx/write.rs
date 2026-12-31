@@ -45,6 +45,28 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_multi_pack_index(object_dir, |_, _| ()).map(|_| ())
     }
 
+    /// Explicit verification also opens the packs selected by object rows.
+    /// A duplicate name with no rows needs its index checked, but not its body.
+    pub fn verify_multi_pack_entries(&self, object_dir: &Path) -> Result<(usize, u64)> {
+        let mut checked = std::collections::HashSet::new();
+        let mut count = 0u64;
+        let mut frames = Ok(());
+        let packs = self.visit_layers(
+            object_dir,
+            None,
+            |_, index, slot| {
+                count += 1;
+                if frames.is_ok() && checked.insert(slot) {
+                    frames = crate::pack::verify_frame(index);
+                }
+            },
+            |_, _, _| Ok(()),
+            |_| (),
+        )?;
+        frames?;
+        Ok((packs.len(), count))
+    }
+
     /// Return pack checksums in MIDX order and report each selected object
     /// with the checksum of its pack. Callers must discard partial results
     /// on error; these rows do not authorize retiring any pack by themselves.
@@ -77,7 +99,7 @@ impl<H: HashKind> ObjectStore<H> {
         let paths = self.visit_layers(
             object_dir,
             through,
-            |id, index| visit(id, &index.path),
+            |id, index, _| visit(id, &index.path),
             |sum, layer, base| {
                 // Git checks newest first. Keep validating newer layers at their
                 // actual global offsets, never the length of a partial order.
@@ -101,7 +123,7 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_layers(
             object_dir,
             None,
-            |_, _| {},
+            |_, _, _| {},
             |sum, layer, _| {
                 layer_end(sum, layer.count, layer.packs.len());
                 Ok(())
@@ -123,7 +145,7 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_layers(
             object_dir,
             None,
-            |_, _| {},
+            |_, _, _| {},
             |sum, layer, base| {
                 let preferred = if sum == tip {
                     None
@@ -152,7 +174,7 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_layers(
             object_dir,
             through,
-            |id, index| visit(id, index.checksum()),
+            |id, index, _| visit(id, index.checksum()),
             |sum, layer, _| {
                 if let Some(order) = order.as_deref_mut()
                     && !layer.append_order(sum, order.len(), order, |_, _| Ok(None))?
@@ -170,7 +192,7 @@ impl<H: HashKind> ObjectStore<H> {
         &self,
         object_dir: &Path,
         through: Option<Id<H>>,
-        mut visit: impl FnMut(Id<H>, &PackIndex<H>),
+        mut visit: impl FnMut(Id<H>, &PackIndex<H>, usize),
         mut layer_end: impl FnMut(Id<H>, &Layer, usize) -> Result<()>,
         member: impl Fn(&PackIndex<H>) -> T,
     ) -> Result<Vec<T>> {
@@ -192,11 +214,7 @@ impl<H: HashKind> ObjectStore<H> {
         let mut packs = Vec::new();
         let mut prefix = 0usize;
         for layer in &midx.layers {
-            packs.extend(
-                Self::verify_layer(layer, indexes, &dir, &mut |id, index, _| visit(id, index))?
-                    .into_iter()
-                    .map(&member),
-            );
+            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?.into_iter().map(&member));
             let data = layer.data.all()?;
             let checksum = Id::from_bytes(data.get(data.len().saturating_sub(H::LEN)..).ok_or_else(invalid)?)
                 .ok_or_else(invalid)?;

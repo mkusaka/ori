@@ -98,9 +98,9 @@ impl<H: HashKind> Resolver<'_, H> {
                     Some(indexes) => store.with_inspection_reader(indexes, |reader| reader.read(&id, &mut bytes)),
                     None => store.read(&id, &mut bytes),
                 };
-                match result {
-                    Ok(ObjectKind::Blob) => special.check(policy, &bytes)?,
-                    Ok(_) => special.wrong_kind(policy)?,
+                let verdict = match result {
+                    Ok(ObjectKind::Blob) => special.check(policy, &bytes),
+                    Ok(_) => special.wrong_kind(policy),
                     Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
                         // A new marker promises its direct children only in a partial repository.
                         // Git consults remote configuration only on the first missing blob.
@@ -114,11 +114,18 @@ impl<H: HashKind> Resolver<'_, H> {
                             if policy.level("gitmodulesmissing") != super::Level::Ignore {
                                 missing.insert(row, id);
                             }
-                        } else {
-                            special.missing(policy)?;
+                            continue;
                         }
+                        special.missing(policy)
                     }
                     Err(e) => return Err(e),
+                };
+                // fsck_finish accumulates external policy errors while still reporting
+                // missing modules. Never defer read errors or installation failures.
+                if checks.inspection.is_none() {
+                    verdict?;
+                } else if checks.queued.is_ok() {
+                    checks.queued = verdict;
                 }
             }
         }

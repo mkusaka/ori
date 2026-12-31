@@ -515,14 +515,21 @@ fn receive<H: HashKind>(
             let path = opts.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
             let index = crate::verify_pack::index::<H>(path)?;
             // --rev-index verifies a sidecar if present; it does not require one.
-            if mode.reverse && std::fs::metadata(path.with_extension("rev")).is_ok_and(|m| !m.is_file()) {
-                return Err(Error::invalid("reverse index validation error"));
-            }
-            let rows =
-                verified.verify_index(&index).map_err(|e| Error::invalid(format!("index validation error: {e}")))?;
+            let validation =
+                if mode.reverse && std::fs::metadata(path.with_extension("rev")).is_ok_and(|m| !m.is_file()) {
+                    Err(Error::invalid("reverse index validation error"))
+                } else {
+                    verified.verify_index(&index).map_err(|e| Error::invalid(format!("index validation error: {e}")))
+                };
             if !matches!(verify, Verify::Quiet) {
-                crate::verify_pack::report(&mut out, &rows, matches!(verify, Verify::Summary)).map_err(output_error)?;
+                // Git prints the physical scan before comparing the generated sidecars.
+                let rows = match &validation {
+                    Ok(rows) => rows,
+                    Err(_) => &verified.stats()?,
+                };
+                crate::verify_pack::report(&mut out, rows, matches!(verify, Verify::Summary)).map_err(output_error)?;
             }
+            validation?;
             for id in missing_modules {
                 writeln!(out, "{id}").map_err(output_error)?;
             }
