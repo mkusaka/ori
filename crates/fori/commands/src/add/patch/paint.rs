@@ -37,7 +37,7 @@ impl Paint {
     pub(crate) fn set_style(&mut self, style: Style) {
         self.style = style;
     }
-    pub(super) fn render(&self, text: &[u8]) -> Vec<u8> {
+    pub(crate) fn render(&self, text: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         colour::render(&self.diff, text, &mut out, self.highlight_old, self.style);
         out
@@ -65,7 +65,7 @@ impl Paint {
         }
         Some(out)
     }
-    pub(super) fn error(&self, out: &mut dyn Write, parts: &[&[u8]]) -> Result<()> {
+    pub(crate) fn error(&self, out: &mut dyn Write, parts: &[&[u8]]) -> Result<()> {
         out.write_all(self.interactive.slot("error", b"\x1b[1;31m")).map_err(output_error)?;
         for part in parts {
             out.write_all(part).map_err(output_error)?;

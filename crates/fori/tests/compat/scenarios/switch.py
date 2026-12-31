@@ -527,6 +527,66 @@ def patch_display_filter(command, case):
     return scenario
 
 
+def patch_skipped_display(command, case):
+    def scenario(r):
+        staged = command == 'reset' or case.startswith('index-')
+        conflict = case in ('index-conflict', 'index-only', 'index-mixed')
+        binary = case not in ('index-conflict', 'index-only', 'clean')
+        name = {'last': 'z', 'quoted': 'a space\ttab'}.get(case, 'a')
+        image = r.write(name, b'base\0bytes\n' if binary else b'base\n')
+        text = r.write('middle', b'original\n')
+        for path in (image, text):
+            os.utime(path, (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'original')
+        r.setup('branch', 'prior')
+        if conflict:
+            ids = [r.setup('rev-parse', ':' + x).strip() for x in [name, 'middle']]
+            r.setup('update-index', '--index-info', data=b'100644 ' + ids[0] + b' 2\tblocked\n100644 ' + ids[1] + b' 3\tblocked\n')
+        if binary:
+            image.write_bytes(b'pending\0bytes\n')
+        text.write_bytes(b'local\n')
+        if staged:
+            for path in (image, text):
+                os.utime(path, (1577880010,) * 2)
+            r.setup('add', '--', name, 'middle')
+        original = image.stat(), image.read_bytes(), r.setup('show', ':' + name), r.setup('ls-files', '-u')
+        script = "printf 'hit\\n' >>.git/runs; tee .git/seen | "
+        script += {'short': 'sed 1d', 'long': "sed '$p'"}.get(case, "sed 's/original/display/g;s/local/preview/g'")
+        args = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=' + script]
+        if case == 'off':
+            args += ['-c', 'color.diff=never']
+        if case == 'custom':
+            args += ['-c', 'color.diff.meta=green', '-c', 'color.interactive.error=cyan', '-c', 'color.interactive.prompt=red']
+        args += [command, '-Sp' if command == 'restore' and staged else '-p']
+        if case == 'reverse':
+            args += ['-s', 'prior'] if command == 'restore' else ['prior']
+        if case in ('custom', 'decline'):
+            args += ['HEAD'] if command == 'checkout' else ['-SW']
+        if case == 'manual':
+            args.append('--no-auto-advance')
+        paths = {'only': [name], 'index-only': ['blocked'], 'clean': ['absent']}.get(case, [])
+        answers = {'quit': b'q\n', 'decline': b'y\nn\n', 'manual': b'y\nq\n'}.get(case, b'y\ny\n')
+        with image.open('rb'), text.open('rb'):
+            yield step(*args, '--', *paths, data=answers)
+            assert os.path.samestat(original[0], image.stat())
+            assert original[1:] == (image.read_bytes(), r.setup('show', ':' + name), r.setup('ls-files', '-u'))
+            assert not (r.root/'.git/index.lock').exists()
+            applied = case not in ('only', 'index-only', 'clean', 'short', 'long', 'decline', 'quit')
+            assert text.read_bytes() == (b'original\n' if applied and not staged else b'local\n')
+            assert r.setup('show', ':middle') == (b'local\n' if staged and not applied else b'original\n')
+        runs, seen = r.root/'.git/runs', r.root/'.git/seen'
+        if case in ('off', 'clean'):
+            assert not runs.exists() and not seen.exists()
+        else:
+            assert runs.read_bytes() == b'hit\n'
+            data = seen.read_bytes()
+            assert data.count(b'Binary files ') == int(binary) and b'\0' not in data
+            assert data.count(b'* Unmerged path blocked\n') == int(conflict)
+            assert (b'original' in data) == (not paths)
+    return scenario
+
+
 def patch_named_addition(r, command, empty):
     seed(r)
     name = 'extra\n file'
@@ -9175,6 +9235,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-paint-{case}': painted_patch(cmd, case)
             for cmd in ('checkout', 'restore', 'reset')
             for case in ('quoted', 'high', 'raw', 'controls', 'delete', 'source', 'prompt', 'diff', 'whitespace')},
+         **{f'{cmd}.patch-skipped-{case}': patch_skipped_display(cmd, case)
+            for cmd in ('checkout', 'restore', 'reset')
+            for case in ('first', 'last', 'quoted', 'only', 'clean', 'off', 'short', 'long', 'quit', 'reverse')
+            + (('manual',) if cmd != 'restore' else ())
+            + (('custom', 'decline') if cmd != 'reset' else ())
+            + (('index-conflict', 'index-only', 'index-mixed') if cmd != 'checkout' else ())},
          **{f'{cmd}.patch-display-{case}': patch_display_filter(cmd, case)
             for cmd in ('checkout', 'restore', 'reset')
             for case in ('replace', 'off', 'short', 'long', 'failed', 'quit')},

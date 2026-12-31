@@ -604,25 +604,17 @@ fn select<H: HashKind>(
     }
     let snapshot = if expand { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
     let refresh = (snapshot.index.conflicts().len() != 0).then_some(&snapshot.index);
-    let mut unmerged = false;
-    if (work.is_none() || tree.is_none())
-        && let Some(index) = refresh
-    {
-        for slot in index.conflicts() {
-            if spec.matches(index.path(slot)?, None)? {
-                unmerged = true;
-                break;
-            }
-        }
-    }
     let (files, _) = collect(ctx, &objects, &snapshot, work.as_ref(), destination, spec, tree)?;
     if expand
         && let Some(rules) = &rules
-        && files.iter().flatten().any(|file| rules.includes(&file.name))
+        && files.iter().filter_map(Slot::text).any(|file| rules.includes(&file.name))
     {
         return Err(Error::unsupported("mixed interactive sparse patch"));
     }
-    if expand && work.is_some() && (files.len() > 1 || files.iter().flatten().any(|file| file.stat.is_some())) {
+    if expand
+        && work.is_some()
+        && (files.len() > 1 || files.iter().filter_map(Slot::text).any(|file| file.stat.is_some()))
+    {
         return Err(Error::unsupported("multiple or populated excluded worktree patches"));
     }
     let advise = expand && crate::sparse_checkout::advise_expansion(ctx)?;
@@ -632,20 +624,26 @@ fn select<H: HashKind>(
     {
         crate::stage::needs_merge(ctx.out, index)?;
     }
-    if files.iter().all(Option::is_none) {
+    let paint = Paint::new(ctx)?;
+    if files.is_empty() {
+        paint.error(ctx.out, &[b"No changes."])?;
+        return Ok(ExitStatus::Success);
+    }
+    let unmerged = files.iter().any(|slot| matches!(slot, Slot::Unmerged(_)));
+    let skipped = !files.iter().any(|slot| slot.text().is_some());
+    if skipped && (!paint.has_filter() || unmerged && work.is_some()) {
         if !unmerged {
-            ctx.line(if files.is_empty() { b"No changes." } else { b"Only binary files changed." })?;
+            paint.error(ctx.out, &[b"Only binary files changed."])?;
         }
         return Ok(ExitStatus::Success);
     }
-    let paint = Paint::new(ctx)?;
     if paint.has_filter() {
         // add-patch consults color.diff and color.ui, not the legacy diff.color alias.
         if ctx.repo.config.raw("color.diff").is_none() && ctx.repo.config.raw("diff.color").is_some() {
             return Err(Error::unsupported("interactive diff filter with legacy diff color"));
         }
-        if files.iter().any(Option::is_none) {
-            return Err(Error::unsupported("interactive diff filter with binary changes"));
+        if unmerged && work.is_some() {
+            return Err(Error::unsupported("interactive diff filter with combined conflict diff"));
         }
     }
     let Some(choices) =
@@ -817,8 +815,23 @@ pub(crate) fn binary_change(
     Ok(configured.unwrap_or_else(|| before.len().max(after.len()) > 512 << 20 || is_binary(before) || is_binary(after)))
 }
 
-// A skipped binary still occupies a position for manual file navigation.
-type Slots<H> = Vec<Option<File<H>>>;
+// Skipped records occupy both a navigation position and lines in the display filter.
+enum Slot<H: HashKind> {
+    Text(File<H>),
+    Binary(Vec<u8>, Item<H>, Item<H>),
+    Unmerged(Vec<u8>),
+}
+
+impl<H: HashKind> Slot<H> {
+    fn text(&self) -> Option<&File<H>> {
+        match self {
+            Self::Text(file) => Some(file),
+            _ => None,
+        }
+    }
+}
+
+type Slots<H> = Vec<Slot<H>>;
 
 fn collect<H: HashKind>(
     ctx: &Context<'_>,
@@ -895,7 +908,7 @@ fn collect<H: HashKind>(
                 continue;
             }
             if work.is_none() || tree.is_none() {
-                files.push(None);
+                files.push(Slot::Unmerged(name.to_vec()));
                 continue;
             }
             if !regular {
@@ -1019,8 +1032,12 @@ fn collect<H: HashKind>(
             let binary = binary_change(ctx, attrs.get(b"diff"), &before, &after)?;
             (binary, style.map(|s| s.resolve(attrs.get(b"whitespace"))).transpose()?)
         };
-        if binary && destination != Destination::Stash && old.is_some() && new.is_some() {
-            files.push(None);
+        if binary
+            && destination != Destination::Stash
+            && let (Some(a), Some(b)) = (old, new)
+        {
+            let (from, to) = if destination.forward() { (b, a) } else { (a, b) };
+            files.push(Slot::Binary(name.to_vec(), from, to));
             continue;
         }
         if binary || before == after && (!structural || destination == Destination::Stash) {
@@ -1044,7 +1061,7 @@ fn collect<H: HashKind>(
             std::mem::swap(&mut old, &mut new);
             std::mem::swap(&mut before, &mut after);
         }
-        files.push(Some(File { name: name.to_vec(), old, new, stat, recipe, index, whitespace, before, after }));
+        files.push(Slot::Text(File { name: name.to_vec(), old, new, stat, recipe, index, whitespace, before, after }));
     }
     Ok((files, updates))
 }
@@ -1163,12 +1180,15 @@ impl WhitespaceErrors {
     }
 }
 
-fn worktree_fallback(ctx: &mut Context<'_>, input: &mut impl io::BufRead) -> Result<bool> {
-    ctx.line(b"The selected hunks do not apply to the index!")?;
-    if crate::add::patch::answer(ctx.out, input, b"Apply them to the worktree anyway? ")? == b'y' {
+fn worktree_fallback(ctx: &mut Context<'_>, input: &mut impl io::BufRead, paint: &Paint) -> Result<bool> {
+    let colours = ctx.colour("interactive")?;
+    let prompt =
+        [colours.slot("prompt", b"\x1b[1;34m"), b"Apply them to the worktree anyway? ", colours.reset()].concat();
+    paint.error(ctx.out, &[b"The selected hunks do not apply to the index!"])?;
+    if crate::add::patch::answer(ctx.out, input, &prompt)? == b'y' {
         return Ok(true);
     }
-    ctx.line(b"Nothing was applied.\n")?;
+    paint.error(ctx.out, &[b"Nothing was applied.\n"])?;
     Ok(false)
 }
 
@@ -1304,31 +1324,34 @@ fn interact<H: HashKind>(
         }
         Ok(())
     };
-    let mut prepare = |ctx: &Context<'_>, file: &File<H>, paint: &mut Paint| -> Result<_> {
-        paint.set_style(file.whitespace.unwrap_or_default());
-        let mut patch = Vec::new();
-        workspace.unified(&file.before, &file.after, unified, &mut patch)?;
-        let path = &file.name;
-        let old = file.old.map_or_else(Id::<H>::null, |v| v.id);
-        let new = file.new.map_or_else(Id::<H>::null, |v| v.id);
+    let file_header = |path: &[u8], before: Option<Item<H>>, after: Option<Item<H>>| -> Result<_> {
+        let old = before.map_or_else(Id::<H>::null, |v| v.id);
+        let new = after.map_or_else(Id::<H>::null, |v| v.id);
         let (from, to) = if destination.forward() { (b"b/", b"a/") } else { (b"a/", b"b/") };
         let from = patch_name(from, path, high);
         let to = patch_name(to, path, high);
         let mut header = [b"diff --git ".as_slice(), &from, b" ", &to, b"\n"].concat();
-        if let (None, Some(item)) = (file.old, file.new) {
+        if let (None, Some(item)) = (before, after) {
             writeln!(header, "new file mode {:o}", item.mode).map_err(output_error)?;
         }
-        if let (Some(item), None) = (file.old, file.new) {
+        if let (Some(item), None) = (before, after) {
             writeln!(header, "deleted file mode {:o}", item.mode).map_err(output_error)?;
         }
         header.extend_from_slice(b"index ");
         header.extend_from_slice(revision::abbreviated(objects, old, &old.hex(), minimum)?);
         header.extend_from_slice(b"..");
         header.extend_from_slice(revision::abbreviated(objects, new, &new.hex(), minimum)?);
-        if let (Some(item), Some(_)) = (file.old, file.new) {
+        if let (Some(item), Some(_)) = (before, after) {
             write!(header, " {:o}", item.mode).map_err(output_error)?;
         }
         header.push(b'\n');
+        Ok((header, from, to))
+    };
+    let mut prepare = |ctx: &Context<'_>, file: &File<H>, paint: &mut Paint| -> Result<_> {
+        paint.set_style(file.whitespace.unwrap_or_default());
+        let mut patch = Vec::new();
+        workspace.unified(&file.before, &file.after, unified, &mut patch)?;
+        let (mut header, from, to) = file_header(&file.name, file.old, file.new)?;
         let empty = file.before.is_empty() && file.after.is_empty();
         if !empty {
             patch_labels(&mut header, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
@@ -1346,14 +1369,38 @@ fn interact<H: HashKind>(
     if manual || paint.has_filter() {
         let mut rendered = Vec::new();
         for file in &files {
-            let mut slot = file.as_ref().map(|file| prepare(ctx, file, &mut paint)).transpose()?;
-            if paint.has_filter()
-                && let Some((header, pieces, _)) = &mut slot
-            {
-                pieces.render(&paint, header, &mut rendered);
-                if rendered.len() > 128 * 1024 * 1024 {
-                    return Err(Error::invalid("interactive diff too large"));
+            let slot = match file {
+                Slot::Text(file) => {
+                    let (header, mut pieces, empty) = prepare(ctx, file, &mut paint)?;
+                    if paint.has_filter() {
+                        pieces.render(&paint, &header, &mut rendered);
+                    }
+                    Some((header, pieces, empty))
                 }
+                Slot::Binary(name, old, new) => {
+                    if paint.has_filter() {
+                        let (header, from, to) = file_header(name, Some(*old), Some(*new))?;
+                        rendered.extend_from_slice(&paint.render(&header));
+                        for part in [b"Binary files ".as_slice(), &from, b" and ", &to, b" differ\n"] {
+                            rendered.extend_from_slice(part);
+                        }
+                    }
+                    None
+                }
+                Slot::Unmerged(name) => {
+                    if paint.has_filter() {
+                        if name.contains(&b'\n') {
+                            return Err(Error::unsupported("interactive filtered multiline conflict name"));
+                        }
+                        rendered.extend_from_slice(b"* Unmerged path ");
+                        rendered.extend_from_slice(name);
+                        rendered.push(b'\n');
+                    }
+                    None
+                }
+            };
+            if rendered.len() > 128 * 1024 * 1024 {
+                return Err(Error::invalid("interactive diff too large"));
             }
             pending.push(slot);
         }
@@ -1378,15 +1425,27 @@ fn interact<H: HashKind>(
                 return Ok(None);
             }
             let mut lines = filtered.split_inclusive(|&b| b == b'\n');
-            for (header, pieces, _) in pending.iter_mut().flatten() {
-                pieces.accept_display(header, &mut lines)?;
+            for (file, slot) in files.iter().zip(&mut pending) {
+                if let Some((header, pieces, _)) = slot {
+                    pieces.accept_display(header, &mut lines)?;
+                } else {
+                    // Binary modifications have a diff header, index line and notice.
+                    let count = if matches!(file, Slot::Binary(..)) { 3 } else { 1 };
+                    lines.nth(count - 1).ok_or_else(|| Error::invalid("missing filtered patch lines"))?;
+                }
+            }
+            if lines.next().is_some() {
+                return Err(Error::invalid("unexpected filtered patch lines"));
+            }
+            if files.iter().all(|slot| matches!(slot, Slot::Binary(..))) {
+                paint.error(ctx.out, &[b"Only binary files changed."])?;
             }
         }
     }
     if manual {
         let mut pos = 0;
         while let Some(slot) = files.get(pos) {
-            let Some(file) = slot else {
+            let Some(file) = slot.text() else {
                 pos += 1;
                 continue;
             };
@@ -1403,7 +1462,8 @@ fn interact<H: HashKind>(
         }
     }
     let mut pending = pending.into_iter().flatten();
-    for file in files.into_iter().flatten() {
+    for slot in files {
+        let Slot::Text(file) = slot else { continue };
         let path = &file.name;
         let (header, mut pieces, empty) = match pending.next() {
             Some(prepared) => prepared,
@@ -1455,7 +1515,7 @@ fn interact<H: HashKind>(
                 errors.report(check)?;
             }
             if whitespace == Whitespace::Error && errors.count != 0 {
-                if !both || worktree_fallback(ctx, &mut input)? {
+                if !both || worktree_fallback(ctx, &mut input, &paint)? {
                     errors.report(whitespace)?;
                     if !both {
                         eprintln!("error: 'git apply' failed");
@@ -1508,7 +1568,7 @@ fn interact<H: HashKind>(
                 fallback = true;
                 work_only = true;
             }
-            if fallback && !worktree_fallback(ctx, &mut input)? {
+            if fallback && !worktree_fallback(ctx, &mut input, &paint)? {
                 finish_attempt(ctx)?;
                 if quit {
                     break;

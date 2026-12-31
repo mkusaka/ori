@@ -513,8 +513,10 @@ def patch_policy_inputs(base, trace, table):
 
 def patch_display_inputs(base, trace):
     for command in ('checkout', 'restore', 'reset'):
-        for case in ('clean', 'legacy', 'binary', 'file', 'index', 'failed'):
-            if command == 'reset' and case == 'file':
+        for case in ('clean', 'legacy', 'binary', 'file', 'index', 'failed',
+                     'binary-legacy', 'binary-file', 'binary-index', 'binary-failed', 'binary-short'):
+            action = case.removeprefix('binary-')
+            if command == 'reset' and action == 'file':
                 continue
             r = Repo(base/command/case, FORI, trace, command == 'reset',
                      algorithm='sha256' if command == 'reset' else 'sha1')
@@ -523,35 +525,47 @@ def patch_display_inputs(base, trace):
             one, two = r.root/'one', r.root/'two'
             if case != 'clean':
                 one.write_bytes(b'local edits\n')
-                two.write_bytes(b'new\0bytes' if case == 'binary' else b'other edits\n')
+                two.write_bytes(b'new\0bytes' if case.startswith('binary') else b'other edits\n')
             if command == 'reset' and case != 'clean':
                 r.git('add .')
             original = [(p, p.stat(), p.read_bytes()) for p in (one, two)]
             before = index.read_bytes()
             (r.dot/'peer').write_bytes(peer)
             script = 'printf hit >>.git/runs; cat'
-            if case == 'file':
-                script += '; printf peer >two'
-            if case == 'index':
+            if action == 'file':
+                script += '; printf peer >one' if case == 'binary-file' else '; printf peer >two'
+            if action == 'index':
                 script += '; mv .git/peer .git/index'
-            if case == 'failed':
+            if action == 'failed':
                 script += '; exit 1'
-            paint = 'diff.color=always' if case == 'legacy' else 'color.ui=always'
+            if action == 'short':
+                script = 'printf hit >>.git/runs; sed "/Binary files /d"'
+            paint = 'diff.color=always' if action == 'legacy' else 'color.ui=always'
             args = ['-c', paint, '-c', 'interactive.diffFilter=' + script, command, '-p', '--', 'one', 'two']
             p = r.run(args, b'y\ny\n', exe=FORI)
             receipt = r.dot/'runs'
-            if case in ('clean', 'legacy', 'binary'):
+            if action in ('clean', 'legacy'):
                 check(not receipt.exists(), (case, p))
                 check(p.returncode == (0 if case == 'clean' else 128), (case, p))
             else:
                 check(receipt.read_bytes() == b'hit', (case, p))
-                check(p.returncode == (1 if case == 'failed' else 128), (case, p))
-            if case in ('legacy', 'binary', 'failed'):
+                if case == 'binary':
+                    check(not p.returncode and not p.stderr and p.stdout.count(b'(1/1)') == 1, p)
+                    check(r.git('show :one') == b'one', args)
+                    check(r.git('show :two') == (b'new\0bytes' if command == 'reset' else b'two'), args)
+                else:
+                    check(p.returncode == (1 if action in ('failed', 'short') else 128), (case, p))
+            if action in ('legacy', 'failed', 'short'):
                 check(not p.stdout and p.stderr, (case, p))
-            check(index.read_bytes() == (peer if case == 'index' else before), (case, p))
+            if case != 'binary':
+                check(index.read_bytes() == (peer if action == 'index' else before), (case, p))
             for path, stat, data in original:
+                if case == 'binary' and command != 'reset' and path == one:
+                    check(path.read_bytes() == b'one\n', case)
+                    continue
                 check(os.path.samestat(path.stat(), stat), (case, path))
-                check(path.read_bytes() == (b'peer' if case == 'file' and path == two else data), case)
+                replaced = case == 'file' and path == two or case == 'binary-file' and path == one
+                check(path.read_bytes() == (b'peer' if replaced else data), case)
             check(not list(r.dot.glob('.fori-stage-*')), case)
             writers.check_locks(r)
             r.git('fsck --strict')
