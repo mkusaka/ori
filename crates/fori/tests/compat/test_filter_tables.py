@@ -24,6 +24,39 @@ class FilterTables(unittest.TestCase):
             with self.subTest(i=i), self.assertRaisesRegex(RuntimeError, 'wrong paired'):
                 tables.filter_phases(events[:i]+[(op, n+1, path)]+events[i+1:])
 
+    def test_published_cuts_require_the_platform_peer_or_an_exact_unmapped_site(self):
+        from collections import Counter
+        for platform, write, close in [('darwin', 13, 7), ('linux', 17, 23)]:
+            counts = Counter()
+            with patch('sys.platform', platform):
+                for event, phase in tables.filter_schedule().items():
+                    op, n, path = event
+                    trials = [(False, errno.ENOSPC), (False, errno.EIO)]
+                    if op == 'write':
+                        trials.append((True, errno.ENOSPC))
+                    for full, error in trials:
+                        site = *event, error
+                        if phase == 'rewrite':
+                            with self.assertRaisesRegex(RuntimeError, 'unexpected published'):
+                                tables.filter_peer(site, full, phase)
+                            continue
+                        peer = tables.filter_peer(site, full, phase)
+                        if (op, n) in [('write', 8), ('close', 3), ('link', 3), ('close', 10)]:
+                            self.assertIsNone(peer)
+                            counts[phase] += 1
+                        else:
+                            ordinal = {'write': write, 'rename': 5, 'close': {1: 1, 7: close, 8: close+2}.get(n)}[op]
+                            self.assertEqual(peer, (op, ordinal, path, error))
+                            counts['mapped'] += 1
+                        for wrong, persistent in [(('write', n, 'wrong', error), full),
+                                                  ((*event, errno.EIO), True), ((*event, errno.EACCES), False)]:
+                            with self.assertRaisesRegex(RuntimeError, 'unexpected published'):
+                                tables.filter_peer(wrong, persistent, phase)
+                        if op != 'write':
+                            with self.assertRaisesRegex(RuntimeError, 'unexpected published'):
+                                tables.filter_peer((*event, errno.ENOSPC), True, phase)
+            self.assertEqual(counts, {'mapped': 24, 'compact': 7, 'guard': 2})
+
     def test_exact_hit_with_wrong_prefix_is_not_the_same_failure(self):
         schedule = tables.filter_schedule()
         for event, phase in schedule.items():
@@ -237,7 +270,7 @@ class FilterTables(unittest.TestCase):
                     result = CompletedProcess([], 128, out, b'fatal: '+err+b'\n')
                     with self.assertRaisesRegex(RuntimeError, 'wrong filter diagnostic'):
                         tables.check_filter(repo, initial, {}, 'sha1', result, site, 'rewrite',
-                                            list(tables.filter_schedule())[:3], {}, receipts=receipts, trace={})
+                                            list(tables.filter_schedule())[:3], {}, receipts=receipts)
 
     def test_matching_close_diagnostic_for_a_different_member_is_not_a_lock_witness(self):
         with TemporaryDirectory() as td:
@@ -255,7 +288,7 @@ class FilterTables(unittest.TestCase):
                   patch.object(writers, 'check_listed_tables'), patch.object(writers, 'retry_state'),
                   self.assertRaisesRegex(RuntimeError, 'lock did not protect a live member')):
                 tables.check_filter(r, {}, {}, 'sha1', result, (*event, errno.EIO), 'compact', [event], {},
-                                    receipts=r.base, trace={})
+                                    receipts=r.base)
 
     def test_failed_table_write_identifies_the_intended_generation(self):
         root = Path('repo')
@@ -365,7 +398,7 @@ class FilterTables(unittest.TestCase):
 
             def check(baseline):
                 return tables.check_filter(r, initial, baseline, 'sha1', result, site, 'rewrite', events, source,
-                                           receipts=Path(receipts), trace={})
+                                           receipts=Path(receipts))
 
             self.assertEqual(check(clean), (initial, source))
             merged, backup = tables.parts(clean)
@@ -379,6 +412,45 @@ class FilterTables(unittest.TestCase):
                     check(clean | tables.assemble(initial, [damaged, backup]))
             with self.assertRaisesRegex(RuntimeError, 'wrong uninterrupted'):
                 check(clean | {'repo/unrelated': (0o100644, b'peer')})
+
+    @unittest.skipUnless(overlap.GIT.is_file(), 'requires the comparison Git')
+    def test_git_rewrite_checks_the_complete_image_on_both_attempts(self):
+        with TemporaryDirectory() as td:
+            r = overlap.Repo(Path(td).resolve(), overlap.GIT, {}, True, algorithm='sha1')
+            writers.prepare(r, 'filter-branch')
+            r.git('branch keep-tip')
+            initial = writers.retry_state(r, 'sha1')
+            pending, clean = tables.filter_images(initial)
+            expected = tables.git_filter_image(initial, clean)
+            for bad in (clean | {'objects': {}}, clean | {'references': {}}, pending):
+                with self.assertRaisesRegex(RuntimeError, 'different filter fixtures'):
+                    tables.git_filter_image(initial, bad)
+            r.git('update-index --refresh')
+            with patch.dict(r.env, GIT_TEST_REFTABLE_AUTOCOMPACTION='0'):
+                r.git(['update-ref', '-m', 'filter-branch: rewrite', 'refs/heads/topic', 'HEAD'])
+            image = writers.retry_state(r, 'sha1')
+            base, keep, rewrite = tables.parts(expected)
+            refs = expected['references']
+            self.assertEqual(refs[b'refs/heads/topic'][1], initial['references'][b'HEAD'][1])
+            self.assertNotIn(b'refs/original/refs/heads/topic', refs)
+            self.assertEqual(rewrite['range'], (6, 6))
+            self.assertEqual(image, expected)
+            damaged = [initial, pending, clean, image | {'objects': {}}, image | {'repo/untracked': (420, b'new')},
+                       image | {'references': pending['references']}, image | {'repo/.git/index': (420, {})}]
+            rewrite = rewrite.copy()
+            del rewrite['log', b'refs/heads/topic', 6]
+            damaged.append(image | tables.assemble(initial, [base, keep, rewrite]))
+            for retry, code, message in [(False, 1, b'Could not rewrite refs/heads/topic\n'),
+                                         (True, 0, b"WARNING: Ref 'refs/heads/topic' is unchanged\n")]:
+                result = CompletedProcess([], code, b'', message)
+                tables.check_git_filter(r, 'sha1', expected, result, retry=retry)
+                for bad in (CompletedProcess([], 128, b'', message), CompletedProcess([], code, b'', b'')):
+                    with self.assertRaisesRegex(RuntimeError, 'wrong Git filter result'):
+                        tables.check_git_filter(r, 'sha1', expected, bad, retry=retry)
+                for wrong in damaged:
+                    with patch.object(writers, 'retry_state', return_value=wrong), self.assertRaisesRegex(
+                            RuntimeError, 'wrong Git filter image'):
+                        tables.check_git_filter(r, 'sha1', expected, result, retry=retry)
 
     def test_published_backup_requires_exact_refusal_and_identical_files(self):
         with TemporaryDirectory() as td:
@@ -404,6 +476,39 @@ class FilterTables(unittest.TestCase):
                 peer.replace(path)
                 with self.assertRaisesRegex(RuntimeError, 'replaced files'):
                     verify(1, b'', message)
+
+    def test_class_requires_unchanged_refusal_then_both_maintenance_results(self):
+        repo = SimpleNamespace(upstream='comparison', exe='native')
+        before = {tables.LIST: (420, b'pending')}
+        clean = {tables.LIST: (420, b'compacted')}
+        source = {'source': 'original'}
+        trace = {'trace': 'enabled'}
+        for fail_at in ('refusal', 'comparison', 'native', None):
+            actions = []
+
+            def record(action):
+                actions.append(action)
+                if action == fail_at:
+                    raise RuntimeError('incomplete recovery')
+
+            def refusal(*args):
+                record('refusal')
+                return 'filter refusal', 1, [tables.LIST]
+
+            def recover(r, algorithm, image, original, compacted, exe, **kwargs):
+                self.assertEqual((image, original, compacted), (before, before, clean))
+                self.assertEqual(kwargs, dict(source=source, trace=trace, label='filter'))
+                record(exe)
+
+            with patch.object(tables, 'check_filter_refusal', refusal), patch.object(tables, 'maintenance_copy', recover):
+                args = repo, before, clean, 'sha1', None, source, trace
+                if fail_at:
+                    with self.assertRaisesRegex(RuntimeError, 'incomplete recovery'):
+                        tables.recover_filter(*args)
+                else:
+                    self.assertEqual(tables.recover_filter(*args), ('filter recovered', 'compact'))
+            order = ['refusal', 'comparison', 'native']
+            self.assertEqual(actions, order[:order.index(fail_at)+1] if fail_at else order)
 
     def test_maintenance_must_be_quiet_even_when_the_stack_matches(self):
         with TemporaryDirectory() as td:

@@ -318,6 +318,28 @@ def filter_phases(events):
     return phases
 
 
+def filter_peer(site, full, phase):
+    import errno
+    import sys
+    op, n, path, error = site
+    if (phase not in ('compact', 'guard') or filter_schedule().get(site[:3]) != phase
+            or error not in (errno.EIO, errno.ENOSPC) or (full and (op != 'write' or error != errno.ENOSPC))):
+        raise RuntimeError(('unexpected published filter cut', site, full, phase))
+    # The comparison command writes the manifest once, not in fragments.
+    # Its rewrite precedes the separate backup, shifting the rename ordinal.
+    # Linux also traces shell activity; Darwin reinjects only Git children.
+    write, close = {'darwin': (13, 7), 'linux': (17, 23)}[sys.platform]
+    if op == 'write' and 9 <= n <= 12:
+        return op, write, path, error
+    if op == 'close' and n in (1, 7, 8):
+        return op, {1: 1, 7: close, 8: close+2}[n], path, error
+    if op == 'rename' and n == 2:
+        return op, 5, path, error
+    if (op, n) not in (('write', 8), ('close', 3), ('link', 3), ('close', 10)):
+        raise RuntimeError(('unrecognized filter operation', site))
+    return None
+
+
 def filter_prefix(site, phase, events):
     from io_errors import unordered_leaf
     schedule = filter_schedule()
@@ -473,6 +495,35 @@ def filter_images(initial):
     return files | assemble(initial, [base, keep, split, saved]), files | assemble(initial, [merged, saved])
 
 
+def git_filter_image(initial, clean):
+    # Predict the rewrite from the seed, not from a failed command's refs.
+    pending, complete = filter_images(initial)
+    if (members(complete) != members(clean) or complete['references'] != clean['references']
+            or initial['objects'] != clean['objects']):
+        raise RuntimeError('different filter fixtures')
+    layers = members(pending)
+    fields = {k: v for k, v in pending.items() if k not in layers}
+    del fields['references'][b'refs/original/refs/heads/topic']
+    # The script refreshes the two index entries before it starts rewriting.
+    mode, index = initial['repo/.git/index']
+    refreshed = {i: index[i] | {'stat': ('match',)*8} for i in (0, 1)}
+    fields['repo/.git/index'] = mode, index | refreshed
+    return fields | assemble(initial, parts(pending)[:-1])
+
+
+def check_git_filter(r, algorithm, expected, result, *, retry):
+    writers.check_locks(r)
+    writers.check_listed_tables(r)
+    actual = writers.retry_state(r, algorithm)
+    if actual != expected:
+        changed = sorted(k for k in expected.keys() | actual.keys() if expected.get(k) != actual.get(k))
+        raise RuntimeError(('wrong Git filter image', retry, changed))
+    status, message = ((0, b"WARNING: Ref 'refs/heads/topic' is unchanged\n") if retry else
+                       (1, b'Could not rewrite refs/heads/topic\n'))
+    if (result.returncode, result.stderr) != (status, message):
+        raise RuntimeError(('wrong Git filter result', retry, result.returncode, result.stderr[:200]))
+
+
 def filter_success(retry, initial):
     base, _ = parts(initial)
     ids = (*base['log', b'HEAD', 3][:2], initial['references'][b'refs/heads/topic'][1].decode())
@@ -492,7 +543,7 @@ def filter_success(retry, initial):
         previous = sample
 
 
-def check_filter(r, initial, clean, algorithm, result, site, phase, events, original, *, receipts, trace):
+def check_filter(r, initial, clean, algorithm, result, site, phase, events, original, *, receipts):
     import io_errors
     filter_prefix(site, phase, events)
     source = io_errors.physical_tree(r.root)
@@ -513,12 +564,8 @@ def check_filter(r, initial, clean, algorithm, result, site, phase, events, orig
         print('verified filter unchanged before retry', site, flush=True)
         return before, source
     compaction_diagnostic(result, 'filter-branch', site)
-    compacted = members(clean)
     if before != (pending if phase == 'compact' else completed):
         raise RuntimeError(('wrong paired filter image', phase, site))
-    for exe in (r.upstream, r.exe):
-        maintenance_copy(r, algorithm, before, members(before), compacted, exe, source=source, label='filter',
-                         trace=trace)
     refs = initial['references']
     print('verified filter pair before retry', phase, site, refs[b'HEAD'][1].decode(),
           refs[b'refs/heads/topic'][1].decode(), flush=True)
@@ -541,6 +588,16 @@ def check_filter_refusal(r, before, clean, algorithm, retry, source):
         raise RuntimeError(('unexpected filter refusal', retry.returncode, retry.stderr[:200]))
     changed = sorted(k for k in clean.keys() | after.keys() if clean.get(k) != after.get(k))
     return ('filter refusal', retry.returncode, changed)
+
+
+def recover_filter(r, before, clean, algorithm, retry, source, trace):
+    # Never force another rewrite over the backup. Repair only the stack, on
+    # independent copies of the unchanged checkout after its plain refusal.
+    refusal = check_filter_refusal(r, before, clean, algorithm, retry, source)
+    for exe in (r.upstream, r.exe):
+        maintenance_copy(r, algorithm, before, members(before), members(clean), exe, source=source,
+                         label='filter', trace=trace)
+    return 'filter recovered', 'compact' if refusal[2] else 'guard'
 
 
 def push_append():

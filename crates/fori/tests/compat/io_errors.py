@@ -2297,6 +2297,27 @@ def effects(opts, trial):
                                                   expiry=(baseline, expiry[site[:3]], storage[site[:3]]) if expiry else None,
                                                   clone_tracking=clone_tracking, push_phase=push_phase,
                                                   staged_close=staged.get(site[:3]), late=paired)
+                        if filter_phase in ('compact', 'guard'):
+                            if upstream is None:
+                                events = trial(opts, writer, oracle=True)
+                                upstream = list(zip(events, purposes(events, writer), strict=True))
+                            peer = retry_tables.filter_peer(site, full, filter_phase)
+                            matches = [(*event, error) for event, key in upstream if key == purpose]
+                            if (code != 128 or diagnostics or retry_error != ('filter recovered', filter_phase)
+                                    or matches != ([peer] if peer else [])):
+                                raise RuntimeError(('invalid filter recovery', site, code, retry_error, matches))
+                            verdict = 'filter-branch published with its backup'
+                            if peer:
+                                git = trial(opts, writer, io_site=peer, oracle=True, full=full, git_filter=baseline)
+                                if git != (1, None):
+                                    raise RuntimeError(('unexpected Git filter retry', peer, git))
+                                print(verdict, label, site, 'Git', peer, 'status 128/1 retry 1/0 recovery 0 fsck clean',
+                                      flush=True)
+                            else:
+                                print(verdict+', no Git counterpart', label, site,
+                                      'status 128 retry 1 recovery 0 fsck clean', flush=True)
+                            classified += 1
+                            continue
                         if expiry:
                             import gc_recovery
                             case = gc_recovery.classification(site, full)

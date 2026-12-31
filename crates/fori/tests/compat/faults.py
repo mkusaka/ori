@@ -487,7 +487,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
                  filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None, push_phase=None,
                  late=None, counterpart=False, gc_pack=None, staged_close=None, volume_refusals=None, git_pack=None,
-                 gc_stop=False, driver_trace=None):
+                 gc_stop=False, driver_trace=None, git_filter=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -725,6 +725,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if message_cut:
                     prior = io_errors.physical_tree(r.root)
                 trace = opts.trace_env
+                if git_filter is not None:
+                    initial = writers.retry_state(r, opts.kind.split('-')[0])
+                    del initial['repo/.git/info/exclude.lock']
+                    git_expected = retry_tables.git_filter_image(initial, git_filter)
                 if filter_dir:
                     trace = dict(trace, OV_LINKED_PUBLICATIONS=str(filter_dir/'first'))
                 if message_receipt:
@@ -975,7 +979,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if filter_phase and phase == 'before':
                     filter_image, filter_source = retry_tables.check_filter(
                         r, initial_stack, baseline, opts.kind.split('-')[0], p, io_site, filter_phase, events, filter_source,
-                        receipts=filter_dir/'first', trace=opts.trace_env)
+                        receipts=filter_dir/'first')
+                if git_filter is not None and phase == 'before':
+                    retry_tables.check_git_filter(r, opts.kind.split('-')[0], git_expected, p, retry=False)
                 if cleanup and phase == 'before':
                     late_retry.check_cleanup(io_site, p, baseline, writers.retry_state(r, opts.kind.split('-')[0]))
                 if driver_trace is not None and phase == 'before':
@@ -1203,13 +1209,15 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError('retry did not publish download')
                 if io and publication:
                     writers.check_listed_tables(r)
+                if git_filter is not None:
+                    retry_tables.check_git_filter(r, opts.kind.split('-')[0], git_expected, retry, retry=True)
                 if filter_phase:
                     filter_installed = io_errors.physical_tree(r.root)
                     retry_tables.filter_publications(filter_dir/'retry', r.root, filter_installed,
                                                      refused=filter_phase != 'rewrite')
                 if filter_phase in ('compact', 'guard'):
-                    retry_error = retry_tables.check_filter_refusal(
-                        r, filter_image, baseline, opts.kind.split('-')[0], retry, filter_source)
+                    retry_error = retry_tables.recover_filter(
+                        r, filter_image, baseline, opts.kind.split('-')[0], retry, filter_source, opts.trace_env)
                 elif filter_phase:
                     if retry_error:
                         raise RuntimeError(('failed filter retry before publication', retry_error))
