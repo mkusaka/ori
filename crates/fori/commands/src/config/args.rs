@@ -1,3 +1,4 @@
+use super::usage::Info;
 use fori_core::{Error, Result};
 use std::{
     ffi::{OsStr, OsString},
@@ -74,13 +75,55 @@ fn option_groups(action: Option<Action>) -> &'static [&'static [&'static [u8]]] 
     }
 }
 
+fn negatable(group: &[&[u8]]) -> bool {
+    group != ACTIONS && group != ALIASES
+}
+
+fn takes_value(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"-f" | b"--file" | b"--blob" | b"-t" | b"--type" | b"--default" | b"--comment" | b"--value" | b"--url"
+    )
+}
+
+pub(super) fn completion(action: Option<Action>) -> Vec<u8> {
+    let mut line = Vec::new();
+    for &group in option_groups(action) {
+        for &key in group {
+            if !line.is_empty() {
+                line.push(b' ');
+            }
+            line.extend_from_slice(key);
+            if takes_value(key) {
+                line.push(b'=');
+            }
+        }
+    }
+    let mut first = true;
+    for &group in option_groups(action) {
+        if negatable(group) {
+            for key in group {
+                line.extend_from_slice(b" --no-");
+                line.extend_from_slice(&key[2..]);
+                // Git places the separator after the first negated option.
+                if first {
+                    line.extend_from_slice(b" --");
+                    first = false;
+                }
+            }
+        }
+    }
+    line.push(b'\n');
+    line
+}
+
 fn long_option(action: Option<Action>, arg: &[u8], key: &[u8]) -> Result<Option<(&'static [u8], bool)>> {
     let negative = key.starts_with(b"--no-") || matches!(arg, b"--n" | b"--no");
     let prefix = if negative { key.strip_prefix(b"--no-").unwrap_or_default() } else { &key[2..] };
     let mut last = None;
     let mut other = None;
     for &group in option_groups(action) {
-        if negative && (group == ACTIONS || group == ALIASES) {
+        if negative && !negatable(group) {
             continue;
         }
         for &option in group {
@@ -208,20 +251,34 @@ pub(super) struct Args<'a> {
     pub color_query: Option<ColorQuery>,
 }
 
+pub(super) enum Parsed<'a> {
+    Run(Action, Args<'a>),
+    Display(Info),
+}
+
 impl<'a> Args<'a> {
     pub(super) fn conversion_diagnostic(&self, value: Option<&[u8]>) -> bool {
         self.color || self.kind == Some(Kind::Expiry) || self.kind == Some(Kind::Path) && value.is_none()
     }
 
-    pub(super) fn parse(args: &'a [OsString], inherited: Option<&'a OsStr>) -> Result<Option<(Action, Self)>> {
+    pub(super) fn parse(args: &'a [OsString], inherited: Option<&'a OsStr>) -> Result<Option<Parsed<'a>>> {
         use Action::*;
-        let mut args = args.iter().map(|s| s.as_bytes()).peekable();
-        let subcommand = args.peek().copied().and_then(Action::subcommand);
+        let first = args.first().map(|s| s.as_bytes());
+        if first.is_some_and(|arg| arg.starts_with(b"-h") || arg == b"--help-all") {
+            return Ok(Some(Parsed::Display(Info::Synopsis)));
+        }
+        let subcommand = first.and_then(Action::subcommand);
         let mut action = subcommand;
         let modern = subcommand.is_some();
-        if modern {
-            args.next();
+        // The optional subcommand pass consumes a leading --, but keeps --end-of-options.
+        let nested = modern || first == Some(b"--");
+        let args = if nested { &args[1..] } else { args };
+        if let [flag] = args
+            && matches!(flag.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")
+        {
+            return Ok(Some(Parsed::Display(if nested { Info::Options(subcommand) } else { Info::Subcommands })));
         }
+        let mut args = args.iter().map(|s| s.as_bytes());
         let mut opts = Self { modern, ..Self::default() };
         let mut sources = Sources::default();
         let mut selected = None;
@@ -236,6 +293,11 @@ impl<'a> Args<'a> {
                     b'z' if matches!(subcommand, None | Some(Get | List)) => b"-z",
                     b'l' if !modern => b"-l",
                     b'e' if !modern => b"-e",
+                    b'h' => return Ok(Some(Parsed::Display(Info::Help(subcommand)))),
+                    b'-' => {
+                        super::usage::unknown_long(subcommand, rest)?;
+                        return Ok(None);
+                    }
                     _ => {
                         super::usage::unknown(subcommand, &[b'-', flag])?;
                         return Ok(None);
@@ -247,12 +309,18 @@ impl<'a> Args<'a> {
                 (key, attached.then_some(rest), true)
             } else {
                 let Some(arg) = args.next() else { break };
-                if arg == b"--" {
+                if matches!(arg, b"--" | b"--end-of-options") {
                     opts.operands.extend(args);
                     break;
                 }
+                if matches!(arg, b"--help" | b"--help-all") {
+                    return Ok(Some(Parsed::Display(Info::Help(subcommand))));
+                }
                 if !arg.starts_with(b"-") || arg == b"-" {
                     opts.operands.push(arg);
+                    if matches!(subcommand, Some(List | Edit)) {
+                        continue;
+                    }
                     opts.operands.extend(args);
                     break;
                 }
@@ -274,10 +342,7 @@ impl<'a> Args<'a> {
                 let Some((key, enable)) = long_option(subcommand, arg, key)? else { return Ok(None) };
                 (key, parts.next(), enable)
             };
-            let takes_value = matches!(
-                key,
-                b"-f" | b"--file" | b"--blob" | b"-t" | b"--type" | b"--default" | b"--comment" | b"--value" | b"--url"
-            );
+            let takes_value = takes_value(key);
             if value.is_some() && (!enable || !takes_value) && key.starts_with(b"--") {
                 crate::options::no_value(&key[2..], enable)?;
                 return Ok(None);
@@ -510,7 +575,7 @@ impl<'a> Args<'a> {
             let Some(location) = sources.resolve(inherited) else { return Ok(None) };
             opts.location = location;
         }
-        Ok(Some((action, opts)))
+        Ok(Some(Parsed::Run(action, opts)))
     }
 }
 
@@ -541,7 +606,10 @@ fn missing_value(arg: &[u8]) {
 fn list_accepts_expiry_dates_in_both_modes() {
     for action in ["list", "--list"] {
         let args = [OsString::from(action), OsString::from("--type=expiry-date")];
-        assert!(matches!(Args::parse(&args, None), Ok(Some((Action::List, Args { kind: Some(Kind::Expiry), .. })))));
+        assert!(matches!(
+            Args::parse(&args, None),
+            Ok(Some(Parsed::Run(Action::List, Args { kind: Some(Kind::Expiry), .. })))
+        ));
     }
 }
 

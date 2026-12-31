@@ -527,14 +527,10 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             b"help" if matches!(args.as_slice(), [arg] if arg == "--help-all") => {
                 return crate::help::help_usage(out, true);
             }
-            b"config" if matches!(args.as_slice(), [mode, flag] if (flag == "-h" || flag == "--help-all") && crate::config::help(out, mode.as_bytes())?) =>
-            {
-                return Ok(ExitStatus::Success);
-            }
             b"difftool" if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help-all") => {
                 return crate::difftool::usage(out, args.as_slice()[0] == "--help-all");
             }
-            name if name != b"diff"
+            name if !matches!(name, b"diff" | b"config")
                 && matches!(args.as_slice(),[arg] if arg=="-h" || arg=="--help-all")
                 && (matches!(name, b"instaweb" | b"quiltimport" | b"request-pull")
                     || crate::help::reserved_usage(name).is_some()

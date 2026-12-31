@@ -5,10 +5,9 @@ pub(crate) mod editor;
 mod expiry;
 mod query;
 mod usage;
-pub(crate) use usage::help;
 
 use crate::{Context, ExitStatus};
-use args::{Action, Args, Location};
+use args::{Action, Args, Location, Parsed};
 pub(crate) use edit::{LocalPair, LocalWrites, Outcome, Request};
 use fori_core::{Error, Result};
 use fori_repo::Scope;
@@ -36,17 +35,21 @@ impl<'a> Command<'a> {
 // The dispatcher needs this before it wraps stdout. Never infer actions from operand text.
 pub(crate) fn auto_pager(args: &[OsString]) -> Result<Option<bool>> {
     let file = env::var_os("GIT_CONFIG");
-    Ok(Args::parse(args, file.as_deref())?.map(|(action, opts)| match action {
-        Action::List => true,
-        Action::Get if opts.modern => !opts.color,
-        Action::Get => opts.all || opts.url.is_some(),
+    Ok(Args::parse(args, file.as_deref())?.map(|parsed| match parsed {
+        Parsed::Run(Action::List, _) => true,
+        Parsed::Run(Action::Get, opts) if opts.modern => !opts.color,
+        Parsed::Run(Action::Get, opts) => opts.all || opts.url.is_some(),
         _ => false,
     }))
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let file = env::var_os("GIT_CONFIG");
-    let Some((action, mut args)) = Args::parse(args, file.as_deref())? else { return Ok(ExitStatus::Usage) };
+    let (action, mut args) = match Args::parse(args, file.as_deref())? {
+        Some(Parsed::Run(action, args)) => (action, args),
+        Some(Parsed::Display(info)) => return info.show(ctx.out),
+        None => return Ok(ExitStatus::Usage),
+    };
     if matches!(args.location, Location::Worktree) {
         // Repository format comes from the shared file, not includes or command overrides.
         let shared = ctx.repo.layout.common_dir.join("config");
@@ -79,7 +82,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let file = env::var_os("GIT_CONFIG");
-    let Some((action, args)) = Args::parse(args, file.as_deref())? else { return Ok(ExitStatus::Usage) };
+    let (action, args) = match Args::parse(args, file.as_deref())? {
+        Some(Parsed::Run(action, args)) => (action, args),
+        Some(Parsed::Display(info)) => return info.show(ctx.out),
+        None => return Ok(ExitStatus::Usage),
+    };
     let input = input_config(None, &ctx.cwd, &ctx.overrides, action, &args)?;
     execute(
         &mut Command { config: input.as_ref().unwrap_or(&ctx.config), layout: None, cwd: &ctx.cwd, out: ctx.out },
@@ -100,6 +107,11 @@ fn pager_follows_the_action_not_its_operands() -> Result<()> {
         ("get --type=color demo.slot", false),
         ("get --type=color --no-type demo.slot", true),
         ("list --type=color", true),
+        ("list --file=cfg -h", false),
+        ("list --git-completion-helper", false),
+        ("--list -zh", false),
+        ("get --file -h demo.key", true),
+        ("get --end-of-options -h", true),
         ("set demo.slot --list", false),
     ] {
         let args: Vec<_> = words.split_ascii_whitespace().map(OsString::from).collect();

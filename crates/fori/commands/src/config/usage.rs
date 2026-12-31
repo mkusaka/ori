@@ -98,19 +98,43 @@ pub(super) fn error(action: Option<Action>) -> Result<()> {
 }
 
 pub(super) fn unknown(action: Option<Action>, arg: &[u8]) -> Result<()> {
+    match arg.strip_prefix(b"--") {
+        Some(name) => unknown_long(action, name),
+        None => unknown_name(action, b"error: unknown switch `", &arg[1..2]),
+    }
+}
+
+pub(super) fn unknown_long(action: Option<Action>, name: &[u8]) -> Result<()> {
+    unknown_name(action, b"error: unknown option `", name)
+}
+
+fn unknown_name(action: Option<Action>, prefix: &[u8], name: &[u8]) -> Result<()> {
     let mut err = std::io::stderr().lock();
-    let (prefix, name) = match arg.strip_prefix(b"--") {
-        Some(name) => (b"error: unknown option `".as_slice(), name),
-        None => (b"error: unknown switch `".as_slice(), &arg[1..2]),
-    };
     for part in [prefix, name, b"'\n"] {
         err.write_all(part).map_err(output_error)?;
     }
     write(&mut err, action).map_err(output_error)
 }
 
-pub(crate) fn help(out: &mut dyn Write, name: &[u8]) -> Result<bool> {
-    let Some(action) = Action::subcommand(name) else { return Ok(false) };
-    write(out, Some(action)).map_err(output_error)?;
-    Ok(true)
+pub(super) enum Info {
+    Synopsis,
+    Help(Option<Action>),
+    Subcommands,
+    Options(Option<Action>),
+}
+
+impl Info {
+    pub(super) fn show(self, out: &mut dyn Write) -> Result<crate::ExitStatus> {
+        match self {
+            Self::Synopsis => {
+                let synopsis = crate::help::reserved_usage(b"config").expect("config synopsis");
+                writeln!(out, "{synopsis}\n")
+            }
+            Self::Help(action) => write(out, action),
+            Self::Subcommands => writeln!(out, "list get set unset rename-section remove-section edit"),
+            Self::Options(action) => out.write_all(&super::args::completion(action)),
+        }
+        .map_err(output_error)?;
+        Ok(crate::ExitStatus::Success)
+    }
 }
