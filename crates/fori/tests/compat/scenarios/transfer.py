@@ -4535,6 +4535,48 @@ def fetch_linked_branch(r):
     assert r.setup('rev-parse', 'topic') == r.setup('rev-parse', 'main^')
 
 
+def fetch_direct_hook(r, mode):
+    seed(r)
+    tag = mode.startswith('tag')
+    dest = 'refs/tags/release' if tag else 'refs/heads/topic' if mode == 'branch' else 'refs/remotes/mirror/topic'
+    if mode == 'tag-annotated':
+        r.setup('tag', '-am', 'old release', 'release')
+    else:
+        r.setup('update-ref', dest, 'HEAD')
+    old = r.setup('rev-parse', dest).strip()
+    r.setup('commit', '-qm', 'incoming', '--allow-empty')
+    source = 'main'
+    if mode == 'tag-annotated':
+        r.setup('tag', '-am', 'new release', 'new-release')
+        source = 'refs/tags/new-release'
+    new = r.setup('rev-parse', source).strip()
+    if mode.endswith('packed'):
+        r.setup('pack-refs', '--all')
+    if mode.endswith('staged'):
+        (r.root/'.git/modules').mkdir()
+    flags = ['--atomic'] if mode.endswith('atomic') else []
+    args = ['fetch', '-q', '--no-tags', *flags, '.', '+'+source+':'+dest]
+    expected = b'0'*len(old) if tag else old
+    row = expected+b' '+new+b' '+dest.encode()+b'\n'
+    if mode.startswith('tag-veto'):
+        # A hook can reject unconditional tag changes based on the null old ID.
+        transaction_reader(r, 'policy', traditional=True, after='''
+if test "$1" = prepared && grep -q '^00* ' policy.prepared; then exit 1; fi''')
+        yield step(*args)
+        transaction_rows(r, ('policy',), ['preparing', 'prepared', 'aborted'], row)
+        assert r.setup('rev-parse', dest).strip() == old
+        receipt = (r.root/'.git/FETCH_HEAD').read_bytes()
+        assert receipt == b'' if flags else receipt.startswith(new+b'\t\t')
+        assert not list((r.root/'.git').rglob('*.lock'))
+    transaction_reader(r, 'seen', traditional=True)
+    yield step(*args)
+    transaction_rows(r, ('seen',), ['preparing', 'prepared', 'committed'], row)
+    assert r.setup('rev-parse', dest).strip() == new
+    assert r.setup('rev-parse', 'FETCH_HEAD').strip() == new
+    assert not list((r.root/'.git').rglob('*.lock'))
+    r.setup('--no-lazy-fetch', 'fsck', '--strict', '--full')
+
+
 def fetch_branch_owner(r, mode):
     seed(r)
     r.setup('worktree', 'add', '-qb', 'topic', '../linked')
@@ -17746,6 +17788,19 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.recursive-all': lambda r: recursive_policy(r, True),
          'push.offline-promisor': offline_promisor,
          'fetch.linked-branch': fetch_linked_branch,
+         'fetch.direct-hook-remote': lambda r: fetch_direct_hook(r, 'remote'),
+         'fetch.direct-hook-branch': lambda r: fetch_direct_hook(r, 'branch'),
+         'fetch.direct-hook-packed': lambda r: fetch_direct_hook(r, 'packed'),
+         'fetch.direct-hook-atomic': lambda r: fetch_direct_hook(r, 'atomic'),
+         'fetch.direct-hook-staged': lambda r: fetch_direct_hook(r, 'staged'),
+         'fetch.direct-hook-tag': lambda r: fetch_direct_hook(r, 'tag'),
+         'fetch.direct-hook-tag-annotated': lambda r: fetch_direct_hook(r, 'tag-annotated'),
+         'fetch.direct-hook-tag-packed': lambda r: fetch_direct_hook(r, 'tag-packed'),
+         'fetch.direct-hook-tag-atomic': lambda r: fetch_direct_hook(r, 'tag-atomic'),
+         'fetch.direct-hook-tag-staged': lambda r: fetch_direct_hook(r, 'tag-staged'),
+         'fetch.direct-hook-tag-veto': lambda r: fetch_direct_hook(r, 'tag-veto'),
+         'fetch.direct-hook-tag-veto-atomic': lambda r: fetch_direct_hook(r, 'tag-veto-atomic'),
+         'fetch.direct-hook-tag-veto-staged': lambda r: fetch_direct_hook(r, 'tag-veto-staged'),
          'fetch.owner-ordinary': lambda r: fetch_branch_owner(r, 'ordinary'),
          'fetch.owner-atomic': lambda r: fetch_branch_owner(r, 'atomic'),
          'fetch.owner-staged': lambda r: fetch_branch_owner(r, 'staged'),

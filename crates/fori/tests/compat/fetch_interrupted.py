@@ -513,6 +513,73 @@ def competing_tracking(base, cli, trace, table, peer):
     print('reftable' if table else 'files', peer, 'tracking update retained', flush=True)
 
 
+def preparing_redirect(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    for path in ('ordinary', 'atomic', 'staged'):
+        for mode in ('remote', 'packed', 'branch', 'tag', 'tag-move', 'create'):
+            root = base/path/mode
+            r = overlap.Repo(root, cli, trace, table, algorithm=algo)
+            old = r.git('rev-parse HEAD')
+            r.git('branch free')
+            r.git('switch -qc incoming')
+            r.git('commit --allow-empty -qm incoming')
+            new = r.git('rev-parse HEAD')
+            r.git('switch -q main')
+            dest = 'refs/remotes/mirror/topic'
+            if mode.startswith('tag'):
+                dest = 'refs/tags/release'
+            elif mode == 'branch':
+                dest = 'refs/heads/topic'
+            if mode != 'create':
+                r.git('update-ref '+dest+' HEAD')
+            if mode == 'packed':
+                r.git('pack-refs --all')
+            if path == 'staged':
+                (r.dot/'modules').mkdir()
+            flags = '--atomic ' if path == 'atomic' else ''
+            cmd = 'fetch -q --no-tags '+flags+'. +incoming:refs/heads/free +incoming:'+dest
+            action = 'symbolic-ref '+dest+' refs/heads/main'
+            if mode == 'tag-move':
+                action = 'update-ref '+dest+' HEAD^ HEAD'
+            hook = r.dot/'hooks/reference-transaction'
+            hook.parent.mkdir(exist_ok=True)
+            # Replace the destination after the last pre-lock check. The new
+            # symref resolves to the exact ID that the fetch observed.
+            hook.write_text(f'''#!/bin/sh
+set -e
+grep ' {dest}$' >../row-"$1" || exit 0
+echo "$1" >>../phases
+if test "$1" = preparing; then
+    git -c core.hooksPath=/dev/null {action}
+    touch ../changed
+fi
+''')
+            hook.chmod(0o755)
+            result = r.run(cmd, exe=cli)
+            assert (root/'changed').exists() and result.returncode, result
+            assert (root/'phases').read_bytes() == b'preparing\n'
+            expected = b'0'*len(old) if mode.startswith('tag') or mode == 'create' else old
+            assert (root/'row-preparing').read_bytes() == expected+b' '+new+b' '+dest.encode()+b'\n'
+            assert r.git('rev-parse main') == r.git('rev-parse free') == old
+            assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+            hook.unlink()
+            if mode == 'tag-move':
+                assert r.git('rev-parse '+dest) == r.git('rev-parse HEAD^')
+            else:
+                assert r.git('symbolic-ref '+dest) == b'refs/heads/main'
+                if mode != 'create':
+                    assert b'expected a direct reference' in result.stderr, result
+                r.git('symbolic-ref --delete '+dest)
+                if mode != 'create':
+                    r.git('update-ref '+dest+' HEAD')
+            retry = r.run(cmd, exe=cli)
+            assert not retry.returncode, retry
+            assert r.git('rev-parse '+dest) == r.git('rev-parse free') == new
+            assert r.git('rev-parse main') == old and r.run('symbolic-ref -q '+dest).returncode == 1
+            r.git('--no-lazy-fetch fsck --full --strict')
+            print(algo, path, mode, 'fetch preparing peer and retry PASS', flush=True)
+
+
 def protected_updates(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     for path in ('ordinary', 'atomic', 'staged'):
@@ -2533,6 +2600,7 @@ def check(base, cli):
         initial_pull_verifier(base/('initial-verifier'+str(table)), cli, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
+        preparing_redirect(base/('preparing'+str(table)), cli, trace, table)
         competing_tags(base/('tags'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-tag'+str(table)), cli, trace, table, tag=True)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)

@@ -430,7 +430,11 @@ pub(crate) fn publish_tracking_with<H: HashKind>(
 // A peer can check out a destination or redirect it to the same commit
 // during transfer. Neither change is detected by comparing IDs alone.
 fn check_updates<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>], update_head: bool) -> Result<()> {
-    let names: Vec<_> = edits.iter().filter(|e| matches!(e.expected, Expected::Id(_))).map(|e| e.name).collect();
+    let existing = edits.iter().filter_map(|edit| match edit.expected {
+        Expected::Direct(id) | Expected::ObservedDirect(id) => Some((edit.name, id)),
+        _ => None,
+    });
+    let names: Vec<_> = existing.clone().map(|(name, _)| name).collect();
     let branches = !update_head && edits.iter().any(|e| e.name.as_bytes().starts_with(b"refs/heads/"));
     if names.is_empty() && !branches {
         return Ok(());
@@ -449,10 +453,8 @@ fn check_updates<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>], update_h
         .filter(|row| row.symbolic.is_none())
         .map(|row| (row.name, row.id))
         .collect();
-    for edit in edits {
-        if let Expected::Id(id) = edit.expected
-            && current.get(edit.name.as_bytes()) != Some(&id)
-        {
+    for (name, id) in existing {
+        if current.get(name.as_bytes()) != Some(&id) {
             return Err(Error::invalid("tracking reference changed during fetch"));
         }
     }
@@ -491,7 +493,14 @@ pub(crate) fn publish<H: HashKind>(
             edits.push(Edit {
                 name,
                 change: Change::Set(row.new),
-                expected: row.old.map_or(Expected::Missing, Expected::Id),
+                // NoDeref controls the write, not the old-ID comparison. A preparing
+                // hook can redirect the slot to another ref at the same commit.
+                expected: match row.old {
+                    None => Expected::Missing,
+                    // Git's update_local_ref reports a null old ID for forced tag updates.
+                    Some(id) if row.action == Action::Tag => Expected::ObservedDirect(id),
+                    Some(id) => Expected::Direct(id),
+                },
                 follow: Follow::NoDeref,
                 message,
             });
@@ -512,7 +521,7 @@ pub(crate) fn publish<H: HashKind>(
         }
         Publication::DryRun => effects::refs::publish(ctx, refs, &[], false).map(|()| Vec::new()),
         Publication::Each { update_head } => {
-            // shortcut: pre-lock only until partial publication supports a post-prepare check.
+            // shortcut: branch occupancy remains pre-lock until partial publication supports a post-prepare check.
             check_updates(ctx, &edits, update_head)?;
             effects::refs::publish_partial(ctx, refs, &edits)
         }
