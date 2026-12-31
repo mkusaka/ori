@@ -1075,7 +1075,7 @@ fn collect<H: HashKind>(
         let mut stat = None;
         let mut recipe = (None, None);
         let mut input_eol = "";
-        let mut filter = false;
+        let mut unsupported_mode_filter = false;
         let skipped = e.is_some_and(|entry| entry.flags.skip_worktree);
         if let Some(work) = &work
             && !skipped
@@ -1113,7 +1113,8 @@ fn collect<H: HashKind>(
                 let attrs = cleaner.checkout_attributes(name)?;
                 recipe = checkout_index::recipe(&attrs, config)?;
                 input_eol = fori_work::eol_attr(&attrs);
-                filter = matches!(attrs.get(b"filter"), fori_repo::Attribute::Value(_));
+                unsupported_mode_filter =
+                    matches!(attrs.get(b"filter"), fori_repo::Attribute::Value(name) if !smudge_only(config, name));
                 if conflicted_rules && recipe.1.is_some() {
                     return Err(Error::unsupported("interactive filter with conflicted attributes"));
                 }
@@ -1126,6 +1127,10 @@ fn collect<H: HashKind>(
                     return Err(Error::unsupported("interactive converted or obstructed path"));
                 }
                 let mode = working::mode(&file, index.or(old).map(|v| v.mode), policy)?;
+                // Refuse before reading through a clean driver that cannot be replayed at refresh.
+                if unsupported_mode_filter && old.is_some_and(|item| item.mode != mode) {
+                    return Err(Error::unsupported("interactive mode change"));
+                }
                 let read = cleaner.read(name, &file, &mut after)?;
                 if read.stat != file || read.filter_ran && work.stat(path)? != stat {
                     return Err(Error::invalid("file changed during patch preparation"));
@@ -1157,7 +1162,7 @@ fn collect<H: HashKind>(
         }
         let mode_change = old.zip(new).is_some_and(|(a, b)| a.mode != b.mode);
         if old.into_iter().chain(new).any(|v| !matches!(v.mode, 0o100644 | 0o100755))
-            || mode_change && (destination == Destination::Stash || unmerged || skipped || intent || filter)
+            || mode_change && (destination == Destination::Stash || unmerged || skipped || intent)
         {
             return Err(Error::unsupported("interactive mode change"));
         }
@@ -1948,8 +1953,9 @@ fn interact<H: HashKind>(
                 } else {
                     index_failure(path, applied.err())?;
                     fallback = true;
-                    // Restoring the indexed bytes still refreshes the matching stat.
-                    work_only = mode == 0 || data != index || mode != staged_mode;
+                    // For converted mode patches only the actual output can prove a stat refresh.
+                    work_only =
+                        mode == 0 || data != index || mode != staged_mode || mode_patch && file.recipe != (None, None);
                 }
             } else if matches!(file.index, IndexCheck::Unmerged) {
                 let mut err = io::stderr().lock();

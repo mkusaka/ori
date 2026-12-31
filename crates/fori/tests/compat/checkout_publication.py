@@ -14,7 +14,7 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 def path_inputs(base, trace, kind):
     table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both',
                      'force-tree', 'checkout-source-list', 'cleared-source-list', 'patch-resolution-both',
-                     'patch-mode-both', 'patch-mode-text', 'patch-mode-retry', 'patch-mode-wide')
+                     'patch-mode-both', 'patch-mode-text', 'patch-mode-retry', 'patch-mode-wide', 'patch-mode-copy')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     names = ('one', 'two')
     if kind == 'patch-names':
@@ -55,6 +55,8 @@ def path_inputs(base, trace, kind):
            'patch-mode-binary': '-c core.abbrev=no checkout -p HEAD -- one two',
            'patch-mode-wide': '-c core.abbrev=no checkout -p HEAD -- one two',
            'patch-mode-crlf': 'checkout -p HEAD -- one two',
+           'patch-mode-smudge': 'checkout -p HEAD -- one two',
+           'patch-mode-copy': '-c core.abbrev=no restore -SWps HEAD^0 -- one two',
            'patch-mode-retry': '-c core.abbrev=no restore -SWps HEAD^0 -- one two',
            'patch-binary': 'restore -p -- one picture two',
            'patch-binary-delete': '-c core.abbrev=no restore -ps HEAD^0 -- one two',
@@ -72,6 +74,7 @@ def path_inputs(base, trace, kind):
                'patch-mode': b'y\ny\n', 'patch-mode-both': b'y\ny\ny\n',
                'patch-mode-binary': b'y\ny\n', 'patch-mode-retry': b'y\ny\ny\n',
                'patch-mode-wide': b'y\ny\n', 'patch-mode-crlf': b'y\ny\ny\n',
+               'patch-mode-smudge': b'y\nn\ny\n', 'patch-mode-copy': b'y\ny\n',
                'patch-mode-pending': b'y\ny\n', 'patch-mode-text': b'n\ny\ny\n', 'patch-mode-filter': b'y\ny\ny\n',
                'patch-binary': b'y\ny\n', 'patch-binary-delete': b'y\ny\n',
                'patch-binary-both': b'y\ny\n', 'patch-binary-fallback': b'y\ny\ny\n',
@@ -152,6 +155,13 @@ def path_inputs(base, trace, kind):
             a.chmod(0o755)
             if kind in ('patch-mode-binary', 'patch-mode-retry'):
                 a.write_bytes(b'pending\0binary\n')
+            if kind in ('patch-mode-copy', 'patch-mode-smudge'):
+                copy = kind == 'patch-mode-copy'
+                attrs = b'one filter=view -diff\n' if copy else b'one filter=view text eol=crlf\n'
+                (r.dot/'info/attributes').write_bytes(attrs)
+                body = 'cat' if copy else 'sed "s/^/view:/"'
+                r.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tee .git/input | ' + body])
+                a.write_bytes(b'pending\0binary\n' if copy else b'unsaved first\r\n')
             if kind == 'patch-mode-wide':
                 (r.dot/'info/attributes').write_bytes(b'one -diff working-tree-encoding=UTF-16LE\n')
                 a.write_bytes('pending wide\n'.encode('utf-16le'))
@@ -182,6 +192,13 @@ def path_inputs(base, trace, kind):
         if kind in ('patch-binary-fallback', 'patch-binary-wide'):
             check(b'Apply them to the worktree anyway?' in p.stdout and b'does not match' in p.stderr, p)
         check(control.git('show :two') == b'two', cmd)
+    elif kind in ('patch-mode-smudge', 'patch-mode-copy'):
+        copy = kind == 'patch-mode-copy'
+        expected = b'one\n' if copy else b'view:unsaved first\r\n'
+        check([path.read_bytes() for path in outputs] == [expected, b'two\n'], cmd)
+        check((control.dot/'calls').read_bytes() == b'one\n', p)
+        check((control.dot/'input').read_bytes() == (b'one\n' if copy else b'unsaved first\r\n'), p)
+        check(control.git('diff-files --name-only') == (b'' if copy else b'one'), cmd)
     elif kind in ('patch-mode-wide', 'patch-mode-crlf'):
         expected = 'one\n'.encode('utf-16le') if kind == 'patch-mode-wide' else b'one\r\n'
         check([path.read_bytes() for path in outputs] == [expected, b'two\n'], cmd)
@@ -194,13 +211,16 @@ def path_inputs(base, trace, kind):
         if kind == 'patch-mode-retry':
             check(b'Apply them to the worktree anyway?' in p.stdout and b'does not match' in p.stderr, p)
             check(b'Apply mode change' in p.stdout and not outputs[0].stat().st_mode & 0o111, p)
+        elif kind == 'patch-mode-copy':
+            check(b'Apply mode change' in p.stdout and not outputs[0].stat().st_mode & 0o111, p)
         elif kind == 'patch-mode-text':
             check(b'Apply mode change' in p.stdout and outputs[0].stat().st_mode & 0o100, p)
         else:
             check(b'Discard mode change' in p.stdout and not outputs[0].stat().st_mode & 0o111, p)
         if kind == 'patch-mode-filter':
             check((control.dot/'runs').read_bytes() == b'hit\n' and b'old mode 100755' in p.stdout, p)
-        staged = {'patch-mode-pending': b'unsaved first', 'patch-mode-retry': b'pending\0binary'}.get(kind, b'one')
+        staged = {'patch-mode-pending': b'unsaved first', 'patch-mode-smudge': b'unsaved first',
+                  'patch-mode-retry': b'pending\0binary'}.get(kind, b'one')
         mode = b'100755 ' if kind == 'patch-mode-retry' else b'100644 '
         check(control.git('ls-files -s one').startswith(mode) and control.git('show :one') == staged, cmd)
     # A mixed batch retires the replacement before the pure deletion.
@@ -244,9 +264,15 @@ def path_inputs(base, trace, kind):
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), (cmd, site))
         if identity:
             check(os.path.samestat(identity, retained.stat()) and retained.read_bytes() == b'unsaved addition\n', site)
+        if kind in ('patch-mode-smudge', 'patch-mode-copy'):
+            check((r.dot/'calls').read_bytes() == b'one\n', site)
+            check((r.dot/'input').read_bytes() == (control.dot/'input').read_bytes(), site)
         if kind == 'patch-mode-filter':
             check((r.dot/'runs').read_bytes() == b'hit\n', site)
         r.run(cmd, answers, exe=FORI).check_returncode()
+        if kind in ('patch-mode-smudge', 'patch-mode-copy'):
+            check((r.dot/'calls').read_bytes() == b'one\none\n', site)
+            check((r.dot/'input').read_bytes() == (control.dot/'input').read_bytes(), site)
         if kind == 'patch-mode-filter':
             check((r.dot/'runs').read_bytes() == b'hit\nhit\n', site)
         check(r.git('ls-files -s') == control.git('ls-files -s'), (cmd, site, 'index retry'))
@@ -1056,6 +1082,104 @@ def patch_mode_stats(base, trace, table):
             print('patch mode stats', table, eol, raw, 'PASS')
 
 
+def patch_mode_smudge_stats(base, trace, table):
+    for binary in (False, True):
+        for copy in (False, True):
+            r = Repo(base/str(binary)/str(copy), FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            r.git('config core.filemode true')
+            one, two = r.root/'one', r.root/'two'
+            (r.dot/'info/attributes').write_bytes(b'one filter=view' + (b' -diff\n' if binary else b'\n'))
+            body = 'cat' if copy else 'sed "s/^/view:/"'
+            r.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tee .git/input | ' + body])
+            os.utime(one, (1577880000,) * 2)
+            two.write_bytes(b'changed\n')
+            os.utime(two, (1577880000,) * 2)
+            r.git('add one two')
+            before = r.git('ls-files --debug one')
+            check(b'size: 4\t' in before, before)
+            with one.open('rb'):
+                one.write_bytes(b'unsaved\n')
+                one.chmod(0o755)
+                os.utime(one, (1577880010,) * 2)
+                p = r.run('-c core.abbrev=no checkout -p HEAD -- one two', b'y\n' * 5, exe=FORI)
+                check(not p.returncode and b'Apply them to the worktree anyway?' in p.stdout, p)
+                check(one.read_bytes() == (b'one\n' if copy else b'view:one\n') and not one.stat().st_mode & 0o111, p)
+                check((r.dot/'calls').read_bytes() == b'one\n' and (r.dot/'input').read_bytes() == b'one\n', p)
+                check(r.git('show :one') == b'one' and r.git('ls-files -s one').startswith(b'100644 '), p)
+                check(two.read_bytes() == b'two\n' and r.git('show :two') == b'two', p)
+                after = r.git('ls-files --debug one')
+                check((before != after) == copy and b'size: 4\t' in after, (before, after))
+                check(r.git('diff-files --name-only') == (b'' if copy else b'one'), p)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+            print('patch smudge mode stats', table, binary, copy, 'PASS')
+
+
+def patch_mode_smudge_peers(base, trace, table):
+    for case in ('before', 'after', 'rules', 'file', 'chmod', 'sibling', 'index', 'override', 'unrelated'):
+        r = Repo(base/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        r.git('config core.filemode true')
+        one, two = r.root/'one', r.root/'two'
+        one.write_bytes(b'pending\n')
+        one.chmod(0o755)
+        two.write_bytes(b'unsaved sibling\n')
+        attrs, config, index = r.dot/'info/attributes', r.dot/'config', r.dot/'index'
+        attrs.write_bytes(b'one filter=view\n')
+        peer = index.read_bytes()
+        r.git('add one two')
+        before = index.read_bytes()
+        check(before != peer, case)
+        (r.dot/'peer').write_bytes(peer)
+        display = 'printf D >>.git/events; cat'
+        smudge = 'printf S >>.git/events; tee .git/input | sed "s/^/view:/"'
+        swap = 'mv .git/changed .git/config'
+        actions = {'after': swap, 'rules': 'echo "one filter=other" >.git/info/attributes',
+                   'file': 'printf peer >replacement; mv replacement one', 'chmod': 'chmod -x one',
+                   'sibling': 'printf peer >two', 'index': 'mv .git/peer .git/index'}
+        if case in actions:
+            smudge += '; ' + actions[case]
+        else:
+            display += '; ' + swap
+        r.git(['config', 'filter.view.smudge', smudge])
+        r.git(['config', 'filter.other.smudge', 'touch .git/other; cat'])
+        extra = (b'\n[unrelated]\n key = true\n' if case == 'unrelated' else
+                 b'\n[filter "view"]\n smudge = touch .git/other\n')
+        changed = config.read_bytes() + extra
+        (r.dot/'changed').write_bytes(changed)
+        args = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=' + display]
+        if case == 'override':
+            args += ['-c', 'filter.view.smudge=' + smudge]
+        with one.open('rb') as first, two.open('rb') as second:
+            p = r.run([*args, 'checkout', '-p', 'HEAD', '--', 'one', 'two'], b'y\nn\ny\n', exe=FORI)
+            check((r.dot/'events').read_bytes() == (b'D' if case == 'before' else b'DS'), (case, p))
+            check(not (r.dot/'other').exists(), case)
+            if case == 'before':
+                check(not (r.dot/'input').exists(), case)
+            else:
+                check((r.dot/'input').read_bytes() == b'pending\n', case)
+            if case in ('before', 'after', 'override', 'unrelated'):
+                check(config.read_bytes() == changed, case)
+            if case == 'rules':
+                check(attrs.read_bytes() == b'one filter=other\n', case)
+            if case in ('override', 'unrelated'):
+                check(not p.returncode and one.read_bytes() == b'view:pending\n' and two.read_bytes() == b'two\n', p)
+                check(r.git('show :one') == b'pending' and not one.stat().st_mode & 0o111, case)
+                check(r.git('diff-files --name-only') == b'one', case)
+            else:
+                check(p.returncode == 128 and index.read_bytes() == (peer if case == 'index' else before), (case, p))
+                if case in ('before', 'after'):
+                    check(b'filter settings changed' in p.stderr, p)
+                check(os.path.samestat(os.fstat(first.fileno()), one.stat()) == (case != 'file'), case)
+                check(os.path.samestat(os.fstat(second.fileno()), two.stat()), case)
+                check(one.read_bytes() == (b'peer' if case == 'file' else b'pending\n'), case)
+                check(bool(one.stat().st_mode & 0o100) == (case not in ('file', 'chmod')), case)
+                check(two.read_bytes() == (b'peer' if case == 'sibling' else b'unsaved sibling\n'), case)
+        writers.check_locks(r)
+        check(not list(r.dot.glob('.fori-stage-*')), case)
+        r.git('fsck --strict')
+        print('patch smudge mode peer', table, case, 'PASS')
+
+
 def patch_mode_rules(base, trace, table):
     for case in ('display', 'smudge', 'config', 'same'):
         r = Repo(base/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -1102,7 +1226,8 @@ def patch_mode_rules(base, trace, table):
 
 
 def patch_mode_preflight(base, trace, table):
-    for case in ('binary', 'binary-converted', 'converted', 'filtered', 'unstaged', 'divergent', 'external', 'unset'):
+    for case in ('binary', 'binary-converted', 'converted', 'filtered', 'unstaged', 'divergent',
+                 'external', 'unset', 'clean', 'required', 'empty', 'process'):
         r = Repo(base/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
         r.git('config core.filemode true')
         one, two = r.root/'one', r.root/'two'
@@ -1112,10 +1237,16 @@ def patch_mode_preflight(base, trace, table):
             (r.dot/'info/attributes').write_bytes(b'two text eol=crlf\n')
             if case == 'binary-converted':
                 two.write_bytes(b'changed\0bytes')
-        elif case in ('external', 'unset'):
+        elif case in ('external', 'unset', 'clean', 'required', 'empty', 'process'):
             (r.dot/'info/attributes').write_bytes(b'two filter=view\n')
-            if case == 'external':
-                r.git(['config', 'filter.view.smudge', 'touch .git/smudge; cat'])
+            if case != 'unset':
+                r.git(['config', 'filter.view.smudge', '' if case == 'empty' else 'echo %f >>.git/smudge; cat'])
+            if case == 'clean':
+                r.git(['config', 'filter.view.clean', 'touch .git/clean; cat'])
+            if case == 'required':
+                r.git('config filter.view.required true')
+            if case == 'process':
+                r.git(['config', 'filter.view.process', 'touch .git/process; exit 1'])
         elif case == 'binary':
             two.write_bytes(b'changed\0bytes')
         elif case == 'filtered':
@@ -1125,15 +1256,18 @@ def patch_mode_preflight(base, trace, table):
             r.git('add two')
             two.write_bytes(b'two\n')
         args = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=tee .git/seen', 'checkout', '-p']
-        if case == 'converted':
+        if case in ('converted', 'external'):
             p = r.run([*args, '--', 'one', 'two'], b'y\n' * 4, exe=FORI)
             check(not p.returncode and b'Discard mode change' in p.stdout, p)
             check((r.dot/'seen').read_bytes().count(b'old mode ') == 1, case)
-            check(one.read_bytes() == b'one\n' and two.read_bytes() == b'two\r\n' and not two.stat().st_mode & 0o111, case)
+            if case == 'external':
+                check((r.dot/'smudge').read_bytes() == b'two\n' and not p.stderr, p)
+            expected = b'two\n' if case == 'external' else b'two\r\n'
+            check(one.read_bytes() == b'one\n' and two.read_bytes() == expected and not two.stat().st_mode & 0o111, case)
             check(r.git('show :two') == b'two' and r.git('ls-files -s two').startswith(b'100644 '), case)
             writers.check_locks(r)
             r.git('fsck --strict')
-            print('patch converted mode', table, 'PASS')
+            print('patch converted mode' if case == 'converted' else 'patch smudge mode', table, 'PASS')
             continue
         if case in ('binary', 'binary-converted'):
             stat = two.stat()
@@ -1179,8 +1313,9 @@ def patch_mode_preflight(base, trace, table):
         with answers.open('rb') as stream:
             p = subprocess.run(argv(FORI, [*args, '--', 'one', 'two']), cwd=r.root, env=r.env,
                                stdin=stream, capture_output=True)
-            check(p.returncode == 128 and b'mode change' in p.stderr and not p.stdout and stream.tell() == 0, p)
-        check(not (r.dot/'smudge').exists(), case)
+            message = b'interactive process filter' if case == 'process' else b'mode change'
+            check(p.returncode == 128 and message in p.stderr and not p.stdout and stream.tell() == 0, p)
+        check(not any((r.dot/name).exists() for name in ('clean', 'smudge', 'process')), case)
         check(not (r.dot/'seen').exists() and (r.dot/'index').read_bytes() == before, case)
         for path, stat, data in originals:
             check(os.path.samestat(stat, path.stat()) and stat.st_mode == path.stat().st_mode, case)
@@ -3667,6 +3802,8 @@ if __name__ == '__main__':
             patch_mode_retry(root/f'mode-retry-{table}', trace, table)
             patch_mode_preflight(root/f'mode-{table}', trace, table)
             patch_mode_rules(root/f'mode-rules-{table}', trace, table)
+            patch_mode_smudge_peers(root/f'mode-smudge-{table}', trace, table)
+            patch_mode_smudge_stats(root/f'mode-smudge-stats-{table}', trace, table)
             patch_mode_stats(root/f'mode-stats-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)
             patch_list_preflight(root/f'patch-list-{table}', trace, table)
@@ -3702,6 +3839,7 @@ if __name__ == '__main__':
                      'patch-options', 'patch-list', 'patch-manual', 'patch-mode', 'patch-mode-both',
                      'patch-mode-pending', 'patch-mode-text', 'patch-mode-filter',
                      'patch-mode-binary', 'patch-mode-retry', 'patch-mode-wide', 'patch-mode-crlf',
+                     'patch-mode-smudge', 'patch-mode-copy',
                      'patch-binary', 'patch-binary-delete',
                      'patch-binary-both', 'patch-binary-fallback', 'patch-binary-wide',
                      'patch-names'):
