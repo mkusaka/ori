@@ -278,20 +278,47 @@ impl Preimages {
         Ok(self.links.lock().map_err(|_| Errno::AGAIN)?.get(&current.identity) == Some(&current))
     }
 
-    pub(super) fn check(&self, name: &[u8]) -> rustix::io::Result<()> {
-        if let Some(slot) = self.slots.get(name)
-            && let Some(held) = slot.moved.get()
-        {
-            if held.metadata.nlink > 1 {
-                let links = self.links.lock().map_err(|_| Errno::AGAIN)?;
-                if links.get(&held.identity) != Some(&self.stat(slot)?) {
-                    return Err(Errno::AGAIN);
-                }
-            } else if self.stat(slot)? != *held {
+    fn checked_input(&self, slot: &Slot) -> rustix::io::Result<Option<Input>> {
+        let Some(&held) = slot.moved.get() else { return Ok(None) };
+        let current = if held.metadata.nlink > 1 {
+            let links = self.links.lock().map_err(|_| Errno::AGAIN)?;
+            let current = self.stat(slot)?;
+            if links.get(&held.identity) != Some(&current) {
                 return Err(Errno::AGAIN);
             }
+            current
+        } else {
+            if self.stat(slot)? != held {
+                return Err(Errno::AGAIN);
+            }
+            held
+        };
+        Ok(Some(current))
+    }
+
+    pub(super) fn check(&self, name: &[u8]) -> rustix::io::Result<()> {
+        if let Some(slot) = self.slots.get(name) {
+            self.checked_input(slot)?;
         }
         Ok(())
+    }
+
+    pub(super) fn verify(&self) -> Result<()> {
+        for (name, slot) in &self.slots {
+            self.checked_input(slot)
+                .map_err(|e| Error::io("verify saved checkout input", crate::scan::path(name), e.into()))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn attribute_file(&self, name: &[u8]) -> rustix::io::Result<Option<File>> {
+        let Some(slot) = self.slots.get(name) else { return Ok(None) };
+        let Some(current) = self.checked_input(slot)? else { return Ok(None) };
+        // Missing and symbolic rule files use the original index, never the new output.
+        if current.metadata.mode & 0o170000 != 0o100000 {
+            return Ok(None);
+        }
+        self.pin(slot, current).map(|fd| Some(File::from(fd)))
     }
 
     fn pin(&self, slot: &Slot, expected: Input) -> rustix::io::Result<OwnedFd> {

@@ -75,13 +75,16 @@ filter command, required flag or conversion rule can stop publication without
 running a new helper. This cannot undo effects of helpers already run.
 When replacing `.gitattributes` is the first conversion in its directory,
 the incoming rule file supplies that layer. A preceding conversion or racy
-content check can instead have loaded the previous rules. After removing or
-replacing such a previously loaded layer, fori cannot recheck attributes
-beneath it, but still checks the selected drivers' configuration.
+content check can instead have loaded the previous rules. When checkout
+removes or replaces a previously loaded layer, fori rechecks the other
+rules against the saved original. Missing or symbolic rule files use the
+original index instead. A changed saved file stops publication; inspect
+any reported recovery paths before retrying.
 
 Before publishing an ordinary path checkout or restore with saved local files
 or only new outputs, fori rechecks the installed file stats and link counts
-and checks that removed paths have not reappeared. For a worktree-only
+and checks that removed paths have not reappeared. It also checks saved
+inputs for edits through open descriptors or other hard links. For a worktree-only
 source restore this check precedes releasing the index lock. A detected
 change stops publication and leaves disputed paths for inspection. This
 check is not atomic with the final rename and does not cover partial results.

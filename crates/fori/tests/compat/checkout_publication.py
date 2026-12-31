@@ -561,6 +561,142 @@ def path_conversion_peers(base, trace, table):
             print('path conversion peer', table, late, case, 'PASS')
 
 
+def held_checkout_inputs(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    (seed.root/'.gitattributes').write_bytes(b'one -text\n')
+    seed.git('add .gitattributes')
+    seed.git('commit -qm source')
+    (seed.root/'extra').write_bytes(b'staged\n')
+    seed.git('add extra')
+    names = ('one', 'two', 'extra', '.gitattributes')
+    for name in names:
+        (seed.root/name).write_bytes(b'unsaved ' + name.encode() + b'\n')
+    before = (seed.dot/'index').read_bytes()
+    for cmd in ('checkout --no-overlay HEAD .', 'restore -s HEAD -- .'):
+        for name in ('one', 'extra', '.gitattributes'):
+            for linked in (False, True):
+                r = Repo(base/cmd.split()[0]/name/str(linked), FORI, trace, table, seed=seed)
+                path, peer = r.root/name, r.root/'peer'
+                if linked:
+                    os.link(path, peer)
+                originals = {r.root/n: (r.root/n).stat() for n in names}
+                with (peer if linked else path).open('r+b', buffering=0) as editor:
+                    def edit():
+                        check((r.root/'one').read_bytes() == b'one\n' and not (r.root/'two').exists(), cmd)
+                        check(not (r.root/'extra').exists() and (r.root/'.gitattributes').read_bytes() == b'one -text\n', cmd)
+                        editor.write(b'peer edit through the retired input\n')
+
+                    status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True,
+                                       held=['index.lock'], receipt=edit, success=(False, True))
+                check(status == (128, 0) and not r.errors, (status, r.errors, r.gated_stderr))
+                check(b'verify saved checkout input' in r.gated_stderr and b'Updated ' not in r.gated_stderr,
+                      r.gated_stderr)
+                check(b'index was installed' not in r.gated_stderr and (r.dot/'index').read_bytes() == before, cmd)
+                saved, = r.dot.glob('.fori-stage-*/*')
+                check(os.fsencode(saved) in r.gated_stderr and os.path.samestat(originals[path], saved.stat()), cmd)
+                check(saved.read_bytes() == b'peer edit through the retired input\n', cmd)
+                if linked:
+                    check(saved.samefile(peer), cmd)
+                for other, old in originals.items():
+                    if other != path:
+                        check(os.path.samestat(old, other.stat()) and other.read_bytes() == (seed.root/other.name).read_bytes(),
+                              (cmd, name, other))
+                writers.check_locks(r)
+                r.git('fsck --strict')
+                print('held checkout input', table, cmd.split()[0], name, linked, 'PASS')
+
+
+def displaced_rule_peers(base, trace, table):
+    from scenarios.switch import DELAY_DRIVER
+    for layer in ('remove', 'replace', 'nested', 'absent', 'link', 'linked'):
+        seed = Repo(base/layer/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        prefix = 'dir' if layer == 'nested' else '.'
+        folder = seed.root/prefix
+        folder.mkdir(exist_ok=True)
+        attrs = folder/'.gitattributes'
+        for name in ('!first', 'one', 'two'):
+            (folder/name).write_bytes(name.encode() + b'\n')
+        remove = layer in ('remove', 'nested')
+        if not remove:
+            attrs.write_bytes(b'one -text\n')
+        seed.git('add .')
+        seed.git('commit -qm source')
+        attrs.write_bytes(b'one text eol=lf\n')
+        seed.git('add .')
+        for name in ('!first', 'one', 'two'):
+            (folder/name).write_bytes(b'unsaved ' + name.encode() + b'\n')
+        (seed.dot/'delay.py').write_bytes(DELAY_DRIVER)
+        seed.git(['config', 'filter.test.process', 'python3 .git/delay.py'])
+        seed.git('config filter.test.required true')
+        seed.git(['config', 'filter.other.smudge', 'echo unexpected >.git/called; cat'])
+        (seed.dot/'info/attributes').write_bytes(b'two filter=test\n')
+        before = (seed.dot/'index').read_bytes()
+        cmd = ('restore -s HEAD -- ' if table else 'checkout --no-overlay HEAD ') + prefix
+        for case in ('driver', 'eol', 'other', 'same', 'editor'):
+            if case == 'editor' and layer != 'linked':
+                continue
+            r = Repo(base/layer/case, FORI, trace, table, seed=seed)
+            folder = r.root/prefix
+            attrs, first, one, two = (folder/name for name in ('.gitattributes', '!first', 'one', 'two'))
+            rules, peer = r.dot/'info/attributes', r.root/'peer'
+            fallback = layer in ('absent', 'link')
+            if fallback:
+                attrs.unlink()
+                if layer == 'link':
+                    peer.write_bytes(b'one filter=other\n')
+                    attrs.symlink_to('peer')
+            else:
+                attrs.write_bytes(b'one text eol=crlf\n')
+                if layer == 'linked':
+                    os.link(attrs, peer)
+            original = {p: (p.lstat(), p.read_bytes()) for p in (attrs, first, one, two) if p.exists()}
+            expected = b'one\n' if fallback else b'one\r\n'
+            change = {'driver': b'one filter=other\n', 'eol': b'one -text\n', 'other': b'other ident\n',
+                      'same': b'one text eol=lf\n' if fallback else b'one text eol=crlf\n'}
+
+            def edit():
+                check(one.read_bytes() == expected and not two.exists(), (cmd, layer, case))
+                check(attrs.exists() != remove, (cmd, layer))
+                if case == 'editor':
+                    peer.write_bytes(b'peer edit\n')
+                else:
+                    rules.write_bytes(b'two filter=test\n' + change[case])
+
+            ok = case in ('other', 'same')
+            status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True, held=['index.lock'],
+                               receipt=edit, success=(ok, True))
+            check(status == (0 if ok else 128, 0) and not r.errors, (status, r.errors, r.gated_stderr))
+            check(not (r.dot/'called').exists(), layer)
+            receipt = b'pathname=' + os.fsencode(two.relative_to(r.root)) + b'\n'
+            check((r.root/'protocol').read_bytes().count(receipt) == 2, layer)
+            if case != 'editor':
+                check(rules.read_bytes() == b'two filter=test\n' + change[case], layer)
+                check(not list(r.dot.glob('.fori-stage-*')), r.gated_stderr)
+            if ok:
+                check(attrs.exists() != remove and one.read_bytes() == expected and two.read_bytes() == b'two\n', layer)
+                check(first.read_bytes() == b'!first\n', layer)
+                check((b'Updated ' in r.gated_stderr) != table, r.gated_stderr)
+                if not remove:
+                    check(not attrs.is_symlink() and attrs.read_bytes() == b'one -text\n', layer)
+            else:
+                check(b'Updated ' not in r.gated_stderr and (r.dot/'index').read_bytes() == before, cmd)
+                if case == 'editor':
+                    saved, = r.dot.glob('.fori-stage-*/*')
+                    check(b'open saved attributes' in r.gated_stderr and os.fsencode(saved) in r.gated_stderr, r.gated_stderr)
+                    check(saved.samefile(peer) and peer.read_bytes() == b'peer edit\n', layer)
+                else:
+                    check(b'attributes changed during path checkout' in r.gated_stderr, r.gated_stderr)
+                    check(attrs.exists() == (layer != 'absent'), layer)
+                for path, (old, data) in original.items():
+                    if case != 'editor' or path != attrs:
+                        check(os.path.samestat(old, path.lstat()) and path.read_bytes() == data, (layer, case, path))
+            if layer == 'link':
+                check(peer.read_bytes() == b'one filter=other\n', case)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+            print('displaced rule peer', table, layer, case, 'PASS')
+
+
 def path_output_peers(base, trace, table):
     from scenarios.switch import DELAY_DRIVER
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -4412,6 +4548,8 @@ if __name__ == '__main__':
             for delayed in (False, True):
                 streamed_filter_inputs(root/f'streamed-{table}-{delayed}', trace, table, delayed)
             path_conversion_peers(root/f'conversion-peers-{table}', trace, table)
+            displaced_rule_peers(root/f'displaced-rules-{table}', trace, table)
+            held_checkout_inputs(root/f'held-inputs-{table}', trace, table)
             path_output_peers(root/f'output-peers-{table}', trace, table)
             structural_resolution_inputs(root/f'structural-resolution-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)

@@ -673,6 +673,22 @@ impl Worktree {
         })
     }
 
+    /// An editor may still hold a writable descriptor or another link to a retired file.
+    pub fn verify_saved_inputs(&self) -> Result<()> {
+        if let Some(saved) = &self.preimages {
+            saved.verify()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn saved_attributes(&self, base: &[u8]) -> Result<Option<File>> {
+        let Some(saved) = &self.preimages else { return Ok(None) };
+        let name = path(base).join(".gitattributes");
+        saved
+            .attribute_file(name.as_os_str().as_encoded_bytes())
+            .map_err(|e| Error::io("open saved attributes", name, e.into()))
+    }
+
     pub fn has_merge_input(&self, path: RepoPath<'_>) -> bool {
         self.preimages.as_ref().is_some_and(|saved| saved.saved(path.as_bytes()))
     }

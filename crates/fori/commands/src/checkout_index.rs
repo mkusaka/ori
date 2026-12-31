@@ -1112,7 +1112,7 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
     let read_rules = blobs(store, "expected attribute blob");
     let mut local = match rules {
         Rules::Paths(incoming, _) => {
-            Some(fori_work::Cleaner::for_path_checkout(&ctx.repo, &base.index, read_rules, incoming)?)
+            Some(fori_work::Cleaner::for_path_checkout(&ctx.repo, &base.index, read_rules, incoming, None)?)
         }
         Rules::Worktree | Rules::Indexed => Some(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, read_rules)?),
         _ => None,

@@ -5753,6 +5753,41 @@ def path_attribute_change(r, command, layer):
     yield step('ls-files', '--stage', '-z')
 
 
+def displaced_attributes(r, command, case):
+    prefix = 'dir/' if case == 'nested' else ''
+    attrs, first, item = (prefix + name for name in ('.gitattributes', '!first', 'one'))
+    r.write(first, b'first\n')
+    r.write(item, b'one\n')
+    remove = case in ('remove', 'nested')
+    if not remove:
+        r.write(attrs, b'one -text\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    old = r.write(attrs, b'one text eol=lf\n')
+    os.utime(old, (1577880000,) * 2)
+    r.setup('add', attrs)
+    r.write(first, b'pending first\n')
+    r.write(item, b'pending one\n')
+    with ExitStack() as held:
+        for name in (first, item, attrs):
+            held.enter_context((r.root/name).open('rb'))
+        if case == 'absent':
+            old.unlink()
+        else:
+            old.write_bytes(b'one text eol=crlf\n')
+        if case == 'linked':
+            os.link(old, r.root/'alias')
+        yield step(*command.split(), '--', first, attrs, item)
+    assert (r.root/first).read_bytes() == b'first\n'
+    assert (r.root/item).read_bytes() == (b'one\n' if case == 'absent' else b'one\r\n')
+    assert old.exists() != remove
+    if not remove:
+        assert old.read_bytes() == b'one -text\n'
+    if case == 'linked':
+        assert not old.samefile(r.root/'alias') and (r.root/'alias').read_bytes() == b'one text eol=crlf\n'
+    yield step('ls-files', '--stage', '-z')
+
+
 def path_output_shapes(r, command, shape):
     r.write('one', b'one\n')
     r.write('two', b'two\n')
@@ -10537,6 +10572,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{command.split()[0]}.path-attributes-{layer}': partial(path_attribute_change, command=command, layer=layer)
             for command in ('checkout --no-overlay HEAD', 'restore -SW')
             for layer in ('root', 'nested', 'remove', 'driver', 'prior', 'outside', 'aged', 'racy')},
+         **{f'{command.split()[0]}.displaced-attributes-{case}': partial(displaced_attributes, command=command, case=case)
+            for command in ('checkout --no-overlay HEAD', 'restore -s HEAD')
+            for case in ('remove', 'replace', 'nested', 'absent', 'linked')},
          **{f'{command.split()[0]}.output-shape-{shape}': partial(path_output_shapes, command=command, shape=shape)
             for command in ('checkout --no-overlay HEAD', 'restore -SW')
             for shape in ('module', 'file', 'directory', 'link')},

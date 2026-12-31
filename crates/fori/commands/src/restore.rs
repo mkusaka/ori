@@ -723,32 +723,33 @@ fn check_path_rules<H: HashKind>(
     plan: &Plan<'_, H>,
     prepared: &checkout_index::Prepared<H>,
     rules: &PathRules<H>,
-    installed: bool,
+    installed: Option<&Worktree>,
 ) -> Result<()> {
     let recipes = prepared.recipes();
     let fresh = checked_conversion(ctx, recipes.iter().filter_map(|r| r.1.as_deref()), || {
         Error::invalid("filter settings changed during path checkout")
     })?;
     let config = &fresh.policies()?.conversion;
-    let mut cleaner = fori_work::Cleaner::for_path_checkout(
-        &fresh,
-        &base.index,
-        checkout_index::blobs(prepared.store(objects), "expected attribute blob"),
-        &rules.incoming,
-    )?;
-    // A removed or already consulted layer cannot be reconstructed from the new worktree.
+    // Replay only the layers displaced by this plan. Other layers must reflect peer changes.
     let mut edited = std::collections::HashSet::new();
-    if installed {
+    if installed.is_some() {
         for (path, change) in &plan.edits {
             if matches!(change, Change::Replace(_))
                 && let Some(dir) = path.as_bytes().strip_suffix(b".gitattributes")
                 && (dir.is_empty() || dir.ends_with(b"/"))
                 && !rules.incoming.contains_key(dir.strip_suffix(b"/").unwrap_or(dir))
             {
-                edited.insert(dir);
+                edited.insert(dir.strip_suffix(b"/").unwrap_or(dir).to_vec());
             }
         }
     }
+    let mut cleaner = fori_work::Cleaner::for_path_checkout(
+        &fresh,
+        &base.index,
+        checkout_index::blobs(prepared.store(objects), "expected attribute blob"),
+        &rules.incoming,
+        installed.map(|tree| (tree, &edited)),
+    )?;
     let mut endings = rules.endings.iter();
     for ((path, item), recipe) in plan.files.iter().zip(recipes) {
         if item.mode & 0o170000 != 0o100000 {
@@ -756,15 +757,6 @@ fn check_path_rules<H: HashKind>(
         }
         let eol = endings.next().ok_or_else(|| Error::invalid("missing checkout attributes"))?;
         let name = path.as_bytes();
-        if !edited.is_empty()
-            && (edited.contains(b"".as_slice())
-                || name
-                    .iter()
-                    .enumerate()
-                    .any(|(i, &b)| b == b'/' && name.get(..=i).is_some_and(|dir| edited.contains(dir))))
-        {
-            continue;
-        }
         let attrs = cleaner.indexed_attributes(name)?;
         if fori_work::eol_attr(&attrs) != *eol || checkout_index::recipe(&attrs, config)? != *recipe {
             return Err(Error::invalid("attributes changed during path checkout"));
@@ -827,7 +819,7 @@ fn output_check<H: HashKind>(
                 )));
             }
         }
-        Ok(())
+        tree.verify_saved_inputs()
     }
 }
 
@@ -1232,7 +1224,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 .map_err(crate::output_error)?;
         }
         if !inputs.endings.is_empty() {
-            check_path_rules(ctx, &objects, base, &plan, &prepared, &inputs, false)?;
+            check_path_rules(ctx, &objects, base, &plan, &prepared, &inputs, None)?;
         }
         if local {
             save_inputs(ctx, tree, &plan)?;
@@ -1255,7 +1247,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         if status == ExitStatus::Success {
             if !inputs.endings.is_empty() {
                 // Route late failures through the same original-index proof as publication errors.
-                rules_check = check_path_rules(ctx, &objects, base, &plan, &prepared, &inputs, true);
+                rules_check = check_path_rules(ctx, &objects, base, &plan, &prepared, &inputs, Some(tree));
             }
             if guarded {
                 check = Some(output_check(&plan, &retained));

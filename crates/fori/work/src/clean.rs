@@ -14,7 +14,7 @@ use rustix::{
     io::Errno,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Write},
 };
@@ -23,6 +23,7 @@ pub struct Cleaned {
     pub filter_ran: bool,
     pub stat: FileStat,
 }
+type Previous<'a> = (&'a crate::checkout::Worktree, &'a HashSet<Vec<u8>>);
 type Reader<H> = fn(&Id<H>, &mut Vec<u8>) -> Result<()>;
 type ObjectReader<'a, H> = &'a (dyn Fn(&Id<H>, &mut Vec<u8>) -> Result<fori_core::ObjectKind> + Sync);
 struct RuleLookup<'a, H: HashKind> {
@@ -37,6 +38,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     writing: bool,
     index_first: bool,
     incoming: Option<&'a HashMap<Vec<u8>, Id<H>>>,
+    previous: Option<Previous<'a>>,
     rule_lookup: Option<Box<RuleLookup<'a, H>>>,
     missing_layers: usize,
     symlinks: Vec<std::path::PathBuf>,
@@ -64,7 +66,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     }
 
     pub fn with_blobs(repo: &'a Repository, index: &'a Index<H>, blobs: F) -> Result<Self> {
-        Self::open(repo, index, blobs, false, None, None)
+        Self::open(repo, index, blobs, false, None, None, None)
     }
     /// A path checkout unlinks each file before its first conversion query. If that
     /// query loads a layer while replacing its rule file, it sees the incoming blob.
@@ -73,8 +75,9 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         index: &'a Index<H>,
         blobs: F,
         incoming: &'a HashMap<Vec<u8>, Id<H>>,
+        previous: Option<Previous<'a>>,
     ) -> Result<Self> {
-        Self::open(repo, index, blobs, false, None, Some(incoming))
+        Self::open(repo, index, blobs, false, None, Some(incoming), previous)
     }
     /// Worktree-first queries can fall back to sparse trees and unmerged stage two.
     pub fn for_query(
@@ -87,7 +90,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             return Self::with_blobs(repo, index, blobs);
         }
         let lookup = Box::new(RuleLookup { source: crate::snapshot::Source::index(index, true), read });
-        Self::open(repo, index, blobs, false, Some(lookup), None)
+        Self::open(repo, index, blobs, false, Some(lookup), None, None)
     }
     /// Freeze the parent rules for additions under an empty prefix. Unpack-trees
     /// consults the index first, even below a missing worktree directory.
@@ -97,7 +100,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         blobs: F,
         prefix: RepoPath<'_>,
     ) -> Result<Attributes> {
-        let mut this = Self::open(repo, index, blobs, true, None, None)?;
+        let mut this = Self::open(repo, index, blobs, true, None, None, None)?;
         this.indexed_parents(prefix.as_bytes())?;
         Ok(this.attrs)
     }
@@ -108,6 +111,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         index_first: bool,
         rule_lookup: Option<Box<RuleLookup<'a, H>>>,
         incoming: Option<&'a HashMap<Vec<u8>, Id<H>>>,
+        previous: Option<Previous<'a>>,
     ) -> Result<Self> {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
         let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
@@ -120,6 +124,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             writing: false,
             index_first,
             incoming,
+            previous,
             rule_lookup,
             missing_layers: 0,
             symlinks: Vec::new(),
@@ -168,24 +173,32 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         if (self.index_first || self.incoming.is_some_and(|rules| rules.contains_key(base))) && self.load_index(base)? {
             return Ok(());
         }
+        let file = if let Some((tree, edited)) = self.previous
+            && edited.contains(base)
+        {
+            tree.saved_attributes(base)?
+        } else {
+            match fs::openat(fd, ".gitattributes", flags() | OFlags::NONBLOCK, Mode::empty()) {
+                Ok(file) => Some(File::from(file)),
+                Err(err @ (Errno::NOENT | Errno::LOOP)) => {
+                    if err == Errno::LOOP {
+                        self.symlinks.push(path(base).join(".gitattributes"));
+                    }
+                    None
+                }
+                Err(e) => return Err(Error::io("open", ".gitattributes", e.into())),
+            }
+        };
         let mut data = Vec::new();
-        match fs::openat(fd, ".gitattributes", flags() | OFlags::NONBLOCK, Mode::empty()) {
-            Ok(file) => {
-                const LIMIT: u64 = 100 * 1024 * 1024;
-                let file = File::from(file);
-                let size = file.metadata().map_err(|e| Error::io("stat", ".gitattributes", e))?.len();
-                if size < LIMIT {
-                    data.reserve(size.min(8192) as usize);
-                    file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read", ".gitattributes", e))?;
-                }
+        if let Some(file) = file {
+            const LIMIT: u64 = 100 * 1024 * 1024;
+            let size = file.metadata().map_err(|e| Error::io("stat", ".gitattributes", e))?.len();
+            if size < LIMIT {
+                data.reserve(size.min(8192) as usize);
+                file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read", ".gitattributes", e))?;
             }
-            Err(err @ (Errno::NOENT | Errno::LOOP)) => {
-                if err == Errno::LOOP {
-                    self.symlinks.push(path(base).join(".gitattributes"));
-                }
-                self.read_index_rules(base, &mut data)?;
-            }
-            Err(e) => return Err(Error::io("open", ".gitattributes", e.into())),
+        } else {
+            self.read_index_rules(base, &mut data)?;
         }
         self.attrs.push(base, &data);
         if self.writing {
