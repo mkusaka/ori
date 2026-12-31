@@ -4,7 +4,7 @@
 
 For the latest full main proofs, [check every share](ci/README.md#check-a-full-main-proofs-run) and the aggregate at the same commit. A partial count with no unexpected results does not cover queued proofs or their negative controls.
 
-Compare Asked by tools and Go `fetch-ssh-little` with the [warm ARM results](STATUS.md#finished-ci-evidence) on each CPU model separately. Require all ten sample inventories and client handoffs per platform before interpreting the next hour run. Keep the supplemental groups separate.
+Use the [local DESIGN batch](bench/README.md#complete-revision) to measure all six Asked by tools operations on the small, Go and Linux fixtures. The hour schedule's `rev-list --count` diagnostic cannot score this group. Compare Go `fetch-ssh-little` with the [warm ARM results](STATUS.md#finished-ci-evidence) on each CPU model separately. Require all ten sample inventories and client handoffs per platform before interpreting the next hour run. Keep the supplemental groups separate.
 
 Recheck `ordinary.advice-color-default-config` in both SHA-256 reftable comparisons. Require both steps, matching cached change and modification times after `mv`, and clean final checks. The `rename-ctime` and `rename-mtime` controls must detect a one-nanosecond error even within a single second.
 

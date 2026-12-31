@@ -1,6 +1,7 @@
 """Verify an assigned branch or main job and optionally its independent Git control."""
 import argparse
 from datetime import datetime
+import json
 from pathlib import Path
 import re
 from zipfile import BadZipFile
@@ -103,8 +104,20 @@ def helper_times(job):
     return durations
 
 
-def check_parts(directory, jobs, manifest, name, owner, kind, rows, *, successful):
-    offset = 0
+def split_assignment(platform, kind, jobs, manifest):
+    name, owner, phases = assignment(platform, kind)
+    if jobs and jobs[0]['workflow_name'] == 'fori':
+        owner = owner.removeprefix('ci / ')
+    split = kind and platform in ('self', 'ubuntu-24.04-arm') and (
+        any(j['name'].startswith(owner + ' part ') for j in jobs)
+        or any(a['name'].startswith(name + '-part-') for a in manifest))
+    if split:
+        client = 'Git' if platform == 'self' else 'native'
+        phases = ['Download comparison part 1', 'Download comparison part 2', f'Join {client} comparison parts']
+    return name, owner, phases, split
+
+
+def comparison_part(directory, jobs, manifest, name, owner, kind, part):
     # Only the extra ARM sample on an x64-primary run builds clients in the job.
     x64 = owner.replace('ubuntu-24.04-arm', 'ubuntu-24.04')
     control = name.startswith('upstream-self-')
@@ -117,17 +130,57 @@ def check_parts(directory, jobs, manifest, name, owner, kind, rows, *, successfu
             phases.append('Run bash crates/fori/ci/compat_clients.sh restore')
         phases.extend(['Refuse compatibility-format writers before touching state or stdin',
                        f"Run bash crates/fori/ci/compare.sh run '{kind}'"])
+    shard = f'{name}-part-{part}'
+    job, artifact = evidence(jobs, manifest, shard, f'{owner} part {part}', phases)
+    if sample and any(s['name'] == 'Run bash crates/fori/ci/compat_clients.sh restore' for s in job['steps']):
+        raise ValueError(f'{shard}: unexpected restoration for ARM sample')
+    with zip_evidence(shard, {shard: directory / (shard + '.zip')}, artifact) as (_, stream):
+        batch = results.load_zip(stream)
+    if (not isinstance(batch, list) or not batch or any(
+            not isinstance(row, dict) or type(row.get('part')) is not int or row['part'] != part for row in batch)):
+        raise ValueError(f'{shard}: invalid part inventory')
+    return job, artifact, batch
+
+
+def failed_rows(rows):
+    for row in rows:
+        if row['result'] in ('failed', 'different'):
+            detail = str(row.get('detail', ''))[:512]
+            print(f"{row['scenario']} step {row['steps']} {row['result']}: {detail!a}")
+
+
+def diagnose_parts(directory, jobs, manifest, name, owner, kind):
+    # Never synthesize a join. A late sibling or failed download can hide an earlier regression.
     for part in (1, 2):
         shard = f'{name}-part-{part}'
-        job, artifact = evidence(jobs, manifest, shard, f'{owner} part {part}', phases)
-        if sample and any(s['name'] == 'Run bash crates/fori/ci/compat_clients.sh restore' for s in job['steps']):
-            raise ValueError(f'{shard}: unexpected restoration for ARM sample')
+        try:
+            job, artifact, batch = comparison_part(directory, jobs, manifest, name, owner, kind, part)
+            print(f"{shard} partial job={job['id']} artifact={artifact['id']} conclusion={job['conclusion']}")
+            if results.review(batch, kind, self_test=name.startswith('upstream-self-'), part=part):
+                failed_rows(batch)
+            results.timings(batch)
+        except REVIEW_ERRORS as exc:
+            matches = [j for j in jobs if j['name'] == f'{owner} part {part}']
+            job = matches[0] if len(matches) == 1 else {}
+            state = job.get('conclusion') or job.get('status', 'absent or ambiguous')
+            print(f"{shard} unavailable job={job.get('id', '-')} status={state}: {exc}")
+
+
+def check_parts(directory, jobs, manifest, name, owner, kind, rows, *, successful):
+    for items, prefix in ((jobs, owner + ' part '), (manifest, name + '-part-')):
+        if any(item['name'].startswith(prefix) and item['name'] not in (prefix + '1', prefix + '2')
+               for item in items):
+            raise ValueError(f'{name}: unexpected comparison part')
+    offset = 0
+    for part in (1, 2):
+        shard = f'{name}-part-{part}'
+        job, _, batch = comparison_part(directory, jobs, manifest, name, owner, kind, part)
         if successful and job['conclusion'] != 'success':
             raise ValueError(f'{shard}: failed part despite successful join')
-        with zip_evidence(shard, {shard: directory / (shard + '.zip')}, artifact) as (_, stream):
-            batch = results.load_zip(stream)
-        if (not isinstance(batch, list) or not batch or any(row.get('part') != part for row in batch)
-                or rows[offset:offset + len(batch)] != batch):
+        # Python equality conflates false, 0 and 0.0, even inside exit and timing receipts.
+        if offset + len(batch) > len(rows) or any(
+                json.dumps(rows[i], sort_keys=True) != json.dumps(row, sort_keys=True)
+                for i, row in enumerate(batch, offset)):
             raise ValueError(f'{shard}: joined report differs from part')
         offset += len(batch)
     if offset != len(rows):
@@ -478,6 +531,10 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
                                              require_helper_times=require_helper_times, require_readers=require_readers,
                                              require_replacement=require_replacement)
             except REVIEW_ERRORS as exc:
+                if panel:
+                    name, owner, _, split = split_assignment(target, panel, jobs, manifest)
+                    if split:
+                        diagnose_parts(directory, jobs, manifest, name, owner, panel)
                 if kind != 'all':
                     raise
                 errors.append(f'{target} {panel}: {exc}')
@@ -497,13 +554,7 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                require_child_push=False, require_flush_exits=False, require_group_push=False, require_lease_exits=False,
                require_includes=False, require_publication=None, require_atomic=False, require_destinations=False,
                require_helper_times=False, require_readers=False, require_replacement=False):
-    name, owner, phases = assignment(platform, kind)
-    if jobs and jobs[0]['workflow_name'] == 'fori':
-        owner = owner.removeprefix('ci / ')
-    split = platform in ('self', 'ubuntu-24.04-arm') and kind and any(j['name'].startswith(owner + ' part ') for j in jobs)
-    if split:
-        client = 'Git' if platform == 'self' else 'native'
-        phases = ['Download comparison part 1', 'Download comparison part 2', f'Join {client} comparison parts']
+    name, owner, phases, split = split_assignment(platform, kind, jobs, manifest)
     if require_helper_times:
         phases[1:1] = HELPER_STEPS
     job, artifact = evidence(jobs, manifest, name, owner, phases)
@@ -515,11 +566,10 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
             rows = results.load_zip(stream)
             if split:
                 check_parts(directory, jobs, manifest, name, owner, kind, rows, successful=job['conclusion'] == 'success')
+            elif any('part' in row for row in rows):
+                raise ValueError(f'{name}: partitioned rows without assigned parts')
             if results.review(rows, kind, self_test=platform == 'self'):
-                for row in rows:
-                    if row['result'] in ('failed', 'different'):
-                        detail = str(row.get('detail', ''))[:512]
-                        print(f"{row['scenario']} step {row['steps']} {row['result']}: {detail!a}")
+                failed_rows(rows)
                 raise ValueError(f'{name}: failed or different scenarios')
             results.timings(rows)
             hg_dates(rows, require_hg, self_test=platform == 'self')

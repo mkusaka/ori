@@ -279,6 +279,31 @@ A native result cannot fill a gap in the Git control. A missing part, a
 repeated scenario, an unsupported command or a replay refusal invalidates
 the control. Never combine worker clocks or reports from different runs.
 
+### Diagnose incomplete comparison joins
+
+Run `check_results.py` on the tested checkout with the original job and
+artifact listings. Keep the source archives even when the joined report
+is missing. For example, to inspect all four Linux ARM formats and the
+corresponding Git controls:
+
+```sh
+python3 -B crates/fori/tests/compat/check_results.py "$run" ubuntu-24.04-arm all \
+  --head "$head" --against-self
+```
+
+After a split panel fails review, the reader reports each part separately.
+`partial` identifies the original job and artifact. Its scenario count,
+failed steps and worker timings come from that part alone. `unavailable`
+reports an absent, cancelled or unverified assignment. A failed comparison
+can supply diagnostics only if setup succeeded and the report was published.
+Check the first failure before requesting another run; for example, an
+absent join can conceal a different result in the other completed part.
+
+Two readable parts do not substitute for a successful join. The command
+still exits nonzero and does not compare partial panels against each other.
+The joined rows must preserve the source values and their JSON types,
+including nested exit codes. Extra part jobs or artifacts are not ignored.
+
 ### Diagnose long comparison steps
 
 `compare.sh run` records the worker pool in the existing `run.json` for

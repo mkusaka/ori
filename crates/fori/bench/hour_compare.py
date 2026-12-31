@@ -467,10 +467,13 @@ def count_report(label, name, jobs):
 def hour_groups(old, current):
     # Keep each draw aligned across operations from the same sample jobs.
     groups = {op: group for group, op, *_ in bench.OPS}
+    eligible = join.design_operations()
     members = {}
     for shard in shards.hour():
         for op in shard['ops'].split():
-            members.setdefault(groups[op], []).append(f"{shard['size']}/{op}/plain")
+            group = groups[op]
+            if op in eligible.get(group, ()):
+                members.setdefault(group, []).append(f"{shard['size']}/{op}/plain")
     for group, names in members.items():
         # A CPU may appear in only one fixture. Never label half a group as complete.
         if not all(name in old and name in current for name in names):
@@ -498,19 +501,22 @@ def compare(before, after):
     print('|Operation|Old ×|New ×|New 95%|Change ×|Change 95%|Git ms old → new|fori ms old → new|New below|Old 95%|')
     print('|---|---:|---:|---|---:|---|---:|---:|---|---|')
     ordered = sorted(current, key=lambda n: current[n][0])
+    labels = {n: n + ' (diagnostic)' if '/rev-list-count/' in n else n for n in ordered}
     for name in ordered:
         a, left, first = old[name]
         b, right, last = current[name]
         interval, _ = join.verdict([y / x for x, y in zip(left, right)])
         times = '|'.join(f'{x:.3f} → {y:.3f}' for x, y in zip(first[:2], last[:2]))
         below = '0.95 and 1.2' if b < .95 else '1.2' if b < 1.2 else '—'
-        print(f'|{name}|{a:.4f}|{b:.4f}|{join.verdict(right)[0]}|{b/a:.4f}|{interval}|{times}|{below}|{join.verdict(left)[0]}|')
+        if '/rev-list-count/' in name:
+            below = '—'
+        print(f'|{labels[name]}|{a:.4f}|{b:.4f}|{join.verdict(right)[0]}|{b/a:.4f}|{interval}|{times}|{below}|{join.verdict(left)[0]}|')
 
     print('\n|Operation|Git CPU ms old → new|fori CPU ms old → new|Git peak MiB old → new|fori peak MiB old → new|')
     print('|---|---:|---:|---:|---:|')
     for name in ordered:
         fields = '|'.join(f'{x:.3f} → {y:.3f}' for x, y in zip(old[name][2][2:], current[name][2][2:]))
-        print(f'|{name}|{fields}|')
+        print(f'|{labels[name]}|{fields}|')
     print()
     hour_groups(old, current)
     status_report(before, after)

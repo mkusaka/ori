@@ -66,7 +66,7 @@ Dispatch `fori-bench.yml` with `operations: hour`, or use a branch such as
 - Go: `status-clean`, `commit-a`, `switch-far`, `fetch-ssh-little`, `clone-ssh`
   cover the worktree, recording, sibling writes, loose receive and a full checkout.
 
-The ten rows do not measure the Worktrees or Upkeep groups. For a separate
+The ten rows do not measure Asked by tools, Worktrees or Upkeep. For a separate
 warm hour supplement, use `fori-ci/bench-groups-hour-1` at the same commit.
 From `bench/`, preview the plan with:
 
@@ -202,8 +202,11 @@ fixtures never borrow rows from a different machine. The operation table
 shows both runs' intervals and the interval for the change. Network includes
 both SSH little fetch and SSH clone. A strong clone result can lift the
 mean while fetch still misses the floor; the report names every operation
-below 0.95. Asked by tools includes only the short count on this schedule.
-These are diagnostics, not the full group gates.
+below 0.95. The short revision count is a diagnostic, not one of the six
+Asked by tools operations. Neither hour schedule gives that group a score.
+The summary keeps diagnostic rows but excludes them from group means, even
+when they ran alongside DESIGN operations. A group with no valid DESIGN
+operation has no score. A measured subset is not a full group verdict.
 
 #### Short revision counts
 
@@ -296,6 +299,13 @@ red and mark the summary as diagnostic. The APFS-only plan does not require
 a Linux table. A successful join is not a performance acceptance result.
 
 ### Complete revision
+
+For Asked by tools, `fori-ci/bench-design-local-sha1-files-1` already
+schedules `head` (`rev-parse HEAD`), `branch`, `for-each-ref`, `ls-files`,
+`batch` (`cat-file --batch`) and `merge-base` on small, Go and Linux.
+Check all 18 operation and fixture combinations per system, separately
+for each storage format, cache condition and runner model. `local` means
+non-network operations on hosted runners, not a workstation benchmark.
 
 Point all twelve `fori-ci/bench-design-{local,net,upkeep}-{sha1,sha256}-{files,reftable}-1`
 branches at **one** commit. Each combination runs both systems, five jobs per

@@ -1013,7 +1013,10 @@ class Measurement(unittest.TestCase):
             hc.hour_groups(old, new)
         self.assertIn('Network (2 rows): 1.0000 [1.000–1.000] → 1.4000 [1.414–1.414]', out.getvalue())
         self.assertIn('change 1.4000 [1.414–1.414]; new below 0.95: ' + fetch, out.getvalue())
-        self.assertIn('Asked by tools (1 row): 1.0000 [1.000–1.000] → 1.1000 [1.000–1.200]', out.getvalue())
+        self.assertNotIn('Asked by tools', out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.hour_groups({count: old[count]}, {count: new[count]})
+        self.assertEqual(out.getvalue(), '')
         with contextlib.redirect_stdout(io.StringIO()) as out:
             hc.hour_groups(old, {fetch: new[fetch], 'linux/log/plain': new[count]})
         self.assertEqual(out.getvalue(), '')
@@ -1034,6 +1037,14 @@ class Measurement(unittest.TestCase):
         self.assertIn('|0.95 and 1.2|1.000–1.000|', out.getvalue())
         self.assertIn('|1.000 → 1.000|1.000 → 2.000|0.95 and 1.2|', out.getvalue())
         self.assertIn('|example|1.000 → 1.000|1.000 → 2.000|1.000 → 1.000|2.000 → 2.000|', out.getvalue())
+
+        count = 'linux/rev-list-count/plain'
+        panels = [[{count: r['example']} for r in jobs(ns)] for ns in (1_000_000, 2_000_000)]
+        with patch.object(hour_compare, 'count_report'), contextlib.redirect_stdout(io.StringIO()) as out:
+            hour_compare.compare(*panels)
+        self.assertEqual(out.getvalue().count(f'|{count} (diagnostic)|'), 2)
+        self.assertIn('|1.0000|0.5000|0.500–0.500|0.5000|0.500–0.500|', out.getvalue())
+        self.assertNotIn('Asked by tools', out.getvalue())
 
     def test_floor_order(self):
         import floor
@@ -1588,6 +1599,18 @@ class Measurement(unittest.TestCase):
         for size, ops in [('go', 'head status-untracked staged add-all stash worktree-list fetch-ssh-much'),
                           ('linux', 'head branch tag show-ref config-get for-each-ref log-20'), ('small', 'upkeep')]:
             self.assertTrue(all((size, op) in labels for op in ops.split()))
+
+    def test_design_local_covers_the_six_tool_commands_on_each_fixture(self):
+        import join
+
+        tools = {'head', 'branch', 'for-each-ref', 'ls-files', 'batch', 'merge-base'}
+        self.assertEqual(join.design_operations()['Asked by tools'], tools)
+        for shard in shards.hour() + shards.hour_groups():
+            self.assertTrue(tools.isdisjoint(shard['ops'].split()))
+        rows = shards.design('local', 'sha1', 'files')
+        for size in ('small', 'go', 'linux'):
+            self.assertCountEqual([op for row in rows if row['size'] == size
+                                   for op in row['ops'].split() if op in tools], tools)
 
     def test_design_batches(self):
         import join
@@ -3495,6 +3518,33 @@ class Measurement(unittest.TestCase):
                 "x &#124; y",
             ]:
                 self.assertIn(part, table)
+
+    def test_diagnostics_never_supply_a_design_group_score(self):
+        import join
+
+        def report(*ops):
+            rows = {}
+            for group, op, ratio in ops:
+                name = f'linux/{op}/plain'
+                side = dict(wall_ns=100, cpu_s=.001, rss_bytes=1024)
+                rows[name] = dict(name=name, state='ok' if ratio else 'invalid', group=group,
+                                  reference='plain', cold=False,
+                                  pairs=[dict(a=side | dict(wall_ns=100 * ratio), b=side)])
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                join.report([rows])
+            return output.getvalue()
+
+        tools = 'Asked by tools'
+        count = (tools, 'rev-list-count', 8)
+        for operations in ([count], [count, (tools, 'branch', 0)], [(tools, 'head', 0)]):
+            text = report(*operations)
+            self.assertIn('|**Asked by tools / plain**|—|', text)
+            self.assertIn('no valid DESIGN operations; no group score', text)
+        text = report(count, (tools, 'head', 2), (tools, 'merge-base', 8))
+        self.assertIn('|**Asked by tools / plain**|4.000|4.000–4.000|', text)
+        self.assertIn('|linux/rev-list-count/plain (diagnostic)|8.000|', text)
+        self.assertIn('|**Upkeep / plain**|—|', report(('Upkeep', 'pack', 2)))
+        self.assertIn('|**Network / plain**|—|', report(('Network', 'push-ssh-uptodate', 2)))
 
     def test_independent_shards(self):
         def sample(name, speedup):

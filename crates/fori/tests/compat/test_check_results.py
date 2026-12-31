@@ -90,30 +90,114 @@ class SavedCheck(unittest.TestCase):
         for key, rows in [('jobs', jobs), ('artifacts', artifacts)]:
             (self.directory / (key + '.json')).write_text(json.dumps({'total_count': len(rows), key: rows}))
 
-    def test_arm_join_requires_both_assigned_archives_and_independent_clocks(self):
-        names = [HG, 'patches.algorithms', 'names.config-edits']
-        checks.results.cases.update(dict.fromkeys(names))
-        rows = [self.row | dict(scenario=name, part=run.comparison_part(KIND, name),
-                                steps=4000 if name == 'names.config-edits' else 6,
-                                timing=dict(workers=1, start_ns=i, elapsed_ns=1))
-                for i, name in enumerate(names)]
-        rows.sort(key=lambda row: row['part'])
+    def split_snapshot(self, platform, *, main=False, change=None):
+        name, owner, phases = checks.assignment(platform, KIND)
+        if main:
+            owner = owner.removeprefix('ci / ')
+        client = 'Git' if platform == 'self' else 'native'
+        if platform == ARM:
+            phases.insert(1, 'Refuse compatibility-format writers before touching state or stdin')
         jobs, artifacts = [], []
+        checks.results.cases.update(dict.fromkeys(['patches.algorithms', 'names.config-edits']))
+        rows = [self.row | dict(scenario=n, part=run.comparison_part(KIND, n),
+                                steps=(8 if platform == 'self' else 4000) if n == 'names.config-edits' else 6,
+                                timing=dict(workers=1, start_ns=i, elapsed_ns=1))
+                for i, n in enumerate(checks.results.cases)]
+        rows.sort(key=lambda row: row['part'])
         for part in (1, 2, 0):
-            steps = (['Run ./crates/fori/ci', self.steps[0],
-                      'Refuse compatibility-format writers before touching state or stdin', self.steps[1]] if part
-                     else ['Download comparison part 1', 'Download comparison part 2', 'Join native comparison parts'])
-            jobs.append(self.job | dict(id=12+part, name=self.job['name'] + (f' part {part}' if part else ''),
-                                        steps=[dict(name=s, conclusion='success') for s in (*steps, UPLOAD)]))
-            name = self.artifact['name'] + (f'-part-{part}' if part else '')
-            path = self.directory / (name + '.zip')
+            steps = (['Run ./crates/fori/ci', *phases] if part else
+                     ['Download comparison part 1', 'Download comparison part 2', f'Join {client} comparison parts'])
+            job = self.job | dict(id=12+part, name=owner + (f' part {part}' if part else ''),
+                                  steps=[dict(name=s, conclusion='success') for s in (*steps, UPLOAD)])
+            if main:
+                job.update(workflow_name='fori', head_branch='main')
+            label = name + (f'-part-{part}' if part else '')
+            batch = deepcopy([row for row in rows if not part or row['part'] == part])
+            if change:
+                change(part, job, batch)
+            jobs.append(job)
+            path = self.directory / (label + '.zip')
             with ZipFile(path, 'w') as archive:
-                batch = [row for row in rows if not part or row['part'] == part]
                 archive.writestr('run.json', json.dumps(batch))
-            artifacts.append(self.artifact | dict(id=34+part, name=name, size_in_bytes=path.stat().st_size,
+            source = self.artifact['workflow_run'] | dict(head_branch=job['head_branch'])
+            artifacts.append(self.artifact | dict(id=34+part, name=label, workflow_run=source,
+                                                  size_in_bytes=path.stat().st_size,
                                                   digest='sha256:' + sha256(path.read_bytes()).hexdigest()))
+        return jobs, artifacts, rows
+
+    def save_split(self, jobs, artifacts):
         for key, items in [('jobs', jobs), ('artifacts', artifacts)]:
-            (self.directory / (key + '.json')).write_text(json.dumps({'total_count': 3, key: items}))
+            (self.directory / (key + '.json')).write_text(json.dumps({'total_count': len(items), key: items}))
+
+    def test_missing_join_keeps_independent_diagnostics_without_partial_success(self):
+        for platform, main in (('self', False), (ARM, False), (ARM, True)):
+            with self.subTest(platform=platform, main=main), redirect_stdout(StringIO()) as out:
+                jobs, artifacts, _ = self.split_snapshot(platform, main=main)
+                self.save_split(jobs[:2], artifacts[:2])
+                with self.assertRaisesRegex(ValueError, 'expected one job'):
+                    checks.audit(self.directory, HEAD, platform, KIND, main=main)
+                self.assertEqual(out.getvalue().count('(partial)'), 2)
+                self.assertEqual(out.getvalue().count('Worker pool:'), 2)
+                self.assertNotIn('checked against Git control', out.getvalue())
+
+    def test_cancelled_part_does_not_hide_failed_sibling(self):
+        def change(part, job, batch):
+            if part == 1:
+                job.update(conclusion='cancelled', steps=[])
+            if part == 2:
+                job['conclusion'] = job['steps'][-2]['conclusion'] = 'failure'
+                batch[-1].update(result='different', detail='changed\nstate')
+
+        jobs, artifacts, _ = self.split_snapshot('self', change=change)
+        self.save_split(jobs[:2], artifacts[1:2])
+        with self.assertRaisesRegex(ValueError, 'expected one job'):
+            checks.audit(self.directory, HEAD, 'self', KIND)
+        text = self.output.getvalue()
+        self.assertIn('unavailable job=13 status=cancelled', text)
+        self.assertIn('partial job=14 artifact=36 conclusion=failure', text)
+        self.assertIn(r"different: 'changed\nstate'", text)
+        self.assertEqual(text.count('Worker pool:'), 1)
+
+    def test_bad_digest_never_supplies_diagnostics(self):
+        jobs, artifacts, _ = self.split_snapshot(ARM)
+        artifacts[0]['digest'] = 'sha256:' + '0' * 64
+        self.save_split(jobs, artifacts)
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            self.audit()
+        text = self.output.getvalue()
+        self.assertNotIn('partial job=13', text)
+        self.assertIn('partial job=14', text)
+
+    def test_unassigned_or_extra_parts_cannot_pass_as_an_ordinary_comparison(self):
+        self.row['part'] = run.comparison_part(KIND, HG)
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'without assigned parts'):
+            self.audit()
+        jobs, artifacts, _ = self.split_snapshot(ARM)
+        for items in (jobs, artifacts):
+            items.append(items[0] | dict(id=100, name=items[0]['name'][:-1] + '3'))
+            self.save_split(jobs, artifacts)
+            with self.assertRaisesRegex(ValueError, 'unexpected comparison part'):
+                self.audit()
+            items.pop()
+
+    def test_join_cannot_change_types_inside_source_receipts(self):
+        for field, value in [('part', True), ('part', 1.0), ('exit', False), ('exit', 0.0)]:
+            def change(part, job, batch):
+                if part == 1:
+                    if field == 'exit':
+                        batch[0]['fsck']['candidate']['exit'] = value
+                    else:
+                        batch[0]['part'] = value
+
+            jobs, artifacts, _ = self.split_snapshot('self', change=change)
+            self.save_split(jobs, artifacts)
+            with self.assertRaisesRegex(ValueError, 'invalid part inventory|joined report differs'):
+                checks.audit(self.directory, HEAD, 'self', KIND)
+
+    def test_arm_join_requires_both_assigned_archives_and_independent_clocks(self):
+        jobs, artifacts, rows = self.split_snapshot(ARM)
+        self.save_split(jobs, artifacts)
         self.audit()
         self.assertEqual(self.output.getvalue().count('Worker pool:'), 2)
         for part in (1, 2):
@@ -138,29 +222,10 @@ class SavedCheck(unittest.TestCase):
                                KIND, rows, successful=True)
 
     def test_git_parts_bind_original_self_jobs_and_keep_one_configuration_seed(self):
-        names = [HG, 'patches.algorithms', 'names.config-edits']
-        checks.results.cases.update(dict.fromkeys(names))
-        name, owner, commands = checks.assignment('self', KIND)
-        rows = [self.row | dict(scenario=n, part=run.comparison_part(KIND, n),
-                                steps=8 if n == 'names.config-edits' else 6,
-                                timing=dict(workers=1, start_ns=i, elapsed_ns=1)) for i, n in enumerate(names)]
-        rows.sort(key=lambda row: row['part'])
-        jobs, artifacts = [], []
-        for part in (1, 2, 0):
-            steps = (['Run ./crates/fori/ci', *commands] if part else
-                     ['Download comparison part 1', 'Download comparison part 2', 'Join Git comparison parts'])
-            jobs.append(self.job | dict(id=12+part, name=owner + (f' part {part}' if part else ''),
-                                        steps=[dict(name=s, conclusion='success') for s in (*steps, UPLOAD)]))
-            label = name + (f'-part-{part}' if part else '')
-            path = self.directory / (label + '.zip')
-            with ZipFile(path, 'w') as archive:
-                archive.writestr('run.json', json.dumps([row for row in rows if not part or row['part'] == part]))
-            artifacts.append(self.artifact | dict(id=34+part, name=label, size_in_bytes=path.stat().st_size,
-                                                  digest='sha256:' + sha256(path.read_bytes()).hexdigest()))
+        jobs, artifacts, rows = self.split_snapshot('self')
 
         def audit():
-            for key, items in [('jobs', jobs), ('artifacts', artifacts)]:
-                (self.directory / (key + '.json')).write_text(json.dumps({'total_count': len(items), key: items}))
+            self.save_split(jobs, artifacts)
             checks.audit(self.directory, HEAD, 'self', KIND)
 
         audit()

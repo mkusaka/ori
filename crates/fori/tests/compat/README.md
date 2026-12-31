@@ -50,6 +50,8 @@ For the direct `fori` workflow on `main`, add `--main`. This requires the direct
 
 For a Linux overlap job after the helper split, add `--require-helper-times`. The two durations come from consecutive groups of helper checks in the same successful job. Both intervals must be positive, ordered, non-overlapping and inside the job. The reader reports each against its own 600-second limit only after checking the archive. Do not infer a budget from a missing step, an earlier combined job, or the no-op steps on macOS.
 
+For an [incomplete join](../../ci/README.md#diagnose-incomplete-comparison-joins), keep both original part ZIPs. `check_results.py` reports each available part and any failed scenarios independently. Even two clean partial reports cannot establish a successful comparison.
+
 For [split Git controls](../../ci/README.md#join-git-self-comparisons), save the two `upstream-self-KIND-part-N.zip` archives alongside `upstream-self-KIND.zip`. Each part needs its own completed Git-only job and upload. The joined rows must match both parts in order. `--against-self` checks the Git and native joins separately, not just the matching totals.
 
 For [split Linux ARM comparisons](../../ci/README.md#join-native-linux-arm-comparisons), also save both `compat-ubuntu-24.04-arm-KIND-part-1.zip` and `compat-ubuntu-24.04-arm-KIND-part-2.zip`. The reader checks both assignments and requires the complete report to match the two archives in order. Both primary ARM jobs must restore the clients before checking the writers. Only the separate SHA-256 reftable sample alongside the corresponding x64 job builds clients locally. Neither part is a complete comparison. Use `--part 1` or `--part 2` with `run.py` or `results.py` only for a single unfiltered timed part.

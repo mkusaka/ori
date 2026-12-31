@@ -161,6 +161,10 @@ def required():
     return expected
 
 
+def design_operations():
+    return {group: {name.split('/')[1] for name in names} for group, names in required().items()}
+
+
 def cache_verified(row):
     if row.get('reference', '').split('-')[-1] != 'untrackedCache':
         return True
@@ -598,7 +602,9 @@ def report(jobs):
     print(
         "|group or operation|×|95% low–high|Git ms|fori ms|Git CPU ms|fori CPU ms|Git peak MiB|fori peak MiB|result|\n|---|---:|---|---:|---:|---:|---:|---:|---:|---|"
     )
+    eligible = design_operations()
     groups = defaultdict(list)
+    diagnostics = []
     missing = defaultdict(int)
     failed = []
     for name in sorted(set().union(*jobs)):
@@ -615,20 +621,26 @@ def report(jobs):
         }
         if not all(cache_verified(r) for r in rows):
             errors.add('unverified untracked-cache reuse')
+        scored = groups[group]
+        diagnostic = name.partition('/')[2].partition('/')[0] not in eligible.get(row['group'], ())
+        if diagnostic:
+            name += ' (diagnostic)'
         if len(rows) != n:
             name += f" ({len(rows)} {'job' if len(rows)==1 else 'jobs'})"
         if errors:
-            missing[group] += 1
+            if not diagnostic:
+                missing[group] += 1
             failed.append((name, cell("; ".join(sorted(errors)))))
             continue
         point, boot = estimate(rows, panel, panels, rng)
-        groups[group].append((name, point, boot, list(metrics(rows))))
+        target = diagnostics if diagnostic else scored
+        target.append((name, point, boot, list(metrics(rows))))
         if all('server_ns' in p[s] for r in rows for p in r['pairs'] for s in 'ab'):
             values = [stats.median(p[s]['server_ns'] for r in rows for p in r['pairs']) / 1e6 for s in 'ab']
             print(f'|{name} server (included)|—|—|{values[0]:.3f}|{values[1]:.3f}|—|—|—|—|service wall ms|')
     for group in sorted(groups.keys() | missing.keys()):
         if not groups[group]:
-            print(f"|**{group}**|—|—|—|—|—|—|—|—|no valid results|")
+            print(f"|**{group}**|—|—|—|—|—|—|—|—|no valid DESIGN operations; no group score|")
             continue
         _, points, boots, values = zip(*groups[group])
         note = f"(partial: {missing[group]} excluded)" if missing[group] else ""
@@ -640,7 +652,7 @@ def report(jobs):
             note,
         )
     print("|**Slowest ten by ratio**||||||||||")
-    operations = sorted((x for g in groups.values() for x in g), key=lambda x: x[1])
+    operations = sorted(diagnostics + [x for g in groups.values() for x in g], key=lambda x: x[1])
     for op in operations[:10]:
         show(*op)
     for name, reason in failed:
