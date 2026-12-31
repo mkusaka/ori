@@ -104,13 +104,6 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
     if !options.args.is_empty() || options.delete {
         return super::super::usage_error(false);
     }
-    if options.batch {
-        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
-        if hooks.find("reference-transaction").is_some() || hooks.configured("reference-transaction")?.next().is_some()
-        {
-            return Err(Error::unsupported("batch reference hooks"));
-        }
-    }
     let store = refs::store::<H>(ctx)?;
     let logs = if options.create_log { fori_refs::LogPolicy::Always } else { refs::log_policy(ctx)? };
     let committer = ctx.repo.config.reflog_ident()?;
@@ -179,7 +172,11 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                 }
                 let held = proposal.prepare(store).map_err(|error| {
                     // An explicit commit includes preparation; implicit EOF has no command prefix.
-                    if !eof && matches!(error.reason(), fori_core::Reason::Invalid(_)) {
+                    // Hook vetoes terminate the transaction directly, outside command diagnostics.
+                    if !eof
+                        && matches!(error.reason(), fori_core::Reason::Invalid(msg)
+                        if !msg.ends_with("phase, update aborted by the reference-transaction hook"))
+                    {
                         Error::invalid(format!("{}: {error}", String::from_utf8_lossy(command)))
                     } else {
                         error
@@ -187,14 +184,23 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                 })?;
                 if command == b"prepare" {
                     reply(&mut output, "prepare")?;
-                    let Some((close, _)) = record(&mut input, options.nul, &mut line)? else {
-                        held.abort();
-                        break;
+                    command = match record(&mut input, options.nul, &mut line) {
+                        Ok(Some((close @ (b"commit" | b"abort"), _))) => close,
+                        Ok(None) => {
+                            held.abort();
+                            break;
+                        }
+                        Ok(Some(_)) => {
+                            held.discard_input();
+                            return Err(Error::invalid("prepared transactions can only be closed"));
+                        }
+                        Err(error) => {
+                            if matches!(error.reason(), fori_core::Reason::Invalid(_)) {
+                                held.discard_input();
+                            }
+                            return Err(error);
+                        }
                     };
-                    if !matches!(close, b"commit" | b"abort") {
-                        return Err(Error::invalid("prepared transactions can only be closed"));
-                    }
-                    command = close;
                 }
                 if command == b"abort" {
                     held.abort();

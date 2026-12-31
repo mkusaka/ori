@@ -332,6 +332,9 @@ impl Drop for TablePrepared<'_> {
     }
 }
 impl TablePrepared<'_> {
+    pub(crate) fn discard_input(mut self) {
+        self.hook = None;
+    }
     pub fn abort(self) {
         drop(self);
     }
@@ -502,8 +505,7 @@ impl<H: HashKind> View<'_, H> {
         mut rejected: Option<&mut Vec<crate::Rejection>>,
     ) -> Result<(Delta<H>, Vec<u8>)> {
         let mut delta = Delta::default();
-        let mut lines = Vec::new();
-        let mut redirected = Vec::new();
+        let mut rows = crate::transaction::HookRows::default();
         let mut names = BTreeSet::new();
         for (slot, edit) in tx.edits.iter().enumerate() {
             let original = edit.name.as_bytes();
@@ -537,7 +539,7 @@ impl<H: HashKind> View<'_, H> {
                 }
                 return Err(Error::invalid("duplicate reference target"));
             }
-            hook_line(if aliases.is_empty() { &mut lines } else { &mut redirected }, edit, name);
+            rows.push(aliases.len(), edit, name);
             let raw = self.stack(name).refs.get(name).map(|(_, t)| t);
             if !edit.expected.matches(raw, old) {
                 crate::transaction::mismatch(&mut tx.hook, slot, edit, name, old, raw)?;
@@ -649,7 +651,7 @@ impl<H: HashKind> View<'_, H> {
                 return Err(crate::publish::pending_conflict(name, child));
             }
         }
-        lines.extend_from_slice(&redirected);
+        let lines = rows.finish();
         Ok((delta, lines))
     }
 }

@@ -78,6 +78,14 @@ impl PreparedUpdate<'_> {
         }
         result
     }
+    /// A fatal input syntax error terminates the protocol without an abort
+    /// notification. Still release all prepared resources through normal drop.
+    pub fn discard_input(self) {
+        match self {
+            Self::Files(p) => p.discard_input(),
+            Self::Table(p) => p.discard_input(),
+        }
+    }
     pub fn abort(self) {
         drop(self);
     }

@@ -859,6 +859,9 @@ impl BranchRewrite {
 }
 
 impl Prepared<'_> {
+    pub(crate) fn discard_input(mut self) {
+        self.hook = None;
+    }
     pub fn abort(self) {
         drop(self);
     }
@@ -1430,7 +1433,7 @@ impl<H: HashKind> Files<H> {
         let mut spellings = Spellings::default();
         let head = RefName::new(b"HEAD")?;
         let head_target = self.read(head)?;
-        let mut redirected = Vec::new();
+        let mut rows = crate::transaction::HookRows::default();
         let mut pending_sets = Vec::new();
         let symbolic = tx.edits.iter().any(|edit| matches!(edit.change, Change::Symbolic(_)));
         let mut steps = Vec::new();
@@ -1449,33 +1452,45 @@ impl<H: HashKind> Files<H> {
                 if !crate::transaction::writable(name) {
                     return Err(Error::invalid("invalid symbolic reference destination"));
                 }
-                let ancestor_error = |e| self.ancestor_error(edit.name, name, e);
-                check_path(&self.path(name, false)?, name, false).map_err(ancestor_error)?;
-                check_path(&self.path(name, true)?, name, true).map_err(ancestor_error)?;
-                if !names.insert(current.clone()) {
-                    if !chain.is_empty() {
-                        return Err(crate::transaction::duplicate_via(&current, edit.name.as_bytes()));
-                    }
-                    return Err(Error::invalid("duplicate reference target"));
-                }
                 let path = self.path(name, false)?;
-                if slot == 0
-                    && let Some(pair) = &mut prepared.rewrite
-                {
-                    // Track only directories we actually created, including the backup namespace.
-                    parents(&path, self.shared, Some(pair))?;
-                    if creates(tx.logs, name.as_bytes()) {
-                        parents(&self.path(name, true)?, self.shared, Some(pair))?;
+                let mut acquire = || {
+                    check_path(&path, name, false)?;
+                    check_path(&self.path(name, true)?, name, true)?;
+                    if !names.insert(current.clone()) {
+                        if !chain.is_empty() {
+                            return Err(crate::transaction::duplicate_via(&current, edit.name.as_bytes()));
+                        }
+                        return Err(Error::invalid("duplicate reference target"));
                     }
-                } else {
-                    prepared.created.remember(&path, name).map_err(ancestor_error)?;
-                }
-                let lock = match source_lock.take().map_or_else(
-                    || self.loose_timeout.take_loose(&path, name, false, self.shared).map_err(ancestor_error),
-                    Ok,
-                ) {
+                    if slot == 0
+                        && let Some(pair) = &mut prepared.rewrite
+                    {
+                        // Track only directories we actually created, including the backup namespace.
+                        parents(&path, self.shared, Some(pair))?;
+                        if creates(tx.logs, name.as_bytes()) {
+                            parents(&self.path(name, true)?, self.shared, Some(pair))?;
+                        }
+                    } else {
+                        prepared.created.remember(&path, name)?;
+                    }
+                    source_lock
+                        .take()
+                        .map_or_else(|| self.loose_timeout.take_loose(&path, name, false, self.shared), Ok)
+                };
+                let lock = match acquire() {
                     Ok(lock) => lock,
                     Err(error) => {
+                        if let Some(conflict) = self.ancestor_conflict(edit.name, name, &error) {
+                            let Some(hook) = &mut tx.hook else { return Err(conflict) };
+                            let (reason, error) = if matches!(edit.expected, Expected::Id(_) | Expected::Symbolic(_)) {
+                                ("reference does not exist", unresolved(edit.name, name, ""))
+                            } else {
+                                ("refname conflict", conflict)
+                            };
+                            hook.reject(slot, &current, reason, error)?;
+                            rows.push(chain.len(), edit, &current);
+                            continue 'edits;
+                        }
                         if let fori_core::Reason::Locked(path) = error.reason()
                             && let Ok(meta) = path.symlink_metadata()
                             && prepared.updates.iter().filter_map(|u| u.lock.as_ref()).any(|held| {
@@ -1489,11 +1504,13 @@ impl<H: HashKind> Files<H> {
                                         .is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
                             })
                         {
+                            if slot < hook_count {
+                                rows.push(chain.len(), edit, &current);
+                            }
                             if let Some(rows) = rejected.as_deref_mut()
                                 && edit.follow == Follow::NoDeref
                                 && matches!(edit.change, Change::Set(_))
                             {
-                                hook_line(&mut prepared.lines, edit, &current);
                                 rows.push(crate::Rejection::NameConflict(current));
                                 continue 'edits;
                             }
@@ -1514,7 +1531,7 @@ impl<H: HashKind> Files<H> {
                             && let fori_core::Reason::Locked(path) = error.reason()
                         {
                             locked.push(crate::Rejection::Locked(path.clone()));
-                            hook_line(&mut prepared.lines, edit, &current);
+                            rows.push(chain.len(), edit, &current);
                             continue 'edits;
                         }
                         return Err(error);
@@ -1554,6 +1571,10 @@ impl<H: HashKind> Files<H> {
                 Some(Target::Symbolic(_)) => self.resolve(name)?.id,
                 None => None,
             };
+            // Preparation rejections remain in every subsequent hook phase.
+            if slot < hook_count {
+                rows.push(chain.len(), edit, &current);
+            }
             if !edit.expected.matches(raw.as_ref(), old) {
                 if edit.expected == Expected::Missing && old.is_none() && matches!(raw, Some(Target::Symbolic(_))) {
                     return Err(crate::transaction::locked_mismatch(edit, &current, old, raw.as_ref()));
@@ -1614,7 +1635,6 @@ impl<H: HashKind> Files<H> {
                         && edit.follow == Follow::NoDeref
                         && matches!(edit.change, Change::Set(_))
                     {
-                        hook_line(&mut prepared.lines, edit, &current);
                         names.remove(&current);
                         rows.push(crate::Rejection::NameConflict(current));
                         continue 'edits;
@@ -1631,9 +1651,6 @@ impl<H: HashKind> Files<H> {
                     (creates(tx.logs, n), log_record(old.unwrap_or_else(Id::null), id, tx.committer, msg))
                 })
             };
-            if slot < hook_count {
-                hook_line(if chain.is_empty() { &mut prepared.lines } else { &mut redirected }, edit, &current);
-            }
             let via_head = chain.iter().any(|(n, ..)| n == b"HEAD");
             let hops = chain.len();
             let is_link = matches!(edit.change, Change::Symbolic(_));
@@ -1726,7 +1743,7 @@ impl<H: HashKind> Files<H> {
         {
             return Err(Error::invalid("incomplete branch rewrite"));
         }
-        prepared.lines.extend_from_slice(&redirected);
+        prepared.lines = rows.finish();
         if !deletes.is_empty() {
             prepared.packed = Some(Box::new(self.stage_deletes(&deletes, &mut tx.hook)?));
         }
@@ -1735,7 +1752,7 @@ impl<H: HashKind> Files<H> {
         Ok(prepared)
     }
 
-    fn ancestor_error(&self, requested: RefName<'_>, name: RefName<'_>, error: Error) -> Error {
+    fn ancestor_conflict(&self, requested: RefName<'_>, name: RefName<'_>, error: &Error) -> Option<Error> {
         if matches!(error.reason(), fori_core::Reason::Io {source, ..} if matches!(source.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory))
         {
             let bytes = name.as_bytes();
@@ -1744,11 +1761,11 @@ impl<H: HashKind> Files<H> {
                     && matches!(self.read(parent), Ok(Some(_)))
                 {
                     let loose = self.path(parent, false).is_ok_and(|p| p.is_file());
-                    return conflict(bytes, parent.as_bytes(), loose.then_some(requested));
+                    return Some(conflict(bytes, parent.as_bytes(), loose.then_some(requested)));
                 }
             }
         }
-        error
+        None
     }
 
     // A proven collision or nonempty directory can reject one destination.

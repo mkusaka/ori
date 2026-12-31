@@ -1648,6 +1648,45 @@ def compaction_input(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def stream_hook_peer(base, table, algorithm):
+    from select import select
+    import subprocess as sp
+    from overlap import TIMEOUT
+
+    r = Repo(base, FORI, {}, table, algorithm=algorithm)
+    r.git('branch topic')
+    hook = r.dot / 'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
+    hook.chmod(0o755)
+    trace = r.root / 'trace'
+    zero = '0' * len(r.a)
+    rows = f'{r.a} {zero} refs/heads/topic\n{zero} {r.b} refs/heads/sibling\n'.encode()
+    prepared = b'preparing\n' + rows + b'prepared\n' + rows
+    for close, phase in ((b'bad\n', b''), (b'abort\n', b'aborted'), (b'', b'aborted'), (b'commit\n', b'committed')):
+        trace.unlink(missing_ok=True)
+        with sp.Popen([FORI, 'update-ref', '--stdin', '--batch-updates'], cwd=r.root, env=r.env,
+                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
+            try:
+                p.stdin.write(b'verify refs/heads/topic HEAD~\ncreate refs/heads/sibling HEAD\nprepare\n')
+                check(select([p.stdout], [], [], TIMEOUT)[0] and p.stdout.readline() == b'prepare: ok\n', close)
+                check(trace.read_bytes() == prepared and not select([p.stderr], [], [], 0)[0], close)
+                peer = r.run('-c core.hooksPath=/dev/null update-ref refs/heads/sibling HEAD~')
+                check(peer.returncode == 128 and r.run('show-ref --exists refs/heads/sibling').returncode == 2, close)
+                out, err = p.communicate(close, timeout=TIMEOUT)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        check(trace.read_bytes() == prepared + (phase + b'\n' + rows if phase else b''), close)
+        check(p.returncode == (0 if phase else 128) and not list(r.dot.rglob('*.lock')), (close, out, err))
+        check(r.oid('topic') == r.b, close)
+        if phase == b'committed':
+            check(r.oid('sibling') == r.b and out.startswith(b'rejected refs/heads/topic '), close)
+        else:
+            check(r.run('show-ref --exists refs/heads/sibling').returncode == 2, close)
+    r.git('fsck --full --strict')
+
+
 def stream_rejection_phase(base, table, algorithm):
     from select import select
     import subprocess as sp
@@ -3315,6 +3354,7 @@ if __name__ == '__main__':
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):
             for tables in (False, True):
+                stream_hook_peer(root / f'stream-hook-{tables}' / algo, tables, algo)
                 stream_rejection_phase(root / f'stream-rejection-{tables}' / algo, tables, algo)
                 stream_revision_peer(root / f'stream-revision-{tables}' / algo, tables, algo)
                 description_peer(root / f'description-{tables}' / algo, tables, algo)

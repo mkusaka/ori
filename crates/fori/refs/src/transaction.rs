@@ -320,6 +320,29 @@ pub(crate) fn duplicate_via(name: &[u8], alias: &[u8]) -> Error {
     ))
 }
 
+// Splitting a symbolic update appends its next hop to the work queue. Hooks
+// skip log-only hops, so terminal rows appear in stable order by depth.
+#[derive(Default)]
+pub(crate) struct HookRows(Vec<Vec<u8>>);
+
+impl HookRows {
+    pub(crate) fn push<H: HashKind>(&mut self, depth: usize, edit: &Edit<'_, H>, name: &[u8]) {
+        if self.0.len() <= depth {
+            self.0.resize_with(depth + 1, Vec::new);
+        }
+        hook_line(&mut self.0[depth], edit, name);
+    }
+
+    pub(crate) fn finish(self) -> Vec<u8> {
+        let mut levels = self.0.into_iter();
+        let mut lines = levels.next().unwrap_or_default();
+        for level in levels {
+            lines.extend(level);
+        }
+        lines
+    }
+}
+
 pub fn hook_line<H: HashKind>(out: &mut Vec<u8>, edit: &Edit<'_, H>, name: &[u8]) {
     let zero = Id::<H>::null().hex();
     match edit.expected {

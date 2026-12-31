@@ -4110,6 +4110,70 @@ def stream_controls(r):
     yield step('show-ref', '--verify', 'refs/heads/keep')
 
 
+def transaction_recorder(r, configured=False):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'topic')
+    r.setup('branch', 'other')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/topic')
+    r.setup('symbolic-ref', 'refs/heads/deep', 'refs/heads/link')
+    r.setup('symbolic-ref', 'refs/heads/short', 'refs/heads/other')
+    path = '.git/hooks/reference-transaction'
+    if configured:
+        path = 'observe'
+        r.setup('config', 'hook.observe.event', 'reference-transaction')
+        r.setup('config', 'hook.observe.command', './observe')
+    r.write(path, b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\ntest ! -f "veto-$1"\n').chmod(0o755)
+
+
+def batch_hook_rows(r):
+    transaction_recorder(r)
+    args = ('update-ref', '--stdin', '--batch-updates')
+    yield step(*args, data=b'')
+    yield step(*args, data=b'create refs/heads/bad HEAD^{tree}\ncreate refs/heads/first HEAD\n')
+    yield step(*args, data=b'create refs/heads/topic HEAD\ncreate refs/heads/second HEAD\n')
+    yield step(*args, data=b'verify refs/heads/topic HEAD~\ndelete refs/heads/absent HEAD\n')
+    yield step(*args, data=b'create refs/heads/topic/nested HEAD\ncreate refs/heads/third HEAD\n')
+    yield step(*args, data=b'update refs/heads/topic/nested/deep HEAD HEAD~\ncreate refs/heads/kept HEAD\n')
+    yield step(*args, '-z', data=b'verify refs/heads/topic\0HEAD~\0create refs/heads/fourth\0HEAD\0')
+    yield step(*args, data=(b'option no-deref\nsymref-verify refs/heads/link refs/heads/other\n'
+                            b'symref-create refs/heads/new-link refs/heads/other\n'))
+    yield step(*args, data=b'start\ncreate refs/heads/topic HEAD\nabort\nstart\nverify refs/heads/first HEAD\ncommit\n')
+    yield step('show-ref')
+
+
+def stream_hook_order(r):
+    transaction_recorder(r)
+    edits = (b'update refs/heads/deep HEAD~\nupdate refs/heads/short HEAD~\n'
+             b'create refs/heads/last HEAD\ncreate refs/heads/tail HEAD\n')
+    yield step('update-ref', '--stdin', data=edits + b'prepare\nabort\n')
+    yield step('update-ref', '--stdin', '--batch-updates', data=edits + b'prepare\ncommit\n')
+    yield step('show-ref')
+
+
+def stream_hook_close(r):
+    transaction_recorder(r, configured=True)
+    for options in ((), ('--batch-updates',)):
+        args = ('update-ref', '--stdin', *options)
+        for close in (b'unknown\n', b'commit', b'\n', b'start\n', b'prepare\n', b'option no-deref\n',
+                      b'create refs/heads/later HEAD\n', b'abort\n', b''):
+            yield step(*args, data=b'start\ncreate refs/heads/held HEAD\nprepare\n' + close)
+        yield step(*args, '-z', data=b'create refs/heads/held\0HEAD\0prepare\0bad\0')
+    yield step('show-ref')
+
+
+def stream_hook_veto(r):
+    transaction_recorder(r, configured=True)
+    for phase in ('preparing', 'prepared'):
+        veto = r.write('veto-' + phase, b'')
+        for close in (b'prepare\ncommit\n', b'commit\n', b''):
+            yield step('update-ref', '--stdin', data=b'create refs/heads/not-written HEAD\n' + close)
+            yield step('update-ref', '--stdin', '--batch-updates', data=(
+                b'create refs/heads/topic HEAD\ncreate refs/heads/not-written HEAD\n' + close))
+        veto.unlink()
+    yield step('show-ref')
+
+
 def stream_rejected(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'next')
@@ -4741,6 +4805,10 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.symbolic-options': symbolic_options,
          'names.update-options': update_options,
          'names.stream-fields': stream_fields, 'names.stream-controls': stream_controls,
+         'names.batch-hook-rows': batch_hook_rows,
+         'names.stream-hook-order': stream_hook_order,
+         'names.stream-hook-close': stream_hook_close,
+         'names.stream-hook-veto': stream_hook_veto,
          'names.stream-rejected': stream_rejected, 'names.stream-order': stream_order,
          'names.stream-option': stream_option,
          'names.stream-incomplete': stream_incomplete,
