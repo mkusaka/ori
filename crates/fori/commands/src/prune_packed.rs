@@ -51,6 +51,15 @@ impl Stamp {
             changed: (m.ctime(), m.ctime_nsec()),
         }
     }
+    pub(super) fn from_stat(s: &rustix::fs::Stat) -> Self {
+        Self {
+            device: s.st_dev as _,
+            inode: s.st_ino,
+            len: s.st_size as _,
+            modified: (s.st_mtime as _, s.st_mtime_nsec as _),
+            changed: (s.st_ctime as _, s.st_ctime_nsec as _),
+        }
+    }
     pub(super) fn get(path: &Path) -> Result<Option<Self>> {
         match path.symlink_metadata() {
             Ok(m) if m.is_file() => Ok(Some(Self::from_metadata(&m))),

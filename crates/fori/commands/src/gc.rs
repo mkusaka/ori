@@ -5,6 +5,7 @@ use crate::maintenance::{GcTask, background, report};
 use crate::prune_packed::{Stamp, catalogs};
 use crate::{Context, ExitStatus, commit_graph, maintenance, prune, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
+use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
 use std::ffi::OsString;
 use std::fs;
@@ -488,7 +489,103 @@ pub(super) fn prune_worktrees(ctx: &mut Context<'_>, expiry: u64) -> Result<Exit
 pub(super) struct Temporary {
     path: PathBuf,
     stamp: Stamp,
-    directory: bool,
+    contents: Option<(StagingTree, usize)>,
+}
+
+// A write inside an existing fanout does not change the staging root's mtime.
+// Bound the entire plan and the number of descriptors held during descent.
+const STAGING_ENTRIES: usize = 32_768;
+type StagingTree = std::collections::BTreeMap<OsString, Staged>;
+
+#[derive(PartialEq, Eq)]
+struct Staged {
+    stamp: Stamp,
+    children: Option<StagingTree>,
+}
+
+impl Staged {
+    fn open(parent: impl std::os::fd::AsFd, name: &std::ffi::OsStr) -> rustix::io::Result<fs::File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+        Ok(openat(parent, name, flags, Mode::empty())?.into())
+    }
+
+    fn inspect(dir: &fs::File, remaining: &mut usize) -> std::io::Result<Option<StagingTree>> {
+        match Self::capture(dir, 0, remaining) {
+            Ok(tree) => Ok(Some(tree)),
+            Err(Errno::BUSY | Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::XDEV | Errno::TOOBIG) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn capture(dir: &fs::File, depth: usize, remaining: &mut usize) -> rustix::io::Result<StagingTree> {
+        use rustix::fs::{AtFlags, Dir, FileType, fstat, statat};
+        let mut tree = StagingTree::new();
+        let root = fstat(dir)?;
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            *remaining = remaining.checked_sub(1).ok_or(Errno::TOOBIG)?;
+            let name = std::ffi::OsStr::from_bytes(name);
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let stamp = Stamp::from_stat(&stat);
+            if stat.st_dev != root.st_dev {
+                return Err(Errno::XDEV);
+            }
+            let children = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory if depth < 16 => {
+                    let child = Self::open(dir, name)?;
+                    if Stamp::from_stat(&fstat(&child)?) != stamp {
+                        return Err(Errno::BUSY);
+                    }
+                    Some(Self::capture(&child, depth + 1, remaining)?)
+                }
+                FileType::RegularFile | FileType::Symlink if stat.st_nlink == 1 => None,
+                _ => return Err(Errno::BUSY),
+            };
+            tree.insert(name.to_owned(), Self { stamp, children });
+        }
+        if Stamp::from_stat(&root) != Stamp::from_stat(&fstat(dir)?) {
+            return Err(Errno::BUSY);
+        }
+        Ok(tree)
+    }
+
+    fn clear(dir: &fs::File, tree: &StagingTree, bound: &dyn Fn() -> rustix::io::Result<()>) -> rustix::io::Result<()> {
+        use rustix::fs::{AtFlags, fstat, statat};
+        for (name, entry) in tree {
+            // An open descriptor also follows a directory moved out of the claim.
+            bound()?;
+            let current = || statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map(|s| Stamp::from_stat(&s));
+            if current()? != entry.stamp {
+                return Err(Errno::BUSY);
+            }
+            let flags = if let Some(children) = &entry.children {
+                let child = Self::open(dir, name)?;
+                if Stamp::from_stat(&fstat(&child)?) != entry.stamp {
+                    return Err(Errno::BUSY);
+                }
+                let child_bound = || {
+                    bound()?;
+                    let now = current()?;
+                    if (now.device, now.inode) != (entry.stamp.device, entry.stamp.inode) {
+                        return Err(Errno::BUSY);
+                    }
+                    Ok(())
+                };
+                Self::clear(&child, children, &child_bound)?;
+                child_bound()?;
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            rustix::fs::unlinkat(dir, name, flags)?;
+        }
+        Ok(())
+    }
 }
 
 // Only root temporaries. A staging directory's own age, not its contents,
@@ -498,6 +595,7 @@ pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporar
     if expiry == 0 {
         return Ok(files);
     }
+    let mut remaining = STAGING_ENTRIES;
     for entry in fs::read_dir(root).map_err(|e| Error::io("list", root, e))? {
         let entry = entry.map_err(|e| Error::io("list", root, e))?;
         let name = entry.file_name();
@@ -526,7 +624,23 @@ pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporar
         } else if !meta.is_file() || [b"obj_".as_slice(), b"objdir-", b"fori_"].iter().any(|s| suffix.starts_with(s)) {
             continue;
         }
-        files.push(Temporary { path, stamp, directory: meta.is_dir() });
+        let contents = if meta.is_dir() {
+            let dir = match Staged::open(rustix::fs::CWD, path.as_os_str()) {
+                Ok(dir) => dir,
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+                Err(e) => return Err(Error::io("open temporary directory", &path, e.into())),
+            };
+            let available = remaining;
+            let Some(tree) = Staged::inspect(&dir, &mut remaining)
+                .map_err(|e| Error::io("inspect temporary directory", &path, e))?
+            else {
+                continue;
+            };
+            Some((tree, available - remaining))
+        } else {
+            None
+        };
+        files.push(Temporary { path, stamp, contents });
     }
     Ok(files)
 }
@@ -534,14 +648,14 @@ pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporar
 impl Temporary {
     pub(super) fn prune(self, ctx: &mut Context<'_>, dry: bool, report: bool) -> Result<()> {
         use crate::effects::claim;
-        let Self { path, stamp, directory } = self;
+        let Self { path, stamp, contents } = self;
         if !path.symlink_metadata().is_ok_and(|m| Stamp::from_metadata(&m) == stamp) {
             return Ok(());
         }
         if report {
             let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
             let name = path.strip_prefix(base).unwrap_or(&path);
-            let kind = if directory { b"directory ".as_slice() } else { b"file " };
+            let kind = if contents.is_some() { b"directory ".as_slice() } else { b"file " };
             ctx.line(&[b"Removing stale temporary ", kind, name.as_os_str().as_bytes()].concat())?;
             if !dry {
                 ctx.out.flush().map_err(crate::output_error)?;
@@ -553,30 +667,60 @@ impl Temporary {
         if dry {
             return Ok(());
         }
-        if !directory {
+        let Some((tree, count)) = contents else {
             if stamp.matches(&path) {
                 fs::remove_file(&path).map_err(|e| Error::io("prune temporary file", &path, e))?;
             }
             return Ok(());
+        };
+        let dir = Staged::open(rustix::fs::CWD, path.as_os_str())
+            .map_err(|e| Error::io("open temporary directory", &path, e.into()))?;
+        let unchanged = || {
+            let mut remaining = count;
+            Staged::inspect(&dir, &mut remaining).map(|now| now.as_ref() == Some(&tree))
+        };
+        let inspect = |e| Error::io("check temporary directory", &path, e);
+        if !unchanged().map_err(inspect)? || Stamp::from_metadata(&dir.metadata().map_err(inspect)?) != stamp {
+            return Ok(());
         }
-        // Claim before descent: never recursively delete a replacement that
-        // arrived at the writer's name between the last stat and removal.
-        let private = path.with_file_name(format!("tmp_objdir-fori-{}-prune-{}", std::process::id(), stamp.inode));
+        // A disputed claim can survive a failed restore. Keep it out of both
+        // clients' tmp_* sweeps so a retry cannot discard the peer's only copy.
+        let private = path.with_file_name(format!(".fori-{}-prune-{}", std::process::id(), stamp.inode));
         let claimed = match claim::retire(&path, &private) {
             Ok(claimed) => claimed,
             Err(rustix::io::Errno::NOENT | rustix::io::Errno::EXIST) => return Ok(()),
             Err(e) => return Err(Error::io("claim temporary directory", &path, e.into())),
         };
-        if claimed.symlink_metadata().is_ok_and(|m| m.is_dir() && stamp.published_from(&m)) {
-            fs::remove_dir_all(&claimed).map_err(|e| Error::io("prune temporary directory", &claimed, e))?;
-        } else {
+        let bound = || {
+            let stat = rustix::fs::statat(rustix::fs::CWD, &claimed, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+            let now = Stamp::from_stat(&stat);
+            if (now.device, now.inode) != (stamp.device, stamp.inode) {
+                return Err(Errno::BUSY);
+            }
+            Ok(())
+        };
+        let remove = || -> std::io::Result<bool> {
+            let current = claimed.symlink_metadata()?;
+            if !current.is_dir() || !stamp.published_from(&current) || !unchanged()? {
+                return Ok(false);
+            }
+            Staged::clear(&dir, &tree, &bound)?;
+            bound()?;
+            fs::remove_dir(&claimed)?;
+            Ok(true)
+        };
+        let result = remove();
+        if !matches!(result, Ok(true)) {
+            if result.is_err() {
+                bound().map_err(|e| Error::io("temporary directory claim changed", &claimed, e.into()))?;
+            }
             claim::move_new(&claimed, &path)
                 .map_err(|e| Error::io("restore temporary directory", &claimed, e.into()))?;
         }
         if claimed != private {
             fs::remove_dir(&private).map_err(|e| Error::io("remove temporary parent", &private, e))?;
         }
-        Ok(())
+        result.map(|_| ()).map_err(|e| Error::io("prune temporary directory", &path, e))
     }
 }
 

@@ -245,6 +245,9 @@ jobs:
           fi
       - if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_roots.py" --kind '${{ matrix.kind }}'
+      - name: Preserve concurrent writes in stale object staging directories
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_staging.py" --kind '${{ matrix.kind }}' --native
       - name: Recheck verbose prune plans after blocked output and failed diagnostics
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_prune_report.py" --kind '${{ matrix.kind }}' --native
