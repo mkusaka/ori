@@ -14334,6 +14334,78 @@ def send_match_failure(r, case):
     r.setup('-C', peer, 'fsck', '--strict')
 
 
+def hook_group_warnings(r, case):
+    upstream_peer(r)
+    r.setup('init', '--bare', '-q', '--object-format='+r.algo, '../other')
+    r.setup('remote', 'add', 'other', '../other')
+    r.setup('config', 'remotes.pair', 'origin other')
+    r.setup('config', 'remotes.outer', 'pair other')
+    r.setup('config', 'remotes.one', 'origin')
+    r.setup('config', 'remotes.again', 'origin origin')
+    r.setup('config', 'hook.jobs', 'bad')
+    group = {'nested': 'outer', 'single': 'one', 'repeat': 'again', 'urls': 'origin'}.get(case, 'pair')
+    flags = ['--porcelain']
+    specs = ['main:topic']
+    if case in ('urls', 'mixed'):
+        r.setup('config', '--add', 'remote.origin.pushurl', '../peer')
+        r.setup('config', '--add', 'remote.origin.pushurl', '../other')
+    elif case == 'multi':
+        specs.append('main:second')
+    elif case in ('dry', 'quiet', 'unverified', 'no-track'):
+        flags.append({'dry': '--dry-run', 'quiet': '--quiet'}.get(case, '--no-verify'))
+        if case == 'no-track':
+            r.setup('config', '--unset-all', 'remote.origin.fetch')
+    elif case == 'duplicate':
+        r.setup('config', '--add', 'hook.jobs', 'bad')
+    elif case == 'disabled':
+        r.setup('config', 'hook.reader.event', 'other')
+        r.setup('config', 'hook.reader.enabled', 'false')
+    if case in ('ignored', 'both', 'advice', 'change', 'remove'):
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$1" >>seen\ncat >/dev/null\n').chmod(0o644)
+    if case in ('ref', 'both'):
+        r.write('.git/hooks/reference-transaction', b'#!/bin/sh\ntouch unexpected\nexit 1\n').chmod(0o644)
+    if case == 'advice':
+        r.setup('config', 'advice.ignoredHook', 'false')
+    if case in ('change', 'remove'):
+        action = b'chmod +x' if case == 'change' else b'rm -f'
+        r.write('.git/hooks/reference-transaction', b'#!/bin/sh\ncat >/dev/null\nif test "$1" = committed; then '
+                +action+b' .git/hooks/pre-push; fi\n').chmod(0o755)
+    if case in ('early', 'late', 'veto'):
+        test = {'early': b'test "$1" != origin', 'late': b'test "$1" != other', 'veto': b'exit 1'}[case]
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$1" >>seen\ncat >/dev/null\n'+test+b'\n').chmod(0o755)
+    for peer in ('../peer', '../other'):
+        r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >>input\n').chmod(0o755)
+    yield step('push', *flags, group, *specs)
+    assert not (r.root/'unexpected').exists()
+    if case in ('early', 'late', 'veto'):
+        assert (r.root/'seen').read_bytes() == b'origin\nother\n'
+    elif case == 'change':
+        assert (r.root/'seen').read_bytes() == b'other\n'
+    else:
+        assert not (r.root/'seen').exists()
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    for peer, remote in (('../peer', 'origin'), ('../other', 'other')):
+        active = case not in ('veto', 'dry')
+        if remote == 'origin':
+            active &= case != 'early'
+        else:
+            active &= case not in ('late', 'repeat', 'single')
+        tracked = active and not (remote == 'origin' and case == 'no-track' or remote == 'other' and case == 'urls')
+        assert (r.root/peer/'input').exists() == active
+        rows = []
+        for spec in specs:
+            name = spec.split(':')[1]
+            head = 'refs/heads/'+name
+            rows.append(b'0'*len(tip)+b' '+tip+b' '+head.encode())
+            actual = r.setup('-C', peer, 'for-each-ref', '--format=%(objectname)', head)
+            assert actual.splitlines() == ([tip] if active else [])
+            local = r.setup('for-each-ref', '--format=%(objectname)', 'refs/remotes/'+remote+'/'+name)
+            assert local.splitlines() == ([tip] if tracked else [])
+        if active:
+            assert sorted((r.root/peer/'input').read_bytes().splitlines()) == sorted(rows)
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
 def hook_warning_phases(r, case):
     upstream_peer(r)
     peer = '../peer'
@@ -17768,6 +17840,28 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.lease-source-head': lambda r: custom_lease_source(r, 'head'),
          'push.lease-source-tag': lambda r: custom_lease_source(r, 'tag'),
          'push.lease-source-dry': lambda r: custom_lease_source(r, 'dry'),
+         'hook.group-warning-pair': lambda r: hook_group_warnings(r, 'pair'),
+         'hook.group-warning-single': lambda r: hook_group_warnings(r, 'single'),
+         'hook.group-warning-repeat': lambda r: hook_group_warnings(r, 'repeat'),
+         'hook.group-warning-nested': lambda r: hook_group_warnings(r, 'nested'),
+         'hook.group-warning-urls': lambda r: hook_group_warnings(r, 'urls'),
+         'hook.group-warning-mixed': lambda r: hook_group_warnings(r, 'mixed'),
+         'hook.group-warning-multi': lambda r: hook_group_warnings(r, 'multi'),
+         'hook.group-warning-duplicate': lambda r: hook_group_warnings(r, 'duplicate'),
+         'hook.group-warning-disabled': lambda r: hook_group_warnings(r, 'disabled'),
+         'hook.group-warning-quiet': lambda r: hook_group_warnings(r, 'quiet'),
+         'hook.group-warning-dry': lambda r: hook_group_warnings(r, 'dry'),
+         'hook.group-warning-unverified': lambda r: hook_group_warnings(r, 'unverified'),
+         'hook.group-warning-no-track': lambda r: hook_group_warnings(r, 'no-track'),
+         'hook.group-warning-ignored': lambda r: hook_group_warnings(r, 'ignored'),
+         'hook.group-warning-ref': lambda r: hook_group_warnings(r, 'ref'),
+         'hook.group-warning-both': lambda r: hook_group_warnings(r, 'both'),
+         'hook.group-warning-advice': lambda r: hook_group_warnings(r, 'advice'),
+         'hook.group-warning-change': lambda r: hook_group_warnings(r, 'change'),
+         'hook.group-warning-remove': lambda r: hook_group_warnings(r, 'remove'),
+         'hook.group-warning-veto': lambda r: hook_group_warnings(r, 'veto'),
+         'hook.group-warning-early': lambda r: hook_group_warnings(r, 'early'),
+         'hook.group-warning-late': lambda r: hook_group_warnings(r, 'late'),
          'hook.warning-repeat': lambda r: hook_warning_phases(r, 'repeat'),
          'hook.warning-shadow': lambda r: hook_warning_phases(r, 'shadow'),
          'hook.warning-parallel': lambda r: hook_warning_phases(r, 'parallel'),

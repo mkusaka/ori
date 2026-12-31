@@ -319,6 +319,8 @@ With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here f
 
 Use `--filter '^hook\.(empty-input-|number-)'` for paired scenarios. Empty input filenames must not start configured or traditional commands. Missing and disabled hooks still skip the open, and a later reset or valid replacement wins.
 
+Compare `--filter '^hook\.group-warning-'` for repeated and nested remote members, multiple URLs, vetoes and changing hook executability. Run `python3 -B tests/compat/hook_jobs.py --groups --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `sha256-reftable`. The 22 literal comparisons per kind include the tracking job limit check. Ignored-hook advice must follow the actual lookup, not the earlier count of possible jobs.
+
 Compare `--filter '^hook\.warning-'` to check warning order alongside actual tracking updates, transaction feeds, aborts, and hooks removed or replaced between phases. Use `python3 -B tests/compat/hook_jobs.py --warnings --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `sha256-reftable`. The 39 comparisons per kind check the full output of push, push without verification, tracked send-pack and explicit hook runs, including duplicate declarations and non-UTF-8 configuration bytes.
 
 Run `python3 -B tests/compat/hook_jobs.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` from `crates/fori` and repeat with `--kind sha256-reftable`. This compares the complete stderr for malformed and overflowing global, event and command-line job counts. Expect 52 exact diagnostics per format, no command marker and clean fsck.

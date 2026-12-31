@@ -7,12 +7,15 @@ use std::{
     io::{self, Write},
     os::unix::ffi::OsStrExt,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Debug, Default)]
 pub(crate) struct Warnings {
-    config: OnceLock<()>,
+    config: AtomicBool,
     ignored: Mutex<HashSet<String>>,
 }
 
@@ -82,7 +85,7 @@ impl<'a> Registrations<'a> {
 
 pub struct Hooks<'a> {
     directory: Option<PathBuf>,
-    repo: Option<&'a Repository>,
+    advice: Option<&'a Repository>,
     disabled: HashSet<&'a [u8]>,
     events: Events<'a>,
     disabled_events: HashSet<&'a [u8]>,
@@ -175,9 +178,14 @@ impl<'a> Hooks<'a> {
     pub fn is_known(event: &str) -> bool {
         event_name(event.as_bytes())
     }
+    /// Each sequential group member represents a fresh push, not a new URL.
+    pub fn begin_push_member(repo: &Repository) {
+        repo.hook_warnings.config.store(false, Ordering::Relaxed);
+        repo.hook_warnings.ignored.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     pub fn new(repo: &'a Repository) -> Result<Self> {
         // Diagnose each declaration on the first real load, not once per hook phase.
-        Self::repository(repo, repo.hook_warnings.config.set(()).is_ok())
+        Self::repository(repo, !repo.hook_warnings.config.swap(true, Ordering::Relaxed))
     }
     /// A skipped pre-push hook must not defer configuration errors until after
     /// publication. Leave warnings to the real tracking transaction.
@@ -322,7 +330,7 @@ impl<'a> Hooks<'a> {
         if standalone_run.is_some() {
             jobs.clear();
         }
-        let mut hooks = Self { directory, repo, disabled, disabled_events, jobs, events, parallel };
+        let mut hooks = Self { directory, advice: repo, disabled, disabled_events, jobs, events, parallel };
         for event in order {
             for entry in hooks.events.get_mut(event).into_iter().flatten() {
                 let name = entry.name;
@@ -387,7 +395,9 @@ impl<'a> Hooks<'a> {
             .nth(Self::MAX_ACTIVE - 1)
             .is_some()
         {
-            let hooks = Self::new(repo)?;
+            let mut hooks = Self::repository(repo, false)?;
+            // Count the executable without issuing advice for a phase that may never run.
+            hooks.advice = None;
             let jobs = hooks.jobs("reference-transaction");
             if jobs > Self::MAX_ACTIVE {
                 hooks.parallel_plan("reference-transaction", jobs)?;
@@ -459,7 +469,7 @@ impl<'a> Hooks<'a> {
             Err(_) => return None,
         }
         // Several phases can look up the same hook during one transaction.
-        let repo = self.repo?;
+        let repo = self.advice?;
         if repo.config.boolean("advice.ignoredhook", true).unwrap_or(true)
             && repo.hook_warnings.ignored.lock().ok()?.insert(name.to_owned())
         {

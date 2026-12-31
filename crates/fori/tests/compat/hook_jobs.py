@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from run import Repo
-from scenarios.transfer import upstream_peer
+from scenarios.transfer import hook_group_warnings, upstream_peer
 
 
 # strtoimax overflow precedes the suffix check. Scaling and narrowing follow it.
@@ -110,14 +110,79 @@ def warnings(git, candidate, kind):
     print(kind, len(cases)*3+3, 'exact hook warning sequences')
 
 
+def fanout_warning(r, case):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', 'bad')
+    r.setup('config', 'hook.reference-transaction.jobs', '33')
+    # The entry count triggers the push fan-out check. Only one registration
+    # survives, so no large process pool is needed.
+    with (r.root/'.git/config').open('ab') as config:
+        config.write(b'[hook "reader"]\n command = true\n parallel = true\n')
+        config.write(b' event = reference-transaction\n'*32)
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\ntouch unexpected\nexit 1\n').chmod(0o644)
+    end = b'exit 1' if case == 'veto' else b'exit 0'
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho begin >&2\ncat >/dev/null\n'+end+b'\n').chmod(0o755)
+    args = ['push', '--porcelain']
+    if case in ('unmapped', 'skip'):
+        args.append('--no-verify')
+    if case == 'dry':
+        args.append('--dry-run')
+    if case == 'quiet-advice':
+        r.setup('config', 'advice.ignoredHook', 'false')
+    target = 'refs/other/free' if case == 'unmapped' else 'refs/heads/topic'
+    yield (*args, 'origin', 'main:'+target), b''
+    assert not (r.root/'unexpected').exists()
+    tip = r.setup('rev-parse', 'main') if case not in ('veto', 'dry') else b''
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)', target) == tip
+    assert r.setup('for-each-ref', '--format=%(objectname)', 'refs/remotes/') == (b'' if case == 'unmapped' else tip)
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def groups(git, candidate, kind):
+    # The paired runner checks state. Pin literal count and placement here,
+    # especially advice relative to pre-push and the individual group errors.
+    checks = 0
+    for setup, cases in (
+            (hook_group_warnings, ('pair', 'single', 'repeat', 'nested', 'urls', 'mixed', 'duplicate',
+                                   'ignored', 'ref', 'both', 'advice', 'unverified', 'no-track', 'veto', 'early', 'late')),
+            (fanout_warning, ('mapped', 'unmapped', 'veto', 'dry', 'skip', 'quiet-advice'))):
+        for case in cases:
+            results = []
+            for tool in (git, candidate):
+                with TemporaryDirectory() as directory:
+                    r = Repo(Path(directory), git, kind)
+                    steps = setup(r, case)
+                    args, data = next(steps)
+                    result = r.call(tool, args, data)
+                    assert next(steps, None) is None
+                    results.append(result)
+                    r.setup('fsck', '--strict')
+                    assert not list(r.base.rglob('*.lock'))
+            expected, actual = results
+            assert expected == actual, (case, expected, actual)
+            if setup == fanout_warning:
+                count = 0 if case == 'unmapped' else 1
+                hints = 2 if case in ('mapped', 'skip') else 0
+            else:
+                count = {'single': 1, 'urls': 1, 'nested': 3, 'duplicate': 4, 'no-track': 1}.get(case, 2)
+                hints = {'ignored': 4, 'ref': 4, 'both': 8}.get(case, 0)
+            assert expected[2].count(b'warning: ') == count and expected[2].count(b'hint: ') == hints, (case, expected)
+            checks += 1
+    print(kind, checks, 'exact group and fan-out hook diagnostics')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
     parser.add_argument('--kind', default='sha1-files')
-    parser.add_argument('--warnings', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--warnings', action='store_true')
+    mode.add_argument('--groups', action='store_true')
     args = parser.parse_args()
-    if args.warnings:
+    if args.groups:
+        groups(args.upstream.resolve(), args.fori.resolve(), args.kind)
+    elif args.warnings:
         warnings(args.upstream.resolve(), args.fori.resolve(), args.kind)
     else:
         check(args.upstream.resolve(), args.fori.resolve(), args.kind)

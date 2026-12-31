@@ -409,6 +409,9 @@ fn push_targets<'a, H: HashKind>(
         )));
     }
     if targets.len() <= 1 {
+        if !groups.is_empty() && !opts.preview {
+            fori_repo::Hooks::begin_push_member(&ctx.repo);
+        }
         return push::<H>(ctx, opts, targets.first().copied().or(requested), specs, out, None, checks);
     }
     if opts.atomic {
