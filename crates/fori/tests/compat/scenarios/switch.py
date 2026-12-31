@@ -8777,6 +8777,42 @@ def module_missing_reference(r):
             assert not (r.base / 'required/sub/a').exists()
 
 
+def module_hook_index(r, split):
+    registered_child(r)
+    r.setup('-C', 'sub', 'switch', '-q', '--detach', 'HEAD^')
+    r.env['PEER_GIT'] = r.git
+    script = b'''#!/bin/sh
+set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+echo "$2" >note
+'''
+    if split:
+        # The link extension contains the hash of the raw shared index, including file stat data.
+        script += b'''"$PEER_GIT" read-tree --empty
+"$PEER_GIT" read-tree HEAD
+blob=$("$PEER_GIT" hash-object -w note)
+"$PEER_GIT" update-index --add --cacheinfo 100644,"$blob",note
+"$PEER_GIT" update-index --split-index
+'''
+    else:
+        script += b'"$PEER_GIT" add note\n"$PEER_GIT" -c index.skipHash=true update-index --index-version=4\n'
+    r.write('.git/modules/sub/hooks/post-checkout', script).chmod(0o755)
+    yield step('submodule', 'update', 'sub')
+    r.write('../templates/hooks/post-checkout', script).chmod(0o755)
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', 'second')
+    for path in ('sub', 'second'):
+        args = ('-C', path)
+        tip = r.setup('rev-parse', ':' + path)
+        assert r.setup(*args, 'rev-parse', 'HEAD') == tip == r.setup(*args, 'show', ':note')
+        index = r.root/'.git/modules'/path/'index'
+        if split:
+            assert r.setup(*args, 'rev-parse', '--shared-index-path').strip()
+        else:
+            data = index.read_bytes()
+            assert int.from_bytes(data[4:8], 'big') == 4 and data.endswith(bytes(len(tip.strip()) // 2))
+        r.setup(*args, 'fsck', '--strict')
+
+
 def module_add_checkout(r):
     seed(r)
     module_source(r)
@@ -11181,6 +11217,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.missing-reference': module_missing_reference,
          'submodule.relocated-child': module_relocated,
          'submodule.add-checkout': module_add_checkout,
+         'submodule.hook-index-split': lambda r: module_hook_index(r, True),
+         'submodule.hook-index-skip': lambda r: module_hook_index(r, False),
          'submodule.forced-readd': module_readd,
          'submodule.retained-command': module_retained_command,
          'submodule.readd-pool': module_readd_pool,

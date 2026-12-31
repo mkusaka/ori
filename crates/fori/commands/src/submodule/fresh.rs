@@ -369,7 +369,7 @@ impl<H: HashKind> Fresh<H> {
         branch: Option<&[u8]>,
         policy: clone::modules::Policy,
         references: &clone::modules::References,
-    ) -> Result<(super::children::Location, fori_refs::Resolved<H>)> {
+    ) -> Result<super::children::Attachment<H>> {
         let locate = if self.retained() { locations } else { destination };
         if locate(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())

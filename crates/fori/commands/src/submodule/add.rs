@@ -514,14 +514,12 @@ impl Add<'_> {
             {
                 return Err(Error::unsupported("submodule add layout"));
             }
-            let location = super::children::Location::capture(&child)?;
-            location.check_index(&child)?;
-            let current = revision::head::<H>(&child.layout)?;
-            let head = current.id.ok_or_else(|| {
+            let attached = super::children::Location::capture(&child)?.attachment::<H>(&child)?;
+            let head = attached.head.id.ok_or_else(|| {
                 Error::invalid(format!("'{}' does not have a commit checked out", String::from_utf8_lossy(self.path)))
             })?;
             let inputs = super::fresh::Parent::configuration(&child.layout)?;
-            (Some((child, location, current, inputs)), None, head)
+            (Some((child, attached, inputs)), None, head)
         } else {
             if retry || reconfigure {
                 return Err(Error::unsupported("re-registering an unpopulated submodule"));
@@ -645,17 +643,17 @@ impl Add<'_> {
             Ok(())
         };
         let mut registered = false;
+        let mut completed = None;
         checked
             .publish_add(ctx, |check_index| {
                 let registration = Registration::prepare(root, &config, saved, original, &local, &manifest)?;
                 let mut stats = Vec::with_capacity(2);
-                let (repo, location, expected, inputs) = if let Some(plan) = fresh {
+                let (repo, attached, inputs) = if let Some(plan) = fresh {
                     parent.check(&ctx.repo)?;
                     registration.check()?;
                     check_parent()?;
                     check_index()?;
-                    let (location, expected) =
-                        plan.attach(ctx, self.quiet, self.branch, self.clone, &self.references)?;
+                    let attached = plan.attach(ctx, self.quiet, self.branch, self.clone, &self.references)?;
                     let dir = mapping::directory(root, self.path)?;
                     let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
                     let admin = mapping::directory(&modules, module_name)?;
@@ -677,20 +675,15 @@ impl Add<'_> {
                         .ok_or_else(|| Error::invalid("missing fresh submodule"))?;
                     stats.push((self.path.to_vec(), actual.stat));
                     let inputs = super::fresh::Parent::configuration(&repo.layout)?;
-                    (repo, location, expected, inputs)
+                    (repo, attached, inputs)
                 } else {
                     child.ok_or_else(|| Error::invalid("missing submodule checkout"))?
                 };
                 let check = move || {
                     check_parent()?;
                     mapping::directory(root, self.path)?;
-                    location.check(&repo)?;
-                    location.check_index(&repo)?;
-                    inputs.check(&repo)?;
-                    if revision::head::<H>(&repo.layout)? != expected {
-                        return Err(Error::invalid("submodule changed during registration"));
-                    }
-                    Ok(())
+                    attached.check(&repo)?;
+                    inputs.check(&repo)
                 };
                 check_index()?;
                 check()?;
@@ -705,10 +698,27 @@ impl Add<'_> {
                 let actual =
                     tree.stat(RepoPath::new(b".gitmodules")?)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
                 stats.push((b".gitmodules".to_vec(), actual.stat));
+                let completed = &mut completed;
                 Ok((stats, move || {
                     check()?;
-                    verify()
+                    verify()?;
+                    *completed = Some((check, verify));
+                    Ok(())
                 }))
+            })
+            .and_then(|()| {
+                // The index lock is gone. Check only the two entries we published,
+                // not the whole generation: a peer can stage unrelated files.
+                let (check, verify) = completed.ok_or_else(|| Error::invalid("missing submodule registration"))?;
+                let image = crate::worktree::read_result_index::<H>(&ctx.repo.layout.index_file)?;
+                let mut cursor = image.index.cursor();
+                for (path, mode, id) in [(self.path, 0o160000, head), (b".gitmodules", 0o100644, blob)] {
+                    if !cursor.get(path, 0)?.is_some_and(|entry| entry.mode == mode && entry.id == id) {
+                        return Err(Error::invalid("submodule registration changed in index"));
+                    }
+                }
+                check()?;
+                verify()
             })
             .inspect_err(|_| {
                 if registered {

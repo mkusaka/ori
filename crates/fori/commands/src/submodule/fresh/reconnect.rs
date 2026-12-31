@@ -138,13 +138,12 @@ impl<H: HashKind> Checkout<H> {
         repo: &Repository,
         target: Id<H>,
         branch: Option<&[u8]>,
-    ) -> Result<(children::Location, fori_refs::Resolved<H>)> {
+    ) -> Result<children::Attachment<H>> {
         let name = match branch {
             Some(branch) => [b"refs/heads/".as_slice(), branch].concat(),
             None => self.head.name,
         };
-        let head = self.location.check_result(repo, target, &name)?;
-        Ok((self.location, head))
+        self.location.check_result(repo, target, &name)
     }
 
     pub(crate) fn check_result(&self, repo: &Repository, target: Id<H>) -> Result<()> {

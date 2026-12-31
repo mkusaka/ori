@@ -1,6 +1,6 @@
 //! Create an independent registration and populate its index through the same
 //! one-tree checkout as reset --hard. Never backdate the new worktree files.
-use super::{Context, Error, ExitStatus, HashKind, RefName, RefStore, Result, fs, refs};
+use super::{Context, Error, ExitStatus, HashKind, RefName, RefStore, Result, check_result_index, fs, refs};
 use crate::effects::registration::{Pending, unchanged};
 use crate::prune_packed::Stamp;
 use crate::{branch, effects::hooks::Hook, reset, revision};
@@ -295,22 +295,6 @@ fn check_failed_checkout<H: HashKind>(
         return Err(Error::invalid("new worktree index changed"));
     }
     Ok(original.is_some())
-}
-
-// Both index and checkout hooks can stage files, but must leave a usable index.
-fn check_result_index<H: HashKind>(path: &Path, verified: Option<Stamp>) -> Result<Stamp> {
-    let Some(current) = Stamp::get(path)? else {
-        return Err(Error::invalid("missing worktree index after checkout"));
-    };
-    if Some(current) != verified {
-        let snapshot = crate::stage::Snapshot::<H>::read_for_lookup(path)
-            .map_err(|e| Error::invalid(format!("invalid worktree index after checkout: {e}")))?;
-        snapshot.index.verify_checksum()?;
-        if !current.matches(path) || snapshot.metadata.as_ref().map(Stamp::from_metadata) != Some(current) {
-            return Err(Error::invalid("worktree index changed during verification"));
-        }
-    }
-    Ok(current)
 }
 
 fn orphan_hint(ctx: &Context<'_>, branch: Option<&OsStr>, path: &std::path::Path) -> Result<()> {
@@ -1039,7 +1023,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                         patterns.as_deref(),
                     )?;
                 } else {
-                    verified_index = Some(check_result_index::<H>(&child.repo.layout.index_file, None)?);
+                    verified_index = check_result_index::<H>(&child.repo.layout.index_file, None)?;
                 }
                 Ok(())
             })
@@ -1153,7 +1137,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             {
                 return Err(Error::invalid("worktree registration changed after checkout"));
             }
-            check_result_index::<H>(index, Some(before))?;
+            check_result_index::<H>(index, before)?;
             check_head()?;
             return Ok(ExitStatus::Success);
         }

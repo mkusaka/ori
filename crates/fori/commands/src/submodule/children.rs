@@ -19,11 +19,28 @@ pub(super) fn identity(path: &Path) -> Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Location {
     pub(super) root: (u64, u64),
     pub(super) admin: (u64, u64),
     pub(super) gitfile: Option<Stamp>,
+}
+
+pub(super) struct Attachment<H: HashKind> {
+    location: Location,
+    index: Option<Stamp>,
+    pub(super) head: fori_refs::Resolved<H>,
+}
+
+impl<H: HashKind> Attachment<H> {
+    pub(super) fn check(&self, repo: &Repository) -> Result<()> {
+        self.location.check(repo)?;
+        self.location.check_index::<H>(repo, self.index)?;
+        if crate::revision::head::<H>(&repo.layout)? != self.head {
+            return Err(Error::invalid("submodule changed during registration"));
+        }
+        Ok(())
+    }
 }
 
 impl Location {
@@ -47,13 +64,19 @@ impl Location {
         Ok(())
     }
 
-    // A failed first checkout can leave HEAD and partial files but no index.
-    // Allow independent staging: it is the existence, not the generation, that matters.
-    pub(super) fn check_index(&self, repo: &Repository) -> Result<()> {
-        if self.gitfile.is_some() && Stamp::get(&repo.layout.index_file)?.is_none() {
-            return Err(Error::invalid("submodule index changed: incomplete submodule checkout"));
+    fn check_index<H: HashKind>(&self, repo: &Repository, verified: Option<Stamp>) -> Result<Option<Stamp>> {
+        let path = &repo.layout.index_file;
+        if self.gitfile.is_none() && Stamp::get(path)?.is_none() {
+            return Ok(None);
         }
-        Ok(())
+        crate::worktree::check_result_index::<H>(path, verified)
+            .map_err(|e| Error::invalid(format!("submodule index changed: {e}")))
+    }
+
+    pub(super) fn attachment<H: HashKind>(self, repo: &Repository) -> Result<Attachment<H>> {
+        let index = self.check_index::<H>(repo, None)?;
+        let head = crate::revision::head::<H>(&repo.layout)?;
+        Ok(Attachment { location: self, index, head })
     }
 
     // Checkout intentionally changes HEAD and the index. A successful hook
@@ -63,14 +86,13 @@ impl Location {
         repo: &Repository,
         target: fori_core::Id<H>,
         name: &[u8],
-    ) -> Result<fori_refs::Resolved<H>> {
+    ) -> Result<Attachment<H>> {
         self.check(repo)?;
-        self.check_index(repo)?;
-        let head = crate::revision::head::<H>(&repo.layout)?;
-        if head.name != name || head.id != Some(target) {
+        let result = self.attachment::<H>(repo)?;
+        if result.head.name != name || result.head.id != Some(target) {
             return Err(Error::invalid("submodule HEAD changed during checkout"));
         }
-        Ok(head)
+        Ok(result)
     }
 }
 

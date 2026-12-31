@@ -1,6 +1,6 @@
 //! Worktree registrations live in the common directory. Read HEAD through
 //! scoped reference names, never by parsing a per-worktree HEAD file.
-use crate::{Context, ExitStatus, effects::refs, output_error};
+use crate::{Context, ExitStatus, effects::refs, output_error, prune_packed::Stamp, stage::Snapshot};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_refs::{RefName, RefStore, Target};
 use std::{
@@ -17,6 +17,35 @@ mod manage;
 mod selection;
 
 pub(crate) use manage::writable;
+
+// Hooks may stage files, but must leave a usable checkout index.
+pub(crate) fn read_result_index<H: HashKind>(path: &Path) -> Result<Snapshot<H>> {
+    let current = Stamp::get(path)?.ok_or_else(|| Error::invalid("missing worktree index after checkout"))?;
+    let snapshot = Snapshot::<H>::read_for_lookup(path)
+        .map_err(|e| Error::invalid(format!("invalid worktree index after checkout: {e}")))?;
+    if snapshot.index.shared_base().is_some() {
+        // Snapshot verifies the shared base, but expansion replaces the delta checksum.
+        fori_index::Index::<H>::parse(snapshot.index.original_bytes().to_vec())?.verify_checksum()?;
+    } else {
+        snapshot.index.verify_checksum()?;
+    }
+    if !current.matches(path) || snapshot.metadata.as_ref().map(Stamp::from_metadata) != Some(current) {
+        return Err(Error::invalid("worktree index changed during verification"));
+    }
+    Ok(snapshot)
+}
+
+pub(crate) fn check_result_index<H: HashKind>(path: &Path, verified: Option<Stamp>) -> Result<Option<Stamp>> {
+    if verified.is_some_and(|stamp| stamp.matches(path)) {
+        return Ok(verified);
+    }
+    let snapshot = read_result_index::<H>(path)?;
+    // A delta stamp alone cannot vouch for the separate shared file.
+    if snapshot.index.shared_base().is_some() {
+        return Ok(None);
+    }
+    Ok(snapshot.metadata.as_ref().map(Stamp::from_metadata))
+}
 
 pub(crate) struct Registration {
     pub(crate) dir: PathBuf,
