@@ -84,6 +84,7 @@ MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 PACK_ENTRY = "crates/fori/odb/src/pack/entry.rs"
+GRAPH_BOUNDS = "crates/fori/history/src/graph/bounds.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_STAT = "crates/fori/index/src/stat.rs"
 INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
@@ -2187,6 +2188,11 @@ PROOFS = [
         ("size", PACK_ENTRY, "shift += 7;", "shift += 6;", "invariant not satisfied at end of loop body"),
         ("ofs", PACK_ENTRY, "value.checked_add(1)?", "value.checked_add(0)?", "invariant not satisfied at end of loop body"),
         ("base", PACK_ENTRY, "(pos >= 12).then_some(pos)", "(pos >= 11).then_some(pos)", "postcondition not satisfied"),
+    ]),
+    ("F148", "verus", "compat/verify/fori_graph.rs", set(), [
+        ("table", GRAPH_BOUNDS, "from != end || tag != [0; 4]", "tag != [0; 4]", "postcondition not satisfied"),
+        ("row", GRAPH_BOUNDS, "(end <= chunk.end).then_some", "(start <= chunk.end).then_some", "postcondition not satisfied"),
+        ("window", GRAPH_BOUNDS, "start / PAGE != (end - width) / PAGE", "start / PAGE != (end - 1) / PAGE", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

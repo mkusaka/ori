@@ -97,6 +97,40 @@ fn clipped_buckets_preserve_midpoints_for_hits_misses_and_duplicate_rows() -> Te
 }
 
 #[test]
+fn chunk_directory_bounds_a_crossing_row_before_the_next_chunk() -> Test {
+    let mut header = b"CGPH\x01\x02\x03\0".to_vec();
+    for (tag, offset) in [(b"OIDL", 4080u64), (b"TEST", 4144), (b"CDAT", 4144), (b"\0\0\0\0", 4192)] {
+        header.extend_from_slice(tag);
+        header.extend_from_slice(&offset.to_be_bytes());
+    }
+    let chunks = Chunks::parse(&header, 3, 4192).ok_or("directory without payload")?;
+    assert_eq!(chunks.ids, 4080..4144);
+    assert_eq!(chunks.data, 4144..4192);
+    let mut data = vec![0; 4192];
+    data[4080..4112].fill(1);
+    data[4112..4144].fill(2);
+    data[4144..].fill(3);
+    let image = image(data, true)?;
+    assert_eq!(image.row(&chunks.ids, 0, 32), Some(&[1; 32][..]));
+    assert_eq!(image.row(&chunks.ids, 1, 32), Some(&[2; 32][..]));
+    assert_eq!(image.row(&chunks.data, 0, 48), Some(&[3; 48][..]));
+    GETS.set(0);
+    assert!(image.rows(&chunks.ids, 0..2, 32).is_none());
+    assert!(image.row(&chunks.ids, 2, 32).is_none());
+    assert!(image.row(&chunks.ids, usize::MAX, 32).is_none());
+    assert_eq!(GETS.get(), 0);
+    assert!(Chunks::parse(&header[..55], 3, 4192).is_none());
+    for (pos, value) in [(12, 55u64), (24, 4079), (36, u64::MAX), (48, 4191)] {
+        let mut bad = header.clone();
+        bad[pos..pos + 8].copy_from_slice(&value.to_be_bytes());
+        assert!(Chunks::parse(&bad, 3, 4192).is_none());
+    }
+    header[44] = 1;
+    assert!(Chunks::parse(&header, 3, 4192).is_none());
+    Ok(())
+}
+
+#[test]
 fn overlap_is_only_used_for_rows_starting_in_the_borrowed_page() -> Test {
     let crossing = layer::<Sha256>(16380, &[0, 1, 2, 3], true)?;
     let image = &crossing.bytes;

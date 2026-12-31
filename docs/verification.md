@@ -3610,6 +3610,36 @@ stream splits and a contiguous buffer at the maximum size and a base of
 12, including the exact cursor after overflow. Controls change the size
 shift, omit the distance bias or allow a base inside the pack header.
 
+### F148–F150 — commit-graph chunk offsets and row windows (F148 root)
+
+`compat/verify/fori_graph.rs` imports `crates/fori/history/src/graph/bounds.rs`.
+Offsets are local to one graph layer. The supplied body end excludes the
+checksum; the input may cover just the header and directory.
+
+* F148: `start` and `table` check the directory of `count + 1` entries
+  after the eight-byte header. Every offset is at least the end of the
+  directory, nondecreasing and at most the body end. The terminal entry
+  has a zero tag and points exactly to that end. Equal offsets allow empty
+  chunks. `select` proves that `span` on any adjacent pair at stride 12
+  returns precisely the corresponding in-body range. Both production
+  passes use `graph::wide` at index zero under a big-endian load contract;
+  `read` is a checked bytewise witness, not a proof of `from_be_bytes`.
+* F149: `row` checks the product and both additions. For a selected chunk
+  of exactly `n` fixed-width rows, `lookup` proves acceptance exactly for
+  indices below `n` and containment in that chunk. A width from 1 to 64
+  fits the page record limit even at the last byte of a page.
+* F150: `window` rejects empty or reversed byte ranges and overruns. For
+  positive widths through 64, `batch` relates every row of a nonempty
+  window to scalar lookup. A paged window requires the first and last
+  row starts on the same 4096-byte page. All intervening starts then lie
+  on it too; the final row may finish in the 64-byte overlap. The entire
+  window fits the `record_limit` used by the page reader.
+
+The enclosing tag dispatch, duplicate and required-chunk checks, hash and
+file validation, page I/O, global parent positions and search algorithm
+are outside this proof. Controls drop the terminal offset equality, check
+only a row's start and use the last byte instead of the last row start.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

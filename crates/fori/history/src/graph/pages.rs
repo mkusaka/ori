@@ -2,8 +2,7 @@
 //! Overlap page ends so even a crossing SHA-256 CDAT row can be borrowed.
 use std::{fs::File, ops::Range, os::unix::fs::FileExt, path::Path, sync::OnceLock};
 
-pub(super) const PAGE: usize = 4096;
-const OVERLAP: usize = 64;
+use super::bounds::{OVERLAP, PAGE, record_limit};
 const GROUP: usize = 512;
 type Page = OnceLock<Option<Box<[u8]>>>;
 type Group = OnceLock<Box<[Page]>>;
@@ -56,10 +55,6 @@ impl Pages {
         }
     }
 
-    pub(super) fn record_limit(start: usize) -> usize {
-        PAGE + OVERLAP - start % PAGE
-    }
-
     pub(super) fn get(&self, range: Range<usize>) -> Option<&[u8]> {
         let len = self.len();
         if range.end > len || range.start > range.end {
@@ -71,7 +66,7 @@ impl Pages {
         let page = range.start / PAGE;
         let offset = range.start % PAGE;
         let end = offset.checked_add(range.len())?;
-        if range.len() > Self::record_limit(range.start) {
+        if range.len() > record_limit(range.start) {
             return None;
         }
         // Keep the same record limit for optional Bloom filters and extra

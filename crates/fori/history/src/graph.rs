@@ -6,6 +6,7 @@ use std::path::Path;
 use fori_core::{Format, HashKind, Id};
 
 mod bloom;
+mod bounds;
 mod pages;
 #[cfg(test)]
 mod search_tests;
@@ -56,19 +57,8 @@ struct Chunks {
 impl Chunks {
     fn parse(bytes: &[u8], count: u8, len: usize) -> Option<Self> {
         let mut out = Self::default();
-        let table_len = 12 * (usize::from(count) + 1);
-        let table = bytes.get(8..)?.get(..table_len)?;
-        let mut from = 8 + table_len;
-        for entry in table.as_chunks::<12>().0 {
-            let offset = usize::try_from(wide(entry.get(4..)?, 0)?).ok()?;
-            if offset < from || offset > len {
-                return None;
-            }
-            from = offset;
-        }
-        if from != len || table.last_chunk::<12>()?.get(..4)? != [0; 4] {
-            return None;
-        }
+        let read = |data: &[u8]| wide(data, 0);
+        let table = bounds::table(bytes, count, len, read)?;
         for pair in table.windows(24).step_by(12) {
             let field = match pair.get(..4)? {
                 b"OIDF" => &mut out.fanout,
@@ -86,8 +76,7 @@ impl Chunks {
             if field.start != 0 {
                 return None;
             }
-            *field =
-                usize::try_from(wide(pair.get(4..)?, 0)?).ok()?..usize::try_from(wide(pair.get(16..)?, 0)?).ok()?;
+            *field = bounds::span(pair, read)?;
         }
         Some(out)
     }
@@ -144,24 +133,11 @@ impl Image {
     // Only combine rows whose starts use the same page. Overlap bytes
     // belong to a crossing record, not to a new row on the next page.
     fn rows(&self, chunk: &Range<usize>, rows: Range<usize>, width: usize) -> Option<&[u8]> {
-        let start = chunk.start.checked_add(rows.start.checked_mul(width)?)?;
-        let end = chunk.start.checked_add(rows.end.checked_mul(width)?)?;
-        if start >= end || end > chunk.end {
-            return None;
-        }
-        if matches!(self, Self::Paged(_)) && start / pages::PAGE != (end - width) / pages::PAGE {
-            return None;
-        }
-        self.get(start..end)
+        self.get(bounds::window(chunk, rows, width, matches!(self, Self::Paged(_)))?)
     }
 
     fn row(&self, chunk: &Range<usize>, index: usize, width: usize) -> Option<&[u8]> {
-        let start = chunk.start.checked_add(index.checked_mul(width)?)?;
-        let end = start.checked_add(width)?;
-        if end > chunk.end {
-            return None;
-        }
-        self.get(start..end)
+        self.get(bounds::row(chunk, index, width)?)
     }
 }
 
@@ -228,7 +204,7 @@ impl<H: HashKind> Layer<H> {
         if usize::from(depth) != bases.len() {
             return None;
         }
-        let mut chunks = Chunks::parse(bytes.get(0..8 + 12 * (usize::from(count) + 1))?, count, len)?;
+        let mut chunks = Chunks::parse(bytes.get(0..bounds::start(count))?, count, len)?;
         let checksum = Id::from_bytes(bytes.get(len..bytes.len())?)?;
         let required = bases.len().checked_mul(H::LEN)?;
         if chunks.base.len() < required {
@@ -411,7 +387,7 @@ impl<H: HashKind> Layer<H> {
         let remaining = chunk.end.saturating_sub(start) / 4;
         let available = match &self.bytes {
             Image::Full(_) => remaining,
-            Image::Paged(_) => remaining.min(pages::Pages::record_limit(start) / 4),
+            Image::Paged(_) => remaining.min(bounds::record_limit(start) / 4),
         };
         if available != 0 {
             let edges = self.bytes.get(start..start + available * 4)?;
