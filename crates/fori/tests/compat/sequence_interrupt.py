@@ -304,6 +304,7 @@ def check_retry(base, trace, kind):
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
         check_graph_exec(base/'graph-exec', kind)
+        check_graph_updates(base/'graph-updates', kind)
         check_signer_headers(base/'signer-headers', kind)
         check_verifier_peer(base/'verifier-peer', kind)
         check_verifier_paths(base/'verifier-paths', kind)
@@ -1443,6 +1444,55 @@ def check_signer_headers(base, kind):
             assert r.call(tool, [command, *valid])[0] == 0
             assert calls.read_bytes() == b'ok\n'*len(valid)
             calls.unlink()
+
+
+def check_graph_updates(base, kind):
+    from scenarios.sequence import merge_spine
+    for event in ('replace', 'remove', 'write', 'occupied', 'missing'):
+        r = Repo(base/event/'repo', TOOLS[0], kind)
+        merge_spine(r)
+        r.setup('branch', 'middle', 'HEAD^')
+        old = r.setup('rev-parse', 'main', 'topic', 'middle')
+        r.env.update(GIT_SEQUENCE_EDITOR=':', GIT_COMMITTER_DATE='1700001000 +0000')
+        args = ['rebase', '-fir', '--update-refs', 'start']
+        journal = r.root/'.git/rebase-merge'
+        path = journal/'update-refs'
+        if event == 'occupied':
+            r.setup('worktree', 'add', '-q', '../peer', 'topic')
+            r.env['GIT_SEQUENCE_EDITOR'] = 'cp "$1" .git/seen; :'
+            code, _, err = r.call(TOOLS[1], args)
+            assert code == 0 and not journal.exists(), err
+            seen = (r.root/'.git/seen').read_bytes()
+            assert b'# Ref refs/heads/topic checked out at ' in seen and b'update-ref refs/heads/topic' not in seen
+            assert r.setup('rev-parse', 'topic') == r.setup('-C', '../peer', 'rev-parse', 'HEAD') == old.splitlines(True)[1]
+            assert r.setup('rev-parse', 'middle') == r.setup('rev-parse', 'HEAD^') != old.splitlines(True)[2]
+        elif event == 'missing':
+            r.env['GIT_SEQUENCE_EDITOR'] = '''awk '{print} /^update-ref/ && ++n==1 {print "break"}' "$1" >new && mv new "$1"; :'''
+            assert r.call(TOOLS[0], args)[0] == 0
+            data = path.read_bytes()
+            path.unlink()
+            before = r.state(raw=True)
+            code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+            assert code == 128 and b'missing update-ref reservation' in err and r.state(raw=True) == before, err
+            path.write_bytes(data)
+            code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+            assert code == 0 and not journal.exists(), err
+            assert r.setup('rev-parse', 'middle', 'topic') == r.setup('rev-parse', 'HEAD^', 'HEAD^^2')
+        else:
+            action = {'replace': 'cp .git/saved "$p.new" && mv "$p.new" "$p"',
+                      'write': 'echo foreign >"$p"', 'remove': 'rm "$p"'}[event]
+            command = 'p=.git/rebase-merge/update-refs; cp "$p" .git/saved && '+action
+            code, _, err = r.call(TOOLS[1], args+['-x', command])
+            assert code == 128 and b'update-refs changed during rebase' in err, err
+            assert r.setup('rev-parse', 'main', 'topic', 'middle') == old
+            assert (journal/'done').read_bytes().endswith(b'exec '+command.encode()+b'\n')
+            assert (journal/'git-rebase-todo').read_bytes().startswith(b'update-ref refs/heads/topic\n')
+            saved = (r.root/'.git/saved').read_bytes()
+            assert not path.exists() if event == 'remove' else path.read_bytes() == (b'foreign\n' if event == 'write' else saved)
+            path.write_bytes(saved)
+            assert r.call(TOOLS[1], ['rebase', '--abort'])[0] == 0
+            assert r.setup('rev-parse', 'main', 'topic', 'middle') == old and not journal.exists()
+        r.setup('fsck', '--full', '--strict')
 
 
 def check_graph_exec(base, kind):

@@ -201,6 +201,9 @@ pub(super) fn render<H: HashKind>(
             continue;
         }
         if line == b"\n" {
+            if short.is_none() && (out.is_empty() || out.ends_with(b"\n\n")) {
+                continue;
+            }
             out.extend_from_slice(line);
             continue;
         }
@@ -245,7 +248,7 @@ pub(super) fn render<H: HashKind>(
 
 // Only the editor and its backup get short verbs. The sequencer expands
 // them when writing the executable list, including the done journal.
-fn editor_verbs(text: &[u8]) -> Vec<u8> {
+pub(super) fn editor_verbs(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for line in text.split_inclusive(|&b| b == b'\n') {
         let (op, _) = word(line);
@@ -270,7 +273,15 @@ pub(super) fn help<'a>(ctx: &Context<'_>, text: &'a [u8], commands: usize) -> Re
         return Ok(text.into());
     }
     let (lines, footer) = text.split_at_checked(commands).ok_or_else(|| Error::corrupt("invalid todo"))?;
-    let mut out = lines.to_vec();
+    let mut out = Vec::with_capacity(text.len());
+    for line in lines.split_inclusive(|&b| b == b'\n') {
+        if let Some(comment) = line.strip_prefix(b"#") {
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(comment);
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
     for line in footer.split_inclusive(|&b| b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"#") {
             out.extend_from_slice(prefix);
@@ -342,6 +353,10 @@ pub(super) fn initial<H: HashKind>(
 ) -> Result<Edited<Vec<u8>>> {
     let (lines, footer) = backup.split_at_checked(commands).ok_or_else(|| Error::corrupt("invalid todo"))?;
     let mut template = render(ctx, objects, lines, Some(minimum))?;
+    // A generated update-ref item includes its own separator before the footer.
+    if lines.ends_with(b"\n\n") {
+        template.push(b'\n');
+    }
     let abbreviated;
     let lines = if ctx.repo.config.boolean("rebase.abbreviatecommands", false)? {
         template = editor_verbs(&template);
@@ -350,9 +365,9 @@ pub(super) fn initial<H: HashKind>(
     } else {
         lines
     };
-    let footer = help(ctx, footer, 0)?;
-    template.extend_from_slice(&footer);
-    state::state(ctx, "rebase-merge/git-rebase-todo.backup", &[lines, &footer].concat())?;
+    template.extend_from_slice(&help(ctx, footer, 0)?);
+    let full = [lines, footer].concat();
+    state::state(ctx, "rebase-merge/git-rebase-todo.backup", &help(ctx, &full, lines.len())?)?;
     checked(ctx, objects, backup, &template)
 }
 

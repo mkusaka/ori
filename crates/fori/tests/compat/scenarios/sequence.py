@@ -4062,6 +4062,86 @@ def invalid_todo(mode):
     return run
 
 
+def graph_updates(mode):
+    def run(r):
+        args = ['rebase', '-f', '-i', '-r', '--update-refs', 'start']
+        linear = mode.startswith('linear') or mode == 'simple'
+        if linear:
+            divergence(r, False)
+            args[-1] = 'topic'
+            if mode != 'simple':
+                args.remove('-r')
+        else:
+            merge_spine(r)
+            r.setup('branch', 'middle', 'HEAD^')
+            if mode == 'one':
+                r.setup('reset', '-q', '--hard', 'HEAD^')
+            if mode == 'root':
+                r.setup('mktree', data=b'')
+                args[-1] = '--root'
+            if mode == 'empty':
+                args[-1] = 'HEAD'
+        r.setup('branch', 'alias')
+        original = r.setup('rev-parse', 'main', 'topic')
+        if mode == 'multi':
+            r.setup('branch', 'also', 'topic')
+            r.setup('branch', 'twice', 'HEAD^')
+        if mode.startswith('non'):
+            args.remove('-i')
+        if mode in ('short', 'non-short'):
+            r.setup('config', 'rebase.abbreviateCommands', 'true')
+        if mode == 'custom':
+            r.setup('config', 'core.commentString', '//')
+        if mode == 'config':
+            args.remove('--update-refs')
+            r.setup('config', 'rebase.updateRefs', 'true')
+        if mode in ('hook', 'rename'):
+            command = b'added topic' if mode == 'hook' else b'-m topic renamed'
+            r.write('.git/hooks/pre-rebase', b'#!/bin/sh\n"$TEST_GIT" branch '+command+b'\n').chmod(0o755)
+        if mode.endswith('amend'):
+            args += ['-x', '"$TEST_GIT" commit -q --amend -m edited']
+        failed = mode in ('fail', 'non-fail', 'non-short', 'linear-fail')
+        if failed:
+            args += ['-x', 'false']
+        editor = 'cp "$1" .git/seen; :'
+        if mode in ('pause', 'abort', 'mid'):
+            row = 3 if mode == 'mid' else 1
+            editor += f'''; awk '{{print}} /^update-ref/ && ++n=={row} {{print "break"}}' "$1" >new && mv new "$1"; :'''
+        if mode in ('custom', 'short', 'linear-end'):
+            editor += '; echo break >>"$1"; :'
+        if mode == 'delete':
+            editor += '; grep -v "^update-ref refs/heads/topic" "$1" >new && mv new "$1"; :'
+        r.env.update(GIT_SEQUENCE_EDITOR=editor, GIT_COMMITTER_DATE='1700001000 +0000', TEST_GIT=str(r.git))
+        yield step(*args)
+        journal = r.root/'.git/rebase-merge'
+        if failed:
+            key = b'alias' if linear else b'topic'
+            assert (journal/'git-rebase-todo').read_bytes().startswith(b'update-ref refs/heads/'+key+b'\n')
+            assert (journal/'done').read_bytes().endswith(b'exec false\n')
+        if failed or mode in ('pause', 'abort', 'mid', 'custom', 'short', 'linear-end'):
+            assert r.setup('rev-parse', 'main', 'topic') == original
+            yield step('rebase', '--abort' if failed or mode == 'abort' else '--continue')
+        assert not journal.exists()
+        assert r.setup('rev-parse', 'alias') == r.setup('rev-parse', 'HEAD')
+        if failed or mode in ('abort', 'empty'):
+            assert r.setup('rev-parse', 'main', 'topic') == original
+        elif not linear:
+            tip = 'HEAD' if mode == 'one' else 'HEAD^'
+            assert r.setup('rev-parse', 'middle') == r.setup('rev-parse', tip)
+            side = r.setup('rev-parse', tip+'^2')
+            if mode == 'delete':
+                assert r.setup('rev-parse', 'topic') != side
+            else:
+                assert r.setup('rev-parse', 'renamed' if mode == 'rename' else 'topic') == side
+            if mode == 'hook':
+                assert r.setup('rev-parse', 'added') == side
+            if mode == 'multi':
+                assert r.setup('rev-parse', 'also', 'twice') == r.setup('rev-parse', 'topic', 'middle')
+            if mode != 'one':
+                assert r.setup('rev-parse', 'other') == r.setup('rev-parse', 'HEAD^2')
+    return run
+
+
 def update_checkpoints(mode):
     def run(r):
         divergence(r, False)
@@ -7427,6 +7507,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-rr-abort': rebase_rerere_lock('abort'),
          'sequence.rebase-rr-skip': rebase_rerere_lock('skip'),
          'sequence.rebase-resolve-undo': rebase_resolve_undo,
+         **{'sequence.graph-updates-' + m: graph_updates(m) for m in (
+             'linear', 'linear-amend', 'linear-fail', 'linear-end', 'simple', 'one', 'spine', 'root', 'empty',
+             'short', 'amend', 'multi', 'hook', 'pause', 'mid', 'abort', 'delete', 'non', 'rename', 'custom',
+             'config', 'fail', 'non-fail', 'non-short')},
          'sequence.update-editor-pre': update_editor('pre'),
          'sequence.update-editor-move': update_editor('move'),
          'sequence.update-editor-delete': update_editor('delete'),

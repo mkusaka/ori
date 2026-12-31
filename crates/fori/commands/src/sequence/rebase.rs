@@ -1346,7 +1346,7 @@ fn start<H: HashKind>(
         }
     }
     drop(walk);
-    if request.merges && (request.update_refs || request.autosquash || request.signoff || request.author_date) {
+    if request.merges && (request.autosquash || request.signoff || request.author_date) {
         return Err(Error::unsupported("combined rebase graph options"));
     }
     // An unchanged merge graph must not move a cousin's fork onto the upstream.
@@ -1443,37 +1443,39 @@ fn start<H: HashKind>(
     } else {
         journal::Instructions::new(ctx, &objects, request.merges)?
     };
+    // Both interactive and unattended backups may abbreviate commands.
+    if !request.apply {
+        ctx.repo.config.boolean("rebase.abbreviatecommands", false)?;
+    }
     let minimum = machine.minimum;
-    let plan = |ctx: &Context<'_>, steps: &[fold::Step<H>], updates: &mut updates::Updates<H>| {
-        let branches = if request.update_refs {
-            let branches = updates::branches(ctx, &*refs, &ids, branch, request.interactive, updates)?;
-            if request.autosquash { updates::reorder(&ids, steps, branches) } else { branches }
-        } else {
-            Default::default()
+    let plan = |ctx: &Context<'_>,
+                machine: &Replay<'_, H>,
+                request: &Request<'_>,
+                graph: &mut fori_history::History<'_, H>,
+                updates: &mut updates::Updates<H>|
+     -> Result<_> {
+        let Some(graph_ids) = graph_ids.as_ref() else {
+            let steps = fold::order(&objects, &ids, request.autosquash)?;
+            let branches = if request.update_refs {
+                let branches = updates::branches(ctx, &*refs, &ids, branch, request.interactive, updates)?;
+                if request.autosquash { updates::reorder(&ids, &steps, branches) } else { branches }
+            } else {
+                Default::default()
+            };
+            let journal = Journal::plan(&lines, &steps, (upstream, before), onto, minimum, &request.exec, &branches)?;
+            return Ok((journal, steps));
         };
-        Journal::plan(&lines, steps, (upstream, before), onto, minimum, &request.exec, &branches)
-    };
-    let mut updates = updates::Updates::new();
-    let (mut journal, steps) = if let Some(graph_ids) = graph_ids {
         let text = if graph_ids.is_empty() && join.is_none() {
             // With no original tip to walk Git emits the initial label only.
             // A nonempty range filtered down to zero still has a reset.
             b"label onto\n".to_vec()
         } else if joins > 1 {
-            match topology::branches(
-                &machine,
-                (&graph_ids, &ids),
-                (before, range_base),
-                joins,
-                &request,
-                &mut graph,
-                &lines,
-            ) {
+            match topology::branches(machine, (graph_ids, &ids), (before, range_base), joins, request, graph, &lines) {
                 Err(e)
                     if !request.force
                         && !request.cousins
                         && upstream == Some(onto)
-                        && graph_ids == ids
+                        && graph_ids == &ids
                         && matches!(e.reason(), fori_core::Reason::Unsupported(_)) =>
                 {
                     topology::spine(&lines, before, onto, joins)?
@@ -1482,22 +1484,28 @@ fn start<H: HashKind>(
             }
         } else {
             topology::generate(
-                &machine,
-                &graph_ids,
+                machine,
+                graph_ids,
                 &ids,
                 before,
                 join,
-                (range_base.filter(|id| *id == onto && !request.cousins), &request),
+                (range_base.filter(|id| *id == onto && !request.cousins), request),
                 &lines,
             )?
         };
-        let text = topology::with_exec(text, &request.exec);
         let (journal, steps, _) = Journal::resume::<H>(Vec::new(), &text)?;
-        (journal.help(&objects, (upstream, before), onto, machine.minimum)?, steps)
-    } else {
-        let steps = fold::order(&objects, &ids, request.autosquash)?;
-        (plan(ctx, &steps, &mut updates)?, steps)
+        let branches = if request.update_refs {
+            // The range's ordinary picks exclude merges; the emitted program includes both.
+            let targets: Vec<_> = steps.iter().map(|step| step.id).collect();
+            updates::branches(ctx, &*refs, &targets, branch, true, updates)?
+        } else {
+            Default::default()
+        };
+        let journal = journal.graph(&steps, &request.exec, &branches)?;
+        Ok((journal.help(&objects, (upstream, before), onto, minimum)?, steps))
     };
+    let mut updates = updates::Updates::new();
+    let (mut journal, steps) = plan(ctx, &machine, &request, &mut graph, &mut updates)?;
     let inputs = match steps.as_slice() {
         [step] if !pull && !request.apply && !request.merges && synthetic.is_none() => {
             super::promised::Inputs::prepare(ctx, &machine, tree, step.id)?
@@ -1618,7 +1626,11 @@ fn start<H: HashKind>(
             // Git selects branch decorations after pre-rebase, but before the sequence editor.
             if request.update_refs {
                 updates = updates::Updates::new();
-                journal = plan(ctx, &steps, &mut updates)?;
+                let (next, order) = plan(ctx, &machine, &request, &mut graph, &mut updates)?;
+                if order != steps {
+                    return Err(Error::invalid("rebase plan changed during pre-rebase hook"));
+                }
+                journal = next;
             }
         }
     }
@@ -2200,6 +2212,9 @@ impl<H: HashKind> Chain<H> {
         } else {
             None
         };
+        if resume.is_none() && request.merges && !request.interactive {
+            journal.strip_headings::<H>()?;
+        }
         let mut visible = if observed { initial_tree } else { self.end.tree };
         // Continuing a resolution already published the index. A redundant
         // checkout would erase REUC; only another pick or reset may do that.
@@ -2376,6 +2391,10 @@ impl<H: HashKind> Chain<H> {
             // Keep a displaced reset pending. Never check out a newer revision and
             // then publish children that were prepared on the previous one.
             let (verb, args) = edit::word(journal.line(pos)?);
+            if matches!(verb, b"update-ref" | b"u") {
+                updates.check(ctx)?;
+                check_checkout(refs, b"HEAD", head)?;
+            }
             let reset = if matches!(verb, b"reset" | b"t") {
                 let key = topology::reset_key(args);
                 let target = match labels.reset(refs, key)? {
@@ -2468,6 +2487,7 @@ impl<H: HashKind> Chain<H> {
                         ));
                     }
                     labels.check(refs)?;
+                    updates.check(ctx)?;
                     reload_from = Some(head);
                     refresh_draft = true;
                     head = next;

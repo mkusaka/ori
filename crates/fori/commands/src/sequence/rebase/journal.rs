@@ -219,6 +219,62 @@ impl<'a, H: HashKind> Instructions<'a, H> {
 }
 
 impl Journal {
+    fn after<H: HashKind>(&mut self, id: Id<H>, exec: &[&[u8]], branches: &super::updates::Decorations<H>) {
+        // An exec may amend HEAD. Record the resulting tip, not the original pick.
+        for command in exec {
+            self.text.extend_from_slice(b"exec ");
+            self.text.extend_from_slice(command);
+            self.text.push(b'\n');
+            self.ends.push(self.text.len());
+        }
+        if let Some(names) = branches.get(&id) {
+            for (name, occupied) in names.iter().rev() {
+                if let Some(path) = occupied {
+                    self.text.extend_from_slice(b"# Ref ");
+                    self.text.extend_from_slice(name);
+                    self.text.extend_from_slice(b" checked out at '");
+                    fori_diff::quote_path(&mut self.text, path.as_os_str().as_encoded_bytes(), false);
+                    self.text.extend_from_slice(b"'\n\n");
+                    if let Some(end) = self.ends.last_mut() {
+                        *end = self.text.len();
+                    }
+                    continue;
+                }
+                self.text.extend_from_slice(b"update-ref ");
+                self.text.extend_from_slice(name);
+                self.text.extend_from_slice(b"\n\n");
+                self.ends.push(self.text.len());
+            }
+        }
+    }
+
+    pub(super) fn graph<H: HashKind>(
+        self,
+        steps: &[Step<H>],
+        exec: &[&[u8]],
+        branches: &super::updates::Decorations<H>,
+    ) -> Result<Self> {
+        if exec.is_empty() && branches.is_empty() {
+            return Ok(self);
+        }
+        let mut out = Self { text: Vec::with_capacity(self.text.len()), ends: Vec::new(), completed: 0 };
+        let mut steps = steps.iter();
+        let mut start = 0;
+        for (i, &end) in self.ends.iter().enumerate() {
+            out.text.extend_from_slice(self.text.get(start..end).ok_or_else(|| Error::corrupt("invalid rebase row"))?);
+            out.ends.push(out.text.len());
+            start = end;
+            if matches!(super::edit::word(self.line(i)?).0, b"pick" | b"merge") {
+                let step = steps.next().ok_or_else(|| Error::corrupt("missing rebase step"))?;
+                out.after(step.id, exec, branches);
+            }
+        }
+        if steps.next().is_some() {
+            return Err(Error::corrupt("unmatched rebase step"));
+        }
+        Ok(out)
+    }
+
     pub(super) fn plan<H: HashKind>(
         lines: &Instructions<'_, H>,
         ids: &[Step<H>],
@@ -228,56 +284,30 @@ impl Journal {
         exec: &[&[u8]],
         branches: &super::updates::Decorations<H>,
     ) -> Result<Self> {
-        let mut text = Vec::new();
-        let mut ends = Vec::new();
+        let mut journal = Self { text: Vec::new(), ends: Vec::new(), completed: 0 };
         let mut scratch = Vec::new();
         let objects = lines.objects;
         let mut parent = Vec::new();
         for (i, &step) in ids.iter().enumerate() {
             let id = step.id;
             objects.read(&id, &mut scratch)?;
+            let Self { text, ends, .. } = &mut journal;
             text.extend_from_slice(step.verb());
             text.extend_from_slice(id.hex().as_bytes());
             text.push(b' ');
-            lines.render(id, &scratch, Some(&mut parent), &mut text)?;
+            lines.render(id, &scratch, Some(&mut parent), text)?;
             text.push(b'\n');
             ends.push(text.len());
-            if let Some(names) = branches.get(&id) {
-                for (name, occupied) in names.iter().rev() {
-                    if let Some(path) = occupied {
-                        text.extend_from_slice(b"# Ref ");
-                        text.extend_from_slice(name);
-                        text.extend_from_slice(b" checked out at '");
-                        fori_diff::quote_path(&mut text, path.as_os_str().as_encoded_bytes(), false);
-                        text.extend_from_slice(b"'\n");
-                        if let Some(end) = ends.last_mut() {
-                            *end = text.len();
-                        }
-                        continue;
-                    }
-                    text.extend_from_slice(b"update-ref ");
-                    text.extend_from_slice(name);
-                    text.extend_from_slice(b"\n\n");
-                    ends.push(text.len());
-                }
-            }
-            if ids.get(i.saturating_add(1)).is_some_and(|s| s.mode != Mode::Pick) {
-                continue;
-            }
-            for command in exec {
-                text.extend_from_slice(b"exec ");
-                text.extend_from_slice(command);
-                text.push(b'\n');
-                ends.push(text.len());
-            }
+            let folding = ids.get(i.saturating_add(1)).is_some_and(|s| s.mode != Mode::Pick);
+            journal.after(id, if folding { &[] } else { exec }, branches);
         }
         // An empty range still offers the editor a command. Only an
         // empty list returned by the editor means the user cancelled.
-        if ends.is_empty() {
-            text.extend_from_slice(b"noop\n");
-            ends.push(text.len());
+        if journal.ends.is_empty() {
+            journal.text.extend_from_slice(b"noop\n");
+            journal.ends.push(journal.text.len());
         }
-        Self { text, ends, completed: 0 }.help(objects, range, onto, minimum)
+        journal.help(objects, range, onto, minimum)
     }
     pub(super) fn help<H: HashKind>(
         self,
@@ -381,7 +411,7 @@ impl Journal {
         let end = *self.ends.get(index).ok_or_else(|| Error::corrupt("missing rebase command"))?;
         self.text
             .get(start..end)
-            .and_then(|s| s.trim_ascii_end().rsplit(|b| *b == b'\n').next())
+            .and_then(|s| s.rsplit(|b| *b == b'\n').find(|line| !line.is_empty() && !line.starts_with(b"# Ref ")))
             .map(<[u8]>::trim_ascii)
             .ok_or_else(|| Error::corrupt("invalid command range"))
     }
@@ -435,8 +465,29 @@ impl Journal {
         Ok(opening)
     }
 
+    // The backup keeps generated branch headings. The executable list does not.
+    pub(super) fn strip_headings<H: HashKind>(&mut self) -> Result<()> {
+        let (_, todo) = self.split(0)?;
+        let rows = todo.split_inclusive(|&b| b == b'\n').filter(|line| !line.starts_with(b"#"));
+        let text: Vec<_> = rows.flatten().copied().collect();
+        let (next, _, _) = Self::resume::<H>(Vec::new(), &text)?;
+        if next.count() != self.count() {
+            return Err(Error::corrupt("invalid generated graph command count"));
+        }
+        *self = next;
+        Ok(())
+    }
+
     pub(super) fn backup(&self, ctx: &Context<'_>) -> Result<std::borrow::Cow<'_, [u8]>> {
-        super::edit::help(ctx, &self.text, self.ends.last().copied().unwrap_or_default())
+        let end = self.ends.last().copied().unwrap_or_default();
+        if ctx.repo.config.boolean("rebase.abbreviatecommands", false)? {
+            let (commands, footer) = self.text.split_at_checked(end).ok_or_else(|| Error::corrupt("invalid backup"))?;
+            let mut text = super::edit::editor_verbs(commands);
+            let len = text.len();
+            text.extend_from_slice(footer);
+            return Ok(super::edit::help(ctx, &text, len)?.into_owned().into());
+        }
+        super::edit::help(ctx, &self.text, end)
     }
     fn header<H: HashKind>(
         &self,

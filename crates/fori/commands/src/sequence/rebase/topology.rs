@@ -329,25 +329,6 @@ impl<H: HashKind> Labels<H> {
     }
 }
 
-/// Insert only after generated commits, before an editor can rearrange the graph.
-pub(super) fn with_exec(text: Vec<u8>, commands: &[&[u8]]) -> Vec<u8> {
-    if commands.is_empty() {
-        return text;
-    }
-    let mut out = Vec::with_capacity(text.len());
-    for row in text.split_inclusive(|&b| b == b'\n') {
-        out.extend_from_slice(row);
-        if row.starts_with(b"pick ") || row.starts_with(b"merge ") {
-            for command in commands {
-                out.extend_from_slice(b"exec ");
-                out.extend_from_slice(command);
-                out.push(b'\n');
-            }
-        }
-    }
-    out
-}
-
 fn chain<H: HashKind>(
     objects: &ObjectStore<H>,
     selected: &BTreeSet<Id<H>>,
