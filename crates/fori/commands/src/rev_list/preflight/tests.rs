@@ -7,7 +7,8 @@ fn count_and_revision_lists_stay_on_the_unexpanded_route() {
     let flags = Preflight::scan(&args);
     assert_eq!(flags.end, 3);
     assert!(flags.count);
-    assert!(!flags.special);
+    assert!(!flags.special && !flags.bind);
+    assert_eq!(flags.explicit_paths(&args), Some(true));
     assert!(!flags.filter && !flags.stdin && !flags.quiet && flags.bad_disk_format.is_none());
     for arg in [
         "--all",
@@ -66,6 +67,97 @@ fn expansion_distinguishes_bound_keys_prefixes_and_exact_options() {
         assert_eq!(flags.oneline, arg == "--oneline");
         assert_eq!(flags.filter, matches!(arg, "--filter=blob:none" | "--no-filter"));
     }
+}
+
+#[test]
+fn binding_is_decided_only_by_options_before_the_separator() {
+    for option in [
+        "--glob",
+        "--grep",
+        "--author",
+        "--committer",
+        "--filter",
+        "--end-of-options",
+        "--find-renames=25%",
+        "-B",
+        "-M",
+        "-C",
+        "-l",
+        "-lbad",
+        "--no-renames",
+        "--rename-empty",
+        "--irreversible-delete",
+    ] {
+        let before = ["--count", "HEAD", option, "--", "--stdin"].map(OsString::from);
+        assert!(Preflight::scan(&before).bind, "{option}");
+        let after = ["--count", "HEAD", "--", option, "--stdin"].map(OsString::from);
+        let flags = Preflight::scan(&after);
+        assert!(!flags.bind && !flags.stdin && !flags.special, "{option}");
+    }
+    for arg in ["--count", "--glob=--", "--grep=--stdin", "--filter=tree:0", "HEAD", "-1", "--log-size"] {
+        assert!(!Preflight::scan(&[arg.into()]).bind, "{arg}");
+    }
+}
+
+#[test]
+fn numeric_usage_and_path_boundaries_match_the_final_arguments() {
+    for option in ["HEAD", "--count", "-2", "--0", "--1x", "--90", "---1", "--max-count=1", "--"] {
+        for other in ["--count", "--", "--4", "HEAD"] {
+            for tail in ["--", "--9", "--count", "path"] {
+                let args = [option, other, tail].map(OsString::from);
+                let expected = if args.iter().take_while(|s| *s != "--").any(|s| {
+                    s.as_encoded_bytes()
+                        .strip_prefix(b"--")
+                        .and_then(|rest| rest.first())
+                        .is_some_and(u8::is_ascii_digit)
+                }) {
+                    None
+                } else {
+                    Some(args.iter().any(|a| a == "--"))
+                };
+                let flags = Preflight::scan(&args);
+                assert!(!flags.special && !flags.bind);
+                assert_eq!(flags.explicit_paths(&args), expected, "{args:?}");
+                let expanded = Preflight::scan(&[OsString::from("--stdin")]).explicit_paths(&args);
+                assert_eq!(expanded, expected, "{args:?}");
+            }
+        }
+    }
+    let raw = ["--count", "--default", "--1", "HEAD"].map(OsString::from);
+    assert_eq!(Preflight::scan(&raw).explicit_paths(&["--count".into(), "HEAD".into()]), Some(false));
+}
+
+#[test]
+fn only_unrestricted_counts_bypass_walk_output() {
+    use super::super::{Listing, objects::Missing};
+    let plain = || Listing { count: true, ..Listing::default() };
+    assert!(plain().unrestricted_count(false));
+    assert!(!plain().unrestricted_count(true));
+    assert!(!Listing::default().unrestricted_count(false));
+    let mut reversed = plain();
+    reversed.walk.reverse = true;
+    assert!(reversed.unrestricted_count(false));
+    reversed.walk.max_count = Some(1);
+    assert!(!reversed.unrestricted_count(false));
+    for list in [
+        Listing { cherry_pick: true, ..plain() },
+        Listing { cherry_mark: true, ..plain() },
+        Listing { only_left: Some(false), ..plain() },
+        Listing { boundary: true, ..plain() },
+        Listing { disk_usage: true, ..plain() },
+        Listing { objects: true, ..plain() },
+        Listing { unpacked: true, ..plain() },
+        Listing { sides: true, ..plain() },
+        Listing { quiet: true, ..plain() },
+        Listing { anchors: vec![b"HEAD"], ..plain() },
+        Listing { no_walk: Some(false), ..plain() },
+        Listing { missing: Missing::Print, ..plain() },
+    ] {
+        assert!(!list.unrestricted_count(false));
+    }
+    let mut paths = plain();
+    paths.walk.paths.push(b"file".to_vec());
+    assert!(!paths.unrestricted_count(false));
 }
 
 #[test]

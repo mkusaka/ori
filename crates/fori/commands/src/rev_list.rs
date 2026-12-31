@@ -239,19 +239,22 @@ impl<'a> Listing<'a> {
     }
 
     pub(crate) fn parse_log(ctx: &Context<'_>, args: &'a [OsString], attributes: bool) -> Result<Self> {
-        Self::parse_args(ctx, args, attributes, 0..0)
+        let mut list = Self { explicit_paths: args.iter().any(|a| a == "--"), ..Self::default() };
+        list.parse_args(ctx, args, attributes, 0..0)?;
+        Ok(list)
     }
 
     fn parse_args(
+        &mut self,
         ctx: &Context<'_>,
         args: &'a [OsString],
         attributes: bool,
         input: std::ops::Range<usize>,
-    ) -> Result<Self> {
+    ) -> Result<()> {
         let prefix = &ctx.repo.layout.prefix;
-        let explicit = args.iter().any(|a| a == "--");
+        let explicit = self.explicit_paths;
         let mut first_path = None;
-        let mut list = Self { explicit_paths: explicit, ..Self::default() };
+        let list = self;
         let opts = &mut list.walk;
         let total = args.len();
         let mut args = args.iter().map(|s| s.as_bytes());
@@ -372,7 +375,7 @@ impl<'a> Listing<'a> {
                 return Err(Error::unsupported("history attribute pathspec"));
             }
             list.patterns = Some(std::sync::Arc::new(spec));
-            return Ok(list);
+            return Ok(());
         }
         for path in paths {
             if !explicit
@@ -394,7 +397,7 @@ impl<'a> Listing<'a> {
             }
             opts.paths.push(full);
         }
-        Ok(list)
+        Ok(())
     }
 
     pub(crate) fn bind_anchors<H: HashKind>(
@@ -448,6 +451,27 @@ impl<'a> Listing<'a> {
             return Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(arg)));
         }
         revision::unknown_argument(arg)
+    }
+
+    fn marked(&self) -> bool {
+        self.cherry_pick || self.cherry_mark || self.only_left.is_some() || self.boundary
+    }
+
+    fn unrestricted_count(&self, indexed: bool) -> bool {
+        self.count
+            && !self.marked()
+            && !indexed
+            && !self.disk_usage
+            && !self.objects
+            && !self.unpacked
+            && !self.sides
+            && !self.quiet
+            && !self.has_paths()
+            && self.anchors.is_empty()
+            && self.search.is_none()
+            && self.no_walk.is_none()
+            && self.missing == objects::Missing::Error
+            && self.walk == (Options { reverse: self.walk.reverse, ..Default::default() })
     }
 
     pub(crate) fn has_paths(&self) -> bool {
@@ -518,13 +542,7 @@ pub(crate) fn filter_paths<'s, H: HashKind>(
 
 // A detached glob can itself look like a walk flag, even `--`. Bind it
 // before scanning for options such as --stdin that have side effects.
-fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borrow::Cow<'a, [OsString]>> {
-    if !args.iter().take_while(|a| *a != "--").any(|a| {
-        matches!(a.as_bytes(), b"--glob" | b"--grep" | b"--author" | b"--committer" | b"--filter" | b"--end-of-options")
-            || crate::log::rename_option(a.as_bytes(), || None).is_some()
-    }) {
-        return Ok(std::borrow::Cow::Borrowed(args));
-    }
+fn bind_options(ctx: &Context<'_>, args: &[OsString]) -> Result<Vec<OsString>> {
     let mut bound = Vec::with_capacity(args.len());
     let mut words = args.iter();
     let mut literal = false;
@@ -533,7 +551,7 @@ fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borr
             bound.push(input::dashed(ctx, arg.as_bytes())?);
         } else if arg == "--end-of-options" {
             literal = true;
-        } else if matches!(arg.as_bytes(), b"--glob" | b"--grep" | b"--author" | b"--committer" | b"--filter") {
+        } else if preflight::detached(arg.as_bytes()) {
             let value = words
                 .next()
                 .ok_or_else(|| Error::invalid(format!("Option '{}' requires a value", arg.to_string_lossy())))?;
@@ -555,7 +573,7 @@ fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borr
             }
         }
     }
-    Ok(std::borrow::Cow::Owned(bound))
+    Ok(bound)
 }
 
 // Git 2.98 builtin/rev-list.c: rev_list_usage (also printed for path-only input).
@@ -612,12 +630,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         [arg] => Some(arg.as_bytes()),
         _ => None,
     };
-    let bound = match bind_options(ctx, args) {
-        Ok(args) => args,
-        Err(err) => return crate::diff_tree::option_error(err),
+    let bound;
+    let mut flags = preflight::Preflight::scan(args);
+    let args = if flags.bind {
+        bound = match bind_options(ctx, args) {
+            Ok(args) => args,
+            Err(err) => return crate::diff_tree::option_error(err),
+        };
+        flags = preflight::Preflight::scan(&bound);
+        bound.as_slice()
+    } else {
+        args
     };
-    let args = bound.as_ref();
-    let flags = preflight::Preflight::scan(args);
     if flags.reflog {
         return match ctx.repo.layout.format {
             Format::Sha1 => {
@@ -674,7 +698,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let disk_usage = flags.disk_usage;
     let mut fallback = None;
-    let mut modes = Listing::default();
+    let mut no_commit_header = false;
     if flags.boundary && flags.maximal {
         return Err(Error::invalid("options '--boundary' and '--maximal-only' cannot be used together"));
     }
@@ -683,6 +707,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut input_paths = Vec::new();
     let mut input_args = 0..0;
     let mut expanded = Vec::new();
+    // Expansion sets output modes; the walk parser fills the same listing.
+    let mut list = Listing::default();
     let mut selection = None;
     let mut first_filter = None;
     let options = &args[..flags.end];
@@ -730,7 +756,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         while let Some(arg) = words.next() {
             match arg.as_bytes() {
                 _ if query.option(arg.as_bytes()) => (),
-                b"--pretty" => modes.pretty = Some(crate::pretty::Format::default()),
+                b"--pretty" => list.pretty = Some(crate::pretty::Format::default()),
                 value
                     if let Some(style) =
                         value.strip_prefix(b"--pretty=").or_else(|| value.strip_prefix(b"--format=")) =>
@@ -746,28 +772,28 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     ) {
                         return Err(Error::unsupported("rev-list pretty style"));
                     }
-                    modes.pretty = Some(format);
+                    list.pretty = Some(format);
                 }
                 value if let Some(mode) = value.strip_prefix(b"--date=") => date = Some(mode),
-                b"-z" => modes.nul = true,
+                b"-z" => list.nul = true,
                 b"--oneline" => {
                     abbrev_commit = true;
-                    modes.pretty = Some(crate::pretty::Format { style: b"oneline".to_vec(), ..Default::default() });
+                    list.pretty = Some(crate::pretty::Format { style: b"oneline".to_vec(), ..Default::default() });
                 }
-                b"--in-commit-order" => modes.in_order = true,
-                b"--verify-objects" => modes.verify = true,
-                b"--unpacked" => modes.unpacked = true,
-                b"--no-kept-objects" => modes.exclude_kept = true,
-                b"--boundary" => modes.boundary = true,
-                b"--cherry-pick" => modes.cherry_pick = true,
-                b"--cherry-mark" => modes.cherry_mark = true,
+                b"--in-commit-order" => list.in_order = true,
+                b"--verify-objects" => list.verify = true,
+                b"--unpacked" => list.unpacked = true,
+                b"--no-kept-objects" => list.exclude_kept = true,
+                b"--boundary" => list.boundary = true,
+                b"--cherry-pick" => list.cherry_pick = true,
+                b"--cherry-mark" => list.cherry_mark = true,
                 b"--left-only" | b"--right-only" | b"--cherry" => {
                     let left = arg == "--left-only";
-                    if modes.only_left.replace(left).is_some_and(|prior| prior != left) {
+                    if list.only_left.replace(left).is_some_and(|prior| prior != left) {
                         return Err(Error::invalid("incompatible side selection"));
                     }
                     if arg == "--cherry" {
-                        modes.cherry_mark = true;
+                        list.cherry_mark = true;
                         expanded.push("--no-merges".into());
                     }
                 }
@@ -790,8 +816,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--use-bitmap-index" | b"--test-bitmap" | b"--disk-usage" | b"--disk-usage=human" => (),
                 // rev-list verifies explicit pretty atoms only, not log's signature report.
                 b"--show-signature" | b"--no-show-signature" => (),
-                b"--no-commit-header" => modes.no_commit_header = true,
-                b"--commit-header" => modes.no_commit_header = false,
+                b"--no-commit-header" => no_commit_header = true,
+                b"--commit-header" => no_commit_header = false,
                 b"--color" | b"--color=always" => colour = Some(true),
                 b"--no-color" | b"--color=never" => colour = Some(false),
                 b"--abbrev-commit" => abbrev_commit = true,
@@ -820,27 +846,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     } else {
         args
     };
-    if args
-        .iter()
-        .take_while(|s| *s != "--")
-        .any(|s| s.as_bytes().strip_prefix(b"--").and_then(|rest| rest.first()).is_some_and(u8::is_ascii_digit))
-    {
-        return usage_error();
-    }
-    let mut list = Listing::parse_args(ctx, args, false, input_args)?;
+    let Some(explicit) = flags.explicit_paths(args) else { return usage_error() };
+    list.explicit_paths = explicit;
+    list.parse_args(ctx, args, false, input_args)?;
     if list.revs.is_empty()
         && let Some(name) = fallback
     {
         list.revs.push(name);
     }
     list.search = query.compile(ctx, false)?;
-    list.pretty = modes.pretty;
     if let Some(fmt) = &mut list.pretty {
         // rev-list owns the row prefix, even for built-in pretty formats.
         fmt.body_only = true;
         fmt.tabs = Some(0);
         fmt.date = date.unwrap_or_default().to_vec();
-        list.no_commit_header = modes.no_commit_header && fmt.custom().is_some();
+        list.no_commit_header = no_commit_header && fmt.custom().is_some();
         if let Some(enabled) = colour {
             fmt.colour = ctx.colour("diff")?.force(enabled);
         }
@@ -848,36 +868,30 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("rev-list formatting without pretty"));
     }
     if (list.search.is_some() || list.pretty.is_some())
-        && (modes.verify
-            || modes.boundary
-            || modes.cherry_mark
-            || modes.cherry_pick
-            || modes.only_left.is_some()
+        && (list.verify
+            || list.boundary
+            || list.cherry_mark
+            || list.cherry_pick
+            || list.only_left.is_some()
             || test_bitmap
             || bitmap && list.search.is_some())
     {
         return Err(Error::unsupported("modified message or pretty walk"));
     }
-    list.verify = modes.verify;
     list.objects |= list.verify;
-    list.exclude_kept = modes.exclude_kept && !modes.unpacked;
-    list.unpacked = modes.unpacked || modes.exclude_kept;
+    list.exclude_kept &= !list.unpacked;
+    list.unpacked |= list.exclude_kept;
     if list.unpacked && (list.walk.max_count.is_some() || list.walk.skip != 0 || children || list.no_walk.is_some()) {
         return Err(Error::unsupported("limited unpacked revision walk"));
     }
     if list.verify && (bitmap || test_bitmap || missing != objects::Missing::Error || filtered) {
         return Err(Error::unsupported("filtered object verification"));
     }
-    list.nul = modes.nul;
-    list.in_order = modes.in_order && list.objects && !list.count;
-    list.boundary = modes.boundary;
-    list.cherry_pick = modes.cherry_pick;
-    list.cherry_mark = modes.cherry_mark;
-    list.only_left = modes.only_left;
+    list.in_order &= list.objects && !list.count;
     if list.cherry_mark && list.cherry_pick {
         return Err(Error::invalid("incompatible cherry options"));
     }
-    if (list.cherry_mark || list.cherry_pick || list.only_left.is_some() || list.boundary)
+    if list.marked()
         && (list.objects
             || list.unpacked
             || header
@@ -1241,6 +1255,33 @@ fn show<H: HashKind>(
     } else {
         None
     };
+    if list.unrestricted_count(index.is_some()) {
+        let total = history.count_reachable(&range.tips, &range.negative)?;
+        ctx.line(total.to_string().as_bytes())?;
+        return Ok(ExitStatus::Success);
+    }
+    let output = WalkOutput { objects, report, index, graph_rows, filtered };
+    render(ctx, list, &store, history, range, output)
+}
+
+struct WalkOutput<'p, H: HashKind> {
+    objects: Option<objects::Objects<'p, H>>,
+    report: missing::Report<H>,
+    index: Option<fori_history::Bitmap<H>>,
+    graph_rows: bool,
+    filtered: bool,
+}
+
+// Keep walk pages, formatting and side bookkeeping off the count-only stack.
+fn render<'s, H: HashKind>(
+    ctx: &mut Context<'_>,
+    mut list: Listing<'_>,
+    store: &'s fori_odb::ObjectStore<H>,
+    mut history: fori_history::History<'s, H>,
+    range: ranges::Range<H>,
+    output: WalkOutput<'_, H>,
+) -> Result<ExitStatus> {
+    let WalkOutput { mut objects, mut report, index, graph_rows, filtered } = output;
     let collect = index.is_some() || list.disk_usage;
     let mut ids = Vec::new();
     if collect
@@ -1250,25 +1291,7 @@ fn show<H: HashKind>(
         o.ids = Some(Vec::new());
     }
     let mut left = HashSet::new();
-    let marked = list.cherry_pick || list.cherry_mark || list.only_left.is_some() || list.boundary;
-    if list.count
-        && !marked
-        && !collect
-        && !list.objects
-        && !list.unpacked
-        && !list.sides
-        && !list.quiet
-        && !list.has_paths()
-        && list.anchors.is_empty()
-        && list.search.is_none()
-        && list.no_walk.is_none()
-        && list.missing == objects::Missing::Error
-        && list.walk == (Options { reverse: list.walk.reverse, ..Default::default() })
-    {
-        let total = history.count_reachable(&range.tips, &range.negative)?;
-        ctx.line(total.to_string().as_bytes())?;
-        return Ok(ExitStatus::Success);
-    }
+    let marked = list.marked();
     if (marked || list.sides) && !range.left.is_empty() {
         let boundary_sides = list.boundary && list.count && list.sides;
         let mut walk = history.excluding(
@@ -1293,22 +1316,22 @@ fn show<H: HashKind>(
     }
     let mut total = 0usize;
     let mut left_count = 0usize;
-    list.bind_anchors(ctx, &store, &mut history)?;
+    list.bind_anchors(ctx, store, &mut history)?;
     if list.children && list.no_walk.is_some() && range.negative.is_empty() {
         // Git returns before path simplification in a limited no-walk. The
         // object visitor keeps its own pathspec for trees below these tips.
         list.walk.paths.clear();
         list.walk.rewrite_parents = false;
     } else if !list.objects {
-        list.filter(&mut history, &store);
+        list.filter(&mut history, store);
     }
     if marked {
-        return marks::show(ctx, &store, &mut history, list, &range, &left);
+        return marks::show(ctx, store, &mut history, list, &range, &left);
     }
     let minimum = if list.abbrev_commit {
         match list.abbrev {
             Some(width) => width,
-            None => revision::minimum(&ctx.repo.config, &store)?,
+            None => revision::minimum(&ctx.repo.config, store)?,
         }
     } else {
         usize::MAX
@@ -1363,7 +1386,7 @@ fn show<H: HashKind>(
     let mut widths = Vec::new();
     let mut bytes = Vec::new();
     let mut packs =
-        if list.unpacked { objects::packs(&store, list.exclude_kept.then_some("keep"))? } else { Vec::new() };
+        if list.unpacked { objects::packs(store, list.exclude_kept.then_some("keep"))? } else { Vec::new() };
     // Kept packs suppress commit roots, not shared trees reached from other commits.
     if let Some(o) = &mut objects
         && !list.exclude_kept
@@ -1382,7 +1405,7 @@ fn show<H: HashKind>(
             fmt.map.load(ctx)?;
         }
         if fmt.decorations() {
-            labels = crate::log::revision_labels(ctx, &store, fmt, true, None)?;
+            labels = crate::log::revision_labels(ctx, store, fmt, true, None)?;
         }
     }
     if list.header.is_some() && list.pretty.is_none() {
@@ -1408,7 +1431,7 @@ fn show<H: HashKind>(
     let short = match (&list.pretty, list.abbrev) {
         (None, _) => 0,
         (_, Some(n)) => n.min(H::LEN * 2),
-        _ => revision::minimum(&ctx.repo.config, &store)?,
+        _ => revision::minimum(&ctx.repo.config, store)?,
     };
     let mut rewritten = Vec::new();
     let verbose = list.header.is_some() || list.timestamp && !gaps && !(collect_gaps && graph_rows);
@@ -1434,7 +1457,7 @@ fn show<H: HashKind>(
                 Some(o) => &mut o.report,
                 None => &mut *report,
             };
-            out.link(&store, id, fori_core::ObjectKind::Commit, &[])?;
+            out.link(store, id, fori_core::ObjectKind::Commit, &[])?;
         }
         Ok(())
     };
@@ -1586,7 +1609,7 @@ fn show<H: HashKind>(
                     raw,
                     encoding,
                     commit: fori_history::Commit::<H>::parse(raw)?,
-                    store: &store,
+                    store,
                     minimum: short,
                     width: None,
                     refs: labels.get(id).map(Vec::as_slice).unwrap_or_default(),
@@ -1620,7 +1643,7 @@ fn show<H: HashKind>(
         if list.in_order
             && let Some(o) = &mut objects
         {
-            o.finish(&store, ctx)?;
+            o.finish(store, ctx)?;
         }
     }
     if list.count && index.is_some() {
@@ -1628,10 +1651,10 @@ fn show<H: HashKind>(
     }
     parents(&mut objects, &mut report, &walk.missing_parents()[checked..])?;
     if let Some(mut o) = objects {
-        let count = o.finish(&store, ctx)?;
+        let count = o.finish(store, ctx)?;
         o.print_omitted(ctx)?;
         if list.verify {
-            o.verify(&store)?;
+            o.verify(store)?;
         }
         if let Some(extra) = o.ids {
             ids.extend(extra);
@@ -1643,7 +1666,7 @@ fn show<H: HashKind>(
     }
     report.print(ctx)?;
     if let Some(index) = index.filter(|_| !list.count || list.test_bitmap) {
-        index.finish(&mut ids, &store)?;
+        index.finish(&mut ids, store)?;
         if list.test_bitmap {
             eprintln!("OK!");
         } else {

@@ -1,4 +1,5 @@
-//! Classify bound arguments once. Dispatch and diagnostics stay in run:
+//! Classify arguments once unless detached options require rebinding.
+//! Dispatch and diagnostics stay in run:
 //! for example, a reflog request takes precedence over disk format errors.
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -8,6 +9,8 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Preflight<'a> {
     pub end: usize,
+    pub bind: bool,
+    bad_number: bool,
     pub reflog: bool,
     pub graph: bool,
     pub no_walk: bool,
@@ -41,6 +44,14 @@ pub(super) struct Preflight<'a> {
     pub special: bool,
 }
 
+pub(super) fn detached(arg: &[u8]) -> bool {
+    matches!(arg, b"--glob" | b"--grep" | b"--author" | b"--committer" | b"--filter")
+}
+
+fn bad_number(arg: &[u8]) -> bool {
+    matches!(arg, [b'-', b'-', b'0'..=b'9', ..])
+}
+
 impl<'a> Preflight<'a> {
     pub(super) fn scan(args: &'a [OsString]) -> Self {
         let mut flags = Self::default();
@@ -71,11 +82,36 @@ impl<'a> Preflight<'a> {
                     flags.full |= value == b"--connectivity-check=full";
                     flags.special |= flags.incremental || flags.full;
                 }
-                _ => flags.expansion(arg),
+                _ => {
+                    if !flags.bind {
+                        flags.bind = detached(arg)
+                            || arg == b"--end-of-options"
+                            || crate::log::rename_option(arg, || None).is_some();
+                    }
+                    flags.bad_number |= bad_number(arg);
+                    flags.expansion(arg);
+                }
             }
         }
         flags.connectivity &= flags.objects && flags.quiet;
         flags
+    }
+
+    // None requests usage. Expansion may remove an operand such as
+    // `--default --1` or introduce a path separator from stdin.
+    pub(super) fn explicit_paths(&self, args: &[OsString]) -> Option<bool> {
+        if !self.special {
+            return (!self.bad_number).then_some(self.end < args.len());
+        }
+        for arg in args {
+            if arg == "--" {
+                return Some(true);
+            }
+            if bad_number(arg.as_bytes()) {
+                return None;
+            }
+        }
+        Some(false)
     }
 
     // Only these options require the expansion pass before Listing::parse_args.
