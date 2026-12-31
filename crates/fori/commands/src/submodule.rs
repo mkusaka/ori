@@ -183,7 +183,14 @@ fn display_path(prefix: &[u8], top: &std::path::Path, dir: &std::path::Path) -> 
 
 struct InitGuard<'a> {
     parent: &'a mut fresh::Parent,
-    verify: &'a dyn Fn() -> Result<()>,
+    verify: &'a dyn Fn(&fori_repo::Repository) -> Result<()>,
+}
+
+impl InitGuard<'_> {
+    fn check(&self, repo: &fori_repo::Repository) -> Result<()> {
+        self.parent.check(repo)?;
+        (self.verify)(repo)
+    }
 }
 
 fn execute<H: HashKind>(
@@ -192,7 +199,7 @@ fn execute<H: HashKind>(
     listing: &mut status::Listing,
     paths: &[OsString],
     depth: u8,
-    guard: Option<InitGuard<'_>>,
+    guard: Option<&mut InitGuard<'_>>,
 ) -> Result<bool> {
     let root = ctx.root()?;
     let mut selection = Selection::new(ctx, paths)?;
@@ -305,13 +312,12 @@ fn execute<H: HashKind>(
             return Err(Error::invalid("configuration changed during submodule initialization"));
         }
         if let Some(guard) = &guard {
-            guard.parent.check(&ctx.repo)?;
-            (guard.verify)()?;
+            guard.check(&ctx.repo)?;
         }
         configs.publish_init(|| {
             if let Some(guard) = guard {
                 guard.parent.registered(ctx)?;
-                (guard.verify)()?;
+                (guard.verify)(&ctx.repo)?;
             }
             Ok(())
         })?;

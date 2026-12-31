@@ -341,11 +341,21 @@ impl<H: HashKind> Retained<H> {
         Ok(checkout)
     }
 
-    pub(super) fn install(mut self, ctx: &mut Context<'_>, path: &[u8], admin: &Path, target: Id<H>) -> Result<()> {
+    pub(super) fn install(
+        mut self,
+        ctx: &mut Context<'_>,
+        path: &[u8],
+        admin: &Path,
+        target: Id<H>,
+        guard: &super::super::InitGuard<'_>,
+    ) -> Result<()> {
         let (repo, cwd) = self.open(ctx, path, admin)?;
         let mut child = children::context(repo, cwd, &ctx.overrides, ctx.out);
         let checkout = self.checkout(&child)?;
-        let verify = |repo: &Repository| checkout.check(repo);
+        let verify = |repo: &Repository| {
+            guard.check(&ctx.repo)?;
+            checkout.check(repo)
+        };
         verify(&child.repo)?;
         if let Some(fetch) = self.fetch {
             if let PublishedTarget::Mismatch(_) = fetch.publish(&mut child)? {

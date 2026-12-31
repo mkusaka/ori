@@ -83,9 +83,25 @@ impl Pools {
 
 // A staged clone or a sibling checkout can run hooks. Watch a constant
 // number of inputs rather than rescan the whole index for each child.
-pub(super) struct Parent(Vec<(PathBuf, Option<Stamp>)>);
+pub(super) struct Parent {
+    files: Vec<(PathBuf, Option<Stamp>)>,
+    branch: Option<Vec<u8>>,
+}
 
 impl Parent {
+    pub(super) fn update(ctx: &Context<'_>) -> Result<Self> {
+        let mut inputs = Self::capture(ctx)?;
+        // Reftable leaves the HEAD stub unchanged across branch switches.
+        if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+            inputs.branch = Some(url::branch(&ctx.repo.layout)?);
+        }
+        let pointer = ctx.root()?.join(".git");
+        if pointer != ctx.repo.layout.git_dir {
+            inputs.watch(pointer)?;
+        }
+        Ok(inputs)
+    }
+
     pub(super) fn capture(ctx: &Context<'_>) -> Result<Self> {
         let mut inputs = Self::configuration(&ctx.repo.layout)?;
         inputs.watch(ctx.repo.layout.index_file.clone())?;
@@ -100,7 +116,7 @@ impl Parent {
     }
 
     pub(super) fn configs(layout: &fori_repo::Layout) -> Result<Self> {
-        let mut inputs = Self(Vec::new());
+        let mut inputs = Self { files: Vec::new(), branch: None };
         inputs.watch(layout.common_dir.join("config"))?;
         inputs.watch(layout.git_dir.join("config.worktree"))?;
         Ok(inputs)
@@ -108,14 +124,14 @@ impl Parent {
 
     pub(super) fn watch(&mut self, path: PathBuf) -> Result<()> {
         let stamp = Stamp::get(&path)?;
-        self.0.push((path, stamp));
+        self.files.push((path, stamp));
         Ok(())
     }
 
     // Init writes the common config. Do not adopt a new index or manifest with it.
     pub(super) fn registered(&mut self, ctx: &Context<'_>) -> Result<()> {
         let config = ctx.repo.layout.common_dir.join("config");
-        for (path, stamp) in &mut self.0 {
+        for (path, stamp) in &mut self.files {
             if *path == config {
                 *stamp = Stamp::get(path)?;
             }
@@ -128,7 +144,7 @@ impl Parent {
     }
 
     fn check_files(&self) -> Result<()> {
-        for (path, stamp) in &self.0 {
+        for (path, stamp) in &self.files {
             if Stamp::get(path)? != *stamp {
                 return Err(Error::invalid("superproject changed during submodule update"));
             }
@@ -138,6 +154,11 @@ impl Parent {
 
     pub(super) fn check_layout(&self, layout: &fori_repo::Layout) -> Result<()> {
         self.check_files()?;
+        if let Some(branch) = &self.branch
+            && url::branch(layout)? != *branch
+        {
+            return Err(Error::invalid("superproject branch changed during submodule update"));
+        }
         let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing superproject root"))?;
         if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&layout.git_dir) {
             return Err(Error::invalid("superproject gitdir changed during submodule update"));
@@ -895,6 +916,39 @@ impl<H: HashKind> Fresh<H> {
         Ok(())
     }
 
+    pub(super) fn descendants(
+        plans: Vec<Self>,
+        ctx: &mut Context<'_>,
+        listing: &mut super::status::Listing,
+        top: &Path,
+        (policy, references): (clone::modules::Policy, &clone::modules::References),
+        (target, init): (Id<H>, bool),
+        verify: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        verify()?;
+        let mut parent = Parent::update(ctx)?;
+        Self::check_checkout(ctx, target)?;
+        let check = |repo: &Repository| {
+            verify()?;
+            let head = revision::head::<H>(&repo.layout)?;
+            if head.id != Some(target) || head.name != b"HEAD" {
+                return Err(Error::invalid("recursive parent changed before submodule checkout"));
+            }
+            Ok(())
+        };
+        let mut guard = super::InitGuard { parent: &mut parent, verify: &check };
+        guard.check(&ctx.repo)?;
+        if init {
+            let cwd = std::mem::replace(&mut ctx.cwd, top.to_owned());
+            let registered = super::execute::<H>(ctx, super::Operation::Init, listing, &[], 0, Some(&mut guard));
+            ctx.cwd = cwd;
+            if !registered? {
+                return Err(Error::invalid("recursive submodule registration failed"));
+            }
+        }
+        Self::install_all(plans, ctx, listing, top, policy, references, &guard)
+    }
+
     pub(super) fn install_all(
         plans: Vec<Self>,
         ctx: &mut Context<'_>,
@@ -902,13 +956,11 @@ impl<H: HashKind> Fresh<H> {
         top: &Path,
         policy: clone::modules::Policy,
         references: &clone::modules::References,
+        guard: &super::InitGuard<'_>,
     ) -> Result<()> {
-        let parent = (plans.len() > 1).then(|| Parent::capture(ctx)).transpose()?;
         for plan in plans {
-            if let Some(parent) = &parent {
-                parent.check(&ctx.repo)?;
-            }
-            plan.install(ctx, listing, true, top, policy, references)?;
+            guard.check(&ctx.repo)?;
+            plan.install(ctx, listing, Some(guard), top, policy, references)?;
         }
         Ok(())
     }
@@ -917,7 +969,7 @@ impl<H: HashKind> Fresh<H> {
         self,
         ctx: &mut Context<'_>,
         listing: &mut super::status::Listing,
-        checkout: bool,
+        guard: Option<&super::InitGuard<'_>>,
         top: &Path,
         policy: clone::modules::Policy,
         references: &clone::modules::References,
@@ -926,6 +978,7 @@ impl<H: HashKind> Fresh<H> {
         if let Some(pools) = &self.pools {
             pools.check()?;
         }
+        let check_parent = || guard.map_or(Ok(()), |guard| guard.check(&ctx.repo));
         let mut child = match self.source {
             Source::Clone(source) => {
                 if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
@@ -944,7 +997,7 @@ impl<H: HashKind> Fresh<H> {
                     &source,
                     (self.dir.clone(), self.admin, None),
                     quiet,
-                    checkout.then_some(self.target),
+                    guard.map(|_| (self.target, &check_parent as &dyn Fn() -> Result<()>)),
                     policy,
                     self.pools.as_ref().map_or(references, |p| &p.references),
                 )?
@@ -959,8 +1012,10 @@ impl<H: HashKind> Fresh<H> {
                     eprintln!("Cloning into '{}'...", self.dir.display());
                 }
                 bootstrap::directory(self.admin.parent().ok_or_else(|| Error::invalid("missing modules directory"))?)?;
+                check_parent()?;
                 claim::move_new_at(staging.directory_handle()?, Path::new("admin"), rustix::fs::CWD, &self.admin)
                     .map_err(|e| Error::io("publish staged repository", &self.admin, e.into()))?;
+                check_parent()?;
                 checkout.check_admin(&self.admin)?;
                 let previous = Repository::discover_absorbed(&self.admin, &ctx.overrides)?;
                 let cwd = gitlink::reconnect(ctx, &self.path, &previous)?;
@@ -971,6 +1026,7 @@ impl<H: HashKind> Fresh<H> {
                 let hex = self.target.hex();
                 let target = switch::Reconnected::Staged(hex.as_bytes());
                 let verify = |repo: &Repository| {
+                    check_parent()?;
                     if let Some(pools) = &self.pools {
                         pools.check()?;
                     }
@@ -987,7 +1043,8 @@ impl<H: HashKind> Fresh<H> {
                 {
                     return Err(Error::invalid("retained submodule destination changed"));
                 }
-                plan.install(ctx, &self.path, &self.admin, self.target)?;
+                let guard = guard.ok_or_else(|| Error::invalid("missing retained checkout guard"))?;
+                plan.install(ctx, &self.path, &self.admin, self.target, guard)?;
                 if !quiet {
                     ctx.line(
                         &[
@@ -1003,7 +1060,7 @@ impl<H: HashKind> Fresh<H> {
                 return Ok(());
             }
         };
-        if !checkout {
+        if guard.is_none() {
             return Ok(());
         }
         if !quiet {
@@ -1019,11 +1076,15 @@ impl<H: HashKind> Fresh<H> {
             )?;
         }
         if !self.nested.is_empty() {
-            Self::check_checkout(&child, self.target)?;
-            child.cwd = top.to_owned();
-            super::execute::<H>(&child, super::Operation::Init, listing, &[], 0, None)?;
-            child.cwd = self.dir;
-            Self::install_all(self.nested, &mut child, listing, top, policy, references)?;
+            Self::descendants(
+                self.nested,
+                &mut child,
+                listing,
+                top,
+                (policy, references),
+                (self.target, true),
+                &check_parent,
+            )?;
         }
         Ok(())
     }
@@ -1064,7 +1125,7 @@ pub(super) fn helper_clone<H: HashKind>(
     plan.install(
         ctx,
         &mut super::status::Listing { quiet, ..Default::default() },
-        false,
+        None,
         &ctx.cwd.clone(),
         policy,
         references,

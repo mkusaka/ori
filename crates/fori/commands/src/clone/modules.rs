@@ -416,7 +416,7 @@ impl<H: HashKind> Job<'_, H> {
             &self.url,
             (self.dest, self.admin, Some(&self.public)),
             quiet,
-            self.target,
+            (self.target, &|| Ok(())),
             if self.shallow { Policy { depth: std::num::NonZeroU32::new(1), ..policy } } else { policy },
             self.args,
         )?;
@@ -432,6 +432,8 @@ impl<H: HashKind> Job<'_, H> {
     }
 }
 
+type ParentCheck<'a> = &'a dyn Fn() -> Result<()>;
+
 /// Install one validated child. Callers own protocol and destination checks,
 /// parent registration, display paths, and recursion into grandchildren.
 pub(crate) fn checkout<'a, H: HashKind>(
@@ -439,7 +441,7 @@ pub(crate) fn checkout<'a, H: HashKind>(
     url: &[u8],
     paths: (PathBuf, PathBuf, Option<&Path>),
     quiet: bool,
-    target: Option<fori_core::Id<H>>,
+    target: Option<(fori_core::Id<H>, ParentCheck<'_>)>,
     policy: Policy,
     references: &References,
 ) -> Result<Context<'a>> {
@@ -451,7 +453,10 @@ pub(crate) fn checkout<'a, H: HashKind>(
     if references.dissociate {
         args.push("--dissociate".into());
     }
-    let target = target.map_or(Target::None, |id| Target::Pinned(id, None));
+    let target: (Target<H>, ParentCheck<'_>) = match target {
+        Some((id, verify)) => (Target::Pinned(id, None), verify),
+        None => (Target::None, &|| Ok(())),
+    };
     install(standalone, url, paths, quiet, target, policy, args)
 }
 
@@ -495,7 +500,7 @@ fn install<'a, H: HashKind>(
     url: &[u8],
     (dest, admin, public): (PathBuf, PathBuf, Option<&Path>),
     quiet: bool,
-    target: Target<H>,
+    (target, check_parent): (Target<H>, ParentCheck<'_>),
     policy: Policy,
     mut args: Vec<OsString>,
 ) -> Result<Context<'a>> {
@@ -529,6 +534,7 @@ fn install<'a, H: HashKind>(
     if super::run_at(&mut standalone, &args, public, true)? != ExitStatus::Success {
         return Err(Error::invalid("submodule clone failed"));
     }
+    check_parent()?;
     let dot = dest.join(".git");
     if !dest.symlink_metadata().is_ok_and(|m| m.is_dir())
         || !admin.symlink_metadata().is_ok_and(|m| m.is_dir())
@@ -595,6 +601,7 @@ fn install<'a, H: HashKind>(
         fetch_pin(&mut child, id, fetch_depth, quiet, false)?;
     }
     let verify = |repo: &Repository| {
+        check_parent()?;
         checkout.check(repo)?;
         if let Some((name, expected)) = &tracking
             && resolve(repo, name)? != *expected

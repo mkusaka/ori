@@ -2147,11 +2147,112 @@ def init_peer(base, trace, table, seed, mode, case):
         r.git('-C middle fsck --strict')
 
 
+def checkout_parent_peer(base, trace, table, seed, mode, phase, change):
+    r = Repo(base/mode/phase/change, FORI, trace, table, seed=seed)
+    nested = mode in ('nested', 'recursive', 'moving')
+    if mode == 'moving':
+        r.git('-C middle checkout -q HEAD^')
+    parent = r.root/'middle' if nested else r.root
+    admin = r.dot/'modules/parent' if nested else r.dot
+    child = parent/'sub'
+    index = admin/'modules/sub/index'
+    command = '-c protocol.file.allow=always submodule update --init --recursive --ref-format=' + ('reftable' if table else 'files')
+    if mode == 'staged':
+        command += ' --single-branch'
+    gate = 'after-create modules/sub/index.lock'
+    if phase == 'connect':
+        gate = 'after-rename sub/.git' if mode == 'direct' else 'after-rename modules/sub/config'
+    elif phase == 'admin':
+        gate = 'after-exclusive modules/sub'
+    elif phase == 'register':
+        # The first config reservation belongs to reconnect, before checkout.
+        gate = 'after-create modules/parent/index.lock'
+    saved = []
+
+    def state():
+        paths = [r.dot/'index', r.dot/'config', r.root/'.gitmodules', admin/'index', admin/'config',
+                 parent/'.gitmodules', parent/'.git', index, child/'one', child/'two']
+        return [(p.stat().st_ino, p.read_bytes()) if p.is_file() else None for p in paths]
+
+    def edit():
+        check(not (child/'one').exists(), (mode, phase, 'checkout already ran'))
+        if change == 'pin':
+            r.git('update-index --cacheinfo 160000,' + r.a + (',middle' if nested else ',sub'))
+        elif change == 'manifest':
+            r.git('config -f .gitmodules submodule.peer.path other')
+        elif change == 'config':
+            r.git('config peer.kept yes')
+        elif change == 'branch':
+            r.git('branch other HEAD')
+            r.git('symbolic-ref HEAD refs/heads/other')
+        elif change == 'replace':
+            shutil.copyfile(admin/'config', r.base/'copy')
+            (r.base/'copy').replace(admin/'config')
+        elif change == 'inner':
+            r.git('-C middle update-index --cacheinfo 160000,' + r.a + ',sub')
+        elif change == 'pointer':
+            shutil.copyfile(parent/'.git', r.base/'copy')
+            (r.base/'copy').replace(parent/'.git')
+        elif change == 'unrelated':
+            r.git('branch other HEAD')
+        saved.append(state())
+
+    ok = change == 'unrelated'
+    next_gate = ('modules/parent/config.lock', edit) if phase == 'register' else None
+    result = r.overlap(command, gate, 'rev-parse HEAD', pause_candidate=True, receipt=None if next_gate else edit,
+                       next_gate=next_gate, success=(ok, True))
+    check(result == (0 if ok else 128, 0) and not r.errors, (mode, phase, change, result, r.errors, r.gated_stderr))
+    if ok:
+        path = 'middle/sub' if nested else 'sub'
+        check(r.git('-C ' + path + ' rev-parse HEAD').decode() == r.b and (child/'one').exists(), mode)
+        r.git('-C ' + path + ' fsck --strict')
+    else:
+        check(saved == [state()], (mode, phase, change, 'peer or checkout changed'))
+        if change == 'branch':
+            check(r.git('symbolic-ref HEAD') == b'refs/heads/other', mode)
+        if phase == 'register':
+            check(not (admin/'modules/sub').exists(), 'published descendant after parent changed')
+        if phase == 'admin':
+            check(not (child/'.git').exists(), 'connected disputed admin')
+    check(not list(r.dot.rglob('*.lock')), (mode, phase, change))
+    r.git('fsck --strict')
+    if nested:
+        r.git('-C middle fsck --strict')
+
+
+def checkout_parent_peers(base, trace, table, seed, outer):
+    retained = Repo(base/'offline', FORI, trace, table, seed=seed)
+    retained.env['GIT_DEFAULT_REF_FORMAT'] = seed.env['GIT_DEFAULT_REF_FORMAT']
+    retained.git('-c protocol.file.allow=always submodule update --init -q sub')
+    retained.git('submodule deinit -q -f sub')
+    recursive = Repo(base/'recursive-seed', FORI, trace, table, seed=outer)
+    recursive.git('submodule deinit -q -f middle')
+    shutil.rmtree(recursive.dot/'modules/parent')
+    for mode, source in [('direct', seed), ('staged', seed), ('retained', retained),
+                         ('nested', outer), ('recursive', recursive), ('moving', outer)]:
+        phases = ['locked']
+        if mode in ('direct', 'staged', 'retained'):
+            phases.append('connect')
+        if mode == 'staged':
+            phases.append('admin')
+        if mode in ('recursive', 'moving'):
+            phases.append('register')
+        for phase in phases:
+            changes = ['pin', 'manifest', 'config', 'unrelated']
+            if mode in ('nested', 'recursive', 'moving'):
+                changes.extend(('inner', 'pointer'))
+            if phase == 'locked':
+                changes.extend(('replace', 'branch'))
+            for change in changes:
+                checkout_parent_peer(base, trace, table, source, mode, phase, change)
+
+
 def init_peers(base, trace, table, seed):
     outer = Repo(base/'outer', FORI, trace, table)
     outer.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
     outer.git('-c protocol.file.allow=always submodule add -q --name parent ' + shlex.quote(str(seed.root)) + ' middle')
     outer.git('commit -qm register')
+    checkout_parent_peers(base/'checkout', trace, table, seed, outer)
     for mode in ('init', 'helper', 'update', 'nested'):
         cases = ['config', 'replace', 'manifest', 'pin', 'branch', 'unrelated', 'clean']
         if mode in ('init', 'helper'):

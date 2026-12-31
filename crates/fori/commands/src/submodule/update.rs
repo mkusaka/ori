@@ -441,14 +441,21 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         last_blocked: None,
     };
     let mut initial = Initial::default();
+    // Pin the inputs before planning, but do not require a writable layout for a no-op.
+    let parent = Parent::update(ctx);
     if !plan.visit(ctx, paths, 0, &mut initial)? {
         return Ok(ExitStatus::Failure);
     }
+    if plan.nested.is_empty() && plan.changes.is_empty() && !initial.needed() && plan.strategy.is_none() {
+        io::stderr().write_all(&plan.warnings).map_err(output_error)?;
+        return Ok(ExitStatus::Success);
+    }
+    let mut parent = parent?;
+    parent.check(&ctx.repo)?;
     if !plan.nested.is_empty() {
         if initial.needed() || !plan.changes.is_empty() || plan.strategy.is_some() {
             return Err(Error::unsupported("mixed nested submodule initialization"));
         }
-        let parent = Parent::capture(ctx)?;
         let mut staged = 0;
         for nested in &mut plan.nested {
             let count = nested.initial.check_references(ctx, &plan.opts, &[])?;
@@ -482,9 +489,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             let repo = nested.reopen(ctx)?;
             let mut child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, ctx.out);
             let mut inputs = Parent::capture(&child)?;
-            let verify = || {
+            let verify = |repo: &Repository| {
                 parent.check(&ctx.repo)?;
-                nested.checkout.check_identity(&nested.repo, Some(nested.head))
+                nested.checkout.check_identity(repo, Some(nested.head))
             };
             let guard = super::InitGuard { parent: &mut inputs, verify: &verify };
             if !nested.initial.install(&mut child, &plan.opts, &[], guard)? {
@@ -523,11 +530,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     let references = &plan.opts.references;
     initial.check_references(ctx, &plan.opts, &fresh)?;
-    if plan.changes.is_empty() && !initial.needed() {
-        io::stderr().write_all(&plan.warnings).map_err(output_error)?;
-        return Ok(ExitStatus::Success);
-    }
-    let mut parent = Parent::capture(ctx)?;
     let groups = batch::prepare(ctx, plan.changes, &mut plan.descendants, &plan.opts)?;
     // An unchanged ancestor can own several moves, but not later siblings.
     let mut scopes = vec![Vec::new(); groups.len()];
@@ -541,7 +543,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     initial.stage(ctx, &plan.opts)?;
     parent.check(&ctx.repo)?;
-    let guard = super::InitGuard { parent: &mut parent, verify: &|| Ok(()) };
+    let guard = super::InitGuard { parent: &mut parent, verify: &|_| Ok(()) };
     if !initial.install(ctx, &plan.opts, paths, guard)? {
         return Ok(ExitStatus::Failure);
     }
@@ -565,11 +567,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             let Move { repo, dir, head, checkout, target, display } = change;
             let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
             child.optional_locks = ctx.optional_locks;
-            let verify = |repo: &Repository| {
+            let verify_parents = || {
                 parent.check(&ctx.repo)?;
                 for scope in scopes[i].iter().copied().chain(&active) {
                     scope.ancestor.check(&ctx.overrides)?;
                 }
+                Ok(())
+            };
+            let verify = |repo: &Repository| {
+                verify_parents()?;
                 if let Some(branch) = &branch {
                     recursive::check_manifest(repo, branch.manifest)?;
                 }
@@ -679,21 +685,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 continue;
             }
             if !fresh.is_empty() {
-                Fresh::<H>::check_checkout(&child, target)?;
+                Fresh::descendants(
+                    std::mem::take(&mut fresh),
+                    &mut child,
+                    &mut listing,
+                    &top,
+                    (plan.opts.clone, references),
+                    (target, plan.opts.init),
+                    &verify_parents,
+                )?;
             }
-            if plan.opts.init && !fresh.is_empty() {
-                let cwd = std::mem::replace(&mut child.cwd, top.clone());
-                super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0, None)?;
-                child.cwd = cwd;
-            }
-            Fresh::install_all(
-                std::mem::take(&mut fresh),
-                &mut child,
-                &mut listing,
-                &top,
-                plan.opts.clone,
-                references,
-            )?;
         }
     }
     io::stderr().write_all(&plan.warnings).map_err(output_error)?;
@@ -765,14 +766,15 @@ impl<H: HashKind> Initial<H> {
         ctx: &mut Context<'_>,
         opts: &Options,
         paths: &[OsString],
-        guard: super::InitGuard<'_>,
+        mut guard: super::InitGuard<'_>,
     ) -> Result<bool> {
         let mut listing = opts.listing();
-        if self.register && !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0, Some(guard))? {
+        if self.register && !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0, Some(&mut guard))?
+        {
             return Ok(false);
         }
         let top = ctx.cwd.clone();
-        Fresh::install_all(self.clones, ctx, &mut listing, &top, opts.clone, &opts.references)?;
+        Fresh::install_all(self.clones, ctx, &mut listing, &top, opts.clone, &opts.references, &guard)?;
         Ok(true)
     }
 }
