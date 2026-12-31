@@ -36,6 +36,22 @@ fn brief_event_stream_inherits_parent_and_redacts_values() -> io::Result<()> {
 }
 
 #[test]
+fn browser_events_keep_the_child_status_but_not_the_configured_script() -> io::Result<()> {
+    let out = client()
+        .env("GIT_TRACE2_EVENT", "1")
+        .env("GIT_TRACE", "1")
+        .env("READER", "echo fixture-script >/dev/null; exit 17; :")
+        .args(["--config-env=browser.capture.cmd=READER", "web--browse", "-b", "capture", "file"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(17));
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!text.contains("fixture-script"));
+    assert!(text.lines().any(|line| line.contains("child_start") && line.contains("<REDACTED>")));
+    assert!(text.lines().any(|line| line.contains("child_exit") && line.contains(r#""code":17"#)));
+    Ok(())
+}
+
+#[test]
 fn index_read_reports_its_own_region_and_elapsed_time() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("fori-trace-index-{}", std::process::id()));
     fs::create_dir(&dir)?;

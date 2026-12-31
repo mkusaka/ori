@@ -55,7 +55,7 @@ pub(super) fn reserved_usage(name: &[u8]) -> Option<&'static str> {
         b"merge-octopus" => "usage: git merge-octopus [<base>...] -- <head> <remote>...",
         b"merge-resolve" => "usage: git merge-resolve [<base>...] -- <head> <remote>...",
         b"mergetool" => "usage: git mergetool [--tool=<tool>] [--no-prompt] [--] [<file>...]",
-        b"web--browse" => "usage: git web--browse [--browser=<browser>] <url-or-file>...",
+        b"web--browse" => crate::web_browse::USAGE,
         _ => return synopsis::lookup(name),
     })
 }

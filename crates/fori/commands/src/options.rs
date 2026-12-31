@@ -518,6 +518,12 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                     args.as_slice().first().is_some_and(|arg| arg == "--help-all"),
                 );
             }
+            b"web--browse" if args.as_slice().first().is_some_and(|arg| arg == "-h") => {
+                return crate::help::usage(out, name);
+            }
+            b"web--browse" if matches!(args.as_slice(), [arg] if arg == "--help-all") => {
+                return crate::web_browse::usage();
+            }
             b"help" if matches!(args.as_slice(), [arg] if arg == "--help-all") => {
                 return crate::help::help_usage(out, true);
             }

@@ -113,13 +113,14 @@ fn manual(
             let file = [root, b"/", prefix, name, b".html"].concat();
             let path = OsStr::from_bytes(&file);
             if !root.windows(3).any(|w| w == b"://") && !cwd.join(path).is_file() {
-                return Err(Error::invalid("missing HTML manual"));
+                return Err(Error::invalid(format!("'{}': documentation file not found.", path.to_string_lossy())));
             }
-            let browser = config
-                .get("help.browser")
-                .or_else(|| config.get("web.browser"))
+            if file.starts_with(b"-") {
+                return Err(Error::refused("help --web: option-like HTML path"));
+            }
+            let browser = crate::web_browse::configured(config, Some(b"help.browser"))?
                 .ok_or_else(|| Error::refused("help --web: set help.browser or web.browser"))?;
-            crate::web_browse::launch(config, cwd, browser, &[path.to_owned()])
+            crate::web_browse::launch(config, cwd, browser, &[path.to_owned()], false, |cmd| env.child(cmd))
         }
         b"man" => viewers.show(cwd, &[prefix, name].concat(), env),
         _ => Err(Error::refused("help --man, --info or help.format: manual viewer")),

@@ -85,12 +85,7 @@ fn execute(
     }
     let Some(key) = key else { return Err(Error::invalid("missing --config=<config>")) };
     let Ok(canonical) = config::canonical(key) else {
-        let reason = match key.iter().rposition(|&b| b == b'.') {
-            None | Some(0) => "key does not contain a section: ",
-            Some(i) if i + 1 == key.len() => "key does not contain variable name: ",
-            _ => "invalid key: ",
-        };
-        return bad_key(key, reason.as_bytes(), b"");
+        return bad_key(key, config::key_error(key), b"");
     };
     // Validate every entry before expanding paths or starting any child. Keep the
     // indexed lookup for ordinary names; subsection bytes need not be UTF-8.

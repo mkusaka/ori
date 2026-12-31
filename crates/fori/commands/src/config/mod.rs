@@ -388,6 +388,14 @@ fn validate_key(key: &[u8]) -> Result<()> {
     validate_section(section)
 }
 
+pub(super) fn key_error(key: &[u8]) -> &'static [u8] {
+    match key.iter().rposition(|&b| b == b'.') {
+        None | Some(0) => b"key does not contain a section: ",
+        Some(i) if i + 1 == key.len() => b"key does not contain variable name: ",
+        _ => b"invalid key: ",
+    }
+}
+
 pub(crate) fn canonical(key: &[u8]) -> Result<Vec<u8>> {
     validate_key(key)?;
     let mut result = key.to_vec();

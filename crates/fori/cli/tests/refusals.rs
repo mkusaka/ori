@@ -38,6 +38,23 @@ fn preflight_names_the_setting_without_printing_values_or_starting_tools() -> io
         (&["difftool", "--dir-diff"], "fatal: difftool requires worktree or --no-index\n".to_owned()),
         (&["bugreport", "--suffix=../outside"], unsupported("--suffix: directory component")),
         (&["web--browse", "--browser=firefox", "private"], unsupported("web--browse --browser=firefox")),
+        (
+            &["-c", "browser.capture.cmd=echo ok\n  ", "web--browse", "-b", "capture", "private"],
+            unsupported("web--browse: invalid browser command"),
+        ),
+        (
+            &[
+                "-c",
+                "web.browser=capture",
+                "-c",
+                "browser.capture.cmd=: >marker",
+                "web--browse",
+                "-c",
+                "a b",
+                "private",
+            ],
+            unsupported("web--browse --config"),
+        ),
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_fori"))
             .current_dir(&root)

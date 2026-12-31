@@ -657,6 +657,8 @@ impl Session {
                 let (words, argv) = match class {
                     "shell_alias" | "hook" if shell => self.argv(command.get_args().skip(2)),
                     "subprocess" => self.argv(subprocess_argv(command)),
+                    // Both the program and its arguments may come from --config-env.
+                    "browser" => self.argv(std::iter::once(OsStr::new("<REDACTED>"))),
                     _ => self.argv(prepared()),
                 };
                 if self.legacy.on() {
