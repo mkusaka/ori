@@ -94,6 +94,16 @@ class ProofResults(unittest.TestCase):
         self.assertIn('2 of 2: job=6 missing upload results-2', text)
         self.assertIn('1 items: 1 proofs', text)
 
+    def test_newly_finished_share_needs_a_current_manifest_even_with_a_local_zip(self):
+        current = self.artifacts[:]
+        self.artifacts = current[:-2]
+        code, text = self.audit()
+        self.assertEqual(code, 1)
+        self.assertIn('logs-2, results-2 in saved manifest; refresh', text)
+        self.assertIn('shares=1/2', text)
+        self.artifacts = current
+        self.assertEqual(self.audit()[0], 0)
+
     def test_partial_or_failed_upload_and_duplicate_or_swapped_rows(self):
         self.jobs[-1]['steps'].pop()
         self.assertIn('both uploads', self.audit()[1])

@@ -6,7 +6,11 @@ Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) be
 
 From the repository root, run `python3 -B compat/upstream/mac_iconv.py "$FORI_GIT"` and repeat with `"$FORI"` in place of `"$FORI_GIT"`. Use the paths to the two executables you intend to use. The probe makes a temporary SHA-1 repository, writes the attributed byte pair `81 5c` through `hash-object` and reads the stored blob. It expects UTF-8 `e28095` (U+2015), the mapping used by fori. A result of `e28094` (U+2014) means that Git and fori would stage different contents. Use one writer for those paths. Passing this one probe does not establish agreement for all input.
 
+For the separate macOS gitcore comparison, run `python3 -B compat/upstream/mac_iconv.py "$FORI_GIT" --system` with its system-linked Git. Expect U+2014 and a passing `gitcore::files conversion_encoding`. Do not use `--system` for the fori comparison.
+
 ## Check the build and saved results
+
+For saved hour runs, [check the hosted handoffs](ci/README.md#check-hosted-arm-handoffs-offline) with `--require-samples` on each platform. A matching client hash alone cannot show that every planned operation finished.
 
 For a rename timestamp difference, run `python3 -B crates/fori/tests/compat/controls.py --upstream "$FORI_GIT"`. The paired runner waits past the cached change-time second before `mv` when the file's modification second still matches. It compares each index with its own worktree, including nanoseconds. Do not round timestamps or replace a stale value with a match.
 

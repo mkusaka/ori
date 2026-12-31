@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 import re
 import sys
+from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
 
 from log_spans import full_logs, original_jobs, read_log
@@ -94,14 +95,18 @@ def hour_steps(job):
     # Upload and binding can run even after the measurement failed.
     pack = 'Run bash crates/fori/ci/compat_clients.sh pack-bench'
     restore = 'Run bash crates/fori/ci/compat_clients.sh restore-bench'
+    measure = ('Run if [[ -n $PILOT ]]; then export FORI_ARM_SAMPLE="$PILOT"; fi',
+               'Run if [[ $GITHUB_REF_NAME == fori-ci/bench-age-* ]]; then')
     bind = 'Bind returned samples to the restored client'
     download, upload = 'Run actions/download-artifact', 'Run actions/upload-artifact'
     expected = ([pack, upload] if job['name'] in ('linux-tools', 'macos-tools') else
-                [download, restore, bind, upload])
+                [download, restore, 'measure', bind, upload])
     phases = []
     for step in job['steps']:
         name = step['name'].split('@', 1)[0] if step['name'].startswith('Run actions/') else step['name']
-        if name in (pack, restore, bind, download, upload):
+        if name in measure:
+            phases.append(('measure', step['conclusion']))
+        elif name in (pack, restore, bind, download, upload):
             phases.append((name, step['conclusion']))
     return phases == [(name, 'success') for name in expected]
 
@@ -138,14 +143,19 @@ def job_logs(root, run, head, jobs, panel, selected, *, require_hosted=False):
         events, closed = saved.get(name, ([], False))
         path = root / f'{number}.log'
         if job and path.exists():
-            if path.stat().st_size > 128 << 20:
-                raise ValueError('oversized job log')
             with path.open('rb') as stream:
-                actual, events, closed = evidence(stream, run, head)
-            if actual != name:
-                raise ValueError('wrong job log')
-            if name in saved and saved[name] != (events, closed):
-                raise ValueError(f'conflicting log evidence: {name}')
+                size = stream.seek(0, 2)
+                if size > 128 << 20:
+                    raise ValueError('oversized job log')
+                if not size:
+                    print(f'job={number} empty individual log; full log available={name in saved}')
+                else:
+                    stream.seek(0)
+                    actual, events, closed = evidence(stream, run, head)
+                    if actual != name:
+                        raise ValueError('wrong job log')
+                    if name in saved and saved[name] != (events, closed):
+                        raise ValueError(f'conflicting log evidence: {name}')
         if events is None:
             raise ValueError(f'excess handoff markers: {name}')
         assigned = (job and job['status'] == 'completed' and job['conclusion'] == 'success'
@@ -163,7 +173,27 @@ def job_logs(root, run, head, jobs, panel, selected, *, require_hosted=False):
     return logs
 
 
-def sample_candidate(stream, target, run, head, cli):
+def check_samples(target, samples, candidate):
+    # The benchmark readers take paths. Only write the bounded, receipt-bound bytes.
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / target / 'samples.json'
+        path.parent.mkdir()
+        path.write_bytes(samples)
+        if target.startswith('sample-'):
+            from upkeep_samples import check_rows
+            check_rows(path, target.split('-')[1])
+        elif target.endswith(('-hour-worktrees', '-hour-upkeep')):
+            from check_samples import check_hour_groups
+            check_hour_groups(path, candidate)
+        else:
+            from hour_preview import bench, model, shards
+            shard, = [s for s in shards.hour() if target.endswith('-' + s['id'])]
+            ops = {label: (group, starts) for group, label, _, _, starts in bench.OPS}
+            expected = {f"{shard['size']}/{op}/plain": ops[op] for op in shard['ops'].split()}
+            model(path, expected, candidate)
+
+
+def sample_candidate(stream, target, run, head, cli, *, require_samples=False):
     with ZipFile(stream) as archive:
         names = archive.namelist()
         if 'client.json' not in names:
@@ -177,6 +207,11 @@ def sample_candidate(stream, target, run, head, cli):
     if path != cli or not re.fullmatch('[a-f0-9]{64}', candidate):
         raise ValueError(f'{target}: wrong ARM client identity')
     check_candidates(samples, candidate)
+    if require_samples:
+        try:
+            check_samples(target, samples, candidate)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f'{target}: invalid measurement: {error}') from error
     return candidate
 
 
@@ -185,7 +220,9 @@ def upload(items, name):
     return [('upload', name), ('sent', digest), ('final', name, str(number)), ('url', str(number))]
 
 
-def check(root, panel, *, require_hosted=False):
+def check(root, panel, *, require_hosted=False, require_samples=False):
+    if require_samples and panel == 'transfer':
+        raise ValueError('transfer profiles are not timing samples')
     if require_hosted and panel == 'upkeep':
         raise ValueError('hosted placement requires an hour or transfer panel')
     run, head, jobs = original_jobs(root)
@@ -243,7 +280,8 @@ def check(root, panel, *, require_hosted=False):
                 if checksum.hexdigest() != items[target][1]:
                     raise ValueError(f'wrong ZIP digest: {target}')
                 if timing:
-                    returned = sample_candidate(stream, target, run, head, cli)
+                    returned = sample_candidate(stream, target, run, head, cli,
+                                                require_samples=require_samples)
                     if returned:
                         if expected_client and expected_client != returned:
                             raise ValueError(f'{target}: inconsistent returned client')
@@ -266,7 +304,10 @@ def check(root, panel, *, require_hosted=False):
         print(f'{target} job={number} artifact={items.get(target, (None,))[0]} zip={archive} '
               f'logged={chain} returned={returned} linked={linked}')
     if panel != 'transfer':
-        print(f'receipts={receipts}/{sum(source == client for source, _ in trials.values())}')
+        count = sum(source == client for source, _ in trials.values())
+        print(f'receipts={receipts}/{count}')
+        if require_samples:
+            print(f'checked measurement inventories={receipts}/{count}')
     print(f'logged={chains}/{len(trials)} archives={archives}/{len(trials)} handoffs={verified}/{len(trials)}')
     return 0 if proven and verified == len(trials) else 1
 
@@ -277,8 +318,11 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--require-hosted', action='store_true',
                         help='require hosted placement for the hour or transfer producer and all consumers')
+    parser.add_argument('--require-samples', action='store_true',
+                        help='check each timing ZIP against the tested benchmark schedule and row checks')
     args = parser.parse_args()
     try:
-        raise SystemExit(check(args.directory, args.panel, require_hosted=args.require_hosted))
+        raise SystemExit(check(args.directory, args.panel, require_hosted=args.require_hosted,
+                               require_samples=args.require_samples))
     except (BadZipFile, ValueError, TypeError, OSError, KeyError, RuntimeError) as error:
         parser.error(str(error))

@@ -28,8 +28,10 @@ The last line from `count.py` covers **only those inventories**. The reader
 also requires both header jobs, the plan, every share and the aggregate
 `All items, each with a result` to finish successfully. A missing upload,
 an uncached ZIP, a rejected control or an unfinished job keeps the exit
-nonzero. Refresh stale snapshots before requesting any rerun. A missing
-local ZIP is not evidence of a failed upload. No prover is run locally.
+nonzero. If a share finished after the artifact listing was saved, refresh
+that listing and look for **both** `logs-N` and `results-N` before requesting
+a rerun. Neither an older listing nor a missing local ZIP proves that the
+upload failed. No prover is run locally.
 
 ## Reconcile queue snapshots before counting demand
 
@@ -346,6 +348,12 @@ agree. Use the embedded job name, never the archive member number. Example:
 python3 crates/fori/ci/arm_handoffs.py transfer DIRECTORY --require-hosted
 ```
 
+A zero-byte `JOB_ID.log` is an empty download, not evidence. The reader
+reports it and checks the full job log in `logs.zip` if present. Without
+that log the handoff stays incomplete. Nonempty logs must still identify
+the right job and checkout, and their handoff markers must agree with any
+full log. Do not replace a failed or partial nonempty log with another source.
+
 For ordinary and supplemental hour panels and `transfer`, `--require-hosted`
 requires the producer and each measured job to have a runner assignment in
 GitHub Actions group 0 and exactly the expected label (`ubuntu-24.04-arm`
@@ -368,21 +376,38 @@ hour samples. Run `hour-macos` separately on the same directory for the ten
 Mac samples. Each panel requires its own producer, client path, digest and
 restore logs. A missing panel cannot inherit the other's result.
 
+For the ordinary warm subset, run these checks from the tested revision:
+
+```sh
+python3 crates/fori/ci/arm_handoffs.py hour DIRECTORY --require-hosted --require-samples
+python3 crates/fori/ci/arm_handoffs.py hour-macos DIRECTORY --require-hosted --require-samples
+```
+
+A valid receipt binds the sample bytes to the client but does not establish
+which operations ran. `--require-samples` checks the same bytes with the
+benchmark readers. Each ordinary shard needs its own five operations, the
+planned group and start count, a consistent runner model, and 20 warm pairs
+per operation with positive wall times and SSH service observations where
+applicable. Read `checked measurement inventories=10/10` separately from
+`handoffs=10/10`: a complete set of samples cannot replace a missing restore
+log or a failed job. The option also checks the assigned rows for supplemental
+hour and upkeep timing jobs. Transfer profiles do not contain these samples.
+
 For a `fori-ci/bench-groups-hour-*` supplement, run both checks on that
 run's directory, not the ordinary hour directory:
 
 ```sh
-python3 crates/fori/ci/arm_handoffs.py groups-hour DIRECTORY --require-hosted
-python3 crates/fori/ci/arm_handoffs.py groups-hour-macos DIRECTORY --require-hosted
+python3 crates/fori/ci/arm_handoffs.py groups-hour DIRECTORY --require-hosted --require-samples
+python3 crates/fori/ci/arm_handoffs.py groups-hour-macos DIRECTORY --require-hosted --require-samples
 ```
 
 Each OS needs five replicas of both `hour-worktrees` and `hour-upkeep`
 with the small fixture and 20 pairs. Check the job prefix through fixture
 size; the runner may truncate the operation list. An extra sample job on
 that OS is an error even if it uploaded nothing. All hour panels require
-successful packaging before publication and download, restore, binding and
-publication in order. Expect `receipts=10/10` and `handoffs=10/10` for
-each OS. This does not check trial validity or speed. Use the [benchmark
+successful packaging before publication and download, restore, measurement,
+binding and publication in order. Expect `receipts=10/10` and `handoffs=10/10`
+for each OS. Neither count establishes benchmark validity or speed. Use the [benchmark
 summary](../bench/README.md) for those; never pool the two schedules.
 
 `upkeep` expects the shared hosted build

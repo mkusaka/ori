@@ -4,6 +4,8 @@
 
 For the latest full main proofs, [check every share](ci/README.md#check-a-full-main-proofs-run) and the aggregate at the same commit. A partial count with no unexpected results does not cover queued proofs or their negative controls.
 
+Compare Asked by tools and Go `fetch-ssh-little` with the [warm ARM results](STATUS.md#finished-ci-evidence) on each CPU model separately. Require all ten sample inventories and client handoffs per platform before interpreting the next hour run. Keep the supplemental groups separate.
+
 Recheck `ordinary.advice-color-default-config` in both SHA-256 reftable comparisons. Require both steps, matching cached change and modification times after `mv`, and clean final checks. The `rename-ctime` and `rename-mtime` controls must detect a one-nanosecond error even within a single second.
 
 Recheck `submodule.status-index-flags` against Git and against the candidate on both reftable hashes. Require all eight steps and both strict fscks, not just a matching checkout. Check the other registered child scenarios for changed URLs or physical table layouts.

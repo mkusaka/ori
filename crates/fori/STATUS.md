@@ -165,6 +165,10 @@ Recent checks cover stash pop during delayed packing and expiry (`1a5bd26d`), pe
 
 A row describes the named jobs only. A successful job does not certify the rest of its run or later commits.
 
+At `0a22149f`, the [macOS crate check](https://github.com/mkusaka/ori/actions/runs/52861185855/job/163642847904) verified U+2014 for `81 5c` with the system converter. `gitcore::files conversion_encoding` passed (614 tests passed, one skipped). This confirms the system comparison, not agreement with the GNU converter used for fori.
+
+At `7cc28933`, the [warm Linux ARM subset](https://github.com/mkusaka/ori/actions/runs/52811688523/job/163764098768) missed the 1.2 group target for Asked by tools on both models: 1.093× (95% interval 1.038–1.125) on Neoverse-V3 and 1.037× (1.011–1.065) on Neoverse-N2. Go `fetch-ssh-little` measured 0.940× on V3, below 0.95, and 0.956× on N2. These are separate model results for ten operations, not a full workload verdict.
+
 At `2eefd599`, the [hosted ARM pilot](https://github.com/mkusaka/ori/actions/runs/52749990700) and [pool pilot](https://github.com/mkusaka/ori/actions/runs/52749996842) each completed ten sample jobs with the same candidate binary. The pool had a larger median deviation in eight of ten Git-against-Git comparisons. The CPU models and core counts differed between placements. These controls measure timing variation, not fori speed.
 
 | Commit and run | Observation |

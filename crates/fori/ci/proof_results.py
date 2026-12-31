@@ -43,9 +43,9 @@ def read_share(directory, artifacts, job, number, expected):
     if phases != [('trial', 'success'), ('upload', 'success'), ('upload', 'success')]:
         raise ValueError('need successful trial and both uploads')
     name = f'results-{number}'
-    for key in (f'logs-{number}', name):
-        if key not in artifacts:
-            raise ValueError(f'missing upload {key}')
+    missing = [key for key in (f'logs-{number}', name) if key not in artifacts]
+    if missing:
+        raise ValueError(f"missing upload {', '.join(missing)} in saved manifest; refresh before diagnosing publication")
     path = directory / (name + '.zip')
     if not path.is_file():
         raise ValueError(f'not cached: {path.name}')

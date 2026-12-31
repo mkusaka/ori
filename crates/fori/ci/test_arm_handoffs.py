@@ -12,7 +12,7 @@ import unittest
 import warnings
 from zipfile import ZipFile
 
-from arm_handoffs import UPKEEP_PAIRS, check, plan
+from arm_handoffs import UPKEEP_PAIRS, check, check_samples, plan
 from test_log_spans import HEAD, job, log
 
 
@@ -80,18 +80,63 @@ class Handoffs(unittest.TestCase):
         if self.panel not in ('transfer', 'upkeep'):
             phases = (['Run bash crates/fori/ci/compat_clients.sh pack-bench'] if number == 1 else
                       ['Run actions/download-artifact@v8', 'Run bash crates/fori/ci/compat_clients.sh restore-bench',
+                       'Run if [[ -n $PILOT ]]; then export FORI_ARM_SAMPLE="$PILOT"; fi',
                        'Bind returned samples to the restored client'])
             self.jobs[-1]['steps'] = [dict(name=phase, conclusion='success')
                                       for phase in [*phases, 'Run actions/upload-artifact@v7']]
         text = log(name, 1, 5, source='\n2026-01-01T10:00:02.1234567Z '.join(events))
         (self.root / f'{number}.log').write_text(text)
 
-    def run_check(self, *, require_hosted=False):
+    def run_check(self, *, require_hosted=False, require_samples=False):
         for key, rows in [('jobs', self.jobs), ('artifacts', self.items)]:
             (self.root / (key + '.json')).write_text(json.dumps({'total_count': len(rows), key: rows}))
         with redirect_stdout(StringIO()) as output:
-            status = check(self.root, self.panel, require_hosted=require_hosted)
+            status = check(self.root, self.panel, require_hosted=require_hosted, require_samples=require_samples)
         return status, output.getvalue()
+
+    def test_valid_hashes_and_receipts_do_not_prove_a_complete_trial(self):
+        with self.assertRaisesRegex(ValueError, 'not timing samples'):
+            self.run_check(require_samples=True)
+        for panel in ('hour', 'hour-macos', 'groups-hour', 'groups-hour-macos', 'upkeep'):
+            self.build(panel)
+            self.assertEqual(self.run_check()[0], 0)
+            with self.assertRaisesRegex(ValueError, r'(raw|sample)-.*: invalid measurement'):
+                self.run_check(require_samples=True)
+
+    def test_hour_rows_need_the_assigned_operations_and_twenty_pairs(self):
+        import bench
+        import shards
+
+        side = dict(wall_ns=2, server_ns=1)
+        pair = dict(a=side, b=side)
+        ops = {label: (group, starts) for group, label, _, _, starts in bench.OPS}
+        for shard in shards.hour() + shards.hour_groups():
+            target = 'raw-ubuntu-24.04-arm-1-' + shard['id']
+            if shard['id'] == 'hour-upkeep':
+                expected = {f'small/{op}': ('Upkeep', 1) for op in ('gc', 'repack', 'commit-graph')}
+            else:
+                expected = {f"{shard['size']}/{op}/plain": ops[op] for op in shard['ops'].split()}
+            rows = [dict(name=name, group=group, starts=starts, state='ok', cold=False,
+                         reference='plain', host=dict(cpu='test'), pairs=[pair] * 20,
+                         rss_limit=2147483648, memory_ok=True, size_ok=True)
+                    for name, (group, starts) in expected.items()]
+
+            def validate(data):
+                check_samples(target, json.dumps(data).encode(), CANDIDATE)
+
+            validate(rows)
+            for change in (dict(state='failed'), dict(pairs=[pair] * 19), dict(cold=True),
+                           dict(name='other'), dict(group='wrong'), dict(host=dict(cpu=''))):
+                with self.assertRaises(ValueError):
+                    validate([rows[0] | change, *rows[1:]])
+            if shard['id'] == 'hour-upkeep':
+                with self.assertRaisesRegex(ValueError, 'upkeep checks'):
+                    validate([rows[0] | dict(memory_ok=False), *rows[1:]])
+                for size in ('go', 'linux'):
+                    data = [row | dict(name=row['name'].replace('small/', size + '/')) for row in rows]
+                    check_samples(f'sample-{size}-1', json.dumps(data).encode(), CANDIDATE)
+                    with self.assertRaises(ValueError):
+                        check_samples(f'sample-{size}-1', json.dumps(rows).encode(), CANDIDATE)
 
     def test_placement_checks_only_the_selected_producer_and_consumers(self):
         for panel in ('hour', 'hour-macos', 'groups-hour', 'groups-hour-macos', 'transfer'):
@@ -203,6 +248,17 @@ class Handoffs(unittest.TestCase):
                     self.assertIn('incomplete hour handoff steps', text)
                     self.assertIn(f'logged=10/10 archives=10/10 handoffs={count}/10', text)
                 row['steps'] = original
+
+    def test_only_one_measurement_between_restore_and_binding(self):
+        self.build('hour')
+        steps = self.jobs[1]['steps']
+        old = dict(name='Run if [[ $GITHUB_REF_NAME == fori-ci/bench-age-* ]]; then', conclusion='success')
+        steps.insert(2, old)
+        self.assertEqual(self.run_check()[0], 1)
+        steps.pop(3)
+        self.assertEqual(self.run_check()[0], 0)
+        steps[2], steps[3] = steps[3], steps[2]
+        self.assertEqual(self.run_check()[0], 1)
 
     def test_pool_receipts_prove_handoffs_not_hosted_placement(self):
         self.build('hour')
@@ -394,6 +450,23 @@ class Handoffs(unittest.TestCase):
         self.assertIn('logged=3/3 archives=3/3 handoffs=2/3', text)
         self.jobs[0].update(status='queued', conclusion=None, runner_id=None)
         self.assertIn('logged=3/3 archives=3/3 handoffs=0/3', self.run_check()[1])
+
+    def test_empty_download_needs_an_independent_full_log(self):
+        self.bundle()
+        for path in self.root.glob('*.log'):
+            path.write_bytes(b'')
+        status, text = self.run_check()
+        self.assertEqual(status, 0)
+        self.assertEqual(text.count('full log available=True'), 4)
+        path = self.root / '2.log'
+        path.write_bytes(b'partial')
+        with self.assertRaisesRegex(ValueError, 'missing job name'):
+            self.run_check()
+        path.write_bytes(b'')
+        (self.root / 'logs.zip').unlink()
+        status, text = self.run_check()
+        self.assertEqual(status, 1)
+        self.assertIn('handoffs=0/3', text)
 
     def test_different_or_duplicate_log_sources_are_not_cherry_picked(self):
         self.bundle(duplicate=True)
