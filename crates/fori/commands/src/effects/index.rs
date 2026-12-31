@@ -134,15 +134,26 @@ impl<H: HashKind> Updates<H> {
         if pending.is_empty() && self.filter_inputs.is_empty() {
             return Ok(());
         }
-        if !self.filter_ran
-            && let Some(matches) = fori_work::compare_racy(&ctx.repo, &base.index, opts, &pending, |slot| (*slot, None))
-        {
-            for (slot, matched) in pending.into_iter().zip(matches) {
-                if !matched {
-                    self.push(base.index.entry(slot)?.path, Action::Racy);
+        if !self.filter_ran {
+            // Paths just written no longer match their old entries, and one such
+            // file would send all the others through the serial comparison.
+            let edited: std::collections::HashSet<_> =
+                self.items.iter().filter_map(|(r, _)| self.names.get(r.clone())).collect();
+            let (written, untouched): (Vec<_>, Vec<_>) =
+                pending.iter().partition(|&&slot| base.index.path(slot).is_ok_and(|path| edited.contains(path)));
+            if let Some(matches) =
+                fori_work::compare_racy(&ctx.repo, &base.index, opts, &untouched, |slot| (*slot, None))
+            {
+                for (slot, matched) in untouched.into_iter().zip(matches) {
+                    if !matched {
+                        self.push(base.index.entry(slot)?.path, Action::Racy);
+                    }
                 }
+                if written.is_empty() && self.filter_inputs.is_empty() {
+                    return Ok(());
+                }
+                pending = written;
             }
-            return Ok(());
         }
         let store = ctx.objects::<H>()?;
         let mut cleaner =
@@ -406,14 +417,15 @@ pub(crate) fn preflight_racy<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Resu
     base: &Snapshot<H>,
     cleaner: &mut fori_work::Cleaner<'_, H, F>,
 ) -> Result<()> {
+    // The caller may have run filters. None runs here, so siblings share their parent.
+    let mut reopen = true;
     for &slot in base.index.racy() {
         let e = base.index.entry(slot)?;
-        if e.stage == 0
-            && !e.flags.skip_worktree
-            && !e.flags.assume_valid
-            && e.mode & 0o170000 == 0o100000
-            && cleaner.stat(e.path)?.is_some_and(|f| f.mode & 0o170000 == 0o100000)
-        {
+        if e.stage != 0 || e.flags.skip_worktree || e.flags.assume_valid || e.mode & 0o170000 != 0o100000 {
+            continue;
+        }
+        let file = if std::mem::take(&mut reopen) { cleaner.stat(e.path)? } else { cleaner.stat_cached(e.path)? };
+        if file.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
             cleaner.preflight(e.path)?;
         }
     }
