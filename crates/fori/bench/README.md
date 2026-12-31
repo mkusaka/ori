@@ -377,6 +377,14 @@ durations are printed for unmatched jobs. Look for these labels:
 - `boundary_lookup` finds packed offsets, `boundary_sort` orders and
   deduplicates them, and `boundary_parse` checks headers, delta prefixes
   and pack identity. `boundary_retry` means individual checks were needed.
+  An unordered batch of 8,192–65,535 edges spanning less than 64 MiB can
+  sort the distances from its lowest offset in two radix passes. This
+  uses at most 32 KiB of counts plus four bytes per edge, released before
+  parsing. Large descending runs only need reversal. Other inputs use
+  the standard comparison sort. Count edges
+  before deduplication for sort eligibility, but distinct target offsets
+  for worker selection. Neither the pack size nor the number of headers
+  including incidental bases establishes which sort ran.
 
 These regions can repeat; a failed fast path still costs work. They omit
 streaming, ref and receipt updates and other command overhead. Trace2 itself

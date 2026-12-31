@@ -100,6 +100,7 @@ odb/src/index/tests/inline.rs TempFile::new*3 fs::write*3
 odb/src/index/tests/physical.rs TempFile::new fs::write
 odb/src/loose.rs .append .create writeln!
 odb/src/pack/batch_tests.rs TempFile::new fs::create_dir fs::remove_dir_all
+odb/src/pack/boundary_order/tests.rs TempFile::new fs::create_dir fs::remove_dir_all
 odb/src/pack/boundary_tests.rs .set_modified*3 .write_all_at*9 TempFile::new*9 fs::create_dir*5 fs::remove_dir_all*6 fs::remove_file*2
 odb/src/pack/catalog_tests.rs .set_modified File::create TempFile::new*2 fs::create_dir*9 fs::remove_dir_all*2 fs::remove_file fs::write*7
 odb/src/pack/ordered.rs TempFile::new file.write_all

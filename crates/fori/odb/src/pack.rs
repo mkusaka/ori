@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod batch_tests;
+mod boundary_order;
 #[cfg(test)]
 mod boundary_tests;
 #[cfg(test)]
@@ -423,8 +424,7 @@ impl<H: HashKind> ObjectStore<H> {
             let Some((rows, hits)) = index.boundary_offsets(rest, &mut offsets)? else { return Ok(None) };
             drop(lookup);
             let sort = fori_core::trace::region("fetch", "boundary_sort");
-            offsets.sort_unstable();
-            offsets.dedup();
+            boundary_order::unique(&mut offsets);
             drop(sort);
             let _headers = fori_core::trace::region("fetch", "boundary_parse");
             let workers = ordered::workers(offsets.len());
