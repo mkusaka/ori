@@ -245,38 +245,64 @@ impl Context<'_> {
 
 fn validate_advice(config: &fori_repo::Config, base: &std::path::Path, use_ui: bool) -> Result<()> {
     // Git validates every recognized setting before the global switch suppresses hints.
-    for (index, (source, key, value)) in config.entries().enumerate() {
-        if matches!(key, b"color.advice.hint" | b"color.advice.reset") {
-            let name = String::from_utf8_lossy(key);
-            match value {
-                Some(raw) if colour::parse(raw).is_ok() => continue,
-                Some(raw) => eprintln!("error: invalid color value: {}", String::from_utf8_lossy(raw)),
-                None => eprintln!("error: missing value for '{name}'"),
-            }
-            if let (Some(path), Some(line)) = (&source.file, config.entry_line(index)) {
-                let path = path.strip_prefix(base).unwrap_or(path);
-                return Err(Error::invalid(format!(
-                    "bad config variable '{name}' in file '{}' at line {line}",
-                    path.display()
-                )));
-            }
-            return Err(Error::invalid(format!("unable to parse '{name}' from command-line config")));
-        }
-        let color = key == b"color.advice" || use_ui && key == b"color.ui";
-        if (color || key.starts_with(b"advice."))
-            && let Some(raw) = value
-            && !(color && [b"auto".as_slice(), b"always", b"never"].iter().any(|v| raw.eq_ignore_ascii_case(v)))
-            && fori_repo::config_boolean(value).is_err()
-            && (color || help::CONFIG_KEYS.lines().any(|name| name.as_bytes().eq_ignore_ascii_case(key)))
-        {
-            return Err(Error::invalid(format!(
-                "bad boolean config value '{}' for '{}'",
-                String::from_utf8_lossy(raw),
-                String::from_utf8_lossy(key)
-            )));
-        }
+    for (index, entry) in config.entries().enumerate() {
+        validate_advice_entry(config, base, index, entry, use_ui)?;
     }
     Ok(())
+}
+
+fn validate_advice_entry(
+    config: &fori_repo::Config,
+    base: &std::path::Path,
+    index: usize,
+    entry: (&fori_repo::Source, &[u8], Option<&[u8]>),
+    use_ui: bool,
+) -> Result<()> {
+    let (_, key, value) = entry;
+    if matches!(key, b"color.advice.hint" | b"color.advice.reset") {
+        return validate_colour_slot(config, base, index, entry);
+    }
+    if key == b"color.advice" || use_ui && key == b"color.ui" {
+        return validate_colour_bool(key, value);
+    }
+    if key.starts_with(b"advice.")
+        && let Err(error) = transfer::config::boolean(key, value)
+        && help::CONFIG_KEYS.lines().any(|name| name.as_bytes().eq_ignore_ascii_case(key))
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_colour_bool(key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    if let Some(raw) = value
+        && ![b"auto".as_slice(), b"always", b"never"].iter().any(|v| raw.eq_ignore_ascii_case(v))
+    {
+        transfer::config::boolean(key, value)?;
+    }
+    Ok(())
+}
+
+fn validate_colour_slot(
+    config: &fori_repo::Config,
+    base: &std::path::Path,
+    index: usize,
+    (source, key, value): (&fori_repo::Source, &[u8], Option<&[u8]>),
+) -> Result<()> {
+    let name = String::from_utf8_lossy(key);
+    match value {
+        Some(raw) if colour::parse(raw).is_ok() => return Ok(()),
+        Some(raw) => eprintln!("error: invalid color value: {}", String::from_utf8_lossy(raw)),
+        None => eprintln!("error: missing value for '{name}'"),
+    }
+    if let (Some(path), Some(line)) = (&source.file, config.entry_line(index)) {
+        let path = path.strip_prefix(base).unwrap_or(path);
+        return Err(Error::invalid(format!(
+            "bad config variable '{name}' in file '{}' at line {line}",
+            path.display()
+        )));
+    }
+    Err(Error::invalid(format!("unable to parse '{name}' from command-line config")))
 }
 
 fn advice(config: &fori_repo::Config, key: &str) -> Result<bool> {

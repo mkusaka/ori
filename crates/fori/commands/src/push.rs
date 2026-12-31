@@ -100,8 +100,6 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
 
 fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<ExitStatus> {
     let mut opts = upstream::defaults::<H>(&ctx.repo.config, ctx.repo.layout.config_base(&ctx.cwd), plumbing)?;
-    opts.transport = send::colour(ctx, "transport")?;
-    opts.errors = send::colour(ctx, "push")?;
     let mut push_options = Vec::new();
     let mut receiver_unset = false;
     let mut repo = None;
@@ -405,7 +403,7 @@ fn push_targets<'a, H: HashKind>(
         return Err(Error::invalid(format!(
             "'{}' is not a valid push target\n{}",
             String::from_utf8_lossy(name),
-            send::hints(&send::colour(ctx, "advice")?, &text)
+            send::hints(&crate::colour::Palette::advice(&ctx.repo.config, false)?, &text)
         )));
     }
     if targets.len() <= 1 {
@@ -772,6 +770,9 @@ fn push<'a, H: HashKind>(
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
+    if !opts.helper_status {
+        opts.transport = send::transport_colour(ctx)?;
+    }
     if !opts.preview && (!opts.plumbing || opts.tracking_remote.is_some()) {
         config::check_services(config, Some(layout))?;
     }
@@ -917,7 +918,7 @@ fn push_url<H: HashKind>(
     let includes = opts.includes;
     let leases = &opts.leases;
     let diagnostics = transfer::diagnostics::style(config);
-    let advice = send::colour(ctx, "advice")?;
+    let advice = crate::colour::Palette::advice(&ctx.repo.config, false)?;
     if opts.verbosity > 0 && !opts.preview && !opts.plumbing {
         eprintln!("Pushing to {}", String::from_utf8_lossy(&transfer::anonymize(url)));
     }
@@ -2188,7 +2189,7 @@ fn pretty(name: &[u8]) -> &[u8] {
 
 fn failed_push(opts: &Options<'_, impl HashKind>, url: &[u8]) {
     let colour = String::from_utf8_lossy(opts.errors.slot("error", b"\x1b[31m"));
-    let reset = String::from_utf8_lossy(opts.errors.reset());
+    let reset = String::from_utf8_lossy(opts.errors.slot("reset", opts.errors.reset()));
     eprint!("{colour}error: failed to push some refs to '{}'\n{reset}", String::from_utf8_lossy(url));
 }
 
@@ -2293,7 +2294,7 @@ fn report<H: HashKind>(
             if !opts.porcelain {
                 data.extend(std::iter::repeat_n(b' ', width.saturating_sub(data.len() - start)));
                 if failed(row) {
-                    data.extend_from_slice(opts.transport.reset());
+                    data.extend_from_slice(opts.transport.slot("reset", opts.transport.reset()));
                 }
                 data.push(b' ');
                 if !row.source.is_empty() {

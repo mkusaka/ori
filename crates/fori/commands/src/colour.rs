@@ -54,10 +54,21 @@ impl Palette {
 
     pub(crate) fn advice(config: &fori_repo::Config, use_ui: bool) -> Result<Self> {
         let setting = config.raw("color.advice").or_else(|| if use_ui { config.raw("color.ui") } else { None });
+        Self::stderr(config, setting, [("hint", "color.advice.hint"), ("reset", "color.advice.reset")], false)
+    }
+
+    pub(crate) fn stderr(
+        config: &fori_repo::Config,
+        setting: Option<Option<&[u8]>>,
+        keys: [(&str, &str); 2],
+        active_only: bool,
+    ) -> Result<Self> {
         let base = Self::base(config, false, setting, true)?;
+        if active_only && !base.enabled {
+            return Ok(base);
+        }
         let mut slots = Vec::new();
-        // Only these slots are recognized. Avoid rescanning config for every ignored submodule.
-        for (name, key) in [("hint", "color.advice.hint"), ("reset", "color.advice.reset")] {
+        for (name, key) in keys {
             if let Some(value) = config.raw(key) {
                 let value = value.ok_or_else(|| Error::invalid(format!("missing value for '{key}'")))?;
                 slots.push((name.as_bytes().to_vec(), parse(value)?));
@@ -67,19 +78,9 @@ impl Palette {
     }
 
     pub(crate) fn configured(config: &fori_repo::Config, group: &str, paging: bool) -> Result<Self> {
-        Self::configured_with_ui(config, group, paging, true)
-    }
-
-    pub(crate) fn configured_with_ui(
-        config: &fori_repo::Config,
-        group: &str,
-        paging: bool,
-        use_ui: bool,
-    ) -> Result<Self> {
         let key = format!("color.{group}");
         let group_value = config.raw(&key).or_else(|| if group == "diff" { config.raw("diff.color") } else { None });
-        let setting = group_value.or_else(|| if use_ui { config.raw("color.ui") } else { None });
-        let base = Self::base(config, paging, setting, false)?;
+        let base = Self::base(config, paging, group_value.or_else(|| config.raw("color.ui")), false)?;
         let mut slots = Vec::new();
         for (_, name, value) in config.entries() {
             let Some(slot) = name.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b".")).or_else(|| {

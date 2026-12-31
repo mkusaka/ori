@@ -12,9 +12,9 @@ pub(super) fn defaults<'a, H: HashKind>(
     plumbing: bool,
 ) -> Result<Options<'a, H>> {
     use super::{Recursion, config::boolean};
-    crate::validate_advice(config, base, false)?;
     let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
-    for (source, key, value) in config.entries() {
+    for (index, entry @ (source, key, value)) in config.entries().enumerate() {
+        crate::validate_advice_entry(config, base, index, entry, false)?;
         super::config::check_branch_default(source, key, value)?;
         let invalid = |message: &str| {
             let key = String::from_utf8_lossy(key);
@@ -31,6 +31,8 @@ pub(super) fn defaults<'a, H: HashKind>(
                 }
             }
             _ if plumbing => (),
+            b"color.push" => crate::validate_colour_bool(key, value)?,
+            b"color.push.error" | b"color.push.reset" => crate::validate_colour_slot(config, base, index, entry)?,
             b"branch.autosetuprebase" => opts.rebase = matches!(value, Some(b"remote" | b"always")),
             // Git only sets AUTO_UPSTREAM, never clears it.
             b"push.autosetupremote" => opts.auto |= boolean(key, value)?,
@@ -47,6 +49,14 @@ pub(super) fn defaults<'a, H: HashKind>(
             },
             _ => (),
         }
+    }
+    if !plumbing {
+        opts.errors = crate::colour::Palette::stderr(
+            config,
+            config.raw("color.push"),
+            [("error", "color.push.error"), ("reset", "color.push.reset")],
+            false,
+        )?;
     }
     Ok(opts)
 }

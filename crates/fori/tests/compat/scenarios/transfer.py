@@ -14779,6 +14779,71 @@ def advice_config(r, command, case):
         r.setup('-C', '../peer', 'fsck', '--strict')
 
 
+def push_colour_config(r, case, send=False):
+    upstream_peer(r)
+    if case == 'delete':
+        r.setup('push', '-q', 'origin', 'main:topic')
+    r.write('receiver', b'#!/bin/sh\necho call >>calls\nexec git-receive-pack "$@"\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho ran >>seen\ncat >/dev/null\n').chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >input\n').chmod(0o755)
+    local = r.setup('for-each-ref')
+    remote = r.setup('-C', '../peer', 'for-each-ref')
+    settings = {
+        'shadow': ['color.push=bad', 'color.push=never'],
+        'delete': ['color.push=bad', 'color.push=always'],
+        'slot': ['color.push.error=bad', 'color.push.error=blue'],
+        'reset': ['color.push=never', 'color.push.reset=bad'],
+        'bare': ['color.push.error'],
+        'unknown': ['color.push.unused=bad'],
+        'first': ['push.followTags=bad', 'advice.ignoredHook=nope'],
+        'advice': ['advice.ignoredHook=nope', 'push.followTags=bad'],
+        'sign': ['push.gpgSign=bogus', 'advice.pushFetchFirst=nope'],
+        'missing': ['color.transport'],
+        'invalid': ['color.transport=bad'],
+        'disabled': ['color.transport=never', 'color.transport.rejected=bad'],
+        'unused': ['color.transport=always', 'color.transport.unused=bad'],
+        'last': ['color.transport=bad', 'color.transport=never'],
+        'replaced': ['color.transport=always', 'color.transport.reset=bad', 'color.transport.reset=red'],
+        'helper': ['color.transport=bad', 'color.push=bad'],
+        'ignored': ['color.push=bad', 'color.push.reset=bad'],
+    }[case]
+    args = [word for setting in settings for word in ('-c', setting)]
+    args.extend(['send-pack' if send else 'push', '--exec=./receiver'])
+    if case == 'helper':
+        args.append('--helper-status')
+    if send:
+        args.append('--remote=origin')
+    args.extend(['../peer' if send else 'origin', ':topic' if case == 'delete' else 'main:topic'])
+    yield step(*args)
+    sent = case in ('unknown', 'disabled', 'unused', 'last', 'replaced', 'helper', 'ignored')
+    assert (r.root/'calls').exists() == sent and (r.root/'seen').exists() == (sent and not send)
+    assert (r.base/'peer/input').exists() == sent
+    if sent:
+        assert (r.root/'calls').read_bytes() == b'call\n'
+        tip = r.setup('rev-parse', 'HEAD')
+        assert r.setup('-C', '../peer', 'rev-parse', 'topic') == tip
+        assert r.setup('rev-parse', 'origin/topic') == tip
+    else:
+        assert r.setup('for-each-ref') == local and r.setup('-C', '../peer', 'for-each-ref') == remote
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def push_colour_rejected(r, case):
+    next(push_colour(r))
+    args = []
+    if case in ('error', 'both', 'porcelain'):
+        args.extend(['-c', 'color.push=always', '-c', 'color.push.error=blue', '-c', 'color.push.reset=green'])
+    if case != 'error':
+        args.extend(['-c', 'color.transport=always', '-c', 'color.transport.rejected=magenta',
+                     '-c', 'color.transport.reset=bold cyan'])
+    args.extend(['send-pack', '../peer'] if case == 'send' else ['push', 'origin'])
+    if case == 'porcelain':
+        args.insert(-1, '--porcelain')
+    before = r.setup('-C', '../peer', 'rev-parse', 'main')
+    yield step(*args, 'main')
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == before == r.setup('rev-parse', 'origin/main')
+
+
 def push_advice_reset(r):
     next(push_colour(r))
     yield step('-c', 'color.advice=always', '-c', 'color.advice.reset=bold red',
@@ -18563,6 +18628,33 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.mismatch': push_mismatch,
          'push.signal': push_signal,
          'push.colour': push_colour,
+         'push.colour-config-shadow': lambda r: push_colour_config(r, 'shadow'),
+         'push.colour-config-delete': lambda r: push_colour_config(r, 'delete'),
+         'push.colour-config-slot': lambda r: push_colour_config(r, 'slot'),
+         'push.colour-config-reset': lambda r: push_colour_config(r, 'reset'),
+         'push.colour-config-bare': lambda r: push_colour_config(r, 'bare'),
+         'push.colour-config-unknown': lambda r: push_colour_config(r, 'unknown'),
+         'push.colour-config-first': lambda r: push_colour_config(r, 'first'),
+         'push.colour-config-advice': lambda r: push_colour_config(r, 'advice'),
+         'push.colour-config-sign': lambda r: push_colour_config(r, 'sign'),
+         'push.colour-config-missing': lambda r: push_colour_config(r, 'missing'),
+         'push.colour-config-invalid': lambda r: push_colour_config(r, 'invalid'),
+         'push.colour-config-disabled': lambda r: push_colour_config(r, 'disabled'),
+         'push.colour-config-unused': lambda r: push_colour_config(r, 'unused'),
+         'push.colour-config-last': lambda r: push_colour_config(r, 'last'),
+         'push.colour-config-replaced': lambda r: push_colour_config(r, 'replaced'),
+         'send-pack.colour-config-sign': lambda r: push_colour_config(r, 'sign', True),
+         'send-pack.colour-config-disabled': lambda r: push_colour_config(r, 'disabled', True),
+         'send-pack.colour-config-unused': lambda r: push_colour_config(r, 'unused', True),
+         'send-pack.colour-config-last': lambda r: push_colour_config(r, 'last', True),
+         'send-pack.colour-config-replaced': lambda r: push_colour_config(r, 'replaced', True),
+         'send-pack.colour-config-ignored': lambda r: push_colour_config(r, 'ignored', True),
+         'send-pack.colour-config-helper': lambda r: push_colour_config(r, 'helper', True),
+         'push.colour-rejected-error': lambda r: push_colour_rejected(r, 'error'),
+         'push.colour-rejected-transport': lambda r: push_colour_rejected(r, 'transport'),
+         'push.colour-rejected-both': lambda r: push_colour_rejected(r, 'both'),
+         'push.colour-rejected-porcelain': lambda r: push_colour_rejected(r, 'porcelain'),
+         'send-pack.colour-rejected-send': lambda r: push_colour_rejected(r, 'send'),
          'push.advice-reset': push_advice_reset,
          'push.advice-config-invalid': lambda r: advice_config(r, 'push', 'invalid'),
          'push.advice-config-no-verify': lambda r: advice_config(r, 'push', 'no-verify'),

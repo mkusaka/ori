@@ -223,22 +223,49 @@ def paths(git, candidate, kind):
     print(kind, checks, 'exact hook path diagnostics')
 
 
+def compare_step(git, candidate, kind, name):
+    results = []
+    for tool in (git, candidate):
+        with TemporaryDirectory() as directory:
+            r = Repo(Path(directory), git, kind)
+            steps = scenarios[name](r)
+            args, data = next(steps)
+            results.append(r.call(tool, args, data))
+            assert next(steps, None) is None
+            assert not list(r.base.rglob('*.lock'))
+    expected, actual = results
+    assert expected == actual, (name, expected, actual)
+    return actual
+
+
+def colours(git, candidate, kind):
+    checks = 0
+    for name in scenarios:
+        if not name.startswith(('push.colour-config-', 'send-pack.colour-config-',
+                                'push.colour-rejected-', 'send-pack.colour-rejected-')):
+            continue
+        code, out, err = compare_step(git, candidate, kind, name)
+        if '.colour-rejected-' in name:
+            assert code == 1 and b'\x1b[' not in out, (name, out, err)
+            if name.endswith(('-error', '-both', '-porcelain')):
+                assert b'\x1b[34merror:' in err and b'\n\x1b[32m' in err, (name, err)
+            if name.endswith(('-transport', '-both', '-send')):
+                assert b'\x1b[35m! [rejected]' in err and b'\x1b[1;36m main -> main' in err, (name, err)
+        elif name.endswith(('-unknown', '-disabled', '-unused', '-last', '-replaced', '-helper', '-ignored')):
+            assert code == 0, (name, err)
+        else:
+            assert code == 128 and not out and b'fatal:' in err, (name, out, err)
+        checks += 1
+    assert checks == 27, checks
+    print(kind, checks, 'exact push color checks')
+
+
 def advice(git, candidate, kind):
     checks = 0
-    for name, setup in scenarios.items():
+    for name in scenarios:
         if not name.startswith(('hook.advice-config-', 'push.advice-config-', 'send-pack.advice-config-')) and name != 'push.advice-reset':
             continue
-        results = []
-        for tool in (git, candidate):
-            with TemporaryDirectory() as directory:
-                r = Repo(Path(directory), git, kind)
-                steps = setup(r)
-                args, data = next(steps)
-                results.append(r.call(tool, args, data))
-                assert next(steps, None) is None
-                assert not list(r.base.rglob('*.lock'))
-        expected, actual = results
-        assert expected == actual, (name, expected, actual)
+        actual = compare_step(git, candidate, kind, name)
         code, out, err = actual
         if name == 'push.advice-reset':
             hints = [line for line in err.splitlines() if b'hint:' in line]
@@ -283,8 +310,11 @@ if __name__ == '__main__':
     mode.add_argument('--groups', action='store_true')
     mode.add_argument('--paths', action='store_true')
     mode.add_argument('--advice', action='store_true')
+    mode.add_argument('--colours', action='store_true')
     args = parser.parse_args()
-    if args.advice:
+    if args.colours:
+        colours(args.upstream.resolve(), args.fori.resolve(), args.kind)
+    elif args.advice:
         advice(args.upstream.resolve(), args.fori.resolve(), args.kind)
     elif args.paths:
         paths(args.upstream.resolve(), args.fori.resolve(), args.kind)

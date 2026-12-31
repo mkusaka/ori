@@ -852,22 +852,24 @@ pub(crate) fn advice(ctx: &Context<'_>, key: &str) -> Result<bool> {
             .unwrap_or(true))
 }
 
-pub(crate) fn colour(ctx: &Context<'_>, group: &str) -> Result<crate::colour::Palette> {
-    use std::io::IsTerminal;
-    // Push uses stderr and the individual colour groups, not color.ui.
-    if group == "advice" {
-        return crate::colour::Palette::advice(&ctx.repo.config, false);
+pub(crate) fn transport_colour(ctx: &Context<'_>) -> Result<crate::colour::Palette> {
+    // Unlike color.push, transport reads the final string, not every declaration.
+    let config = &ctx.repo.config;
+    let setting = config.raw("color.transport");
+    if let Some(value) = setting {
+        if value.is_none()
+            && let Some((i, entry)) = config.entries().enumerate().filter(|(_, e)| e.1 == b"color.transport").last()
+        {
+            crate::validate_colour_slot(config, ctx.repo.layout.config_base(&ctx.cwd), i, entry)?;
+        }
+        crate::validate_colour_bool(b"color.transport", value)?;
     }
-    let palette = crate::colour::Palette::configured_with_ui(&ctx.repo.config, group, ctx.paging, false)?;
-    let auto = std::io::stderr().is_terminal() && std::env::var_os("TERM").is_some_and(|term| term != "dumb");
-    let enabled = match ctx.repo.config.raw(&format!("color.{group}")) {
-        None => auto,
-        Some(Some(v)) if v.eq_ignore_ascii_case(b"always") => true,
-        Some(Some(v)) if v.eq_ignore_ascii_case(b"never") => false,
-        Some(Some(v)) if v.eq_ignore_ascii_case(b"auto") => auto,
-        Some(value) => auto && fori_repo::config_boolean(value)?,
-    };
-    Ok(palette.force(enabled))
+    crate::colour::Palette::stderr(
+        config,
+        setting,
+        [("reset", "color.transport.reset"), ("rejected", "color.transport.rejected")],
+        true,
+    )
 }
 
 pub(crate) fn hints(palette: &crate::colour::Palette, message: &str) -> String {
@@ -896,7 +898,7 @@ fn unqualified<H: HashKind>(ctx: &Context<'_>, id: Id<H>, src: &[u8], dst: &[u8]
         };
         text.push('\n');
         text.push_str(&hints(
-            &colour(ctx, "advice")?,
+            &crate::colour::Palette::advice(&ctx.repo.config, false)?,
             &format!(
                 "hint: The <src> part of the refspec is a {kind} object.\n\
              hint: Did you mean to {action} by pushing to\n\
