@@ -740,7 +740,14 @@ def combined_options(repo, client):
     external = ['-c', 'diff.external=echo helper-called >&2; true']
     for cmd, rev in (('diff', 'HEAD^!'), ('diff-tree', 'HEAD')):
         args = [cmd, '-R', '--cc', '-M', '-p', '--no-textconv', rev, '--', 'a']
-        code, out, err = repo.call(client, [*external, *args[:1], '--ext-diff', *args[1:]])
+        enabled = [cmd, '--ext-diff', *args[1:]]
+        if cmd == 'diff-tree':
+            # Plumbing ignores diff.external, but an active named driver still blocks reversal.
+            expected = repo.call(repo.git, [*external, *enabled])
+            assert expected == repo.call(repo.git, args) and not expected[2]
+            assert repo.call(client, [*external, *enabled]) == expected and repo.state(raw=True) == before
+        active = external if cmd == 'diff' else ['-c', 'diff.probe.command=echo helper-called >&2; true']
+        code, out, err = repo.call(client, [*active, *enabled])
         assert code == 128 and not out and b'not supported' in err and b'helper-called' not in err
         expected = repo.call(repo.git, args)
         assert expected[0] == 0 and b'diff --cc a' in expected[1] and not expected[2]
@@ -881,6 +888,33 @@ def stream_literals(repo, client):
         for direction, expected in ((['-R'], base), ([], binary)):
             repo.setup('apply', '--cached', *direction, data=patch)
             assert repo.setup('write-tree') == repo.setup('rev-parse', expected + '^{tree}')
+
+
+def external_selection(repo, client):
+    from scenarios.patches import external_history
+    external_history(repo, trusted=True)
+    repo.write('saved', b'peer\n')
+    before = repo.state(raw=True)
+    tail = ['HEAD^', 'HEAD', '--', 'a.*', 'b.*']
+    for cmd in (['diff-tree', '--ext-diff', '-p'], ['diff', '--no-ext-diff', '-p']):
+        args = [*cmd, '--no-textconv', *tail]
+        expected = repo.call(repo.git, args)
+        assert expected[0] == 0 and expected[1].count(b'diff --git') == 2 and not expected[2]
+        assert repo.call(client, args) == expected and repo.state(raw=True) == before
+    repo.env['GIT_EXTERNAL_DIFF'] = './inspect'
+    for trust in ('false', 'true'):
+        repo.env['GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE'] = trust
+        for cmd in (['diff-tree', '--ext-diff'], ['diff']):
+            for flags, calls in ((['--quiet', '-w'], 0), (['--raw', '-p', '-w'], 2), (['--name-status', '-w'], 0)):
+                args = [*cmd, *flags, *tail]
+                expected = repo.call(repo.git, args)
+                assert expected[2].count(b'/2:') == calls + (2 if trust == 'true' else 0)
+                assert repo.call(client, args) == expected and repo.state(raw=True) == before
+    repo.env['GIT_EXTERNAL_DIFF'] = 'echo "$1" >&2; echo output; exit 2; :'
+    for flags in (['-p'], ['--raw', '-p', '-w'], ['--name-status', '-w']):
+        args = ['diff', '-M', '--output=saved', *flags, 'HEAD^', 'HEAD', '--', 'g.*']
+        assert repo.call(client, args) == (128, b'', b'g.one\nfatal: external diff died, stopping at g.one\n')
+        assert repo.state(raw=True) == before and (repo.cwd / 'saved').read_bytes() == b'peer\n'
 
 
 def conversion_selection(repo, client):
@@ -1706,6 +1740,7 @@ if __name__ == '__main__':
         decorated_options(Repo(Path(directory) / 'decorated-options', args.upstream, 'sha256-reftable'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
+        external_selection(Repo(Path(directory) / 'external-selection', args.upstream, 'sha256-reftable'), client)
         conversion_selection(Repo(Path(directory) / 'conversion-selection', args.upstream, 'sha256-reftable'), client)
         conversion_passes(Repo(Path(directory) / 'conversion-passes', args.upstream, 'sha256-reftable'), client)
         check_attributes(Repo(Path(directory) / 'check-attributes', args.upstream, 'sha256-reftable'), client)

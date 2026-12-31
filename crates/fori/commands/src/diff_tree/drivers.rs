@@ -35,7 +35,8 @@ pub(crate) struct Drivers {
     prefix: OsString,
     global: Driver,
     named: BTreeMap<Vec<u8>, Driver>,
-    pub(super) has_textconv: bool,
+    has_textconv: bool,
+    has_external: bool,
     autocrlf: bool,
     pub(super) total: Cell<usize>,
     counter: Cell<usize>,
@@ -71,8 +72,15 @@ impl Drivers {
             .entries()
             .any(|(_, key, value)| key.starts_with(b"diff.") && key.ends_with(b".textconv") && value.is_some())
     }
+    pub(super) fn configured_external(config: &fori_repo::Config) -> bool {
+        std::env::var_os("GIT_EXTERNAL_DIFF").is_some()
+            || config.get("diff.external").is_some()
+            || config
+                .entries()
+                .any(|(_, key, value)| key.starts_with(b"diff.") && key.ends_with(b".command") && value.is_some())
+    }
     pub(super) fn has_external(&self) -> bool {
-        self.global.command.is_some() || self.named.values().any(|d| d.command.is_some())
+        self.has_external
     }
     pub(super) fn has_program(&self) -> bool {
         self.has_external() || self.has_textconv
@@ -84,7 +92,7 @@ impl Drivers {
         external: bool,
         textconv: bool,
     ) -> Result<Option<Box<Self>>> {
-        Self::build_with_attributes(ctx, cfg, root, external, textconv, None)
+        Self::build_with_attributes(ctx, cfg, root, external, textconv, true, None)
     }
     pub(super) fn build_with_attributes(
         ctx: Option<&Context<'_>>,
@@ -92,6 +100,7 @@ impl Drivers {
         root: &Path,
         external: bool,
         textconv: bool,
+        porcelain: bool,
         source: Option<Attributes>,
     ) -> Result<Option<Box<Self>>> {
         let mut global = Driver::default();
@@ -101,7 +110,7 @@ impl Drivers {
                 if let Some(v) = std::env::var_os("GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE") {
                     global.trusted = config_boolean(Some(v.as_bytes()))?;
                 }
-            } else if let Some(command) = cfg.get("diff.external") {
+            } else if porcelain && let Some(command) = cfg.get("diff.external") {
                 global.command = Some(OsStr::from_bytes(command).to_owned());
                 global.trusted = cfg.boolean("diff.trustexitcode", false)?;
             }
@@ -132,7 +141,9 @@ impl Drivers {
         }
         // A later file may select an unsupported regexp. Do not discover
         // that after an earlier external program has already run.
-        if global.command.is_some() || named.values().any(|d| d.command.is_some() || d.convert.is_some()) {
+        let has_external = global.command.is_some() || named.values().any(|d| d.command.is_some());
+        let has_textconv = named.values().any(|d| d.convert.is_some());
+        if has_external || has_textconv {
             let mut text = fori_diff::text::Workspace::default();
             for function in named.values().filter_map(|d| d.function.as_ref()) {
                 function.select(&mut text)?;
@@ -179,7 +190,8 @@ impl Drivers {
             root: root.to_owned(),
             prefix: ctx.map_or_else(OsString::new, |ctx| OsString::from_vec(ctx.repo.layout.prefix.clone())),
             global,
-            has_textconv: named.values().any(|d| d.convert.is_some()),
+            has_external,
+            has_textconv,
             named,
             autocrlf: cfg.get("core.autocrlf") == Some(b"true"),
             total: Cell::new(1),
@@ -346,10 +358,10 @@ impl Choice<'_> {
         &self,
         opts: &Options,
         file: &File<'_, H>,
-        out: &mut Vec<u8>,
+        out: Option<&mut Vec<u8>>,
     ) -> Result<Option<bool>> {
         let Some(program) = &self.ext.command else { return Ok(None) };
-        if opts.quiet && !self.ext.trusted {
+        if out.is_none() && !self.ext.trusted {
             return Ok(Some(true));
         }
         let mut cmd = self.drivers.command(program);
@@ -378,17 +390,37 @@ impl Choice<'_> {
             }
             if old != file.path {
                 cmd.arg(OsStr::from_bytes(opts.display_path(file.path)));
+                let mut message = Vec::new();
+                file.move_header(&mut message, opts.display_path(old), opts.display_path(file.path))?;
+                if pair.old.id != pair.new.id {
+                    let binary = opts.binary_level.is_some()
+                        && (self.binary.unwrap_or_else(|| fori_diff::text::is_binary(file.old))
+                            || self
+                                .drivers
+                                .choose(file.path, pair.new.mode)
+                                .binary
+                                .unwrap_or_else(|| fori_diff::text::is_binary(file.new)));
+                    file.index_line(&mut message, opts.full_index || binary)?;
+                }
+                if !message.is_empty() {
+                    let mut prefixed = Vec::new();
+                    opts.write_output(&mut prefixed, &message)?;
+                    cmd.arg(OsString::from_vec(prefixed));
+                }
             }
         }
         let result = child::capture(cmd, b"")?;
         std::io::stderr().write_all(&result.stderr).map_err(output_error)?;
-        if !opts.quiet {
+        if let Some(out) = out {
             out.extend(result.stdout);
         }
         match result.status.code() {
             Some(0) => Ok(Some(!self.ext.trusted)),
             Some(1) if self.ext.trusted => Ok(Some(true)),
-            _ => Err(Error::invalid(format!("external diff died, stopping at {}", String::from_utf8_lossy(file.path)))),
+            _ => Err(Error::invalid(format!(
+                "external diff died, stopping at {}",
+                String::from_utf8_lossy(opts.display_path(old))
+            ))),
         }
     }
 }

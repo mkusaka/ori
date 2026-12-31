@@ -259,6 +259,10 @@ refusals, not instructions to invoke another Git client.
 - `diff` supports `GIT_EXTERNAL_DIFF`, `diff.external`, named `.command`
   drivers, trusted exit status, path counters, `--no-ext-diff` and
   `--output=<regular-file>` for repository and `--no-index` comparisons.
+  For repository moves, external drivers receive both paths and the copy or
+  rename headers. Raw records and statistics remain separate from helper stdout.
+  With `--ext-diff`, `diff-tree`, `diff-index` and `diff-files` honor named
+  drivers and `GIT_EXTERNAL_DIFF` but ignore the porcelain `diff.external` setting.
   Output is staged in its destination directory. An existing destination must
   be readable, writable, unshared and unchanged since preflight. Symlinks,
   special files, multiple destinations and outputs overlapping a `--no-index`

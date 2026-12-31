@@ -370,7 +370,7 @@ fn diff_inner(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         })
         // Silent and record-only exit checks can still compare converted contents.
         && !(args.iter().any(|a| matches!(a.as_bytes(), b"--quiet" | b"--exit-code"))
-            && drivers::Drivers::configured_textconv(&ctx.repo.config))
+            && (drivers::Drivers::configured_textconv(&ctx.repo.config) || drivers::Drivers::configured_external(&ctx.repo.config)))
         // The short staged walk never checks for populated sparse boundaries.
         && !ctx.repo.config.boolean("index.sparse", false)?
         && !ctx.repo.layout.worktree.as_ref().is_some_and(|root| root.join(".gitmodules").is_file())
@@ -511,7 +511,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }
     opts.record_prefix = !opts.line_prefix.is_empty()
         && (command == Command::Tree
-            || opts.patch && (command != Command::Diff || revs.len() <= 1)
+            || opts.patch
+                && (command != Command::Diff
+                    || revs.len() <= 1
+                    || opts.drivers.as_ref().is_some_and(|d| d.has_external()))
             || opts.z
             || opts.check
             || opts.words.is_some()

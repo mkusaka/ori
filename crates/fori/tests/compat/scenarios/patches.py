@@ -6213,6 +6213,109 @@ def converted_plumbing(r):
                            *(['HEAD'] if command[0] == 'diff-tree' else []), '--', 'g.*')
 
 
+def external_history(r, *, named=False, result=0, trusted=False):
+    converted_history(r)
+    r.write('inspect', b'''#!/bin/sh
+printf '%s/%s:%s:%s:%s\\n' "$GIT_DIFF_PATH_COUNTER" "$GIT_DIFF_PATH_TOTAL" "$1" "$#" "$8" >&2
+printf '%s\\n' "$1:$3:$4:$6:$7:$8:$9"
+cat "$2" "$5"
+exit ''' + str(result).encode() + b'\n')
+    (r.cwd / 'inspect').chmod(0o755)
+    r.setup('config', 'diff.one.command' if named else 'diff.external', './inspect')
+    r.setup('config', 'diff.one.trustExitCode' if named else 'diff.trustExitCode', str(trusted).lower())
+
+
+def external_moves(r):
+    external_history(r)
+    for flags in ((), ('-R',), ('--color=always',), ('--abbrev=4',), ('--full-index',), ('--line-prefix=|',)):
+        for path in ('c.*', 'g.*', 'h.*'):
+            yield step('diff', '-M', *flags, 'HEAD^', 'HEAD', '--', path)
+
+
+def external_copies(r):
+    external_history(r)
+    for target in ('exact name', 'edited\tcopy'):
+        r.write(target, (r.cwd / 'a.one').read_bytes() + (b'end\n' if target.startswith('edited') else b''))
+    r.setup('add', 'exact name', 'edited\tcopy')
+    for flags in ((), ('--raw', '-p'), ('--stat', '-p'), ('--summary', '-p'), ('--line-prefix=|',), ('--abbrev=5',)):
+        for command in (('diff', '--cached'), ('diff-index', '--cached', '--ext-diff', '-p')):
+            yield step(*command, '-C', '-C', *flags, 'HEAD')
+
+
+def external_sections(r):
+    external_history(r)
+    for form in ('--stat', '--raw', '--numstat', '--shortstat', '--summary'):
+        for flags in ((), ('-z',), ('--exit-code',), ('--line-prefix=|',)):
+            yield step('diff', '-M', form, '-p', *flags, 'HEAD^', 'HEAD', '--', 'a.*', 'g.*')
+
+
+def external_named(r):
+    external_history(r, named=True)
+    for flags in ((), ('--line-prefix=|',), ('--raw', '-p'), ('--stat', '-p'), ('--no-textconv', '--raw', '-p')):
+        for paths in (('a.*', 'b.*'), ('c.*', 'g.*'), ('a.*', 'g.*', 'h.*')):
+            yield step('diff', '-M', *flags, 'HEAD^', 'HEAD', '--', *paths)
+
+
+def external_probes(r):
+    external_history(r, trusted=True)
+    for flags in (('--quiet',), ('-s', '--exit-code'), ('--raw', '--exit-code'), ('--name-only', '-w'),
+                  ('--check', '--exit-code'), ('--no-textconv', '--name-status', '--exit-code')):
+        for paths in (('a.*', 'b.*'), ('g.*',)):
+            yield step('diff', '-M', *flags, 'HEAD^', 'HEAD', '--', *paths)
+
+
+def external_results(r):
+    external_history(r, result=1, trusted=True)
+    for flags in (('--quiet',), ('-s', '--exit-code'), ('--raw', '--exit-code'), ('--name-status', '-w'),
+                  ('--check', '--exit-code'), ('--no-textconv', '--quiet')):
+        for paths in (('a.*', 'b.*'), ('g.*',)):
+            yield step('diff', '-M', *flags, 'HEAD^', 'HEAD', '--', *paths)
+
+
+def external_passes(r):
+    external_history(r, named=True, trusted=True)
+    for flags in (('--raw',), ('--raw', '--stat'), ('--stat',), ('--summary',)):
+        for probe in (('--exit-code',), ('-w',), ('--no-textconv', '--exit-code')):
+            yield step('diff', '-M', '-p', *flags, *probe, 'HEAD^', 'HEAD', '--', 'a.*', 'b.*')
+
+
+def external_binary(r):
+    external_history(r)
+    data = b'bin\0ary\n' * 10
+    r.write('dir/old name', data)
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'binary')
+    r.setup('mv', 'dir/old name', 'dir/new\tname')
+    r.write('dir/new\tname', data + b'added\n')
+    r.setup('add', 'dir')
+    for flags in (('-p',), ('--binary',), ('--abbrev=4',), ('--full-index',), ('--line-prefix=|',)):
+        for direction in ((), ('-R',), ('--relative=dir',)):
+            yield step('diff', '--cached', '-M', *flags, *direction)
+
+
+def external_worktree(r):
+    external_history(r, trusted=True)
+    r.write('a.one', b'edited now\n')
+    for named in (False, True):
+        if named:
+            r.setup('config', 'diff.one.command', './inspect')
+            r.setup('config', 'diff.one.trustExitCode', 'true')
+        for flags in (('-p',), ('--raw', '-p'), ('--stat', '-p'), ('--quiet',), ('--name-status', '-w'),
+                      ('--raw', '--exit-code')):
+            yield step('diff-files', '--ext-diff', *flags, '--', 'a.one')
+            yield step('diff-index', '--ext-diff', *flags, 'HEAD', '--', 'a.one')
+
+
+def external_staged(r):
+    external_history(r, trusted=True)
+    r.write('a.one', b'staged\n')
+    r.setup('add', 'a.one')
+    for flags in (('--quiet',), ('--raw', '--exit-code'), ('--name-status', '--exit-code'), ('-p', '--raw'),
+                  ('-p', '--numstat'), ('--no-ext-diff', '--quiet')):
+        yield step('diff', '--cached', *flags)
+        yield step('diff-index', '--ext-diff', '--cached', *flags, 'HEAD')
+
+
 def diff_drivers(r):
     r.write('.gitattributes', b'*.bin -diff\n')
     r.write('dir/file', b'old\n')
@@ -7734,6 +7837,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.converted-order': converted_order,
          'patches.converted-probes': converted_probes,
          'patches.converted-plumbing': converted_plumbing,
+         'patches.external-moves': external_moves,
+         'patches.external-copies': external_copies,
+         'patches.external-sections': external_sections,
+         'patches.external-named': external_named,
+         'patches.external-probes': external_probes,
+         'patches.external-results': external_results,
+         'patches.external-passes': external_passes,
+         'patches.external-staged': external_staged,
+         'patches.external-worktree': external_worktree,
+         'patches.external-binary': external_binary,
          'patches.diff-drivers': diff_drivers, 'patches.diff-conflicts': diff_conflicts,
          'patches.combined-gitlink': combined_gitlink,
          'patches.sparse-diff-index': sparse_diff_index, 'patches.patch-range': patch_range,

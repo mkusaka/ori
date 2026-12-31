@@ -29,7 +29,7 @@ pub(super) fn unchanged_blob_body<H: HashKind>(opts: &Options, p: &Pair<H>) -> b
     p.old.id == p.new.id
         && (p.from.is_some() || p.old.mode != p.new.mode)
         && blob(p.old)
-        && (opts.stat || opts.numstat || opts.has_textconv())
+        && (opts.stat || opts.numstat || opts.drivers.as_ref().is_some_and(|d| d.has_program()))
 }
 
 fn blob<H: HashKind>(item: Item<H>) -> bool {
@@ -120,7 +120,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
         }
         // Git probes all raw records before converting any patch bodies. A helper
         // can return different contents on the second call, even for one path.
-        if opts.patch && opts.names == Names::Raw && !opts.quiet && opts.conversion_probe() && opts.has_textconv() {
+        if opts.patch && opts.names == Names::Raw && !opts.quiet && opts.driver_probe() {
             out.pass = Pass::Records;
             let records = self.pairs(q, &q.pairs, opts, out, links)?;
             out.pass = Pass::Patch;
@@ -139,16 +139,15 @@ impl<'a, H: HashKind> Batches<'a, H> {
         out: &mut Render,
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
-        let stop_on_change = if out.pass == Pass::Search {
-            opts.pickaxe_all
-        } else {
-            opts.quiet && opts.conversion_probe() && opts.has_textconv()
-        };
+        let stop_on_change =
+            if out.pass == Pass::Search { opts.pickaxe_all } else { opts.quiet && opts.driver_probe() };
         let mut changed = false;
         let mut patches = Vec::new();
         // Probe each loose fanout directory once per queue slice, not once per body page.
         self.widths.clear();
-        if out.pass != Pass::Search && (opts.patch && !opts.full_index || opts.names == Names::Raw && !opts.full_raw) {
+        if out.pass != Pass::Search
+            && ((opts.patch || opts.driver_probe()) && !opts.full_index || opts.names == Names::Raw && !opts.full_raw)
+        {
             self.ids.clear();
             for p in pairs {
                 self.ids.extend([p.old.id, p.new.id]);

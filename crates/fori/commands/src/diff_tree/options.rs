@@ -478,17 +478,15 @@ impl Options {
         self.content_exit || !self.ignored.is_empty() || self.unified.diff.whitespace != Whitespace::Exact
     }
     // Record selection can require a patch comparison without emitting a patch.
-    pub(super) fn conversion_probe(&self) -> bool {
-        self.textconv
-            && self.content_filter()
-            && if self.quiet { self.exit } else { self.check || self.names != Names::None }
+    pub(super) fn content_probe(&self) -> bool {
+        self.content_filter() && if self.quiet { self.exit } else { self.check || self.names != Names::None }
     }
-    pub(super) fn has_textconv(&self) -> bool {
-        self.drivers.as_ref().is_some_and(|d| d.has_textconv)
+    pub(super) fn driver_probe(&self) -> bool {
+        self.content_probe() && self.drivers.as_ref().is_some_and(|d| d.has_program())
     }
     pub(super) fn bodies(&self) -> bool {
         self.patch
-            || self.conversion_probe() && self.has_textconv()
+            || self.driver_probe()
             || self.check
             || self.break_rewrites
             || !self.ignored.is_empty()
@@ -1111,13 +1109,19 @@ impl Options {
         if !matches!(options.unified.diff.algorithm, fori_diff::text::Algorithm::Patience(_)) {
             options.anchors.clear();
         }
-        if options.bodies() || options.conversion_probe() && super::drivers::Drivers::configured_textconv(config) {
+        let probe = options.content_probe();
+        if options.bodies()
+            || probe
+                && (options.textconv && super::drivers::Drivers::configured_textconv(config)
+                    || external && super::drivers::Drivers::configured_external(config))
+        {
             options.drivers = super::drivers::Drivers::build_with_attributes(
                 ctx,
                 config,
                 ctx.and_then(|ctx| ctx.repo.layout.worktree.as_deref()).unwrap_or(cwd),
-                external && (options.patch || options.conversion_probe()),
-                options.textconv && (options.patch || options.pickaxe.is_some() || options.conversion_probe()),
+                external && (options.patch || probe),
+                options.textconv && (options.patch || options.pickaxe.is_some() || probe),
+                porcelain,
                 attributes,
             )?;
             if options.patch && options.pickaxe.is_some() && options.drivers.as_ref().is_some_and(|d| d.has_external())

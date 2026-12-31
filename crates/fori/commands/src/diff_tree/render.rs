@@ -68,6 +68,34 @@ fn oid<H: HashKind>(out: &mut Vec<u8>, id: Id<H>, width: usize) {
 }
 
 impl<H: HashKind> File<'_, H> {
+    pub(super) fn move_header(&self, out: &mut Vec<u8>, from: &[u8], to: &[u8]) -> Result<()> {
+        let what = match self.pair.status {
+            b'C' => "copy",
+            b'R' => "rename",
+            _ => return Ok(()),
+        };
+        write!(out, "similarity index {}%\n{what} from ", self.pair.score).map_err(output_error)?;
+        quote_path(out, from, self.high);
+        write!(out, "\n{what} to ").map_err(output_error)?;
+        quote_path(out, to, self.high);
+        out.push(b'\n');
+        Ok(())
+    }
+
+    pub(super) fn index_line(&self, out: &mut Vec<u8>, full: bool) -> Result<()> {
+        let p = self.pair;
+        let [left, right] = if full { [usize::MAX; 2] } else { self.widths };
+        out.extend_from_slice(b"index ");
+        oid(out, p.old.id, left);
+        out.extend_from_slice(b"..");
+        oid(out, p.new.id, right);
+        if p.old.mode == p.new.mode {
+            write!(out, " {:06o}", p.old.mode).map_err(output_error)?;
+        }
+        out.push(b'\n');
+        Ok(())
+    }
+
     fn names(&self, opts: &Options, out: &mut Vec<u8>) -> Result<()> {
         let p = self.pair;
         if opts.record_prefix && opts.z {
@@ -245,7 +273,8 @@ impl Render {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let selecting = self.pass == Pass::Search;
-        let patch = opts.patch && self.pass != Pass::Records;
+        let mut patch = opts.patch && self.pass != Pass::Records;
+        let mut external = None;
         let names = opts.names != Names::None && self.pass != Pass::Patch;
         let mut rewritten;
         // A tree participates in raw output and summaries, but has no file
@@ -286,9 +315,8 @@ impl Render {
         let raw = (file.old, file.new);
         let mut driver_binary = None;
         let (old, new);
-        let file = if let Some(drivers) =
-            opts.drivers.as_ref().filter(|_| selecting || !opts.check || opts.conversion_probe())
-        {
+        let drivers = opts.drivers.as_ref().filter(|_| selecting || !opts.check || opts.driver_probe());
+        let file = if let Some(drivers) = drivers {
             let mode = if p.old.mode == 0 { p.new.mode } else { p.old.mode };
             let choice = drivers.choose(file.from.unwrap_or(file.path), mode);
             if !opts.explicit_algorithm
@@ -296,12 +324,26 @@ impl Render {
             {
                 (unified.diff.algorithm, unified.diff.minimal) = algorithm;
             }
-            if !selecting
-                && patch
-                && let Some(changed) =
-                    choice.external(opts, &file, &mut self.patch).inspect_err(|_| self.external_failed = true)?
-            {
-                return Ok(changed);
+            if !selecting && (patch || opts.content_probe()) {
+                let start = self.patch.len();
+                let visible = patch && !opts.quiet;
+                external = choice
+                    .external(opts, &file, visible.then_some(&mut self.patch))
+                    .inspect_err(|_| self.external_failed = true)?;
+                if external.is_some() && opts.record_prefix && visible {
+                    // The helper owns its stdout. Only the metadata passed to it gets a line prefix.
+                    let mut offset = start;
+                    for line in self.patch.get(start..).unwrap_or_default().split_inclusive(|&c| c == b'\n') {
+                        self.continuations.push(offset);
+                        offset += line.len();
+                    }
+                }
+                patch &= external.is_none();
+                if let Some(changed) = external
+                    && (opts.quiet || !names && !opts.line_stats() && opts.dirstat.is_none() && !opts.check)
+                {
+                    return Ok(changed);
+                }
             }
             if !selecting
                 && (patch || opts.functions)
@@ -325,7 +367,7 @@ impl Render {
             // -G and patch generation test the unconverted sides before starting either helper.
             let blocked = !unified.force_text && ((!left && old_binary) || (!right && new_binary));
             let count = selecting && matches!(opts.pickaxe, Some(super::pickaxe::Search::Occurrences { .. }));
-            let display = (patch && !opts.quiet || opts.conversion_probe()) && !choice.external_command();
+            let display = (patch && !opts.quiet || opts.content_probe()) && !choice.external_command();
             if (selecting || display) && (left || right) && (!blocked || count) {
                 old = choice.convert_blob(
                     file.from.unwrap_or(file.path),
@@ -478,21 +520,21 @@ impl Render {
         };
         let suppressed = unchanged(stat) && (opts.bodies() || !opts.ignored.is_empty());
         self.suppressed |= suppressed;
-        let show_record = !suppressed || !opts.content_filter();
+        let show_record = external.unwrap_or(!suppressed) || !opts.content_filter();
         if opts.check {
             return if show_record { check(self) } else { Ok(false) };
         }
         if show_record && !opts.quiet && names {
             file.names(opts, &mut self.raw)?;
         }
-        if self.pass == Pass::Records {
-            return Ok(!suppressed);
+        if self.pass == Pass::Records || external.is_some() && !opts.line_stats() && opts.dirstat.is_none() {
+            return Ok(external.unwrap_or(!suppressed));
         }
         let converted = !std::ptr::eq(raw.0, file.old) || !std::ptr::eq(raw.1, file.new);
         // Diffstat replaces the record probe's change bit. Only a visible patch can add it back.
         let raw_stats = converted && (suppressed || !patch) && opts.line_stats() && !opts.quiet;
         if suppressed && !raw_stats {
-            return Ok(false);
+            return Ok(external.unwrap_or(false));
         }
         if !opts.quiet {
             if opts.summary() {
@@ -638,15 +680,8 @@ impl Render {
                 std::mem::swap(&mut self.a, &mut self.b);
             }
         }
-        if let Some(from) = file.from
-            && matches!(p.status, b'C' | b'R')
-        {
-            let what = if p.status == b'C' { "copy" } else { "rename" };
-            write!(out, "similarity index {}%\n{what} from ", p.score).map_err(output_error)?;
-            quote_path(out, from, file.high);
-            write!(out, "\n{what} to ").map_err(output_error)?;
-            quote_path(out, file.path, file.high);
-            out.push(b'\n');
+        if let Some(from) = file.from {
+            file.move_header(out, from, file.path)?;
         }
         if let Some(header) = self.conflicts.get(file.from.unwrap_or(file.path)) {
             out.extend_from_slice(header);
@@ -658,15 +693,7 @@ impl Render {
             }
         } else {
             let full = opts.full_index || opts.binary_level.is_some() && matches!(stat, Stat::Binary { .. });
-            let [left, right] = if full { [usize::MAX; 2] } else { file.widths };
-            out.extend_from_slice(b"index ");
-            oid(out, p.old.id, left);
-            out.extend_from_slice(b"..");
-            oid(out, p.new.id, right);
-            if p.old.mode == p.new.mode {
-                write!(out, " {:06o}", p.old.mode).map_err(output_error)?;
-            }
-            out.push(b'\n');
+            file.index_line(out, full)?;
         }
         if opts.irreversible && p.new.mode == 0 {
             return Ok(());
