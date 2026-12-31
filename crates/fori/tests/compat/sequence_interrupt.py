@@ -300,6 +300,7 @@ def check_retry(base, trace, kind):
         check_branch_resets(base/'branch-resets', kind)
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
+        check_graph_exec(base/'graph-exec', kind)
         check_signer_headers(base/'signer-headers', kind)
         check_verifier_peer(base/'verifier-peer', kind)
         check_verifier_paths(base/'verifier-paths', kind)
@@ -1439,6 +1440,64 @@ def check_signer_headers(base, kind):
             assert r.call(tool, [command, *valid])[0] == 0
             assert calls.read_bytes() == b'ok\n'*len(valid)
             calls.unlink()
+
+
+def check_graph_exec(base, kind):
+    from scenarios.sequence import merge_spine
+    label = 'refs/rewritten/onto'
+    commands = {
+        'redirect': '"$TEST_GIT" branch peer HEAD && "$TEST_GIT" symbolic-ref HEAD refs/heads/peer',
+        'move': '"$TEST_GIT" update-ref '+label+' topic',
+        'delete': '"$TEST_GIT" update-ref -d '+label,
+        'symbolic': '"$TEST_GIT" symbolic-ref '+label+' refs/heads/start',
+        'cleanup': 'echo peer >.git/rebase-merge/refs-to-delete',
+        'replace': 'cp .git/rebase-merge/refs-to-delete tmp && mv tmp .git/rebase-merge/refs-to-delete',
+    }
+    for mode, command in commands.items():
+        for generated in (False, True):
+            r = Repo(base/mode/str(generated), TOOLS[0], kind)
+            merge_spine(r)
+            main = r.setup('rev-parse', 'main')
+            onto = r.setup('rev-parse', 'start')
+            r.env.update(TEST_GIT=str(r.git), GIT_COMMITTER_DATE='1700001000 +0000')
+            args = ['rebase', '-i', '-f', '-r', 'start']
+            if generated:
+                args[1:1] = ['--exec', command]
+                r.env['GIT_SEQUENCE_EDITOR'] = ':'
+            else:
+                r.env['CMD'] = command
+                r.env['GIT_SEQUENCE_EDITOR'] = (
+                    '''awk '{print} !s && /^pick / {print "exec " ENVIRON["CMD"];s=1}' "$1" >new && mv new "$1"; :''')
+            code, out, err = r.call(TOOLS[1], args)
+            expected = b'HEAD changed during rebase' if mode == 'redirect' else b'rebase label changed during exec'
+            if mode in ('cleanup', 'replace'):
+                expected = b'refs-to-delete changed during exec'
+            assert code == 128 and not out and expected in err, (mode, code, out, err)
+            directory = r.root/'.git/rebase-merge'
+            assert (directory/'done').read_bytes().splitlines()[-1] == b'exec '+command.encode()
+            assert (directory/'git-rebase-todo').read_bytes().startswith(b'label topic\n')
+            assert r.setup('rev-parse', 'main') == main
+            assert r.setup('rev-parse', 'HEAD^{tree}') == r.setup('rev-parse', 'topic^{tree}')
+            assert not r.setup('diff', '--cached', '--name-status') and not r.setup('diff', '--name-status')
+            if mode == 'redirect':
+                assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n'
+                r.setup('update-ref', '--no-deref', 'HEAD', 'HEAD')
+            elif mode == 'move':
+                assert r.setup('rev-parse', label) == r.setup('rev-parse', 'topic')
+            elif mode == 'delete':
+                assert not r.setup('for-each-ref', label)
+            elif mode in ('cleanup', 'replace'):
+                cleanup = directory/'refs-to-delete'
+                original = (label+'\n').encode()
+                assert cleanup.read_bytes() == (b'peer\n' if mode == 'cleanup' else original)
+                cleanup.write_bytes(original)
+            else:
+                assert r.setup('symbolic-ref', label) == b'refs/heads/start\n'
+            r.setup('update-ref', '--no-deref', label, onto.strip().decode())
+            code, _, err = r.call(TOOLS[1], ['rebase', '--abort'])
+            assert code == 0 and r.setup('rev-parse', 'HEAD') == main, err
+            assert not directory.exists() and not r.setup('for-each-ref', 'refs/rewritten')
+            r.setup('fsck', '--strict')
 
 
 def check_instruction_format(base, kind):

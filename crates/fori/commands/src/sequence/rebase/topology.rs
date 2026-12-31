@@ -252,6 +252,15 @@ impl<H: HashKind> Labels<H> {
         self.list.push((full, head));
         state::state(ctx, "rebase-merge/refs-to-delete", &self.remove)
     }
+    pub(super) fn check(&self, store: &dyn RefStore<H>) -> Result<()> {
+        for (full, id) in &self.list {
+            if !matches!(store.read(RefName::new(full)?)?, Some(fori_refs::Target::Direct(actual, _)) if actual == *id)
+            {
+                return Err(Error::invalid("rebase label changed during exec; inspect the journal before recovering"));
+            }
+        }
+        Ok(())
+    }
     pub(super) fn reset(&self, key: &[u8]) -> Result<Option<Id<H>>> {
         let full = name(key)?;
         Ok(self.list.iter().find_map(|(label, id)| (label == &full).then_some(*id)))
@@ -262,6 +271,25 @@ impl<H: HashKind> Labels<H> {
         }
         Ok(())
     }
+}
+
+/// Insert only after generated commits, before an editor can rearrange the graph.
+pub(super) fn with_exec(text: Vec<u8>, commands: &[&[u8]]) -> Vec<u8> {
+    if commands.is_empty() {
+        return text;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for row in text.split_inclusive(|&b| b == b'\n') {
+        out.extend_from_slice(row);
+        if row.starts_with(b"pick ") || row.starts_with(b"merge ") {
+            for command in commands {
+                out.extend_from_slice(b"exec ");
+                out.extend_from_slice(command);
+                out.push(b'\n');
+            }
+        }
+    }
+    out
 }
 
 fn chain<H: HashKind>(

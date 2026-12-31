@@ -4618,6 +4618,128 @@ def rebase_reset_dates(r):
     yield step('rebase', '--abort')
 
 
+def empty_graph_editor(mode):
+    def run(r):
+        divergence(r, False)
+        args = ['-ir', 'HEAD']
+        program = {
+            'cancel': '', 'invalid': 'nonsense', 'noop': 'noop', 'drop': 'drop topic',
+            'exec': 'exec echo ran >result', 'pick': 'pick topic', 'join': 'merge -C HEAD topic',
+            'edit': 'edit topic', 'after': 'pick topic\nbreak', 'abort': 'pick topic\nbreak',
+            'before': 'break\nlabel onto\nreset onto', 'middle': 'label onto\nbreak\nreset onto',
+            'last': 'label onto\nreset onto\nbreak', 'labels': 'label here\nreset here',
+        }.get(mode)
+        editor = 'cp "$1" seen; :'
+        if mode == 'other':
+            args = ['-ir', 'topic', 'topic']
+        elif mode == 'move':
+            args = ['-ir', '--onto', 'topic', 'HEAD']
+        elif mode == 'short':
+            r.setup('config', 'rebase.abbreviateCommands', 'true')
+        elif mode == 'fail':
+            editor = 'false'
+        elif mode == 'filtered':
+            r.setup('commit', '--allow-empty', '-qm', 'empty')
+            args = ['-ir', '--no-keep-empty', 'HEAD^']
+        elif mode == 'equivalent':
+            r.setup('switch', '-qc', 'up', 'topic')
+            r.setup('cherry-pick', 'main')
+            r.setup('switch', '-q', 'main')
+            args = ['-ir', 'up']
+        if program is not None:
+            editor += "; printf '%s\\n' '"+program+"' >\"$1\"; :"
+        if mode == 'config':
+            r.setup('config', 'sequence.editor', editor)
+            r.env.pop('GIT_SEQUENCE_EDITOR', None)
+        else:
+            r.env['GIT_SEQUENCE_EDITOR'] = editor
+        r.env['GIT_COMMITTER_DATE'] = '1700001000 +0000'
+        before = r.setup('rev-parse', 'HEAD')
+        yield step('rebase', *args)
+        directory = r.root/'.git/rebase-merge'
+        if mode != 'fail':
+            commands = (r.root/'seen').read_bytes().split(b'# Rebase')[0]
+            expected = b'l onto\n\n' if mode == 'short' else b'label onto\n\n'
+            if mode in ('filtered', 'equivalent'):
+                expected += b'reset onto\n\n'
+            assert commands == expected, commands
+        if mode in ('before', 'middle', 'last', 'after', 'abort', 'edit', 'invalid'):
+            assert directory.exists()
+            yield step('rebase', '--abort' if mode in ('abort', 'invalid') else '--continue')
+        assert not directory.exists() and not r.setup('for-each-ref', 'refs/rewritten')
+        if mode in ('pick', 'edit', 'after', 'join'):
+            assert r.setup('rev-parse', 'HEAD^') == before
+        elif mode in ('move', 'other'):
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'topic')
+        elif mode not in ('filtered', 'equivalent'):
+            assert r.setup('rev-parse', 'HEAD') == before
+    return run
+
+
+def graph_exec(mode):
+    def run(r):
+        args = ['-i', '-f', '-r']
+        base = 'start'
+        count = 4
+        if mode in ('none', 'linear', 'filtered'):
+            divergence(r, False)
+            base = 'HEAD' if mode == 'none' else 'topic'
+            count = int(mode == 'linear')
+            if mode == 'filtered':
+                r.setup('commit', '--allow-empty', '-qm', 'empty')
+                args.append('--no-keep-empty')
+                base = 'HEAD^'
+        elif mode in ('shared', 'short', 'fail', 'reschedule', 'abort', 'delete'):
+            rebase_fork(r)
+            base = 'topic'
+        else:
+            merge_spine(r)
+        editor = 'cp "$1" seen; :'
+        command = 'echo yes >>calls'
+        if mode == 'noninteractive':
+            args.remove('-i')
+        elif mode == 'cousins':
+            args[2] = '--rebase-merges=rebase-cousins'
+        elif mode == 'short':
+            r.setup('config', 'rebase.abbreviateCommands', 'true')
+        elif mode == 'double':
+            args.extend(['-x', 'echo first >>calls'])
+        elif mode in ('fail', 'reschedule', 'abort'):
+            command = 'test -f calls || { echo fail >calls; false; }'
+            if mode == 'reschedule':
+                args.append('--reschedule-failed-exec')
+        elif mode == 'delete':
+            editor += '; grep -v "^exec " "$1" >new && mv new "$1"; :'
+            count = 0
+        elif mode == 'amend':
+            command = '"$TEST_GIT" commit -q --amend -m edited'
+            r.env['TEST_GIT'] = str(r.git)
+        elif mode == 'stop':
+            command = 'echo break >.git/rebase-merge/git-rebase-todo'
+        r.env.update(GIT_SEQUENCE_EDITOR=editor, GIT_COMMITTER_DATE='1700001000 +0000')
+        before = r.setup('rev-parse', 'HEAD')
+        yield step('rebase', *args, '--exec', command, base)
+        directory = r.root/'.git/rebase-merge'
+        if '-i' in args:
+            rows = (r.root/'seen').read_bytes().split(b'# Rebase')[0].splitlines()
+            picks = [i for i, row in enumerate(rows) if row.startswith((b'pick ', b'merge ', b'p ', b'm '))]
+            commands = [i for i, row in enumerate(rows) if row.startswith((b'exec ', b'x '))]
+            assert commands == [i+j for i in picks for j in ([1, 2] if mode == 'double' else [1])], rows
+        if mode in ('fail', 'reschedule', 'abort', 'stop'):
+            assert directory.exists()
+            yield step('rebase', '--abort' if mode in ('abort', 'stop') else '--continue')
+        assert not directory.exists() and not r.setup('for-each-ref', 'refs/rewritten')
+        if mode in ('abort', 'stop'):
+            assert r.setup('rev-parse', 'HEAD') == before
+        if mode == 'amend':
+            assert r.setup('log', '-1', '--format=%s').strip() == b'edited'
+        if command == 'echo yes >>calls':
+            calls = r.root/'calls'
+            expected = b'first\nyes\n' if mode == 'double' else b'yes\n'
+            assert (calls.read_bytes() if calls.exists() else b'') == expected*count
+    return run
+
+
 def rebase_empty_graph(r):
     divergence(r, False)
     before = r.setup('rev-parse', 'HEAD')
@@ -7136,6 +7258,12 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-patch-context': rebase_patch_context,
          'sequence.rebase-reset-dates': rebase_reset_dates,
          'sequence.rebase-empty-graph': rebase_empty_graph,
+         **{'sequence.rebase-empty-graph-'+k: empty_graph_editor(k) for k in (
+             'same', 'other', 'move', 'config', 'short', 'cancel', 'invalid', 'fail', 'noop', 'drop', 'exec',
+             'pick', 'join', 'edit', 'after', 'abort', 'before', 'middle', 'last', 'labels', 'filtered', 'equivalent')},
+         **{'sequence.rebase-graph-exec-'+k: graph_exec(k) for k in (
+             'none', 'linear', 'filtered', 'shared', 'short', 'spine', 'cousins', 'noninteractive', 'double',
+             'fail', 'reschedule', 'abort', 'delete', 'amend', 'stop')},
          'sequence.rebase-move-cousin': rebase_move_cousin,
          'sequence.rebase-move-root': rebase_move_root,
          'sequence.merge-sparse-template': merge_sparse_template,

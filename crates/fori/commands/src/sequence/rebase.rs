@@ -1225,12 +1225,7 @@ fn start<H: HashKind>(
     }
     drop(walk);
     if request.merges
-        && (request.root
-            || request.update_refs
-            || request.autosquash
-            || !request.exec.is_empty()
-            || request.signoff
-            || request.author_date)
+        && (request.root || request.update_refs || request.autosquash || request.signoff || request.author_date)
     {
         return Err(Error::unsupported("combined rebase graph options"));
     }
@@ -1340,13 +1335,9 @@ fn start<H: HashKind>(
     let mut updates = updates::Updates::new();
     let (mut journal, steps) = if let Some(graph_ids) = graph_ids {
         let text = if graph_ids.is_empty() && join.is_none() {
-            if request.interactive
-                && (ctx.repo.config.get("sequence.editor").is_some()
-                    || std::env::var_os("GIT_SEQUENCE_EDITOR").is_some_and(|s| s != ":"))
-            {
-                return Err(Error::unsupported("edited empty rebase graph"));
-            }
-            b"label onto\n\nreset onto\n".to_vec()
+            // With no original tip to walk Git emits the initial label only.
+            // A nonempty range filtered down to zero still has a reset.
+            b"label onto\n".to_vec()
         } else if joins > 1 {
             if graph_ids != ids {
                 return Err(Error::unsupported("filtering multiple rebase branches"));
@@ -1374,6 +1365,7 @@ fn start<H: HashKind>(
                 &lines,
             )?
         };
+        let text = topology::with_exec(text, &request.exec);
         let (journal, steps, _) = Journal::resume::<H>(Vec::new(), &text)?;
         (journal.help(&objects, (upstream, before), onto, machine.minimum)?, steps)
     } else {
@@ -2293,6 +2285,8 @@ impl<H: HashKind> Chain<H> {
                         state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
                     }
                     let command = fields.next().map(<[u8]>::trim_ascii_start);
+                    let cleanup = ctx.repo.layout.git_dir.join("rebase-merge/refs-to-delete");
+                    let prior_cleanup = Stamp::get(&cleanup)?;
                     let next = match edit::observe(ctx, machine, head, command, request.quiet)? {
                         std::ops::ControlFlow::Break(ExitStatus::Failure) if request.reschedule => {
                             return journal.retry(ctx, pos);
@@ -2300,6 +2294,14 @@ impl<H: HashKind> Chain<H> {
                         std::ops::ControlFlow::Break(status) => return Ok(status),
                         std::ops::ControlFlow::Continue(id) => id,
                     };
+                    // Exec may amend the detached tip, but not redirect the next checkout or fork.
+                    check_checkout(refs, b"HEAD", next)?;
+                    if Stamp::get(&cleanup)? != prior_cleanup {
+                        return Err(Error::invalid(
+                            "refs-to-delete changed during exec; inspect the journal before recovering",
+                        ));
+                    }
+                    labels.check(refs)?;
                     reload_from = Some(head);
                     refresh_draft = true;
                     head = next;
