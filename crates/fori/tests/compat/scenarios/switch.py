@@ -887,6 +887,64 @@ def split_patch_mode(command, down, case):
     return scenario
 
 
+def inactive_patch_filter(route, driver, case):
+    def scenario(r):
+        r.setup('config', 'core.filemode', 'true')
+        if driver == 'empty':
+            r.setup('config', 'filter.view.smudge', '')
+        if driver in ('clean', 'smudge'):
+            r.setup('config', 'filter.view.clean', '')
+        if driver == 'optional':
+            r.setup('config', 'filter.view.required', 'false')
+        if driver == 'smudge':
+            r.setup('config', 'filter.view.smudge', 'echo %f >>.git/calls; sed "s/^/view:/"')
+        rule = 'a filter=view'
+        if case in ('binary', 'restore', 'remove'):
+            rule += ' -diff'
+        if driver == 'wide':
+            rule += ' working-tree-encoding=UTF-16LE'
+        r.write('.git/info/attributes', (rule + '\n').encode())
+        encoding = 'utf-16le' if driver == 'wide' else 'utf8'
+        base = 'base\n'.encode(encoding)
+        path = r.root/'a'
+        if case != 'remove':
+            os.utime(r.write('a', base), (1577880000,) * 2)
+        sibling = r.write('two', b'original\n')
+        os.utime(sibling, (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'prior')
+        if case not in ('mode', 'restore'):
+            path.write_bytes('edit\n'.encode(encoding))
+        if case in ('mode', 'binary', 'mixed'):
+            path.chmod(0o755)
+        sibling.write_bytes(b'local\n')
+        for p in (path, sibling):
+            os.utime(p, (1577880010,) * 2)
+        if route == 'apply':
+            r.setup('add', '.')
+        with path.open('rb') as old, sibling.open('rb'):
+            if case == 'restore':
+                path.unlink()
+            yield step('-c', 'core.abbrev=no', *PATCH_MODES[route], '--', 'a', 'two', data=b'y\n' * 4)
+            calls = r.root/'.git/calls'
+            if case == 'remove':
+                assert not path.exists() and not r.setup('ls-files', '--', 'a')
+            else:
+                assert not os.path.samestat(os.fstat(old.fileno()), path.stat()) and not path.stat().st_mode & 0o111
+                assert path.read_bytes() == (b'view:' if driver == 'smudge' else b'') + base
+                assert r.setup('show', ':a') == b'base\n' and r.setup('ls-files', '-s', 'a').startswith(b'100644 ')
+            if driver == 'smudge' and case != 'remove':
+                assert calls.read_bytes() == b'a\n'
+            else:
+                assert not calls.exists()
+            assert sibling.read_bytes() == r.setup('show', ':two') == b'original\n'
+            assert not (r.root/'.git/index.lock').exists()
+            yield step('diff-files', '--name-only', '-z')
+            yield step('status', '--porcelain=v2', '-z')
+    return scenario
+
+
 def converted_mode(route, conversion, case):
     def scenario(r):
         r.setup('config', 'core.filemode', 'true')
@@ -10158,6 +10216,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{args[0]}.patch-mode-{route}-{case}': patch_mode(route, case)
             for route, args in PATCH_MODES.items()
             for case in ('up', 'down', 'binary', 'empty', 'reject', 'mode', 'text', 'all', 'skip', 'filter')},
+         **{f'{PATCH_MODES[route][0]}.patch-inactive-{route}-{driver}-{case}': inactive_patch_filter(route, driver, case)
+            for route in ('work', 'apply') for driver in ('unset', 'empty', 'clean', 'optional', 'smudge', 'wide')
+            for case in ('mode', 'mixed', 'binary', 'plain', 'restore' if route == 'work' else 'remove')},
          **{f'{PATCH_MODES[route][0]}.patch-converted-mode-{route}-{conversion}-{case}': converted_mode(route, conversion, case)
             for route in ('work', 'apply') for conversion in ('crlf', 'lf', 'wide', 'latin', 'ident')
             for case in ('mode', 'mixed', 'binary', 'keep', 'text', 'fallback')

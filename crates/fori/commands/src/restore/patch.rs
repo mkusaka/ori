@@ -23,6 +23,7 @@ struct Replacement<H: HashKind> {
     before: Option<(FileStat, Item<H>)>,
     recipe: Recipe,
     input_eol: &'static str,
+    unconfigured_filter: bool,
     mode: u32,
     mode_patch: bool,
     data: Vec<u8>,
@@ -34,18 +35,21 @@ struct Replacement<H: HashKind> {
 }
 
 // A clean command would need to observe the installed file during Git's refresh.
-fn smudge_only(config: &fori_repo::Conversion, name: &[u8]) -> bool {
+fn optional_output_filter(config: &fori_repo::Conversion, name: &[u8]) -> bool {
     config.driver(name).is_some_and(|driver| {
-        !driver.required
-            && driver.process.is_none()
-            && driver.clean.is_none()
-            && driver.smudge.as_ref().is_some_and(|cmd| !cmd.is_empty())
+        !driver.required && driver.process.is_none() && driver.clean.as_deref().is_none_or(<[u8]>::is_empty)
     })
 }
 
-fn verify_drivers<H: HashKind>(ctx: &Context<'_>, choices: &[Replacement<H>]) -> Result<()> {
+fn verify_drivers<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    snapshot: &Snapshot<H>,
+    choices: &[Replacement<H>],
+) -> Result<()> {
     let mut names = choices.iter().filter_map(|choice| choice.recipe.1.as_deref()).peekable();
-    if names.peek().is_none() && !choices.iter().any(|c| c.mode_patch) {
+    let mut inactive = choices.iter().filter(|c| c.unconfigured_filter).peekable();
+    if names.peek().is_none() && inactive.peek().is_none() && !choices.iter().any(|c| c.mode_patch) {
         return Ok(());
     }
     let fresh = crate::sparse_checkout::current_repo(ctx)?;
@@ -58,6 +62,22 @@ fn verify_drivers<H: HashKind>(ctx: &Context<'_>, choices: &[Replacement<H>]) ->
         || ctx.repo.config.raw("core.attributesfile") != fresh.config.raw("core.attributesfile")
     {
         return Err(changed());
+    }
+    // A missing driver has no recipe. A peer may install one and change the attribute together.
+    if inactive.peek().is_some() {
+        let mut cleaner = fori_work::Cleaner::with_blobs(
+            &fresh,
+            &snapshot.index,
+            checkout_index::blobs(objects, "expected attribute blob"),
+        )?;
+        for choice in inactive {
+            let attrs = cleaner.checkout_attributes(&choice.name)?;
+            if let fori_repo::Attribute::Value(name) = attrs.get(b"filter")
+                && new.driver(name).is_some()
+            {
+                return Err(changed());
+            }
+        }
     }
     for name in names {
         let a = old.driver(name).ok_or_else(changed)?;
@@ -84,13 +104,23 @@ fn install<H: HashKind>(
     }
     let staged = !matches!(destination, Destination::Work | Destination::ApplyWork | Destination::Stash);
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
-    verify_drivers(ctx, &choices)?;
+    verify_drivers(ctx, objects, &snapshot, &choices)?;
     let mut states = Vec::new();
     let mut bodies = Vec::new();
     let mut updates = Updates::for_image(&snapshot);
     let mut cursor = snapshot.index.cursor();
     let mut stat_only = true;
     let mut refresh = Vec::new();
+    // Git refreshes a clean preimage before prompting. A matching converted output can supersede it.
+    let preimage_stat = |choice: &Replacement<H>, entry: fori_index::Entry<'_, H>| {
+        let (file, prior) = choice.before?;
+        (!staged
+            && !entry.flags.intent_to_add
+            && entry.id == prior.id
+            && entry.mode == prior.mode
+            && entry.stat != file.stat)
+            .then_some(file.stat)
+    };
     let mut observed = Vec::new();
     let mut missing = Vec::new();
     let local_rules = || {
@@ -142,8 +172,8 @@ fn install<H: HashKind>(
             // may become visible once we create a previously missing parent.
             use fori_repo::Attribute;
             let attrs = rules.indexed_attributes(path.as_bytes())?;
+            let conversion = &ctx.repo.policies()?.conversion;
             let plain = !choice.data.contains(&b'\r') || {
-                let conversion = &ctx.repo.policies()?.conversion;
                 !conversion.auto
                     && !conversion.input
                     && attrs.get(b"text") == Attribute::Unspecified
@@ -151,7 +181,7 @@ fn install<H: HashKind>(
                     && attrs.get(b"eol") == Attribute::Unspecified
             };
             if plain
-                && !matches!(attrs.get(b"filter"), Attribute::Value(_))
+                && !matches!(attrs.get(b"filter"), Attribute::Value(name) if conversion.driver(name).is_some())
                 && attrs.get(b"ident") != Attribute::Set
                 && attrs.get(b"working-tree-encoding") == Attribute::Unspecified
             {
@@ -160,16 +190,10 @@ fn install<H: HashKind>(
             }
         } else if !staged
             && choice.recipe != (None, None)
-            && let Some((file, prior)) = choice.before
             && let Some(entry) = cursor.get(path.as_bytes(), 0)?
-            && !entry.flags.intent_to_add
-            && entry.id == prior.id
-            && entry.mode == prior.mode
-            && entry.stat != file.stat
+            && let Some(stat) = preimage_stat(choice, entry)
         {
-            // Git refreshes a clean preimage before prompting. Keep its raw size,
-            // never the stat of the new unstaged worktree content.
-            updates.push(path.as_bytes(), Action::Refresh(file.stat));
+            updates.push(path.as_bytes(), Action::Stage(0, entry.id, entry.mode, stat, entry.flags));
         }
         if let Some(work) = &work {
             if work.stat(path)? != choice.before.map(|v| v.0) {
@@ -199,7 +223,7 @@ fn install<H: HashKind>(
                             && choice.index_mode == choice.mode
                             && choice.index_data.is_none()
                             && choice.recipe.1.is_none()
-                            && !(choice.mode_patch && choice.recipe.0.is_some()),
+                            && !((choice.mode_patch || choice.unconfigured_filter) && choice.recipe.0.is_some()),
                 );
             }
         }
@@ -224,26 +248,29 @@ fn install<H: HashKind>(
                 Ok(())
             })?;
             if prepared.has_filters() {
-                verify_drivers(ctx, &choices)?;
+                verify_drivers(ctx, objects, &snapshot, &choices)?;
                 let current = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
                 if !current.recipes().iter().eq(selected) {
                     return Err(Error::invalid("attributes changed during patch conversion"));
                 }
             }
-            if choices.iter().any(|c| (c.before.is_none() || c.mode_patch) && c.recipe != (None, None)) {
+            let needs_proof = |c: &Replacement<H>| {
+                c.recipe != (None, None)
+                    && (c.before.is_none() || c.mode_patch || c.unconfigured_filter || c.recipe.1.is_some())
+            };
+            if choices.iter().any(needs_proof) {
                 let config = &ctx.repo.policies()?.conversion;
                 let mut cleaner = local_rules()?;
                 let mut index = snapshot.index.cursor();
                 let outputs = choices.iter().filter(|c| c.mode != 0);
                 for ((choice, bytes), same) in outputs.zip(&converted).zip(&mut refresh) {
-                    if choice.before.is_some() && !choice.mode_patch
-                        || choice.recipe == (None, None)
-                        || *same
-                        || choice.recipe.1.as_deref().is_some_and(|name| !smudge_only(config, name))
+                    if *same
+                        || !needs_proof(choice)
+                        || choice.recipe.1.as_deref().is_some_and(|name| !optional_output_filter(config, name))
                     {
                         continue;
                     }
-                    // A recreated file or mode replacement must clean back to the staged bytes and mode.
+                    // The actual output must clean back to the staged bytes and mode.
                     // Require a loaded parent so the proof cannot discover a new filter on a second lookup.
                     if let Some(end) = choice.name.iter().rposition(|&b| b == b'/')
                         && cleaner.stat_cached(&choice.name[..end])?.is_none()
@@ -265,10 +292,12 @@ fn install<H: HashKind>(
                         && entry.mode == choice.mode
                         && hash_object::<H>(ObjectKind::Blob, &canonical)? == entry.id
                     {
-                        updates.push(
-                            &choice.name,
-                            Action::Stage(0, entry.id, entry.mode, Default::default(), entry.flags),
-                        );
+                        if preimage_stat(choice, entry).is_none() {
+                            updates.push(
+                                &choice.name,
+                                Action::Stage(0, entry.id, entry.mode, Default::default(), entry.flags),
+                            );
+                        }
                         *same = true;
                     }
                 }
@@ -699,6 +728,7 @@ struct File<H: HashKind> {
     stat: Option<FileStat>,
     recipe: Recipe,
     input_eol: &'static str,
+    unconfigured_filter: bool,
     index: IndexCheck,
     binary: bool,
     whitespace: Option<Style>,
@@ -1075,7 +1105,7 @@ fn collect<H: HashKind>(
         let mut stat = None;
         let mut recipe = (None, None);
         let mut input_eol = "";
-        let mut unsupported_mode_filter = false;
+        let mut unconfigured_filter = false;
         let skipped = e.is_some_and(|entry| entry.flags.skip_worktree);
         if let Some(work) = &work
             && !skipped
@@ -1113,8 +1143,8 @@ fn collect<H: HashKind>(
                 let attrs = cleaner.checkout_attributes(name)?;
                 recipe = checkout_index::recipe(&attrs, config)?;
                 input_eol = fori_work::eol_attr(&attrs);
-                unsupported_mode_filter =
-                    matches!(attrs.get(b"filter"), fori_repo::Attribute::Value(name) if !smudge_only(config, name));
+                unconfigured_filter =
+                    recipe.1.is_none() && matches!(attrs.get(b"filter"), fori_repo::Attribute::Value(_));
                 if conflicted_rules && recipe.1.is_some() {
                     return Err(Error::unsupported("interactive filter with conflicted attributes"));
                 }
@@ -1128,7 +1158,10 @@ fn collect<H: HashKind>(
                 }
                 let mode = working::mode(&file, index.or(old).map(|v| v.mode), policy)?;
                 // Refuse before reading through a clean driver that cannot be replayed at refresh.
-                if unsupported_mode_filter && old.is_some_and(|item| item.mode != mode) {
+                if old.is_some_and(|item| item.mode != mode)
+                    && let Some(driver) = &recipe.1
+                    && !optional_output_filter(&ctx.repo.policies()?.conversion, driver)
+                {
                     return Err(Error::unsupported("interactive mode change"));
                 }
                 let read = cleaner.read(name, &file, &mut after)?;
@@ -1196,7 +1229,7 @@ fn collect<H: HashKind>(
                 continue;
             }
             if let Some(name) = &recipe.1
-                && !smudge_only(&ctx.repo.policies()?.conversion, name)
+                && !optional_output_filter(&ctx.repo.policies()?.conversion, name)
             {
                 return Err(Error::unsupported("driver-filtered interactive binary deletion"));
             }
@@ -1241,6 +1274,7 @@ fn collect<H: HashKind>(
             stat,
             recipe,
             input_eol,
+            unconfigured_filter,
             index,
             binary,
             whitespace,
@@ -1850,6 +1884,7 @@ fn interact<H: HashKind>(
                     before: file.stat.zip(current),
                     recipe: file.recipe,
                     input_eol: file.input_eol,
+                    unconfigured_filter: file.unconfigured_filter,
                     mode,
                     mode_patch,
                     index_mode: mode,
@@ -1988,6 +2023,7 @@ fn interact<H: HashKind>(
                 before,
                 recipe: file.recipe,
                 input_eol: file.input_eol,
+                unconfigured_filter: file.unconfigured_filter,
                 mode,
                 mode_patch,
                 data,
