@@ -2021,6 +2021,104 @@ def replacement_disabled(r):
         yield step(*control, 'range-diff', base, tip, equivalent)
 
 
+def replacement_pairs(r):
+    base, mid, tip, other, _ = replacement_series(r, chain=True)
+    r.setup('tag', '-a', 'named', '-m', 'label', mid)
+    for left, right in ((mid, tip), ('named', 'HEAD'), (tip, mid), ('HEAD^', 'HEAD'), (mid, other), (base, mid)):
+        for flags in (('-p',), ('--stat', '--exit-code'), ('--raw', '-z')):
+            yield step('diff', *flags, left, right)
+            yield step('diff-tree', *flags, left, right)
+
+
+def replacement_tree(r):
+    base, mid, tip, _, _ = replacement_series(r, chain=True)
+    for flags in (('-p',), ('--name-status',), ('--stat', '--exit-code'), ('--format=%H:%P:%s', '-p'),
+                  ('--parents', '--root'), ('--cc', '--root'), ('-m', '-p')):
+        for rev in (tip, mid):
+            yield step('diff-tree', *flags, rev)
+        yield step('diff-tree', '--stdin', *flags, data=requests(tip, mid, tip, f'{tip} {base}', tip))
+        yield step('diff-tree', '--stdin', *flags, mid, tip, data=requests(mid))
+    yield step('diff-tree', '-m', '--textconv', '-p', tip)
+    yield step('diff-tree', '-m', '--textconv', '-p', mid)
+
+
+def replacement_index(r):
+    _, _, tip, other, _ = replacement_series(r)
+    r.setup('replace', tip, other)
+    for flags in (('-p',), ('--name-status',), ('--quiet',), ('--raw', '--exit-code'), ('--name-only', '-z')):
+        yield step('diff', '--cached', *flags)
+        yield step('diff', '--cached', *flags, 'HEAD')
+        yield step('diff-index', '--cached', *flags, 'HEAD')
+        yield step('diff-index', *flags, 'HEAD')
+        yield step('diff', *flags, 'HEAD')
+        yield step('diff', *flags, 'HEAD', '--', 'f')
+
+
+def replacement_symmetric(r):
+    base, mid, tip, _, _ = replacement_series(r, chain=True)
+    for related in (True, False):
+        if not related:
+            r.setup('replace', '--graft', tip)
+        for flags in (('-p',), ('--stat', '--exit-code'), ('--raw', '-z')):
+            for rev in (f'{mid}...{tip}', f'{tip}...{base}'):
+                yield step('diff-tree', *flags, rev)
+                yield step('diff-tree', '--stdin', *flags, rev, data=requests('literal'))
+            if related:
+                yield step('diff', *flags, f'{mid}...{tip}')
+                yield step('diff', *flags, '--merge-base', mid, tip)
+                yield step('diff-tree', *flags, '--merge-base', mid, tip)
+
+
+def replacement_compare_merges(r, second):
+    base, mid, tip, _, _ = replacement_series(r, merge=not second)
+    if second:
+        r.setup('replace', '--graft', tip, base, mid)
+    for flags in (('-p',), ('--cc',), ('-c', '--stat'), ('-m', '-p'), ('--dd',), ('--remerge-diff', '-p'),
+                  ('--format=%H:%P:%s', '-m', '-p'), ('--parents', '--cc'), ('-m', '--raw', '-z')):
+        yield step('diff-tree', *flags, 'HEAD')
+        yield step('diff-tree', '--stdin', *flags, data=requests(tip, f'{tip} {mid} {base}', tip))
+    for flags in (('-p',), ('--raw',), ('--stat',), ('--name-status',)):
+        yield step('diff', '--cc', *flags, tip, base, mid)
+        yield step('diff', '--cc', *flags, 'HEAD^!')
+
+
+def replacement_first(r):
+    yield from replacement_compare_merges(r, False)
+
+
+def replacement_second(r):
+    yield from replacement_compare_merges(r, True)
+
+
+def replacement_remerge(r):
+    resolve_merge(r)
+    tip = r.setup('rev-parse', 'HEAD').strip().decode()
+    left = r.setup('rev-parse', 'HEAD^').strip().decode()
+    r.write('a', b'second left\n')
+    r.setup('add', 'a')
+    tree = r.setup('write-tree').strip().decode()
+    new = r.setup('commit-tree', tree, '-p', 'HEAD^^', '-m', 'new title').strip().decode()
+    r.setup('replace', left, new)
+    for flags in (('-p',), ('-R', '-p'), ('--raw',), ('--stat', '-p'), ('--format=%H:%P', '-p')):
+        yield step('diff-tree', '--remerge-diff', *flags, 'HEAD')
+        yield step('diff-tree', '--stdin', '--remerge-diff', *flags, data=requests(tip, left, tip))
+    yield step('diff-tree', '--remerge-diff', '--textconv', '-p', 'HEAD')
+    yield step('log', '-1', '--remerge-diff', '-p', 'HEAD')
+    yield step('show', '--remerge-diff', '-p', 'HEAD')
+
+
+def replacement_controls(r):
+    _, mid, tip, other, _ = replacement_series(r, chain=True)
+    r.setup('replace', tip, other)
+    for prefix in (('--no-replace-objects',), ('-c', 'core.useReplaceRefs=false')):
+        yield step(*prefix, 'diff', '-p', mid, tip)
+        yield step(*prefix, 'diff', '--cached', '--quiet')
+        yield step(*prefix, 'diff-index', '--cached', '-p', 'HEAD')
+        yield step(*prefix, 'diff-tree', '--format=%H:%P:%s', '-p', 'HEAD')
+        yield step(*prefix, 'diff-tree', '--stdin', '-p', data=requests(mid, tip))
+        yield step(*prefix, 'diff-tree', '--cc', '--stat', 'HEAD')
+
+
 def transformed_merge(r):
     a, b, c, d, e = [(x.encode() + b'012345678\n') * 55 for x in 'abcde']
     common = {'dir/src': a, 'dir/sub/old': b, 'top': c, 'swap': d, 'copy': e}
@@ -8265,6 +8363,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.replacement-cherry': replacement_cherry,
          'patches.replacement-second-parent': replacement_second_parent,
          'patches.replacement-shallow': replacement_shallow,
+         'patches.replacement-pairs': replacement_pairs,
+         'patches.replacement-tree': replacement_tree,
+         'patches.replacement-index': replacement_index,
+         'patches.replacement-symmetric': replacement_symmetric,
+         'patches.replacement-first': replacement_first,
+         'patches.replacement-second': replacement_second,
+         'patches.replacement-remerge': replacement_remerge,
+         'patches.replacement-controls': replacement_controls,
          'patches.replacement-ranges': replacement_ranges,
          'patches.replacement-base': replacement_base,
          'patches.replacement-disabled': replacement_disabled,

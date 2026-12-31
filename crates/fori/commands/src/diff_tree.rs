@@ -1235,16 +1235,21 @@ fn compare_with_ancestry<H: HashKind>(
     let store = if destination.is_some() { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
     let mut buf = Vec::new();
     let resolve = |name: &[u8]| revision::resolve_in(ctx, name, &store).map(|r| r.id);
-    let mut tree = |id| peel(&store, id, Peel::To(ObjectKind::Tree), &mut buf).map(|r| r.0);
+    let mut tree = |id, map: &fori_history::Overrides<H>| {
+        // A tag still names the logical commit; only its comparison reads the replacement.
+        let target = if map.has_replacements() { map.resolve(peel(&store, id, Peel::Tags, &mut buf)?.0)? } else { id };
+        peel(&store, target, Peel::To(ObjectKind::Tree), &mut buf).map(|r| r.0)
+    };
     let mut header = None;
     let mut blobs = None;
     // Prepare direct revisions only after resolving the first operand. Ranges
     // and parent expansions already have a walk; worktree-only diffs have none.
     let prepare = || {
         if opts.direct_revisions {
-            crate::ranges::display_history(ctx, &store)?;
+            Ok(crate::ranges::display_history(ctx, &store)?.into_overrides())
+        } else {
+            crate::ranges::display_overrides(ctx)
         }
-        Ok::<_, Error>(())
     };
     let mut work_blob = None;
     let (before, after) = match (command, revs, opts.cached) {
@@ -1258,27 +1263,30 @@ fn compare_with_ancestry<H: HashKind>(
             };
             let left = commit(first)?;
             let right = commit(rest.first().copied().unwrap_or(b"HEAD"))?;
-            let bases = crate::ranges::history(ctx, &store)?.merge_bases(left, &[right])?;
+            let mut history = crate::ranges::history(ctx, &store)?;
+            let bases = history.merge_bases(left, &[right])?;
+            let map = history.into_overrides();
             let base = match bases.as_slice() {
                 [base] => *base,
                 [] => return Err(Error::invalid("no merge base found")),
                 _ => return Err(Error::invalid("multiple merge bases found")),
             };
-            (Some(tree(base)?), if rest.is_empty() { None } else { Some(tree(right)?) })
+            (Some(tree(base, &map)?), if rest.is_empty() { None } else { Some(tree(right, &map)?) })
         }
         (Command::Tree, [name], _) if !name.windows(2).any(|p| p == b"..") => {
             let id = peel(&store, resolve(name)?, Peel::To(ObjectKind::Commit), &mut Vec::new())?.0;
-            let mut data = Vec::new();
-            store.read(&id, &mut data)?;
-            let commit = Commit::<H>::parse(&data)?;
-            let mut local = fori_history::Overrides::default();
+            let mut local;
             let ancestry = match ancestry {
                 Some(known) => known,
                 None => {
+                    local = crate::ranges::display_overrides(ctx)?;
                     crate::ranges::read_ancestry(ctx, &mut local)?;
                     &local
                 }
             };
+            let mut data = Vec::new();
+            store.read(&ancestry.resolve(id)?, &mut data)?;
+            let commit = Commit::<H>::parse(&data)?;
             let mut parents = crate::pretty::display_parents(&commit, ancestry.parents(id));
             let parent = parents.next();
             if parents.next().is_some() {
@@ -1294,12 +1302,19 @@ fn compare_with_ancestry<H: HashKind>(
             if !opts.no_id {
                 header = Some(Header::Id(id, false));
             }
-            (parent.map(&mut tree).transpose()?, Some(commit.tree))
+            (parent.map(|p| tree(p, ancestry)).transpose()?, Some(commit.tree))
         }
         (Command::Tree | Command::Diff, [old, new], false) => {
             let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
             let left = revision::resolve_in(ctx, old, &store)?;
-            prepare()?;
+            let local;
+            let map = match ancestry {
+                Some(known) => known,
+                None => {
+                    local = prepare()?;
+                    &local
+                }
+            };
             let right = revision::resolve_in(ctx, new, &store)?;
             if command == Command::Diff && left.id != empty && store.header(&left.id)?.0 == ObjectKind::Blob {
                 if right.id == empty || store.header(&right.id)?.0 != ObjectKind::Blob {
@@ -1315,8 +1330,8 @@ fn compare_with_ancestry<H: HashKind>(
                 (None, None)
             } else {
                 (
-                    (left.id != empty).then(|| tree(left.id)).transpose()?,
-                    (right.id != empty).then(|| tree(right.id)).transpose()?,
+                    (left.id != empty).then(|| tree(left.id, map)).transpose()?,
+                    (right.id != empty).then(|| tree(right.id, map)).transpose()?,
                 )
             }
         }
@@ -1325,6 +1340,9 @@ fn compare_with_ancestry<H: HashKind>(
             let mut history = crate::ranges::history(ctx, &store)?;
             range.add(ctx, &store, &mut history, arg)?;
             let (old, new) = match (range.negative.as_slice(), range.tips.as_slice()) {
+                // diff-tree only compares two pending objects. A symmetric range adds every merge base.
+                ([], [a, b]) if command == Command::Tree => (*a, *b),
+                ([_, ..], [_, _]) if command == Command::Tree => return Ok(ExitStatus::Success),
                 ([a], [b]) | ([a], [_, b]) => (*a, *b),
                 ([], [_, _]) => return Err(Error::invalid(format!("{}: no merge base", String::from_utf8_lossy(arg)))),
                 ([a, ..], [_, b]) => {
@@ -1333,7 +1351,8 @@ fn compare_with_ancestry<H: HashKind>(
                 }
                 _ => return Err(Error::unsupported("diff range without unique merge base")),
             };
-            (Some(tree(old)?), Some(tree(new)?))
+            let map = history.into_overrides();
+            (Some(tree(old, &map)?), Some(tree(new, &map)?))
         }
         (Command::Index | Command::Diff, [old], cached)
             if let Some(id) = Id::<H>::from_hex(old)
@@ -1345,7 +1364,7 @@ fn compare_with_ancestry<H: HashKind>(
         }
         (Command::Diff, [old], false) if paths.patterns().next().is_some() => {
             let left = revision::resolve_in(ctx, old, &store)?;
-            prepare()?;
+            let map = prepare()?;
             if store.header(&left.id)?.0 == ObjectKind::Blob {
                 let mut files = paths.patterns();
                 let Some(path) = files.next() else { return Ok(ExitStatus::Usage) };
@@ -1365,20 +1384,17 @@ fn compare_with_ancestry<H: HashKind>(
                 blobs = Some(((from, item), (path, new)));
                 (None, None)
             } else {
-                (Some(tree(left.id)?), None)
+                (Some(tree(left.id, &map)?), None)
             }
         }
         (Command::Index | Command::Diff, [old], _) => {
             let id = resolve(old)?;
-            prepare()?;
-            (Some(tree(id)?), None)
+            let map = prepare()?;
+            (Some(tree(id, &map)?), None)
         }
         (Command::Diff, [], true) => {
             let head = revision::initial_head(ctx, &*revision::refs::<H>(&ctx.repo.layout)?)?;
-            if head.id.is_some() {
-                prepare()?;
-            }
-            (head.id.map(&mut tree).transpose()?, None)
+            (head.id.map(|id| tree(id, &prepare()?)).transpose()?, None)
         }
         (Command::Files | Command::Diff, [], false) => (None, None),
         _ => return Ok(ExitStatus::Usage),
@@ -1827,6 +1843,7 @@ impl LogDiff {
         let mut ids = Vec::with_capacity(revs.len());
         let mut data = Vec::new();
         let mut blobs = 0;
+        let overrides = crate::ranges::display_overrides(ctx)?;
         for &name in revs {
             let rev = revision::strict_in(ctx, name, &store)?;
             let (id, kind) = peel(&store, rev.id, Peel::Tags, &mut data)?;
@@ -1839,7 +1856,7 @@ impl LogDiff {
                     )));
                 }
             }
-            ids.push(id);
+            ids.push(overrides.resolve(id)?);
         }
         if blobs != 0 || self.opts.cached {
             eprintln!("{}", include_str!("diff_tree/usage.txt"));

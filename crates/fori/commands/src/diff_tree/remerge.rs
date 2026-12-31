@@ -35,9 +35,10 @@ impl LogDiff {
         store: &ObjectStore<H>,
         minimum: usize,
         commit: &Commit<'_, H>,
+        overrides: Option<&fori_history::Overrides<H>>,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        self.remerge_from(ctx, store, minimum, commit.tree, commit.parents(), out)
+        self.remerge_from(ctx, store, minimum, (commit.tree, commit.parents()), overrides, out)
     }
 
     pub(super) fn remerge_from<H: HashKind>(
@@ -45,14 +46,14 @@ impl LogDiff {
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
         minimum: usize,
-        tree: Id<H>,
-        mut parents: impl Iterator<Item = Id<H>>,
+        (tree, mut parents): (Id<H>, impl Iterator<Item = Id<H>>),
+        overrides: Option<&fori_history::Overrides<H>>,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         let (Some(a), Some(b), None) = (parents.next(), parents.next(), parents.next()) else {
             return Err(Error::unsupported("octopus remerge"));
         };
-        let plan = self.reconstruct(ctx, store, [a, b])?;
+        let plan = self.reconstruct(ctx, store, [a, b], overrides)?;
         let mut output = self.output(store, minimum, out);
         output.queue_remerge(plan, tree)?;
         output.flush()?;
@@ -64,6 +65,7 @@ impl LogDiff {
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
         [a, b]: [Id<H>; 2],
+        overrides: Option<&fori_history::Overrides<H>>,
     ) -> Result<Reconstruction<H>> {
         if (self.opts.harder || self.opts.break_rewrites || self.opts.reverse)
             && self.opts.drivers.as_ref().is_some_and(|d| d.has_program())
@@ -74,7 +76,9 @@ impl LogDiff {
         let minimum = revision::minimum(&ctx.repo.config, store)?;
         let label = |id: Id<H>| -> Result<Vec<u8>> {
             let mut raw = Vec::new();
-            store.read(&id, &mut raw)?;
+            // Markers show the logical abbreviation but the replacement subject.
+            let source = overrides.map_or(Ok(id), |map| map.resolve(id))?;
+            store.read(&source, &mut raw)?;
             let mut name = revision::abbreviated(store, id, &id.hex(), minimum)?.to_vec();
             name.extend_from_slice(b" (");
             pretty::commit_subject(Commit::<H>::parse(&raw)?.message(), &mut name);

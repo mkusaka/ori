@@ -905,6 +905,14 @@ def replacement_patches(repo, client):
         assert repo.setup('write-tree') == target
         repo.setup('apply', '--cached', '-R', data=mail)
         assert repo.setup('write-tree') == repo.setup('--no-replace-objects', 'rev-parse', parent + '^{tree}')
+        for command in (['diff', '-p', mid, tip], ['diff-tree', '-p', tip]):
+            args = [*control, *command]
+            code, patch, err = repo.call(client, args)
+            assert (code, patch, err) == repo.call(repo.git, args) and not code and not err
+            repo.setup('apply', '--cached', data=patch)
+            assert repo.setup('write-tree') == target
+            repo.setup('apply', '--cached', '-R', data=patch)
+            assert repo.setup('write-tree') == repo.setup('--no-replace-objects', 'rev-parse', parent + '^{tree}')
     repo.setup('read-tree', tip)
     repo.write('saved', b'peer\n')
     # A cycle hidden behind a selected parent must fail before any mail is published.
@@ -913,6 +921,12 @@ def replacement_patches(repo, client):
     before = repo.state(raw=True)
     for flags in (['--output=saved'], ['-o', 'series'], ['--stdout', '--no-walk']):
         code, out, err = repo.call(client, ['format-patch', *flags, '-1', tip])
+        assert code == 128 and not out and b'replace depth too high' in err and repo.state(raw=True) == before
+    code, out, err = repo.call(client, ['diff-tree', '-p', '--output=saved', tip])
+    assert code == 128 and not out and b'diff --output' in err and repo.state(raw=True) == before
+    for args in (['diff', '-p', '--output=saved', mid, tip], ['diff-tree', '-p', tip],
+                 ['diff', '--quiet', mid, tip], ['diff-index', '--cached', mid], ['diff-tree', '--stdin', '-p']):
+        code, out, err = repo.call(client, args, (tip + '\n').encode())
         assert code == 128 and not out and b'replace depth too high' in err and repo.state(raw=True) == before
     assert (repo.cwd / 'saved').read_bytes() == b'peer\n' and not (repo.cwd / 'series').exists()
     repo.setup('update-ref', '-d', ref, mid)

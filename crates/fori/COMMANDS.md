@@ -352,8 +352,10 @@ refusals, not instructions to invoke another Git client.
   `diff-tree` and `format-patch` compare against the parents visible through
   shallow boundaries and grafts. Explicit `diff-tree --stdin` parent lists
   take precedence for that commit until the next replacement or end of input.
-  Patch mail, `cherry` and `range-diff` read replacement commits when comparing
-  parent trees, but keep the original commit IDs in headers and lists.
+  `diff`, `diff-index`, `diff-tree`, patch mail, `cherry` and `range-diff` read
+  replacement commits when comparing trees, but keep the original commit IDs
+  in headers and lists. Remerge markers use the original abbreviation and
+  the replacement subject.
   `diff-tree -m`, `-c` and `--cc` handle single commits, including colour
   and per-parent pickaxe. No reverse, check, quiet, explicit exit checks,
   word diffs or combined directory patches on merges.

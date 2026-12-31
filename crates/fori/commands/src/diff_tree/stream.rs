@@ -373,7 +373,9 @@ fn render<H: HashKind>(
         HashMap::new()
     };
     let signature_fields = fmt.requests(|field| field.starts_with(b"G"));
-    let mut ancestry = None;
+    let mut overrides = ranges::display_overrides(ctx)?;
+    let mut ancestry_loaded = false;
+    let mut resolved = Vec::new();
     let mut output = diff.output(&store, opts.width(), ctx.out);
     output.links = Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree));
     let mut compare = |output: &mut Output<'_, '_, H>, before, after| -> Result<()> {
@@ -414,7 +416,7 @@ fn render<H: HashKind>(
             if kind == ObjectKind::Blob {
                 return Err(Error::invalid(format!("unable to read tree ({id})")));
             }
-            revision::tree(&store, target, &mut parent_data)
+            revision::tree(&store, overrides.resolve(target)?, &mut parent_data)
         };
         compare(&mut output, Some(tree(*a)?), tree(*b)?)?;
     }
@@ -453,7 +455,7 @@ fn render<H: HashKind>(
             let Some(rest) = rest.strip_suffix(b"\n") else { continue };
             (id, rest)
         };
-        let kind = match store.read(&id, &mut raw) {
+        let kind = match store.read(&overrides.resolve(id)?, &mut raw) {
             Ok(kind) => kind,
             Err(err) if positional.is_none() && matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
             Err(err) => return Err(err),
@@ -462,14 +464,10 @@ fn render<H: HashKind>(
             ObjectKind::Commit => {
                 let commit = Commit::<H>::parse(&raw)?;
                 // Literal and tree-only streams never consult commit ancestry.
-                let overrides = match &ancestry {
-                    Some(known) => known,
-                    None => {
-                        let mut known = fori_history::Overrides::default();
-                        ranges::read_ancestry_from(&ctx.repo.layout.common_dir, &mut known, Some(&ctx.repo.config))?;
-                        ancestry.insert(known)
-                    }
-                };
+                if !ancestry_loaded {
+                    ranges::read_ancestry_from(&ctx.repo.layout.common_dir, &mut overrides, Some(&ctx.repo.config))?;
+                    ancestry_loaded = true;
+                }
                 // Explicit stdin parents replace even a shallow boundary for subsequent requests.
                 let supplied = graft(&mut grafts, id, rest)?.or_else(|| overrides.parents(id));
                 let marked = excluded.contains(&id);
@@ -545,11 +543,12 @@ fn render<H: HashKind>(
                 let combined_merge = merge && opts.combined_tree && pair.is_none();
                 if combined_merge {
                     combined.clear();
+                    let sources = crate::log::diff_parents(&commit, supplied, Some(&overrides), &mut resolved)?;
                     let late_error = super::merge::defer_rotation(diff.combined(
                         &store,
                         opts.width(),
                         commit.tree,
-                        parents,
+                        || pretty::display_parents(&commit, sources),
                         output.render.request,
                         &mut combined,
                     ))?;
@@ -578,13 +577,16 @@ fn render<H: HashKind>(
                         let from = parent.filter(|_| merge && !first_parent && pair.is_none());
                         combined.clear();
                         let mut detached = output.redirect(&mut combined);
-                        let plan = pair.map(|(a, b)| diff.reconstruct(ctx, &store, [a, b])).transpose()?;
+                        let plan =
+                            pair.map(|(a, b)| diff.reconstruct(ctx, &store, [a, b], Some(&overrides))).transpose()?;
                         let run = |out: &mut Output<'_, '_, H>| {
                             if let Some(plan) = plan {
                                 out.queue_remerge(plan, commit.tree)?;
                                 out.flush_request()
                             } else {
-                                let base = parent.map(|p| parent_tree(&store, p, &mut parent_data)).transpose()?;
+                                let base = parent
+                                    .map(|p| parent_tree(&store, overrides.resolve(p)?, &mut parent_data))
+                                    .transpose()?;
                                 compare(out, base, commit.tree)
                             }
                         };

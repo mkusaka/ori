@@ -1902,7 +1902,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     // Git combine-diff.c shows the heading before intersecting the parent queues.
                     true
                 } else {
-                    opts.merge_diff == MergeDiff::Remerge && diff.remerge(ctx, &store, minimum, &commit, &mut patch)?
+                    opts.merge_diff == MergeDiff::Remerge
+                        && diff.remerge(ctx, &store, minimum, &commit, overrides, &mut patch)?
                 };
                 if !matched {
                     continue;
@@ -2209,7 +2210,14 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     }
                 } else if merge && opts.merge_diff == MergeDiff::Remerge && !preselect {
                     patch.clear();
-                    diff.remerge(ctx, &store, minimum, &entry.commit, &mut patch)?;
+                    diff.remerge(
+                        ctx,
+                        &store,
+                        minimum,
+                        &entry.commit,
+                        walk.as_ref().map(|w| w.overrides()).or(replacements.as_ref()),
+                        &mut patch,
+                    )?;
                 } else if follow.is_none() && !preselect {
                     patch.clear();
                     changed = diff.render_follow(

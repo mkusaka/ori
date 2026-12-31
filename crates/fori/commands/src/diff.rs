@@ -52,7 +52,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let snapshot = stage::Snapshot::<H>::read_for_diff(&layout.index_file)?;
-    let parent = revision::initial_head(ctx, &*revision::refs::<H>(layout)?)?.id;
+    let refs = revision::refs::<H>(layout)?;
+    let (parent, replacements) = match revision::initial_head(ctx, &*refs)?.id {
+        Some(id) => {
+            let map = crate::ranges::display_replacements(ctx, &*refs)?;
+            (Some(map.resolve(id)?), Some(map))
+        }
+        None => (None, None),
+    };
     let store = ctx.objects()?;
     let raw = Raw { nul: opts.nul, quote_path: ctx.repo.config.boolean("core.quotepath", true)? };
     let abbrev = if opts.style == Style::Raw && !opts.full && !opts.quiet {
@@ -99,8 +106,8 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         Ok(())
     })?;
     // A rename refusal retries through the full diff; only open once we know we own this comparison.
-    if parent.is_some() {
-        crate::ranges::display_history(ctx, &store)?;
+    if let Some(map) = replacements {
+        crate::ranges::history_with(ctx, &store, map)?;
     }
     let mut widths = vec![0; ids.len()];
     store.abbreviations(&ids, abbrev, &mut widths)?;

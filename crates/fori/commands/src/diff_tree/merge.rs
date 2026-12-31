@@ -1,6 +1,6 @@
 //! Merge comparisons for diff-tree. Keep the parent outputs private until
 //! every comparison succeeds; the heading repeats for separate diffs.
-use super::{Command, Context, ExitStatus, LogDiff, Options, compare, output_error, revision};
+use super::{Command, Context, ExitStatus, LogDiff, Options, compare_with_ancestry, output_error, revision};
 use fori_core::{Error, HashKind, ObjectKind, Result};
 use fori_history::{Commit, Peel, peel};
 use fori_repo::Pathspec;
@@ -29,15 +29,15 @@ pub(super) fn show<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let rev = revision::resolve::<H>(ctx, name)?;
     let id = peel(&store, rev.id, Peel::To(ObjectKind::Commit), &mut Vec::new())?.0;
+    let mut ancestry = crate::ranges::display_overrides(ctx)?;
     let mut raw = Vec::new();
-    store.read(&id, &mut raw)?;
+    store.read(&ancestry.resolve(id)?, &mut raw)?;
     let commit = Commit::<H>::parse(&raw)?;
-    let mut ancestry = fori_history::Overrides::default();
     crate::ranges::read_ancestry(ctx, &mut ancestry)?;
     let rewritten = ancestry.parents(id);
     let parents = || crate::pretty::display_parents(&commit, rewritten);
     if parents().nth(1).is_none() {
-        return super::compare_with_ancestry(
+        return compare_with_ancestry(
             ctx,
             Command::Tree,
             &opts,
@@ -80,13 +80,14 @@ pub(super) fn show<H: HashKind>(
         let limit = opts.walk_limit.insert(Default::default()).clone();
         for parent in parents() {
             body.clear();
-            let comparison = compare::<H>(
+            let comparison = compare_with_ancestry(
                 ctx,
                 Command::Tree,
                 &opts,
                 &[parent.hex().as_bytes(), id.hex().as_bytes()],
                 &paths,
                 Some(&mut body),
+                Some(&ancestry),
             );
             late_error = defer_rotation(comparison.map(|_| ()))?;
             if late_error.is_some() {
@@ -101,16 +102,16 @@ pub(super) fn show<H: HashKind>(
         if diff.opts.remerge {
             // Header-only conflicts select the merge even without raw or stat rows.
             keep_heading =
-                diff.remerge_from(ctx, &store, minimum, commit.tree, parents(), &mut body)? && body.is_empty();
+                diff.remerge_from(ctx, &store, minimum, (commit.tree, parents()), Some(&ancestry), &mut body)?
+                    && body.is_empty();
         } else {
-            late_error = defer_rotation(diff.combined(
-                &store,
-                minimum,
-                commit.tree,
-                parents,
-                super::Request::Direct,
-                &mut body,
-            ))?;
+            let mut resolved = Vec::new();
+            let sources = crate::log::diff_parents(&commit, rewritten, Some(&ancestry), &mut resolved)?;
+            let result = match sources {
+                Some(ids) => diff.merge_parents(&store, minimum, commit.tree, ids, &mut body),
+                None => diff.merge(&store, minimum, &commit, &mut body),
+            };
+            late_error = defer_rotation(result)?;
         }
         append(&body, keep_heading);
     }
