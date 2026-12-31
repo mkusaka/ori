@@ -326,6 +326,9 @@ jobs:
       - name: Check GC expiry limits and reflog-only recovery
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_limits.py" --kind '${{ matrix.kind }}' --native
+      - name: Check ordered reflog expiry rules and surviving log-only objects
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_expiry_patterns.py" --kind '${{ matrix.kind }}'
       - name: Check automatic maintenance thresholds before hooks and writes
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_thresholds.py" --kind '${{ matrix.kind }}' --native

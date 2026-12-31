@@ -2,15 +2,24 @@ use crate::{Context, prune, ranges};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_refs::{LogCut, RefName, RefStore};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) struct Policy<'a, H: HashKind> {
-    objects: std::cell::OnceCell<fori_odb::ObjectStore<H>>,
+    objects: OnceCell<fori_odb::ObjectStore<H>>,
     explicit: [Option<u64>; 2],
     defaults: [u64; 2],
-    patterns: Vec<(&'a [u8], [u64; 2])>,
+    // An exact name can only be shadowed by globs declared before its first occurrence.
+    exact: BTreeMap<&'a [u8], (usize, [u64; 2])>,
+    globs: Vec<Glob<'a>>,
+}
+
+struct Glob<'a> {
+    raw: &'a [u8],
+    pattern: OnceCell<fori_repo::Pattern>,
+    limits: [u64; 2],
 }
 
 fn current_time() -> Result<u64> {
@@ -51,14 +60,20 @@ fn date(raw: &[u8], now: impl FnOnce() -> Result<u64>, option: Option<&str>) -> 
 
 impl<'a, H: HashKind> Policy<'a, H> {
     pub(crate) fn new(ctx: &'a Context<'_>, explicit: [Option<u64>; 2]) -> Result<Self> {
+        Self::from_config(&ctx.repo.config, explicit)
+    }
+
+    fn from_config(config: &'a fori_repo::Config, explicit: [Option<u64>; 2]) -> Result<Self> {
         let now = current_time()?;
         let mut policy = Self {
-            objects: std::cell::OnceCell::new(),
+            objects: OnceCell::new(),
             explicit,
             defaults: [now.saturating_sub(90 * 86400), now.saturating_sub(30 * 86400)],
-            patterns: Vec::new(),
+            exact: BTreeMap::new(),
+            globs: Vec::new(),
         };
-        for (_, key, value) in ctx.repo.config.entries() {
+        let mut positions = BTreeMap::new();
+        for (_, key, value) in config.entries() {
             let Some(key) = key.strip_prefix(b"gc.") else { continue };
             let (pattern, field) = key
                 .iter()
@@ -71,28 +86,37 @@ impl<'a, H: HashKind> Policy<'a, H> {
                 _ => continue,
             };
             let limit = date(value.unwrap_or_default(), || prune::relative_clock(now), None)?;
-            if let Some(pattern) = pattern {
-                if let Some((_, values)) = policy.patterns.iter_mut().find(|(p, _)| *p == pattern) {
-                    values[field] = limit;
-                } else {
-                    let mut values = [0; 2];
-                    values[field] = limit;
-                    policy.patterns.push((pattern, values));
-                }
-            } else {
+            let Some(pattern) = pattern else {
                 policy.defaults[field] = limit;
+                continue;
+            };
+            // Explicit limits override matching, but invalid configuration still fails above.
+            if explicit.iter().all(Option::is_some) {
+                continue;
+            }
+            if pattern.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')) {
+                let index = *positions.entry(pattern).or_insert_with(|| {
+                    let index = policy.globs.len();
+                    policy.globs.push(Glob { raw: pattern, pattern: OnceCell::new(), limits: [0; 2] });
+                    index
+                });
+                policy.globs[index].limits[field] = limit;
+            } else {
+                let (_, values) = policy.exact.entry(pattern).or_insert((policy.globs.len(), [0; 2]));
+                values[field] = limit;
             }
         }
         Ok(policy)
     }
 
     fn limits(&self, name: RefName<'_>) -> [u64; 2] {
-        let [total, unreachable] = self
-            .patterns
+        let name = name.as_bytes();
+        let defaults = if name == b"refs/stash" { [0; 2] } else { self.defaults };
+        let (before, fallback) = self.exact.get(name).copied().unwrap_or((self.globs.len(), defaults));
+        let [total, unreachable] = self.globs[..before]
             .iter()
-            .find(|(p, _)| fori_repo::Pattern::new(p, false, false).matches(name.as_bytes()))
-            .map(|(_, v)| *v)
-            .unwrap_or(if name.as_bytes() == b"refs/stash" { [0; 2] } else { self.defaults });
+            .find(|g| g.pattern.get_or_init(|| fori_repo::Pattern::new(g.raw, false, false)).matches(name))
+            .map_or(fallback, |g| g.limits);
         let [a, b] = self.explicit;
         [a.unwrap_or(total), b.unwrap_or(unreachable)]
     }
@@ -232,6 +256,45 @@ mod tests {
 
     fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
         super::date(raw, || Ok(now), option)
+    }
+
+    #[test]
+    fn indexed_expiry_preserves_first_match_and_skips_shadowed_globs() -> Result<()> {
+        use fori_repo::{Config, Scope, Source};
+        type Policy<'a> = super::Policy<'a, fori_core::Sha1>;
+        let mut config = Config::default();
+        let local = || Source { scope: Scope::Local, file: None };
+        for i in 0..64 {
+            config.parse(local(), format!("[gc \"refs/heads/r{i}\"]\nreflogExpire = never\n").as_bytes())?;
+        }
+        config.parse(
+            local(),
+            br#"[gc "refs/heads/r*"]
+            reflogExpire = all
+            [gc "refs/heads/r63"]
+            reflogExpireUnreachable = all
+            [gc "refs/heads/rest"]
+            reflogExpire = all
+            [gc "refs/heads/*"]
+            reflogExpire = all
+            [gc "refs/heads/r*"]
+            reflogExpire = never
+        "#,
+        )?;
+        let policy = Policy::from_config(&config, [None; 2])?;
+        assert_eq!((policy.exact.len(), policy.globs.len()), (65, 2));
+        let limits = |name| fori_refs::RefName::new(name).map(|name| policy.limits(name));
+        assert_eq!(limits(b"refs/heads/r63")?, [0, u64::MAX]);
+        assert!(policy.globs.iter().all(|g| g.pattern.get().is_none()));
+        assert_eq!(limits(b"refs/heads/rest")?, [0, 0]);
+        assert!(policy.globs[0].pattern.get().is_some() && policy.globs[1].pattern.get().is_none());
+        assert_eq!(limits(b"refs/heads/other")?, [u64::MAX, 0]);
+        assert_eq!(limits(b"refs/stash")?, [0; 2]);
+        let forced = Policy::from_config(&config, [Some(0), Some(1)])?;
+        assert!(forced.exact.is_empty() && forced.globs.is_empty());
+        config.parse(local(), b"[gc \"*\"]\nreflogExpire = invalid-date\n")?;
+        assert!(Policy::from_config(&config, [Some(0); 2]).is_err());
+        Ok(())
     }
 
     #[test]
