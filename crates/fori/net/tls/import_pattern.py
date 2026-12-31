@@ -40,7 +40,7 @@ def extra(overflow=False):
     return [HEADS+b'topic/pre%d-ready'%i for i in range(128-len(ROWS)+overflow)]
 
 
-def serve(mode):
+def serve(mode, specs=SPECS, extra_rows=None):
     kind, case = mode.split('-', 1)
     root = Path(os.environ['HOME'])
     inp, out = sys.stdin.buffer, sys.stdout.buffer
@@ -54,7 +54,7 @@ def serve(mode):
         assert read() == b'capabilities'
         if case == 'fallback':
             out.write(b'connect\n')
-        for spec in SPECS[kind]:
+        for spec in specs[kind]:
             out.write((b'*' if case == 'required' else b'')+b'refspec '+spec+b'\n')
         out.write(b'import\noption\nobject-format\n\n')
         out.flush()
@@ -70,8 +70,11 @@ def serve(mode):
                     rows = {FEATURE: new, ALIAS: new}
                 if case == 'unknown':
                     rows = dict.fromkeys(rows, b'?')
-                for capture in INVALID.get(case, []):
-                    rows[HEADS+b'topic/pre'+capture+b'-ready'] = new
+                if extra_rows is not None:
+                    rows.update(dict.fromkeys(extra_rows.get(case, []), new))
+                else:
+                    for capture in INVALID.get(case, []):
+                        rows[HEADS+b'topic/pre'+capture+b'-ready'] = new
                 if case in ('limit', 'overflow'):
                     rows = {FEATURE: new, ALIAS: new, SIDE: old, MAIN: new,
                             **dict.fromkeys(extra(case == 'overflow'), new), TAG: new, BASE: old}
@@ -103,15 +106,31 @@ def serve(mode):
             out.flush()
 
 
-def check(root, client, fmt):
+def invalid_sources(root, client, fmt, env, setup, invoke):
+    copy = root/'copy'
+    for case in (*INVALID, 'overflow'):
+        for capture in INVALID.get(case, []):
+            setup('check-ref-format', HEADS+b'topic/pre'+capture+b'-ready')
+        result, calls = invoke(client, 'narrow-'+case, [])
+        assert result.returncode == 128 and not calls and not copy.exists(), (case, calls, result.stderr[:160])
+        if case == 'nested':
+            assert b'conflicting private helper destinations' in result.stderr, result.stderr
+        if case == 'overflow':
+            assert b'large partial helper mapping' in result.stderr, result.stderr
+    result, calls = invoke(client, 'missing-plain', [])
+    assert result.returncode == 128 and not calls and not copy.exists(), result.stderr[:160]
+    print(fmt, 'eight invalid plans refused before import', flush=True)
+
+
+def check(root, client, fmt, driver=__file__, cases=CAPTURES, preflight=invalid_sources):
     git, env, setup, invoke, old, new = fixture(root, fmt)
-    env['DRIVER'] = str(Path(__file__).resolve())
+    env['DRIVER'] = str(Path(driver).resolve())
     copy = root/'copy'
     ids = {FEATURE: new, ALIAS: new, SIDE: old, MAIN: new, TAG: new, BASE: old}
     setup('-C', 'source', 'update-ref', '-d', HEADS+b'topic', old)
     for name, oid in ids.items():
         setup('-C', 'source', 'update-ref', name, oid)
-    for kind, captures in CAPTURES.items():
+    for kind, captures in cases.items():
         names = ROWS[:len(captures)]
         destinations = dict(zip(names, (PRIVATE+c for c in captures), strict=True))
 
@@ -155,35 +174,28 @@ def check(root, client, fmt):
             continue
         pair('fallback', names, '--mirror')
         pair('unknown', names[:4], '--no-tags', '--ref-format=reftable')
-        pair('plain', [SIDE], '--single-branch', '-b', 'topic/other', '--bare')
+        branch = MAIN if kind == 'empty' else SIDE
+        pair('plain', [branch], '--single-branch', '-b', branch[len(HEADS):].decode(), '--bare')
         pair('plain', [TAG], '--single-branch', '-b', 'v2/stable', '--no-tags')
-        if kind != 'narrow':
+        if kind not in ('narrow', 'whole'):
             continue
         ids.update(dict.fromkeys(extra(), new))
-        destinations.update({n: PRIVATE+b'ready/%d'%i for i, n in enumerate(extra())})
+        pattern = b'ready/%d' if kind == 'narrow' else b'branch-topic/pre%d-ready-tip'
+        destinations.update({n: PRIVATE+pattern%i for i, n in enumerate(extra())})
         resets = [b'reset '+destinations[n]+b'\nfrom '+destinations[FEATURE]+b'\n\n' for n in extra()]
-        (root/'narrow-limit').write_bytes(full[:-5]+b''.join(resets)+b'done\n')
+        (root/(kind+'-limit')).write_bytes(full[:-5]+b''.join(resets)+b'done\n')
         pair('limit', ROWS[:4]+extra()+ROWS[4:], '--ref-format=reftable')
         if client == git:
             continue
-        for case in (*INVALID, 'overflow'):
-            for capture in INVALID.get(case, []):
-                setup('check-ref-format', HEADS+b'topic/pre'+capture+b'-ready')
-            result, calls = invoke(client, kind+'-'+case, [])
-            assert result.returncode == 128 and not calls and not copy.exists(), (case, calls, result.stderr[:160])
-            if case == 'nested':
-                assert b'conflicting private helper destinations' in result.stderr, result.stderr
-            if case == 'overflow':
-                assert b'large partial helper mapping' in result.stderr, result.stderr
-        result, calls = invoke(client, 'missing-plain', [])
-        assert result.returncode == 128 and not calls and not copy.exists(), result.stderr[:160]
-        print(fmt, 'eight invalid plans refused before import', flush=True)
         dst = destinations[FEATURE]
-        (root/'narrow-shadow').write_bytes(full.replace(dst, PRIVATE+b'pin'))
-        (root/'narrow-extra').write_bytes(stream([FEATURE, ALIAS]))
-        (root/'narrow-missing').write_bytes(stream(ROWS[1:]))
-        (root/'narrow-same').write_bytes(stream([ALIAS]))
-        (root/'narrow-wrong').write_bytes(full.replace(destinations[TAG], PRIVATE+b'tags/v2/stable'))
+        wrong_branch = PRIVATE+b'pin' if kind == 'narrow' else dst.removesuffix(b'-tip')
+        wrong_tag = PRIVATE+b'tags/v2/stable' if kind == 'narrow' else destinations[TAG].removesuffix(b'/value')
+        (root/(kind+'-shadow')).write_bytes(full.replace(dst, wrong_branch))
+        (root/(kind+'-extra')).write_bytes(stream([FEATURE, ALIAS]))
+        (root/(kind+'-missing')).write_bytes(stream(ROWS[1:]))
+        (root/(kind+'-same')).write_bytes(stream([ALIAS]))
+        (root/(kind+'-wrong')).write_bytes(full.replace(destinations[TAG], wrong_tag))
+        preflight(root, client, fmt, env, setup, invoke)
         for case in ('shadow', 'extra', 'missing', 'same', 'wrong', 'cut', 'late'):
             flags = ['--single-branch'] if case in ('extra', 'same') else []
             result, calls = invoke(client, kind+'-'+case, flags)

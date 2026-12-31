@@ -26,7 +26,7 @@ BAD = {
     'tag-wild': TAGS+b'*:'+PRIVATE+b'labels/*',
     'foreign': b'refs/notes/other:'+PRIVATE+b'other',
     'public': TAGS+b'other:refs/tags/other',
-    'partial': TAGS+b'v*:'+PRIVATE+b'other/v*',
+    'partial': TAGS+b'v*:'+PRIVATE+b'heads/v*',
 }
 
 

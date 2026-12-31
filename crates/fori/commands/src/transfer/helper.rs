@@ -241,12 +241,9 @@ fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         };
         // The first applicable helper mapping wins. Validate even fully shadowed destinations.
         keep.push(!covered && sources.insert(source));
-        // Compare whole namespace roots, including exact names that would block a directory.
-        if raw.contains(&b'*') {
-            if !dst.ends_with(b"/*") {
-                return Vec::new();
-            }
-            destinations.push(dst[..dst.len() - 1].to_vec());
+        // Reserve the fixed prefix even when the capture starts inside a component.
+        if let Some(star) = dst.iter().position(|&b| b == b'*') {
+            destinations.push(dst[..star].to_vec());
         } else {
             destinations.push([dst, b"/"].concat());
         }
@@ -257,7 +254,7 @@ fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     specs.into_iter().zip(keep).filter(|(_, keep)| *keep).map(|(spec, _)| spec).collect()
 }
 
-// Slash-terminated names put an ancestor before its descendants even with a sibling like `a-alt`.
+// Slash-terminate exact names so `a-alt` cannot separate `a` from `a/child`.
 fn disjoint(destinations: &mut [Vec<u8>]) -> bool {
     destinations.sort_unstable();
     !destinations.windows(2).any(|pair| pair[1].starts_with(&pair[0]))

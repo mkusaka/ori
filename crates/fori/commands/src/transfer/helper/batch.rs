@@ -317,7 +317,11 @@ impl Batch {
         let mapped = !private.is_empty();
         let has_exact = private.iter().any(|raw| !raw.contains(&b'*'));
         let specs = private.iter().map(|raw| crate::transfer::refspec::Spec::fetch(raw)).collect::<Result<Vec<_>>>()?;
-        let partial = specs.iter().any(|s| s.wildcard() && !matches!(s.source, b"refs/heads/*" | b"refs/tags/*"));
+        let partial = specs.iter().any(|s| {
+            s.wildcard()
+                && (!matches!(s.source, b"refs/heads/*" | b"refs/tags/*")
+                    || s.destination.is_some_and(|dst| !dst.ends_with(b"/*")))
+        });
         let mappings: HashMap<_, _> = specs.iter().map(|s| (s.source, s)).collect();
         let maps_head = mappings.contains_key(b"HEAD".as_slice());
         let head_only = maps_head && selected.as_deref() == Some(b"HEAD");
@@ -413,7 +417,7 @@ impl Batch {
             return Err(Error::invalid("requested helper branch not found"));
         }
         if partial {
-            // Stripping a suffix can turn separate names into a file and its child.
+            // Adding or stripping a suffix can turn separate names into a file and its child.
             let mut names: Vec<_> = expected.keys().map(|dst| [dst.as_ref(), b"/"].concat()).collect();
             if !super::disjoint(&mut names) {
                 return Err(Error::invalid("conflicting private helper destinations"));
