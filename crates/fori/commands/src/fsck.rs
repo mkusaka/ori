@@ -827,7 +827,11 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     }
     let mut names = Names::default();
     if tips.is_empty() {
-        collect_roots(ctx, &dirs, opts.logs, Some(&mut names), |id, source| snapshot.push((id, source)))?;
+        let files = matches!(ctx.repo.layout.ref_storage, RefStorage::Files);
+        collect_roots(ctx, &dirs, opts.logs && !files, Some(&mut names), |id, source| snapshot.push((id, source)))?;
+        if opts.logs && files {
+            snapshot_file_logs(&ctx.repo.layout, &dirs, &mut names, &mut snapshot)?;
+        }
     } else {
         for arg in tips {
             match revision::resolve::<H>(ctx, arg) {
@@ -1183,7 +1187,7 @@ impl Names {
         self.0.push(0);
         start
     }
-    fn head(&mut self, layout: &Layout, dir: &Path) -> usize {
+    fn local(&mut self, layout: &Layout, dir: &Path, name: &[u8]) -> usize {
         let slot = self.0.len();
         if dir != layout.git_dir {
             if dir == layout.common_dir {
@@ -1193,7 +1197,7 @@ impl Names {
                 self.0.push(b'/');
             }
         }
-        self.0.extend_from_slice(b"HEAD\0");
+        self.add(name);
         slot
     }
     fn raw(&self, slot: usize) -> &[u8] {
@@ -1203,6 +1207,42 @@ impl Names {
     fn get(&self, slot: usize) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(self.raw(slot))
     }
+}
+
+// Only diagnostic snapshots may skip malformed rows and entries newer than
+// the reference snapshot. Retention and packing always use checked_entries.
+fn snapshot_file_logs<H: HashKind>(
+    layout: &Layout,
+    dirs: &[PathBuf],
+    names: &mut Names,
+    snapshot: &mut Vec<(Id<H>, Root)>,
+) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::invalid("system time"))?
+        .as_secs();
+    for dir in dirs {
+        let refs = Files::<H>::new(dir, &layout.common_dir);
+        for name in refs.reflog_names()? {
+            let key = RefName::new(&name)?;
+            let slot = if key.split_scope().0 == fori_refs::Scope::Current {
+                names.local(layout, dir, &name)
+            } else {
+                names.add(&name)
+            };
+            for (old, new, timestamp) in refs.reflog(key)?.fsck_entries() {
+                if now != 0 && timestamp > now {
+                    continue;
+                }
+                for (id, time) in [(old, 0), (new, timestamp)] {
+                    if !id.is_null() {
+                        snapshot.push((id, Root::Log(slot, time)));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn reference_roots<H: HashKind>(
@@ -1224,7 +1264,7 @@ fn collect_roots<H: HashKind>(
     for (i, dir) in dirs.iter().enumerate() {
         let refs = worktree_refs::<H>(&ctx.repo.layout, dir);
         if let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id {
-            let slot = names.as_deref_mut().map_or(0, |names| names.head(&ctx.repo.layout, dir));
+            let slot = names.as_deref_mut().map_or(0, |names| names.local(&ctx.repo.layout, dir, b"HEAD"));
             visit(id, Root::Reference(slot));
         }
         let diagnose = names.is_some();

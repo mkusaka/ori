@@ -4039,6 +4039,184 @@ def check_display_address(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def log_row(old, new, time=b'1700000000'):
+    return old + b' ' + new + b' Test <test@example.org> ' + time + b' +0000\tmessage\n'
+
+
+def check_fsck_log(repo, tool, case):
+    mode = case.removeprefix('fsck-log-')
+    seed(repo)
+    git = repo.setup
+    files = git('rev-parse', '--show-ref-format').strip() == b'files'
+    width = len(git('rev-parse', 'HEAD').strip())
+    null, missing, other = (digit * width for digit in (b'0', b'1', b'2'))
+    row = log_row(null, missing)
+    broken = b'invalid entry\n'
+    # A skipped record must not stop iteration or supply either endpoint.
+    suffix, wanted = {
+        'bad': (broken, []),
+        'tail': (row[:-1], []),
+        'fragment': (missing[:7] + b'\n' + row, [missing]),
+        'before': (row + broken, [missing]),
+        'after': (broken + row, [missing]),
+        'old': (broken + log_row(missing, null), [missing]),
+        'pair': (broken + log_row(missing, other) + broken, [missing, other]),
+        'middle': (row + broken + log_row(null, other), [missing, other]),
+        'old-hex': (b'x' + row[1:], []),
+        'new-hex': (row.replace(missing, b'z' * width), []),
+        'separator': (row.replace(b' ', b'\t', 1), []),
+        'open': (row.replace(b'<', b' '), [missing]),
+        'close': (row.replace(b'>', b' '), []),
+        'first': (row.replace(b'Test', b'Test>'), []),
+        'zone': (row.replace(b'+0000', b'+010'), []),
+        'sign': (row.replace(b'+0000', b' 0000'), []),
+        'tab': (row.replace(b'\t', b' '), [missing]),
+        'nul': (row.replace(b'message', b'a\0b'), [missing]),
+        'zero': (log_row(missing, other, b'0'), []),
+        'signed': (log_row(null, missing, b'+1700000000'), [missing]),
+        'future': (log_row(missing, other, b'4102444800'), []),
+        'negative': (log_row(missing, other, b'-1'), []),
+        'overflow': (log_row(missing, other, b'18446744073709551616'), []),
+        'resume': (log_row(missing, null, b'4102444800') + broken + log_row(null, other), [other]),
+        'stash': (broken + row, [missing]),
+        'branch': (broken + row, [missing]),
+        'linked': (broken + row, [missing]),
+    }[mode]
+    # Files beside a reftable are decoys, never an alternate log source.
+    if not files:
+        wanted = []
+    directory = repo.root / '.git'
+    if mode == 'stash':
+        git('update-ref', '--create-reflog', 'refs/stash', 'HEAD')
+    if mode == 'linked':
+        git('worktree', 'add', '-q', '--detach', '../linked', 'HEAD')
+        directory = directory / 'worktrees/linked'
+    ref = {'stash': 'refs/stash', 'branch': 'refs/heads/main'}.get(mode, 'HEAD')
+    label = ('worktrees/linked/' if mode == 'linked' else '') + ref
+    path = directory / 'logs' / ref
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = path.read_bytes() if files else b''
+    path.write_bytes(original + suffix)
+    before = verification_image(repo)
+    for args in (['fsck', '--full'], ['fsck-objects', '--strict'], ['fsck', '--connectivity-only'],
+                 ['fsck', '--no-full'], ['fsck', '--no-reflogs'], ['fsck', '--full', 'HEAD']):
+        expected = repo.call(repo.git, args)
+        ids = [] if args[-1] in ('--no-reflogs', 'HEAD') else wanted
+        messages = [b'error: ' + label.encode() + b': invalid reflog entry ' + oid for oid in ids]
+        assert expected[:2] == (2 if ids else 0, b''), (case, args, expected)
+        assert expected[2].splitlines() == messages, (case, args, expected)
+        actual = repo.call(tool, args)
+        assert actual == expected, (case, args, expected, actual)
+        assert verification_image(repo) == before
+    if files:
+        path.write_bytes(original)
+    else:
+        path.unlink()
+    git('fsck', '--full', '--strict')
+
+
+def check_fsck_log_labels(repo, tool, case):
+    mode = case.removeprefix('fsck-label-')
+    seed(repo)
+    git = repo.setup
+    git('worktree', 'add', '-q', '--detach', '../linked', 'HEAD')
+    main = repo.root / '.git'
+    linked = main / 'worktrees/linked'
+    directory, ref = {
+        'main': (main, 'HEAD'),
+        'linked': (linked, 'HEAD'),
+        'shared': (main, 'refs/heads/main'),
+        'private': (linked, 'refs/worktree/test'),
+    }[mode]
+    width = len(git('rev-parse', 'HEAD').strip())
+    missing = b'1' * width
+    tree = git('mktree', '--missing', data=b'100644 blob ' + missing + b'\tbroken\n').strip()
+    path = directory / 'logs' / ref
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = path.read_bytes() if path.exists() else None
+    files = git('rev-parse', '--show-ref-format').strip() == b'files'
+    # The earliest usable name wins even when a malformed row precedes it.
+    path.write_bytes((original or b'') + b'invalid entry\n' + log_row(b'0' * width, tree)
+                     + log_row(b'0' * width, tree, b'1700000001'))
+    before = verification_image(repo)
+    for cwd in ([], ['-C', '../linked']):
+        prefix = ''
+        if mode != 'shared':
+            if cwd and directory == main:
+                prefix = 'main-worktree/'
+            elif not cwd and directory == linked:
+                prefix = 'worktrees/linked/'
+        for flags in (['--full'], ['--connectivity-only'], ['--no-reflogs']):
+            args = [*cwd, 'fsck', '--name-objects', *flags]
+            expected = repo.call(repo.git, args)
+            if files and flags != ['--no-reflogs']:
+                label = (prefix + ref + '@{1700000000}').encode()
+                assert expected[0] == 2 and expected[1].count(label) == 3 and missing in expected[1], (case, args, expected)
+            else:
+                assert expected[:2] == (0, b'dangling tree ' + tree + b'\n'), (case, args, expected)
+            actual = repo.call(tool, args)
+            assert actual[:2] == expected[:2], (case, args, expected, actual)
+            assert verification_image(repo) == before
+    if original is None:
+        path.unlink()
+    else:
+        path.write_bytes(original)
+    (main / 'objects' / tree[:2].decode() / tree[2:].decode()).unlink()
+    git('fsck', '--full', '--strict')
+
+
+def check_fsck_log_retention(repo, tool, case):
+    mode = case.removeprefix('fsck-retain-')
+    seed(repo)
+    git = repo.setup
+    head = git('rev-parse', 'HEAD').strip()
+    extra = git('commit-tree', 'HEAD^{tree}', data=b'only in the log\n').strip()
+    loose = repo.root / '.git/objects' / extra[:2].decode() / extra[2:].decode()
+    os.utime(loose, (1500000000, 1500000000))
+    files = git('rev-parse', '--show-ref-format').strip() == b'files'
+    if not files:
+        git('update-ref', 'refs/heads/main', extra.decode())
+        git('update-ref', 'refs/heads/main', head.decode())
+    path = repo.root / '.git/logs' / ('HEAD' if mode == 'head' else 'refs/heads/main')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = path.read_bytes() if files else b''
+    future = log_row(head, extra, b'4102444800')
+    path.write_bytes(original + future)
+    # Snapshot time bounds fsck only. Even a future timestamp protects the object.
+    for args in (['fsck', '--full'], ['fsck', '--unreachable'], ['prune', '-n', '--expire=now']):
+        expected = repo.call(repo.git, args)
+        assert expected[0] == 0 and (extra in expected[1]) == (files and args[0] == 'fsck'), (args, expected)
+        assert repo.call(tool, args)[:2] == expected[:2]
+    assert extra in pack_members(repo, tool, '--reflog')
+    # An equally old unprotected object proves that pruning is not a no-op.
+    spare = git('hash-object', '-w', '--stdin', data=b'unreferenced').strip()
+    discard = repo.root / '.git/objects' / spare[:2].decode() / spare[2:].decode()
+    os.utime(discard, (1500000000, 1500000000))
+    path.write_bytes(original + b'invalid entry\n' + log_row(head, extra))
+    before = verification_image(repo)
+    dangling = b'dangling blob ' + spare + b'\n'
+    assert repo.call(repo.git, ['fsck', '--full'])[:2] == (0, dangling)
+    assert repo.call(tool, ['fsck', '--full'])[:2] == (0, dangling)
+    if files and tool != repo.git:
+        for args in (['pack-objects', '--stdout', '--reflog'], ['repack', '-adn'], ['prune', '--expire=now']):
+            code, out, err = repo.call(tool, args)
+            assert code == 128 and not out and b'invalid reflog line' in err, (case, args, code, err)
+            assert verification_image(repo) == before
+    assert verification_image(repo) == before
+    if files:
+        path.write_bytes(original + future)
+    else:
+        path.unlink()
+    candidate(repo, tool, 'prune', '--expire=now')
+    assert not discard.exists() and loose.is_file()
+    candidate(repo, tool, 'repack', '-adn')
+    assert not loose.exists() and git('cat-file', '-t', extra.decode()) == b'commit\n'
+    if files:
+        path.write_bytes(original + log_row(head, extra))
+    assert extra in pack_members(repo, tool, '--reflog')
+    git('fsck', '--full', '--strict')
+
+
 def check_fsck_recovery(repo, tool, case):
     mode = case.removeprefix('fsck-recovery-')
     seed(repo)
@@ -10185,6 +10363,11 @@ def main():
                   *(f'display-address-{mode}' for mode in ('slot', 'max-slot', 'first', 'last', 'offset', 'high',
                     'resealed', 'loose', 'peer', 'layer-slot', 'layer-offset', 'v1', 'v2', 'wide', 'slot-overflow',
                     'disabled', 'slot-disabled', 'without-midx', 'truncated', 'frame', 'frame-peer', 'zero', 'layer-zero')),
+                  *(f'fsck-log-{mode}' for mode in ('bad', 'tail', 'fragment', 'before', 'after', 'old', 'pair', 'middle',
+                    'old-hex', 'new-hex', 'separator', 'open', 'close', 'first', 'zone', 'sign', 'tab', 'nul',
+                    'zero', 'signed', 'future', 'negative', 'overflow', 'resume', 'stash', 'branch', 'linked')),
+                  *(f'fsck-label-{mode}' for mode in ('main', 'linked', 'shared', 'private')),
+                  'fsck-retain-head', 'fsck-retain-branch',
                   *(f'fsck-recovery-{mode}' for mode in ('blob', 'empty', 'peer', 'unknown', 'commit')),
                   *(f'fsck-delta-{layout}-{damage}' for layout in ('ofs', 'ref', 'mixed', 'forward')
                     for damage in ('base', 'middle', 'sibling', 'tip', 'tree', 'blob', 'peer', 'loose', 'flat', 'layer')),
@@ -10670,6 +10853,12 @@ def main():
                 check_verify_missing_modules(repo, args.fori.resolve(), case)
             elif case.startswith('display-address-'):
                 check_display_address(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-log-'):
+                check_fsck_log(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-label-'):
+                check_fsck_log_labels(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-retain-'):
+                check_fsck_log_retention(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-recovery-'):
                 check_fsck_recovery(repo, args.fori.resolve(), case)
             elif case.startswith('fsck-inventory-'):
