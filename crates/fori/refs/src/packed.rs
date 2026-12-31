@@ -30,6 +30,97 @@ fn malformed() -> Error {
     Error::corrupt("malformed packed-refs")
 }
 
+#[derive(Default)]
+struct Traits {
+    tags: bool,
+    all: bool,
+    sorted: bool,
+}
+
+impl Traits {
+    fn read(input: &[u8]) -> Result<(Self, &[u8])> {
+        let mut flags = Self::default();
+        if !input.starts_with(b"#") {
+            return Ok((flags, input));
+        }
+        let (header, rest) = line(input)?;
+        let traits = header.strip_prefix(b"# pack-refs with:").ok_or_else(malformed)?;
+        for word in traits.split(u8::is_ascii_whitespace) {
+            match word {
+                b"peeled" => flags.tags = true,
+                b"fully-peeled" => flags.all = true,
+                b"sorted" => flags.sorted = true,
+                _ => (),
+            }
+        }
+        Ok((flags, rest))
+    }
+
+    fn record<'a, H: HashKind>(
+        &self,
+        input: &'a [u8],
+        unexpected: impl Fn() -> Error,
+    ) -> Result<(PackedRef<'a, H>, &'a [u8])> {
+        // Hex validation rejects embedded newlines. Search only the variable name on success.
+        let width = H::LEN.checked_mul(2).ok_or_else(malformed)?;
+        let (hex, rest) = input.split_at_checked(width).ok_or_else(&unexpected)?;
+        let id = Id::from_hex(hex).ok_or_else(&unexpected)?;
+        let (name, mut rest) = line(rest.strip_prefix(b" ").ok_or_else(&unexpected)?)?;
+        let name = RefName::new(name).map_err(|_| unexpected())?;
+        let peel = if let Some(value) = rest.strip_prefix(b"^") {
+            let (hex, tail) = value.split_at_checked(width).ok_or_else(malformed)?;
+            rest = tail.strip_prefix(b"\n").ok_or_else(malformed)?;
+            Peel::Peeled(Id::from_hex(hex).ok_or_else(malformed)?)
+        } else if self.all || (self.tags && name.as_bytes().starts_with(b"refs/tags/")) {
+            Peel::NotTag
+        } else {
+            Peel::Unknown
+        };
+        Ok((PackedRef { name, id, peel }, rest))
+    }
+}
+
+/// One name offset per validated row, in reference order even for unsorted files.
+/// Offsets belong to one immutable packed image and must be discarded with it.
+pub(crate) struct PointIndex {
+    names: Vec<usize>,
+    has_literals: bool,
+    traits: Traits,
+}
+
+impl PointIndex {
+    pub(crate) fn build<H: HashKind>(input: &[u8], common: &std::path::Path) -> Result<Self> {
+        let mut names = Vec::new();
+        let mut has_literals = false;
+        PackedRefs::<H>::select(input, Some(common), |key| {
+            // select visits validated names borrowed directly from this image in key order.
+            has_literals |= !key.as_bytes().starts_with(b"refs/");
+            names.push(key.as_bytes().as_ptr().addr() - input.as_ptr().addr());
+            false
+        })?;
+        Ok(Self { names, has_literals, traits: Traits::read(input)?.0 })
+    }
+
+    pub(crate) fn lookup<'a, H: HashKind>(
+        &self,
+        input: &'a [u8],
+        name: RefName<'_>,
+    ) -> Result<Option<PackedRef<'a, H>>> {
+        // A :short listing probes one literal per row. Most packs have no literal names.
+        if !self.has_literals && !name.as_bytes().starts_with(b"refs/") {
+            return Ok(None);
+        }
+        let found = self.names.binary_search_by(|&offset| {
+            let tail = &input[offset..];
+            let end = memchr::memchr(b'\n', tail).unwrap_or(tail.len());
+            tail[..end].cmp(name.as_bytes())
+        });
+        let Ok(slot) = found else { return Ok(None) };
+        let start = self.names[slot].checked_sub(2 * H::LEN + 1).ok_or_else(malformed)?;
+        Ok(Some(self.traits.record(&input[start..], malformed)?.0))
+    }
+}
+
 impl<'a, H: HashKind> PackedRefs<'a, H> {
     pub fn parse(input: &'a [u8]) -> Result<Self> {
         Self::parse_in(input, None)
@@ -52,7 +143,7 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
     pub(crate) fn select(
         input: &'a [u8],
         common: Option<&std::path::Path>,
-        wanted: impl Fn(RefName<'_>) -> bool,
+        mut wanted: impl FnMut(RefName<'_>) -> bool,
     ) -> Result<Self> {
         let bad_line = |reason: &str, line: &[u8]| {
             let Some(common) = common else { return malformed() };
@@ -66,45 +157,16 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
         if !input.ends_with(b"\n") {
             return Err(bad_line("unterminated", input.rsplit(|b| *b == b'\n').next().unwrap_or_default()));
         }
-        let mut remaining = input;
-        let mut tags = false;
-        let mut all = false;
-        let mut sorted = false;
-        if remaining.starts_with(b"#") {
-            let (header, rest) = line(remaining)?;
-            remaining = rest;
-            let traits = header.strip_prefix(b"# pack-refs with:").ok_or_else(malformed)?;
-            for word in traits.split(u8::is_ascii_whitespace) {
-                match word {
-                    b"peeled" => tags = true,
-                    b"fully-peeled" => all = true,
-                    b"sorted" => sorted = true,
-                    _ => (),
-                }
-            }
-        }
+        let (traits, mut remaining) = Traits::read(input)?;
         let mut records = Vec::new();
         let mut previous = None;
-        let width = H::LEN.checked_mul(2).ok_or_else(malformed)?;
         while !remaining.is_empty() {
-            // Hex validation rejects embedded newlines. Search only the variable
-            // name on success, but report the original physical line on error.
-            let unexpected = || bad_line("unexpected", remaining.split(|&b| b == b'\n').next().unwrap_or_default());
-            let (hex, rest) = remaining.split_at_checked(width).ok_or_else(unexpected)?;
-            let id = Id::from_hex(hex).ok_or_else(unexpected)?;
-            let (name, rest) = line(rest.strip_prefix(b" ").ok_or_else(unexpected)?)?;
-            let name = RefName::new(name).map_err(|_| unexpected())?;
+            let (record, rest) = traits.record(remaining, || {
+                bad_line("unexpected", remaining.split(|&b| b == b'\n').next().unwrap_or_default())
+            })?;
             remaining = rest;
-            let peel = if let Some(value) = remaining.strip_prefix(b"^") {
-                let (hex, rest) = value.split_at_checked(width).ok_or_else(malformed)?;
-                remaining = rest.strip_prefix(b"\n").ok_or_else(malformed)?;
-                Peel::Peeled(Id::from_hex(hex).ok_or_else(malformed)?)
-            } else if all || (tags && name.as_bytes().starts_with(b"refs/tags/")) {
-                Peel::NotTag
-            } else {
-                Peel::Unknown
-            };
-            if sorted {
+            let name = record.name;
+            if traits.sorted {
                 if previous.replace(name).is_some_and(|old| old >= name) {
                     return Err(malformed());
                 }
@@ -112,9 +174,9 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
                     continue;
                 }
             }
-            records.push(PackedRef { name, id, peel });
+            records.push(record);
         }
-        if !sorted {
+        if !traits.sorted {
             records.sort_unstable_by_key(|record| record.name);
             if !records.is_sorted_by(|a, b| a.name < b.name) {
                 return Err(malformed());

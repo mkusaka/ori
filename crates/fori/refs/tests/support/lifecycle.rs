@@ -86,6 +86,54 @@ fn pages<H: HashKind>(algo: &str, tables: bool) -> Test {
     Ok(())
 }
 #[test]
+fn indexed_points_follow_loose_shadows_and_packed_generations() -> Test {
+    indexed_points::<Sha1>("sha1")?;
+    indexed_points::<Sha256>("sha256")
+}
+
+fn indexed_points<H: HashKind>(algo: &str) -> Test {
+    let repo = fixture(algo, false, "packed-points")?;
+    let git = repo.0.join(".git");
+    let packed = git.join("packed-refs");
+    let view = Files::<H>::new(&git, &git).for_display();
+    let key = RefName::new(b"refs/heads/probe")?;
+    let alias = RefName::new(b"refs/heads/link")?;
+    let tip = Id::<H>::parse(repo.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    let base = Id::<H>::parse(repo.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+    assert!(view.read(key)?.is_none());
+    repo.git(&["branch", "probe", "HEAD^"]);
+    repo.git(&["symbolic-ref", "refs/heads/link", "refs/heads/probe"]);
+    repo.git(&["pack-refs", "--all"]);
+    assert_eq!(view.resolve(alias)?.id, Some(base));
+    repo.git(&["update-ref", "refs/heads/probe", "HEAD"]);
+    assert_eq!(view.resolve(key)?.id, Some(tip));
+    repo.git(&["pack-refs", "--all"]);
+    assert_eq!(view.resolve(alias)?.id, Some(tip));
+
+    let replace = |contents: &[u8]| {
+        let draft = git.join("replacement");
+        fs::write(&draft, contents)?;
+        fs::rename(draft, &packed)
+    };
+    let literal = RefName::new(b"topic")?;
+    for id in [base, tip] {
+        replace(format!("{id} topic\n{id} refs/heads/probe\n").as_bytes())?;
+        assert_eq!(view.resolve(literal)?.id, Some(id));
+        assert_eq!(view.resolve(alias)?.id, Some(id));
+    }
+    // A failed validation must not install a partial index or fall back to an old one.
+    replace(format!("# pack-refs with: sorted\n{tip} refs/heads/probe\nbad tail\n").as_bytes())?;
+    assert!(view.read(key).is_err());
+    assert!(view.read(literal).is_err());
+    fs::remove_file(&packed)?;
+    assert!(view.resolve(alias)?.id.is_none());
+    assert!(view.read(literal)?.is_none());
+    replace(format!("{base} refs/heads/probe\n").as_bytes())?;
+    assert_eq!(view.resolve(alias)?.id, Some(base));
+    Ok(())
+}
+
+#[test]
 fn packed_origin_stays_with_the_observed_id() -> Test {
     use fori_refs::{Next, Query, RefPage};
     let repo = fixture("sha1", false, "packed-origin")?;

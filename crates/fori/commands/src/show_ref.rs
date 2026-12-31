@@ -209,13 +209,16 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
         }
         return Err(Error::invalid(format!("options '{a}' and '{b}' cannot be used together")));
     }
-    // Reuse the generation-checked packed image across listing pages. Keep strict
-    // stack-open errors and exact verification reads on the ordinary store.
-    let refs = if !opts.verify && !opts.exists && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
-        revision::display_refs::<H>(&ctx.repo.layout)?
-    } else {
-        revision::refs::<H>(&ctx.repo.layout)?
-    };
+    // Share the validated packed image across pages and ordered verification operands.
+    // A single lookup needs no index. Tables retain strict stack-open diagnostics.
+    let repeated = !opts.verify || opts.patterns.len() > 1;
+    let refs: Box<dyn RefStore<H>> =
+        if repeated && !opts.exists && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+            let (git, common) = ctx.repo.layout.ref_dirs();
+            Box::new(fori_refs::Files::new(git, common).for_display())
+        } else {
+            revision::refs::<H>(&ctx.repo.layout)?
+        };
     if let Some(prefix) = opts.exclude {
         return exclude(ctx, &*refs, prefix);
     }

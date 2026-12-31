@@ -468,6 +468,22 @@ if sys.argv[1] == 'committed' and Path('.git/packed-refs.lock').exists():
     r.git('fsck --full --strict')
 
 
+def packed_verify_peer(base, trace, algorithm):
+    for repack in (False, True):
+        r = Repo(base / str(repack), FORI, trace, False, algorithm=algorithm)
+        r.git('branch probe HEAD~')
+        r.git('pack-refs --all')
+        r.git('symbolic-ref refs/heads/link refs/heads/probe')
+        # Resolve the same packed key again through a loose link after a peer move.
+        expected = f'{r.a} refs/heads/probe\n{r.b} refs/heads/link\n{r.b} refs/heads/probe\n'.encode()
+        status = r.overlap('show-ref --verify refs/heads/probe refs/heads/link refs/heads/probe',
+                           'open refs/heads/link', 'update-ref refs/heads/probe HEAD', pause_candidate=True,
+                           receipt=(lambda: r.git('pack-refs --all')) if repack else None, expected_stdout=expected)
+        check(status == (0, 0) and not r.errors and not r.gated_stderr, (status, r.errors, r.gated_stderr))
+        check(r.oid('probe') == r.b and not list(r.dot.rglob('*.lock')), repack)
+        r.git('fsck --full --strict')
+
+
 def packed_peer(base, trace, command, target):
     r = Repo(base, FORI, trace, False)
     r.git('branch topic')
@@ -3368,6 +3384,8 @@ if __name__ == '__main__':
             for target in ('packed-refs', 'packed-refs.lock', 'packed-refs.new', 'redirect'):
                 packed_peer(root / cmd / target, trace, cmd, target)
         packed_peer(root / 'prune', trace, 'pack-refs --all', 'prune')
+        for algo in ('sha1', 'sha256'):
+            packed_verify_peer(root / 'packed-verify' / algo, trace, algo)
         update = 'update-ref refs/heads/new HEAD'
         changed_stack(root / 'append-peer', trace, update)
         changed_stack(root / 'adopt-peer', trace, update, adopt=True)

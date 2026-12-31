@@ -826,6 +826,28 @@ def show_roots(r):
     yield step('show-ref', '--verify', 'HEAD')
 
 
+def show_packed_points(r):
+    seed(r)
+    r.setup('branch', 'team/one')
+    r.setup('tag', '-m', 'release', 'release')
+    r.setup('tag', 'light')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'team/one-more')
+    r.setup('pack-refs', '--all')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/team/one')
+    r.setup('symbolic-ref', 'refs/tags/link', 'refs/tags/release')
+    keys = ('refs/heads/team/one-more', 'refs/tags/release', 'refs/heads/team/one', 'refs/tags/link',
+            'refs/heads/link', 'refs/tags/light', 'HEAD', 'refs/heads/main')
+    for opts in ((), ('--quiet',), ('-d',), ('--hash=9', '-d'), ('--abbrev=8',)):
+        yield step('show-ref', '--verify', *opts, *keys, *reversed(keys))
+    for missing in ('refs/heads/team/on', 'refs/heads/team/one-z', 'refs/tags/zz'):
+        yield step('show-ref', '--verify', *keys, missing, *keys)
+        yield step('show-ref', '--verify', '--quiet', *keys, missing)
+    yield step('update-ref', 'refs/heads/team/one', 'HEAD')
+    yield step('show-ref', '--verify', '-d', *keys)
+    yield step('for-each-ref', '--format=%(refname:short) %(symref:short) %(objectname)')
+
+
 def show_suffixes(r):
     seed(r)
     for name in ('x', 'ax', 'team/x', 'team/ax', 'deep/team/x', 'deep/team/y', 'topic/next'):
@@ -4816,6 +4838,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-option-errors': ref_option_errors,
          'names.show-links': show_links,
          'names.show-roots': show_roots,
+         'names.show-packed-points': show_packed_points,
          'names.show-suffixes': show_suffixes,
          'names.show-widths': show_widths,
          'names.show-options': show_options,

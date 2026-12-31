@@ -25,8 +25,14 @@ fn check_records<H: HashKind>() -> Test {
             let expected = all.scan(b"").collect::<Vec<_>>();
             assert_eq!(expected.iter().map(|r| r.peel).collect::<Vec<_>>(), [head, peeled, tag]);
             assert!(expected.iter().all(|r| r.id == id));
+            let index = super::PointIndex::build::<H>(bytes, Path::new("repo"))?;
+            assert_eq!(index.names.len(), expected.len());
             for row in &expected {
                 assert_eq!(PackedRefs::lookup(bytes, Path::new("repo"), row.name)?, Some(*row));
+                assert_eq!(index.lookup(bytes, row.name)?, Some(*row));
+            }
+            for absent in [b"HEAD".as_slice(), b"refs/heads/aa", b"refs/tags/en", b"refs/tags/zzz"] {
+                assert!(index.lookup::<H>(bytes, RefName::new(absent)?)?.is_none());
             }
             for prefix in [b"refs/replace/".as_slice(), b"refs/heads", b"refs/X", b""] {
                 let filtered = PackedRefs::<H>::select(bytes, None, |name| name.as_bytes().starts_with(prefix))?;
@@ -56,6 +62,7 @@ fn damaged<H: HashKind>() -> Test {
         let data = [before.as_bytes(), record, after.as_bytes()].concat();
         assert!(PackedRefs::<H>::parse(&data).is_err(), "{record:?}");
         assert!(PackedRefs::<H>::lookup(&data, root, selected).is_err(), "{record:?}");
+        assert!(super::PointIndex::build::<H>(&data, root).is_err(), "{record:?}");
         assert!(PackedRefs::<H>::select(&data, None, |_| false).is_err(), "{record:?}");
     };
     for start in [0, peel_start] {
