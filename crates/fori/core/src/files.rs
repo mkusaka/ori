@@ -226,7 +226,7 @@ impl OwnedFile {
         Ok(())
     }
 
-    fn check_identity(&self) -> io::Result<()> {
+    fn check_identity(&self) -> io::Result<fs::Metadata> {
         let inspect = || self.path.symlink_metadata();
         let stat =
             ownership::inspect(inspect(), |e| e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()), inspect)?;
@@ -242,10 +242,19 @@ impl OwnedFile {
         if self.editable && (!stat.is_file() || stat.nlink() != 1) {
             return Err(io::Error::other("expected a private regular index"));
         }
-        if identity(stat) != self.id {
+        if (stat.dev(), stat.ino()) != self.id {
             return Err(io::Error::other("file was replaced; leaving it in place"));
         }
-        Ok(())
+        Ok(stat)
+    }
+
+    fn failed_install(mut self, before: fs::Metadata, error: Error) -> Error {
+        // Callers may accept EEXIST after verifying a peer's output, but not a failed draft release.
+        self.sealed = Some(Box::new(before));
+        match self.unlink() {
+            Ok(()) => error,
+            Err(cleanup) => Error::io("unlink", &self.path, io::Error::other(format!("{cleanup}; {error}"))),
+        }
     }
 
     fn unlink(&self) -> io::Result<()> {
@@ -440,29 +449,39 @@ impl Guard {
         if matches!(how, Publish::Exclusive) && slot.get().editable {
             return Err(Error::invalid("cannot exclusively publish an editable lock"));
         }
-        if matches!(how, Publish::Replace) && slot.get().editable {
-            if let Err(error) = slot.get().edited_index() {
-                slot.remove();
-                return Err(error);
+        let before = if matches!(how, Publish::Replace) && slot.get().editable {
+            match slot.get().edited_index() {
+                Ok(stat) => stat,
+                Err(error) => {
+                    slot.remove();
+                    return Err(error);
+                }
             }
         } else {
-            slot.get().check_identity().map_err(|e| Error::io("check draft", &self.0, e))?;
-        }
-        if matches!(how, Publish::Link) {
-            fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e))?;
-            // The caller reports this failure; Drop must not retry against a different file.
-            let mut linked = slot.remove();
-            linked.editable = false; // Our own link now shares the original inode, not a hook replacement.
-            linked.unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
-        } else {
-            if matches!(how, Publish::Exclusive) {
+            slot.get().check_identity().map_err(|e| Error::io("check draft", &self.0, e))?
+        };
+        let install = match how {
+            Publish::Replace => {
+                // Rollback needs the registered lock if replacement fails.
+                fs::rename(&self.0, to).map_err(|e| Error::io("rename to", to, e))?;
+                slot.remove();
+                return Ok(());
+            }
+            Publish::Exclusive => {
                 use rustix::fs::{CWD, RenameFlags, renameat_with};
                 renameat_with(CWD, self.path(), CWD, to, RenameFlags::NOREPLACE)
-                    .map_err(|e| Error::io("rename to", to, e.into()))?;
-            } else {
-                fs::rename(&self.0, to).map_err(|e| Error::io("rename to", to, e))?;
+                    .map_err(|e| Error::io("rename to", to, e.into()))
             }
-            slot.remove();
+            Publish::Link => fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e)),
+        };
+        // Drop must not retry a failed release against a different file.
+        let mut draft = slot.remove();
+        if let Err(error) = install {
+            return Err(draft.failed_install(before, error));
+        }
+        if matches!(how, Publish::Link) {
+            draft.editable = false; // Our own link now shares the original inode, not a hook replacement.
+            draft.unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
         }
         Ok(())
     }

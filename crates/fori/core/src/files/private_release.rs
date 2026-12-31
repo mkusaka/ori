@@ -51,6 +51,65 @@ fn failed_creation_only_reclaims_its_empty_private_draft() -> Test {
 }
 
 #[test]
+fn only_clean_install_failures_are_recoverable_collisions() -> Test {
+    let dir = fixture("install-collision")?;
+    let target = dir.join("winner");
+    fs::write(&target, b"peer")?;
+    let winner = identity(target.metadata()?);
+    for name in ["draft", "ref.lock"] {
+        let path = dir.join(name);
+        for change in ["none", "edit", "alias", "replace", "missing"] {
+            let mut temp = TempFile::create(path.clone(), FileMode::Private)?;
+            temp.write_all(b"candidate")?;
+            let closed = temp.close()?;
+            let owner = live().remove(&closed.1).unwrap();
+            let before = owner.check_identity()?;
+            let saved = dir.join("saved");
+            match change {
+                "edit" => fs::write(&path, b"changed")?,
+                "alias" => fs::hard_link(&path, &saved)?,
+                "replace" => {
+                    fs::rename(&path, &saved)?;
+                    fs::write(&path, b"peer")?;
+                }
+                "missing" => fs::rename(&path, &saved)?,
+                _ => (),
+            }
+            let collision = Error::io("link", &target, io::Error::from_raw_os_error(nix::libc::EEXIST));
+            let error = owner.failed_install(before, collision);
+            drop(closed);
+            if change == "none" {
+                first_error(&error, nix::libc::EEXIST);
+                assert!(!path.exists());
+            } else {
+                assert!(
+                    matches!(error.reason(), Reason::Io { action: "unlink", path: failed, source } if failed == &path && source.kind() == io::ErrorKind::Other)
+                );
+                let message = error.to_string();
+                assert!(message.contains("cannot link") && message.contains("cannot unlink"));
+                match change {
+                    "edit" => assert_eq!(fs::read(&path)?, b"changed"),
+                    "alias" => assert_eq!(identity(path.metadata()?), identity(saved.metadata()?)),
+                    "replace" => assert_eq!(fs::read(&path)?, b"peer"),
+                    _ => assert!(!path.exists()),
+                }
+            }
+            if saved.exists() {
+                assert_eq!(fs::read(&saved)?, b"candidate");
+                fs::remove_file(&saved)?;
+            }
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+            assert_eq!(identity(target.metadata()?), winner);
+            assert_eq!(fs::read(&target)?, b"peer");
+        }
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn release_only_the_private_name() -> Test {
     let dir = fixture("linked")?;
     let published = dir.join("published");
