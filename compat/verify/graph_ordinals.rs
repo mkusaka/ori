@@ -6,7 +6,7 @@ use vstd::prelude::*;
 verus! {
 // Native sorting supplies row indices, not an inverse table. Nothing about
 // the permutation requires parent-before-child or distinct parent slots.
-spec fn permutation(order: Seq<usize>, n: nat) -> bool {
+pub(super) open spec fn permutation(order: Seq<usize>, n: nat) -> bool {
     &&& order.len() == n
     &&& order.no_duplicates()
     &&& forall|k: int| 0 <= k < n ==> #[trigger] order[k] < n
@@ -252,7 +252,7 @@ fn append(words: &mut Vec<[u8; 4]>, suffix: &[[u8; 4]])
 
 // Self means the same discovery row, not the same numeric position
 // before and after sorting. Base parents cannot become local children.
-spec fn clean(start: usize, child: usize, src: Seq<u32>) -> bool {
+pub(super) open spec fn clean(start: usize, child: usize, src: Seq<u32>) -> bool {
     forall|j: int| 0 <= j < src.len() ==> #[trigger] src[j] != start+child
 }
 
@@ -377,12 +377,12 @@ fn round_trip(start: usize, n: usize, order: &[usize], k: usize, edges: &[u32], 
     (next,out,words,ok)
 }
 
-type Rows = Seq<Vec<u32>>;
+pub(super) type Rows = Seq<Vec<u32>>;
 
 // Count the actual discovery rows named by an order, not a second list
 // of lengths whose agreement with the writer would have to be assumed.
 #[verifier::opaque]
-spec fn sum(rows: Rows, order: Seq<usize>) -> int
+pub(super) closed spec fn sum(rows: Rows, order: Seq<usize>) -> int
     decreases order.len(),
 {
     if order.len() == 0 { 0 } else {
@@ -429,7 +429,7 @@ proof fn erase(rows: Rows, order: Seq<usize>, k: int)
     }
 }
 
-spec fn discovery(n: nat) -> Seq<usize> { Seq::new(n,|i: int| i as usize) }
+pub(super) closed spec fn discovery(n: nat) -> Seq<usize> { Seq::new(n,|i: int| i as usize) }
 
 proof fn reorder(rows: Rows, order: Seq<usize>)
     requires permutation(order,order.len()), order.len() <= rows.len() <= usize::MAX,
@@ -464,7 +464,7 @@ proof fn reorder(rows: Rows, order: Seq<usize>)
     reveal(sum);
 }
 
-spec fn fits(total: int) -> bool { total < 0x8000_0000 && 4*total <= usize::MAX }
+pub(super) open spec fn fits(total: int) -> bool { total < 0x8000_0000 && 4*total <= usize::MAX }
 
 fn size(rows: &[Vec<u32>]) -> (out: Option<usize>)
     ensures ({
@@ -525,7 +525,7 @@ spec fn stored(start: usize, rows: Rows, order: Seq<usize>, k: int, w: int, x: [
     &&& same(start,order,src[j],(value(x) % 0x8000_0000) as u32)
 }
 
-spec fn valid_edges(start: usize, rows: Rows) -> bool {
+pub(super) open spec fn valid_edges(start: usize, rows: Rows) -> bool {
     forall|i: int,j: int| 0 <= i < rows.len() && 0 <= j < rows[i]@.len() ==>
         #[trigger] rows[i]@[j] < start+rows.len()
 }
@@ -536,7 +536,7 @@ spec fn acceptable(start: usize, rows: Rows, order: Seq<usize>, i: int) -> bool 
 
 // Assembly visits rows on return. An earlier rejection takes priority
 // over a later one, matching the forward reader's first failing ordinal.
-spec fn verdict(start: usize, rows: Rows, order: Seq<usize>, k: int, bad: Option<usize>) -> bool {
+pub(super) closed spec fn verdict(start: usize, rows: Rows, order: Seq<usize>, k: int, bad: Option<usize>) -> bool {
     let stop = match bad { Some(i) => i as int, None => order.len() as int };
     &&& k <= stop <= order.len()
     &&& bad is Some ==> stop < order.len() && !acceptable(start,rows,order,stop)
@@ -594,7 +594,7 @@ fn assemble(start: usize, rows: &[Vec<u32>], order: &[usize], total: usize, k: u
     (words,if ok { later } else { Some(k) })
 }
 
-spec fn covered(start: usize, rows: Rows, order: Seq<usize>, w: int, x: [u8; 4]) -> bool {
+pub(super) closed spec fn covered(start: usize, rows: Rows, order: Seq<usize>, w: int, x: [u8; 4]) -> bool {
     exists|i: int| 0 <= i < order.len() && #[trigger] owns(rows,order,i,w) &&
         stored(start,rows,order,i,w,x) &&
         forall|j: int| 0 <= j < order.len() && #[trigger] owns(rows,order,j,w) ==> j == i
@@ -602,11 +602,11 @@ spec fn covered(start: usize, rows: Rows, order: Seq<usize>, w: int, x: [u8; 4])
 
 // State acceptance independently of sorted order, and exhibit the raw
 // slot of the offending discovery row when validation fails.
-spec fn no_self(start: usize, rows: Rows) -> bool {
+pub(super) open spec fn no_self(start: usize, rows: Rows) -> bool {
     forall|i: usize| i < rows.len() ==> #[trigger] clean(start,i,rows[i as int]@)
 }
 
-spec fn offending(start: usize, rows: Rows, child: usize, j: int) -> bool {
+pub(super) open spec fn offending(start: usize, rows: Rows, child: usize, j: int) -> bool {
     &&& child < rows.len()
     &&& 0 <= j < rows[child as int]@.len()
     &&& rows[child as int]@[j] == start+child
@@ -632,10 +632,11 @@ proof fn classification(start: usize, rows: Rows, order: Seq<usize>, bad: Option
     }
 }
 
-fn layer(start: usize, rows: &[Vec<u32>], order: &[usize]) -> (out: Option<(Vec<[u8; 4]>,Option<usize>)>)
+pub(super) fn layer(start: usize, rows: &[Vec<u32>], order: &[usize]) -> (out: Option<(Vec<[u8; 4]>,Option<usize>)>)
     requires permutation(order@,rows@.len()), start+rows@.len() <= 0x7000_0000, valid_edges(start,rows@),
     ensures out is Some <==> fits(sum(rows@,order@)),
         out is Some ==> verdict(start,rows@,order@,0,out->Some_0.1),
+        out is Some && out->Some_0.1 is Some ==> out->Some_0.1->Some_0 < order@.len(),
         out is Some ==> (out->Some_0.1 is None <==> no_self(start,rows@)),
         out is Some && out->Some_0.1 is Some ==> exists|j: int|
             #[trigger] offending(start,rows@,order@[out->Some_0.1->Some_0 as int],j),

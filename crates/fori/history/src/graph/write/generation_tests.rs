@@ -233,6 +233,31 @@ fn completed_rows_match_their_final_parents_across_nested_returns() -> Result<()
 }
 
 #[test]
+fn only_precompleted_rows_can_carry_a_self_edge_past_generation() -> Result<()> {
+    for (last, supplied) in [(2, false), (0, false), (0, true)] {
+        let mut graph = plan(&[vec![1, 2, last], vec![], vec![]]);
+        for (row, byte) in graph.rows.iter_mut().zip([3, 1, 2]) {
+            row.id = Id::from_bytes(&[byte; 20]).expect("SHA-1 width");
+        }
+        if supplied {
+            graph.rows[0].generation = Generation { level: 2, date: 100 };
+        }
+        let generated = graph.generations();
+        if last == 0 && !supplied {
+            assert_eq!(generated.unwrap_err().to_string(), "corrupt data: cycle in commit ancestry");
+            continue;
+        }
+        generated?;
+        graph.sort_positions()?;
+        assert_eq!(graph.order, [1, 2, 0]);
+        let image = graph.encode(true, None)?;
+        let parsed = super::Graph::<Sha1>::parse(image.bytes);
+        assert_eq!(parsed.is_some(), last != 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_parent_cycles_and_date_overflow_still_fail() {
     for parents in [vec![vec![0]], vec![vec![1, 2], vec![], vec![3], vec![1, 0]]] {
         assert_eq!(plan(&parents).generations().unwrap_err().to_string(), "corrupt data: cycle in commit ancestry");

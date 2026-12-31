@@ -169,7 +169,7 @@ fn advance(rows: &mut Vec<Generation>, path: &mut Vec<usize>, frames: &mut Vec<F
 
 // A base edge has no local endpoint. Use an out-of-range sentinel only in
 // the proof projection so it cannot witness a local cycle.
-spec fn projected(raw: Seq<u32>, start: int, local: Seq<usize>) -> bool {
+pub(super) closed spec fn projected(raw: Seq<u32>, start: int, local: Seq<usize>) -> bool {
     &&& local.len() == raw.len()
     &&& forall|i: int| 0 <= i < raw.len() ==> #[trigger] local[i] ==
         if raw[i] < start { usize::MAX } else { (raw[i]-start) as usize }
@@ -437,7 +437,7 @@ proof fn spend(s: Seq<Generation>, i: int, g: Generation)
     }
 }
 
-spec fn kept(s: Seq<Generation>, t: Seq<Generation>) -> bool {
+pub(super) closed spec fn kept(s: Seq<Generation>, t: Seq<Generation>) -> bool {
     &&& s.len() == t.len()
     &&& forall|i: int| 0 <= i < s.len() && cost(s[i]) == 0 ==> #[trigger] t[i] == s[i]
 }
@@ -451,11 +451,11 @@ proof fn progress(initial: Seq<Generation>, before: Seq<Generation>, after: Seq<
     assert(cost(initial[i]) != 0);
 }
 
-spec fn valid(ranges: Seq<Range<usize>>, n: nat) -> bool {
+pub(super) open spec fn valid(ranges: Seq<Range<usize>>, n: nat) -> bool {
     forall|i: int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).start <= ranges[i].end <= n
 }
 
-spec fn idle(s: Seq<Generation>) -> bool {
+pub(super) open spec fn idle(s: Seq<Generation>) -> bool {
     forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).level <= 0x3fff_ffff
 }
 
@@ -465,13 +465,13 @@ spec fn pending(r: Range<usize>, cursor: Range<usize>) -> bool {
     cursor.start == cursor.end || r.start <= cursor.start < cursor.end == r.end
 }
 
-enum Failure {
+pub(super) enum Failure {
     Invalid(usize),
     Cycle(usize),
     Overflow(usize,Generation),
 }
 
-spec fn evidence(f: Failure, start: int, ranges: Seq<Range<usize>>, raw: Seq<u32>, local: Seq<usize>) -> bool {
+pub(super) closed spec fn evidence(f: Failure, start: int, ranges: Seq<Range<usize>>, raw: Seq<u32>, local: Seq<usize>) -> bool {
     match f {
         Failure::Invalid(i) => i < raw.len() && raw[i as int] >= start+ranges.len(),
         Failure::Cycle(p) => p < ranges.len() && exists|n: int| n > 0 && #[trigger] reaches(ranges,local,p,p,n),
@@ -595,10 +595,25 @@ spec fn recurrence(g: Generation, stamp: u64, m: Generation) -> bool {
 }
 
 #[verifier::opaque]
-spec fn exact(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, r: Range<usize>,
+pub(super) closed spec fn exact(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>, r: Range<usize>,
     stamp: u64, i: int) -> bool {
     exists|m: Generation| #[trigger] prefix(base,rows,raw,r.start as int,r.end as int,zero(),m) &&
         recurrence(rows[i],stamp,m)
+}
+
+// Even when levels saturate, a successful corrected date strictly
+// exceeds every consumed parent date. This also rules out a self edge.
+pub(super) proof fn earlier(base: Seq<Generation>, rows: Seq<Generation>, raw: Seq<u32>,
+    r: Range<usize>, stamp: u64, i: int, j: int)
+    requires 0 <= i < rows.len(), r.start <= j < r.end <= raw.len(), exact(base,rows,raw,r,stamp,i),
+    ensures raw[j] < base.len()+rows.len(), raw[j] != base.len()+i,
+        raw[j] < base.len() ==> base[raw[j] as int].date < rows[i].date,
+        raw[j] >= base.len() ==> rows[raw[j]-base.len()].date < rows[i].date,
+{
+    reveal(exact);
+    let m = choose|m: Generation| #[trigger] prefix(base,rows,raw,r.start as int,r.end as int,zero(),m) &&
+        recurrence(rows[i],stamp,m);
+    assert(parent(base,rows,raw[j]).date <= m.date < rows[i].date);
 }
 
 // Previously computed input rows are trusted, not revalidated. Every
@@ -752,7 +767,7 @@ fn traverse(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
 
 // Disconnected tips start new walks. A previous walk may already have
 // completed a later root; neither its date nor its level can change again.
-fn generations(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
+pub(super) fn generations(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
     ranges: &[Range<usize>], raw: &[u32]) -> (failure: Option<Failure>)
     requires valid(ranges@,raw@.len()), old(rows)@.len() == ranges@.len() == stamps@.len(),
         idle(old(rows)@),
@@ -760,6 +775,7 @@ fn generations(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
             evidence(failure->Some_0,base@.len() as int,ranges@,raw@,local),
         failure is None ==> forall|i: int| 0 <= i < final(rows)@.len() && old(rows)@[i].level == 0 ==>
             #[trigger] exact(base@,final(rows)@,raw@,ranges@[i],stamps@[i],i),
+        failure is None ==> final(rows)@.len() == old(rows)@.len(),
         failure is None ==> kept(old(rows)@,final(rows)@) &&
         forall|i: int| 0 <= i < final(rows)@.len() ==> 0 < (#[trigger] final(rows)@[i]).level <= 0x3fff_ffff,
 {

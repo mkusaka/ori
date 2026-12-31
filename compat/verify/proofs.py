@@ -2249,6 +2249,11 @@ PROOFS = [
         ("next_date", GRAPH_DATES, "Some(stamp.max(parent.checked_add(1)?))", "parent.checked_add(1)", "postcondition not satisfied"),
         ("traverse", "compat/verify/graph_path.rs", "dates::next_date(stamps[current],maximum.date)", "dates::next_date(stamps[root],maximum.date)", "precondition not satisfied"),
     ]),
+    ("F199", "verus", "compat/verify/fori_graph_handoff.rs", set(), [
+        ("next_date", GRAPH_DATES, "parent.checked_add(1)?", "parent.checked_add(0)?", "postcondition not satisfied"),
+        ("invalid", GRAPH_PARENTS, "Some(parent) == start.checked_add(local)", "parent == start", "postcondition not satisfied"),
+        ("check", "compat/verify/fori_graph_handoff.rs", "return Verdict::Rejected(k);", "return Verdict::Accepted;", "postcondition not satisfied"),
+    ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
         ("prune", DECISION, "mtime > expire", "mtime < expire", "postcondition not satisfied"),

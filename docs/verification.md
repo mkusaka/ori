@@ -4063,6 +4063,32 @@ of `Layer::validate`, the order of I/O or general cycle detection. Inputs
 already have in-range parent positions. Controls omit the self check,
 retain the marker bit and ignore a current-row rejection.
 
+### F199–F201 — generation to parent admission
+
+`fori_graph_handoff.rs` imports production `graph/{bounds,dates,parents}.rs`
+and composes `graph_path::generations` with `graph_ordinals::layer` and
+`graph_admission`. It uses the same raw parent array for both stages.
+
+* F199: `earlier` derives an in-range, strictly earlier parent date for
+  every slot of a successfully computed row, even at level saturation.
+  `descent` bounds a local walk by its starting date: each step spends at
+  least one unit. Such a walk cannot return to its start. Its final row
+  may be precompleted, but every row it leaves must be initially unseen.
+* F200: `split` takes the exact subrange for each discovery row. `transfer`
+  derives the writer's position bounds and absence of self edges for the
+  computed rows. Only precompleted rows need supplied position bounds.
+* F201: `check` distinguishes generation failure, EDGE size refusal and
+  the sorted parent verdict. After successful generation and sizing the
+  parent checks pass exactly when no precompleted row names itself. A
+  rejection identifies a sorted row and witnesses its raw self slot.
+
+This assumes the F181 input shapes, a permutation of discovery rows and
+base plus local counts at most `0x70000000`. It does not verify native ID
+lookup, sorting, the enclosing writer or full graph validation. The walk
+bound makes no claim about edges leaving precompleted rows. Controls omit
+the date increment, compare against the layer start instead of the child
+and turn an admission rejection into success.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
