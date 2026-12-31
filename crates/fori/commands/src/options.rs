@@ -124,6 +124,17 @@ pub(super) fn long_option(arg: &[u8], names: &[&'static [u8]]) -> Result<Option<
     Ok(Some((found, !negative)))
 }
 
+pub(super) fn documentation_dir(kind: &[u8]) -> Result<std::path::PathBuf> {
+    let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
+    let dir = exe.parent().ok_or_else(|| Error::invalid("missing executable directory"))?;
+    let prefix = if dir.ends_with("bin") { dir.parent().unwrap_or(dir) } else { dir };
+    Ok(prefix.join(match kind {
+        b"--man-path" => "share/man",
+        b"--info-path" => "share/info",
+        _ => "share/doc/git-doc",
+    }))
+}
+
 pub(super) fn executable_dir(override_path: Option<OsString>) -> Result<OsString> {
     if let Some(path) = override_path.or_else(|| env::var_os("GIT_EXEC_PATH")).filter(|p| !p.is_empty()) {
         return Ok(path);
@@ -319,15 +330,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             b"--namespace" => return Err(Error::unsupported("global option")),
             b"--man-path" | b"--info-path" | b"--html-path" => {
                 crate::trace::early(&cwd, options, "_query_")?;
-                let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
-                let dir = exe.parent().ok_or_else(|| Error::invalid("missing executable directory"))?;
-                let prefix = if dir.ends_with("bin") { dir.parent().unwrap_or(dir) } else { dir };
-                let suffix = match name {
-                    b"--man-path" => "share/man",
-                    b"--info-path" => "share/info",
-                    _ => "share/doc/git-doc",
-                };
-                out.write_all(prefix.join(suffix).as_os_str().as_bytes())
+                out.write_all(documentation_dir(name)?.as_os_str().as_bytes())
                     .and_then(|_| out.write_all(b"\n"))
                     .map_err(crate::output_error)?;
                 return Ok(ExitStatus::Success);

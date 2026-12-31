@@ -1,11 +1,12 @@
 //! Resolve a manual page without dispatching the command being described.
-use super::{BUILTINS, listing};
+use super::{BUILTINS, listing, man};
 use crate::{ExitStatus, alias, output_error};
 use fori_core::{Error, Result};
 use fori_repo::Config;
 use std::{ffi::OsStr, io::Write, os::unix::ffi::OsStrExt, path::Path};
 
-fn validate(config: &Config, cwd: &Path) -> Result<()> {
+fn validate<'a>(config: &'a Config, cwd: &Path) -> Result<man::Viewers<'a>> {
+    let mut viewers = man::Viewers::default();
     for (index, (source, key, value)) in config.entries().enumerate() {
         if !matches!(key, b"help.format" | b"help.htmlpath" | b"man.viewer")
             && !key.strip_prefix(b"man.").is_some_and(|viewer| viewer.ends_with(b".cmd") || viewer.ends_with(b".path"))
@@ -24,11 +25,14 @@ fn validate(config: &Config, cwd: &Path) -> Result<()> {
             }
             return Err(Error::invalid(format!("unable to parse '{name}' from command-line config")));
         };
+        if let Some(setting) = key.strip_prefix(b"man.") {
+            viewers.add(setting, value)?;
+        }
         if key == b"help.format" && !matches!(value, b"man" | b"info" | b"web" | b"html") {
             return Err(Error::invalid(format!("unrecognized help format '{}'", String::from_utf8_lossy(value))));
         }
     }
-    Ok(())
+    Ok(viewers)
 }
 
 fn definition(out: &mut dyn Write, name: &[u8], value: &[u8]) -> Result<()> {
@@ -45,18 +49,20 @@ pub(super) fn show(
     topic: &[u8],
     exclude_guides: bool,
     format: Option<&[u8]>,
+    child_env: &dyn Fn(&mut std::process::Command),
 ) -> Result<ExitStatus> {
-    validate(config, cwd)?;
+    let viewers = validate(config, cwd)?;
+    let manual = |name: &[u8], command| manual(config, cwd, name, command, format, &viewers, child_env);
     // Some commands installed as dashed scripts by Git are built into this client.
     let registered = |word: &[u8]| crate::COMMANDS.iter().any(|(key, _)| *key == word);
     if registered(topic) || BUILTINS.split_ascii_whitespace().any(|name| name.as_bytes() == topic) {
-        return manual(config, cwd, topic, true, format);
+        return manual(topic, true);
     }
     let exec = crate::options::executable_dir(None)?;
     let commands = listing::commands(cwd, Path::new(&exec), true, &mut crate::bounded::Budget::new(64 << 20))?;
     let known = |word: &[u8]| commands.main.contains(word) || commands.others.contains(word);
     if known(topic) {
-        return manual(config, cwd, topic, true, format);
+        return manual(topic, true);
     }
     let words = if let Some(value) = alias::lookup(config, cwd, topic)? {
         if !exclude_guides || value.starts_with(b"!") {
@@ -71,14 +77,22 @@ pub(super) fn show(
             alias::Resolution::Expand(words) => words,
         }
     } else {
-        return manual(config, cwd, topic, false, format);
+        return manual(topic, false);
     };
     // Like Git's check_git_cmd, use only word zero, never recursive alias expansion.
     let name = words.first().ok_or_else(|| Error::invalid("empty help target"))?.as_bytes();
-    manual(config, cwd, name, registered(name) || known(name), format)
+    manual(name, registered(name) || known(name))
 }
 
-fn manual(config: &Config, cwd: &Path, name: &[u8], command: bool, format: Option<&[u8]>) -> Result<ExitStatus> {
+fn manual(
+    config: &Config,
+    cwd: &Path,
+    name: &[u8],
+    command: bool,
+    format: Option<&[u8]>,
+    viewers: &man::Viewers<'_>,
+    child_env: &dyn Fn(&mut std::process::Command),
+) -> Result<ExitStatus> {
     // Topic bytes become part of a local path or a URL, not a free-form browser argument.
     if name.iter().any(|&b| b.is_ascii() && !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'_' | b'.')) {
         return Err(Error::refused("unsafe help topic"));
@@ -106,6 +120,7 @@ fn manual(config: &Config, cwd: &Path, name: &[u8], command: bool, format: Optio
                 .ok_or_else(|| Error::refused("help --web: set help.browser or web.browser"))?;
             crate::web_browse::launch(config, cwd, browser, &[path.to_owned()])
         }
+        b"man" => viewers.show(cwd, &[prefix, name].concat(), child_env),
         _ => Err(Error::refused("help --man, --info or help.format: manual viewer")),
     }
 }

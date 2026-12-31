@@ -10,6 +10,19 @@ fn preflight_names_the_setting_without_printing_values_or_starting_tools() -> io
     for (args, expected) in [
         (&["help", "--unknown=private"][..], unsupported("help --unknown")),
         (&["help", "-w", "status"], unsupported("help --web: help.htmlPath is not configured")),
+        (&["help", "-m", "status"], unsupported("help --man, --info or help.format: manual viewer")),
+        (
+            &["-c", "man.viewer=probe", "-c", "man.probe.cmd=: >marker", "help", "status;private"],
+            unsupported("unsafe help topic"),
+        ),
+        (
+            &["-c", "man.viewer=ma", "-c", "man.ma.path=: >marker", "help", "status"],
+            unsupported("custom manual viewer"),
+        ),
+        (
+            &["-c", "man.viewer=woman", "-c", "man.woman.path=: >marker", "help", "status"],
+            unsupported("graphical manual viewer"),
+        ),
         (&["difftool", "--dir-diff"], "fatal: difftool requires worktree or --no-index\n".to_owned()),
         (&["bugreport", "--suffix=../outside"], unsupported("--suffix: directory component")),
         (&["web--browse", "--browser=firefox", "private"], unsupported("web--browse --browser=firefox")),

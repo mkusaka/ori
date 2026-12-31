@@ -1,6 +1,7 @@
 //! Command discovery and short usage never require a repository.
 mod catalog;
 pub(super) mod listing;
+mod man;
 mod options;
 mod synopsis;
 mod topic;
@@ -248,10 +249,17 @@ pub(super) fn overview(out: &mut dyn Write) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.repo.config, &ctx.cwd, ctx.repo.layout.config_base(&ctx.cwd), ctx.out, args)
+    execute(&ctx.repo.config, &ctx.cwd, ctx.repo.layout.config_base(&ctx.cwd), ctx.out, args, &|cmd| {
+        ctx.repo.child_env(cmd);
+    })
 }
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.config, &ctx.cwd, &ctx.cwd, ctx.out, args)
+    execute(&ctx.config, &ctx.cwd, &ctx.cwd, ctx.out, args, &|cmd| {
+        fori_core::child::prepare_path(cmd);
+        if let Some(parameters) = fori_repo::child_parameters(&ctx.overrides) {
+            cmd.env("GIT_CONFIG_PARAMETERS", parameters);
+        }
+    })
 }
 
 fn negatable() -> &'static [&'static [u8]] {
@@ -394,7 +402,14 @@ fn verbose_list(config: &Config, cwd: &Path, out: &mut dyn Write, external: bool
     Ok(())
 }
 
-fn execute(config: &Config, cwd: &Path, base: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+fn execute(
+    config: &Config,
+    cwd: &Path,
+    base: &Path,
+    out: &mut dyn Write,
+    args: &[OsString],
+    child_env: &dyn Fn(&mut std::process::Command),
+) -> Result<ExitStatus> {
     if let [arg] = args
         && matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")
     {
@@ -546,5 +561,5 @@ fn execute(config: &Config, cwd: &Path, base: &Path, out: &mut dyn Write, args: 
         return Ok(ExitStatus::Success);
     }
     let Some(topic) = topic else { return overview(out) };
-    topic::show(config, base, out, topic, exclude, format)
+    topic::show(config, base, out, topic, exclude, format, child_env)
 }
