@@ -2,6 +2,11 @@
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/history/src/graph/search.rs"]
 mod search;
+#[path = "../../crates/fori/history/src/graph/bounds.rs"]
+mod bounds;
+mod graph_order;
+mod graph_views;
+use graph_order::{adjacent, prior};
 use vstd::prelude::*;
 use std::cmp::Ordering;
 use search::{lower, row, scalar};
@@ -12,18 +17,22 @@ spec fn group(f: Seq<u32>, bytes: Seq<u8>, w: int, b: int) -> bool {
     &&& forall|i: int| lower(f,b) <= i < f[b] ==> #[trigger] row(bytes,w,i)[0] == b
 }
 
-// Project just the cumulative counts and leading-byte checks of Layer::validate.
+// Keep the predecessor across bucket boundaries, including empty buckets.
 fn validate(f: &[u32], ids: &[u8], w: usize) -> (ok: bool)
     requires f@.len() == 256, w == 20 || w == 32, ids@.len() == f@[255]*w,
     ensures ok ==> forall|b: int| 0 <= b < 256 ==> #[trigger] group(f@, ids@, w as int, b),
+        ok ==> adjacent(ids@, w as int, f@[255] as int),
 {
     assert(ids.len() == ids@.len());
     let count = f[255] as usize;
+    proof { graph_order::empty(ids@,w as int); }
+    let mut previous: Option<&[u8]> = None;
     let mut cursor = 0;
     let mut b = 0;
     while b < 256
         invariant f@.len() == 256, w == 20 || w == 32, ids@.len() == f@[255]*w,
             ids@.len() <= usize::MAX, count == f@[255], b <= 256, cursor == lower(f@,b as int),
+            cursor <= count, prior(ids@,w as int,cursor as int,previous), adjacent(ids@,w as int,cursor as int),
             forall|k: int| 0 <= k < b ==> #[trigger] group(f@, ids@, w as int, k),
         decreases 256-b,
     {
@@ -33,18 +42,17 @@ fn validate(f: &[u32], ids: &[u8], w: usize) -> (ok: bool)
         while i < end
             invariant f@.len() == 256, w == 20 || w == 32, ids@.len() == f@[255]*w,
                 ids@.len() <= usize::MAX, b < 256, lower(f@,b as int) <= i <= end <= f@[255], end == f@[b as int],
+                prior(ids@,w as int,i as int,previous), adjacent(ids@,w as int,i as int),
                 forall|j: int| lower(f@,b as int) <= j < i ==> #[trigger] row(ids@,w as int,j)[0] == b,
             decreases end-i,
         {
-            assert(0 <= i*w < (i+1)*w <= ids@.len()) by {
-                if w == 20 { assert((i+1)*20 <= f@[255]*20); }
-                else { assert((i+1)*32 <= f@[255]*32); }
+            proof {
+                graph_views::fits(i as int,f@[255] as int,w as int);
+                assert(ids@.subrange(0,ids@.len() as int) =~= ids@);
             }
-            let (_, tail) = ids.split_at(i*w);
-            let (id, _) = tail.split_at(w);
-            assert((i+1)*w == i*w+w);
-            assert(id@ =~= row(ids@, w as int, i as int));
-            if !search::belongs(id, b) { return false; }
+            let id = graph_views::one(ids,0,ids,w,i);
+            if !graph_order::accept(ids,w,i,previous,id,b) { return false; }
+            previous = Some(id);
             i += 1;
         }
         assert(group(f@,ids@,w as int,b as int));
@@ -160,11 +168,17 @@ proof fn exact(ids: Seq<u8>, w: int, cmp: spec_fn(Seq<u8>) -> Ordering,
     }
 }
 
-// A window may be declined for any reason. This witness clips by row count;
-// the production loop itself is quantified over all correct window providers.
-fn check(f: &[u32], ids: &[u8], key: &[u8], cap: usize, q: usize) -> (result: Option<usize>)
+// The outer option distinguishes a rejected directory from a lookup miss.
+fn check(f: &[u32], file: &[u8], base: usize, ids: &[u8], key: &[u8], paged: bool, q: usize)
+    -> (result: Option<Option<usize>>)
     requires f@.len() == 256, key@.len() == 20 || key@.len() == 32, ids@.len() == f@[255]*key@.len(),
-    ensures result is Some ==> result->Some_0 < f@[255] && row(ids@,key@.len() as int,result->Some_0 as int) == key@,
+        graph_views::image(file@,base,ids@),
+    ensures result is Some ==> (result->Some_0 == Some(q) <==>
+        q < f@[255] && row(ids@,key@.len() as int,q as int) == key@),
+        result is Some && result->Some_0 is Some ==> {
+            let i = result->Some_0->Some_0;
+            i < f@[255] && row(ids@,key@.len() as int,i as int) == key@
+        },
 {
     let w = key.len();
     if !validate(f,ids,w) { return None; }
@@ -180,25 +194,14 @@ fn check(f: &[u32], ids: &[u8], key: &[u8], cap: usize, q: usize) -> (result: Op
     assert(b*w <= ids@.len() <= usize::MAX);
     let window = |l: usize, h: usize| -> (r: Option<&[u8]>)
         requires a <= l < h <= b, w == 20 || w == 32, b*w <= ids@.len() <= usize::MAX,
+            graph_views::image(file@,base,ids@),
         ensures r is Some ==> r->Some_0@ == ids@.subrange(l*w,h*w),
-    {
-        if h-l > cap { return None; }
-        let (prefix, _) = ids.split_at(h*w);
-        let (_, part) = prefix.split_at(l*w);
-        assert(part@ =~= ids@.subrange(l*w,h*w));
-        Some(part)
-    };
+    { graph_views::window(file,base,ids,w,l,h,paged) };
     let one = |i: usize| -> (r: Option<&[u8]>)
         requires a <= i < b, w == 20 || w == 32, b*w <= ids@.len() <= usize::MAX,
+            graph_views::image(file@,base,ids@),
         ensures r is Some && r->Some_0@ == row(ids@,w as int,i as int),
-    {
-        let (_, tail) = ids.split_at(i*w);
-        let (part, _) = tail.split_at(w);
-        assert(0 <= i*w < (i+1)*w <= ids@.len());
-        assert((i+1)*w == i*w+w);
-        assert(part@ =~= row(ids@,w as int,i as int));
-        Some(part)
-    };
+    { Some(graph_views::one(file,base,ids,w,i)) };
     let cmp = |s: &[u8]| -> (o: Ordering)
         requires s@.len() == w, w == key@.len(),
         ensures o == lex(s@,key@,0),
@@ -210,12 +213,9 @@ fn check(f: &[u32], ids: &[u8], key: &[u8], cap: usize, q: usize) -> (result: Op
         if q < f@[255] && row(ids@,w as int,q as int) == key@ {
             member(f@,ids@,w as int,q as int,255);
             assert(a <= q < b);
-        }
-        assert forall|cut: int, hit: bool| #[trigger] sorted(ids@,w as int,order,a as int,b as int,cut,hit)
-            implies found == if hit { Some(cut as usize) } else { None } by {
-            exact(ids@,w as int,order,a as int,b as int,cut,hit);
+            graph_order::found(ids@,w as int,key@,a as int,b as int,f@[255] as int,q as int);
         }
     }
-    found
+    Some(found)
 }
 }

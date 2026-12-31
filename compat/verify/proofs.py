@@ -2206,6 +2206,9 @@ PROOFS = [
         ("bucket", GRAPH_SEARCH, "read(i - 1)? as usize", "read(i)? as usize", "postcondition not satisfied"),
         ("locate", GRAPH_SEARCH, "mid.checked_sub(base)?", "base.checked_sub(base)?", "assertion failed"),
         ("locate", GRAPH_SEARCH, "Ordering::Equal => return Some(mid)", "Ordering::Equal => return Some(low)", "postcondition not satisfied"),
+        ("accept", GRAPH_SEARCH, "matches!(compare(prev, id), Ordering::Less)", "matches!(compare(prev, id), Ordering::Less | Ordering::Equal)", "postcondition not satisfied"),
+        ("validate", "compat/verify/fori_graph_search.rs", "previous = Some(id);", "previous = None;", "invariant not satisfied at end of loop body"),
+        ("window", "compat/verify/graph_views.rs", "bounds::window(&chunk,l..h,w,paged)", "bounds::window(&chunk,l..h,w,true)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

@@ -80,6 +80,30 @@ pub(super) fn belongs(id: &[u8], bucket: usize) -> bool {
 }
 
 #[cfg_attr(verus_only, verus_spec(ret =>
+    requires previous is Some ==> compare.requires((previous->Some_0, id)),
+    ensures ret ==> id@.len() > 0 && id@[0] == bucket,
+        ret && previous is Some ==> compare.ensures((previous->Some_0, id), Ordering::Less),
+        !ret && id@.len() > 0 && id@[0] == bucket ==> previous is Some && (
+            compare.ensures((previous->Some_0, id), Ordering::Equal) ||
+            compare.ensures((previous->Some_0, id), Ordering::Greater)),
+))]
+#[inline]
+pub(super) fn accept(
+    previous: Option<&[u8]>,
+    id: &[u8],
+    bucket: usize,
+    compare: impl Fn(&[u8], &[u8]) -> Ordering,
+) -> bool {
+    if !belongs(id, bucket) {
+        return false;
+    }
+    match previous {
+        None => true,
+        Some(prev) => matches!(compare(prev, id), Ordering::Less),
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
     requires start <= end, reads(window, single, compare, bytes@, width as int, cmp@, start as int, end as int),
     ensures ret == scalar(bytes@, width as int, cmp@, start as int, end as int),
 ))]

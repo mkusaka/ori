@@ -3720,7 +3720,8 @@ not the lower bound used for pack indexes.
 * F159: the bytewise comparison witness proves that any returned row in
   a readable bucket equals the requested OID. Given a strict comparison
   partition around the key, the result is exactly its ordinal or a miss.
-  The partition is a hypothesis, not derived from native slice ordering.
+  The scalar lemma takes this partition as a hypothesis. F161 derives it
+  from adjacent checks under the bytewise comparison contract.
 
 The loop assumes an ordered in-bounds interval, 20- or 32-byte rows,
 readable scalar rows, exact bytes for successful windows and consistent
@@ -3728,6 +3729,36 @@ comparisons. It does not verify page I/O or the native callback bodies.
 An unsuccessful scalar read can still abort lookup; no completeness claim
 applies to damaged input. Controls read the wrong fanout boundary, reuse
 only the first cached row and report the lower endpoint on equality.
+
+### F160–F162 — exact lookup after graph OID validation (F157 root)
+
+`fori_graph_search.rs` now also imports `history/src/graph/bounds.rs`.
+It checks a layer's fanout and OID rows, then runs production lookup on
+that same table. For each ordinal `q` after successful validation, the
+result is `Some(q)` if and only if `q` is in range and its bytes equal
+those of the key. In particular, an absent key cannot produce a hit.
+
+* F160: `Layer::validate` calls `search::accept` for bucket membership and
+  strict predecessor order. The adapter carries the previous row through
+  all 256 buckets, including empty ones. Native comparison is represented
+  by the checked bytewise `compare` witness.
+* F161: `graph_order.rs` proves that once a row is at least the key, every
+  later row is greater. This constructs the F159 comparison cut for an
+  arbitrary bucket. A matching row belongs to the selected bucket by F157
+  and must be its unique equal position. Neither global sorting nor a
+  precomputed cut is supplied to the validation adapter.
+* F162: `graph_views.rs` replaces the row-count cap witness with F149
+  `row`, F150 `window` and `record_limit` at an arbitrary OIDL origin.
+  Successful reads project the exact bytes from a resident image. A paged
+  window succeeds precisely for row starts on one page, even if the last
+  row ends in the overlap. The production loop still permits extra window
+  failures and falls back to scalar access.
+
+This assumes the decoded 256 counts, exact OIDL size and stable readable
+bytes. It does not turn lazy graph opening into eager validation or prove
+native I/O, `memcmp`, other chunks or cross-layer uniqueness. Controls
+accept a duplicate, drop the predecessor and force full reads through the
+paged window limit.
 
 ## Properties
 

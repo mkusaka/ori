@@ -307,7 +307,7 @@ impl<H: HashKind> Layer<H> {
             }
             for i in cursor..end {
                 let id = self.id(i)?;
-                if !search::belongs(id, bucket) || previous.is_some_and(|p| p >= id) {
+                if !search::accept(previous, id, bucket, <[u8]>::cmp) {
                     return None;
                 }
                 previous = Some(id);

@@ -97,6 +97,42 @@ fn clipped_buckets_preserve_midpoints_for_hits_misses_and_duplicate_rows() -> Te
 }
 
 #[test]
+fn validated_ids_keep_their_ordinals_across_a_page_boundary() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let names = [1, 4, 5, 7, 11, 18];
+        let mut layer = layer::<H>(16384 - 2 * H::LEN - 1, &names, false)?;
+        let Image::Full(mut data) = layer.bytes else { return Err("expected full layer".into()) };
+        let start = data.len();
+        for _ in names {
+            data.resize(data.len() + H::LEN, 0);
+            for word in [super::NONE, super::NONE, 4, 1] {
+                data.extend(word.to_be_bytes());
+            }
+        }
+        layer.chunks.data = start..data.len();
+        layer.bytes = Image::Full(data.clone());
+        assert!(layer.validate().is_some());
+        for paged in [false, true] {
+            layer.bytes = image(data.clone(), paged)?;
+            for key in 0..=19 {
+                assert_eq!(layer.locate(name(key)), names.iter().position(|&n| n == key));
+            }
+        }
+        // Row two starts on the previous page. Changing only the last byte
+        // of its successor must still invalidate a duplicate or inversion.
+        let last = layer.chunks.ids.start + 4 * H::LEN - 1;
+        for bad in [5, 3] {
+            data[last] = bad;
+            layer.bytes = Image::Full(data.clone());
+            assert!(layer.validate().is_none());
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn clipped_nonzero_bucket_keeps_absolute_indices_and_skips_empty_neighbors() -> Test {
     let mut layer = layer::<Sha256>(3936, &(0..12).collect::<Vec<_>>(), false)?;
     let Image::Full(mut data) = layer.bytes else { return Err("expected full layer".into()) };
