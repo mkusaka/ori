@@ -171,7 +171,9 @@ pub(super) fn partition<H: HashKind>(
     for source in old {
         for row in 0..source.pack.catalog.count() {
             let id = source.pack.catalog.id(row)?;
-            if ordinary.insert(id) {
+            // A negative kept input to --stdin-packs also excludes rows
+            // shared with an ordinary donor. Retirement still backs them loose.
+            if (pack_kept || !kept.contains(&id)) && ordinary.insert(id) {
                 rest.push(id);
             }
         }

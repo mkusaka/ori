@@ -680,9 +680,6 @@ pub(super) fn gc<H: HashKind>(
     if opts.filter.is_some() && opts.bitmap {
         return Err(Error::unsupported("filtered gc repack with bitmaps"));
     }
-    if opts.filter.is_some() && opts.pack_kept {
-        return Err(Error::unsupported("filtered gc repack with kept objects"));
-    }
     if aggressive {
         opts.pack.reuse_deltas = false;
         if let Ok(window @ 1..) = usize::try_from(cfg.integer("gc.aggressivewindow", 250)?) {
@@ -739,27 +736,44 @@ pub(super) fn geometric_task<H: HashKind>(
 
 fn prepare_collection<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared<H>> {
     opts.configure_limits(ctx)?;
-    if opts.pack_limit != 0 && opts.filter.is_some() {
-        return Err(Error::unsupported("pack size limit with filtered gc"));
-    }
     let mut prepared = prepare(ctx, opts)?;
     let plan = &mut prepared.plan;
     let opts = &prepared.options;
     // GC can update refs and expire logs before running the repack. Check
     // the output pin budget now, not after those changes have committed.
-    if opts.pack_limit != 0 && !plan.ids.is_empty() {
+    if opts.pack_limit != 0 {
         let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
-        let mut start = 0;
-        for ids in prepared.store.indexed_parts(&plan.ids, &opts.pack, (&sources, None), opts.pack_limit)? {
-            let end = start + ids.len();
-            plan.parts.push(start..end);
-            start = end;
+        if !plan.ids.is_empty() {
+            let parts = prepared.store.indexed_parts(&plan.ids, &opts.pack, (&sources, None), opts.pack_limit)?;
+            plan.parts = partition_ranges(&plan.ids, parts)?;
         }
-        if start != plan.ids.len() {
-            return Err(Error::invalid("incomplete repack partition"));
+        if let Some(ids) = &plan.filtered {
+            // External packs are written without the local reuse catalog. Even
+            // an empty complement needs a zero-row receipt.
+            let prior = opts.filter_to.is_none().then_some(sources.as_slice());
+            let parts = prepared.store.filtered_parts(ids, &opts.pack, prior, opts.pack_limit)?;
+            plan.filtered_parts = partition_ranges(ids, parts)?;
         }
     }
     Ok(prepared)
+}
+
+fn partition_ranges<T>(ids: &[T], parts: Vec<&[T]>) -> Result<Vec<std::ops::Range<usize>>> {
+    let mut ranges = Vec::with_capacity(parts.len());
+    let mut start = 0;
+    for part in parts {
+        let end = start + part.len();
+        ranges.push(start..end);
+        start = end;
+    }
+    if ranges.is_empty() || start != ids.len() {
+        return Err(Error::invalid("incomplete repack partition"));
+    }
+    Ok(ranges)
+}
+
+fn planned_parts<T>(ids: &[T], ranges: Vec<std::ops::Range<usize>>) -> Result<Vec<&[T]>> {
+    ranges.into_iter().map(|range| ids.get(range).ok_or_else(|| Error::invalid("invalid repack partition"))).collect()
 }
 
 pub(super) fn geometric_due<H: HashKind>(ctx: &Context<'_>, auto: bool) -> Result<Option<(usize, bool)>> {
@@ -883,6 +897,7 @@ struct Plan<H: HashKind> {
     ids: Vec<Id<H>>,
     parts: Vec<std::ops::Range<usize>>,
     filtered: Option<Vec<Id<H>>>,
+    filtered_parts: Vec<std::ops::Range<usize>>,
     loose: HashMap<Id<H>, Option<u32>>,
     old: Vec<Old<H>>,
     cruft: Vec<cruft::Cruft<H>>,
@@ -1318,6 +1333,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     Ok(Plan {
         ids,
         parts: Vec::new(),
+        filtered_parts: Vec::new(),
         loose,
         old,
         cruft: pending,
@@ -1684,6 +1700,7 @@ fn apply<H: HashKind>(
     // The complement is computed against the entire primary selection, not
     // against each split part. Check its pin budget before the first link.
     let mut filtered_parts = match (&plan.filtered, &opts.filter_to) {
+        (Some(ids), _) if !plan.filtered_parts.is_empty() => Some(planned_parts(ids, plan.filtered_parts)?),
         (Some(ids), None) => Some(store.filtered_parts(ids, &opts.pack, Some(&sources), limit)?),
         _ => None,
     };
@@ -1700,12 +1717,11 @@ fn apply<H: HashKind>(
         let parts = if plan.parts.is_empty() {
             store.split_repack(&plan.ids, &opts.pack, &sources, limit)?
         } else {
-            plan.parts
-                .into_iter()
-                .map(|range| plan.ids.get(range).ok_or_else(|| Error::invalid("invalid repack partition")))
-                .collect::<Result<Vec<_>>>()?
+            planned_parts(&plan.ids, plan.parts)?
         };
-        if let (Some(ids), Some(_)) = (&plan.filtered, &opts.filter_to) {
+        if filtered_parts.is_none()
+            && let (Some(ids), Some(_)) = (&plan.filtered, &opts.filter_to)
+        {
             filtered_parts = Some(store.filtered_parts(ids, &opts.pack, None, limit)?);
         }
         // Only a MIDX bitmap can cover more than one new pack.

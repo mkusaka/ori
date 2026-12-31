@@ -6204,6 +6204,8 @@ def check_filter_limit(repo, tool, case):
     git = repo.setup
     external = case.endswith('-out')
     mode = case.removeprefix('filter-limit-').removesuffix('-out')
+    collection = mode.startswith('gc-')
+    mode = mode.removeprefix('gc-')
     local = repo.root / '.git/objects/pack'
     other = repo.root / '.git/other/pack'
     other.mkdir(parents=True)
@@ -6213,7 +6215,7 @@ def check_filter_limit(repo, tool, case):
     elif mode == 'secondary':
         sizes.pop(0)
     elif mode in ('empty', 'unlimited'):
-        sizes = []
+        sizes = [1, 528] if collection else []
     elif mode == 'small':
         sizes = [1, 2]
     blobs = {}
@@ -6257,6 +6259,11 @@ def check_filter_limit(repo, tool, case):
         git('config', 'pack.packSizeLimit', '1m')
     elif mode not in ('unlimited', 'small'):
         args.append('--max-pack-size=1m')
+    if collection:
+        git('config', 'gc.cruftPacks', 'false')
+        git('config', 'gc.repackFilter', spec)
+        git('config', 'pack.packSizeLimit', '0' if mode == 'unlimited' else '1m')
+        args = ['maintenance', 'run', '--task=gc'] if mode == 'maintenance' else ['gc', '--no-detach']
     for _ in range(2 if mode in ('empty', 'small') or mode == 'both' and not external else 1):
         code, out, err = repo.call(tool, args)
         assert code == 0 and out == (b'' if primary else b'Nothing new to pack.\n'), (case, code, out, err)
@@ -6281,14 +6288,163 @@ def check_filter_limit(repo, tool, case):
         assert seen == primary | secondary, (case, seen, primary, secondary)
         assert bool(groups[0]) == bool(primary)
         assert groups[1] and (all(groups[1]) if secondary else groups[1] == [set()])
-        if mode in ('primary', 'both', 'config', 'loose', 'index', 'none', 'unreachable'):
+        if mode in ('primary', 'both', 'config', 'loose', 'index', 'none', 'unreachable', 'maintenance'):
             assert len(groups[0]) > 1, groups
-        if mode in ('secondary', 'both', 'config', 'tree', 'unreachable'):
+        if mode in ('secondary', 'both', 'config', 'tree', 'unreachable', 'maintenance'):
             assert len(groups[1]) > 1, groups
     if external:
         repo.write('.git/objects/info/alternates', b'../other\n')
     assert objects(repo) == expected
     git('fsck', '--full', '--strict')
+
+
+def check_filter_collection(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    mode = case.removeprefix('filter-collect-')
+    copy = mode.endswith('-copy')
+    mode = mode.removesuffix('-copy').removesuffix('-skip')
+    directory = repo.root / '.git/objects/pack'
+    first = objects(repo)
+    blob = git('rev-parse', 'HEAD:a').strip()
+    stale = git('hash-object', '-w', '--stdin', data=b'old').strip()
+    git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(sorted(first | {stale})) + b'\n')
+    donor, = directory.glob('*.idx')
+    git('prune-packed')
+    marker = donor.with_suffix('.keep')
+    marker.write_bytes(b'peer')
+    held = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+    repo.write('b', b'second')
+    git('add', 'b')
+    git('commit', '-qm', 'second')
+    tip = git('rev-parse', 'HEAD').strip()
+    addition = git('rev-parse', 'HEAD:b').strip()
+    if mode != 'index':
+        git('read-tree', '--empty')
+        git('mktree', data=b'')
+    if mode == 'packed':
+        git('repack', '-dn')
+    before = objects(repo)
+    git('config', 'gc.cruftPacks', 'false')
+    git('config', 'gc.repackFilter', 'blob:none')
+    git('config', 'repack.packKeptObjects', str(copy).lower())
+    if mode != 'unbounded':
+        git('config', 'pack.packSizeLimit', '1m')
+    args = ['maintenance', 'run', '--task=gc'] if mode == 'maintenance' else ['gc', '--no-detach']
+    code, out, err = repo.call(tool, args)
+    assert not code and not out, (case, code, out, err)
+    assert all((p.stat().st_ino, p.read_bytes()) == image for p, image in held.items())
+    assert objects(repo) == before and git('rev-parse', 'HEAD').strip() == tip
+    primary = before - {stale}
+    if not copy:
+        primary -= first
+    if mode != 'index':
+        primary -= {blob, addition}
+    secondary = ({stale, blob} - primary) if copy else set()
+    if mode == 'packed':
+        secondary.add(addition)
+    groups = []
+    for idx in directory.glob('*.idx'):
+        git('verify-pack', str(idx))
+        if idx != donor:
+            groups.append({row.split()[1] for row in git('show-index', data=idx.read_bytes()).splitlines()})
+    assert len(groups) == 2 and primary in groups and secondary in groups, (case, groups, primary, secondary)
+    assert list(directory.glob('*.keep')) == [marker]
+    git('fsck', '--full', '--strict')
+
+
+def check_filter_overlap(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    mode, policy = case.removeprefix('filter-overlap-').split('-')
+    directory = repo.root / '.git/objects/pack'
+    first = objects(repo)
+    blob = git('rev-parse', 'HEAD:a').strip()
+    stale = git('hash-object', '-w', '--stdin', data=b'stale').strip()
+    git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(sorted(first | {stale})) + b'\n')
+    donor, = directory.glob('*.idx')
+    git('prune-packed')
+    donor.with_suffix('.keep').write_bytes(b'protected')
+    protected = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+    git('commit', '--allow-empty', '-qm', 'new')
+    git('read-tree', '--empty')
+    git('mktree', data=b'')
+    duplicate = {blob, stale}
+    unique = set()
+    if mode == 'mixed':
+        unique.add(git('hash-object', '-w', '--stdin', data=b'unique').strip())
+    git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(sorted(duplicate | unique)) + b'\n')
+    git('prune-packed')
+    before = objects(repo)
+    git('config', 'repack.packKeptObjects', 'true' if policy == 'copy' else 'false')
+    git('config', 'pack.packSizeLimit', '1m')
+    if mode == 'direct':
+        args = ['repack', '-adn', '--filter=blob:none']
+    else:
+        args = ['-c', 'gc.repackFilter=blob:none', 'gc', '--no-detach', '--no-cruft']
+    code, out, err = repo.call(tool, args)
+    assert not code and not out, (case, code, out, err)
+    assert all((p.stat().st_ino, p.read_bytes()) == image for p, image in protected.items())
+    primary = before - unique - duplicate
+    if policy == 'skip':
+        primary -= first
+    secondary = unique | duplicate if policy == 'copy' else unique
+    indexes = set(directory.glob('*.idx'))
+    assert {p.with_suffix('.pack') for p in indexes} == set(directory.glob('*.pack'))
+    actual = []
+    for idx in indexes:
+        git('verify-pack', str(idx))
+        if idx != donor:
+            actual.append({row.split()[1] for row in git('show-index', data=idx.read_bytes()).splitlines()})
+    assert len(actual) == 2 and primary in actual and secondary in actual, (case, actual, primary, secondary)
+    assert objects(repo) == before
+    git('fsck', '--full', '--strict')
+
+
+def check_filter_collection_out(repo, tool, case):
+    git = repo.setup
+    mode = case.removeprefix('filter-external-')
+    sizes = [512, 512, 528, 528]
+    if mode == 'primary':
+        sizes.pop()
+    elif mode == 'secondary':
+        sizes.pop(0)
+    excluded = set()
+    for i, size in enumerate(sizes):
+        name = f'part{i}'
+        repo.write(name, hashlib.shake_256(name.encode()).digest(size * 1024))
+        if size >= 520 and mode != 'zero':
+            excluded.add(git('hash-object', name).strip())
+    git('add', '.')
+    git('commit', '-qm', 'data')
+    expected = objects(repo)
+    git('clone', '--bare', '--no-local', '.', '../bare')
+    bare = repo.base / 'bare'
+    other = repo.base / 'other/pack'
+    other.mkdir(parents=True)
+    base = ['-C', '../bare']
+    args = [*base, '-c', 'gc.cruftPacks=false', '-c', 'repack.writeBitmaps=false',
+            '-c', 'gc.repackFilterTo=../other/pack/pack', '-c', 'pack.packSizeLimit=1m',
+            '-c', 'gc.repackFilter=blob:limit=' + ('2m' if mode == 'zero' else '520k'), 'gc', '--no-detach']
+    code, out, err = repo.call(tool, args)
+    assert not code and not out, (case, code, out, err)
+    for directory, wanted, split in ((bare / 'objects/pack', expected - excluded, mode != 'secondary'),
+                                     (other, excluded, mode not in ('primary', 'zero'))):
+        indexes = list(directory.glob('*.idx'))
+        assert indexes and (not split or len(indexes) > 1), (case, indexes)
+        assert {idx.with_suffix('.pack') for idx in indexes} == set(directory.glob('*.pack'))
+        assert not list(directory.glob('*.keep'))
+        seen = set()
+        for idx in indexes:
+            git('verify-pack', str(idx))
+            rows = git('show-index', data=idx.read_bytes()).splitlines()
+            ids = {row.split()[1] for row in rows}
+            assert len(ids) == len(rows) and not seen.intersection(ids)
+            assert idx.with_suffix('.pack').stat().st_size <= 1 << 20
+            seen.update(ids)
+        assert seen == wanted, (case, seen, wanted)
+    (bare / 'objects/info/alternates').write_bytes(b'../../other\n')
+    git(*base, 'fsck', '--full', '--strict')
 
 
 def check_filter_output(repo, tool, case):
@@ -10913,6 +11069,12 @@ def main():
                   'noop-bitmap',
                   'gc-worktrees',
                   'filter-gc-out',
+                  *(f'filter-limit-gc-{mode}' for mode in ('primary', 'secondary', 'both', 'index', 'tree', 'none',
+                                                         'loose', 'unreachable', 'maintenance', 'small', 'unlimited')),
+                  *(f'filter-collect-{mode}-{policy}' for mode in ('loose', 'packed', 'index', 'maintenance', 'unbounded')
+                    for policy in ('copy', 'skip')),
+                  *(f'filter-external-{mode}' for mode in ('primary', 'secondary', 'both', 'zero')),
+                  *(f'filter-overlap-{mode}-{policy}' for mode in ('direct', 'gc', 'mixed') for policy in ('skip', 'copy')),
                   'filter-limit-primary',
                   'filter-limit-primary-out',
                   'filter-limit-secondary',
@@ -11485,6 +11647,12 @@ def main():
                 check_wire_filters(repo, args.fori.resolve())
             elif case == 'pack-follow':
                 check_pack_follow(repo, args.fori.resolve())
+            elif case.startswith('filter-overlap-'):
+                check_filter_overlap(repo, args.fori.resolve(), case)
+            elif case.startswith('filter-collect-'):
+                check_filter_collection(repo, args.fori.resolve(), case)
+            elif case.startswith('filter-external-'):
+                check_filter_collection_out(repo, args.fori.resolve(), case)
             elif case.startswith('filter-limit-'):
                 check_filter_limit(repo, args.fori.resolve(), case)
             elif case in ('filter-gc-out', 'filter-out', 'filter-combine', 'filter-kept', 'filter-pack-kept'):
