@@ -315,14 +315,13 @@ impl Batch {
         };
         let mut private = std::mem::take(&mut self.helper.private);
         let mapped = !private.is_empty();
-        let has_exact = private.iter().any(|raw| !raw.contains(&b'*'));
         let specs = private.iter().map(|raw| crate::transfer::refspec::Spec::fetch(raw)).collect::<Result<Vec<_>>>()?;
         let partial = specs.iter().any(|s| {
             s.wildcard()
                 && (!matches!(s.source, b"refs/heads/*" | b"refs/tags/*")
                     || s.destination.is_some_and(|dst| !dst.ends_with(b"/*")))
         });
-        let mappings: HashMap<_, _> = specs.iter().map(|s| (s.source, s)).collect();
+        let mappings: HashMap<_, _> = specs.iter().enumerate().map(|(i, s)| (s.source, i)).collect();
         let maps_head = mappings.contains_key(b"HEAD".as_slice());
         let head_only = maps_head && selected.as_deref() == Some(b"HEAD");
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
@@ -362,7 +361,8 @@ impl Batch {
         }
         let mut remaining = 64 * 1024;
         let mut expected = HashMap::new();
-        let mut overlap = false;
+        let mut used = vec![false; specs.len()];
+        let mut shadowed = vec![false; specs.len()];
         let mut request = Vec::new();
         let guessing = inferred.is_some() || deferred.is_some();
         if guessing && !maps_head {
@@ -388,15 +388,15 @@ impl Batch {
                 }
             }
             let destination = if mapped {
-                let spec = if partial {
-                    // Clone applies every match, but only requested names can need a literal winner.
-                    let mut matching = specs.iter().filter(|s| s.matches(&branch.name));
-                    let first = matching.next();
-                    overlap = overlap || matching.next().is_some();
-                    if overlap && expected.len() >= 128 {
-                        return Err(Error::unsupported("large partial helper mapping"));
+                let winner = if partial {
+                    let mut matching = specs.iter().enumerate().filter(|(_, s)| s.matches(&branch.name));
+                    let first = matching.next().map(|(i, _)| i);
+                    for (i, _) in matching {
+                        shadowed[i] = true;
                     }
                     first
+                } else if branch.name == b"HEAD" {
+                    mappings.get(b"HEAD".as_slice()).copied()
                 } else {
                     let wildcard = if branch.name.starts_with(b"refs/tags/") {
                         b"refs/tags/*".as_slice()
@@ -404,12 +404,18 @@ impl Batch {
                         b"refs/heads/*".as_slice()
                     };
                     let exact = mappings.get(branch.name.as_slice());
+                    let fallback = mappings.get(wildcard);
                     // Fully shadowed literals were removed while reading capabilities.
-                    overlap |= exact.is_some() && branch.name != b"HEAD" && mappings.contains_key(wildcard);
-                    exact.or_else(|| mappings.get(wildcard)).copied()
+                    if exact.is_some()
+                        && let Some(&i) = fallback
+                    {
+                        shadowed[i] = true;
+                    }
+                    exact.or(fallback).copied()
                 }
                 .ok_or_else(|| Error::unsupported("selection outside private helper mapping"))?;
-                let name = spec.mapped(&branch.name)?.ok_or_else(|| Error::invalid("unmapped helper ref"))?;
+                used[winner] = true;
+                let name = specs[winner].mapped(&branch.name)?.ok_or_else(|| Error::invalid("unmapped helper ref"))?;
                 if name.len() > remaining {
                     return Err(Error::unsupported("large private helper mapping"));
                 }
@@ -438,19 +444,19 @@ impl Batch {
                 return Err(Error::invalid("conflicting private helper destinations"));
             }
         }
-        if overlap {
-            // Clone applies all matching specs. Give it only the winners, with a bounded literal count.
+        // Clone applies every match. Only a rule that both wins and loses needs literal expansion.
+        if used.iter().zip(shadowed).any(|(&won, lost)| won && lost) {
             if expected.len() > 128 {
-                return Err(Error::unsupported("large overlapping helper mapping"));
+                return Err(Error::unsupported(if partial {
+                    "large partial helper mapping"
+                } else {
+                    "large overlapping helper mapping"
+                }));
             }
             private = expected.iter().map(|(dst, row)| [row.name.as_slice(), b":", dst.as_ref()].concat()).collect();
             private.sort_unstable();
-        } else if has_exact {
-            // Unused exact mappings must not select extra refs. Wildcards apply to the narrowed listing.
-            private.retain(|raw| {
-                raw.contains(&b'*')
-                    || raw.splitn(2, |&b| b == b':').nth(1).is_some_and(|dst| expected.contains_key(dst))
-            });
+        } else {
+            private = private.into_iter().zip(used).filter_map(|(spec, won)| won.then_some(spec)).collect();
         }
         request.extend_from_slice(b"\n\n");
         if matches!(self.operation, Operation::Fetch { follow_tags: true }) {

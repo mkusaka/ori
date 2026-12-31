@@ -166,12 +166,12 @@ def check(root, client, fmt):
         pair('unknown')
         if client == git or kind != 'source':
             continue
-        for mode in ('source-collision', 'source-invalid', 'source-outside', 'competing-plain', 'budget-plain'):
+        for mode in ('source-collision', 'source-invalid', 'source-outside', 'competing-outside', 'budget-plain'):
             result, calls = invoke(client, mode, [])
             assert result.returncode == 128 and not calls and not copy.exists(), (mode, result.stderr[:180])
             if mode == 'source-collision':
                 assert b'conflicting private helper destinations' in result.stderr
-            if mode == 'competing-plain':
+            if mode == 'competing-outside':
                 assert b'large partial helper mapping' in result.stderr
             if mode == 'budget-plain':
                 assert b'large private helper mapping' in result.stderr

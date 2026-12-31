@@ -28,6 +28,10 @@ SPECS = {
     'early': [OVERRIDE, BRANCH, *LABELS],
     'tag': [BRANCH, DRAFT, EXACT, *LABELS, OTHER+b':'+PRIVATE+b'shadow'],
 }
+CONFLICTS = {
+    'third': [BRANCH, READY, HEADS+b'team/*:'+PRIVATE+b'fallback/*', EXACT, *LABELS],
+    'tags': [BRANCH, DRAFT, EXACT, OTHER+b':'+PRIVATE+b'shadow', TAGS+b'*:'+PRIVATE+b'all/*'],
+}
 
 
 def rows(kind, case):
@@ -102,11 +106,12 @@ def check(root, client, fmt):
         if kind in ('early', 'late'):
             export('boundary')
             pair('boundary', '--ref-format=reftable')
+            if kind == 'late':
+                export('full')
+                pair('plain')
             continue
         export('heads')
         pair('heads', '--no-tags')
-        if kind == 'tag':
-            continue
         export('full')
         pair('plain')
         pair('unknown', '--ref-format=reftable')
@@ -118,11 +123,11 @@ def check(root, client, fmt):
             pair('fallback', '--mirror')
         if client == git or kind != 'unused':
             continue
-        for mode in ('early-plain', 'late-plain', 'latent-overlap', 'tag-plain', 'suffix-missingrule',
+        for mode in ('early-plain', 'third-plain', 'latent-overlap', 'tags-plain', 'suffix-missingrule',
                      'suffix-invalid', 'suffix-nested'):
             result, calls = invoke(client, mode, [])
             assert result.returncode == 128 and not calls and not copy.exists(), (mode, result.stderr[:180])
-            if mode.startswith(('early', 'late', 'latent', 'tag')):
+            if mode.startswith(('early', 'third', 'latent', 'tags')):
                 assert b'large partial helper mapping' in result.stderr, (mode, result.stderr[:180])
             if mode == 'suffix-nested':
                 assert b'conflicting private helper destinations' in result.stderr
@@ -150,7 +155,7 @@ def check(root, client, fmt):
 
 if __name__ == '__main__':
     if sys.argv[1] == '--serve':
-        serve(sys.argv[2], SPECS, rows)
+        serve(sys.argv[2], {**SPECS, **CONFLICTS}, rows)
     else:
         for algorithm in ('sha1', 'sha256'):
             with tempfile.TemporaryDirectory() as tmp:
