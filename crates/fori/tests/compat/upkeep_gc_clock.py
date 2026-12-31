@@ -165,6 +165,10 @@ def run(base, kind):
         ('compound-clock', '1 day 1 hour 15:08:20', DAY + 3600, GC),
         ('compound-dotted', '2.days.3.hours.ago.3:08:20pm', 2 * DAY, [*PRUNE, '--auto']),
         ('leading-clock', '16:08:20 1 day 1 hour ago', DAY, [*TASK, '--task=gc']),
+        ('clock-first-month', '3:08:20pm last.month.ago', 30 * DAY, GC),
+        ('clock-first-year', '15:08:20 one year', 365 * DAY, [*PRUNE, '--auto']),
+        ('clock-first-weekday', '3:08:20 PM two Sundays', 14 * DAY, [*TASK, '--task=gc']),
+        ('clock-first-yesterday', '15:08:20 yesterday', DAY, PRUNE),
         ('absolute', str(CUT), DAY, [*PRUNE, '--auto']),
         ('zoned', '2025-06-15T15:08:20Z', DAY, PRUNE),
         ('clock', '15:08:20', 1, [*PRUNE, '--auto']),
@@ -182,6 +186,10 @@ def run(base, kind):
                              ('weekday-clock', 'two Sundays ago 15:08:20', 14 * DAY + 60),
                              ('compound-clock', '1 week 2 days ago 3:08:20 pm', 9 * DAY),
                              ('leading-clock', '4:08:20 PM last week one hour', 7 * DAY),
+                             ('clock-first-month', '15:08:20 last month', 30 * DAY + 60),
+                             ('clock-first-year', '3:08:20 PM one year ago', 365 * DAY + 60),
+                             ('clock-first-weekday', '15:08:20 2.Sundays.ago', 14 * DAY + 60),
+                             ('clock-first-yesterday', '15:08:20 yesterday', DAY + 60),
                              ('header', f'@{CUT} +0000', DAY)):
         pair(diagnostic, case + '-equal', value, age, 0, True)
         pair(diagnostic, case + '-stale', value, age, -1, False)

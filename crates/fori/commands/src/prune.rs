@@ -488,7 +488,7 @@ enum Calendar {
     Months { count: u64, time: Option<jiff::civil::Time> },
     Date(jiff::civil::Date),
     Clock { time: jiff::civil::Time, recent: bool },
-    Weekday { day: i8, count: u64 },
+    Weekday { day: i8, count: u64, leading: Option<jiff::civil::Time> },
 }
 
 fn date_only(raw: &[u8]) -> Result<Option<Calendar>> {
@@ -572,19 +572,23 @@ fn age_clock(raw: &[u8]) -> Option<(&[u8], jiff::civil::Time)> {
     Some((age, time))
 }
 
-fn clock_age(raw: &[u8]) -> Option<(Calendar, &[u8])> {
+fn clock_age(raw: &[u8]) -> Option<(jiff::civil::Time, bool, &[u8])> {
     // Require a space here: a dot after a clock can introduce fractional seconds.
     let mut split = raw.iter().position(|&c| c == b' ')?;
     let rest = &raw[split + 1..];
     if rest.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(b"am ") || s.eq_ignore_ascii_case(b"pm ")) {
         split += 3;
     }
-    let clock = wall_clock(&raw[..split], false)?;
-    let duration = &raw[split + 1..];
-    if duration.split(age_separator).any(|field| field.is_empty()) || duration.eq_ignore_ascii_case(b"yesterday") {
+    let prefix = &raw[..split];
+    if prefix.eq_ignore_ascii_case(b"today") {
         return None;
     }
-    Some((clock, duration))
+    let Calendar::Clock { time, recent } = wall_clock(prefix, true)? else { return None };
+    let duration = &raw[split + 1..];
+    if duration.split(age_separator).any(|field| field.is_empty()) {
+        return None;
+    }
+    Some((time, recent, duration))
 }
 
 fn weekday(unit: &[u8]) -> Option<i8> {
@@ -616,14 +620,18 @@ fn calendar_cutoff(now: u64, calendar: Calendar) -> Result<u64> {
             }
             date.to_datetime(local.time())
         }
-        Calendar::Weekday { day, count } => {
+        Calendar::Weekday { day, count, leading } => {
             // The first occurrence is strictly earlier, in 24-hour steps even across DST.
             let previous = (local.weekday().to_sunday_zero_offset() - day - 1).rem_euclid(7) + 1;
             let days = count.checked_sub(1).ok_or_else(invalid)? * 7 + previous as u64;
             if days > i32::MAX as u64 / 86400 {
                 return Err(invalid());
             }
-            return now.checked_sub(days * 86400).ok_or_else(invalid);
+            back = days * 86400;
+            // Count from the original weekday even if applying the leading
+            // clock with the starting DST flag normalizes into another day.
+            let Some(time) = leading else { return now.checked_sub(back).ok_or_else(invalid) };
+            local.date().to_datetime(time)
         }
         Calendar::Months { count, time } => {
             // Normalize excess days like mktime: March 31 minus one month can land in March.
@@ -652,7 +660,7 @@ fn calendar_cutoff(now: u64, calendar: Calendar) -> Result<u64> {
         return Err(invalid());
     }
     let cutoff = source.offset().to_timestamp(then).map_err(|_| invalid())?;
-    u64::try_from(cutoff.as_second() - back).map_err(|_| invalid())
+    u64::try_from(cutoff.as_second()).ok().and_then(|stamp| stamp.checked_sub(back)).ok_or_else(invalid)
 }
 
 pub(super) fn relative_cutoff(
@@ -660,10 +668,38 @@ pub(super) fn relative_cutoff(
     now: impl FnOnce() -> Result<u64>,
     option: Option<&str>,
 ) -> Result<Option<u64>> {
+    if let Some(date) = date_only(raw)? {
+        return calendar_cutoff(now()?, date).map(Some);
+    }
+    if let Some(clock) = wall_clock(raw, true) {
+        return calendar_cutoff(now()?, clock).map(Some);
+    }
+    let first = age_words(raw).next().unwrap_or_default();
+    if (first.eq_ignore_ascii_case(b"today") || first.eq_ignore_ascii_case(b"yesterday"))
+        && let Some(rest) = raw.strip_prefix(first).and_then(|tail| tail.strip_prefix(b" "))
+        && let Some(clock) = wall_clock(rest, false)
+    {
+        // Git resolves the day first, then applies the clock to that local instant.
+        let anchor = if first.eq_ignore_ascii_case(b"today") {
+            calendar_cutoff(now()?, Calendar::Clock { time: jiff::civil::Time::MIN, recent: false })?
+        } else {
+            now()?.checked_sub(86400).ok_or_else(|| Error::unsupported("relative expiry date"))?
+        };
+        return calendar_cutoff(anchor, clock).map(Some);
+    }
+    let (leading, recent, raw) = match clock_age(raw) {
+        Some((time, recent, duration)) => (Some(time), recent, duration),
+        None => (None, false, raw),
+    };
     let mut words = age_words(raw);
     let amount = words.next().unwrap_or_default();
     let unit = words.next().unwrap_or_default();
     if raw.eq_ignore_ascii_case(b"yesterday") || scale(unit).is_some() {
+        if let Some(time) = leading {
+            let age = fixed_age(raw, option, true)?;
+            let anchor = calendar_cutoff(now()?, Calendar::Clock { time, recent: false })?;
+            return anchor.checked_sub(age).map(Some).ok_or_else(|| Error::unsupported("relative expiry date"));
+        }
         let (duration, time) = age_clock(raw).unzip();
         let age = fixed_age(duration.unwrap_or(raw), option, time.is_some())?;
         let anchor = now()?.checked_sub(age).ok_or_else(|| Error::unsupported("relative expiry date"))?;
@@ -672,40 +708,18 @@ pub(super) fn relative_cutoff(
             None => Ok(Some(anchor)),
         };
     }
-    if let Some(date) = date_only(raw)? {
-        return calendar_cutoff(now()?, date).map(Some);
-    }
-    if let Some(clock) = wall_clock(raw, true) {
-        return calendar_cutoff(now()?, clock).map(Some);
-    }
-    if let Some((clock, duration)) = clock_age(raw) {
-        // Git resolves a leading clock on the reference day before it
-        // subtracts elapsed seconds, even when noon or tea is still ahead.
-        let age = fixed_age(duration, option, true)?;
-        let anchor = calendar_cutoff(now()?, clock)?;
-        return anchor.checked_sub(age).map(Some).ok_or_else(|| Error::unsupported("relative expiry date"));
-    }
-    if (amount.eq_ignore_ascii_case(b"today") || amount.eq_ignore_ascii_case(b"yesterday"))
-        && let Some(rest) = raw.strip_prefix(amount).and_then(|tail| tail.strip_prefix(b" "))
-        && let Some(clock) = wall_clock(rest, false)
-    {
-        // Git resolves the day first, then applies the clock to that local instant.
-        let anchor = if amount.eq_ignore_ascii_case(b"today") {
-            calendar_cutoff(now()?, Calendar::Clock { time: jiff::civil::Time::MIN, recent: false })?
-        } else {
-            now()?.checked_sub(86400).ok_or_else(|| Error::unsupported("relative expiry date"))?
-        };
-        return calendar_cutoff(anchor, clock).map(Some);
-    }
     let month = unit.eq_ignore_ascii_case(b"month") || unit.eq_ignore_ascii_case(b"months");
     let year = unit.eq_ignore_ascii_case(b"year") || unit.eq_ignore_ascii_case(b"years");
     let day = weekday(unit);
     if !month && !year && day.is_none() {
-        return Ok(None);
+        return if leading.is_some() { Err(Error::unsupported("relative expiry date")) } else { Ok(None) };
     }
     let count = age_quantity(amount)?;
     let (duration, time) = age_clock(raw).unzip();
-    if time.is_some() && (count == 0 || amount.len() > 5) {
+    if leading.is_some() && time.is_some() {
+        return Err(Error::unsupported("multiple expiry clocks"));
+    }
+    if (leading.is_some() || time.is_some()) && (count == 0 || amount.len() > 5) {
         return Err(Error::unsupported("calendar age with clock"));
     }
     let mut tail = age_words(duration.unwrap_or(raw)).skip(2);
@@ -714,13 +728,19 @@ pub(super) fn relative_cutoff(
     }
     if let Some(day) = day {
         // Weekdays, unlike months, resolve to an instant before Git sets the clock.
-        let anchor = calendar_cutoff(now()?, Calendar::Weekday { day, count })?;
+        let anchor = calendar_cutoff(now()?, Calendar::Weekday { day, count, leading })?;
         return match time {
             Some(time) => calendar_cutoff(anchor, Calendar::Clock { time, recent: false }).map(Some),
             None => Ok(Some(anchor)),
         };
     }
-    calendar_cutoff(now()?, Calendar::Months { count: if year { count * 12 } else { count }, time }).map(Some)
+    // Git normalizes the clock before month arithmetic. Unlike an elapsed
+    // subtraction, this uses the previous noon or tea if it is still ahead.
+    let anchor = match leading {
+        Some(time) => calendar_cutoff(now()?, Calendar::Clock { time, recent })?,
+        None => now()?,
+    };
+    calendar_cutoff(anchor, Calendar::Months { count: if year { count * 12 } else { count }, time }).map(Some)
 }
 
 // Do not extend the shared worktree or index cleanup grammar with compound ages.

@@ -447,7 +447,7 @@ mod tests {
             "1 day 2 hours 12:00 UTC",
             "15:08:20 1 day 2 hours 03 minutes",
             "noon 1 hour ago 1 day",
-            "3 PM last month",
+            "3 PM last month 3 PM",
             "12:00 0 hours",
             "12:00 1 day noon",
         ] {
@@ -456,6 +456,24 @@ mod tests {
         }
         assert!(date(b"one hour two minutes noon", 3719, None).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn leading_calendar_clocks_validate_before_sampling() {
+        for raw in [
+            "midnight 0 Sundays",
+            "3pm 0 years",
+            "noon 0002 months",
+            "3 PM 100000 months",
+            "12:00 last month 1 hour",
+            "tea last year ago ago",
+            "noon one Monday 2pm",
+            "midnight yesterday noon",
+            "3 PM 1 year 1 month",
+        ] {
+            let now = || panic!("sampled clock before rejecting {raw}");
+            assert!(crate::prune::collection_cutoff_at(raw.as_bytes(), now).is_err(), "{raw}");
+        }
     }
 
     #[test]
@@ -470,6 +488,10 @@ mod tests {
             "noon one day",
             "3 PM last week 1 hour",
             "11:59:59 1.day.ago",
+            "3 PM last month",
+            "tea last year",
+            "noon two Sundays",
+            "12:00 yesterday",
         ] {
             assert!(prune::expiry(raw.as_bytes()).is_err(), "{raw}");
             assert!(prune::cutoff(raw.as_bytes()).is_err(), "{raw}");

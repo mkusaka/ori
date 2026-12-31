@@ -21,6 +21,8 @@ WINTER_CLOCKS = (
     ('winter-month', 'six.months.ago.10:08:20', '2025-12-15T16:00:00-05:00'),
     ('winter-weekday', '21.Sundays.ago.11:08:20', '2025-11-09T16:00:00-05:00'),
     ('winter-compound', '21.weeks.4.hours.ago.11:08:20', '2025-11-09T16:00:00-05:00'),
+    ('leading-winter-weekday', '10:08:20 21.Sundays.ago', '2025-11-09T16:00:00-05:00'),
+    ('leading-winter-month', '10:08:20 AM six months ago', '2025-12-15T16:00:00-05:00'),
 )
 
 
@@ -45,6 +47,9 @@ def objects(base, seed, table):
         ('leading-prune', DAY + 3600, ['prune', '--expire=11:08:20 1 day 1 hour ago']),
         ('leading-gc', 9 * DAY, [*GC, '--prune=10:08:20am one week two days ago']),
         ('leading-task', 2 * DAY, ['-c', 'gc.pruneExpire=1:08:20 PM 2.days.3.hours.ago', *TASK, '--task=gc']),
+        ('clock-first-weekday', 14 * DAY, ['prune', '--expire=10:08:20 two Sundays']),
+        ('clock-first-month', 30 * DAY, [*GC, '--prune=10:08:20am one month ago']),
+        ('clock-first-year', 365 * DAY, ['-c', 'gc.pruneExpire=10:08:20 AM last.year', *TASK, '--task=gc']),
         ('clock-task', DAY, ['-c', 'gc.pruneExpire=yesterday 10:08:20am', *TASK, '--task=gc']),
         ('date-task', 8 * DAY, ['-c', 'gc.pruneExpire=06-15-2025', *TASK, '--task=gc']),
         ('weekday-gc', 7 * DAY, [*GC, '--prune=last Sunday']),
@@ -117,6 +122,27 @@ def calendar(base, seed, table):
         ('leading-am', 'UTC', '2025-06-16T10:00:00+00:00', '2025-06-16T01:30:00+00:00', '3 AM 1 hour 30 minutes'),
         ('compound-fall', 'America/New_York', '2025-11-03T00:30:00-05:00', '2025-11-02T02:00:00-05:00',
          '24 HOURS 31 MINUTES AGO 3 AM'),
+        ('clock-first-noon', 'UTC', '2025-03-31T09:00:00+00:00', '2025-03-02T12:00:00+00:00', 'noon last month'),
+        ('clock-first-numeric', 'UTC', '2025-03-31T09:00:00+00:00', '2025-03-03T12:00:00+00:00', '12:00 1 month'),
+        ('clock-first-at-noon', 'UTC', '2025-03-31T12:00:00+00:00', '2025-03-03T12:00:00+00:00', 'NOON last month'),
+        ('clock-first-pm', 'UTC', '2025-03-31T09:00:00+00:00', '2025-03-03T15:00:00+00:00', '3 PM last month'),
+        ('clock-first-tea', 'UTC', '2025-03-31T09:00:00+00:00', '2024-03-30T17:00:00+00:00', 'tea last year'),
+        ('clock-first-leap', 'Asia/Tokyo', '2024-02-29T23:59:59+09:00', '2023-03-01T00:00:00+09:00',
+         'midnight one year'),
+        ('clock-first-january', 'UTC', '2025-01-01T09:00:00+00:00', '2024-12-01T17:00:00+00:00', 'tea 1 month'),
+        ('clock-first-sunday', 'UTC', '2025-06-15T09:00:00+00:00', '2025-06-01T15:00:00+00:00', '3 PM two Sundays'),
+        ('clock-first-yesterday', 'UTC', '2025-06-15T09:00:00+00:00', '2025-06-14T12:00:00+00:00',
+         '12:00 yesterday'),
+        ('clock-first-spring', 'America/New_York', '2025-03-09T11:00:00-04:00', '2025-03-02T11:00:00-05:00',
+         'noon last Sun'),
+        ('clock-first-fall', 'America/New_York', '2025-11-02T11:00:00-05:00', '2025-10-26T13:00:00-04:00',
+         'noon last Sun'),
+        ('clock-first-midnight', 'America/New_York', '2025-03-09T11:00:00-04:00', '2025-03-06T23:00:00-05:00',
+         'midnight last Friday'),
+        ('clock-first-spring-month', 'America/New_York', '2025-03-09T11:00:00-04:00', '2025-02-08T11:00:00-05:00',
+         'noon last month'),
+        ('clock-first-fall-year', 'America/New_York', '2025-11-02T11:00:00-05:00', '2024-11-01T18:00:00-04:00',
+         'tea last year'),
         ('date-midnight', 'UTC', '2025-06-23T00:00:00+00:00', '2025-06-15T00:00:00+00:00', '06-15-2025'),
         ('date-end', 'UTC', '2025-06-23T23:59:59+00:00', '2025-06-15T23:59:59+00:00', '06-15-2025'),
         ('date-local', 'Asia/Tokyo', '2025-06-16T00:01:02+09:00', '2025-06-16T00:01:02+09:00', '2025-06-16'),
@@ -213,6 +239,15 @@ def logs(base, seed, table, names, before):
         ('leading-gc', 9 * DAY, ['-c', 'gc.reflogExpire=3:08:20 pm last.week.2.days.ago', *GC, '--no-prune']),
         ('leading-task', DAY, ['-c', 'gc.reflogExpire=4:08:20pm 25 hours', *TASK, '--task=reflog-expire']),
         ('delete-leading-clock', DAY, ['reflog', 'delete', '--rewrite', 'main@{16:08:20 1 day 1 hour}']),
+        ('clock-first-weekday', 14 * DAY, [*EXPIRE, '--expire=3:08:20 pm two Sundays']),
+        ('clock-first-month', 30 * DAY, ['-c', 'gc.refs/heads/main.reflogExpire=15:08:20 last.month',
+                                         'reflog', 'expire', '--all']),
+        ('clock-first-year', 365 * DAY, ['-c', 'gc.reflogExpire=3:08:20PM one year ago', *TASK,
+                                        '--task=reflog-expire']),
+        ('clock-first-day', DAY, ['-c', 'gc.reflogExpire=15:08:20 yesterday', *GC, '--no-prune']),
+        ('delete-clock-first-weekday', 8 * DAY, ['reflog', 'delete', '--rewrite', 'main@{15:08:20 2 Sun ago}']),
+        ('delete-clock-first-month', 30 * DAY, ['reflog', 'delete', '--rewrite', 'main@{3:08:20pm 1 month}']),
+        ('delete-clock-first-year', 365 * DAY, ['reflog', 'delete', '--rewrite', 'main@{15:08:20 last year}']),
         ('delete-clock-age', 2 * DAY, ['reflog', 'delete', '--rewrite', 'main@{2 days ago 15:08:20}']),
         ('clock-zero', 0, [*EXPIRE, '--expire=0']),
         ('clock-at-zero', 0, [*EXPIRE, '--expire=@00']),
@@ -305,6 +340,8 @@ def named_clocks(base, seed, table):
         ('leading-day', 'previous', 'noon one day'),
         ('leading-start', 'start', '12:00 12 hours'),
         ('leading-next', 'next', 'tea 4 hours 60 minutes ago'),
+        ('clock-first-yesterday', 'previous', 'noon yesterday'),
+        ('clock-first-weekday', 'previous', 'noon last Monday'),
     ):
         index = messages.index(f'commit: {label}-0'.encode())
         for action, cmd in (
@@ -400,6 +437,7 @@ def log_roots(base, seed, table):
         ('hour', '7 days ago 15:08:20', GC),
         ('compound-packed', '6 days 24 hours 3:08:20 pm', [*GC, '--auto']),
         ('leading-packed', '16:08:20 one week one hour', [*TASK, '--task=gc', '--auto']),
+        ('clock-first-packed', '3:08:20pm last Sunday', [*GC, '--auto']),
         ('compound-group', 'last week 2 hours ago 15:08:20', [*TASK, '--task=gc', '--task=reflog-expire']),
         ('hour-packed', 'last week 3:08:20 PM', [*TASK, '--task=gc', '--auto']),
         ('date-packed', '2025-06-15', [*TASK, '--task=gc', '--auto']),
@@ -453,9 +491,11 @@ def refusals(base, seed, table, names, initial):
         '1 day 0 hours noon', '0 days 1 hour noon', '1 day 0002 hours noon', '1 day 100000 seconds noon',
         '100000 seconds 1 day noon', '1 day 20250615 seconds 3pm', '1 day ago 1 hour 15:00', '1 day 1 month noon',
         'one hour two minutes 15:08:20 UTC', '1 day 2 hours noon ago', '1 day 2 hours 3pm 4pm',
-        '12:00 1 day 2 hours 03 minutes', '12:00 1 day 12:00', '12:00 1 month', '3 PM two Sundays',
+        '12:00 1 day 2 hours 03 minutes', '12:00 1 day 12:00', '12:00 1 month noon', '3 PM two Sundays 1pm',
+        'noon 0 months', 'tea 00 years', 'midnight 0 Sundays', 'noon 0002 months', '3pm 20250615 months',
+        '3 PM last month ago now', '3pm 1 year 1 day', 'noon last Sun 2 hours', 'noon Sunday', 'noon 99999 years',
         '12:00 0 hours', '12:00 1 day ago 1 hour', '12:00 100000 seconds', '12:00.1.day.ago',
-        '3:08:20 PM 2 hours UTC', '12:00 yesterday', 'midnight 1 day noon', 'today 1 day 3 hours',
+        '3:08:20 PM 2 hours UTC', '12:00 yesterday noon', 'midnight 1 day noon', 'today 1 day 3 hours',
         'eleven days ago', 'one two days', 'one month two days', 'last day ago two seconds',
         'one week 500000000 seconds', 'last week 0002 days', 'Yesterday 2 days', 'one day 99999999 weeks',
         '0002 months', '99999999 years', '100000000 months', 'one year one month', 'last month ago now',
@@ -508,6 +548,14 @@ def refusals(base, seed, table, names, initial):
         ('America/New_York', '2025-11-03T11:00:00-05:00', '23.hours.60.minutes.ago.1:30am'),
         ('UTC', '1970-01-01T01:01:59+00:00', 'one hour two minutes noon'),
         ('UTC', '1970-01-01T12:00:00+00:00', 'midnight one second'),
+        ('UTC', '1970-01-01T12:00:00+00:00', 'noon yesterday'),
+        ('UTC', '1970-01-01T12:00:00+00:00', 'noon last Monday'),
+        ('UTC', '1970-02-01T11:59:59+00:00', 'noon last month'),
+        ('America/New_York', '2025-03-09T11:00:00-04:00', '2:30 yesterday'),
+        ('America/New_York', '2025-03-09T11:00:00-04:00', '2:30 last Sunday'),
+        ('America/New_York', '2025-11-02T11:00:00-05:00', '1:30am last year'),
+        ('America/New_York', '2025-04-09T12:00:00-04:00', '2:30 last month'),
+        ('America/New_York', '2025-12-02T12:00:00-05:00', '1:30am one month'),
         ('America/New_York', '2025-03-09T11:00:00-04:00', '02:30 1 day 1 hour ago'),
         ('America/New_York', '2025-11-02T11:00:00-05:00', '1:30am last week'),
         ('America/New_York', '2025-11-03T11:00:00-05:00', '1 Sun ago 01:30 AM'),
@@ -545,9 +593,40 @@ def refusals(base, seed, table, names, initial):
     print('PASS relative refusals', count, 'and late publication')
 
 
+def calendar_operands(base, seed, table):
+    # A valid earlier date must not prevent a later option or deletion from running.
+    names = seed.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
+    initial = receipts(seed, GIT, names)
+    original = seed.git('reflog show --format=%gs main').splitlines()
+    check(len(original) == 2, 'missing sequential deletion control')
+    for i, age in enumerate(('3 PM last month', '12:00 1 month', '3 PM two Sundays', '12:00 yesterday')):
+        for label, command, expected in (
+            ('prune', ['prune', '--expire=' + age, '--expire=now'], original),
+            ('expiry', [*EXPIRE, '--expire=' + age, '--expire=all'], []),
+            ('delete', ['reflog', 'delete', 'main@{0}', 'main@{' + age + '}'], original[1:]),
+            ('gc', ['-c', 'gc.reflogExpire=' + age, *TASK, '--task=gc'], original),
+        ):
+            states = []
+            for j, tool in enumerate((GIT, FORI)):
+                r = Repo(base / f'{i}-{label}-{j}', tool, {}, table, seed=seed)
+                r.env['GIT_TEST_DATE_NOW'] = str(CUT)
+                p = r.run(command, exe=tool)
+                check(not p.returncode and not p.stderr and not p.stdout, (age, label, tool.name, p.returncode))
+                check(r.git('reflog show --format=%gs main').splitlines() == expected, (age, label, 'wrong rows'))
+                state = receipts(r, GIT, names)
+                check(state[:2] == initial[:2] and state[3] == initial[3], (age, label, 'changed refs or objects'))
+                check(not locks(r) and not (r.dot / 'gc.pid').exists(), (age, label, 'left reservation'))
+                verify(r, names, state)
+                r.git('fsck --strict --full')
+                states.append(state)
+            check(states[0] == states[1], (age, label, 'different receipts'))
+            print('PASS calendar operand', label, age, flush=True)
+
+
 def run(base, kind, native):
     table = kind.endswith('reftable')
     seed = Repo(base / 'seed', GIT, {}, table, algorithm=kind.split('-')[0])
+    calendar_operands(base / 'operands', seed, table)
     objects(base / 'objects', seed, table)
     calendar(base / 'calendar', seed, table)
     named_clocks(base / 'clocks', seed, table)
