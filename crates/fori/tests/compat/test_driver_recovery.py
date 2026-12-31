@@ -37,6 +37,63 @@ class DriverRecovery(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 driver.schedule(native, git)
 
+    def test_ordinary_driver_inventory_must_match_both_clean_traces(self):
+        lock = '.git/reftable/tables.list.lock'
+        native = [('write', 17, '.git/reftable/tmp'), ('write', 18, lock), ('write', 19, lock)]
+        git = [('write', 16, '.git/reftable/0x000000000001-0x00000000000b-#.temp'), ('write', 19, lock)]
+        late = dict(zip(native, git + git[1:], strict=True))
+        pairs = [(a+(errno.ENOSPC,), b+(errno.ENOSPC,)) for a, b in late.items()]
+        baseline = {'references': {b'HEAD': b'main'}}
+        reference = late_retry.State(baseline['references'], {'table': 1}, b'logs')
+        full = [(site, None, True) for site in native]
+        once = [(site, None, False) for site in native]
+
+        def plan(rows=full, peers=late, clean=reference):
+            return driver.ordinary_plan(native, git, rows+once, peers, baseline, clean)
+
+        with patch.object(driver, 'schedule', return_value=pairs), \
+                patch.object(driver.tables, 'members', return_value=reference.layers):
+            self.assertEqual(plan(), dict(pairs))
+            for rows in ([], full[:-1], full + full[-1:], full[::-1], once):
+                with self.assertRaisesRegex(AssertionError, 'ordinary driver schedule'):
+                    plan(rows)
+            for peers in ({}, late | {native[0]: git[1]}, late | {native[1]: None}):
+                with self.assertRaisesRegex(AssertionError, 'ordinary driver schedule'):
+                    plan(peers=peers)
+            for clean in (replace(reference, refs={}), replace(reference, layers={})):
+                with self.assertRaisesRegex(AssertionError, 'uninterrupted driver'):
+                    plan(clean=clean)
+
+    def test_ordinary_driver_requires_two_fresh_cuts_and_exact_preimage_difference(self):
+        site = ('write', 18, '.git/reftable/tables.list.lock', errno.ENOSPC)
+        peer = ('write', 19, site[2], errno.ENOSPC)
+        first = late_retry.State({b'HEAD': b'main'}, {'table': 1}, b'logs')
+        changed = ('lost clean merge preimage', site, 'changed')
+        calls = []
+
+        def run(native=(changed,), git=(), outcome=first):
+            def trial(opts, writer, *, io_site, full, oracle, diagnostics, baseline, compacting, driver_trace):
+                self.assertEqual(writer, 'merge-driver')
+                self.assertTrue(full and compacting)
+                calls.append((io_site, oracle, driver_trace))
+                diagnostics.extend(git if oracle else native)
+                return outcome if oracle else first
+            driver.ordinary(None, trial, site, peer, {}, 'native-trace', 'git-trace')
+
+        run()
+        self.assertEqual(calls, [(site, False, 'native-trace'), (peer, True, 'git-trace')])
+        for damage in ((), (changed, changed), (('lost clean merge preimage', peer, 'changed'),),
+                       (('lost clean merge preimage', site, 'missing'),)):
+            with self.assertRaisesRegex(AssertionError, 'missing driver evidence'):
+                run(native=damage)
+        with self.assertRaisesRegex(AssertionError, 'missing driver evidence'):
+            run(git=(changed,))
+        with self.assertRaisesRegex(AssertionError, 'missing driver evidence'):
+            run(outcome=(128, None))
+        for damaged in (replace(first, refs={}), replace(first, layers={}), replace(first, logs=b'')):
+            with self.assertRaisesRegex(AssertionError, 'different interrupted driver'):
+                run(outcome=damaged)
+
     def test_publication_sequence_and_surviving_generations(self):
         with TemporaryDirectory() as td:
             root = Path(td).resolve()/'repo'
@@ -399,6 +456,25 @@ class DriverRecovery(unittest.TestCase):
                     lock.unlink()
                     lock.write_bytes(b'held')
             self.assertEqual(lock.read_bytes(), b'held')
+
+    def test_ordinary_trial_borrows_but_never_recreates_or_removes_the_lock(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            lock = root/'.git/info/exclude.lock'
+            lock.parent.mkdir(parents=True)
+            with self.assertRaises(FileNotFoundError), driver.peer_lock(root, existing=True):
+                self.fail('created missing ordinary lock')
+            lock.write_bytes(b'held')
+            before = lock.stat()
+            with driver.peer_lock(root, existing=True):
+                self.assertTrue(os.path.samestat(before, lock.stat()))
+            self.assertTrue(os.path.samestat(before, lock.stat()))
+            with self.assertRaisesRegex(AssertionError, 'foreign lock'):
+                with driver.peer_lock(root, existing=True):
+                    lock.unlink()
+                    lock.write_bytes(b'held')
+            self.assertEqual(lock.read_bytes(), b'held')
+            self.assertFalse(os.path.samestat(before, lock.stat()))
 
     def test_shared_driver_output_and_lock_are_not_private(self):
         with TemporaryDirectory() as td:

@@ -2176,6 +2176,10 @@ def effects(opts, trial):
                         raise RuntimeError(('missing staged or cache-tree index publication', phases))
                 staged_mail = opts.fori != opts.upstream and mail_faults.staged(writer, candidate)
                 trials = list(replays(writer, candidate, git_self=opts.fori == opts.upstream))
+                driver_pairs = {}
+                if writer == 'merge-driver' and refs == 'reftable' and opts.fori != opts.upstream:
+                    import driver_recovery
+                    driver_pairs = driver_recovery.ordinary_plan(candidate, git_events, trials, late, baseline, reference)
                 events = [event for event, _, _ in trials]
                 if not any(op == 'close' for op, _, _ in events) and not descriptor_free(writer, events):
                     raise RuntimeError('no writable close to inject')
@@ -2250,6 +2254,14 @@ def effects(opts, trial):
                     site = (op, nth, path, error)
                     label = 'full disk' if full else errno.errorcode[error]
                     try:
+                        if full and site in driver_pairs:
+                            peer = driver_pairs[site]
+                            driver_recovery.ordinary(opts, trial, site, peer, baseline, candidate, git_events)
+                            print('persistent ENOSPC merge-driver', site, 'Git', peer,
+                                  'status 128/128 retry 2/2 preserved output', flush=True)
+                            classified += 1
+                            late_counts['classified'] += 1
+                            continue
                         diagnostics = []
                         retirement = writer == 'linked-remove' and retired_unlink(op, path)
                         reset_table = reset_table_site(opts, writer, path)

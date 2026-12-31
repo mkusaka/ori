@@ -487,7 +487,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
                  filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None, push_phase=None,
                  late=None, counterpart=False, gc_pack=None, staged_close=None, volume_refusals=None, git_pack=None,
-                 gc_stop=False):
+                 gc_stop=False, driver_trace=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -733,7 +733,19 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if filter_dir:
                     action = {None: 'rewrite', 'rewrite': 'unchanged', 'compact': 'append', 'guard': 'rewrite'}[filter_phase]
                     inputs = retry_tables.table_inputs(r.root, filter_source, action)
-                with inputs:
+                if driver_trace is not None:
+                    import errno
+                    import driver_recovery as driver
+                    if not (writer == driver.WRITER and full and compacting and io_site[3] == errno.ENOSPC
+                            and opts.kind.endswith('-reftable') and Path(opts.upstream) == driver.GIT != Path(opts.fori)):
+                        raise RuntimeError('invalid persistent driver trial')
+                    # run.binary returns strings; the recovery controls compare Path identities.
+                    r.exe = Path(r.exe)
+                    driver_index, driver_files = driver.clean_input(r, initial_stack)
+                    inputs = driver.observe(r, driver_files, trace, io_site, existing=True)
+                with inputs as observed_trace:
+                    if driver_trace is not None:
+                        trace = observed_trace
                     p, events = io_errors.run(trace, base, r.root, args, env, data, io_site, writer, full=full)
                 if message_cut:
                     late_retry.message_failure(r.root, prior, events, io_site, p)
@@ -966,6 +978,20 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         receipts=filter_dir/'first', trace=opts.trace_env)
                 if cleanup and phase == 'before':
                     late_retry.check_cleanup(io_site, p, baseline, writers.retry_state(r, opts.kind.split('-')[0]))
+                if driver_trace is not None and phase == 'before':
+                    # The fixture's foreign lock has been checked and removed above.
+                    del driver_files[lock.relative_to(r.root)]
+                    first = driver.finish(r, opts.kind.split('-')[0], cmd, data, initial_stack, baseline, tip,
+                                          driver_index, driver_files, opts.trace_env, p, events, io_site,
+                                          driver_trace, Path(opts.fori))
+                    writers.check_acknowledged(r, receipts, writer)
+                    writers.check_local(r, writer)
+                    r.git('status --porcelain=v2')
+                    r.git('branch continued keep-tip')
+                    if r.oid('continued') != tip:
+                        raise RuntimeError('failed driver continuation')
+                    writers.check_locks(r)
+                    return first
                 if compacting and not publication and phase == 'before':
                     merge_before = retry_tables.check_final(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
                                                             p, io_site, tip, original_index, full=full)

@@ -40,6 +40,31 @@ def schedule(native, git):
     return [(site + (errno.ENOSPC,), peer + (errno.ENOSPC,)) for site, peer in pairs]
 
 
+def ordinary_plan(native, git, trials, late, baseline, reference):
+    pairs = dict(schedule(native, git))
+    selected = [site for site, _, full in trials if full and site in late]
+    check(selected == [s[:3] for s in pairs] and all(late[s[:3]] == peer[:3] for s, peer in pairs.items()),
+          ('different ordinary driver schedule', selected, late))
+    check((baseline['references'], tables.members(baseline)) == (reference.refs, reference.layers),
+          'different uninterrupted driver transaction')
+    return pairs
+
+
+def ordinary(opts, trial, site, peer, baseline, native, git):
+    # Use the ordinary seed and both ordinary clean traces. The standalone
+    # recovery controls cannot supply a result for either of these injections.
+    results = []
+    for oracle, target, events in ((False, site, native), (True, peer, git)):
+        diagnostics = []
+        first = trial(opts, WRITER, io_site=target, full=True, oracle=oracle, diagnostics=diagnostics,
+                      baseline=baseline, compacting=True, driver_trace=events)
+        expected = [] if oracle else [('lost clean merge preimage', site, 'changed')]
+        check(isinstance(first, late_retry.State) and diagnostics == expected,
+              ('missing driver evidence', target, diagnostics))
+        results.append(first)
+    check(results[0] == results[1], 'different interrupted driver refs, ordered logs or layers')
+
+
 def check_writes(clean, events, site, git):
     # Git's three merge inputs have independently randomized basenames. Only
     # ignore the suffixes in those slots, not another file at the same hit.
@@ -93,20 +118,22 @@ def check_failure(p, root, site, git):
 
 
 @contextmanager
-def peer_lock(root):
+def peer_lock(root, existing=False):
     lock = root/'.git/info/exclude.lock'
-    with lock.open('xb') as held:
-        held.write(b'held')
-        held.flush()
+    with lock.open('rb' if existing else 'xb') as held:
+        if not existing:
+            held.write(b'held')
+            held.flush()
         yield
         current = lock.lstat()
         check(os.path.samestat(os.fstat(held.fileno()), current) and current.st_nlink == 1 and lock.read_bytes() == b'held',
               'driver foreign lock changed')
-    lock.unlink()
+    if not existing:
+        lock.unlink()
 
 
 @contextmanager
-def driver_inputs(root, inputs, *, retry=None):
+def driver_inputs(root, inputs, *, retry=None, existing=False):
     # A path comparison cannot detect a write to the old inode followed by
     # replacement. Keep the two original files open until the command exits.
     index = Path('.git/index')
@@ -119,7 +146,7 @@ def driver_inputs(root, inputs, *, retry=None):
                   and inputs[path] == (info.st_dev, info.st_ino, info.st_mode, 1, stream.read()),
                   ('wrong driver input generation', path))
         exact(io_errors.physical_tree(root), inputs, 'changed driver files before command')
-        with peer_lock(root):
+        with peer_lock(root, existing):
             yield
         for path, stream in held:
             stream.seek(0)
@@ -215,7 +242,7 @@ def publication(root, inputs, exe, trace, action, site=None):
         check_publications(receipts, root, exe, action, site)
 
 
-def interrupted(r, algo, initial, clean, tip, original, inputs, trace):
+def interrupted(r, algo, initial, clean, tip, original, inputs, trace, native=FORI):
     objects, tree = resolution(initial, algo)
     exact(clean['objects'], objects, 'wrong clean driver objects')
     source = driver_files(r.root, algo, inputs, initial, objects, stopped=True)
@@ -231,12 +258,12 @@ def interrupted(r, algo, initial, clean, tip, original, inputs, trace):
         required[OUTPUT] = initial[OUTPUT][0], b''
     check_output(r.root)
     first, before = late_retry.snapshot(r, algo)
-    if r.exe == FORI:
+    if r.exe == native:
         check(before[OUTPUT][1] == b'resolved\n', 'driver output not preserved')
     compacted = tables.members(required)
     exact(before, {k: v for k, v in required.items() if k not in compacted} | split, 'driver interruption')
     exact(io_errors.physical_tree(r.root), source, 'changed driver interruption during inspection')
-    for exe in (GIT, FORI):
+    for exe in (GIT, native):
         tables.maintenance_copy(r, algo, before, split, compacted, exe, source=source, trace=trace)
     return first, before, source
 
@@ -375,7 +402,7 @@ def new_objects(algo, original, current, start, objects):
     return added
 
 
-def recover(r, algo, command, data, original, before, first, compacted, source, trace):
+def recover(r, algo, command, data, original, before, first, compacted, source, trace, native=FORI):
     saved = saved_objects(r, source, before, algo)
 
     def retry(root, exe):
@@ -407,7 +434,7 @@ def recover(r, algo, command, data, original, before, first, compacted, source, 
         return end, after
 
     outcomes = []
-    for exe in (GIT, FORI):
+    for exe in (GIT, native):
         with TemporaryDirectory() as td:
             root = shutil.copytree(r.root, Path(td).resolve()/'repo', symlinks=True)
             outcomes.append(retry(root, exe))
@@ -415,6 +442,30 @@ def recover(r, algo, command, data, original, before, first, compacted, source, 
     exact(writers.retry_state(r, algo), before, 'original before retry')
     actual = retry(r.root, r.exe)
     check(outcomes[0] == outcomes[1] == actual, 'different same-input driver retries')
+
+
+def clean_input(r, initial):
+    check(initial[OUTPUT][1] == blob(r, 'HEAD:two') == blob(r, ':two') == b'main\n'
+          and not r.git('diff-index --name-only HEAD') and not r.git('ls-files --others --exclude-standard'),
+          'dirty driver seed')
+    return index(r, r.root), io_errors.physical_tree(r.root)
+
+
+@contextmanager
+def observe(r, inputs, trace, site, *, existing=False):
+    action = 'append' if site else 'rewrite'
+    with publication(r.root, inputs, r.exe, trace, action, site) as observed, \
+            driver_inputs(r.root, inputs, existing=existing):
+        yield observed
+
+
+def finish(r, algo, command, data, initial, clean, tip, original, inputs, trace, p, events, site, prefix, native):
+    check(r.exe in (GIT, native) and GIT != native, 'unexpected driver clients')
+    check_writes(prefix, events, site, r.exe == GIT)
+    check_failure(p, r.root, site, r.exe == GIT)
+    first, before, source = interrupted(r, algo, initial, clean, tip, original, inputs, trace, native)
+    recover(r, algo, command, data, original, before, first, tables.members(clean), source, trace, native)
+    return first
 
 
 def run(base, algo):
@@ -437,14 +488,9 @@ def run(base, algo):
             if sys.platform == 'darwin' and exe != GIT:
                 r.env['OV_PARENT_ONLY'] = '1'
             tip = r.oid()
-            original = index(r, r.root)
             initial = writers.retry_state(r, algo)
-            check(initial[OUTPUT][1] == blob(r, 'HEAD:two') == blob(r, ':two') == b'main\n'
-                  and not r.git('diff-index --name-only HEAD') and not r.git('ls-files --others --exclude-standard'),
-                  'dirty driver seed')
-            inputs = io_errors.physical_tree(r.root)
-            action = 'append' if site else 'rewrite'
-            with publication(r.root, inputs, exe, trace, action, site) as observed, driver_inputs(r.root, inputs):
+            original, inputs = clean_input(r, initial)
+            with observe(r, inputs, trace, site) as observed:
                 p, events = io_errors.run(observed, r.base, r.root, argv(exe, command), r.env, data, site, WRITER,
                                          full=bool(site))
             if not site:
@@ -455,11 +501,8 @@ def run(base, algo):
                 exact(baseline['objects'], objects, 'wrong clean driver objects')
                 check(r.oid('AUTO_MERGE') == tree, 'wrong clean driver tree')
                 return events, baseline
-            check_writes(git if exe == GIT else native, events, site, exe == GIT)
-            check_failure(p, r.root, site, exe == GIT)
-            first, before, source = interrupted(r, algo, initial, clean, tip, original, inputs, trace)
-            recover(r, algo, command, data, original, before, first, tables.members(clean), source, trace)
-            return first
+            return finish(r, algo, command, data, initial, clean, tip, original, inputs, trace, p, events, site,
+                          git if exe == GIT else native, FORI)
 
     git, clean = trial(GIT)
     if FORI == GIT:
