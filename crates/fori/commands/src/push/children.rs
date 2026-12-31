@@ -271,15 +271,14 @@ impl<H: HashKind> Task<H> {
         Ok(child)
     }
 
-    fn is_tracked(&self, parent: &Context<'_>) -> Result<bool> {
-        let child = self.reopen(parent)?;
+    fn is_tracked(&self, child: Child<'_>) -> Result<bool> {
         let cwd = child.repo.layout.worktree.clone().ok_or_else(|| Error::invalid("no submodule worktree"))?;
         let mut sink = std::io::sink();
         tracked(&child.context(cwd, &mut sink), &self.preview.required)
     }
 
     fn check(&self, parent: &Context<'_>) -> Result<()> {
-        if !self.is_tracked(parent)? {
+        if !self.is_tracked(self.reopen(parent)?)? {
             return Err(Error::invalid(format!(
                 "The following submodule paths contain changes that can not be found on any remote:\n  {}",
                 String::from_utf8_lossy(&self.path)
@@ -305,7 +304,7 @@ impl<H: HashKind> Task<H> {
 
 pub(super) enum Plan<H: HashKind> {
     Ready(Prepared<H>),
-    Refused(Error),
+    Refused { path: Vec<u8>, error: Error },
 }
 
 pub(super) struct Prepared<H: HashKind> {
@@ -341,7 +340,7 @@ impl<H: HashKind> Plan<H> {
         let mut checks = Vec::new();
         let mut modules = WorktreeNames::default();
         let mut refusal = None;
-        for (path, mut required) in gitlinks(ctx, objects, ids, name)? {
+        'paths: for (path, mut required) in gitlinks(ctx, objects, ids, name)? {
             let mut sink = std::io::sink();
             let Some(child) = modules.merge_child(ctx, &path, &mut sink)? else { continue };
             modules.check_refresh(&ctx.repo, &child.repo, &path)?;
@@ -369,7 +368,8 @@ impl<H: HashKind> Plan<H> {
                 continue;
             }
             if let Some(name) = name.filter(|name| !names.contains(*name)) {
-                refusal = Some(Error::invalid(format!("remote '{}' not configured", String::from_utf8_lossy(name))));
+                let error = Error::invalid(format!("remote '{}' not configured", String::from_utf8_lossy(name)));
+                refusal = Some((path, error));
                 break;
             }
             let refs = revision::refs::<H>(&child.repo.layout)?;
@@ -384,34 +384,29 @@ impl<H: HashKind> Plan<H> {
                 let name = src.strip_prefix(b"^").unwrap_or(src);
                 if matches!(name, b"HEAD" | b"@") {
                     if head.name == b"HEAD" || revision::head::<H>(&ctx.repo.layout)?.name != head.name {
-                        refusal = Some(Error::invalid("HEAD does not match the named branch in the superproject"));
-                        break;
+                        let error = Error::invalid("HEAD does not match the named branch in the superproject");
+                        refusal = Some((path, error));
+                        break 'paths;
                     }
                 } else if !src.starts_with(b"^")
                     && (name.is_empty()
                         || Id::<H>::from_hex(name).is_some()
                         || !super::send::child_source(&*refs, name)?)
                 {
-                    refusal = Some(Error::invalid(format!(
-                        "src refspec '{}' must name a ref",
-                        String::from_utf8_lossy(name)
-                    )));
-                    break;
+                    refusal = Some((path, super::send::child_source_error(name)));
+                    break 'paths;
                 }
-            }
-            if refusal.is_some() {
-                break;
             }
             tasks.push(Task { path, repo: child.repo, head: Some(head), preview, urls: Vec::new() });
         }
         modules.finish()?;
-        if let Some(error) = refusal {
+        if let Some((path, error)) = refusal {
             // Git runs the parent hook before push-check. Retain only the failure:
             // a hook cannot authorize a child that never passed preflight.
             if opts.preview || opts.multiple || opts.depth != 0 {
                 return Err(error);
             }
-            return Ok(Self::Refused(error));
+            return Ok(Self::Refused { path, error });
         }
         let request = Request {
             name: name.map(<[u8]>::to_vec),
@@ -483,13 +478,30 @@ impl Request {
 }
 
 impl<H: HashKind> Prepared<H> {
+    // A parent hook may supply an excluded name. Recheck again at dispatch
+    // because a later callback can remove it before the child sends.
+    pub(super) fn missing_exclusion(&self, ctx: &Context<'_>) -> Result<Option<(&[u8], Error)>> {
+        let specs = &self.request.specs;
+        if super::send::child_exclusions(specs).next().is_some() {
+            for task in &self.tasks {
+                let child = task.open(ctx)?;
+                if let Some(name) = super::send::missing_child_exclusion::<H>(&child.repo.layout, specs)?
+                    && !task.is_tracked(child)?
+                {
+                    return Ok(Some((&task.path, super::send::child_source_error(name))));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     // Check mode reports every uncovered path, in gitlink order, before send-pack.
     pub(super) fn unpushed(&self, ctx: &Context<'_>) -> Result<bool> {
         use std::io::Write;
 
         let mut missing = Vec::new();
         for task in &self.checks {
-            if !task.is_tracked(ctx)? {
+            if !task.is_tracked(task.reopen(ctx)?)? {
                 missing.push(&task.path);
             }
         }

@@ -1233,18 +1233,26 @@ fn push_url<H: HashKind>(
     };
     // Git dies before sending a flush. Keep the fatal result even when the
     // receiver reports the EOF as a nonzero exit, but surface real wait errors.
-    let fatal = |session: Download<H>, error: Error| {
+    let abort = |session: Download<H>, error: Error, submodule: Option<&[u8]>| {
         if direct()?
             && let Download::Wire(wire) = session
         {
-            eprintln!("fatal: {error}");
+            let mut message = format!("fatal: {error}\n").into_bytes();
+            if let Some(path) = submodule {
+                message.extend_from_slice(b"fatal: process for submodule '");
+                message.extend(path.iter().map(|&b| if b.is_ascii_control() { b'?' } else { b }));
+                message.extend_from_slice(b"' failed\n");
+            }
+            let diagnostic = io::stderr().lock().write_all(&message);
             receiver_code(wire.abort_push())?;
+            diagnostic.map_err(|e| Error::io("write", "stderr", e))?;
             Ok(ExitStatus::Fatal)
         } else {
             session.finish().map_err(transfer::transport_error)?;
             Err(error)
         }
     };
+    let fatal = |session, error| abort(session, error, None);
     if order.len() != plan.rows.len() || !plan.errors.is_empty() {
         for message in &plan.errors {
             eprintln!("error: {message}");
@@ -1457,6 +1465,15 @@ fn push_url<H: HashKind>(
         session.finish().map_err(transfer::transport_error)?;
         return Ok(ExitStatus::Success);
     }
+    // A direct receiver can exit nonzero after reading just the flush. Keep
+    // that verdict separate from write and wait errors, as for a full report.
+    let finish = |session: Download<H>| -> Result<bool> {
+        if matches!(&session, Download::Wire(_)) && direct()? {
+            return Ok(receiver_code(session.finish())? != 0);
+        }
+        session.finish().map_err(transfer::transport_error)?;
+        Ok(false)
+    };
     if !opts.no_verify {
         let mut input = Vec::new();
         // Git transport.c:pre_push_hook_feed_stdin also reports some local rejections.
@@ -1482,7 +1499,7 @@ fn push_url<H: HashKind>(
             }
         }
         if ctx.hook(Hook::PrePush(OsStr::from_bytes(remote.name), OsStr::from_bytes(url), &input))? == Outcome::Veto {
-            session.finish().map_err(transfer::transport_error)?;
+            finish(session)?;
             failed_push(&opts, &transfer::anonymize(url));
             return Ok(ExitStatus::Failure);
         }
@@ -1490,11 +1507,17 @@ fn push_url<H: HashKind>(
     // A failed child push-check cannot be repaired by the hook. Stop before
     // checking send-pack capabilities or fetching missing parent objects.
     let mut child_plan = match child_plan {
-        Some(children::Plan::Refused(error)) => {
-            session.finish().map_err(transfer::transport_error)?;
-            return Err(error);
+        Some(children::Plan::Refused { path, error }) => return abort(session, error, Some(&path)),
+        Some(children::Plan::Ready(plan)) => {
+            if direct()? {
+                match plan.missing_exclusion(ctx) {
+                    Ok(Some((path, error))) => return abort(session, error, Some(path)),
+                    Ok(None) => (),
+                    Err(error) => session = checked(session, Err(error))?,
+                }
+            }
+            Some(plan)
         }
-        Some(children::Plan::Ready(plan)) => Some(plan),
         None => None,
     };
     // Git checks after the veto, before capability diagnostics or any lazy fetch.
@@ -1756,7 +1779,7 @@ fn push_url<H: HashKind>(
     } else if opts.plumbing {
         receiver = Ok(receiver_code(session.finish())?);
     } else {
-        session.finish().map_err(transfer::transport_error)?;
+        exit_failed = finish(session)? && !child_only;
     }
     let branches = setup.then(|| upstream::branches(&rows, head, &plan));
     // Helpers need the submitted command, not its tracking destinations. Stage
@@ -1821,6 +1844,9 @@ fn push_url<H: HashKind>(
             eprintln!("Everything up-to-date");
         }
         return Ok(if code == 0 { ExitStatus::Success } else { ExitStatus::Code(code) });
+    }
+    if result == ExitStatus::Failure {
+        failed_push(&opts, &transfer::anonymize(url));
     }
     let rejected = rows
         .iter()
@@ -2163,13 +2189,10 @@ fn report<H: HashKind>(
     if opts.porcelain {
         out.extend_from_slice(&data);
     } else {
-        if !header && !opts.quiet && !opts.plumbing {
+        if !header && !failure && !opts.quiet && !opts.plumbing {
             data.extend_from_slice(b"Everything up-to-date\n");
         }
         io::stderr().lock().write_all(&data).map_err(crate::output_error)?;
-    }
-    if failure && !opts.plumbing {
-        failed_push(opts, url);
     }
     Ok(if failure { ExitStatus::Failure } else { ExitStatus::Success })
 }

@@ -225,19 +225,36 @@ pub(crate) fn child_source<H: HashKind>(refs: &dyn RefStore<H>, name: &[u8]) -> 
     Ok(matches!(local_match(refs, name)?, Match::One(..)))
 }
 
-pub(crate) fn check_child_exclusions<H: HashKind>(layout: &fori_repo::Layout, specs: &[Vec<u8>]) -> Result<()> {
-    let mut names = specs
+pub(crate) fn child_source_error(name: &[u8]) -> Error {
+    Error::invalid(format!("src refspec '{}' must name a ref", super::refspec::diagnostic_name(name)))
+}
+
+pub(crate) fn child_exclusions(specs: &[Vec<u8>]) -> impl Iterator<Item = &[u8]> {
+    specs
         .iter()
         .filter_map(|spec| spec.strip_prefix(b"^"))
         .filter(|name| !name.contains(&b'*') && !matches!(*name, b"HEAD" | b"@"))
-        .peekable();
+}
+
+pub(crate) fn missing_child_exclusion<'a, H: HashKind>(
+    layout: &fori_repo::Layout,
+    specs: &'a [Vec<u8>],
+) -> Result<Option<&'a [u8]>> {
+    let mut names = child_exclusions(specs).peekable();
     if names.peek().is_some() {
         let refs = revision::refs::<H>(layout)?;
         for name in names {
             if !child_source(&*refs, name)? {
-                return Err(Error::invalid(format!("src refspec '{}' must name a ref", String::from_utf8_lossy(name))));
+                return Ok(Some(name));
             }
         }
+    }
+    Ok(None)
+}
+
+pub(crate) fn check_child_exclusions<H: HashKind>(layout: &fori_repo::Layout, specs: &[Vec<u8>]) -> Result<()> {
+    if let Some(name) = missing_child_exclusion::<H>(layout, specs)? {
+        return Err(child_source_error(name));
     }
     Ok(())
 }

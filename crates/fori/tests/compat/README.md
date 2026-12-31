@@ -323,6 +323,10 @@ Use `--filter '^push\.check-(wire|last)-'` to exercise recursive check failures.
 
 Use `run.py --filter '^(push|send-pack)\.refused-'` with both Git and the candidate. The receiver records its input before running the normal protocol. Missing required capabilities must leave the input empty, not `0000`, even during a dry run or when a wrapper masks the receiver exit. A local hook veto still sends `0000`. A failed child closes the parent connection, while a parent veto skips the child. A fatal URL stops its remaining URLs, not independent members of a remote group.
 
+Use `--filter '^(push|send-pack)\.flush-'` to check a receiver that exits 17 after just `0000`. Compare local and SSH status, output and tracking, including `-u`, dry runs, vetoes and the unused parent in child-only mode. Plumbing preserves the receiver code.
+
+Use `--filter '^push\.child-wire-'` to check a failed recursive selection before any child command is sent. The parent receiver must see EOF, including when a wrapper exits 42 or masks the failure. A veto still sends `0000`. Check the failing sibling’s path, both hook feeds and the unchanged peer tips. Creating a missing excluded name during the parent hook can allow the checked update; removing one must stop it.
+
 Use `--filter '^(push|send-pack)\.atomic-'` with `receive.advertiseAtomic=false` fixtures to distinguish empty selections from current or rejected refs. Check that an incapable URL stops later publications without undoing earlier receipts. The `push.atomic-last-*` scenarios also check the last URL’s pre-push feed, veto and earlier tracking updates. In child-only mode, the parent must receive no commands and the child must receive the requested push option, not an atomic request inherited from the parent.
 
 In recursive failures, the child receiver’s EOF diagnostic can arrive before or after the parent reports the failed submodule. Inspect the two raw stderr files from `--keep` alongside the recorded input, hook feeds, exit status and tips.

@@ -11786,6 +11786,80 @@ def recursive_hook_order(r, case, veto=False):
         r.setup('-C', dest, 'fsck', '--strict')
 
 
+def child_check_exchange(r, case, *, veto=False, status=None, flags=()):
+    for args, data in recursive_hook_order(r, case, veto):
+        r.setup('config', 'remote.origin.receivepack', './receiver')
+        record_push_input(r, status)
+        yield step('push', *flags, *args[1:], data=data)
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/'received').read_bytes() == (b'0000' if veto else b'')
+
+
+def child_exclusion_hook(r, create):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    if not create:
+        r.setup('-C', 'sub', 'branch', 'skip')
+    edit = b'branch skip' if create else b'update-ref -d refs/heads/skip'
+    hook = b'''#!/bin/sh
+cat >feed
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+git -C sub '''+edit+b'\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >feed\n').chmod(0o755)
+    if not create:
+        r.setup('config', 'remote.origin.receivepack', './receiver')
+        record_push_input(r)
+    yield step('push', '--recurse-submodules=on-demand', 'origin', 'main', '^refs/heads/skip')
+    assert (r.root/'feed').read_bytes().split()[1] == r.setup('rev-parse', 'main').strip()
+    assert bool(r.setup('-C', 'sub', 'for-each-ref', 'refs/heads/skip')) == create
+    assert (r.root/'sub/feed').exists() == create
+    if not create:
+        assert (r.root/'calls').read_bytes() == b'call\n'
+        assert (r.root/'received').read_bytes() == b''
+    for repo, peer in (('.', '../parent.git'), ('sub', '../child.git')):
+        expected = r.setup('-C', repo, 'rev-parse', 'main' if create else 'main^')
+        assert r.setup('-C', peer, 'rev-parse', 'main') == expected
+        assert r.setup('-C', repo, 'rev-parse', 'origin/main') == expected
+        assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/skip')
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
+def sibling_check_exchange(r, case):
+    next(push_child_sibling(r))
+    # Both children need checking. Only the second lacks the requested name.
+    r.setup('-C', 'sub', 'update-ref', 'refs/remotes/origin/main', 'main^')
+    r.setup('-C', 'sub', 'branch', 'topic')
+    r.setup('branch', 'topic')
+    if case == 'remote':
+        r.setup('-C', 'two', 'remote', 'rename', 'origin', 'other')
+    peers = ('../parent.git', '../child.git', '../two.git')
+    before = [r.setup('-C', peer, 'for-each-ref') for peer in peers]
+    for peer in peers:
+        r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\nexit 1\n').chmod(0o755)
+    for repo in ('sub', 'two'):
+        r.write(repo+'/.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\nexit 1\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >feed\n').chmod(0o755)
+    r.setup('config', 'remote.origin.receivepack', './receiver')
+    record_push_input(r)
+    specs = ['main']
+    if case == 'source':
+        specs.append('topic:refs/heads/new')
+    if case == 'negative':
+        specs.append('^refs/heads/topic')
+    yield step('push', '--recurse-submodules=on-demand', 'origin', *specs)
+    assert (r.root/'feed').read_bytes().split()[1] == r.setup('rev-parse', 'main').strip()
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/'received').read_bytes() == b''
+    for repo in ('sub', 'two'):
+        assert not (r.root/repo/'seen').exists()
+        r.setup('-C', repo, 'fsck', '--strict')
+    for peer, refs in zip(peers, before):
+        assert not (r.root/peer/'input').exists()
+        assert r.setup('-C', peer, 'for-each-ref') == refs
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
 def recursive_invalid_source(r, case, mirror=False):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -13498,6 +13572,43 @@ def record_push_input(r, status=None):
     if status is not None:
         script += f'exit {status}\n'.encode()
     r.write('receiver', script).chmod(0o755)
+
+
+def flush_receiver_exit(r, case):
+    upstream_peer(r)
+    r.setup('send-pack', '../peer', 'main')
+    before = r.setup('-C', '../peer', 'for-each-ref')
+    record_push_input(r, 17)
+    if case.startswith('ssh'):
+        ssh_script(r)
+        r.setup('remote', 'set-url', 'origin', 'fixture:../peer')
+    if case.startswith('dry'):
+        r.setup('commit', '--allow-empty', '-qm', 'next')
+    hook = b'#!/bin/sh\ncat >feed\n'
+    if case == 'veto':
+        hook += b'exit 1\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    flags = {'quiet': ['-q'], 'verbose': ['-v'], 'setup': ['-u'], 'status': ['--porcelain'],
+             'ssh': ['-q'], 'ssh-status': ['--porcelain'], 'only': ['--recurse-submodules=only'],
+             'dry': ['-n'], 'dry-status': ['-n', '--porcelain']}
+    spec = 'refs/heads/absent/*:refs/heads/absent/*' if case == 'unmatched' else 'main'
+    if case == 'plumbing':
+        yield step('send-pack', '--exec=./receiver', '../peer', spec)
+        assert not (r.root/'feed').exists()
+    else:
+        yield step('push', '--exec=./receiver', *flags.get(case, []), 'origin', spec)
+        assert bool((r.root/'feed').read_bytes()) == case.startswith('dry')
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/'received').read_bytes() == b'0000'
+    assert r.setup('-C', '../peer', 'for-each-ref') == before
+    tracked = r.setup('for-each-ref', '--format=%(objectname)', 'refs/remotes/origin/main')
+    if case.startswith('dry') or case in ('only', 'unmatched', 'veto', 'plumbing'):
+        assert not tracked
+    else:
+        assert tracked == r.setup('rev-parse', 'main')
+    if case == 'setup':
+        assert r.setup('rev-parse', '--symbolic-full-name', '@{u}') == b'refs/remotes/origin/main\n'
+    r.setup('-C', '../peer', 'fsck', '--strict')
 
 
 def refused_push_exchange(r, command, feature, case):
@@ -16578,6 +16689,19 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.destination-send-alias': lambda r: push_destination_alias(r, True),
          'push.receiver-group-invalid': push_receiver_group_invalid,
          'push.receiver-late-exit': push_receiver_late_exit,
+         'push.flush-same': lambda r: flush_receiver_exit(r, 'same'),
+         'push.flush-quiet': lambda r: flush_receiver_exit(r, 'quiet'),
+         'push.flush-verbose': lambda r: flush_receiver_exit(r, 'verbose'),
+         'push.flush-setup': lambda r: flush_receiver_exit(r, 'setup'),
+         'push.flush-status': lambda r: flush_receiver_exit(r, 'status'),
+         'push.flush-ssh': lambda r: flush_receiver_exit(r, 'ssh'),
+         'push.flush-ssh-status': lambda r: flush_receiver_exit(r, 'ssh-status'),
+         'push.flush-dry': lambda r: flush_receiver_exit(r, 'dry'),
+         'push.flush-dry-status': lambda r: flush_receiver_exit(r, 'dry-status'),
+         'push.flush-only': lambda r: flush_receiver_exit(r, 'only'),
+         'push.flush-unmatched': lambda r: flush_receiver_exit(r, 'unmatched'),
+         'push.flush-veto': lambda r: flush_receiver_exit(r, 'veto'),
+         'send-pack.flush-exit': lambda r: flush_receiver_exit(r, 'plumbing'),
          'push.receiver-group': push_receiver_group,
          'push.receiver-group-failure': push_receiver_group_failure,
          'push.receiver-group-override': push_receiver_group_override,
@@ -17149,6 +17273,38 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.selection-mixed-tags': lambda r: recursive_selection(r, 'mixed-tags'),
          'push.selection-conflict': lambda r: recursive_selection(r, 'conflict'),
          'push.selection-tags-conflict': lambda r: recursive_selection(r, 'tags-conflict'),
+         'push.child-wire-missing': lambda r: child_check_exchange(r, 'missing'),
+         'push.child-wire-delete': lambda r: child_check_exchange(r, 'delete'),
+         'push.child-wire-revision': lambda r: child_check_exchange(r, 'revision'),
+         'push.child-wire-object': lambda r: child_check_exchange(r, 'object'),
+         'push.child-wire-path': lambda r: child_check_exchange(r, 'path'),
+         'push.child-wire-head': lambda r: child_check_exchange(r, 'head'),
+         'push.child-wire-alias': lambda r: child_check_exchange(r, 'alias'),
+         'push.child-wire-detached': lambda r: child_check_exchange(r, 'detached'),
+         'push.child-wire-ambiguous': lambda r: child_check_exchange(r, 'ambiguous'),
+         'push.child-wire-upstream': lambda r: child_check_exchange(r, 'upstream'),
+         'push.child-wire-remote': lambda r: child_check_exchange(r, 'remote'),
+         'push.child-wire-tag': lambda r: child_check_exchange(r, 'tag'),
+         'push.child-wire-negative': lambda r: child_check_exchange(r, 'negative'),
+         'push.child-wire-forced': lambda r: child_check_exchange(r, 'forced'),
+         'push.child-wire-dry': lambda r: child_check_exchange(r, 'dry'),
+         'push.child-wire-only': lambda r: child_check_exchange(r, 'only'),
+         'push.child-wire-configured': lambda r: child_check_exchange(r, 'configured'),
+         'push.child-wire-atomic': lambda r: child_check_exchange(r, 'atomic'),
+         'push.child-wire-option': lambda r: child_check_exchange(r, 'option'),
+         'push.child-wire-parallel': lambda r: child_check_exchange(r, 'parallel'),
+         'push.child-wire-skip': lambda r: child_check_exchange(r, 'no-verify'),
+         'push.child-wire-exit': lambda r: child_check_exchange(r, 'missing', status=42),
+         'push.child-wire-masked': lambda r: child_check_exchange(r, 'head', status=0),
+         'push.child-wire-veto': lambda r: child_check_exchange(r, 'missing', veto=True),
+         'push.child-wire-veto-negative': lambda r: child_check_exchange(r, 'negative', veto=True),
+         'push.child-wire-negative-signed': lambda r: child_check_exchange(r, 'negative', flags=('--signed',)),
+         'push.child-wire-negative-dry': lambda r: child_check_exchange(r, 'negative', flags=('--dry-run',)),
+         'push.child-wire-hook-create': lambda r: child_exclusion_hook(r, True),
+         'push.child-wire-hook-remove': lambda r: child_exclusion_hook(r, False),
+         'push.child-wire-sibling-source': lambda r: sibling_check_exchange(r, 'source'),
+         'push.child-wire-sibling-remote': lambda r: sibling_check_exchange(r, 'remote'),
+         'push.child-wire-sibling-negative': lambda r: sibling_check_exchange(r, 'negative'),
          'push.hook-order-missing': lambda r: recursive_hook_order(r, 'missing'),
          'push.hook-order-delete': lambda r: recursive_hook_order(r, 'delete'),
          'push.hook-order-revision': lambda r: recursive_hook_order(r, 'revision'),
