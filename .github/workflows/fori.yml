@@ -429,6 +429,7 @@ jobs:
             push-capabilities.txt
             push-groups.txt
             push-leases.txt
+            push-includes.txt
             helper-archive.txt
             damaged.txt
             damaged.jsonl
@@ -617,6 +618,19 @@ jobs:
                 --kind "$kind" 2>&1 | tee -a push-leases.txt || result=1
               python3 -Bu crates/fori/tests/compat/push_leases.py --upstream "$FORI_GIT" --fori "$FORI" \
                 --kind "$kind" --sources 2>&1 | tee -a push-leases.txt || result=1
+            done
+            exit "$result"
+          fi
+      - name: Check revoked push integration evidence and recursive publication
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            result=0
+            for kind in sha1-files sha256-reftable; do
+              python3 -Bu crates/fori/tests/compat/push_includes.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" 2>&1 | tee -a push-includes.txt || result=1
             done
             exit "$result"
           fi

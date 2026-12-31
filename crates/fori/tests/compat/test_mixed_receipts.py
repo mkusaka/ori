@@ -41,7 +41,7 @@ class InterruptLog(unittest.TestCase):
                      'import-format', 'helper-export', 'helper-archive', 'push-signing'):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
-        for name in ('push-capabilities.txt', 'push-groups.txt', 'push-leases.txt'):
+        for name in ('push-capabilities.txt', 'push-groups.txt', 'push-leases.txt', 'push-includes.txt'):
             self.assertIn(f'tee -a {name}', before)
             self.assertEqual(inventory.count(name), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
@@ -98,6 +98,9 @@ python3() { printf '%s\\n' "$@"; echo 'signing failed' >&2; return 128; }
     def test_later_lease_controls_keep_both_modes_after_a_failed_producer_or_tee(self):
         self.check_push_step('Check later push leases', 'push_leases',
                              [('push-leases.txt', ''), ('push-leases.txt', '--sources')])
+
+    def test_revoked_integration_runs_both_formats_after_a_failed_producer_or_tee(self):
+        self.check_push_step('Check revoked push integration', 'push_includes', [('push-includes.txt', '')])
 
     def check_push_step(self, title, producer, modes):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()

@@ -365,6 +365,47 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'require a comparison job'):
             checks.audit(self.directory, HEAD, ARM, require_child_push=True)
 
+    def test_includes_exits_require_initial_rejections_and_eventual_success_in_both_archives(self):
+        names = [name for name in run.cases if name.startswith('push.includes-')]
+        discovery = any(name.startswith('push.includes-discovery-') for name in names)
+        self.assertEqual(len(names), 66 if discovery else 50)
+        rejected = set('discovery-missing discovery-stale refresh-veto partial atomic blob diag-tree diag-tag-blob diag-tag-tree diag-no-log '
+                       'diag-stale diag-missing diag-multi diag-group diag-urls diag-dry diag-quiet diag-veto '
+                       'diag-local-cutoff diag-local-expired'.split())
+        rows = []
+        for i, name in enumerate(names, 1):
+            case = name.removeprefix('push.includes-')
+            attempts = {'missing': 3, 'delete': 1, 'policy': 1, 'window': 1}.get(case, 0)
+            code = int(case in rejected)
+            pairs = [[1, 1]] * attempts + [[code, code]]
+            rows.append(self.row | dict(scenario=name, steps=len(pairs), includes_exits=pairs,
+                                        timing=dict(workers=1, start_ns=i, elapsed_ns=1)))
+        self.assertEqual(sum(row['steps'] for row in rows), 72 if discovery else 56)
+        with self.assertRaisesRegex(ValueError, 'unexpected force-if-includes'):
+            checks.includes_exits(rows + [self.row | dict(scenario='push.includes-unknown')])
+        for i, row in enumerate(rows):
+            pairs = row['includes_exits']
+            for j, (code, _) in enumerate(pairs):
+                for change in ([], [[1-code, 1-code]], [[code, 1-code]], [[1-code, code]], [[code, bool(code)]]):
+                    changed = row | dict(includes_exits=pairs[:j] + change + pairs[j+1:])
+                    with self.subTest(name=row['scenario'], step=j), self.assertRaisesRegex(ValueError, row['scenario']):
+                        checks.includes_exits(rows[:i] + [changed] + rows[i+1:])
+            with self.assertRaisesRegex(ValueError, row['scenario']):
+                checks.includes_exits(rows[:i] + rows[i+1:])
+        with patch.dict(checks.results.cases, {name: None for name in names}):
+            self.save_pair(rows, rows)
+            self.audit(require_includes=True, against_self=True)
+            self.assertEqual(self.output.getvalue().count('Force-if-includes:'), 2)
+            old = deepcopy(rows)
+            del old[0]['includes_exits']
+            for native, control in ((old, rows), (rows, old)):
+                self.save_pair(native, control)
+                self.audit(against_self=True)
+                with self.assertRaisesRegex(ValueError, 'expected paired exits'):
+                    self.audit(require_includes=True, against_self=True)
+        with self.assertRaisesRegex(ValueError, 'require a comparison job'):
+            checks.audit(self.directory, HEAD, ARM, require_includes=True)
+
     def test_later_lease_exits_are_checked_in_each_assigned_comparison(self):
         names = [name for name in run.cases if name.startswith(('push.lease-series-', 'push.lease-source-'))]
         self.assertEqual(len(names), 32)
@@ -466,7 +507,8 @@ class SavedCheck(unittest.TestCase):
     def test_push_exits_recorded_even_when_statuses_differ(self):
         for name in ('push.child-sign-only', 'push.child-cap-sign-veto', 'push.child-track-move',
                      'push.flush-ssh', 'send-pack.flush-exit', 'push.group-includes-mixed', 'push.group-sign-only',
-                     'push.group-unrelated', 'push.lease-source-tag', 'push.lease-series-revoke', 'push.lease-other'):
+                     'push.group-unrelated', 'push.lease-source-tag', 'push.lease-series-revoke', 'push.lease-other',
+                     'push.includes-missing'):
             repos = [Mock(git='git'), Mock(git='git')]
             for repo, status in zip(repos, (1, 128)):
                 repo.call.return_value = (status, b'', b'')
@@ -475,6 +517,7 @@ class SavedCheck(unittest.TestCase):
             with patch.object(run, 'paired_states', return_value=({}, {})):
                 result, _ = run.run_steps(self.directory.parent, repos, 'fori', lambda r: [(('push',), b'')], row)
             self.assertEqual(result, 'different')
+            self.assertEqual(row.get('includes_exits'), [[1, 128]] if name == 'push.includes-missing' else None)
             child = name in ('push.child-sign-only', 'push.child-cap-sign-veto')
             self.assertEqual(row.get('child_push_exits'), [1, 128] if child else None)
             self.assertEqual(row.get('flush_exits'), [1, 128] if '.flush-' in name else None)
@@ -687,9 +730,12 @@ class SavedCheck(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checks.audit(self.directory, HEAD, ARM)
             review.assert_called_once()
-            self.assertEqual(review.call_args.kwargs, {'require_folded': False})
-            checks.audit(self.directory, HEAD, 'macos-26', require_folded=True)
-            self.assertEqual(review.call_args.kwargs, {'require_folded': True})
+            self.assertEqual(review.call_args.kwargs, {'require_folded': False, 'require_publication': None})
+            for level in ('recovery', 'locks'):
+                checks.audit(self.directory, HEAD, 'macos-26', require_folded=True, require_publication=level)
+                self.assertEqual(review.call_args.kwargs, {'require_folded': True, 'require_publication': level})
+            with self.assertRaisesRegex(ValueError, 'requires an overlap job'):
+                checks.audit(self.directory, HEAD, 'macos-26', 'sha1-files', require_publication='locks')
             with self.assertRaisesRegex(ValueError, 'requires an overlap job'):
                 checks.audit(self.directory, HEAD, 'macos-26', 'sha1-files', require_folded=True)
         with self.assertRaisesRegex(AssertionError, 'overlap.txt'):

@@ -64,9 +64,12 @@ def stopped_branches(lines, *, require_folded=False):
     return 'linked draft controls for both hashes, stopped branches in four formats; ' + '; '.join(aliases)
 
 
-def trace_controls(lines):
+def trace_controls(lines, *, require_publication=None):
     # Other suites share this log. Keep their diagnostics out of these receipts.
-    prefixes = ('PASS git ', 'PASS fori ', 'PASS git/fori ', 'PASS fori/git ',
+    publication = ('PASS recovery drafts', 'PASS packed draft', 'PASS direct lock commits')
+    prefixes = publication + ('PASS git ', 'PASS fori ', 'PASS git/fori ', 'PASS fori/git ',
+                'PASS install collisions', 'PASS config drafts', 'PASS migration drafts',
+                'PASS migration switch', 'PASS commit drafts',
                 'PASS rejected damaged rebase receipts', 'PASS rejected damaged object directory receipts',
                 'PASS Git removal baseline', 'injected unlink ', 'injected rmdir ', 'injected rename ',
                 'PASS draft creation', 'Index preimages:', 'PASS hook indexes', 'PASS graft retirement',
@@ -96,9 +99,23 @@ def trace_controls(lines):
         'injected unlink one exit 128',
         'injected rename .gitmodules exit 128',
         'PASS draft creation edit 5 link 5 close 10',
+        'PASS install collisions clean 2 disputed 8 unlink 6',
+    ]
+    if require_publication or any(line.startswith(publication) for line in lines):
+        for algo in ('sha1', 'sha256'):
+            controls.append(f'PASS recovery drafts {algo} collision 4 close 8 linked 6')
+        controls.append('PASS packed draft close 3')
+        if require_publication == 'locks' or any(line.startswith('PASS direct lock commits') for line in lines):
+            controls.append('PASS direct lock commits clean 4 disputed 16 close 8')
+    controls.append('PASS config drafts: disputed 14 exclusive 2 clean 6')
+    for suite, counts in [('migration drafts', 'creation 8 close 4 retries 12 clean 2 preview 2'),
+                          ('migration switch', 'retained 9 writer 1'), ('commit drafts', 'clean 2 peer 10')]:
+        for algo in ('sha1', 'sha256'):
+            controls.append(f'PASS {suite} {algo} {counts}')
+    controls.extend([
         'Index preimages: full and sparse close 6, exclusive 1, FIFO 4, before rm 2, commit hooks 2, split 2, clean 8',
         'PASS hook indexes regular 4 rejected 6 veto 6',
-    ]
+    ])
     for kind in ('sha1-files', 'sha256-reftable'):
         controls.append(f'PASS graft retirement {kind} reservation 1 initial 1 hooks 14 faults 6')
     for backend in ('merge', 'apply'):
@@ -113,7 +130,7 @@ def trace_controls(lines):
         check(next(events, '') == expected, f'missing trace receipt: {expected}')
     check(next(events, None) is None, 'unexpected trace control')
     return ('12 path traces, 4 linked collectors, 28 damaged rebase controls, 10 damaged directory controls, '
-            '8 removal retries, 2 injected failures, 13 draft, index, graft, journal, marker and compaction controls')
+            f'8 removal retries, 2 injected failures, {len(controls) - 2} draft, index, graft, journal, marker and compaction controls')
 
 
 def storage_schedule():
@@ -798,6 +815,17 @@ def push_signing(lines):
     return 'sha1-files parent and child signatures, stale coverage and three child preflight refusals'
 
 
+def push_includes(lines):
+    revoked = 'drop delete advance expire reset window ancestor config all mixed atomic signer signed-hook no-verify'
+    expected = []
+    for kind in ('sha1-files', 'sha256-reftable'):
+        expected.extend(f'{kind} {case} revoked integration evidence prevented publication' for case in revoked.split())
+        expected.extend(f'{kind} {case} verified recursive publication boundary'
+                        for case in ('parent', 'child', 'dry', 'only'))
+    check(lines == expected, 'missing or unexpected force-if-includes receipts')
+    return '28 revoked integration checks and 8 recursive publication boundaries'
+
+
 def push_leases(lines):
     cases = ('grant delete absent create advance source reflog mixed urls atomic custom custom-urls '
              'custom-prune custom-source custom-rename custom-excluded custom-mixed custom-head '
@@ -857,11 +885,12 @@ def read_log(path, archive, name):
     return data.decode().splitlines()
 
 
-def audit(path, runner_os='Linux', *, require_folded=False):
+def audit(path, runner_os='Linux', *, require_folded=False, require_publication=None):
     reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
                'names-stopped.txt': lambda lines: stopped_branches(lines, require_folded=require_folded),
                'names-pairs.txt': reference_pairs,
-               'trace-gates.txt': trace_controls, 'storage-closes.txt': storage_controls,
+               'trace-gates.txt': lambda lines: trace_controls(lines, require_publication=require_publication),
+               'storage-closes.txt': storage_controls,
                'clone-recursive.txt': recursive_clone, 'helper-archive.txt': helper_archive,
                'switch-stopped.txt': lambda lines: folded(lines, stopped=True, require_folded=require_folded),
                'checkout-publication.txt': lambda lines: folded(lines, stopped=False, require_folded=require_folded)}
@@ -870,7 +899,7 @@ def audit(path, runner_os='Linux', *, require_folded=False):
         reviews.update({'ssh-push.txt': ssh_push, 'receive-close.txt': receive_close,
                         'push-signing.txt': push_signing, 'push-capabilities.txt': push_capabilities,
                         'push-groups.txt': push_groups,
-                        'push-leases.txt': push_leases,
+                        'push-leases.txt': push_leases, 'push-includes.txt': push_includes,
                         'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
                         'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,
@@ -902,5 +931,7 @@ if __name__ == '__main__':
     parser.add_argument('--runner-os', choices=('Linux', 'macOS'), default='Linux',
                         help='tested runner OS; the helper transfer checks run only on Linux')
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
+    parser.add_argument('--require-publication-drafts', choices=('recovery', 'locks'),
+                        help='require recovery and packed drafts, or those plus direct lock commits')
     args = parser.parse_args()
-    audit(args.path, args.runner_os, require_folded=args.require_folded)
+    audit(args.path, args.runner_os, require_folded=args.require_folded, require_publication=args.require_publication_drafts)

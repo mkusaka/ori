@@ -298,6 +298,8 @@ def run_steps(base, repos, candidate, scenario, row):
         code,out,err = outputs[1]
         if row.get('scenario', '').startswith(('push.child-sign-', 'push.child-cap-')):
             row['child_push_exits'] = [output[0] for output in outputs]
+        if row.get('scenario', '').startswith('push.includes-'):
+            row.setdefault('includes_exits', []).append([output[0] for output in outputs])
         if row.get('scenario', '').startswith(('push.lease-series-', 'push.lease-source-')):
             row['lease_exits'] = [output[0] for output in outputs]
         if row.get('scenario', '').startswith(('push.group-includes-', 'push.group-sign-')):

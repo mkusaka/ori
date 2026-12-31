@@ -15,7 +15,8 @@ from overlap_results import (CASES, audit, export_branches, export_options, expo
                              import_direct_head, import_local_revision, import_namespaces, import_private, import_revision,
                              import_selected, import_tag_checkout, import_tags, import_unknown, import_unresolved_head,
                              interruptions, pairs, paths,
-                             push_capabilities, push_groups, push_leases, push_signing, receive_close, recursive_clone, reference_pairs, ssh_push,
+                             push_capabilities, push_groups, push_includes, push_leases, push_signing, receive_close,
+                             recursive_clone, reference_pairs, ssh_push,
                              stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops, retained_peers
@@ -682,6 +683,17 @@ sha256-reftable true blocked conflicting group signing and verified both certifi
 sha256-reftable if-asked blocked conflicting group signing and verified both certificates'''.splitlines()
 
 
+def includes_rows():
+    rows = []
+    for kind in ('sha1-files', 'sha256-reftable'):
+        for case in ('drop', 'delete', 'advance', 'expire', 'reset', 'window', 'ancestor', 'config', 'all',
+                     'mixed', 'atomic', 'signer', 'signed-hook', 'no-verify'):
+            rows.append(f'{kind} {case} revoked integration evidence prevented publication')
+        for case in ('parent', 'child', 'dry', 'only'):
+            rows.append(f'{kind} {case} verified recursive publication boundary')
+    return rows
+
+
 def lease_rows():
     first = ['grant', 'delete', 'absent', 'create', 'advance', 'source', 'reflog', 'mixed', 'urls', 'atomic',
              'custom', 'custom-urls']
@@ -741,6 +753,14 @@ def gates():
         'injected unlink one exit 128',
         'injected rename .gitmodules exit 128',
         'PASS draft creation edit 5 link 5 close 10',
+        'PASS install collisions clean 2 disputed 8 unlink 6',
+        'PASS config drafts: disputed 14 exclusive 2 clean 6',
+        'PASS migration drafts sha1 creation 8 close 4 retries 12 clean 2 preview 2',
+        'PASS migration drafts sha256 creation 8 close 4 retries 12 clean 2 preview 2',
+        'PASS migration switch sha1 retained 9 writer 1',
+        'PASS migration switch sha256 retained 9 writer 1',
+        'PASS commit drafts sha1 clean 2 peer 10',
+        'PASS commit drafts sha256 clean 2 peer 10',
         'Index preimages: full and sparse close 6, exclusive 1, FIFO 4, before rm 2, commit hooks 2, split 2, clean 8',
         'PASS hook indexes regular 4 rejected 6 veto 6',
         'PASS graft retirement sha1-files reservation 1 initial 1 hooks 14 faults 6',
@@ -911,11 +931,39 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'recursive clone'):
             recursive_clone([row for row in rows if row.endswith('paired')])
 
+    def test_publication_controls_are_all_or_none_between_collisions_and_config(self):
+        rows = gates()
+        i = rows.index('PASS config drafts: disputed 14 exclusive 2 clean 6')
+        publication = ['PASS recovery drafts sha1 collision 4 close 8 linked 6',
+                       'PASS recovery drafts sha256 collision 4 close 8 linked 6', 'PASS packed draft close 3']
+        with self.assertRaisesRegex(AssertionError, 'recovery drafts sha1'):
+            trace_controls(rows, require_publication='recovery')
+        full = rows[:i] + publication + rows[i:]
+        direct = 'PASS direct lock commits clean 4 disputed 16 close 8'
+        with self.assertRaisesRegex(AssertionError, 'direct lock commits'):
+            trace_controls(full, require_publication='locks')
+        for level in (None, 'recovery', 'locks'):
+            self.assertIn('25 draft', trace_controls(rows[:i] + publication + [direct] + rows[i:],
+                                                     require_publication=level))
+            for wrong in ([direct], [direct] + publication, publication + [direct, direct],
+                          publication + [direct.replace('16', '15')], publication + [direct.replace('8', '7')]):
+                with self.assertRaisesRegex(AssertionError, 'trace receipt'):
+                    trace_controls(rows[:i] + wrong + rows[i:], require_publication=level)
+        for required in (None, 'recovery'):
+            self.assertIn('24 draft', trace_controls(full, require_publication=required))
+            for j in range(i, i+3):
+                for change in ([], [full[j]]*2, [full[j] + ' extra'], ['PASS clean recovery, Git-self: True']):
+                    with self.assertRaisesRegex(AssertionError, 'trace receipt'):
+                        trace_controls(full[:j] + change + full[j+1:], require_publication=required)
+            for wrong in (publication[::-1], publication[:1]*2 + publication[2:]):
+                with self.assertRaisesRegex(AssertionError, 'trace receipt'):
+                    trace_controls(rows[:i] + wrong + rows[i:], require_publication=required)
+
     def test_trace_receipts_are_independent(self):
         rows = gates()
         self.assertEqual(trace_controls(['module-rm-populated baseline git'] + rows + ['verified removal retry']),
                          '12 path traces, 4 linked collectors, 28 damaged rebase controls, 10 damaged directory controls, '
-                         '8 removal retries, 2 injected failures, 13 draft, index, graft, journal, marker and compaction controls')
+                         '8 removal retries, 2 injected failures, 21 draft, index, graft, journal, marker and compaction controls')
         for i, row in enumerate(rows):
             for replacement in ([], [row, row]):
                 with self.subTest(row=row), self.assertRaises(AssertionError):
@@ -1008,6 +1056,18 @@ class Evidence(unittest.TestCase):
             for replacement in ([], [row, row], [row.replace('sha1-files', 'sha256-reftable')], [SIGNING[i-1]]):
                 with self.subTest(i=i, replacement=replacement), self.assertRaisesRegex(AssertionError, 'signing'):
                     push_signing(SIGNING[:i] + replacement + SIGNING[i+1:])
+
+    def test_push_includes_needs_both_revocation_and_recursive_boundaries(self):
+        rows = includes_rows()
+        self.assertEqual(len(set(rows)), 36)
+        push_includes(rows)
+        for i, row in enumerate(rows):
+            for change in ([], [row, row], [rows[(i + 18) % 36]], [lease_rows()[i]]):
+                with self.subTest(row=row), self.assertRaisesRegex(AssertionError, 'force-if-includes'):
+                    push_includes(rows[:i] + change + rows[i+1:])
+        for wrong in (rows[14:18] + rows[:14] + rows[18:], rows + ['Traceback']):
+            with self.assertRaisesRegex(AssertionError, 'force-if-includes'):
+                push_includes(wrong)
 
     def test_later_leases_require_every_format_and_both_receiver_schedules(self):
         rows = lease_rows()
@@ -1304,7 +1364,7 @@ class Evidence(unittest.TestCase):
                     'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows(),
                     'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING, 'push-capabilities.txt': preview_rows(),
                     'ssh-push.txt': ssh_rows(), 'receive-close.txt': receiver_rows(), 'push-groups.txt': GROUPS,
-                    'push-leases.txt': lease_rows(),
+                    'push-leases.txt': lease_rows(), 'push-includes.txt': includes_rows(),
                     'import-unknown.txt': unknown_rows(), 'import-revision.txt': revision_rows(),
                     'import-local-revision.txt': revision_rows(local=True), 'import-direct-head.txt': direct_rows(),
                     'import-unresolved-head.txt': unresolved_rows(), 'import-guess.txt': guess_rows(),
@@ -1320,8 +1380,13 @@ class Evidence(unittest.TestCase):
             with patch.object(Path, 'read_text', return_value=''):
                 audit(root)
                 audit(root/'results.zip')
+                for os_name in ('Linux', 'macOS'):
+                    with self.assertRaisesRegex(AssertionError, 'trace-gates.txt: .*recovery drafts sha1'):
+                        audit(root/'results.zip', os_name, require_publication='recovery')
                 with zipfile.ZipFile(root/'incomplete.zip', 'w') as archive:
                     for name, rows in data.items():
+                        if name == 'push-includes.txt':
+                            rows = rows[:18] * 2
                         if name == 'import-exact-default.txt':
                             rows = rows[:40] + rows[41:]
                         if name == 'import-mixed.txt':
@@ -1329,6 +1394,7 @@ class Evidence(unittest.TestCase):
                         archive.writestr(name, '\n'.join(rows))
                 with self.assertRaises(AssertionError) as failure:
                     audit(root/'incomplete.zip')
+                self.assertIn('push-includes.txt: missing or unexpected force-if-includes', str(failure.exception))
                 self.assertIn('import-exact-default.txt: helper line 41 of 100', str(failure.exception))
                 self.assertIn('import-mixed.txt: helper line 53 of 126', str(failure.exception))
                 self.assertNotIn('unexpected output', str(failure.exception))
@@ -1336,7 +1402,7 @@ class Evidence(unittest.TestCase):
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
                          'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt',
-                         'ssh-push.txt', 'receive-close.txt', 'push-groups.txt', 'push-leases.txt',
+                         'ssh-push.txt', 'receive-close.txt', 'push-groups.txt', 'push-leases.txt', 'push-includes.txt',
                          'import-unknown.txt', 'import-revision.txt', 'import-local-revision.txt', 'import-direct-head.txt',
                          'import-unresolved-head.txt', 'import-guess.txt', 'import-exact.txt', 'import-exact-set.txt',
                          'import-exact-default.txt', 'import-mixed.txt', 'import-exact-guess.txt', 'export-shared.txt',

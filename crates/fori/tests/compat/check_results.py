@@ -165,14 +165,61 @@ CHILD_PUSH = {
 }
 
 
-def paired_exit(by_name, name, field, status):
+def matching_commands(by_name, name, count):
     row = by_name.get(name, {})
-    if (row.get('steps') != 1 or row.get('result') not in ('equal', 'equal, other wording')
+    if (type(row.get('steps')) is not int or row['steps'] != count
+            or row.get('result') not in ('equal', 'equal, other wording')
             or any(row['fsck'][side]['exit'] for side in ('upstream', 'candidate'))):
-        raise ValueError(f'{name}: expected one matching command and clean fscks')
-    exits = row.get(field)
+        commands = 'one matching command' if count == 1 else f'{count} matching commands'
+        raise ValueError(f'{name}: expected {commands} and clean fscks')
+    return row
+
+
+def paired_exit(by_name, name, field, status):
+    exits = matching_commands(by_name, name, 1).get(field)
     if exits != [status, status] or not all(type(n) is int for n in exits):
         raise ValueError(f'{name}: expected paired exit {status}, got {exits}')
+
+
+INCLUDES_PLAN = (
+    ((1, 1, 1, 0), 'missing'),
+    ((1, 0), 'delete policy window'),
+    ((0,), 'refresh-exact refresh-force refresh-plus refresh-disabled refresh-no-lease refresh-dry refresh-current '
+           'refresh-restored refresh-ancestor refresh-delete refresh-old-entry refresh-unrelated tag '
+           'diag-current diag-force diag-plus diag-exact diag-disabled diag-unselected diag-excluded diag-other-lease '
+           'diag-local-two diag-local-tag diag-local-direct diag-local-ancestor diag-local-peeled diag-local-delete '
+           'diag-local-mixed'),
+    ((1,), 'refresh-veto partial atomic blob diag-tree diag-tag-blob diag-tag-tree diag-no-log diag-stale '
+           'diag-missing diag-multi diag-group diag-urls diag-dry diag-quiet diag-veto diag-local-cutoff diag-local-expired'),
+)
+
+
+# Select the discovery suite from the tested registry, never from the supplied receipts.
+if any(name.startswith('push.includes-discovery-') for name in results.cases):
+    INCLUDES_PLAN += (
+        ((0,), 'discovery-force discovery-plus discovery-exact discovery-disabled discovery-other discovery-current '
+               'discovery-restored discovery-packed discovery-all discovery-full discovery-heads discovery-remap '
+               'discovery-delete discovery-dry'),
+        ((1,), 'discovery-missing discovery-stale'),
+    )
+
+
+def includes_exits(rows):
+    by_name = {row['scenario']: row for row in rows if row['scenario'].startswith('push.includes-')}
+    successes = refusals = 0
+    for statuses, cases in INCLUDES_PLAN:
+        expected = [[status, status] for status in statuses]
+        for case in cases.split():
+            name = 'push.includes-' + case
+            exits = matching_commands(by_name, name, len(statuses)).get('includes_exits')
+            if exits != expected or not all(type(n) is int for pair in exits for n in pair):
+                raise ValueError(f'{name}: expected paired exits {expected}')
+            successes += statuses.count(0)
+            refusals += statuses.count(1)
+            del by_name[name]
+    if by_name:
+        raise ValueError('unexpected force-if-includes case')
+    print(f'Force-if-includes: {successes} paired exits 0, {refusals} paired exits 1')
 
 
 def lease_exits(rows):
@@ -252,11 +299,15 @@ def compare_self(native, control, kind, *, require_usage):
 
 def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False,
           against_self=False, require_child_push=False, require_flush_exits=False, require_group_push=False,
-          require_lease_exits=False):
+          require_lease_exits=False, require_includes=False, require_publication=None):
     if against_self and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('Git control comparison needs a Linux native comparison')
     if require_folded and kind:
         raise ValueError('folded coverage requires an overlap job')
+    if require_publication and kind:
+        raise ValueError('publication draft coverage requires an overlap job')
+    if require_includes and not kind:
+        raise ValueError('force-if-includes exits require a comparison job')
     if require_lease_exits and not kind:
         raise ValueError('lease exits require a comparison job')
     if require_group_push and not kind:
@@ -280,7 +331,8 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
                 reports[target] = review_job(directory, jobs, manifest, target, panel, require_hg=require_hg,
                                              require_usage=require_usage, require_folded=require_folded,
                                              require_child_push=require_child_push, require_flush_exits=require_flush_exits,
-                                             require_group_push=require_group_push, require_lease_exits=require_lease_exits)
+                                             require_group_push=require_group_push, require_lease_exits=require_lease_exits,
+                                             require_includes=require_includes, require_publication=require_publication)
             except REVIEW_ERRORS as exc:
                 if kind != 'all':
                     raise
@@ -297,7 +349,8 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
 
 
 def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False,
-               require_child_push=False, require_flush_exits=False, require_group_push=False, require_lease_exits=False):
+               require_child_push=False, require_flush_exits=False, require_group_push=False, require_lease_exits=False,
+               require_includes=False, require_publication=None):
     name, owner, phases = assignment(platform, kind)
     job, artifact = evidence(jobs, manifest, name, owner, phases)
     rows = None
@@ -326,8 +379,11 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                 group_push(rows)
             if require_lease_exits:
                 lease_exits(rows)
+            if require_includes:
+                includes_exits(rows)
         else:
-            overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux', require_folded=require_folded)
+            overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux',
+                                  require_folded=require_folded, require_publication=require_publication)
             damage_results.audit(stream)
     if job['conclusion'] != 'success':
         raise ValueError(f'{owner}: failed job despite clean archive')
@@ -346,6 +402,10 @@ if __name__ == '__main__':
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
     parser.add_argument('--require-child-push', action='store_true',
                         help='verify paired exit statuses for recursive signing and capability checks')
+    parser.add_argument('--require-publication-drafts', choices=('recovery', 'locks'),
+                        help='require recovery and packed drafts, or those plus direct lock commits')
+    parser.add_argument('--require-includes-exits', action='store_true',
+                        help='verify every paired force-if-includes exit including retries')
     parser.add_argument('--require-lease-exits', action='store_true',
                         help='verify paired exits for lease changes across destinations and custom receivers')
     parser.add_argument('--require-group-push', action='store_true',
@@ -359,6 +419,7 @@ if __name__ == '__main__':
         audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
               require_folded=args.require_folded, against_self=args.against_self,
               require_child_push=args.require_child_push, require_flush_exits=args.require_flush_exits,
-              require_group_push=args.require_group_push, require_lease_exits=args.require_lease_exits)
+              require_group_push=args.require_group_push, require_lease_exits=args.require_lease_exits,
+              require_includes=args.require_includes_exits, require_publication=args.require_publication_drafts)
     except REVIEW_ERRORS as exc:
         parser.error(str(exc))
