@@ -16,7 +16,7 @@ For a rename timestamp difference, run `python3 -B crates/fori/tests/compat/cont
 
 Before running the mixed I/O tests, check both binaries in one invocation from `crates/fori`: `cargo check --locked -p fori -p fori-net --bins --features fori-net/plain-http`. Separate builds missed a type error in `prune` that appeared only with the combined dependency graph. This checks types, not the Linux release link or the runtime interception of writes.
 
-For a [split Git self-comparison](ci/README.md#join-git-self-comparisons) or a [split native Linux ARM comparison](ci/README.md#join-native-linux-arm-comparisons), save both part archives and the joined report per format. Check the whole registry, not the sum of two counts. A missing part is incomplete even when the other part passes.
+Save each joined report and all its original parts: two per format for [Git controls](ci/README.md#join-git-self-comparisons) and [native Linux ARM](ci/README.md#join-native-linux-arm-comparisons), three for [native macOS](ci/README.md#join-native-macos-comparisons). Check the whole registry, not the sum of the counts. A missing part is incomplete even when the other parts pass.
 
 For the direct `fori` workflow on `main`, add `--main` to the saved comparison or overlap review. Do not use `--against-self` there: the workflow skips that control on `main`. A failed writer log still leaves the independent damage report available for diagnosis, not a passing overlap result.
 

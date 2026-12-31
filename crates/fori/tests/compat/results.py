@@ -69,7 +69,9 @@ def parent_summary(row):
             latest = end
 
 
-def join(paths):
+def join(paths, parts=2):
+    if len(paths) != parts:
+        raise ValueError(f'expected {parts} comparison parts')
     rows = []
     for part, path in enumerate(paths, 1):
         batch = load(path)
@@ -79,9 +81,9 @@ def join(paths):
     return rows
 
 
-def review(rows, kind, pattern='', *, self_test=False, part=0):
+def review(rows, kind, pattern='', *, self_test=False, part=0, parts=2):
     pending = {name for name in cases if re.search(pattern, name)
-               and (not part or comparison_part(kind, name) == part)}
+               and (not part or comparison_part(kind, name, parts) == part)}
     if not pending or not isinstance(rows, list):
         raise ValueError('expected a nonempty scenario selection and a result list')
     counts = Counter()
@@ -89,7 +91,7 @@ def review(rows, kind, pattern='', *, self_test=False, part=0):
     split = part or any('part' in row for row in rows)
     for row in rows:
         name = row['scenario']
-        if split and (type(row.get('part')) is not int or row['part'] != comparison_part(kind, name)):
+        if split and (type(row.get('part')) is not int or row['part'] != comparison_part(kind, name, parts)):
             raise ValueError(f'{name}: wrong comparison part')
         if row['kind'] != kind or name not in pending:
             raise ValueError(f'{name}: wrong kind, duplicate or unplanned scenario')
@@ -105,7 +107,7 @@ def review(rows, kind, pattern='', *, self_test=False, part=0):
         counts[result] += 1
         if result in ('failed', 'different'):
             continue  # A failed fixture may not have reached both checks.
-        if split and name == 'names.config-edits' and n != (4000 if kind == 'sha1-files' and not self_test else 8):
+        if split and name == 'names.config-edits' and n != (4000 if parts == 2 and kind == 'sha1-files' and not self_test else 8):
             raise ValueError('wrong configuration stress count')
         if result == 'not exercised':
             if not files_only_gap(kind, name):
@@ -135,7 +137,7 @@ def review(rows, kind, pattern='', *, self_test=False, part=0):
             raise ValueError(f'{name}: fsck findings differ')
     if pending:
         raise ValueError(f'{len(pending)} missing scenarios; first: {min(pending)}')
-    label = f'{kind} part {part}/2 (partial)' if part else kind
+    label = f'{kind} part {part}/{parts} (partial)' if part else kind
     print(f'### {label}: {len(rows)} scenarios, {steps} paired commands')
     print(dict(counts))
     if kind.endswith('-reftable'):
@@ -161,9 +163,10 @@ def pool_span(durations, workers):
 
 def timings(rows):
     # Called after review has checked the exact registry selection and verdicts.
-    if {row.get('part') for row in rows} == {1, 2}:
+    parts = {row.get('part') for row in rows}
+    if len(parts) > 1:
         # Each runner has its own clock origin and worker pool.
-        for part in (1, 2):
+        for part in sorted(parts):
             print(f'Part {part} timings:')
             timings([row for row in rows if row['part'] == part])
         return
@@ -216,14 +219,15 @@ if __name__ == '__main__':
     parser.add_argument('--filter', default='')
     parser.add_argument('--self-test', action='store_true')
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--part', type=int, choices=(0, 1, 2), default=0)
-    mode.add_argument('--join', nargs=2, type=Path, help='check both comparison parts and write the complete panel')
+    parser.add_argument('--parts', type=int, choices=(2, 3), default=2, help='three for macOS, two for Linux')
+    mode.add_argument('--part', type=int, choices=(0, 1, 2, 3), default=0)
+    mode.add_argument('--join', nargs='+', type=Path, help='check all comparison parts and write the complete panel')
     parser.add_argument('--timings', action='store_true', help='require and summarize scenario worker intervals')
     args = parser.parse_args()
     if (args.part or args.join) and (args.filter or not args.timings):
         parser.error('parts require an unfiltered timed panel')
-    rows = join(args.join) if args.join else load(args.path)
-    status = review(rows, args.kind, args.filter, self_test=args.self_test, part=args.part)
+    rows = join(args.join, args.parts) if args.join else load(args.path)
+    status = review(rows, args.kind, args.filter, self_test=args.self_test, part=args.part, parts=args.parts)
     if args.timings:
         timings(rows)
     if args.join:

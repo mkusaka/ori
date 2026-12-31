@@ -46,6 +46,41 @@ class Parts(unittest.TestCase):
                 seen.extend(row['scenario'] for row in rows)
         self.assertCountEqual(seen, names)
 
+    def test_mac_parts_cover_registry_once_with_independent_clocks(self):
+        names = ['names.config-edits', 'switch.delay-alias', 'patches.algorithms']
+        check = dict(exit=0, stdout='', stderr='')
+        def compare(base, git, candidate, kind, scenario, row):
+            row.update(steps=8, fsck=dict(upstream=check, candidate=check))
+            return 'equal', ''
+
+        with TemporaryDirectory() as tmp, patch.object(run, 'cases', dict.fromkeys(names)), \
+                patch.object(results, 'cases', names), patch.object(run, 'compare', compare), \
+                redirect_stdout(StringIO()) as out:
+            paths = []
+            for part, name in enumerate(names, 1):
+                path = Path(tmp)/f'{part}.json'
+                paths.append(path)
+                args = ['run.py', '--upstream', sys.executable, '--fori', sys.executable, '--jobs', '1',
+                        '--kinds', 'sha1-files', '--json', str(path), '--timings', '--parts', '3', '--part', str(part)]
+                with patch.object(sys, 'argv', args):
+                    self.assertEqual(run.main(), 0)
+                batch = results.load(path)
+                self.assertEqual([r['scenario'] for r in batch], [name])
+                self.assertEqual(results.review(batch, 'sha1-files', part=part, parts=3), 0)
+            rows = results.join(paths, 3)
+            self.assertEqual(results.review(rows, 'sha1-files', parts=3), 0)
+            results.timings(rows)
+            self.assertEqual(out.getvalue().count('Worker pool:'), 3)
+            for bad in (paths[:2], paths[::-1], [paths[0], paths[1], paths[1]]):
+                with self.assertRaises(ValueError):
+                    results.join(bad, 3)
+            for bad in (rows[:-1], rows + rows[:1], [rows[0] | dict(steps=4000), *rows[1:]],
+                        [*rows[:2], rows[2] | dict(part=2)]):
+                with self.assertRaises(ValueError):
+                    results.review(bad, 'sha1-files', parts=3)
+            rows[1]['result'] = 'different'
+            self.assertEqual(results.review(rows, 'sha1-files', parts=3), 1)
+
     def test_join_rejects_partial_duplicate_swapped_and_shortened_panels(self):
         kind = 'sha1-files'
         names = ['patches.algorithms', 'names.config-edits']

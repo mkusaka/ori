@@ -50,7 +50,9 @@ For the direct `fori` workflow on `main`, add `--main`. This requires the direct
 
 For a Linux overlap job after the helper split, add `--require-helper-times`. The two durations come from consecutive groups of helper checks in the same successful job. Both intervals must be positive, ordered, non-overlapping and inside the job. The reader reports each against its own 600-second limit only after checking the archive. Do not infer a budget from a missing step, an earlier combined job, or the no-op steps on macOS.
 
-For an [incomplete join](../../ci/README.md#diagnose-incomplete-comparison-joins), keep both original part ZIPs. `check_results.py` reports each available part and any failed scenarios independently. Even two clean partial reports cannot establish a successful comparison.
+For an [incomplete join](../../ci/README.md#diagnose-incomplete-comparison-joins), keep every original part ZIP. `check_results.py` reports each available part and any failed scenarios independently. Even clean partial reports cannot establish a successful comparison.
+
+For [native macOS](../../ci/README.md#join-native-macos-comparisons), keep all three `compat-macos-26-KIND-part-N.zip` archives and `compat-macos-26-KIND.zip`. The reader requires client restoration on each Mac job and checks the joined rows against the three sources in order.
 
 For [split Git controls](../../ci/README.md#join-git-self-comparisons), save the two `upstream-self-KIND-part-N.zip` archives alongside `upstream-self-KIND.zip`. Each part needs its own completed Git-only job and upload. The joined rows must match both parts in order. `--against-self` checks the Git and native joins separately, not just the matching totals.
 

@@ -231,7 +231,7 @@ jobs:
         name: Refuse compatibility-format writers before touching state or stdin
         run: python3 -B crates/fori/tests/compat/revision_writers.py --upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}'
       - name: Test HTTPS with disposable certificates and Git http-backend
-        if: ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.kind == 'sha1-files' && matrix.part != 2 }}
+        if: ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.kind == 'sha1-files' && matrix.part <= 1 }}
         timeout-minutes: 5
         working-directory: crates/fori
         shell: bash
@@ -264,6 +264,7 @@ jobs:
         if: ${{ !cancelled() && steps.clients.outcome == 'success' }}
         env:
           FORI_PART: ${{ matrix.part }}
+          FORI_PARTS: ${{ matrix.os == 'macos-26' && 3 || 2 }}
           # Only one part owns the 500 configuration series.
           FORI_NAMES_STRESS: ${{ runner.os == 'Linux' && matrix.kind == 'sha1-files' && '1' || '' }}
         run: bash crates/fori/ci/compare.sh run '${{ matrix.kind }}'
@@ -286,7 +287,7 @@ jobs:
       matrix:
         os: *compat-macos
         kind: *compat-kinds
-        part: [0]
+        part: [1, 2, 3]
         main: *compat-main
     runs-on: *platform
     steps: *compat-steps
@@ -323,7 +324,7 @@ jobs:
         os: [ubuntu-24.04-arm]
         kind: ${{ fromJSON(needs.compat-arm.result != 'skipped' && '["sha256-reftable"]' || '["sha1-files","sha1-reftable","sha256-files","sha256-reftable"]') }}
     runs-on: *platform
-    steps:
+    steps: &native-join
       - *checkout
       - name: Download comparison part 1
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -335,20 +336,43 @@ jobs:
         with:
           name: compat-${{ matrix.os }}-${{ matrix.kind }}-part-2
           path: ${{ runner.temp }}/part-2
+      - name: Download comparison part 3
+        if: matrix.os == 'macos-26'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compat-${{ matrix.os }}-${{ matrix.kind }}-part-3
+          path: ${{ runner.temp }}/part-3
       - name: Join native comparison parts
         id: join
         shell: bash
         run: |
           report=$(mktemp -d "$RUNNER_TEMP/join.XXXXXXXX")/run.json
           echo "report=$report" >> "$GITHUB_OUTPUT"
+          files=("$RUNNER_TEMP/part-1/run.json" "$RUNNER_TEMP/part-2/run.json")
+          if [[ '${{ matrix.os }}' == macos-26 ]]; then files+=("$RUNNER_TEMP/part-3/run.json"); fi
           python3 -B crates/fori/tests/compat/results.py "$report" '${{ matrix.kind }}' --timings \
-            --join "$RUNNER_TEMP/part-1/run.json" "$RUNNER_TEMP/part-2/run.json" >> "$GITHUB_STEP_SUMMARY"
+            --parts "${#files[@]}" --join "${files[@]}" >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() && steps.join.outputs.report != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compat-${{ matrix.os }}-${{ matrix.kind }}
           path: ${{ steps.join.outputs.report }}
           if-no-files-found: error
+  # Joining JSON needs no Mac runner. Do not hold Linux joins for the Mac queue.
+  compat-macos-join:
+    permissions:
+      contents: read
+    needs: compat-macos
+    if: ${{ !cancelled() && needs.compat-macos.result != 'skipped' }}
+    name: compat (${{ matrix.os }}, ${{ matrix.kind }}, false)
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: *compat-macos
+        kind: *compat-kinds
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
+    steps: *native-join
   overlap-tools:
     permissions:
       contents: read

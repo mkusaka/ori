@@ -47,7 +47,7 @@ class CompatibilityJobs(unittest.TestCase):
         self.assertIn('id: clients\n        run: bash crates/fori/ci/compat_clients.sh restore', self.shared)
         self.assertLess(self.shared.index('id: clients'), self.shared.index('&compat-writers'))
         self.assertIn('revision_writers.py', self.shared.split('Test HTTPS')[0])
-        self.assertIn("if: ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.kind == 'sha1-files' && matrix.part != 2 }}",
+        self.assertIn("if: ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.kind == 'sha1-files' && matrix.part <= 1 }}",
                       self.tls)
         # Keep implicit success for live network access after local checks.
         self.assertIn("if: matrix.kind == 'sha1-files' && runner.os == 'Linux' && matrix.part != 2", self.public)
@@ -85,9 +85,18 @@ class CompatibilityJobs(unittest.TestCase):
         primary, rest = WORKFLOW.split('\n  compat:\n')[1].split('\n  compat-macos:\n')
         mac, rest = rest.split('\n  compat-arm:\n')
         arm, join = rest.split('\n  compat-join:\n')
-        join = join.split('\n  overlap-tools:')[0]
+        join, mac_join = join.split('\n  overlap-tools:')[0].split('\n  compat-macos-join:')
         self.assertIn("vars.FORI_LINUX_X64 && '[0]' || '[1,2]'", primary)
-        self.assertIn('part: [0]', mac)
+        self.assertIn('part: [1, 2, 3]', mac)
+        self.assertIn('timeout-minutes: 60', mac)
+        self.assertIn("FORI_PARTS: ${{ matrix.os == 'macos-26' && 3 || 2 }}", primary)
+        self.assertIn('needs: compat-macos', mac_join)
+        self.assertIn("!cancelled() && needs.compat-macos.result != 'skipped'", mac_join)
+        self.assertIn("vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm'", mac_join)
+        self.assertIn('steps: *native-join', mac_join)
+        self.assertIn('steps: &native-join', join)
+        self.assertIn("Download comparison part 3\n        if: matrix.os == 'macos-26'", join)
+        self.assertIn('name: compat-${{ matrix.os }}-${{ matrix.kind }}-part-3', join)
         self.assertIn('part: [1, 2]', arm)
         self.assertIn('FORI_PART: ${{ matrix.part }}', primary)
         self.assertIn("format('-part-{0}', matrix.part)", primary)
@@ -95,7 +104,9 @@ class CompatibilityJobs(unittest.TestCase):
         self.assertIn('!cancelled()', join)
         for part in (1, 2):
             self.assertIn('name: compat-${{ matrix.os }}-${{ matrix.kind }}-part-' + str(part), join)
-        self.assertIn('--join "$RUNNER_TEMP/part-1/run.json" "$RUNNER_TEMP/part-2/run.json"', join)
+        self.assertIn('files=("$RUNNER_TEMP/part-1/run.json" "$RUNNER_TEMP/part-2/run.json")', join)
+        self.assertIn('files+=("$RUNNER_TEMP/part-3/run.json")', join)
+        self.assertIn('--parts "${#files[@]}" --join "${files[@]}"', join)
         self.assertIn('if-no-files-found: error', join)
 
     def setUp(self):
@@ -187,7 +198,7 @@ comparison_part = None
 if __name__ == '__main__':
     args = sys.argv[1:]
     assert args[:4] == ['--upstream', str(Path.cwd() / 'oracle'), '--fori', os.environ['FORI']]
-    assert args[6:14] == ['--kinds', 'sha1-files', '--filter', '', '--part', '0', '--timings', '--json']
+    assert args[6:16] == ['--kinds', 'sha1-files', '--filter', '', '--part', '0', '--parts', '2', '--timings', '--json']
     if os.environ['STATE'] != 'empty':
         check = dict(exit=0, stdout='', stderr='')
         row = dict(kind='sha1-files', scenario='case', result=os.environ['STATE'], steps=1,

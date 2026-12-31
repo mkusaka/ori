@@ -34,7 +34,7 @@ Check the configured browser regressions with `--require-reader-exits --against-
 
 For stopped branch writers, require both the early link refusal and a replacement after the staging name is gone. Check the retained peer inode, contents, reflog and strict fsck. The table replacement receipt alone does not cover the later `grown_stack` checks.
 
-Check both Git self-comparison parts and both native Linux ARM parts and their joined totals per format. Keep the eight-command Git configuration control separate from the native stress run. Require every registered scenario exactly once, including 4,000 configuration steps on SHA-1 files. Measure the two worker pools separately before adjusting the split.
+Check two Linux Git control parts, two native Linux ARM parts and three native macOS parts per format against their respective joins. Require every registered scenario exactly once. Only native Linux SHA-1 files runs 4,000 configuration steps; Git controls and macOS run eight. Check each Mac job against the 45-minute target, including setup. Measure the worker pools separately before adjusting the split.
 
 Check the [five diff usage scenarios](tests/compat/README.md#verify-a-saved-branch-check) against Git itself and the native client in all formats. Require all 58 exit-129 diagnostics to match byte for byte, including the short option errors. For Linux ARM archives, use `ubuntu-24.04-arm all --against-self --require-diff-usage` to check all eight assignments. A failed Git control leaves that format unverified even if the native job passed. Verify malformed Hg dates separately on native GNU Linux; Git self-comparisons cannot establish unchanged candidate state.
 

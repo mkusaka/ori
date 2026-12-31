@@ -242,8 +242,8 @@ Keep upstream self-comparisons separate; those do not depend on native clients.
 ### Join native Linux ARM comparisons
 
 Each format runs in two jobs on the same machine type. The single ARM
-sample when x64 is primary also splits. Native macOS and native x64 stay
-whole. The first part starts `patches.algorithms`;
+sample when x64 is primary also splits. Native x64 stays whole.
+The first ARM part starts `patches.algorithms`;
 the second starts `names.config-edits`. This keeps the two longest SHA-1
 files campaigns apart. That format assigns the other names evenly by a
 stable checksum. The others give the first part 48 of 100 buckets because
@@ -261,6 +261,28 @@ Use a new output path. A missing, repeated or misplaced scenario prevents
 publication. A complete comparison with differences publishes diagnostics
 and fails. The joined artifact keeps the original format name. Check each
 part's clock separately; start times on different runners cannot be compared.
+
+### Join native macOS comparisons
+
+Each format uses three Mac jobs with the same 60-minute limit. Each job
+restores the same clients and runs the names assigned by `1 + CRC32(name) % 3`.
+Only part 1 of SHA-1 files runs the HTTPS and SOCKS probes. The configuration
+case runs eight commands on macOS, including SHA-1 files.
+
+Keep `compat-macos-26-KIND-part-N.zip` for N = 1, 2, 3 and the complete
+`compat-macos-26-KIND.zip`. The join runs on Linux without executing the
+clients. It checks the Mac assignments and three independent timing records
+per format using the same reviewer as Linux. For example:
+
+```sh
+python3 -B crates/fori/tests/compat/results.py run.json sha1-files --timings \
+  --parts 3 --join part-1/run.json part-2/run.json part-3/run.json
+python3 -B crates/fori/tests/compat/check_results.py "$run" macos-26 all --head "$head"
+```
+
+For one timed part use `--parts 3 --part N` with `run.py` or `results.py`.
+A diagnostic part is not a substitute for the joined report. The workflow
+has no macOS Git self-comparison.
 
 ### Join Git self-comparisons
 
@@ -299,7 +321,7 @@ can supply diagnostics only if setup succeeded and the report was published.
 Check the first failure before requesting another run; for example, an
 absent join can conceal a different result in the other completed part.
 
-Two readable parts do not substitute for a successful join. The command
+Readable parts do not substitute for a successful join. The command
 still exits nonzero and does not compare partial panels against each other.
 The joined rows must preserve the source values and their JSON types,
 including nested exit codes. Extra part jobs or artifacts are not ignored.

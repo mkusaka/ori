@@ -84,6 +84,8 @@ The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet
 
 ## Command safety checks
 
+The [macOS comparisons at `4fd5eb5d`](https://github.com/mkusaka/ori/actions/runs/52836806442) returned 6,722 scenarios each for SHA-1 files, SHA-256 files and SHA-256 reftable. Each had one difference: `switch.delay-alias` step 1 exited 0 with Git and 128 with the native client. Their three-worker pools took 3,158, 2,620 and 3,435 seconds respectively, excluding job setup. SHA-1 reftable reached the 60-minute job limit without a report.
+
 The [Linux Git self-comparisons at `85f6df3e`](https://github.com/mkusaka/ori/actions/runs/52907020122) completed all eight parts and four joins. The part jobs took 29m51s to 34m27s each. Each joined report matched its two source archives and covered 10,597 scenarios with no failed or different row. Both reftable formats had two unexercised cases. All four controls recorded exit 126 for the denied web reader. These are Git against Git, not native results.
 
 The [ARM overlap job](https://github.com/mkusaka/ori/actions/runs/52907020122/job/163805230280) recorded the early replacement, manifest and second-link rollback controls before a later `grown_stack` assertion failed. The peer's table survived, but the check expected a cleanup warning after the client had already refused the changed table during link publication. The rest of that stopped-branch schedule was not established.

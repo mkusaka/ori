@@ -95,18 +95,22 @@ class SavedCheck(unittest.TestCase):
         if main:
             owner = owner.removeprefix('ci / ')
         client = 'Git' if platform == 'self' else 'native'
-        if platform == ARM:
+        parts = 3 if platform == 'macos-26' else 2
+        if platform != 'self':
             phases.insert(1, 'Refuse compatibility-format writers before touching state or stdin')
+        if parts == 3:
+            checks.results.cases['switch.delay-alias'] = None
         jobs, artifacts = [], []
         checks.results.cases.update(dict.fromkeys(['patches.algorithms', 'names.config-edits']))
-        rows = [self.row | dict(scenario=n, part=run.comparison_part(KIND, n),
-                                steps=(8 if platform == 'self' else 4000) if n == 'names.config-edits' else 6,
+        rows = [self.row | dict(scenario=n, part=run.comparison_part(KIND, n, parts),
+                                steps=(4000 if platform == ARM else 8) if n == 'names.config-edits' else 6,
                                 timing=dict(workers=1, start_ns=i, elapsed_ns=1))
                 for i, n in enumerate(checks.results.cases)]
         rows.sort(key=lambda row: row['part'])
-        for part in (1, 2, 0):
+        downloads = [f'Download comparison part {i}' for i in range(1, parts + 1)]
+        for part in (*range(1, parts + 1), 0):
             steps = (['Run ./crates/fori/ci', *phases] if part else
-                     ['Download comparison part 1', 'Download comparison part 2', f'Join {client} comparison parts'])
+                     [*downloads, f'Join {client} comparison parts'])
             job = self.job | dict(id=12+part, name=owner + (f' part {part}' if part else ''),
                                   steps=[dict(name=s, conclusion='success') for s in (*steps, UPLOAD)])
             if main:
@@ -128,6 +132,25 @@ class SavedCheck(unittest.TestCase):
     def save_split(self, jobs, artifacts):
         for key, items in [('jobs', jobs), ('artifacts', artifacts)]:
             (self.directory / (key + '.json')).write_text(json.dumps({'total_count': len(items), key: items}))
+
+    def test_mac_requires_all_three_restored_parts_and_their_join(self):
+        jobs, artifacts, _ = self.split_snapshot('macos-26')
+        self.save_split(jobs, artifacts)
+        checks.audit(self.directory, HEAD, 'macos-26', KIND)
+        self.assertIn('Part 3 timings:', self.output.getvalue())
+        for i in range(4):
+            self.save_split(jobs[:i] + jobs[i+1:], artifacts)
+            with self.assertRaisesRegex(ValueError, 'expected one job'):
+                checks.audit(self.directory, HEAD, 'macos-26', KIND)
+            self.save_split(jobs, artifacts[:i] + artifacts[i+1:])
+            with self.assertRaisesRegex(ValueError, 'expected one artifact'):
+                checks.audit(self.directory, HEAD, 'macos-26', KIND)
+        self.assertIn('part 3/3 (partial)', self.output.getvalue())
+        for job, index in ((jobs[2], 1), (jobs[3], 2)):
+            with patch.dict(job['steps'][index], conclusion='skipped'):
+                self.save_split(jobs, artifacts)
+                with self.assertRaisesRegex(ValueError, 'need setup'):
+                    checks.audit(self.directory, HEAD, 'macos-26', KIND)
 
     def test_missing_join_keeps_independent_diagnostics_without_partial_success(self):
         for platform, main in (('self', False), (ARM, False), (ARM, True)):

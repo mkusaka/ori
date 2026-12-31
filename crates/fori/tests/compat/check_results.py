@@ -108,20 +108,22 @@ def split_assignment(platform, kind, jobs, manifest):
     name, owner, phases = assignment(platform, kind)
     if jobs and jobs[0]['workflow_name'] == 'fori':
         owner = owner.removeprefix('ci / ')
-    split = kind and platform in ('self', 'ubuntu-24.04-arm') and (
+    parts = 0
+    if kind and platform in ('self', 'ubuntu-24.04-arm', 'macos-26') and (
         any(j['name'].startswith(owner + ' part ') for j in jobs)
-        or any(a['name'].startswith(name + '-part-') for a in manifest))
-    if split:
+        or any(a['name'].startswith(name + '-part-') for a in manifest)):
+        parts = 3 if platform == 'macos-26' else 2
         client = 'Git' if platform == 'self' else 'native'
-        phases = ['Download comparison part 1', 'Download comparison part 2', f'Join {client} comparison parts']
-    return name, owner, phases, split
+        phases = [f'Download comparison part {i}' for i in range(1, parts + 1)]
+        phases.append(f'Join {client} comparison parts')
+    return name, owner, phases, parts
 
 
 def comparison_part(directory, jobs, manifest, name, owner, kind, part):
     # Only the extra ARM sample on an x64-primary run builds clients in the job.
     x64 = owner.replace('ubuntu-24.04-arm', 'ubuntu-24.04')
     control = name.startswith('upstream-self-')
-    sample = not control and kind == 'sha256-reftable' and any(j['name'] == x64 for j in jobs)
+    sample = x64 != owner and kind == 'sha256-reftable' and any(j['name'] == x64 for j in jobs)
     phases = ['Run ./crates/fori/ci']
     if control:
         phases.extend(assignment('self', kind)[2])
@@ -149,14 +151,14 @@ def failed_rows(rows):
             print(f"{row['scenario']} step {row['steps']} {row['result']}: {detail!a}")
 
 
-def diagnose_parts(directory, jobs, manifest, name, owner, kind):
+def diagnose_parts(directory, jobs, manifest, name, owner, kind, parts):
     # Never synthesize a join. A late sibling or failed download can hide an earlier regression.
-    for part in (1, 2):
+    for part in range(1, parts + 1):
         shard = f'{name}-part-{part}'
         try:
             job, artifact, batch = comparison_part(directory, jobs, manifest, name, owner, kind, part)
             print(f"{shard} partial job={job['id']} artifact={artifact['id']} conclusion={job['conclusion']}")
-            if results.review(batch, kind, self_test=name.startswith('upstream-self-'), part=part):
+            if results.review(batch, kind, self_test=name.startswith('upstream-self-'), part=part, parts=parts):
                 failed_rows(batch)
             results.timings(batch)
         except REVIEW_ERRORS as exc:
@@ -166,13 +168,14 @@ def diagnose_parts(directory, jobs, manifest, name, owner, kind):
             print(f"{shard} unavailable job={job.get('id', '-')} status={state}: {exc}")
 
 
-def check_parts(directory, jobs, manifest, name, owner, kind, rows, *, successful):
+def check_parts(directory, jobs, manifest, name, owner, kind, rows, parts=2, *, successful):
     for items, prefix in ((jobs, owner + ' part '), (manifest, name + '-part-')):
-        if any(item['name'].startswith(prefix) and item['name'] not in (prefix + '1', prefix + '2')
+        expected = {prefix + str(i) for i in range(1, parts + 1)}
+        if any(item['name'].startswith(prefix) and item['name'] not in expected
                for item in items):
             raise ValueError(f'{name}: unexpected comparison part')
     offset = 0
-    for part in (1, 2):
+    for part in range(1, parts + 1):
         shard = f'{name}-part-{part}'
         job, _, batch = comparison_part(directory, jobs, manifest, name, owner, kind, part)
         if successful and job['conclusion'] != 'success':
@@ -532,9 +535,9 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
                                              require_replacement=require_replacement)
             except REVIEW_ERRORS as exc:
                 if panel:
-                    name, owner, _, split = split_assignment(target, panel, jobs, manifest)
-                    if split:
-                        diagnose_parts(directory, jobs, manifest, name, owner, panel)
+                    name, owner, _, parts = split_assignment(target, panel, jobs, manifest)
+                    if parts:
+                        diagnose_parts(directory, jobs, manifest, name, owner, panel, parts)
                 if kind != 'all':
                     raise
                 errors.append(f'{target} {panel}: {exc}')
@@ -554,7 +557,7 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                require_child_push=False, require_flush_exits=False, require_group_push=False, require_lease_exits=False,
                require_includes=False, require_publication=None, require_atomic=False, require_destinations=False,
                require_helper_times=False, require_readers=False, require_replacement=False):
-    name, owner, phases, split = split_assignment(platform, kind, jobs, manifest)
+    name, owner, phases, parts = split_assignment(platform, kind, jobs, manifest)
     if require_helper_times:
         phases[1:1] = HELPER_STEPS
     job, artifact = evidence(jobs, manifest, name, owner, phases)
@@ -564,11 +567,11 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
               f"{name} job conclusion={job['conclusion']}")
         if kind:
             rows = results.load_zip(stream)
-            if split:
-                check_parts(directory, jobs, manifest, name, owner, kind, rows, successful=job['conclusion'] == 'success')
+            if parts:
+                check_parts(directory, jobs, manifest, name, owner, kind, rows, parts, successful=job['conclusion'] == 'success')
             elif any('part' in row for row in rows):
                 raise ValueError(f'{name}: partitioned rows without assigned parts')
-            if results.review(rows, kind, self_test=platform == 'self'):
+            if results.review(rows, kind, self_test=platform == 'self', parts=parts):
                 failed_rows(rows)
                 raise ValueError(f'{name}: failed or different scenarios')
             results.timings(rows)
