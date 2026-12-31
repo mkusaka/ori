@@ -9,7 +9,7 @@ use fori_repo::{Layout, RefStorage};
 pub(super) mod ambiguity;
 use ambiguity::Hint;
 pub(super) mod push;
-mod reflog;
+pub(crate) mod reflog;
 
 pub(super) fn refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>> {
     refs_with_sync(layout, false)
@@ -180,7 +180,8 @@ fn base<H: HashKind>(
     report: bool,
     source: &mut Source<'_, H>,
 ) -> Result<Revision<H>> {
-    let display = matches!(source, Source::Display(_));
+    let display = matches!(source, Source::Display(..));
+    let listing = matches!(source, Source::Parse(_, _, Logs::Listing) | Source::Display(_, Logs::Listing));
     let warn_reflog = !matches!(source, Source::Parse(..)) || report;
     if let Some(id) = Id::from_hex(name) {
         return Ok(Revision { id, name: None, mode: None });
@@ -258,7 +259,7 @@ fn base<H: HashKind>(
             }
             (name, None)
         } else {
-            let selector = reflog::Selector::parse(suffix)?;
+            let selector = reflog::Selector::parse(suffix, listing)?;
             if branch.ends_with(b"}") {
                 // Resolve one branch shorthand before consulting its reflog. Do
                 // not recurse through an unbounded chain of user selectors.
@@ -279,6 +280,18 @@ fn base<H: HashKind>(
         b"" | b"@" => b"HEAD".as_slice(),
         other => other,
     };
+    if let Some(selector) = log
+        && listing
+    {
+        let found = reflog::lookup(ctx, &*store, name, true, warn_reflog)?.ok_or_else(missing)?;
+        let id = if let Some(full) = found.log_name() {
+            let entries = store.reflog(RefName::new(full)?)?;
+            selector.select_log(&entries, found.id, name, full, warn_reflog)?
+        } else {
+            selector.empty(found.id, &found.name)?
+        };
+        return Ok(Revision { id, name: None, mode: None });
+    }
     // Git refs.c:ref_rev_parse_rules. The remote's default branch comes
     // after a literal remote-tracking name, not before it.
     let mut rules = REF_RULES.iter();
@@ -317,7 +330,7 @@ fn base<H: HashKind>(
             id = selector.select(&*store, id, name, log_ref, warn_reflog)?;
         }
         let warn = shorthand.is_some() || display && matches!(hint, Hint::Committish);
-        if (matches!(source, Source::Parse(_, Some(_))) || warn)
+        if (matches!(source, Source::Parse(_, Some(_), _)) || warn)
             && log.is_none()
             && ctx.repo.config.boolean("core.warnambiguousrefs", true)?
         {
@@ -327,7 +340,7 @@ fn base<H: HashKind>(
                 if let Some(reference) = ref_candidate(&other)
                     && store.resolve(reference)?.id.is_some()
                 {
-                    if let Source::Parse(_, Some(ambiguous)) = source {
+                    if let Source::Parse(_, Some(ambiguous), _) = source {
                         **ambiguous = true;
                     }
                     if report || warn && !matches!(source, Source::Parse(..)) {
@@ -630,7 +643,7 @@ pub(super) fn parse_arg<H: HashKind>(
     report: bool,
     loaded: &mut bool,
 ) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, hint, report, Source::Parse(loaded, None))
+    resolve_using(ctx, arg, hint, report, Source::Parse(loaded, None, Logs::Strict))
 }
 
 pub(super) fn parse_named<H: HashKind>(
@@ -640,8 +653,26 @@ pub(super) fn parse_named<H: HashKind>(
     report: bool,
     loaded: &mut bool,
 ) -> Result<(Revision<H>, bool)> {
+    parse_with_logs(ctx, arg, hint, report, loaded, Logs::Strict)
+}
+
+// Writers using parse_named must not silently switch to a later ref with a log.
+#[derive(Clone, Copy)]
+pub(super) enum Logs {
+    Strict,
+    Listing,
+}
+
+pub(super) fn parse_with_logs<H: HashKind>(
+    ctx: &Context<'_>,
+    arg: &[u8],
+    hint: Hint,
+    report: bool,
+    loaded: &mut bool,
+    logs: Logs,
+) -> Result<(Revision<H>, bool)> {
     let mut ambiguous = false;
-    let rev = resolve_using(ctx, arg, hint, report, Source::Parse(loaded, Some(&mut ambiguous)))?;
+    let rev = resolve_using(ctx, arg, hint, report, Source::Parse(loaded, Some(&mut ambiguous), logs))?;
     Ok((rev, ambiguous))
 }
 
@@ -651,9 +682,9 @@ pub(super) fn original<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Rev
 
 enum Source<'a, H: HashKind> {
     Original,
-    Parse(&'a mut bool, Option<&'a mut bool>),
+    Parse(&'a mut bool, Option<&'a mut bool>, Logs),
     Logical(Option<&'a ObjectStore<H>>),
-    Display(&'a ObjectStore<H>),
+    Display(&'a ObjectStore<H>, Logs),
 }
 
 pub(super) fn strict_in<H: HashKind>(ctx: &Context<'_>, arg: &[u8], objects: &ObjectStore<H>) -> Result<Revision<H>> {
@@ -662,7 +693,11 @@ pub(super) fn strict_in<H: HashKind>(ctx: &Context<'_>, arg: &[u8], objects: &Ob
 
 /// Keep suffix traversal on the display command's existing object store.
 pub(super) fn resolve_in<H: HashKind>(ctx: &Context<'_>, arg: &[u8], objects: &ObjectStore<H>) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, Hint::Any, false, Source::Display(objects))
+    resolve_using(ctx, arg, Hint::Any, false, Source::Display(objects, Logs::Strict))
+}
+
+pub(super) fn show_object<H: HashKind>(ctx: &Context<'_>, arg: &[u8], objects: &ObjectStore<H>) -> Result<Revision<H>> {
+    resolve_using(ctx, arg, Hint::Any, false, Source::Display(objects, Logs::Listing))
 }
 
 pub(super) fn display_commit<H: HashKind>(
@@ -670,7 +705,7 @@ pub(super) fn display_commit<H: HashKind>(
     arg: &[u8],
     objects: &ObjectStore<H>,
 ) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, Hint::Committish, false, Source::Display(objects))
+    resolve_using(ctx, arg, Hint::Committish, false, Source::Display(objects, Logs::Listing))
 }
 
 // A search expression can itself contain a closing brace, e.g. a{2}.
@@ -733,12 +768,12 @@ fn resolve_using<H: HashKind>(
     let mut replacements = match source {
         Source::Original => Overrides::default(),
         Source::Logical(_) | Source::Parse(..) => crate::ranges::replacements(ctx)?,
-        Source::Display(_) => crate::ranges::display_overrides(ctx)?,
+        Source::Display(..) => crate::ranges::display_overrides(ctx)?,
     };
     if !suffix.is_empty() && !matches!(source, Source::Original) {
         crate::ranges::read_ancestry(ctx, &mut replacements)?;
     }
-    let objects = if let Source::Display(objects) | Source::Logical(Some(objects)) = source {
+    let objects = if let Source::Display(objects, _) | Source::Logical(Some(objects)) = source {
         objects
     } else {
         owned = ctx.objects()?;
@@ -747,7 +782,7 @@ fn resolve_using<H: HashKind>(
     let mut buf = Vec::new();
     let report_peel = report || matches!(source, Source::Parse(..));
     let mut on_commit = || {
-        if let Source::Parse(loaded, _) = &mut source
+        if let Source::Parse(loaded, _, _) = &mut source
             && !**loaded
         {
             crate::ranges::commit_graph(ctx, &replacements)?;

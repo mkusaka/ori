@@ -504,9 +504,9 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                         if !quiet {
                             return Err(e);
                         }
-                        // A missing name is a failed lookup; an out-of-range log index is fatal even with -q.
+                        // Empty and exhausted reflogs are fatal even with -q, unlike missing names.
                         return Ok(
-                            if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("log for '")) {
+                            if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("log for ")) {
                                 ExitStatus::Fatal
                             } else {
                                 ExitStatus::Failure
@@ -535,10 +535,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                         if is_path(ctx, &path, output_prefix.is_some()) {
                             continue;
                         }
-                        if spec.starts_with(b":/")
-                            || (revision::split_path(spec).1.is_none()
-                                && (revision::upstream_selector(spec) || !spec.windows(2).any(|s| s == b"@{")))
-                        {
+                        if spec.starts_with(b":/") || revision::split_path(spec).1.is_none() {
                             ctx.out.write_all(&output).map_err(crate::output_error)?;
                             if spec.starts_with(b"-") {
                                 return Err(Error::invalid(format!(
@@ -915,7 +912,14 @@ impl<H: HashKind> Lookup<H> {
     ) -> Result<(revision::Revision<H>, bool)> {
         let (mut rev, mut ambiguous) = match spec.strip_prefix(b":") {
             Some(path) => (revision::index_path(ctx, path, &mut self.index)?, false),
-            None => revision::parse_named::<H>(ctx, spec, hint, report, &mut self.graph_loaded)?,
+            None => revision::parse_with_logs::<H>(
+                ctx,
+                spec,
+                hint,
+                report,
+                &mut self.graph_loaded,
+                revision::Logs::Listing,
+            )?,
         };
         if !ambiguous && (4..=2 * H::LEN).contains(&spec.len()) && spec.iter().all(u8::is_ascii_hexdigit) {
             let warn = ctx.repo.config.boolean("core.warnambiguousrefs", true)?;

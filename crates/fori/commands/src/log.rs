@@ -1416,7 +1416,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             {
                 continue;
             }
-            let id = revision::resolve_in(ctx, arg, &store).map_err(|err| list.range_error(index, arg, err))?.id;
+            let id = revision::show_object(ctx, arg, &store).map_err(|err| list.range_error(index, arg, err))?.id;
             add(&mut range, id, arg)?;
         }
         if !headings.is_empty() {
@@ -1432,7 +1432,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         let id = match head {
             Some(id) => id,
             None => {
-                let resolved = revision::resolve_in(ctx, arg, &store).map_err(|err| list.range_error(0, arg, err))?;
+                let resolved = revision::show_object(ctx, arg, &store).map_err(|err| list.range_error(0, arg, err))?;
                 if opts.blob_textconv
                     && let Some(diff) = &opts.diff
                     && let Some(mode) = resolved.mode

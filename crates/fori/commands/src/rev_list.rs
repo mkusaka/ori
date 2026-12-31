@@ -420,6 +420,7 @@ impl<'a> Listing<'a> {
             return self.invalid_revision(index, arg);
         }
         if (revision::upstream_selector(arg)
+            || !self.quiet && arg.windows(2).any(|part| part == b"@{")
             || revision::message_search(arg)
             || self.explicit_paths && ranges::object_path(arg))
             && revision::is_missing(&err)

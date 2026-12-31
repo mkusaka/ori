@@ -1,6 +1,8 @@
 //! Render the whole record in one pretty-format pass. Reflog values are data, not format strings.
 use super::MergeDiff;
-use crate::{Context, ExitStatus, for_each_ref::object::date_value, pretty, ranges::groups, revision};
+use crate::{
+    Context, ExitStatus, for_each_ref::object::date_value, pretty, ranges::groups, revision, revision::reflog::Selector,
+};
 use fori_core::{Error, HashKind, ObjectKind, Result};
 use fori_refs::{RefName, RefStore};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
@@ -374,7 +376,8 @@ fn display<H: HashKind>(
         Err(e) => Err(e),
     };
     // Repeated selectors have independent cursors over one physical log.
-    let mut cache = std::collections::HashMap::<Vec<u8>, std::rc::Rc<fori_refs::Reflog<H>>>::new();
+    type SharedLog<H> = std::rc::Rc<fori_refs::Reflog<H>>;
+    let mut cache = std::collections::HashMap::<Vec<u8>, SharedLog<H>>::new();
     let mut read = |reference: RefName<'_>| -> Result<_> {
         if let Some(log) = cache.get(reference.as_bytes()) {
             return Ok(Some(log.clone()));
@@ -386,6 +389,22 @@ fn display<H: HashKind>(
         cache.insert(reference.as_bytes().to_vec(), log.clone());
         Ok(Some(log))
     };
+    // reflog-walk.c:read_complete_reflog tries these spellings before DWIM,
+    // even when the revision itself resolved to a same-named tag.
+    fn direct<H: HashKind>(
+        short: &[u8],
+        mut read: impl FnMut(RefName<'_>) -> Result<Option<SharedLog<H>>>,
+    ) -> Result<Option<(Vec<u8>, SharedLog<H>)>> {
+        for prefix in [b"refs/".as_slice(), b"refs/heads/"] {
+            let name = [prefix, short].concat();
+            if let Some(log) = read(RefName::new(&name)?)?
+                && log.entries().next().is_some()
+            {
+                return Ok(Some((name, log)));
+            }
+        }
+        Ok(None)
+    }
     let mut logs = Vec::new();
     for (target, negative) in targets {
         let check = |name: &[u8], id| {
@@ -402,17 +421,11 @@ fn display<H: HashKind>(
                     if !check(short, id)? {
                         return Ok(());
                     }
-                    // read_complete_reflog tries refs/<name> and refs/heads/<name> before DWIM.
-                    if short != full {
-                        for prefix in [b"refs/".as_slice(), b"refs/heads/"] {
-                            let name = [prefix, short].concat();
-                            if let Some(log) = read(RefName::new(&name)?)?
-                                && log.entries().next().is_some()
-                            {
-                                logs.push((name, log, short.to_vec(), None, None));
-                                return Ok(());
-                            }
-                        }
+                    if short != full
+                        && let Some((name, log)) = direct(short, &mut read)?
+                    {
+                        logs.push((name, log, short.to_vec(), None, None));
+                        return Ok(());
                     }
                     let reference = RefName::new(full)?;
                     let mut log = read(reference)?;
@@ -466,15 +479,29 @@ fn display<H: HashKind>(
                 } else {
                     requested
                 };
-                let full = if stash_list {
-                    crate::reflog::find(refs, label)?
-                        .ok_or_else(|| Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input))))?
+                let selector = start.map(Selector::decimal).or_else(|| cutoff.map(Selector::Time));
+                let (full, target, tip) = if !stash_list
+                    && let Some(found) = revision::reflog::lookup(ctx, refs, requested, selector.is_some(), true)?
+                {
+                    (found.name, found.target, Some(found.id))
                 } else {
-                    crate::reflog::resolve(refs, label)?
+                    let full = if stash_list {
+                        crate::reflog::find(refs, label)?.ok_or_else(|| {
+                            Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input)))
+                        })?
+                    } else if selector.is_some() {
+                        return Err(if path_args.is_empty() {
+                            revision::unknown_argument(input)
+                        } else {
+                            Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input)))
+                        });
+                    } else {
+                        crate::reflog::resolve(refs, label)?
+                    };
+                    let target = refs.resolve(RefName::new(&full)?)?;
+                    (full, target.name, target.id)
                 };
-                let reference = RefName::new(&full)?;
-                let target = refs.resolve(reference)?;
-                let mut log = read(reference)?;
+                let mut log = read(RefName::new(&full)?)?;
                 let own = log.is_some();
                 let empty = log.as_ref().is_none_or(|log| log.entries().next().is_none());
                 // read_complete_reflog tries the literal label, refs/<label> and
@@ -484,45 +511,45 @@ fn display<H: HashKind>(
                     && (empty
                         || (full.strip_prefix(b"refs/") != Some(label)
                             && full.strip_prefix(b"refs/heads/") != Some(label)));
-                // refs.c:read_ref_at validates historical selectors before the walk can
-                // follow an empty symbolic log. A missing log and @{0} still fall back.
-                let historical = start.is_some_and(|n| n != 0) || cutoff.is_some();
-                if own && empty && historical && !stash_list {
-                    return Err(Error::invalid(format!("log for {} is empty", String::from_utf8_lossy(&full))));
+                // Validate the revision against its own log before the walk follows
+                // an empty symbolic log. Only an absent log falls back for lookup.
+                let follow = empty && (!stash_list || start.unwrap_or(0) == 0) && tip.is_some() && target != full;
+                if follow && !own {
+                    log = read(RefName::new(&target)?)?;
                 }
-                if empty && (!stash_list || start.unwrap_or(0) == 0) && target.id.is_some() && target.name != full {
-                    log = read(RefName::new(&target.name)?)?;
+                if stash_list {
+                    if let Some(n) = start.filter(|&n| n != 0)
+                        && log.as_ref().is_none_or(|log| log.at_index(n).is_none())
+                    {
+                        let count = log.as_ref().map_or(0, |log| log.entries().count());
+                        if count == 0 {
+                            return Err(revision::reflog::empty(&full));
+                        }
+                        let name = String::from_utf8_lossy(&full);
+                        return Err(Error::invalid(format!("log for '{name}' only has {count} entries")));
+                    }
+                } else if let Some(mut id) = tip {
+                    if let Some(selector) = selector {
+                        let selected = if follow && !own { &target } else { &full };
+                        if let Some(log) = &log {
+                            id = selector.select_log(log, id, requested, selected, true)?;
+                        } else if start != Some(0) {
+                            return Err(revision::reflog::empty(selected));
+                        }
+                    }
+                    if !check(input, id)? {
+                        continue;
+                    }
                 }
-                let full = if dwim && !own { target.name } else { full };
-                let label = if dwim { full.as_slice() } else { label };
-                if let Some(n) = start.filter(|&n| n != 0)
-                    && log.as_ref().is_none_or(|log| log.at_index(n).is_none())
-                {
-                    let count = log.as_ref().map_or(0, |log| log.entries().count());
-                    let name = String::from_utf8_lossy(if count == 0 || stash_list {
-                        &full
-                    } else if requested.is_empty() {
-                        full.strip_prefix(b"refs/heads/").unwrap_or(&full)
-                    } else {
-                        requested
-                    });
-                    return Err(Error::invalid(if count == 0 {
-                        format!("log for {name} is empty")
-                    } else {
-                        format!("log for '{name}' only has {count} entries")
-                    }));
-                }
-                let tip = match (start, cutoff) {
-                    (Some(n), _) if n != 0 => log.as_ref().and_then(|log| log.at_index(n)),
-                    (_, Some(time)) => log.as_ref().and_then(|log| log.at_time(time)),
-                    _ => target.id,
-                };
-                if !stash_list
-                    && let Some(id) = tip
-                    && !check(input, id)?
-                {
+                if dwim && let Some((name, log)) = direct(label, &mut read)? {
+                    logs.push((name, log, label.to_vec(), start, cutoff));
                     continue;
                 }
+                if follow && own {
+                    log = read(RefName::new(&target)?)?;
+                }
+                let full = if dwim && !own { target } else { full };
+                let label = if dwim { full.as_slice() } else { label };
                 if let Some(log) = log {
                     let label = label.to_vec();
                     logs.push((full, log, label, start, cutoff));

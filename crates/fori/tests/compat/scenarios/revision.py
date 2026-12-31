@@ -317,6 +317,103 @@ def selectors(r):
     yield step('rev-parse', 'topic@{0}')
 
 
+def selector_reads(*names):
+    for name in names:
+        yield step('rev-parse', '--verify', name)
+        yield step('rev-parse', '--verify', '-q', name)
+        yield step('rev-parse', name)
+        yield step('log', '-1', '--format=%s', name)
+        yield step('show', '-s', '--format=%s', name)
+        yield step('rev-list', '--count', name)
+
+
+def selector_empty(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('reflog', 'expire', '--expire=all', 'HEAD')
+    yield from selector_reads('HEAD@{0}', 'HEAD@{1}', 'HEAD@{2023-11-14 22:13:20 +0000}')
+
+
+def selector_symbolic(r):
+    seed(r)
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/main')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('reflog', 'expire', '--expire=all', 'refs/heads/alias')
+    yield from selector_reads('alias@{1}')
+    r.setup('reflog', 'drop', 'refs/heads/alias')
+    yield from selector_reads('alias@{1}', 'alias@{3}')
+
+
+def selector_dropped(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('reflog', 'drop', 'HEAD')
+    yield from selector_reads('HEAD@{1}', 'HEAD@{100000001}')
+    r.setup('reflog', 'expire', '--expire=all', 'refs/heads/main')
+    yield from selector_reads('HEAD@{1}')
+
+
+def selector_implicit(r):
+    seed(r)
+    yield from selector_reads('@{2}', '@{100000001}')
+    r.setup('reflog', 'drop', 'refs/heads/main')
+    yield from selector_reads('@{0}', '@{1}', 'main@{0}')
+
+
+def selector_collision(r):
+    seed(r)
+    r.setup('branch', 'dual')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('tag', 'dual')
+    yield from selector_reads('dual@{0}', 'dual@{1}')
+    yield step('log', '-g', '--format=%gD:%s', 'dual', 'dual@{0}')
+    yield step('rev-list', '-g', '--count', 'dual@{0}')
+
+
+def selector_ambiguous(r):
+    seed(r)
+    r.setup('branch', 'both')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('tag', '--create-reflog', 'both')
+    yield from selector_reads('both@{0}', 'both@{1}')
+    yield step('reflog', 'show', '--format=%gD:%s', 'both@{0}')
+    yield step('log', '-g', '--format=%gD:%s', 'both')
+    r.setup('config', 'core.warnAmbiguousRefs', 'false')
+    yield step('log', '-g', '--format=%gD:%s', 'both@{0}')
+    yield step('rev-parse', 'both@{0}')
+
+
+def selector_absent(r):
+    seed(r)
+    r.setup('tag', 'plain')
+    yield from selector_reads('plain@{0}')
+    yield step('log', '-g', 'plain@{0}')
+    yield step('reflog', 'show', 'plain@{1}')
+    yield step('rev-list', '-g', '--count', 'plain@{0}')
+    yield step('log', 'plain@{1}', '--')
+
+
+def selector_epoch(r):
+    seed(r)
+    r.env['GIT_COMMITTER_DATE'] = '@1700000010 +0000'
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    yield from selector_reads('HEAD@{@1700000005}', 'HEAD@{@1700000010}')
+    for value in ('99999999', '100000000', '1700000005', '1700000010', '@1700000005'):
+        name = 'HEAD@{' + value + '}'
+        yield step('log', '-g', '--format=%gD:%s', name)
+        yield step('rev-list', '-g', '--count', name)
+
+
+def selector_old_date(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    for ref in ('HEAD', 'main', ''):
+        name = ref + '@{2001-02-03 04:05:06 +0000}'
+        yield step('log', '-g', '--format=%gD:%s', name)
+        yield step('reflog', 'show', '--format=%gd:%s', name)
+        yield step('rev-list', '-g', '--count', name)
+
+
 def split_failure(r):
     seed(r)
     r.setup('tag', 'parent')
@@ -4022,6 +4119,15 @@ cases = {
     'revision.local-upstream': local_upstream,
     'revision.metadata-names': metadata_names,
     'revision.selectors': selectors,
+    'revision.selector-empty': selector_empty,
+    'revision.selector-symbolic': selector_symbolic,
+    'revision.selector-dropped': selector_dropped,
+    'revision.selector-implicit': selector_implicit,
+    'revision.selector-collision': selector_collision,
+    'revision.selector-ambiguous': selector_ambiguous,
+    'revision.selector-absent': selector_absent,
+    'revision.selector-epoch': selector_epoch,
+    'revision.selector-old-date': selector_old_date,
     'revision.counts': counts,
     'revision.bitmap': bitmap,
     'revision.bitmap-layers': bitmap_layers,
