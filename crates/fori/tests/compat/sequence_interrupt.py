@@ -299,6 +299,7 @@ def check_retry(base, trace, kind):
         check_private_joins(base/'private-joins', kind)
         check_branch_resets(base/'branch-resets', kind)
         check_reset_targets(base/'reset-targets', kind)
+        check_root_checkpoint(base/'root-checkpoint', kind)
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
         check_graph_exec(base/'graph-exec', kind)
@@ -1545,6 +1546,62 @@ def check_generated_labels(base, kind):
         assert r.state(raw=True) == before and not (r.root/'.git/editor').exists()
         assert not (r.root/'.git/rebase-merge').exists()
         r.setup('fsck', '--strict')
+
+
+def check_root_checkpoint(base, kind):
+    for stage in ('editor', 'exec', 'continue'):
+        for event in ('delete', 'move', 'replace'):
+            if stage == 'continue' and event == 'replace':
+                continue
+            r = Repo(base/stage/event, TOOLS[0], kind)
+            divergence(r, False)
+            r.setup('mktree', data=b'')
+            original = r.setup('rev-parse', 'HEAD')
+            directory = r.root/'.git/rebase-merge'
+            marker = directory/'squash-onto'
+            change = {'delete': 'rm "$p"', 'move': 'echo "$OLD" >"$p"',
+                      'replace': 'cp "$p" copy && mv copy "$p"'}[event]
+            command = 'p=.git/rebase-merge/squash-onto; '+change
+            args = ['rebase', '-f', '-i', '-r', '--root']
+            r.env.update(OLD=original.strip().decode(), GIT_SEQUENCE_EDITOR=':', GIT_COMMITTER_DATE='1700001000 +0000')
+            if stage == 'editor':
+                r.env['GIT_SEQUENCE_EDITOR'] = command+'; :'
+            elif stage == 'exec':
+                args.extend(['-x', command])
+            else:
+                r.env['GIT_SEQUENCE_EDITOR'] = '''awk '{print} /^reset / {print "break"}' "$1" >new && mv new "$1"; :'''
+                code, _, err = r.call(TOOLS[0], args)
+                assert code == 0 and (directory/'done').read_bytes().endswith(b'break\n'), err
+                if event == 'delete':
+                    marker.unlink()
+                else:
+                    marker.write_bytes(original)
+                args = ['rebase', '--continue']
+                before = r.state(raw=True)
+            code, out, err = r.call(TOOLS[1], args)
+            assert code == 128 and not out, (stage, event, code, err)
+            if stage == 'continue':
+                assert b'rebase root checkpoint' in err and r.state(raw=True) == before, err
+            else:
+                assert b'squash-onto changed' in err, err
+            onto = (directory/'onto').read_bytes()
+            assert r.setup('rev-parse', 'main') == original != onto
+            if event == 'delete':
+                assert not marker.exists()
+            else:
+                assert marker.read_bytes() == (original if event == 'move' else onto)
+            if stage == 'editor':
+                assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+            elif stage == 'exec':
+                assert (directory/'git-rebase-todo').read_bytes().startswith(b'pick ')
+                assert r.setup('rev-list', '--count', 'HEAD') == b'1\n'
+            marker.write_bytes(onto)
+            code, _, err = r.call(TOOLS[1], ['rebase', '--continue' if stage == 'continue' else '--abort'])
+            assert code == 0 and not directory.exists(), err
+            assert r.setup('rev-list', '--count', 'HEAD') == b'2\n'
+            if stage != 'continue':
+                assert r.setup('rev-parse', 'HEAD') == original
+            r.setup('fsck', '--strict')
 
 
 def check_reset_targets(base, kind):

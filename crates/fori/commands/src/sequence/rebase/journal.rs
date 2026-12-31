@@ -175,8 +175,9 @@ impl<'a, H: HashKind> Instructions<'a, H> {
     pub(super) fn render(&self, id: Id<H>, raw: &[u8], pick: Option<&mut Vec<u8>>, out: &mut Vec<u8>) -> Result<()> {
         let commit = Commit::<H>::parse(raw)?;
         let start = out.len();
-        let empty = if let (Some(buf), Some(parent)) = (pick, commit.parents().next()) {
-            revision::tree(self.objects, parent, buf)? == commit.tree
+        let empty = if let Some(buf) = pick {
+            let base = commit.parents().next().map(|parent| revision::tree(self.objects, parent, buf)).transpose()?;
+            super::equivalent::empty(base, commit.tree)?
         } else {
             false
         };

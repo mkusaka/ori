@@ -2587,6 +2587,92 @@ def root_equivalent(branch, interactive):
     return run
 
 
+def root_graph(mode):
+    def run(r):
+        r.setup('mktree', data=b'')
+        args = ['-i', '-r', '--root']
+        editor = 'cp "$1" seen; :'
+        if mode in ('one', 'empty-root', 'drop-root', 'empty-linear'):
+            if mode == 'one':
+                r.write('file', b'one\n')
+                r.setup('add', 'file')
+            r.setup('commit', '--allow-empty', '-qm', 'one')
+        elif mode in ('point', 'tail', 'move', 'before', 'after', 'abort', 'side', 'side-abort'):
+            rebase_fork(r)
+        else:
+            divergence(r, False)
+        if mode in ('join', 'force', 'unnamed', 'nonjoin', 'cousins', 'short', 'format'):
+            r.setup('merge', '-qm', 'join', 'topic')
+        if mode == 'tail':
+            r.write('more', b'tail\n')
+            r.setup('commit', '-qam', 'tail')
+        if mode == 'unnamed':
+            r.setup('branch', '-D', 'topic')
+        if mode in ('onto', 'move', 'unrelated', 'second-root'):
+            r.setup('switch', '--orphan', 'new-base')
+            r.write('extra', b'base\n')
+            r.setup('add', 'extra')
+            r.setup('commit', '-qm', 'new')
+            r.setup('switch', '-q', 'main')
+            if mode in ('unrelated', 'second-root'):
+                r.setup('merge', '--allow-unrelated-histories', '-qm', 'unrelated', 'new-base')
+            else:
+                args.extend(['--onto', 'new-base'])
+        if mode == 'other':
+            args.extend(['--onto', 'topic'])
+        if mode == 'empty':
+            r.setup('commit', '--allow-empty', '-qm', 'empty')
+        if mode == 'drop-root':
+            args.append('--no-keep-empty')
+        if mode in ('non', 'nonjoin'):
+            args.remove('-i')
+        if mode in ('amend-linear', 'empty-linear'):
+            args.remove('-r')
+        if mode in ('exec', 'amend', 'amend-linear'):
+            r.env['TEST_GIT'] = str(r.git)
+            args.extend(['-x', 'echo yes >>calls' if mode == 'exec' else '"$TEST_GIT" commit -q --amend -m edited'])
+        if mode == 'short':
+            r.setup('config', 'rebase.abbreviateCommands', 'true')
+        if mode == 'format':
+            r.setup('config', 'rebase.instructionFormat', '%an %h %s')
+        if mode == 'cousins':
+            args[1] = '--rebase-merges=rebase-cousins'
+        stops = {'break': 3, 'before': 1, 'after': 4, 'abort': 4, 'skip': 1, 'side': 8, 'side-abort': 8, 'second-root': 8}
+        if mode in stops:
+            editor += '''; awk '{print} NR==%d {print "break"}' "$1" >new && mv new "$1"; :''' % stops[mode]
+        if mode not in ('same', 'join', 'non', 'nonjoin'):
+            args.insert(0, '-f')
+        r.env.update(GIT_SEQUENCE_EDITOR=editor, GIT_COMMITTER_DATE='1700001000 +0000')
+        original = r.setup('rev-parse', 'HEAD')
+        count = int(r.setup('rev-list', '--count', 'HEAD'))
+        yield step('rebase', *args)
+        directory = r.root/'.git/rebase-merge'
+        if '-i' in args:
+            rows = (r.root/'seen').read_bytes().split(b'# Rebase')[0].splitlines()
+            if mode in ('empty-root', 'empty-linear'):
+                assert any(row.endswith(b' # one # empty') for row in rows), rows
+            if '-r' in args and '--onto' not in args:
+                expected = 2 if mode in ('unrelated', 'second-root') else 1
+                assert sum(row in (b'reset [new root]', b't [new root]') for row in rows) == expected, rows
+            if mode in ('cousins', 'move', 'other', 'onto'):
+                assert b'reset onto' in rows and b'reset [new root]' not in rows
+        if mode in stops:
+            assert (directory/'squash-onto').read_bytes() == (directory/'onto').read_bytes()
+            op = '--abort' if mode in ('abort', 'side-abort') else '--skip' if mode == 'skip' else '--continue'
+            yield step('rebase', op)
+        assert not directory.exists() and not r.setup('for-each-ref', 'refs/rewritten')
+        if mode in ('abort', 'side-abort'):
+            assert r.setup('rev-parse', 'HEAD') == original
+        if mode in ('onto', 'move', 'other'):
+            count += 1
+        assert int(r.setup('rev-list', '--count', 'HEAD')) == count
+        roots = r.setup('rev-list', '--max-parents=0', 'HEAD').splitlines()
+        assert len(roots) == (2 if mode in ('unrelated', 'second-root') else 1)
+        if mode in ('amend', 'amend-linear'):
+            assert r.setup('log', '--format=%s').splitlines() == [b'edited', b'edited']
+    return run
+
+
 def rebase_root_blocked(mode):
     def run(r):
         r.write('a', b'a\n')
@@ -7240,6 +7326,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
             for c in ('cherry-pick', 'revert') for m in ('help', 'config', 'cli')},
          'sequence.todo-lock': locked_todo('cherry-pick'), 'sequence.rebase-todo-lock': locked_todo('rebase'),
          **{'sequence.rebase-root-' + k: rebase_root_order(k) for k in ('reword', 'new', 'newword', 'reorder', 'move')},
+         **{'sequence.rebase-root-graph-'+k: root_graph(k) for k in (
+             'one', 'linear', 'same', 'exec', 'amend', 'amend-linear', 'empty-linear', 'unnamed', 'join', 'force',
+             'short', 'format', 'point', 'tail', 'onto', 'move', 'other', 'break', 'after', 'before', 'abort', 'side',
+             'side-abort', 'cousins', 'empty', 'empty-root', 'drop-root', 'unrelated', 'second-root', 'skip', 'non', 'nonjoin')},
          **{'sequence.root-equivalent-' + str(b) + '-' + str(i): root_equivalent(b, i)
             for b in (False, True) for i in (False, True)},
          **{'sequence.rebase-root-blocked-' + k: rebase_root_blocked(k) for k in ('pick', 'reword')},

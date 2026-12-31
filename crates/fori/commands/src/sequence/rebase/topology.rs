@@ -58,6 +58,12 @@ fn direct_joins(journal: &Journal) -> Result<Vec<Link<'_>>> {
     Ok(links)
 }
 
+pub(super) const NEW_ROOT: &[u8] = b"[new root]";
+
+pub(super) fn reset_key(args: &[u8]) -> &[u8] {
+    if args == NEW_ROOT { NEW_ROOT } else { super::edit::word(args).0 }
+}
+
 pub(super) struct Graph<'a, H: HashKind> {
     pub links: Vec<Link<'a>>,
     pub resets: BTreeMap<Vec<u8>, Id<H>>,
@@ -71,8 +77,16 @@ pub(super) fn links<'a, H: HashKind>(
     objects: &ObjectStore<H>,
     start: &Ready<H>,
     slots: &mut Vec<Option<Ready<H>>>,
+    sentinel: Option<Id<H>>,
 ) -> Result<Graph<'a, H>> {
     let mut graph = Graph { links: Vec::new(), resets: BTreeMap::new(), end: None };
+    let stored = |key: &[u8]| {
+        if key == NEW_ROOT {
+            sentinel.ok_or_else(|| Error::unsupported("new root without a root checkpoint"))
+        } else {
+            crate::ranges::commit(ctx, objects, key)
+        }
+    };
     if !journal.has_labels() {
         return Ok(graph);
     }
@@ -111,7 +125,7 @@ pub(super) fn links<'a, H: HashKind>(
         // last produced slot. Keep that slot available through its label.
         if i == journal.completed && (point != links.len() || external.is_some()) {
             let expected = match external {
-                Some(key) => crate::ranges::commit(ctx, objects, key)?,
+                Some(key) => stored(key)?,
                 None => *published.get(&point).ok_or_else(|| Error::invalid("missing reset label"))?,
             };
             if expected != start.tip {
@@ -139,7 +153,7 @@ pub(super) fn links<'a, H: HashKind>(
                 match (i < journal.completed, store.read(RefName::new(&full)?)?) {
                     (true, Some(fori_refs::Target::Direct(tip, _))) => {
                         if let Some(fork) = external {
-                            if crate::ranges::commit(ctx, objects, fork)? != tip {
+                            if stored(fork)? != tip {
                                 return Err(Error::invalid("rebase label no longer matches its external fork"));
                             }
                             graph.resets.insert(fork.to_vec(), tip);
@@ -154,7 +168,10 @@ pub(super) fn links<'a, H: HashKind>(
                 continue;
             }
             b"reset" | b"t" => {
-                let key = arg()?;
+                let key = reset_key(super::edit::word(journal.line(i)?).1);
+                if key == NEW_ROOT {
+                    graph.resets.insert(key.to_vec(), stored(key)?);
+                }
                 if let Some(&location) = labels.get(key) {
                     (point, external) = location;
                 } else if !matches!(key, b"HEAD" | b"@") {
@@ -612,10 +629,12 @@ pub(super) fn generate<H: HashKind>(
     replay: &[Id<H>],
     head: Id<H>,
     join: Option<Id<H>>,
-    upstream: Option<Id<H>>,
+    base: (Option<Id<H>>, &super::Request<'_>),
     lines: &Instructions<'_, H>,
 ) -> Result<Vec<u8>> {
     let objects = machine.objects;
+    let (upstream, request) = base;
+    let initial = if request.root && request.onto.is_empty() && !request.cousins { NEW_ROOT } else { b"onto" };
     let selected: BTreeSet<_> = ids.iter().copied().collect();
     let mut raw = Vec::new();
     // The graph walk omits merge commits from `selected`, so the first
@@ -631,13 +650,13 @@ pub(super) fn generate<H: HashKind>(
     objects.read(&merge, &mut raw)?;
     let tip = Commit::<H>::parse(&raw)?;
     let mut parents = tip.parents();
-    let first = parents.next().ok_or_else(|| Error::unsupported("root merge"))?;
+    let first = parents.next().unwrap_or(head);
     let side = parents.next();
     if parents.next().is_some() {
         return Err(Error::unsupported("octopus rebase"));
     }
-    let main = chain(objects, &selected, if side.is_some() { first } else { head }, false)?;
-    let mut body = b"label onto\n\nreset onto\n".to_vec();
+    let main = chain(objects, &selected, if side.is_some() { first } else { head }, request.root)?;
+    let mut body = [b"label onto\n\nreset ".as_slice(), initial, b"\n"].concat();
     let mut buf = Vec::new();
     // Walk the full topology even when an equivalent patch drops a branch tip.
     let replay: BTreeSet<_> = replay.iter().copied().collect();
@@ -683,7 +702,7 @@ pub(super) fn generate<H: HashKind>(
                 reset(&mut body, machine, fork, &used, lines)?;
             }
         } else {
-            body.extend_from_slice(b"onto");
+            body.extend_from_slice(initial);
         }
         body.push(b'\n');
         picks(&mut body, common)?;
@@ -696,7 +715,7 @@ pub(super) fn generate<H: HashKind>(
         body.extend_from_slice(b"label ");
         body.extend_from_slice(label);
         body.extend_from_slice(b"\n\nreset ");
-        body.extend_from_slice(point.as_deref().unwrap_or(b"onto"));
+        body.extend_from_slice(point.as_deref().unwrap_or(initial));
         if let Some(id) = common.last() {
             let mut data = Vec::new();
             objects.read(id, &mut data)?;

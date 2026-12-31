@@ -448,6 +448,7 @@ struct Original<'a, H: HashKind> {
     notes: crate::notes::rewrite::Rewrite,
 }
 struct Chain<H: HashKind> {
+    sentinel: Option<Id<H>>,
     resets: std::collections::BTreeMap<Vec<u8>, Id<H>>,
     pending: fori_diff::merge::Plan<H>,
     picks: Vec<Pick<H>>,
@@ -504,16 +505,19 @@ fn prepare<H: HashKind>(
     request: &Request<'_>,
     start: Ready<H>,
     mut pending: fori_diff::merge::Plan<H>,
-    program: (&[fold::Step<H>], &Journal),
+    program: (&[fold::Step<H>], &Journal, Option<Id<H>>),
     basis: Ready<H>,
 ) -> Result<Chain<H>> {
-    let (ids, journal) = program;
+    let (ids, journal, sentinel) = program;
     if ids.iter().any(|s| s.mode.edits_fold() || s.mode == fold::Mode::Reword) || journal.edits_merge() {
         continue_pick::check_todo(ctx)?;
     }
     let mut slots = Vec::new();
     let topology::Graph { links, resets, end } =
-        topology::links(ctx, journal, machine.refs, machine.objects, &start, &mut slots)?;
+        topology::links(ctx, journal, machine.refs, machine.objects, &start, &mut slots, sentinel)?;
+    let fork_tree = |id, buf: &mut Vec<u8>| {
+        if sentinel == Some(id) { hash_object(ObjectKind::Tree, b"") } else { revision::tree(machine.objects, id, buf) }
+    };
     let fork = |key: &[u8]| match resets.get(key) {
         Some(&id) => Ok(id),
         None => ranges::commit(ctx, machine.objects, key),
@@ -563,7 +567,7 @@ fn prepare<H: HashKind>(
             }
             if let Some(key) = link.external {
                 tip = fork(key)?;
-                tree = revision::tree(machine.objects, tip, &mut scratch)?;
+                tree = fork_tree(tip, &mut scratch)?;
             } else {
                 (tip, tree) = slot(&slots, link.parent)?;
             }
@@ -608,11 +612,11 @@ fn prepare<H: HashKind>(
                     // Later joins can have a private first parent. The stored
                     // root of the replay is the ancestry witness for each fork.
                     let (root, _) = slot(&slots, 0)?;
-                    if !ranges::history(ctx, machine.objects)?.is_ancestor(base, root)? {
+                    if base != root && !ranges::history(ctx, machine.objects)?.is_ancestor(base, root)? {
                         return Err(Error::unsupported("unrelated rebase fork"));
                     }
                     let (parent, side) = slot(&slots, *other)?;
-                    (revision::tree(machine.objects, base, &mut Vec::new())?, parent, side)
+                    (fork_tree(base, &mut Vec::new())?, parent, side)
                 }
             };
             let merged = integrate([base_tree, tree, side], &machine.strategy, &pending)?;
@@ -665,7 +669,7 @@ fn prepare<H: HashKind>(
         // The synthetic empty commit is a checkout target, never an
         // ancestor of the rewritten history. A reordered original root
         // after that first pick is an ordinary patch, not a fast-forward.
-        let new_root = request.root && request.onto.is_empty() && tip == start.tip;
+        let new_root = sentinel == Some(tip);
         let redundant = step.merged.root == tree && original.tree != step.base;
         let commit = if folding && redundant && request.redundant == Redundant::Drop {
             Outcome::Drop
@@ -722,12 +726,12 @@ fn prepare<H: HashKind>(
     {
         if let Some(key) = link.external {
             tip = fork(key)?;
-            tree = revision::tree(machine.objects, tip, &mut scratch)?;
+            tree = fork_tree(tip, &mut scratch)?;
         } else {
             (tip, tree) = slot(&slots, link.parent)?;
         }
     }
-    Ok(Chain { resets, pending, picks, start, end: Ready { tip, tree } })
+    Ok(Chain { sentinel, resets, pending, picks, start, end: Ready { tip, tree } })
 }
 
 pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<bool> {
@@ -872,13 +876,23 @@ fn changed_stash<H: HashKind>(id: Id<H>) -> Error {
 
 impl<H: HashKind> Receipt<H> {
     fn read(dir: &std::path::Path) -> Result<Option<Self>> {
+        Self::load(dir, "autostash")
+    }
+    fn root(ctx: &Context<'_>, expected: Option<Id<H>>) -> Result<Option<Self>> {
+        let receipt = Self::load(&ctx.repo.layout.git_dir.join("rebase-merge"), "squash-onto")?;
+        if receipt.map(|r| r.id) != expected {
+            return Err(Error::invalid("squash-onto changed during rebase; inspect the journal before recovering"));
+        }
+        Ok(receipt)
+    }
+    fn load(dir: &std::path::Path, name: &str) -> Result<Option<Self>> {
         use crate::prune_packed::Stamp;
-        let path = dir.join("autostash");
+        let path = dir.join(name);
         let Some(file) = Stamp::get(&path)? else { return Ok(None) };
         let directory = journal::identity(dir)?;
         let (bytes, meta) = crate::bounded::Budget::new(64 * 1024 * 1024).regular_file(&path)?;
         if file != Stamp::from_metadata(&meta) || !file.matches(&path) || directory != journal::identity(dir)? {
-            return Err(Error::invalid("autostash changed while reading the rebase journal"));
+            return Err(Error::invalid(format!("{name} changed while reading the rebase journal")));
         }
         Ok(Some(Self { id: Id::parse(bytes.trim_ascii_end())?, file, directory }))
     }
@@ -1241,9 +1255,7 @@ fn start<H: HashKind>(
         }
     }
     drop(walk);
-    if request.merges
-        && (request.root || request.update_refs || request.autosquash || request.signoff || request.author_date)
-    {
+    if request.merges && (request.update_refs || request.autosquash || request.signoff || request.author_date) {
         return Err(Error::unsupported("combined rebase graph options"));
     }
     // An unchanged merge graph must not move a cousin's fork onto the upstream.
@@ -1327,6 +1339,7 @@ fn start<H: HashKind>(
     let graph_ids = request.merges.then(|| ids.clone());
     equivalent::filter(ctx, &machine, &request, &mut graph, before, range_base, &mut ids)?;
     let mut pending = fori_diff::merge::Plan::default();
+    let sentinel = synthetic.as_ref().map(|_| onto);
     let tree = if let Some((empty, _)) = &synthetic {
         pending.trees.insert(*empty, Vec::new());
         *empty
@@ -1378,7 +1391,7 @@ fn start<H: HashKind>(
                 &ids,
                 before,
                 join,
-                upstream.filter(|id| *id == onto && !request.cousins),
+                (upstream.filter(|id| *id == onto && !request.cousins), &request),
                 &lines,
             )?
         };
@@ -1400,7 +1413,7 @@ fn start<H: HashKind>(
         machine.objects = &inputs.objects;
     }
     let disk = || Ready { tip: current, tree: old };
-    let mut chain = prepare(ctx, &machine, &request, start, pending, (&steps, &journal), disk())?;
+    let mut chain = prepare(ctx, &machine, &request, start, pending, (&steps, &journal, sentinel), disk())?;
     let transaction = has_hook(ctx, "reference-transaction")?;
     if (transaction || has_hook(ctx, "post-index-change")?)
         && chain.picks.iter().any(|p| p.mode != fold::Mode::Pick || !matches!(p.commit, Outcome::Commit(..)))
@@ -1569,6 +1582,7 @@ fn start<H: HashKind>(
     }
     if request.interactive {
         updates.save(ctx)?;
+        let checkpoint = Receipt::root(ctx, sentinel)?;
         let edited = (|| -> Result<_> {
             let (next, order) = match journal.edit(ctx, &objects, machine.minimum, onto)? {
                 edit::Edited::Ready(pair) => pair,
@@ -1580,7 +1594,15 @@ fn start<H: HashKind>(
                 if let Some((empty, _)) = &synthetic {
                     pending.trees.insert(*empty, Vec::new());
                 }
-                chain = prepare(ctx, &machine, &request, Ready { tip: onto, tree }, pending, (&order, &next), disk())?;
+                chain = prepare(
+                    ctx,
+                    &machine,
+                    &request,
+                    Ready { tip: onto, tree },
+                    pending,
+                    (&order, &next, sentinel),
+                    disk(),
+                )?;
                 merge::preflight::target(ctx, &objects, old, chain.end.tree, Some(&chain.pending))?;
             }
             Ok(edit::Edited::Ready(next))
@@ -1588,6 +1610,11 @@ fn start<H: HashKind>(
         check_saved(ctx, false, captured)?;
         check_checkout(&*refs, checkout.0, current)?;
         check_orig()?;
+        if Receipt::root(ctx, sentinel)? != checkpoint {
+            return Err(Error::invalid(
+                "squash-onto changed during rebase editor; inspect the journal before recovering",
+            ));
+        }
         updates.check(ctx)?;
         if matches!(&edited, Ok(edit::Edited::Cancelled) | Err(_))
             && let Some(Receipt { id, .. }) = captured
@@ -2208,11 +2235,13 @@ impl<H: HashKind> Chain<H> {
             // when it was empty. Check before deciding the sequence is done.
             if let Some(old) = reload_from.take()
                 && let Some(replacement) =
-                    edit::reload(ctx, machine, request, &journal, cursor, old, head).map_err(|e| match e.reason() {
-                        fori_core::Reason::Unsupported(reason) => {
-                            Error::invalid(format!("cannot resume edited rebase: {reason}"))
+                    edit::reload(ctx, machine, request, (&journal, self.sentinel), cursor, old, head).map_err(|e| {
+                        match e.reason() {
+                            fori_core::Reason::Unsupported(reason) => {
+                                Error::invalid(format!("cannot resume edited rebase: {reason}"))
+                            }
+                            _ => e,
                         }
-                        _ => e,
                     })?
             {
                 journal = replacement.journal;
@@ -2252,8 +2281,11 @@ impl<H: HashKind> Chain<H> {
             // then publish children that were prepared on the previous one.
             let (verb, args) = edit::word(journal.line(pos)?);
             let reset = if matches!(verb, b"reset" | b"t") {
-                let (key, _) = edit::word(args);
+                let key = topology::reset_key(args);
                 let target = match labels.reset(refs, key)? {
+                    None if key == topology::NEW_ROOT => {
+                        self.sentinel.ok_or_else(|| Error::invalid("missing root checkpoint"))?
+                    }
                     Some(id) => id,
                     None if matches!(key, b"HEAD" | b"@") => head,
                     None => {
@@ -2319,6 +2351,7 @@ impl<H: HashKind> Chain<H> {
                     let command = fields.next().map(<[u8]>::trim_ascii_start);
                     let cleanup = ctx.repo.layout.git_dir.join("rebase-merge/refs-to-delete");
                     let prior_cleanup = Stamp::get(&cleanup)?;
+                    let checkpoint = Receipt::root(ctx, self.sentinel)?;
                     let next = match edit::observe(ctx, machine, head, command, request.quiet)? {
                         std::ops::ControlFlow::Break(ExitStatus::Failure) if request.reschedule => {
                             return journal.retry(ctx, pos);
@@ -2331,6 +2364,11 @@ impl<H: HashKind> Chain<H> {
                     if Stamp::get(&cleanup)? != prior_cleanup {
                         return Err(Error::invalid(
                             "refs-to-delete changed during exec; inspect the journal before recovering",
+                        ));
+                    }
+                    if Receipt::root(ctx, self.sentinel)? != checkpoint {
+                        return Err(Error::invalid(
+                            "squash-onto changed during exec; inspect the journal before recovering",
                         ));
                     }
                     labels.check(refs)?;

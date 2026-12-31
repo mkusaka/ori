@@ -567,7 +567,28 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         state::discard(ctx, "rebase-merge/dropped")?;
     }
     let updates = super::updates::Updates::resume(ctx, &journal)?;
-    let sentinel = read(&dir, "squash-onto")?.map(|raw| Id::<H>::parse(raw.trim_ascii_end())).transpose()?;
+    let checkpoint = super::Receipt::<H>::load(&dir, "squash-onto")?;
+    let sentinel = checkpoint.map(|r| r.id);
+    // Never drop a real parent on the authority of a displaced root marker.
+    if let Some(id) = sentinel {
+        let mut raw = Vec::new();
+        objects.read(&id, &mut raw)?;
+        let root = fori_history::Commit::<H>::parse(&raw)?;
+        if id != onto
+            || root.parents().next().is_some()
+            || !root.message().is_empty()
+            || !super::equivalent::empty(None, root.tree)?
+        {
+            return Err(Error::invalid("invalid rebase root checkpoint"));
+        }
+    } else {
+        for i in 0..journal.count() {
+            let (op, args) = super::edit::word(journal.line(i)?);
+            if matches!(op, b"reset" | b"t") && args == super::topology::NEW_ROOT {
+                return Err(Error::invalid("missing rebase root checkpoint"));
+            }
+        }
+    }
     let signoff = read(&dir, "signoff")?.is_some();
     // The stopped message already has trailers. The remaining picks need
     // the arguments persisted by the process that started the rebase.
@@ -822,9 +843,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         &request,
         Ready { tip: placeholder, tree: base },
         pending,
-        (&ids, &journal),
+        (&ids, &journal, sentinel),
         Ready { tip: ancestor, tree: base },
     )?;
+    if super::Receipt::root(ctx, sentinel)? != checkpoint {
+        return Err(Error::invalid("squash-onto changed during rebase continuation"));
+    }
     if fixups.is_none()
         && ids.first().is_some_and(|s| s.mode.edits_fold())
         && ids.get(1).is_some_and(|s| {

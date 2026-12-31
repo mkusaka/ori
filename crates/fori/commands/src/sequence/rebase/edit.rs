@@ -74,12 +74,13 @@ pub(super) fn reload<H: HashKind>(
     ctx: &Context<'_>,
     machine: &super::Replay<'_, H>,
     request: &super::Request<'_>,
-    journal: &super::Journal,
+    program: (&super::Journal, Option<Id<H>>),
     completed: usize,
     old: Id<H>,
     head: Id<H>,
 ) -> Result<Option<Replacement<H>>> {
     let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+    let (journal, sentinel) = program;
     let (done, expected) = journal.split(completed)?;
     let todo = crate::sequence::resume::read(&dir, "git-rebase-todo")?
         .ok_or_else(|| Error::invalid("missing todo after rebase exec"))?;
@@ -94,7 +95,7 @@ pub(super) fn reload<H: HashKind>(
         request,
         super::Ready { tip: head, tree },
         Default::default(),
-        (&steps, &journal),
+        (&steps, &journal, sentinel),
         super::Ready { tip: head, tree },
     )?;
     // The edited HEAD, not a pick in the remaining todo, starts this fold group.

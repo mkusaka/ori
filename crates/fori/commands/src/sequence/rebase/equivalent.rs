@@ -13,6 +13,14 @@ struct Local<H: HashKind> {
     digest: Option<Id<H>>,
 }
 
+pub(super) fn empty<H: HashKind>(base: Option<Id<H>>, tree: Id<H>) -> Result<bool> {
+    Ok(tree
+        == match base {
+            Some(id) => id,
+            None => fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?,
+        })
+}
+
 pub(super) fn filter<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
@@ -36,7 +44,7 @@ pub(super) fn filter<H: HashKind>(
         objects.read(&id, &mut buf)?;
         let commit = Commit::<H>::parse(&buf)?;
         let base = commit.parents().next().map(|id| revision::tree(objects, id, &mut scratch)).transpose()?;
-        if base == Some(commit.tree) {
+        if empty(base, commit.tree)? {
             if request.discard_empty {
                 omit.insert(id);
             }
