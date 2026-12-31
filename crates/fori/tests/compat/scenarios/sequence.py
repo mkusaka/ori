@@ -2307,6 +2307,149 @@ echo '-----END PGP SIGNATURE-----'
     return run
 
 
+REPLAY_SIGNER = b'''#!/bin/sh
+test ! -f .git/broken || exit 1
+for last; do :; done
+case "$1" in
+--status-fd=2)
+    printf '%s|' "$3" >>.git/signed-keys
+    cat >>.git/signed-payload
+    echo '[GNUPG:] SIG_CREATED D 1 10 00 1700000000 ABC' >&2
+    printf '%s\n' '-----BEGIN PGP SIGNATURE-----' fixture '-----END PGP SIGNATURE-----';;
+-Y)
+    printf '%s|' "$6" >>.git/signed-keys
+    cat "$last" >>.git/signed-payload
+    printf '%s\n' '-----BEGIN SSH SIGNATURE-----' fixture '-----END SSH SIGNATURE-----' >"$last.sig";;
+*) exit 1;;
+esac
+'''
+
+
+def replay_signer(r, form='openpgp'):
+    r.write('.git/signer', REPLAY_SIGNER).chmod(0o755)
+    r.setup('config', 'gpg.format', form)
+    r.setup('config', 'gpg.'+form+'.program', './.git/signer')
+    r.setup('config', 'user.signingKey', 'configured')
+
+
+def signed_history(r, command):
+    """Three commits to replay. The second conflicts, the others apply cleanly."""
+    r.write('file', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'topic')
+    for name, data in (('first', b'first\n'), ('file', b'topic\n'), ('last', b'last\n')):
+        r.write(name, data)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'change '+name)
+    if command == 'cherry-pick':
+        r.setup('switch', '-q', 'main')
+    r.write('file', b'ours\n')
+    r.setup('commit', '-qam', 'ours')
+    r.setup('tag', 'start')
+    return 'main..topic' if command == 'cherry-pick' else 'main..topic~'
+
+
+def signed_commits(r):
+    ids = r.setup('rev-list', '--reverse', 'start..HEAD').decode().split()
+    key = b'\ngpgsig ' if r.algo == 'sha1' else b'\ngpgsig-sha256 '
+    return [key in r.setup('cat-file', 'commit', oid).split(b'\n\n')[0] for oid in ids]
+
+
+def signed_series(command, mode):
+    # Configuration, options at the start, options on continue, signed commits and their keys.
+    odd = ' a"b#;\\c\t '
+    config, start, resume, signed, keys = {
+        'option': (False, ['-SABC'], [], [1, 0, 1], ['ABC', 'ABC']),
+        'long': (False, ['--no-gpg-sign', '--gpg-sign=ABC'], [], [1, 0, 1], ['ABC', 'ABC']),
+        'default': (False, ['--gpg-sign'], [], [1, 0, 1], ['configured']*2),
+        'config': (True, [], [], [1, 1, 1], ['configured']*3),
+        'both': (True, ['-SABC'], [], [1, 1, 1], ['ABC', 'configured', 'ABC']),
+        'off': (True, ['--no-gpg-sign'], [], [0, 1, 1], ['configured']*2),
+        'late': (False, [], ['-SABC'], [0, 0, 1], ['ABC']),
+        'late-off': (True, ['--no-gpg-sign'], ['--no-gpg-sign'], [0, 1, 0], ['configured']),
+        'saved': (False, ['-SABC'], ['--gpg-sign=other'], [1, 0, 1], ['ABC', 'ABC']),
+        'quoted': (False, ['-S'+odd, '--strategy=recursive', '-Xno-renames'], [], [1, 0, 1], [odd, odd]),
+        'ssh': (True, [], [], [1, 1, 1], ['configured']*3),
+        'x509': (True, ['-SABC'], [], [1, 1, 1], ['ABC', 'configured', 'ABC']),
+        'skip': (False, ['-SABC'], [], [1, 1], ['ABC', 'ABC']),
+        'abort': (True, [], [], [], ['configured']),
+    }[mode.removesuffix('-from-git').removesuffix('-to-git')]
+
+    def run(r):
+        target = signed_history(r, command)
+        replay_signer(r, mode if mode in ('ssh', 'x509') else 'openpgp')
+        r.setup('config', 'commit.gpgSign', str(config).lower())
+        args = [command, '--no-edit', *start, target]
+        if mode.endswith('-from-git'):
+            interrupted(r, *args)
+        else:
+            yield step(*args)
+        # The resolution is made by an ordinary commit.
+        assert signed_commits(r) == [bool(signed[0]) if signed else True]
+        if mode in ('skip', 'abort'):
+            yield step(command, '--'+mode, *resume)
+        else:
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            if mode.endswith('-to-git'):
+                r.setup(command, '--continue', *resume)
+            else:
+                yield step(command, *resume, '--continue')
+        assert signed_commits(r) == [bool(n) for n in signed]
+        assert (r.root/'.git/signed-keys').read_bytes() == ''.join(k+'|' for k in keys).encode()
+        assert not (r.root/'.git/sequencer').exists() and not r.setup('status', '--porcelain')
+    return run
+
+
+def replay_sign_failure(command, mode):
+    def run(r):
+        target = signed_history(r, command)
+        replay_signer(r)
+        r.setup('config', 'commit.gpgSign', 'true')
+        git = r.root/'.git'
+        pick = command == 'cherry-pick'
+        trust = mode.startswith('trust')
+        resolution = mode.endswith('resolution')
+        if resolution:
+            interrupted(r, command, '--no-edit', target)
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        head = r.setup('rev-parse', 'HEAD')
+        if mode == 'missing':
+            r.setup('config', 'gpg.openpgp.program', './.git/absent')
+        elif mode == 'format':
+            r.setup('config', 'gpg.format', 'unknown')
+        elif trust:
+            r.setup('config', 'gpg.minTrustLevel', 'unknown')
+        else:
+            r.write('.git/broken', b'')
+        if resolution:
+            yield step(command, '--continue')
+        elif mode == 'single':
+            yield step(command, '--no-edit', 'topic' if pick else 'topic~')
+        elif mode.endswith('edit'):
+            r.env['GIT_EDITOR'] = ':'
+            yield step(command, '--edit', 'topic' if pick else 'topic~')
+        else:
+            yield step(command, '--no-edit', target)
+        assert r.setup('rev-parse', 'HEAD') == head
+        assert (git/'MERGE_MSG').exists() and (git/'sequencer').exists() == (mode not in ('single', 'edit', 'trust-edit'))
+        assert r.setup('diff', '--cached', '--name-only')
+        (git/'broken').unlink(missing_ok=True)
+        replay_signer(r)
+        if trust:
+            r.setup('config', '--unset', 'gpg.minTrustLevel')
+        if resolution or pick:
+            yield step(command, '--continue')
+            assert r.setup('rev-parse', 'HEAD') != head and all(signed_commits(r))
+        if (git/'sequencer').exists():
+            yield step(command, '--abort')
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'start')
+        assert not (git/'sequencer').exists()
+    return run
+
+
 def pick_in_exec(r):
     divergence(r, True)
     interrupted(r, 'rebase', '-x', 'false', 'HEAD^')
@@ -7822,6 +7965,15 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-notes': rebase_notes(False), 'sequence.rebase-notes-fold': rebase_notes(True),
          **{'sequence.sign-' + cmd + '-' + str(on): replay_sign(cmd, on)
             for cmd in ('cherry-pick', 'revert') for on in (True, False)},
+         **{'sequence.sign-series-' + cmd + '-' + mode: signed_series(cmd, mode)
+            for cmd in ('cherry-pick', 'revert')
+            for mode in ('option', 'long', 'default', 'config', 'both', 'off', 'late', 'late-off', 'saved', 'quoted',
+                         'ssh', 'x509', 'skip', 'abort', 'both-from-git', 'both-to-git', 'quoted-from-git',
+                         'quoted-to-git')},
+         **{'sequence.sign-failure-' + cmd + '-' + mode: replay_sign_failure(cmd, mode)
+            for cmd in ('cherry-pick', 'revert')
+            for mode in ('single', 'series', 'missing', 'edit', 'format', 'resolution', 'trust-edit',
+                         'trust-resolution')},
          'sequence.pick-options': pick_options, 'sequence.pick-in-exec': pick_in_exec,
          'sequence.loose-range': loose_range, 'sequence.packed-replay': packed_replay,
          **{'sequence.pick-forward-' + k: pick_forward(k) for k in ('unborn', 'merge', 'direct', 'diverged')},

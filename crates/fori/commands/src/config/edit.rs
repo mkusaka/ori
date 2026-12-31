@@ -708,7 +708,7 @@ fn header(section: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(b"]\n");
 }
 
-fn pair_annotated(field: &[u8], value: &[u8], out: &mut Vec<u8>, comment: Option<&[u8]>) {
+pub(crate) fn pair_annotated(field: &[u8], value: &[u8], out: &mut Vec<u8>, comment: Option<&[u8]>) {
     out.push(b'\t');
     out.extend_from_slice(field);
     out.extend_from_slice(b" = ");

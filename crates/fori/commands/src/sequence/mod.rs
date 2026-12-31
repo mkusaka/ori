@@ -271,19 +271,35 @@ fn configured_cleanup(ctx: &Context<'_>) -> Option<Cleanup> {
     None
 }
 
+// The key is optional and always attached. An empty one selects the configured key.
+fn signing_option(arg: &[u8]) -> Option<Option<Vec<u8>>> {
+    match arg {
+        b"--no-gpg-sign" => Some(None),
+        b"--gpg-sign" => Some(Some(Vec::new())),
+        _ => arg.strip_prefix(b"--gpg-sign=").or_else(|| arg.strip_prefix(b"-S")).map(|key| Some(key.to_vec())),
+    }
+}
+
 fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let git = &ctx.repo.layout.git_dir;
-    if let [arg] = args
-        && arg == "--quit"
-    {
+    let mut signing = None;
+    let mut rest = args.iter().filter(|arg| match signing_option(arg.as_bytes()) {
+        Some(value) => {
+            signing = Some(value);
+            false
+        }
+        None => true,
+    });
+    let sole = rest.next().filter(|_| rest.next().is_none());
+    if sole.is_some_and(|arg| arg == "--quit") {
         return todo::quit(ctx, &*refs);
     }
-    if !matches!(args, [arg] if arg == "--abort") {
+    if sole.is_none_or(|arg| arg != "--abort") {
         record::summary_options(ctx)?;
     }
-    if let [arg] = args {
+    if let Some(arg) = sole {
         let control = match arg.as_bytes() {
             b"--skip" => Some(resume::Control::Skip),
             b"--abort" => Some(resume::Control::Abort),
@@ -291,7 +307,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             _ => None,
         };
         if let Some(control) = control {
-            return resume::run(ctx, &objects, &*refs, action, control);
+            return resume::run(ctx, &objects, &*refs, action, control, signing);
         }
     }
     if git.join("sequencer").exists()
@@ -362,10 +378,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
                     return Ok(ExitStatus::Usage);
                 }
             }
-            b"--gpg-sign" => opts.signing = Some(Vec::new()),
-            _ if let Some(key) = arg.strip_prefix(b"--gpg-sign=") => {
-                opts.signing = Some(key.to_vec());
-            }
+            _ if let Some(value) = signing_option(arg) => opts.signing = value,
             b"--no-cleanup" => cleanup = None,
             _ if arg == b"--cleanup" || arg.starts_with(b"--cleanup=") => {
                 cleanup = arg.strip_prefix(b"--cleanup=").or_else(|| args.next());
@@ -439,13 +452,6 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("replay option")),
             _ => names.push(arg),
         }
-    }
-    if let Some(key) = &opts.signing
-        && (key.trim_ascii() != key
-            || key.iter().any(|c| matches!(c, b'\n' | b'\r' | b'\t' | b'"' | b'#' | b';' | b'\\'))
-            || opts.strategy.specified())
-    {
-        return Err(Error::unsupported("replay signing option encoding or strategy"));
     }
     if let Some(value) = cleanup {
         opts.cleanup = Some(Cleanup::parse(value, true)?);

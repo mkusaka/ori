@@ -22,70 +22,49 @@ pub(super) fn read(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn options(ctx: &Context<'_>, dir: &Path) -> Result<Options> {
+fn options(ctx: &Context<'_>, dir: &Path, signing: Option<Option<Vec<u8>>>) -> Result<Options> {
     let mut opts = Options {
-        signing: ctx.repo.config.boolean("commit.gpgsign", false)?.then(Vec::new),
+        signing: match signing {
+            Some(value) => value,
+            None => ctx.repo.config.boolean("commit.gpgsign", false)?.then(Vec::new),
+        },
         cleanup: super::configured_cleanup(ctx),
         ..Default::default()
     };
     let Some(raw) = read(dir, "opts")? else { return Ok(opts) };
-    let mut section = false;
-    for line in raw.split(|b| *b == b'\n').map(<[u8]>::trim_ascii) {
-        if line.is_empty() || line.starts_with(b"#") {
-            continue;
-        }
-        if line == b"[options]" {
-            section = true;
-            continue;
-        }
-        if !section {
-            return Err(Error::invalid("invalid sequencer options"));
-        }
-        let mut parts = line.splitn(2, |b| *b == b'=');
-        let key = parts.next().unwrap_or_default().trim_ascii();
-        let value = parts.next().ok_or_else(|| Error::invalid("missing sequencer option value"))?.trim_ascii();
-        if key == b"gpg-sign" {
-            if value.iter().any(|c| matches!(c, b'"' | b'#' | b';' | b'\\')) {
-                return Err(Error::unsupported("quoted replay signing key"));
-            }
-            opts.signing = Some(value.to_vec());
-            continue;
-        }
-        if key == b"strategy" {
-            opts.strategy.select(value)?;
-            continue;
-        }
-        if key == b"strategy-option" {
-            opts.strategy.push(value)?;
-            continue;
-        }
-        if key == b"default-msg-cleanup" {
-            opts.cleanup = Some(crate::commit::Cleanup::parse(value, true)?);
-            continue;
-        }
-        if key == b"mainline" {
-            opts.mainline = Some(revision::number(value)?);
-            continue;
-        }
-        let value = match value {
-            b"true" | b"1" => true,
-            b"false" | b"0" => false,
-            _ => return Err(Error::unsupported("sequencer option value")),
-        };
+    fori_repo::parse(&raw, |key, value| {
+        let key = key.strip_prefix(b"options.").ok_or_else(|| Error::invalid("invalid sequencer options"))?;
+        let value = value.ok_or_else(|| Error::invalid("missing sequencer option value"))?;
         match key {
-            b"edit" => opts.edit = Some(value),
-            b"signoff" => opts.signoff = value,
-            b"allow-rerere-auto" => opts.rerere_auto = Some(value),
-            b"record-origin" => opts.origin = value,
-            b"allow-ff" => opts.forward = value,
-            b"no-commit" => opts.no_commit = value,
-            b"allow-empty" => opts.allow_empty = value,
-            b"allow-empty-message" => opts.empty_message = value,
-            b"drop-redundant-commits" => opts.drop_redundant = value,
-            b"keep-redundant-commits" => opts.keep_redundant = value,
-            _ => return Err(Error::unsupported("sequencer option")),
+            // The key saved when the sequence began wins over this command's option.
+            b"gpg-sign" => opts.signing = Some(value.to_vec()),
+            b"strategy" => opts.strategy.select(value)?,
+            b"strategy-option" => opts.strategy.push(value)?,
+            b"default-msg-cleanup" => opts.cleanup = Some(crate::commit::Cleanup::parse(value, true)?),
+            b"mainline" => opts.mainline = Some(revision::number(value)?),
+            _ => {
+                let value = match value {
+                    b"true" | b"1" => true,
+                    b"false" | b"0" => false,
+                    _ => return Err(Error::unsupported("sequencer option value")),
+                };
+                match key {
+                    b"edit" => opts.edit = Some(value),
+                    b"signoff" => opts.signoff = value,
+                    b"allow-rerere-auto" => opts.rerere_auto = Some(value),
+                    b"record-origin" => opts.origin = value,
+                    b"allow-ff" => opts.forward = value,
+                    b"no-commit" => opts.no_commit = value,
+                    b"allow-empty" => opts.allow_empty = value,
+                    b"allow-empty-message" => opts.empty_message = value,
+                    b"drop-redundant-commits" => opts.drop_redundant = value,
+                    b"keep-redundant-commits" => opts.keep_redundant = value,
+                    _ => return Err(Error::unsupported("sequencer option")),
+                }
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok(opts)
 }
 
@@ -155,6 +134,7 @@ pub(super) fn run<H: HashKind>(
     refs: &dyn RefStore<H>,
     action: Action,
     control: Control,
+    signing: Option<Option<Vec<u8>>>,
 ) -> Result<ExitStatus> {
     let dir = ctx.repo.layout.git_dir.join("sequencer");
     state::check_journal(&dir, (control == Control::Skip).then_some("todo.lock"))?;
@@ -185,16 +165,13 @@ pub(super) fn run<H: HashKind>(
     }
     super::check_reset_locks(ctx, &stopped.checkout)?;
     super::check_replay_locks(ctx)?;
-    let opts = if multiple && control != Control::Abort { options(ctx, &dir)? } else { Options::default() };
+    let opts = if multiple && control != Control::Abort { options(ctx, &dir, signing)? } else { Options::default() };
     opts.check_forward(action)?;
     if control != Control::Abort {
         opts.check_message(ctx)?;
     }
     if opts.rerere_auto == Some(true) {
         crate::working::check_write_config(ctx)?;
-    }
-    if control == Control::Continue && stopped.operation.is_some() && opts.signing.is_some() {
-        return Err(Error::unsupported("signed replay conflict resolution"));
     }
     let mut machine = Replay {
         objects,

@@ -71,9 +71,13 @@ impl Strategy {
         settings
     }
 
-    pub(super) fn append(&self, body: &mut Vec<u8>) -> Result<()> {
+    // Git sequencer.c:save_opts writes the signing key between the strategy and its options.
+    pub(super) fn append(&self, body: &mut Vec<u8>, signing: Option<&[u8]>) -> Result<()> {
         if let Some(name) = self.name {
             writeln!(body, "\tstrategy = {name}").map_err(crate::output_error)?;
+        }
+        if let Some(key) = signing {
+            crate::config::edit::pair_annotated(b"gpg-sign", key, body, None);
         }
         for option in &self.options {
             writeln!(body, "\tstrategy-option = {option}").map_err(crate::output_error)?;

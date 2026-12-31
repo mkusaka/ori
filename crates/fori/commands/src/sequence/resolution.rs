@@ -306,7 +306,10 @@ pub(super) fn finish<H: HashKind>(
     // Noninteractive cherry-pick and revert continuations force --cleanup=strip.
     let editing = matches!(kind, Kind::Merge(..));
     let cleanup = if editing { super::edited_cleanup(ctx)? } else { commit::Cleanup::Strip };
-    if config.boolean("commit.gpgsign", false)? || config.get("i18n.commitencoding").is_some() {
+    // The resolution is an ordinary commit: only the configuration selects signing here,
+    // not the option saved for the rest of the sequence.
+    let signing = config.boolean("commit.gpgsign", false)?.then_some(b"".as_slice());
+    if (editing && signing.is_some()) || config.get("i18n.commitencoding").is_some() {
         return Err(Error::unsupported("resolution configuration"));
     }
     let head = RefName::new(b"HEAD")?;
@@ -429,7 +432,7 @@ pub(super) fn finish<H: HashKind>(
     {
         return Err(Error::invalid("MERGE_HEAD changed during commit"));
     }
-    let id = record::write(ctx, objects, tree, parents, &author, &text)?;
+    let id = record::write(ctx, objects, tree, parents, &author, &text, signing)?;
     let title = message::reflog_title(&text);
     let log = [action, b": ", title].concat();
     let edit = Edit {

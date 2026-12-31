@@ -210,8 +210,15 @@ pub(super) fn commit<H: HashKind>(
     let committer = ctx.repo.config.committer()?;
     let mut body = encode(tree, &[ready.tip], &author, &committer, &text);
     if let Some(key) = machine.opts.signing.as_deref() {
-        let signature = crate::signature::sign(ctx, &body, Some(key))?;
-        crate::commit::insert_signature(&mut body, &signature, H::FORMAT)?;
+        // Invalid signature settings are fatal, but a failed signer only stops at this pick.
+        // An edited pick runs a separate commit in Git, so there either one stops.
+        if !edited {
+            crate::signature::check_verification(ctx)?;
+        }
+        if let Err(error) = sign::<H>(ctx, &mut body, key) {
+            eprintln!("error: {error}\nerror: failed to write commit object");
+            return Ok(Progress::Stopped);
+        }
     }
     let id = machine.objects.write(ObjectKind::Commit, &body)?;
     let title = message::reflog_title(&text);
@@ -349,6 +356,12 @@ pub(super) fn empty_status<H: HashKind>(
     })
 }
 
+fn sign<H: HashKind>(ctx: &Context<'_>, body: &mut Vec<u8>, key: &[u8]) -> Result<()> {
+    crate::signature::check_verification(ctx)?;
+    let signature = crate::signature::sign(ctx, body, Some(key))?;
+    crate::commit::insert_signature(body, &signature, H::FORMAT)
+}
+
 pub(super) fn write<H: HashKind>(
     ctx: &Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
@@ -356,9 +369,13 @@ pub(super) fn write<H: HashKind>(
     parents: &[Id<H>],
     author: &[u8],
     text: &[u8],
+    signing: Option<&[u8]>,
 ) -> Result<Id<H>> {
     let committer = ctx.repo.config.committer()?;
-    let body = encode(tree, parents, author, &committer, text);
+    let mut body = encode(tree, parents, author, &committer, text);
+    if let Some(key) = signing {
+        sign::<H>(ctx, &mut body, key)?;
+    }
     objects.write(ObjectKind::Commit, &body)
 }
 

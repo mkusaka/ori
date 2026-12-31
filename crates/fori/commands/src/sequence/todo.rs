@@ -212,12 +212,7 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
     if let Some(n) = opts.mainline {
         writeln!(body, "\tmainline = {n}").map_err(crate::output_error)?;
     }
-    opts.strategy.append(&mut body)?;
-    if let Some(key) = &opts.signing {
-        body.extend_from_slice(b"\tgpg-sign = ");
-        body.extend_from_slice(key);
-        body.push(b'\n');
-    }
+    opts.strategy.append(&mut body, opts.signing.as_deref())?;
     if let Some(auto) = opts.rerere_auto {
         writeln!(body, "\tallow-rerere-auto = {auto}").map_err(crate::output_error)?;
     }
