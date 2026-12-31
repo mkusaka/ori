@@ -39,6 +39,20 @@ pub(crate) fn validate_proxy(proxy: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Git interpolates configured paths, not the later GIT_SSL_* overrides.
+fn configured_path(path: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if !path.starts_with(b"~/") {
+        return Ok(path.into());
+    }
+    if path.len() > 65536 {
+        return Err(Error::unsupported("HTTP path length"));
+    }
+    if !env::var_os("HOME").is_some_and(|home| home.as_bytes().starts_with(b"/")) {
+        return Err(Error::invalid("HTTP home-relative path requires an absolute HOME"));
+    }
+    Ok(Config::expand_path(path)?.into_os_string().into_encoded_bytes().into())
+}
+
 pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Result<Settings> {
     let target = Target::parse(url).ok_or_else(|| Error::invalid("invalid HTTP URL"))?;
     if let Some(user) = target.user
@@ -142,11 +156,11 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
                 prefs.headers.push(line.to_vec());
             }
             b"cookiefile" => {
-                let value = required()?;
-                if value == b"-" || value.starts_with(b"~") || value.len() > 65536 {
+                let value = configured_path(required()?)?;
+                if value.as_ref() == b"-" || value.starts_with(b"~") || value.len() > 65536 {
                     return Err(Error::unsupported("HTTP cookie path"));
                 }
-                prefs.cookie_file = value.to_vec();
+                prefs.cookie_file = value.into_owned();
             }
             b"savecookies" => prefs.save_cookies = config_boolean(value)?,
             b"lowspeedlimit" => prefs.speed = config_integer(required()?)?.max(0) as u64,
@@ -170,6 +184,9 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
             b"version" if value == Some(b"HTTP/2") && target.secure => tls.http2 = true,
             b"receivepack" | b"uploadpack" | b"getanyfile" | b"maxrequestbuffer" => (),
             b"sslverify" => tls.verify = config_boolean(value)?,
+            b"sslcainfo" | b"sslcapath" | b"sslcert" | b"sslkey" => {
+                tls.set(name, Some(&configured_path(required()?)?))?;
+            }
             n if n.starts_with(b"ssl") => tls.set(n, value)?,
             _ => return Err(Error::unsupported(format!("http.{}", String::from_utf8_lossy(name)))),
         }

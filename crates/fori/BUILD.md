@@ -86,7 +86,11 @@ directory, or both) instead of the system store. Use a dedicated directory:
 all PEM certificates in its regular files are loaded, not just hashed names.
 `http.sslCert` takes a PEM chain and `http.sslKey` an unencrypted PEM key;
 without a separate key path the certificate file must contain the key too.
-Use absolute paths or paths relative to the command directory, not `~`.
+These four paths and `http.cookieFile` accept absolute paths, paths relative
+to the command directory, or `~/` with an absolute `HOME`. For example,
+`fori config --global http.sslCAInfo '~/.config/git/ca.pem'` selects a CA
+file under the current user's home directory. Named-user paths are not
+supported. Use literal paths without `~` for environment overrides.
 `http.sslVersion` accepts `tlsv1.2` (the default minimum) or `tlsv1.3`.
 
 The original URL selects `http.<url>.*` settings. `GIT_SSL_CAINFO`,
