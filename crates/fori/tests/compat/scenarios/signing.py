@@ -1,6 +1,6 @@
 """Signatures on the commits that merge and rebase create."""
 from . import step
-from .sequence import divergence, interrupted, replay_signer, signed_commits, signed_history
+from .sequence import amend_before_join, divergence, interrupted, replay_signer, signed_commits, signed_history
 
 
 def keys(r):
@@ -337,7 +337,237 @@ def edited_resolution(command, mode):
     return run
 
 
+def mail(mode):
+    # Configuration, options at the start and on resume, signed commits.
+    config, start, resume, signed = {
+        'config': (True, [], [], [1, 1, 1]),
+        'option': (False, ['-SABC'], [], [1, 0, 0]),
+        'off': (True, ['--no-gpg-sign'], [], [0, 1, 1]),
+        'late': (False, ['-SABC'], ['--gpg-sign=late'], [1, 1, 1]),
+        'late-off': (True, [], ['--no-gpg-sign'], [1, 0, 0]),
+        'ssh': (True, ['-3'], [], [1, 1, 1]),
+        'skip': (True, ['--signoff'], [], [1, 1]),
+        'abort': (True, [], [], []),
+        'latin': (True, [], [], [1, 1, 1]),
+    }[mode.removesuffix('-from-git').removesuffix('-to-git')]
+
+    def run(r):
+        rebase_history(r, True)
+        r.write('.git/mbox', r.setup('format-patch', '--stdout', '-3'))
+        r.setup('switch', '-q', 'main')
+        replay_signer(r, 'ssh' if mode == 'ssh' else 'openpgp')
+        r.setup('config', 'commit.gpgSign', str(config).lower())
+        if mode == 'latin':
+            r.setup('config', 'i18n.commitEncoding', 'ISO-8859-1')
+        if mode.endswith('-from-git'):
+            assert r.call(r.git, ('am', *start, '.git/mbox'))[0] in (1, 128)
+        else:
+            yield step('am', *start, '.git/mbox')
+        action = '--skip' if mode == 'skip' else '--abort' if mode == 'abort' else '--continue'
+        if action == '--continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        if mode.endswith('-to-git'):
+            r.setup('am', action, *resume)
+        else:
+            yield step('am', *resume, action)
+        assert not (r.root/'.git/rebase-apply').exists()
+        assert signed_commits(r) == [bool(n) for n in signed]
+    return run
+
+
+def mail_failure(mode):
+    def run(r):
+        rebase_history(r, mode == 'resolution')
+        r.write('.git/mbox', r.setup('format-patch', '--stdout', '-3'))
+        r.setup('switch', '-q', 'main')
+        replay_signer(r)
+        r.setup('config', 'commit.gpgSign', 'true')
+        if mode == 'resolution':
+            r.call(r.git, ('am', '.git/mbox'))
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        head = r.setup('rev-parse', 'HEAD')
+        break_signer(r, mode)
+        yield step('am', '--continue' if mode == 'resolution' else '.git/mbox')
+        assert r.setup('rev-parse', 'HEAD') == head and (r.root/'.git/rebase-apply').exists()
+        repair_signer(r)
+        yield step('am', '--'+mode if mode in ('skip', 'abort') else '--continue')
+        assert signed_commits(r) == [True]*{'abort': 0, 'skip': 2}.get(mode, 3)
+    return run
+
+
+def apply_rebase(mode):
+    config, args, signed = {
+        'config': (True, [], True), 'option': (False, ['-SABC'], True), 'signoff': (True, ['--signoff'], True),
+        # The am run by rebase still reads the configuration.
+        'off': (True, ['--no-gpg-sign'], True), 'unsigned': (False, ['-S', '--no-gpg-sign'], False),
+        'quiet': (False, ['-qS'], True),
+    }[mode]
+
+    def run(r):
+        rebase_history(r)
+        replay_signer(r)
+        r.setup('config', 'commit.gpgSign', str(config).lower())
+        yield step('rebase', '--apply', *args, 'main')
+        assert signed_commits(r) == [signed]*3
+    return run
+
+
+def apply_stop(mode):
+    option = 'option' in mode
+
+    def run(r):
+        rebase_history(r, True)
+        replay_signer(r)
+        r.setup('config', 'commit.gpgSign', str(not option).lower())
+        args = ['--apply', *(['-SABC'] if option else ['--no-gpg-sign'] if 'off' in mode else []), 'main']
+        if 'from-git' in mode:
+            assert r.call(r.git, ('rebase', *args))[0] in (1, 128)
+        else:
+            yield step('rebase', *args)
+        saved = r.root/'.git/rebase-apply/gpg_sign_opt'
+        assert (saved.read_bytes() if saved.exists() else None) == (
+            b'-SABC\n' if option else None if 'off' in mode else b'-S\n')
+        action = '--skip' if 'skip' in mode else '--abort' if 'abort' in mode else '--continue'
+        if action == '--continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        if 'to-git' in mode:
+            r.setup('rebase', action)
+        else:
+            yield step('rebase', action)
+        assert not (r.root/'.git/rebase-apply').exists()
+        if action == '--continue':
+            assert signed_commits(r) == [True]*3
+        elif action == '--skip':
+            assert signed_commits(r) == [True, not option]
+    return run
+
+
+def apply_failure(mode):
+    def run(r):
+        rebase_history(r, mode == 'resolution')
+        replay_signer(r)
+        r.setup('config', 'commit.gpgSign', 'true')
+        if mode == 'resolution':
+            r.call(r.git, ('rebase', '--apply', 'main'))
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        if mode == 'second':
+            r.write('.git/signer', (r.root/'.git/signer').read_bytes()+b'touch .git/broken\n')
+        else:
+            break_signer(r, mode)
+        args = ['-q'] if mode == 'quiet' else []
+        yield step('rebase', *(['--continue'] if mode == 'resolution' else ['--apply', *args, 'main']))
+        assert (r.root/'.git/rebase-apply').exists()
+        repair_signer(r)
+        yield step('rebase', '--'+mode if mode in ('skip', 'abort') else '--continue')
+        assert not (r.root/'.git/rebase-apply').exists()
+        if mode != 'abort':
+            assert signed_commits(r) == [True]*(2 if mode == 'skip' else 3)
+    return run
+
+
+def conflicting_merge(mode):
+    def run(r):
+        later = mode == 'later'
+        path = 'third' if later else 'second'
+        rebase_history(r, later)
+        r.setup('switch', '-qc', 'side', 'topic~2')
+        r.write(path, b'side\n')
+        if mode == 'blocked':
+            r.write('extra', b'extra\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'side')
+        r.setup('switch', '-q', 'topic')
+        assert r.call(r.git, ('merge', '--no-edit', 'side'))[0] == 1
+        r.write(path, b'merged\n')
+        r.setup('commit', '-qam', 'joined')
+        r.write('after', b'after\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'after')
+        signed = 'signed' in mode
+        replay_signer(r)
+        r.setup('config', 'commit.gpgSign', str(signed).lower())
+        r.env['GIT_EDITOR'] = ':'
+        if 'style' in mode:
+            r.setup('config', 'merge.conflictStyle', 'diff3')
+        if 'rerere' in mode:
+            r.setup('config', 'rerere.enabled', 'true')
+        if 'hook' in mode:
+            r.write('.git/hooks/post-commit', b'#!/bin/sh\necho ran >>.git/seen\n').chmod(0o755)
+            r.write('.git/hooks/post-rewrite', b'#!/bin/sh\ncat >>.git/seen\n').chmod(0o755)
+        args = ['rebase', '--rebase-merges']
+        if 'reword' in mode:
+            todo(r, 's/^merge -C /merge -c /')
+            args.append('-i')
+        if mode == 'blocked':
+            # The last pick before the merge leaves a file in its way.
+            args += ['-x', 'test ! -f third || test -f after || test -f extra || echo local >extra']
+        original = r.setup('rev-parse', 'HEAD')
+        if 'from-git' in mode:
+            interrupted(r, *args, 'main')
+        else:
+            yield step(*args, 'main')
+        git = r.root/'.git'
+        if mode == 'blocked':
+            assert (r.root/'extra').read_bytes() == b'local\n' and not (git/'MERGE_MSG').exists()
+            (r.root/'extra').unlink()
+            yield step('rebase', '--continue')
+        elif later:
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            yield step('rebase', '--continue')
+        assert (git/'MERGE_HEAD').exists() and (git/'MERGE_MODE').read_bytes() == b'no-ff'
+        assert (git/'MERGE_MSG').read_bytes() == b'joined\n'
+        assert r.setup('ls-files', '-u', path).count(b'\n') == 2
+        action = '--skip' if 'skip' in mode else '--abort' if 'abort' in mode else '--continue'
+        if action == '--continue':
+            r.write(path, b'resolved\n')
+            r.setup('add', path)
+        if 'to-git' in mode:
+            r.setup('rebase', action)
+        else:
+            yield step('rebase', action)
+        assert not (git/'rebase-merge').exists() and not (git/'MERGE_HEAD').exists()
+        if action == '--abort':
+            assert r.setup('rev-parse', 'HEAD') == original
+            return
+        joined = action == '--continue'
+        assert len(r.setup('rev-list', '--parents', '-1', 'HEAD~').split()) == 2+joined
+        assert signed_commits(r) == [signed]*(6 if joined else 4)
+    return run
+
+
+def amended_merge(r):
+    steps = amend_before_join(r, b'stage\n')
+    yield next(steps)
+    yield next(steps)
+    assert (r.root/'.git/MERGE_HEAD').exists()
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    yield step('rebase', '--continue')
+    assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'first')
+
+
 cases = {
+    'sequence.rebase-merge-conflict-amended': amended_merge,
+    **{'sequence.rebase-merge-conflict-'+m: conflicting_merge(m) for m in (
+        'plain', 'later', 'blocked', 'signed', 'style', 'style-signed', 'rerere', 'hook', 'reword', 'skip', 'abort',
+        'from-git',
+        'skip-from-git', 'abort-from-git', 'to-git', 'skip-to-git', 'abort-to-git', 'signed-to-git')},
+    **{'am.sign-'+m: mail(m) for m in (
+        'config', 'option', 'off', 'late', 'late-off', 'ssh', 'skip', 'abort', 'latin', 'config-from-git',
+        'late-from-git', 'config-to-git', 'late-to-git')},
+    **{'am.sign-failure-'+m: mail_failure(m) for m in (
+        'program', 'missing', 'format', 'skip', 'abort', 'resolution')},
+    **{'rebase.apply-sign-'+m: apply_rebase(m) for m in ('config', 'option', 'off', 'unsigned', 'signoff', 'quiet')},
+    **{'rebase.apply-sign-stop-'+m: apply_stop(m) for m in (
+        'config', 'option', 'off', 'config-skip', 'option-skip', 'abort', 'config-from-git', 'option-from-git',
+        'off-from-git', 'config-to-git', 'option-to-git', 'off-to-git', 'option-skip-to-git')},
+    **{'rebase.apply-sign-failure-'+m: apply_failure(m) for m in (
+        'program', 'missing', 'format', 'second', 'skip', 'abort', 'quiet', 'resolution')},
     **{'pull.sign-'+m: pull(m) for m in (
         'merge', 'merge-option', 'merge-off', 'rebase', 'rebase-option', 'rebase-default', 'rebase-off', 'forward')},
     **{'sequence.sign-edit-'+c+'-'+m: edited_resolution(c, m)

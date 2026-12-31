@@ -643,6 +643,9 @@ impl Pause {
         }
         Ok(Self { author: Self::author(raw), patch })
     }
+    pub(super) fn author_script(&self) -> &[u8] {
+        &self.author
+    }
     pub(super) fn author(raw: &[u8]) -> Vec<u8> {
         let person = pretty::Person::parse(raw, b"author ");
         let mut author = Vec::new();

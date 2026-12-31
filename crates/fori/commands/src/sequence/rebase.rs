@@ -420,9 +420,6 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     if apply && reschedule == Some(true) {
         return Err(Error::invalid("--reschedule-failed-exec requires the merge backend"));
     }
-    if apply && signing.is_some() {
-        return Err(Error::unsupported("apply backend rebase signing"));
-    }
     if apply && reapply == Some(true) {
         return Err(Error::unsupported("apply backend rebase"));
     }
@@ -764,7 +761,16 @@ fn prepare<H: HashKind>(
             };
             let merged = integrate([base_tree, tree, side], &machine.strategy, &pending)?;
             if !merged.plan.clean() {
-                return Err(Error::unsupported("conflicting rebase merge"));
+                if request.strategy.has_options() {
+                    return Err(Error::unsupported("conflicting rebase merge with strategy options"));
+                }
+                // A signer or hook can still replace the planned parents. Merge the real ones when their turn comes.
+                let empty = fori_diff::merge::Merged { root: tree, plan: Default::default() };
+                let text = original.message().to_vec();
+                let step = plan::Prepared::collect(empty, tree, Vec::new(), Vec::new(), Vec::new(), text, &mut pending);
+                let pause = Pause::prepare(ctx, machine.objects, &scratch, tree, original.tree, machine.minimum)?;
+                picks.push(Pick { source, mode, plan: step, commit: Outcome::Conflict(pause, None) });
+                break;
             }
             let step = plan::Prepared::collect(
                 merged,
@@ -1271,7 +1277,11 @@ fn start<H: HashKind>(
             patch: request.patch.clone(),
             rerere_auto: request.rerere_auto,
             signoff: request.signoff,
-            signing: request.signing.clone(),
+            signing: if request.apply {
+                apply::signing(ctx, request.signing.clone())?
+            } else {
+                request.signing.clone()
+            },
             author_date: request.author_date,
             ignore_date: request.ignore_date,
             ..Default::default()
@@ -1567,7 +1577,7 @@ fn start<H: HashKind>(
         return Err(Error::unsupported("apply pull with an unvalidated conflict tail"));
     }
     let mails = if request.apply && !ids.is_empty() {
-        Some(apply::Series::prepare(ctx, &machine, &chain, &ids, request.quiet)?)
+        Some(apply::Series::prepare(ctx, &machine, &chain, &ids, &request)?)
     } else {
         None
     };
@@ -2932,6 +2942,58 @@ impl<H: HashKind> Chain<H> {
                 state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
                 let position = continue_pick::Position { branch, onto, journal: &journal, completed: number };
                 position.empty(machine, pick.source, message::subject(&pick.plan.text))?;
+                return Ok(ExitStatus::Failure);
+            }
+            if pick.mode == fold::Mode::Merge
+                && let Outcome::Conflict(pause, _) = pick.commit
+            {
+                let key = line.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty()).nth(3).unwrap_or_default();
+                let (side, name) = match labels.reset(refs, key)? {
+                    Some(id) => (id, [b"refs/rewritten/".as_slice(), key].concat()),
+                    None => (ranges::commit(ctx, objects, key)?, key.to_vec()),
+                };
+                state::state(ctx, "rebase-merge/author-script", pause.author_script())?;
+                state::state(ctx, "MERGE_MSG", &pick.plan.text)?;
+                state::state(ctx, "MERGE_HEAD", side.hex().as_bytes())?;
+                state::state(ctx, "MERGE_MODE", b"no-ff")?;
+                let bases = ranges::history(ctx, objects)?.merge_bases(head, &[side])?;
+                let options = fori_diff::merge::Options { labels: [b"", b"HEAD", &name], ..machine.strategy };
+                let installed = merge::integrate(ctx, objects, merge::Input::Resolved([head, side], bases), &options)
+                    .and_then(|(merged, base)| {
+                        if merged.plan.clean() {
+                            return Err(Error::invalid("rebase merge no longer conflicts"));
+                        }
+                        let done = merge::checkout::publish(ctx, objects, visible, &merged, [&base, b"HEAD", &name])?;
+                        Ok(done.then_some(merged))
+                    });
+                let merged = match installed {
+                    Ok(Some(merged)) => merged,
+                    failed => {
+                        if let Err(error) = failed {
+                            eprintln!("error: {error}");
+                        }
+                        // Nothing was checked out. As for a clean merge, leave the command to be repeated.
+                        eprintln!("error: could not even attempt to merge '{}'", String::from_utf8_lossy(key));
+                        state::discard(ctx, "MERGE_MSG")?;
+                        state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
+                        return journal.retry(ctx, pos);
+                    }
+                };
+                let mut output = Vec::new();
+                merge::display(&mut output, &merged.plan, [b"HEAD", &name], false)?;
+                ctx.out.write_all(&output).map_err(crate::output_error)?;
+                merge::submodule_advice(&merged.plan, &ctx.repo.config)?;
+                if machine.rerere {
+                    crate::rerere::record_with::<H>(ctx, machine.opts.rerere_auto)?;
+                }
+                // Git maps a failed merge to the unchanged HEAD.
+                rewrite(&mut rewritten, pick.source, head);
+                state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
+                pause.save(ctx, pick.source, &pick.plan.text)?;
+                state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
+                let hex = pick.source.hex();
+                let short = revision::abbreviated(objects, pick.source, &hex, machine.minimum)?;
+                eprintln!("Could not apply {}... {}", String::from_utf8_lossy(short), String::from_utf8_lossy(key));
                 return Ok(ExitStatus::Failure);
             }
             if let Outcome::Conflict(pause, messages) = pick.commit {

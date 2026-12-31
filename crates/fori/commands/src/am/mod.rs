@@ -43,6 +43,7 @@ struct Options<'a> {
     format: &'a [u8],
     keep_cr: bool,
     signoff: bool,
+    signing: Option<Vec<u8>>,
     explicit_sign: bool,
     explicit_scissors: bool,
     explicit_quoted: bool,
@@ -85,6 +86,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options {
         mail: mail::Options::configured(config)?,
         keep_cr: config.boolean("am.keepcr", false)?,
+        signing: config.boolean("commit.gpgsign", false)?.then(Vec::new),
         ..Options::default()
     };
     opts.mail.message_id = config.boolean("am.messageid", false)?;
@@ -184,6 +186,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
             b"-s" | b"--signoff" | b"--no-signoff" => {
                 opts.explicit_sign = true;
                 opts.signoff = arg != "--no-signoff";
+                continue;
+            }
+            // Unlike --signoff, a signing option is not saved. A resumed session starts from the configuration.
+            s if let Some(value) = crate::sequence::signing_option(s) => {
+                opts.signing = value;
                 continue;
             }
             b"--ignore-date" => {
@@ -396,10 +403,9 @@ fn config(ctx: &Context<'_>) -> Result<()> {
                 key,
                 b"am.threeway" | b"am.messageid" | b"am.keepcr" | b"mailinfo.scissors" | b"mailinfo.quotedcr"
             )
-    }) || cfg.boolean("commit.gpgsign", false)?
-        || cfg
-            .get("i18n.commitencoding")
-            .is_some_and(|s| !s.eq_ignore_ascii_case(b"utf-8") && !s.eq_ignore_ascii_case(b"utf8") && !mail::latin1(s))
+    }) || cfg
+        .get("i18n.commitencoding")
+        .is_some_and(|s| !s.eq_ignore_ascii_case(b"utf-8") && !s.eq_ignore_ascii_case(b"utf8") && !mail::latin1(s))
     {
         return Err(Error::unsupported("am configuration"));
     }
@@ -1345,7 +1351,8 @@ impl<H: HashKind> Session<'_, H> {
             if self.verify && self.hook(ctx, Hook::PreApplyPatch, "pre-applypatch")? == Outcome::Veto {
                 return Ok(ExitStatus::Failure);
             }
-            self.record(ctx, letter, &message, keep_empty, opts.action == Action::AllowEmpty && i == 0)?;
+            let signing = opts.signing.as_deref();
+            self.record(ctx, letter, &message, keep_empty, opts.action == Action::AllowEmpty && i == 0, signing)?;
             self.hook(ctx, Hook::PostApplyPatch, "post-applypatch")?;
             self.advance(ctx)?;
         }
@@ -1362,6 +1369,7 @@ impl<H: HashKind> Session<'_, H> {
         body: &[u8],
         keep_empty: bool,
         allow_empty: bool,
+        signing: Option<&[u8]>,
     ) -> Result<()> {
         let before = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let locked = LockedIndex::<H>::take(ctx)?;
@@ -1406,6 +1414,9 @@ impl<H: HashKind> Session<'_, H> {
         bytes.extend_from_slice(body);
         if encoding.is_none() {
             crate::commit::repair_utf8(&mut bytes);
+        }
+        if let Some(key) = signing {
+            crate::sequence::sign::<H>(ctx, &mut bytes, key)?;
         }
         let id = self.objects.write(ObjectKind::Commit, &bytes)?;
         let message = [b"am: ".as_slice(), body.split(|&b| b == b'\n').next().unwrap_or_default()].concat();

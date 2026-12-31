@@ -24,6 +24,7 @@ pub(in crate::sequence::rebase) struct Series {
     mails: Vec<Mail>,
     envelopes: Vec<Vec<u8>>,
     quiet: bool,
+    signing: Option<Vec<u8>>,
 }
 
 impl Series {
@@ -32,8 +33,9 @@ impl Series {
         machine: &Replay<'_, H>,
         chain: &Chain<H>,
         ids: &[Id<H>],
-        quiet: bool,
+        request: &rebase::Request<'_>,
     ) -> Result<Self> {
+        let quiet = request.quiet;
         for event in ["applypatch-msg", "pre-applypatch", "post-applypatch"] {
             if rebase::has_hook(ctx, event)? {
                 return Err(Error::unsupported("apply rebase hooks"));
@@ -62,7 +64,7 @@ impl Series {
             }
             mails.push(mail);
         }
-        Ok(Self { mails, envelopes, quiet })
+        Ok(Self { mails, envelopes, quiet, signing: request.signing.clone() })
     }
 }
 
@@ -195,6 +197,29 @@ impl<H: HashKind> Session<'_, H> {
         if let Some(auto) = machine.opts.rerere_auto {
             journal.save(ctx, "rerere-autoupdate", if auto { b"t\n" } else { b"f\n" })?;
         }
+        // As in Git's rebase, only a stopped am leaves the outer header.
+        let signing = series.signing;
+        let header = |journal: &mut Journal<'_>, ctx: &Context<'_>| -> Result<()> {
+            if machine.opts.signoff {
+                journal.save(ctx, "signoff", b"--signoff\n")?;
+            }
+            if let Some(key) = &signing {
+                journal.save(ctx, "gpg_sign_opt", &[b"-S".as_slice(), key, b"\n"].concat())?;
+            }
+            if let Some(auto) = machine.opts.rerere_auto {
+                journal.save(
+                    ctx,
+                    "allow_rerere_autoupdate",
+                    if auto { b"--rerere-autoupdate\n" } else { b"--no-rerere-autoupdate\n" },
+                )?;
+            }
+            if series.quiet {
+                journal.save(ctx, "quiet", b"")?;
+            }
+            journal.save(ctx, "head-name", &[branch, b"\n"].concat())?;
+            journal.save(ctx, "orig-head", format!("{original}\n").as_bytes())?;
+            journal.save(ctx, "onto", format!("{onto}\n").as_bytes())
+        };
         for (i, (pick, mail)) in chain.picks.into_iter().zip(series.mails).enumerate() {
             let id = pick.source;
             let step = pick.plan;
@@ -205,19 +230,7 @@ impl<H: HashKind> Session<'_, H> {
             }
             step.install(machine.objects, &chain.pending)?;
             if !step.merged.plan.clean() {
-                if machine.opts.signoff {
-                    journal.save(ctx, "signoff", b"--signoff\n")?;
-                }
-                if let Some(auto) = machine.opts.rerere_auto {
-                    journal.save(
-                        ctx,
-                        "allow_rerere_autoupdate",
-                        if auto { b"--rerere-autoupdate\n" } else { b"--no-rerere-autoupdate\n" },
-                    )?;
-                }
-                journal.save(ctx, "head-name", &[branch, b"\n"].concat())?;
-                journal.save(ctx, "orig-head", format!("{original}\n").as_bytes())?;
-                journal.save(ctx, "onto", format!("{onto}\n").as_bytes())?;
+                header(&mut journal, ctx)?;
                 return super::conflict::stop(&mut journal, ctx, machine, tree, &step, id, number);
             }
             if matches!(pick.commit, Outcome::Drop) {
@@ -238,7 +251,11 @@ impl<H: HashKind> Session<'_, H> {
             super::conflict::clean(ctx, machine, &step, series.quiet)?;
             tree = step.merged.root;
             journal.current(number)?;
-            tip = publish(ctx, machine, action, tip, tree, &mail.author, &step.text)?;
+            let Some(next) = publish(ctx, machine, action, tip, tree, &mail.author, &step.text)? else {
+                header(&mut journal, ctx)?;
+                return Ok(ExitStatus::Failure);
+            };
+            tip = next;
             super::advance(&mut journal, ctx, machine, number, tip, Some(id), Some((id, &mut rewritten)))?;
         }
         journal.verify()?;

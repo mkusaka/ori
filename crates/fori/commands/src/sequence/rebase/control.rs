@@ -140,6 +140,15 @@ fn rescheduled<H: HashKind>(
     Ok(Some(Attempt { active, auto }))
 }
 
+pub(super) fn saved_signing(dir: &std::path::Path) -> Result<Option<Vec<u8>>> {
+    read(dir, "gpg_sign_opt")?
+        .map(|raw| {
+            let key = raw.strip_suffix(b"\n").unwrap_or(&raw).strip_prefix(b"-S");
+            key.map(<[u8]>::to_vec).ok_or_else(|| Error::invalid("invalid saved rebase signing option"))
+        })
+        .transpose()
+}
+
 // Git refreshes before reading the basic state. An incomplete header is not
 // authority to reset tracked files: refresh only a still-clean attached start.
 fn refresh_start<H: HashKind>(ctx: &Context<'_>, refs: &dyn fori_refs::RefStore<H>, branch: &[u8]) -> Result<()> {
@@ -512,12 +521,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         _ => return Err(Error::invalid("invalid saved rerere option")),
     };
     // Only the option saved at the start selects signing, not the current configuration.
-    let signing = read(&dir, "gpg_sign_opt")?
-        .map(|raw| {
-            let key = raw.strip_suffix(b"\n").unwrap_or(&raw).strip_prefix(b"-S");
-            key.map(<[u8]>::to_vec).ok_or_else(|| Error::invalid("invalid saved rebase signing option"))
-        })
-        .transpose()?;
+    let signing = saved_signing(&dir)?;
     let ignore_date = read(&dir, "ignore_date")?.is_some();
     let done = read(&dir, "done")?;
     labels.check_history(ctx, done.as_deref().unwrap_or_default(), true)?;

@@ -35,6 +35,14 @@ pub(super) fn envelope<H: HashKind>(mail: &[u8]) -> Result<Id<H>> {
     Id::parse(name)
 }
 
+// Git hands only a positive option to am, which otherwise falls back to the configuration.
+pub(super) fn signing(ctx: &Context<'_>, option: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    Ok(match option {
+        None => ctx.repo.config.boolean("commit.gpgsign", false)?.then(Vec::new),
+        key => key,
+    })
+}
+
 fn active_mail<H: HashKind>(refs: &dyn RefStore<H>) -> Result<Option<Id<H>>> {
     match refs.read(RefName::new(b"REBASE_HEAD")?)? {
         Some(fori_refs::Target::Direct(id, _)) => Ok(Some(id)),
@@ -115,8 +123,10 @@ impl<H: HashKind> Session<'_, H> {
         let Some(committer) = commit.headers().find_map(|h| h.value(b"committer")) else {
             return Ok(false);
         };
+        let mut unsigned = Vec::new();
+        crate::verify_signature::split_commit(&commit, &raw, &mut unsigned, &mut Vec::new())?;
         Ok(super::identity(committer)?.0 == entry.committer
-            && raw == super::record::encode(tree, &[parent], author, committer, text))
+            && unsigned == super::record::encode(tree, &[parent], author, committer, text))
     }
 
     pub(super) fn resume(
@@ -182,9 +192,9 @@ impl<H: HashKind> Session<'_, H> {
         let restore = saved.map(|receipt| crate::pull::autostash::Saved::resume(ctx, receipt.id)).transpose()?;
         let patch = crate::am::decode_options(&required("apply-opt")?)?;
         crate::apply::validate_mail_options(ctx, &patch)?;
-        if ctx.repo.config.boolean("commit.gpgsign", false)? {
-            return Err(Error::unsupported("apply rebase options"));
-        }
+        // Git does not repeat the saved option when it skips.
+        let option = if skip { None } else { super::control::saved_signing(dir)? };
+        let signing = signing(ctx, option)?;
         let hooks = fori_repo::Hooks::new(&ctx.repo)?;
         for hook in ["applypatch-msg", "pre-applypatch", "post-applypatch"] {
             if hooks.find(hook).is_some() || hooks.configured(hook)?.next().is_some() {
@@ -249,6 +259,7 @@ impl<H: HashKind> Session<'_, H> {
                 patch,
                 rerere_auto,
                 signoff: read(dir, "sign")?.as_deref() == Some(b"t\n"),
+                signing,
                 ..Default::default()
             },
             minimum,
@@ -350,7 +361,10 @@ impl<H: HashKind> Session<'_, H> {
                 crate::rerere::record::<H>(ctx)?;
             }
             journal.current(next)?;
-            tip = publish(ctx, &machine, &action, tip, base, author, &text)?;
+            let Some(id) = publish(ctx, &machine, &action, tip, base, author, &text)? else {
+                return Ok(ExitStatus::Failure);
+            };
+            tip = id;
         }
         advance(&mut journal, ctx, &machine, next, tip, active, Some((source, &mut rewritten)))?;
         let mut visible = base;
@@ -381,7 +395,10 @@ impl<H: HashKind> Session<'_, H> {
             conflict::clean(ctx, &machine, &step, quiet)?;
             visible = step.merged.root;
             journal.current(number)?;
-            tip = publish(ctx, &machine, &action, tip, visible, &active.author, &step.text)?;
+            let Some(next) = publish(ctx, &machine, &action, tip, visible, &active.author, &step.text)? else {
+                return Ok(ExitStatus::Failure);
+            };
+            tip = next;
             advance(&mut journal, ctx, &machine, number, tip, Some(id), Some((id, &mut rewritten)))?;
         }
         journal.verify()?;
@@ -430,10 +447,9 @@ fn publish<H: HashKind>(
     tree: Id<H>,
     author: &[u8],
     text: &[u8],
-) -> Result<Id<H>> {
-    let id = super::write_commit(ctx, machine, tree, &[parent], author, text, None)?
-        .ok_or_else(|| Error::invalid("failed to write commit object"))?;
+) -> Result<Option<Id<H>>> {
+    let Some(id) = super::write_commit(ctx, machine, tree, &[parent], author, text, None)? else { return Ok(None) };
     let log = pick_log(action, text);
     super::advance_head(ctx, machine.refs, parent, id, &log)?;
-    Ok(id)
+    Ok(Some(id))
 }

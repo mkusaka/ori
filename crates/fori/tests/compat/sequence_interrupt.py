@@ -2422,10 +2422,15 @@ def check_private_joins(base, kind):
     steps = amend_before_join(r, b'stage\n')
     r.setup(*next(steps)[0])
     args = next(steps)[0]
-    before = r.state(raw=True)
     code, _, err = r.call(TOOLS[1], args)
-    assert code == 128 and b'conflicting rebase merge' in err, err
-    assert r.state(raw=True) == before and r.setup('show', ':file') == b'stage\n'
+    assert code == 1 and (r.root/'.git/MERGE_HEAD').exists(), err
+    # The amendment is published before its merge stops, and the staged text survives as one side.
+    assert r.setup('show', 'HEAD:file') == r.setup('show', ':2:file') == b'stage\n'
+    assert r.setup('show', 'HEAD:new') == b'new\n' and b'stage\n' in (r.root/'file').read_bytes()
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+    assert code == 0 and r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'first'), err
     r.setup('fsck', '--strict')
     for event in ('ambiguous', 'reset', 'redirect', 'peer', 'lock'):
         r = Repo(base/event, TOOLS[0], kind)
