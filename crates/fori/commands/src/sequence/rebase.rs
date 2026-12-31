@@ -1460,15 +1460,20 @@ fn start<H: HashKind>(
             // A nonempty range filtered down to zero still has a reset.
             b"label onto\n".to_vec()
         } else if joins > 1 {
-            if graph_ids != ids {
-                return Err(Error::unsupported("filtering multiple rebase branches"));
-            }
-            let base = upstream.ok_or_else(|| Error::unsupported("merge spine without upstream"))?;
-            match topology::branches(&machine, &ids, (before, base), joins, request.cousins, &mut graph, &lines) {
+            match topology::branches(
+                &machine,
+                (&graph_ids, &ids),
+                (before, range_base),
+                joins,
+                &request,
+                &mut graph,
+                &lines,
+            ) {
                 Err(e)
                     if !request.force
                         && !request.cousins
-                        && base == onto
+                        && upstream == Some(onto)
+                        && graph_ids == ids
                         && matches!(e.reason(), fori_core::Reason::Unsupported(_)) =>
                 {
                     topology::spine(&lines, before, onto, joins)?
@@ -1482,7 +1487,7 @@ fn start<H: HashKind>(
                 &ids,
                 before,
                 join,
-                (upstream.filter(|id| *id == onto && !request.cousins), &request),
+                (range_base.filter(|id| *id == onto && !request.cousins), &request),
                 &lines,
             )?
         };

@@ -298,6 +298,7 @@ def check_retry(base, trace, kind):
         check_direct_rebase_draft(base/'direct-draft', trace, kind)
         check_private_joins(base/'private-joins', kind)
         check_branch_resets(base/'branch-resets', kind)
+        check_spine_resets(base/'spine-resets', kind)
         check_reset_targets(base/'reset-targets', kind)
         check_root_checkpoint(base/'root-checkpoint', kind)
         check_generated_labels(base/'generated-labels', kind)
@@ -1660,6 +1661,47 @@ def check_reset_targets(base, kind):
         assert code == 0 and r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic'), err
         assert not r.setup('for-each-ref', 'refs/rewritten')
         r.setup('fsck', '--strict')
+
+
+def check_spine_resets(base, kind):
+    from scenarios.sequence import rebase_spine, merge_spine
+    for mode in ('break-7', 'break-10'):
+        for event in ('move', 'delete'):
+            r = Repo(base/mode/event, TOOLS[0], kind)
+            args, _ = next(rebase_spine(mode)(r))
+            r.setup(*args)
+            ref = 'refs/rewritten/branch-point'
+            original = r.setup('rev-parse', ref)
+            assert original == r.setup('rev-parse', 'HEAD')
+            if event == 'move':
+                r.setup('update-ref', ref, 'topic')
+            else:
+                r.setup('update-ref', '-d', ref)
+            before = r.state(raw=True)
+            code, out, err = r.call(TOOLS[1], ['rebase', '--continue'])
+            assert code == 128 and not out and r.state(raw=True) == before, (event, code, err)
+            r.setup('update-ref', ref, original.strip().decode())
+            code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+            assert code == 0 and not (r.root/'.git/rebase-merge').exists(), err
+            for name in ('HEAD^2^', 'HEAD^^2^', 'HEAD~3'):
+                assert r.setup('rev-parse', name) == original, name
+            assert r.setup('rev-parse', 'HEAD^{tree}') == r.setup('rev-parse', 'saved^{tree}')
+            assert not r.setup('for-each-ref', 'refs/rewritten')
+            r.setup('fsck', '--strict')
+
+    # Never drop an empty pick if its label would then designate a different fork.
+    r = Repo(base/'filtered', TOOLS[0], kind)
+    merge_spine(r)
+    r.setup('switch', '-qc', 'empty', 'start^')
+    r.setup('commit', '--allow-empty', '-qm', 'empty')
+    r.setup('switch', '-q', 'main')
+    r.setup('merge', '--no-ff', '-qm', 'third', 'empty')
+    r.env['GIT_SEQUENCE_EDITOR'] = 'touch seen; :'
+    before = r.state(raw=True)
+    code, out, err = r.call(TOOLS[1], ['rebase', '-f', '-i', '-r', '--root', '--no-keep-empty'])
+    assert code == 128 and not out and b'filtered rebase branch label' in err, (code, err)
+    assert not (r.root/'seen').exists() and r.state(raw=True) == before
+    r.setup('fsck', '--strict')
 
 
 def check_branch_resets(base, kind):

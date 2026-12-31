@@ -193,14 +193,14 @@ pub(super) fn render<H: HashKind>(
     let mut out = Vec::new();
     for line in raw.split_inclusive(|b| *b == b'\n') {
         if short.is_some()
-            && let Some(comment) = line.strip_prefix(b"# Ref ")
+            && let Some(comment) = line.strip_prefix(b"#")
+            && (comment.starts_with(b" Ref ") || comment.starts_with(b" Branch "))
         {
             out.extend_from_slice(crate::config::editor::comment(ctx)?);
-            out.extend_from_slice(b" Ref ");
             out.extend_from_slice(comment);
             continue;
         }
-        if line == b"\n" || (short.is_some() && line.starts_with(b"# Branch ")) {
+        if line == b"\n" {
             out.extend_from_slice(line);
             continue;
         }

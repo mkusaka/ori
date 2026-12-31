@@ -486,109 +486,172 @@ fn reset<H: HashKind>(
     lines.render(fork, &data, None, out)
 }
 
-/// Emit disjoint side chains before the first-parent program. A forced replay
-/// must rewrite the sides too; naming their old tips would bypass those picks.
+fn initial_reset(request: &super::Request<'_>) -> &'static [u8] {
+    if request.root && request.onto.is_empty() && !request.cousins { NEW_ROOT } else { b"onto" }
+}
+
+/// Visit side tips in merge order, then HEAD. Each side may bring along a
+/// prefix of the first-parent spine that later paths reset back to.
 pub(super) fn branches<H: HashKind>(
     machine: &super::Replay<'_, H>,
-    ids: &[Id<H>],
-    (head, upstream): (Id<H>, Id<H>),
+    (ids, replay): (&[Id<H>], &[Id<H>]),
+    (head, upstream): (Id<H>, Option<Id<H>>),
     count: usize,
-    cousins: bool,
+    request: &super::Request<'_>,
     history: &mut fori_history::History<'_, H>,
     lines: &Instructions<'_, H>,
 ) -> Result<Vec<u8>> {
-    // Each new side needs an ancestry check and a walk back through the spine.
+    // Bound ancestry checks for external forks.
     if count > 64 {
         return Err(Error::unsupported("more than 64 rewritten rebase branches"));
     }
     let objects = machine.objects;
     let mut remaining: BTreeSet<_> = ids.iter().copied().collect();
-    let mut spine = Vec::new();
+    let mut omitted = BTreeSet::new();
+    if ids != replay {
+        omitted.clone_from(&remaining);
+        for id in replay {
+            omitted.remove(id);
+        }
+    }
+    let mut spine = BTreeMap::new();
     let mut sides = BTreeMap::new();
-    let mut cursor = head;
+    let mut joins = Vec::new();
+    let mut cursor = Some(head);
+    let mut boundary = upstream;
     let mut raw = Vec::new();
-    while cursor != upstream {
-        objects.read(&cursor, &mut raw)?;
-        let commit = Commit::<H>::parse(&raw)?;
-        let mut parents = commit.parents();
-        let first = parents.next().ok_or_else(|| Error::unsupported("moving a merge spine"))?;
-        let side = parents.next();
-        if let Some(id) = side {
-            if parents.next().is_some() || sides.len() >= count || sides.insert(id, None).is_some() {
-                return Err(Error::unsupported("nonlinear rebase merges"));
+    while let Some(id) = cursor.filter(|id| Some(*id) != upstream) {
+        // A divergent destination excludes the common ancestor, not the destination itself.
+        if sides.len() == count && !remaining.contains(&id) {
+            if let Some(base) = upstream
+                && history.is_ancestor(id, base)?
+            {
+                boundary = Some(id);
+                break;
             }
-        } else if !remaining.remove(&cursor) {
             return Err(Error::unsupported("merge spine outside the replay range"));
         }
-        spine.push((cursor, side));
-        cursor = first;
+        objects.read(&id, &mut raw)?;
+        let commit = Commit::<H>::parse(&raw)?;
+        let mut parents = commit.parents();
+        cursor = parents.next();
+        if cursor.is_none() && !request.root {
+            return Err(Error::unsupported("moving a merge spine"));
+        }
+        let side = parents.next();
+        if let Some(tip) = side {
+            if parents.next().is_some() || sides.len() >= count || sides.insert(tip, None).is_some() {
+                return Err(Error::unsupported("nonlinear rebase merges"));
+            }
+            joins.push((id, tip));
+        } else if !remaining.remove(&id) {
+            return Err(Error::unsupported("merge spine outside the replay range"));
+        }
+        spine.insert(id, (cursor, false));
     }
     if sides.len() != count {
         return Err(Error::unsupported("nested rebase merge"));
     }
     decorations(machine.refs, &mut sides)?;
     let mut body = b"label onto\n".to_vec();
-    let mut main = b"\nreset onto\n".to_vec();
-    // Reserve all side labels before abbreviating any external reset.
+    // Reserve all side labels before allocating branch points.
     let mut used = BTreeSet::from([b"onto".to_vec()]);
-    for &(id, side) in spine.iter().rev() {
-        if let Some(side) = side {
-            let key = sides.get_mut(&side).ok_or_else(|| Error::corrupt("missing merge side"))?;
-            let mut title = Vec::new();
-            let text = if let Some(branch) = key.as_deref() {
-                branch
-            } else {
-                objects.read(&id, &mut raw)?;
-                lines.render(id, &raw, None, &mut title)?;
-                merge_label(&title)
-            };
-            *key = Some(label(machine, &mut used, side, text, lines.limit)?);
-        }
-    }
-    let mut data = Vec::new();
-    for (id, side) in spine.into_iter().rev() {
-        objects.read(&id, &mut raw)?;
-        let Some(side) = side else {
-            pick(&mut main, id, &raw, lines)?;
-            continue;
-        };
-        let label = sides.get(&side).and_then(Option::as_deref).ok_or_else(|| Error::corrupt("missing side label"))?;
-        let mut path = Vec::new();
-        let mut fork = side;
-        while remaining.remove(&fork) {
-            path.push(fork);
-            objects.read(&fork, &mut data)?;
-            fork = Commit::<H>::parse(&data)?.parents().next().ok_or_else(|| Error::unsupported("root cousin"))?;
-        }
-        if path.is_empty() || !history.is_ancestor(fork, upstream)? {
-            return Err(Error::unsupported("shared rebase side"));
-        }
-        body.extend_from_slice(b"\n# Branch ");
-        body.extend_from_slice(label);
-        body.extend_from_slice(b"\nreset ");
-        if cousins || fork == upstream {
-            body.extend_from_slice(b"onto");
+    for &(id, side) in joins.iter().rev() {
+        let key = sides.get_mut(&side).ok_or_else(|| Error::corrupt("missing merge side"))?;
+        let mut title = Vec::new();
+        let text = if let Some(branch) = key.as_deref() {
+            branch
         } else {
-            reset(&mut body, machine, fork, &used, lines)?;
-        }
-        body.push(b'\n');
-        for id in path.into_iter().rev() {
-            objects.read(&id, &mut data)?;
-            pick(&mut body, id, &data, lines)?;
-        }
-        body.extend_from_slice(b"label ");
-        body.extend_from_slice(label);
-        body.push(b'\n');
-        main.extend_from_slice(format!("merge -C {id} ").as_bytes());
-        main.extend_from_slice(label);
-        main.push(b' ');
-        lines.render(id, &raw, None, &mut main)?;
-        main.push(b'\n');
+            objects.read(&id, &mut raw)?;
+            lines.render(id, &raw, None, &mut title)?;
+            merge_label(&title)
+        };
+        *key = Some(label(machine, &mut used, side, text, lines.limit)?);
     }
-    if !remaining.is_empty() {
+    let side_name = |id| sides.get(&id).and_then(Option::as_deref).ok_or_else(|| Error::corrupt("missing side label"));
+    let mut points = BTreeMap::new();
+    let mut paths = Vec::new();
+    for tip in joins.iter().rev().map(|&(_, side)| side).chain([head]) {
+        let mut path = Vec::new();
+        let mut fork = Some(tip);
+        while let Some(id) = fork.filter(|id| remaining.remove(id)) {
+            path.push(id);
+            objects.read(&id, &mut raw)?;
+            fork = Commit::<H>::parse(&raw)?.parents().next();
+        }
+        if tip != head {
+            if path.is_empty() {
+                return Err(Error::unsupported("shared rebase side"));
+            }
+            if let Some(id) = fork.filter(|id| spine.contains_key(id) && !points.contains_key(id)) {
+                points.insert(id, label(machine, &mut used, id, b"branch-point", lines.limit)?);
+            }
+        }
+        while let Some(id) = fork
+            && let Some((parent, shown)) = spine.get_mut(&id)
+            && !*shown
+        {
+            *shown = true;
+            path.push(id);
+            fork = *parent;
+        }
+        paths.push((tip, fork, path));
+    }
+    if !remaining.is_empty() || spine.values().any(|(_, shown)| !shown) {
         return Err(Error::unsupported("unaccounted rebase side"));
     }
-    body.extend_from_slice(&main);
+    if omitted.iter().any(|id| sides.contains_key(id) || points.contains_key(id)) {
+        return Err(Error::unsupported("filtered rebase branch label"));
+    }
+    for (tip, fork, path) in paths {
+        body.push(b'\n');
+        if tip != head {
+            body.extend_from_slice(b"# Branch ");
+            body.extend_from_slice(side_name(tip)?);
+            body.push(b'\n');
+        }
+        body.extend_from_slice(b"reset ");
+        if let Some(id) = fork {
+            if let Some(point) = points.get(&id) {
+                body.extend_from_slice(point);
+                body.push(b' ');
+                objects.read(&id, &mut raw)?;
+                lines.render(id, &raw, None, &mut body)?;
+            } else {
+                let base = upstream.ok_or_else(|| Error::unsupported("shared rebase side"))?;
+                if id != base && !history.is_ancestor(id, base)? {
+                    return Err(Error::unsupported("shared rebase side"));
+                }
+                if request.cousins || Some(id) == boundary || id == base {
+                    body.extend_from_slice(b"onto");
+                } else {
+                    reset(&mut body, machine, id, &used, lines)?;
+                }
+            }
+        } else if request.root {
+            body.extend_from_slice(initial_reset(request));
+        } else {
+            return Err(Error::unsupported("root cousin"));
+        }
+        body.push(b'\n');
+        for id in path.into_iter().rev().filter(|id| !omitted.contains(id)) {
+            objects.read(&id, &mut raw)?;
+            if let Some(side) = Commit::<H>::parse(&raw)?.parents().nth(1) {
+                body.extend_from_slice(format!("merge -C {id} ").as_bytes());
+                body.extend_from_slice(side_name(side)?);
+                body.push(b' ');
+                lines.render(id, &raw, None, &mut body)?;
+                body.push(b'\n');
+            } else {
+                pick(&mut body, id, &raw, lines)?;
+            }
+            if let Some(key) = points.get(&id).or_else(|| sides.get(&id).and_then(Option::as_ref)) {
+                body.extend_from_slice(b"label ");
+                body.extend_from_slice(key);
+                body.push(b'\n');
+            }
+        }
+    }
     Ok(body)
 }
 
@@ -634,7 +697,7 @@ pub(super) fn generate<H: HashKind>(
 ) -> Result<Vec<u8>> {
     let objects = machine.objects;
     let (upstream, request) = base;
-    let initial = if request.root && request.onto.is_empty() && !request.cousins { NEW_ROOT } else { b"onto" };
+    let initial = initial_reset(request);
     let selected: BTreeSet<_> = ids.iter().copied().collect();
     let mut raw = Vec::new();
     // The graph walk omits merge commits from `selected`, so the first
@@ -668,7 +731,7 @@ pub(super) fn generate<H: HashKind>(
         Ok(())
     };
     if let Some(side) = side {
-        let other = chain(objects, &selected, side, upstream.is_none())?;
+        let other = chain(objects, &selected, side, request.root || upstream.is_none())?;
         let shared = main.iter().zip(&other).take_while(|(a, b)| a == b).count();
         if main.len().saturating_add(other.len()).saturating_sub(shared).saturating_add(tail.len()) != ids.len() {
             return Err(Error::unsupported("complex rebase graph"));
@@ -690,16 +753,24 @@ pub(super) fn generate<H: HashKind>(
         let label = side_label.as_slice();
         body = [b"label onto\n\n# Branch ".as_slice(), label, b"\nreset "].concat();
         // A cousin starts below the upstream, not at the new mainline tip.
-        if main.is_empty()
+        if shared == 0
             && let (Some(upstream), Some(id)) = (upstream, other.first())
         {
             let mut data = Vec::new();
-            objects.read(id, &mut data)?;
-            let fork = Commit::<H>::parse(&data)?.parents().next().ok_or_else(|| Error::unsupported("root cousin"))?;
-            if fork == first || fork == upstream {
-                body.extend_from_slice(b"onto");
+            let boundary = if let Some(start) = main.first() {
+                objects.read(start, &mut data)?;
+                Commit::<H>::parse(&data)?.parents().next()
             } else {
+                Some(first)
+            };
+            objects.read(id, &mut data)?;
+            if let Some(fork) = Commit::<H>::parse(&data)?.parents().next()
+                && Some(fork) != boundary
+                && fork != upstream
+            {
                 reset(&mut body, machine, fork, &used, lines)?;
+            } else {
+                body.extend_from_slice(b"onto");
             }
         } else {
             body.extend_from_slice(initial);
