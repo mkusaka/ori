@@ -100,9 +100,126 @@ impl Opening {
 fn write(ctx: &Context<'_>, file: &str, body: &[u8]) -> Result<()> {
     state::state(ctx, &format!("rebase-merge/{file}"), body)
 }
+
+pub(super) struct Instructions<'a, H: HashKind> {
+    pub(super) objects: &'a ObjectStore<H>,
+    pub(super) limit: usize,
+    format: Option<pretty::Format>,
+    names: std::collections::HashMap<Id<H>, Vec<u8>>,
+    comment: Vec<u8>,
+}
+
+impl<'a, H: HashKind> Instructions<'a, H> {
+    pub(super) fn plain(objects: &'a ObjectStore<H>) -> Self {
+        Self { objects, limit: 0, format: None, names: Default::default(), comment: b"#".to_vec() }
+    }
+
+    pub(super) fn new(ctx: &Context<'_>, objects: &'a ObjectStore<H>, graph: bool) -> Result<Self> {
+        let mut lines = Self::plain(objects);
+        lines.comment = crate::config::editor::comment(ctx)?.to_vec();
+        if graph {
+            // Leave room in NAME_MAX for the lock and a collision suffix.
+            lines.limit =
+                usize::try_from(crate::gc::number(ctx, "rebase.maxlabellength", 255 - 5 - 16)?).unwrap_or(usize::MAX);
+        }
+        let Some(pattern) = ctx.repo.config.get("rebase.instructionformat").filter(|p| !p.is_empty()) else {
+            return Ok(lines);
+        };
+        if !pattern.contains(&b'%') {
+            return Err(Error::invalid("invalid --pretty format"));
+        }
+        let mut style = b"format:".to_vec();
+        if !pattern.starts_with(b"#") {
+            style.extend_from_slice(b"# ");
+        }
+        style.extend_from_slice(pattern);
+        let mut format = pretty::Format {
+            style,
+            date: b"default".to_vec(),
+            notes_disabled: true,
+            source_disabled: true,
+            ..Default::default()
+        };
+        if format.requests(|s| s.starts_with(b"G")) {
+            return Err(Error::unsupported("signature in rebase instruction format"));
+        }
+        if format.mapped_identities() {
+            format.map.load(ctx)?;
+        }
+        if format.decorations() {
+            if graph {
+                // The graph generator loads only full local branch names, newest decoration first.
+                let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
+                crate::ranges::ref_pages(&*refs, b"refs/heads/", |page| {
+                    for row in page.rows() {
+                        let names = lines.names.entry(row.id).or_default();
+                        if !names.is_empty() {
+                            names.extend_from_slice(b" ,");
+                        }
+                        names.extend(row.name.iter().rev());
+                    }
+                    Ok(())
+                })?;
+                #[expect(clippy::iter_over_hash_type)] // Only the order within each commit's names matters.
+                for names in lines.names.values_mut() {
+                    names.reverse();
+                }
+            } else {
+                lines.names = crate::log::revision_labels(ctx, objects, &format, true, None)?;
+            }
+        }
+        lines.format = Some(format);
+        Ok(lines)
+    }
+
+    pub(super) fn render(&self, id: Id<H>, raw: &[u8], pick: Option<&mut Vec<u8>>, out: &mut Vec<u8>) -> Result<()> {
+        let commit = Commit::<H>::parse(raw)?;
+        let start = out.len();
+        let empty = if let (Some(buf), Some(parent)) = (pick, commit.parents().next()) {
+            revision::tree(self.objects, parent, buf)? == commit.tree
+        } else {
+            false
+        };
+        if let Some(format) = &self.format {
+            // Isolate wrapping and padding from the command and all preceding rows.
+            let mut annotation = Vec::new();
+            pretty::Entry {
+                id,
+                commit,
+                raw,
+                store: self.objects,
+                encoding: None,
+                // Command IDs are abbreviated separately. Pretty fields use full IDs.
+                minimum: id.hex().as_bytes().len(),
+                width: None,
+                refs: self.names.get(&id).map_or(&[], Vec::as_slice),
+                notes: &[],
+            }
+            .render(format, &mut annotation)?;
+            out.extend_from_slice(&annotation);
+        } else {
+            out.extend_from_slice(b"# ");
+            pretty::commit_subject(commit.message(), out);
+        }
+        if empty {
+            out.push(b' ');
+            out.extend_from_slice(&self.comment);
+            out.extend_from_slice(b" empty");
+        }
+        // An annotation must never become another executable todo command.
+        if !out
+            .get(start..)
+            .is_some_and(|line| line.starts_with(b"#") && !line.iter().any(|b| matches!(b, 0 | b'\r' | b'\n')))
+        {
+            return Err(Error::invalid("invalid multiline rebase instruction"));
+        }
+        Ok(())
+    }
+}
+
 impl Journal {
     pub(super) fn plan<H: HashKind>(
-        objects: &ObjectStore<H>,
+        lines: &Instructions<'_, H>,
         ids: &[Step<H>],
         range: (Option<Id<H>>, Id<H>),
         onto: Id<H>,
@@ -113,20 +230,15 @@ impl Journal {
         let mut text = Vec::new();
         let mut ends = Vec::new();
         let mut scratch = Vec::new();
+        let objects = lines.objects;
         let mut parent = Vec::new();
         for (i, &step) in ids.iter().enumerate() {
             let id = step.id;
             objects.read(&id, &mut scratch)?;
-            let commit = Commit::<H>::parse(&scratch)?;
             text.extend_from_slice(step.verb());
             text.extend_from_slice(id.hex().as_bytes());
-            text.extend_from_slice(b" # ");
-            pretty::commit_subject(commit.message(), &mut text);
-            if let Some(id) = commit.parents().next()
-                && revision::tree(objects, id, &mut parent)? == commit.tree
-            {
-                text.extend_from_slice(b" # empty");
-            }
+            text.push(b' ');
+            lines.render(id, &scratch, Some(&mut parent), &mut text)?;
             text.push(b'\n');
             ends.push(text.len());
             if let Some(names) = branches.get(&id) {

@@ -1322,15 +1322,11 @@ fn start<H: HashKind>(
         revision::tree(&objects, onto, &mut Vec::new())?
     };
     let start = Ready { tip: onto, tree };
-    // Git prefixes the instruction format with a comment marker, so a nonempty
-    // literal cannot name a built-in pretty format.
-    if !request.apply
-        && let Some(format) = ctx.repo.config.get("rebase.instructionformat")
-        && !format.is_empty()
-        && !format.contains(&b'%')
-    {
-        return Err(Error::invalid("invalid --pretty format"));
-    }
+    let lines = if request.apply {
+        journal::Instructions::plain(&objects)
+    } else {
+        journal::Instructions::new(ctx, &objects, request.merges)?
+    };
     let minimum = machine.minimum;
     let plan = |ctx: &Context<'_>, steps: &[fold::Step<H>], updates: &mut updates::Updates<H>| {
         let branches = if request.update_refs {
@@ -1339,13 +1335,10 @@ fn start<H: HashKind>(
         } else {
             Default::default()
         };
-        Journal::plan(&objects, steps, (upstream, before), onto, minimum, &request.exec, &branches)
+        Journal::plan(&lines, steps, (upstream, before), onto, minimum, &request.exec, &branches)
     };
     let mut updates = updates::Updates::new();
     let (mut journal, steps) = if let Some(graph_ids) = graph_ids {
-        // Leave room in NAME_MAX for the lock and a collision suffix.
-        let limit =
-            usize::try_from(crate::gc::number(ctx, "rebase.maxlabellength", 255 - 5 - 16)?).unwrap_or(usize::MAX);
         let text = if graph_ids.is_empty() && join.is_none() {
             if request.interactive
                 && (ctx.repo.config.get("sequence.editor").is_some()
@@ -1359,14 +1352,14 @@ fn start<H: HashKind>(
                 return Err(Error::unsupported("filtering multiple rebase branches"));
             }
             let base = upstream.ok_or_else(|| Error::unsupported("merge spine without upstream"))?;
-            match topology::branches(&machine, &ids, (before, base), joins, request.cousins, &mut graph, limit) {
+            match topology::branches(&machine, &ids, (before, base), joins, request.cousins, &mut graph, &lines) {
                 Err(e)
                     if !request.force
                         && !request.cousins
                         && base == onto
                         && matches!(e.reason(), fori_core::Reason::Unsupported(_)) =>
                 {
-                    topology::spine(&objects, before, onto, joins)?
+                    topology::spine(&lines, before, onto, joins)?
                 }
                 result => result?,
             }
@@ -1378,7 +1371,7 @@ fn start<H: HashKind>(
                 before,
                 join,
                 upstream.filter(|id| *id == onto && !request.cousins),
-                limit,
+                &lines,
             )?
         };
         let (journal, steps, _) = Journal::resume::<H>(Vec::new(), &text)?;

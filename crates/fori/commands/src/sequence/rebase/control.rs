@@ -341,7 +341,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     {
         let minimum = revision::minimum(&ctx.repo.config, &objects)?;
         let step = super::fold::Step { id: original, mode: super::fold::Mode::Pick };
-        let plan = Journal::plan(&objects, &[step], (Some(onto), original), onto, minimum, &[], &Default::default())?;
+        let lines = super::journal::Instructions::new(ctx, &objects, false)?;
+        let plan = Journal::plan(&lines, &[step], (Some(onto), original), onto, minimum, &[], &Default::default())?;
         let expected = plan.backup(ctx)?;
         let full = plan.split(0)?.1;
         let short = super::edit::render(ctx, &objects, full, Some(minimum))?;
@@ -490,7 +491,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         || done.as_deref() == Some(b"noop\n") && todo.is_empty() && read(&dir, "msgnum")?.is_none()
     {
         let minimum = revision::minimum(&ctx.repo.config, &objects)?;
-        let plan = Journal::plan(&objects, &[], (Some(onto), original), onto, minimum, &[], &Default::default())?;
+        let lines = super::journal::Instructions::plain(&objects);
+        let plan = Journal::plan(&lines, &[], (Some(onto), original), onto, minimum, &[], &Default::default())?;
         let expected = plan.backup(ctx)?;
         if command != b"--continue"
             || tip != onto

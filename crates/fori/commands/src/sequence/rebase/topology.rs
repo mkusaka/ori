@@ -1,6 +1,6 @@
 //! A reset moves the replay cursor to an earlier private commit. Resolve
 //! labels to slots before publishing anything. Slot zero is the onto tip.
-use super::{Journal, Ready, message, update};
+use super::{Journal, Ready, journal::Instructions, update};
 use crate::{Context, effects::sequence as state};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
@@ -289,10 +289,11 @@ fn chain<H: HashKind>(
     Ok(out)
 }
 
-fn pick(out: &mut Vec<u8>, id: impl std::fmt::Display, subject: &[u8]) {
-    out.extend_from_slice(format!("pick {id} # ").as_bytes());
-    out.extend_from_slice(subject);
+fn pick<H: HashKind>(out: &mut Vec<u8>, id: Id<H>, raw: &[u8], lines: &Instructions<'_, H>) -> Result<()> {
+    out.extend_from_slice(format!("pick {id} ").as_bytes());
+    lines.render(id, raw, Some(&mut Vec::new()), out)?;
     out.push(b'\n');
+    Ok(())
 }
 
 fn decorations<H: HashKind>(store: &dyn RefStore<H>, sides: &mut BTreeMap<Id<H>, Option<Vec<u8>>>) -> Result<()> {
@@ -307,7 +308,7 @@ fn decorations<H: HashKind>(store: &dyn RefStore<H>, sides: &mut BTreeMap<Id<H>,
 }
 
 fn merge_label(title: &[u8]) -> &[u8] {
-    if let Some(rest) = title.strip_prefix(b"Merge ") {
+    if let Some(rest) = title.strip_prefix(b"# Merge ") {
         let mut parts = rest.splitn(3, |&b| b == b'\'');
         if let (Some(name), Some(_)) = (parts.nth(1), parts.next()) {
             return name;
@@ -386,6 +387,7 @@ fn reset<H: HashKind>(
     machine: &super::Replay<'_, H>,
     fork: Id<H>,
     used: &BTreeSet<Vec<u8>>,
+    lines: &Instructions<'_, H>,
 ) -> Result<()> {
     let hex = fork.hex();
     let short = crate::revision::abbreviated(machine.objects, fork, &hex, machine.minimum)?;
@@ -396,9 +398,8 @@ fn reset<H: HashKind>(
     out.extend_from_slice(prefix);
     let mut data = Vec::new();
     machine.objects.read(&fork, &mut data)?;
-    out.extend_from_slice(b" # ");
-    out.extend_from_slice(message::subject(Commit::<H>::parse(&data)?.message()));
-    Ok(())
+    out.push(b' ');
+    lines.render(fork, &data, None, out)
 }
 
 /// Emit disjoint side chains before the first-parent program. A forced replay
@@ -410,7 +411,7 @@ pub(super) fn branches<H: HashKind>(
     count: usize,
     cousins: bool,
     history: &mut fori_history::History<'_, H>,
-    limit: usize,
+    lines: &Instructions<'_, H>,
 ) -> Result<Vec<u8>> {
     // Each new side needs an ancestry check and a walk back through the spine.
     if count > 64 {
@@ -449,21 +450,22 @@ pub(super) fn branches<H: HashKind>(
     for &(id, side) in spine.iter().rev() {
         if let Some(side) = side {
             let key = sides.get_mut(&side).ok_or_else(|| Error::corrupt("missing merge side"))?;
+            let mut title = Vec::new();
             let text = if let Some(branch) = key.as_deref() {
                 branch
             } else {
                 objects.read(&id, &mut raw)?;
-                merge_label(message::subject(Commit::<H>::parse(&raw)?.message()))
+                lines.render(id, &raw, None, &mut title)?;
+                merge_label(&title)
             };
-            *key = Some(label(machine, &mut used, side, text, limit)?);
+            *key = Some(label(machine, &mut used, side, text, lines.limit)?);
         }
     }
     let mut data = Vec::new();
     for (id, side) in spine.into_iter().rev() {
         objects.read(&id, &mut raw)?;
-        let title = message::subject(Commit::<H>::parse(&raw)?.message());
         let Some(side) = side else {
-            pick(&mut main, id, title);
+            pick(&mut main, id, &raw, lines)?;
             continue;
         };
         let label = sides.get(&side).and_then(Option::as_deref).ok_or_else(|| Error::corrupt("missing side label"))?;
@@ -483,20 +485,20 @@ pub(super) fn branches<H: HashKind>(
         if cousins || fork == upstream {
             body.extend_from_slice(b"onto");
         } else {
-            reset(&mut body, machine, fork, &used)?;
+            reset(&mut body, machine, fork, &used, lines)?;
         }
         body.push(b'\n');
         for id in path.into_iter().rev() {
             objects.read(&id, &mut data)?;
-            pick(&mut body, id, message::subject(Commit::<H>::parse(&data)?.message()));
+            pick(&mut body, id, &data, lines)?;
         }
         body.extend_from_slice(b"label ");
         body.extend_from_slice(label);
         body.push(b'\n');
         main.extend_from_slice(format!("merge -C {id} ").as_bytes());
         main.extend_from_slice(label);
-        main.extend_from_slice(b" # ");
-        main.extend_from_slice(title);
+        main.push(b' ');
+        lines.render(id, &raw, None, &mut main)?;
         main.push(b'\n');
     }
     if !remaining.is_empty() {
@@ -507,7 +509,13 @@ pub(super) fn branches<H: HashKind>(
 }
 
 /// Consecutive unchanged joins can reuse the original, already published side tips.
-pub(super) fn spine<H: HashKind>(objects: &ObjectStore<H>, head: Id<H>, onto: Id<H>, count: usize) -> Result<Vec<u8>> {
+pub(super) fn spine<H: HashKind>(
+    instructions: &Instructions<'_, H>,
+    head: Id<H>,
+    onto: Id<H>,
+    count: usize,
+) -> Result<Vec<u8>> {
+    let objects = instructions.objects;
     let mut cursor = head;
     let mut lines = Vec::new();
     let mut raw = Vec::new();
@@ -518,8 +526,8 @@ pub(super) fn spine<H: HashKind>(objects: &ObjectStore<H>, head: Id<H>, onto: Id
         let (Some(first), Some(other), None) = (parents.next(), parents.next(), parents.next()) else {
             return Err(Error::unsupported("nonlinear rebase merges"));
         };
-        let mut line = format!("merge -C {cursor} {other} # ").into_bytes();
-        line.extend_from_slice(message::subject(commit.message()));
+        let mut line = format!("merge -C {cursor} {other} ").into_bytes();
+        instructions.render(cursor, &raw, None, &mut line)?;
         line.push(b'\n');
         lines.push(line);
         cursor = first;
@@ -538,7 +546,7 @@ pub(super) fn generate<H: HashKind>(
     head: Id<H>,
     join: Option<Id<H>>,
     upstream: Option<Id<H>>,
-    limit: usize,
+    lines: &Instructions<'_, H>,
 ) -> Result<Vec<u8>> {
     let objects = machine.objects;
     let selected: BTreeSet<_> = ids.iter().copied().collect();
@@ -569,8 +577,7 @@ pub(super) fn generate<H: HashKind>(
     let mut picks = |out: &mut Vec<u8>, steps: &[Id<H>]| -> Result<()> {
         for &id in steps.iter().filter(|id| replay.contains(*id)) {
             objects.read(&id, &mut buf)?;
-            let commit = Commit::<H>::parse(&buf)?;
-            pick(out, id, message::subject(commit.message()));
+            pick(out, id, &buf, lines)?;
         }
         Ok(())
     };
@@ -585,14 +592,15 @@ pub(super) fn generate<H: HashKind>(
             picks(&mut body, &tail)?;
             return Ok(body);
         }
-        let title = message::subject(tip.message());
+        let mut title = Vec::new();
+        lines.render(merge, &raw, None, &mut title)?;
         let mut sides = BTreeMap::from([(side, None)]);
         decorations(machine.refs, &mut sides)?;
         let mut used = BTreeSet::from([b"onto".to_vec()]);
-        let text = sides.get(&side).and_then(Option::as_deref).unwrap_or_else(|| merge_label(title));
-        let side_label = label(machine, &mut used, side, text, limit)?;
+        let text = sides.get(&side).and_then(Option::as_deref).unwrap_or_else(|| merge_label(&title));
+        let side_label = label(machine, &mut used, side, text, lines.limit)?;
         let (common, left) = main.split_at_checked(shared).ok_or_else(|| Error::corrupt("invalid merge fork"))?;
-        let point = common.last().map(|&id| label(machine, &mut used, id, b"branch-point", limit)).transpose()?;
+        let point = common.last().map(|&id| label(machine, &mut used, id, b"branch-point", lines.limit)).transpose()?;
         let label = side_label.as_slice();
         body = [b"label onto\n\n# Branch ".as_slice(), label, b"\nreset "].concat();
         // A cousin starts below the upstream, not at the new mainline tip.
@@ -605,7 +613,7 @@ pub(super) fn generate<H: HashKind>(
             if fork == first || fork == upstream {
                 body.extend_from_slice(b"onto");
             } else {
-                reset(&mut body, machine, fork, &used)?;
+                reset(&mut body, machine, fork, &used, lines)?;
             }
         } else {
             body.extend_from_slice(b"onto");
@@ -625,8 +633,8 @@ pub(super) fn generate<H: HashKind>(
         if let Some(id) = common.last() {
             let mut data = Vec::new();
             objects.read(id, &mut data)?;
-            body.extend_from_slice(b" # ");
-            body.extend_from_slice(message::subject(Commit::<H>::parse(&data)?.message()));
+            body.push(b' ');
+            lines.render(*id, &data, None, &mut body)?;
         }
         body.push(b'\n');
         picks(&mut body, left)?;
@@ -634,8 +642,8 @@ pub(super) fn generate<H: HashKind>(
         body.extend_from_slice(merge.hex().as_bytes());
         body.push(b' ');
         body.extend_from_slice(label);
-        body.extend_from_slice(b" # ");
-        body.extend_from_slice(title);
+        body.push(b' ');
+        body.extend_from_slice(&title);
         body.push(b'\n');
         picks(&mut body, &tail)?;
     } else {

@@ -299,6 +299,7 @@ def check_retry(base, trace, kind):
         check_private_joins(base/'private-joins', kind)
         check_branch_resets(base/'branch-resets', kind)
         check_generated_labels(base/'generated-labels', kind)
+        check_instruction_format(base/'instructions', kind)
         check_signer_headers(base/'signer-headers', kind)
         check_verifier_peer(base/'verifier-peer', kind)
         check_verifier_paths(base/'verifier-paths', kind)
@@ -1438,6 +1439,28 @@ def check_signer_headers(base, kind):
             assert r.call(tool, [command, *valid])[0] == 0
             assert calls.read_bytes() == b'ok\n'*len(valid)
             calls.unlink()
+
+
+def check_instruction_format(base, kind):
+    from scenarios.sequence import divergence, merge_spine
+    for mode, pattern in (('newline', '%s%nexec false'), ('nul', '%x00'), ('return', '%x0d'),
+                          ('body', '%B'), ('graph', '%s%x0aexec false'), ('signature', '%G?')):
+        r = Repo(base/mode, TOOLS[0], kind)
+        if mode == 'graph':
+            merge_spine(r)
+            args = ['rebase', '-i', '-f', '-r', 'start']
+        else:
+            divergence(r, False)
+            args = ['rebase', '-i', '-f', 'HEAD^']
+        r.setup('config', 'rebase.instructionFormat', pattern)
+        r.env['GIT_SEQUENCE_EDITOR'] = 'echo ran >.git/editor; :'
+        before = r.state(raw=True)
+        code, out, err = r.call(TOOLS[1], args)
+        expected = b'signature in rebase instruction format' if mode == 'signature' else b'invalid multiline rebase instruction'
+        assert code == 128 and not out and expected in err, (mode, code, out, err)
+        assert r.state(raw=True) == before and not (r.root/'.git/editor').exists()
+        assert not (r.root/'.git/rebase-merge').exists()
+        r.setup('fsck', '--strict')
 
 
 def check_generated_labels(base, kind):

@@ -3713,6 +3713,84 @@ def rebase_skip_mapping(r):
     assert (r.root / 'rewrites').read_bytes() == source + b' ' + r.setup('rev-parse', 'topic')
 
 
+INSTRUCTIONS = {
+    'short': '%h %t %p', 'full': '%H %T %P', 'hash': '#%s [%an]', 'author': '%an %ae %cn %ce %at',
+    'date': '%ad %cs %ai', 'percent': '%% %x5b%f%x5d', 'tabs': '%s%x09%ae', 'padding': '%<(10)%an %s',
+    'decor': '%d %s %D', 'notes': '%N %S %s', 'space': '%s  ', 'map': '%aN %aE %an %ae', 'default': '',
+    'empty': '#%s', 'small': '%h %s', 'fold': '(%an) %s', 'resume': '%an: %s', 'abort': '%an: %s',
+    'graph': '%h %s', 'unnamed': '%an %s', 'point': '%h %s', 'branches': '%s%d', 'break': '%an %s',
+    'conflict': '%h %an %s', 'skip': '%s [%ae]', 'apply': '%s%nignored', 'update': '%s%d',
+}
+
+
+def instruction_format(mode):
+    def run(r):
+        args = ['-i', '-f', 'HEAD^']
+        editor = 'cp "$1" instructions; :'
+        if mode in ('graph', 'unnamed', 'branches', 'break'):
+            merge_spine(r)
+            args = ['-i', '-f', '-r', 'start']
+            if mode == 'unnamed':
+                r.setup('branch', '-D', 'topic', 'other')
+            if mode == 'branches':
+                r.setup('tag', 'v1', 'topic')
+                r.setup('branch', 'alias', 'topic')
+        elif mode == 'point':
+            rebase_fork(r)
+            args = ['-i', '-f', '-r', 'topic']
+        else:
+            divergence(r, mode in ('conflict', 'skip'))
+            if mode == 'fold':
+                r.write('file', b'fold\n')
+                r.setup('commit', '-qam', 'fixup! main')
+                args = ['-i', '-f', '--autosquash', 'HEAD~2']
+            elif mode == 'map':
+                r.write('.mailmap', b'New <new@test> <test@example.org>\n')
+            elif mode == 'small':
+                r.setup('config', 'core.abbrev', '10')
+                r.setup('config', 'rebase.abbreviateCommands', 'true')
+            elif mode == 'empty':
+                r.setup('commit', '--allow-empty', '-qm', 'empty')
+                r.setup('config', 'core.commentString', '//')
+            elif mode in ('conflict', 'skip'):
+                args = ['--merge', 'topic']
+            elif mode == 'apply':
+                args = ['--apply', 'topic']
+            elif mode in ('resume', 'abort', 'update'):
+                r.setup('branch', 'middle')
+                r.setup('commit', '--allow-empty', '-qm', 'tail')
+                args = ['-i', '-f', 'HEAD~2']
+                if mode == 'update':
+                    args.insert(0, '--update-refs')
+        if mode in ('resume', 'abort', 'break'):
+            editor += '''; awk '{print} !seen && /^pick / {print "break"; seen=1}' "$1" >new && mv new "$1"; :'''
+        r.setup('config', 'rebase.instructionFormat', INSTRUCTIONS[mode])
+        r.env.update(GIT_SEQUENCE_EDITOR=editor, GIT_COMMITTER_DATE='1700001000 +0000', GIT_EDITOR=':')
+        before = r.setup('rev-parse', 'HEAD').strip()
+        yield step('rebase', *args)
+        directory = r.root/'.git/rebase-merge'
+        if '-i' in args:
+            rows = (r.root/'instructions').read_bytes().splitlines()
+            if mode in ('short', 'small'):
+                assert rows[0].split()[3] == before, rows
+            if mode == 'map':
+                assert b'# New new@test Test test@example.org' in rows[0]
+            if mode == 'unnamed':
+                assert b'label Test-first' in rows and b'label Test-second' in rows
+            if mode == 'empty':
+                assert rows[0].endswith(b' #empty // empty')
+        if mode in ('resume', 'abort', 'break', 'conflict', 'skip'):
+            assert directory.exists()
+            r.setup('config', 'rebase.instructionFormat', 'invalid')
+            if mode == 'conflict':
+                r.write('file', b'resolved\n')
+                r.setup('add', 'file')
+            yield step('rebase', '--'+mode if mode in ('abort', 'skip') else '--continue')
+        assert not directory.exists() and not (r.root/'.git/rebase-apply').exists()
+        assert (r.setup('rev-parse', 'HEAD').strip() == before) == (mode == 'abort')
+    return run
+
+
 def invalid_instruction_format(r):
     divergence(r, False)
     r.setup('config', 'rebase.instructionFormat', 'literal')
@@ -6805,6 +6883,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-fixup': rebase_fixup(False), 'sequence.rebase-autosquash': rebase_fixup(True),
          'sequence.rebase-autosquash-subject': autosquash_subject,
          'sequence.rebase-invalid-instruction': invalid_instruction_format,
+         **{'sequence.rebase-instruction-'+k: instruction_format(k) for k in INSTRUCTIONS},
          'sequence.rebase-skip-mapping': rebase_skip_mapping,
          'sequence.rebase-squash-resolution': rebase_squash_resolution,
          **{'sequence.rebase-fold-' + k: rebase_multi_fold(k) for k in ('sss', 'fsf', 'sff', 'fff')},
