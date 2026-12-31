@@ -91,15 +91,36 @@ impl<'s, H: HashKind> Trace<'s, H> {
     ) -> Result<Vec<(Origin<H>, Span)>> {
         let mut pending = std::mem::take(suspects);
         let mut matches = Vec::new();
+        // As Git keeps the file of an origin: each fragment is compared with it.
+        // With many candidates only the first ones are kept.
+        let mut bodies: Vec<Option<Vec<u8>>> = vec![None; candidates.len()];
+        let mut room = 64usize << 20;
         let mut bytes = Vec::new();
         while let Some(span) = pending.pop() {
             let fragment = image.slice(&span)?;
             let mut best: Option<Winner<H>> = None;
             if score(fragment) > threshold {
-                for origin in candidates {
-                    super::trace::blob(&mut self.reader, lazy, self.history.overrides(), origin.blob, &mut bytes)?;
-                    self.opts.convert(&origin.path, &mut bytes, origin.mode, origin.blob)?;
-                    let edits = workspace.diff(&bytes, fragment, self.opts.diff());
+                for (origin, body) in candidates.iter().zip(&mut bodies) {
+                    let bytes = match body {
+                        Some(bytes) => bytes,
+                        None => {
+                            super::trace::blob(
+                                &mut self.reader,
+                                lazy,
+                                self.history.overrides(),
+                                origin.blob,
+                                &mut bytes,
+                            )?;
+                            self.opts.convert(&origin.path, &mut bytes, origin.mode, origin.blob)?;
+                            if let Some(left) = room.checked_sub(bytes.len()) {
+                                room = left;
+                                body.insert(std::mem::take(&mut bytes))
+                            } else {
+                                &mut bytes
+                            }
+                        }
+                    };
+                    let edits = workspace.diff(bytes, fragment, self.opts.diff());
                     let local = Span { source: 0..span.source.len(), ..span };
                     spans::project(
                         [local],

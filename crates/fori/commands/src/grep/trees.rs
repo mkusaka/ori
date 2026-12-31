@@ -276,7 +276,7 @@ impl<H: HashKind> Search<'_, H> {
     ) -> Result<()> {
         let mut reader = self.store.reader();
         let mut drivers = Drivers::default();
-        let mut page = Batch::new(8 << 20);
+        let mut page = Batch::filling(8 << 20);
         let mut large = Vec::new();
         let mut name = Vec::new();
         let mut scratch = Vec::new();

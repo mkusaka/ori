@@ -703,6 +703,8 @@ def batch_ahead(r):
         yield step('cat-file', '--batch=%(objectsize) %(objectname)', '--buffer', data=data[:-1])
         yield step('cat-file', '--batch', '-Z', data=data.replace(b'\n', b'\0'))
         r.setup('repack', '-adq')
+    # With one pack and nothing loose, --unordered follows the pack.
+    yield step('cat-file', '--batch-all-objects', '--batch-check', '--unordered')
 
 
 def mapped_objects(r):

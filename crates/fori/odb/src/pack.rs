@@ -21,7 +21,7 @@ use entry::SIZE_BYTES;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use headers::Header;
 use ordered::Link;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -176,6 +176,8 @@ fn expand(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflate>, 
         None => Decoder::new(input),
     };
     out.clear();
+    // Exactly the body, so the base cache is not charged for doubled buffers.
+    reserve_body(out, size)?;
     let mut limited = decoder.take(size.saturating_add(1));
     limited.read_to_end(out).map_err(|_| invalid())?;
     *state = Some(limited.into_inner().state());
@@ -185,41 +187,60 @@ fn expand(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflate>, 
     Ok(())
 }
 
+/// Bounded, as a declared size is not trusted. A longer body grows as it arrives.
+fn reserve_body(out: &mut Vec<u8>, size: u64) -> Result<()> {
+    out.try_reserve_exact(size.min(32 << 20) as usize).map_err(|_| invalid())
+}
+
 struct Base<H: HashKind> {
     pack: Id<H>,
     stamp: PackStamp,
     offset: u64,
     kind: ObjectKind,
     data: Arc<Vec<u8>>,
+    used: u64,
 }
 #[derive(Default)]
 pub(super) struct Cache<H: HashKind> {
     bytes: usize,
-    queue: VecDeque<(Id<H>, u64)>,
+    /// Keys by the time of their last use, the longest unused first, as in Git.
+    queue: BTreeMap<u64, (Id<H>, u64)>,
+    clock: u64,
     entries: HashMap<(Id<H>, u64), Base<H>>,
 }
 impl<H: HashKind> Cache<H> {
-    fn insert(&mut self, base: Base<H>, limit: usize) {
+    fn get(&mut self, key: (Id<H>, u64), stamp: &PackStamp) -> Option<(ObjectKind, Arc<Vec<u8>>)> {
+        let base = self.entries.get_mut(&key).filter(|base| base.stamp == *stamp)?;
+        self.queue.remove(&base.used);
+        self.clock += 1;
+        base.used = self.clock;
+        self.queue.insert(self.clock, key);
+        Some((base.kind, base.data.clone()))
+    }
+    fn insert(&mut self, mut base: Base<H>, limit: usize) {
         let cost = base.data.capacity().saturating_add(size_of::<Base<H>>());
         let key = (base.pack, base.offset);
         if cost > limit {
             return;
         }
         if let Some(old) = self.entries.get_mut(&key) {
-            // Replace in place so the FIFO still has exactly one record per key.
+            // Replace in place so the queue still has exactly one record per key.
             let remaining = self.bytes - old.data.capacity() - size_of::<Base<H>>();
             if old.stamp != base.stamp && remaining <= limit - cost {
                 self.bytes = remaining + cost;
+                base.used = old.used;
                 *old = base;
             }
             return;
         }
         while self.bytes > limit - cost {
-            let Some(old) = self.queue.pop_front().and_then(|k| self.entries.remove(&k)) else { return };
+            let Some(old) = self.queue.pop_first().and_then(|(_, k)| self.entries.remove(&k)) else { return };
             self.bytes -= old.data.capacity() + size_of::<Base<H>>();
         }
         self.bytes += cost;
-        self.queue.push_back(key);
+        self.clock += 1;
+        base.used = self.clock;
+        self.queue.insert(self.clock, key);
         self.entries.insert(key, base);
     }
 }
@@ -229,7 +250,7 @@ mod tests {
     use super::*;
     use fori_core::Sha1;
     #[test]
-    fn replacing_a_packed_base_keeps_one_fifo_slot_and_charges_its_capacity() -> io::Result<()> {
+    fn replacing_a_packed_base_keeps_one_queue_slot_and_charges_its_capacity() -> io::Result<()> {
         let file = PackStamp::from(fs::metadata(std::env::current_exe()?)?);
         let other = PackStamp::from(fs::metadata(std::env::temp_dir())?);
         let mut cache = Cache::<Sha1>::default();
@@ -240,6 +261,7 @@ mod tests {
             offset,
             kind: ObjectKind::Blob,
             data: Arc::new(Vec::with_capacity(capacity)),
+            used: 0,
         };
         cache.insert(base(12, file.clone(), 100), limit);
         cache.insert(base(30, file.clone(), 100), limit);
@@ -257,13 +279,38 @@ mod tests {
     }
 
     #[test]
+    fn a_base_read_again_outlasts_an_older_one() -> io::Result<()> {
+        let stamp = PackStamp::from(fs::metadata(std::env::current_exe()?)?);
+        let mut cache = Cache::<Sha1>::default();
+        let limit = size_of::<Base<Sha1>>() * 2 + 200;
+        let base = |offset| Base {
+            pack: Id::null(),
+            stamp: stamp.clone(),
+            offset,
+            kind: ObjectKind::Blob,
+            data: Arc::new(Vec::with_capacity(100)),
+            used: 0,
+        };
+        cache.insert(base(12), limit);
+        cache.insert(base(30), limit);
+        assert!(cache.get((Id::null(), 12), &stamp).is_some());
+        cache.insert(base(60), limit);
+        assert!(cache.entries.contains_key(&(Id::null(), 12)));
+        assert!(!cache.entries.contains_key(&(Id::null(), 30)));
+        Ok(())
+    }
+
+    #[test]
     fn packed_base_cache_evicts_by_capacity_not_length() -> io::Result<()> {
         let stamp = PackStamp::from(fs::metadata(std::env::current_exe()?)?);
         let mut cache = Cache::<Sha1>::default();
         let limit = 1024;
         for offset in 12..44 {
             let data = Arc::new(Vec::with_capacity(400));
-            cache.insert(Base { pack: Id::null(), stamp: stamp.clone(), offset, kind: ObjectKind::Blob, data }, limit);
+            cache.insert(
+                Base { pack: Id::null(), stamp: stamp.clone(), offset, kind: ObjectKind::Blob, data, used: 0 },
+                limit,
+            );
             let retained: usize =
                 cache.entries.values().map(|base| base.data.capacity() + size_of::<Base<Sha1>>()).sum();
             assert_eq!(retained, cache.bytes);
@@ -272,7 +319,14 @@ mod tests {
         assert!(!cache.entries.contains_key(&(Id::null(), 12)));
         assert!(cache.entries.contains_key(&(Id::null(), 43)));
         cache.insert(
-            Base { pack: Id::null(), stamp, offset: 44, kind: ObjectKind::Blob, data: Arc::new(vec![1; limit + 1]) },
+            Base {
+                pack: Id::null(),
+                stamp,
+                offset: 44,
+                kind: ObjectKind::Blob,
+                data: Arc::new(vec![1; limit + 1]),
+                used: 0,
+            },
             limit,
         );
         assert!(!cache.entries.contains_key(&(Id::null(), 44)));
@@ -1396,10 +1450,10 @@ impl<H: HashKind> ObjectStore<H> {
             // Only probe direct display reads once this reader has seen a delta.
             if !RECOVER
                 && (!stack.is_empty() || !VERIFY && output.is_some() && !scratch.delta.is_empty())
-                && let Some(base) = self.packs.cache.lock().map_err(|_| invalid())?.entries.get(&(idx.checksum, pos))
-                && base.stamp == opened.stamp
+                && let Some(hit) =
+                    self.packs.cache.lock().map_err(|_| invalid())?.get((idx.checksum, pos), &opened.stamp)
             {
-                break (base.kind, base.data.clone());
+                break hit;
             }
             // A cached edge is usable only after reading the target's own size.
             // Follow one hop at a time so cycles and depth limits still apply.
@@ -1549,9 +1603,14 @@ impl<H: HashKind> ObjectStore<H> {
                 &mut scratch.state,
                 &mut scratch.delta,
             )?;
+            // A result that will be cached as a base must not keep the room of
+            // a larger one before it, which the cache would be charged for.
+            if !stack.is_empty() {
+                scratch.result = Vec::new();
+            }
             delta::apply(&data, &scratch.delta, &mut scratch.result)?;
             if !RECOVER {
-                let base = Base { pack: idx.checksum, stamp: opened.stamp.clone(), offset: pos, kind, data };
+                let base = Base { pack: idx.checksum, stamp: opened.stamp.clone(), offset: pos, kind, data, used: 0 };
                 self.packs
                     .cache
                     .lock()

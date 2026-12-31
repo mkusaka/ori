@@ -295,6 +295,25 @@ fn patch_reuse_is_display_only_and_respects_page_limits() -> Test {
 }
 
 #[test]
+fn a_filling_page_reads_nothing_once_full() -> Test {
+    let repo = Repo::new::<Sha1>("filling-page")?;
+    let name = repo.git(&["hash-object", "-w", "--stdin"], b"body");
+    let id = Id::<Sha1>::parse(name.trim_ascii())?;
+    let store = ObjectStore::open(repo.objects(), &Default::default())?;
+    // Reading the missing second object would be an error.
+    let missing = Id::<Sha1>::parse("11".repeat(20).as_bytes())?;
+    let mut page = fori_odb::Batch::filling(3);
+    let rows: Vec<_> = store.reader().read_into(&[id, missing], &mut page).collect();
+    assert!(matches!(rows[0], Ok(fori_odb::Body::Stream(_))));
+    assert!(rows[1].is_err());
+    let mut page = fori_odb::Batch::filling(4);
+    let rows: Vec<_> = store.reader().read_into(&[id, missing], &mut page).collect();
+    assert!(matches!(rows[0], Ok(fori_odb::Body::Bytes(ObjectKind::Blob, b"body"))));
+    assert!(matches!(rows[1], Ok(fori_odb::Body::Stream(_))));
+    Ok(())
+}
+
+#[test]
 fn display_pack_hint_falls_back_across_packs() -> Test {
     let repo = Repo::new::<Sha1>("display-hint")?;
     let mut blobs = Vec::new();

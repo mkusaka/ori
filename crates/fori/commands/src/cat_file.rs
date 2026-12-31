@@ -30,6 +30,7 @@ struct Batch<'a> {
     format: Vec<Field<'a>>,
     filter: Option<Filter>,
     all: bool,
+    unordered: bool,
     buffer: bool,
     input: u8,
     output: u8,
@@ -355,6 +356,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], filter: Option
         format: Vec::new(),
         filter,
         all: false,
+        unordered: false,
         buffer: false,
         input: b'\n',
         output: b'\n',
@@ -383,9 +385,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], filter: Option
             b"--batch-all-objects" => opts.all = true,
             b"--buffer" => opts.buffer = true,
             b"--no-buffer" => opts.buffer = false,
-            // Unordered permits any enumeration order, including the store's
-            // existing deduplicated order across packs and alternates.
-            b"--unordered" | b"--no-unordered" => (),
+            b"--unordered" => opts.unordered = true,
+            b"--no-unordered" => opts.unordered = false,
             b"-z" => opts.input = 0,
             b"-Z" => {
                 opts.input = 0;
@@ -638,7 +639,11 @@ impl Batch<'_> {
                 && !self.mapping.active()
                 && self.format.contains(&Field::Size)
                 && !self.format.iter().any(|field| matches!(field, Field::Type | Field::Base | Field::Disk));
-            for id in store.all_ids()? {
+            let mut ids = store.all_ids()?;
+            if self.unordered {
+                store.sort_by_place(&mut ids)?;
+            }
+            for id in ids {
                 let projection = if names_only {
                     None
                 } else {

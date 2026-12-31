@@ -207,7 +207,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) -> Result<ExitStatus> {
-    let objects = ctx.objects::<H>()?;
+    // As in Git, an archive does not hash packed bodies again.
+    let objects = ctx.display_objects::<H>()?;
     let rev = revision::resolve::<H>(ctx, name)?;
     let mut raw = Vec::new();
     let (id, kind) = peel(&objects, rev.id, Peel::Tags, &mut raw)?;

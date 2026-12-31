@@ -24,6 +24,8 @@ pub(super) fn apply(base: &[u8], mut input: &[u8], out: &mut Vec<u8>) -> Result<
     }
     let target = usize::try_from(target).map_err(|_| invalid())?;
     out.clear();
+    // Exact for what is kept as a base, and bounded against a forged size.
+    out.try_reserve_exact(target.min(32 << 20)).map_err(|_| invalid())?;
     while !input.is_empty() {
         let op = byte(&mut input)?;
         let data = match op {

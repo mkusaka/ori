@@ -21,10 +21,17 @@ pub struct Batch<H: HashKind> {
     bytes: Vec<u8>,
     slots: Vec<Result<Slot<H>>>,
     order: Vec<(usize, u64, usize)>,
+    filling: bool,
 }
 impl<H: HashKind> Batch<H> {
     pub fn new(byte_limit: usize) -> Self {
-        Self { limit: byte_limit, bytes: Vec::new(), slots: Vec::new(), order: Vec::new() }
+        Self { limit: byte_limit, bytes: Vec::new(), slots: Vec::new(), order: Vec::new(), filling: false }
+    }
+    /// Decodes nothing only to drop it, for a caller that reads what is left
+    /// one by one anyway: the last body may pass the limit by at most as much,
+    /// and the rest of a full page is left to be streamed, unread.
+    pub fn filling(byte_limit: usize) -> Self {
+        Self { filling: true, ..Self::new(byte_limit) }
     }
 }
 
@@ -176,7 +183,10 @@ impl<H: HashKind> Reader<'_, H> {
             }
             previous = Some((id, ordinal));
             let start = batch.bytes.len();
-            let available = batch.limit.saturating_sub(start);
+            if batch.filling && start >= batch.limit {
+                continue;
+            }
+            let available = if batch.filling { batch.limit } else { batch.limit.saturating_sub(start) };
             let mut stream = false;
             let fit = |_: &mut Vec<u8>, _, size| {
                 if size > available as u64 {

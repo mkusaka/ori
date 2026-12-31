@@ -46,6 +46,16 @@ impl<H: HashKind> ObjectStore<H> {
         ids.dedup();
         Ok(ids)
     }
+    /// The order in which Git visits objects when any order will do: loose
+    /// ones first, then each pack from its start, so that delta bases are near.
+    pub fn sort_by_place(&self, ids: &mut [Id<H>]) -> Result<()> {
+        let catalog = self.indexes(false)?;
+        // A failed lookup only loses the order; reading the object reports it.
+        ids.sort_by_cached_key(|id| {
+            catalog.iter().enumerate().find_map(|(pack, idx)| Some((pack, idx.find(id).ok().flatten()?)))
+        });
+        Ok(())
+    }
     pub fn storage(&self, id: &Id<H>) -> Result<(u64, Id<H>)> {
         if *id == self.empty_tree {
             return Ok((0, Id::null()));
