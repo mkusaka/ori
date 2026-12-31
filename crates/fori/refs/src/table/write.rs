@@ -547,20 +547,32 @@ impl<H: HashKind> View<'_, H> {
                 crate::transaction::mismatch(&mut tx.hook, slot, edit, name, old, raw)?;
                 continue;
             }
-            if matches!(edit.change, Change::Set(_) | Change::Symbolic(_)) {
+            if raw.is_none() && tx.edits.len() > 1 && moving.is_none() && rejected.is_none() {
+                missing.insert(name.to_vec());
+            }
+            checked.push((slot, name, aliases, old, raw));
+        }
+        // All accepted missing names participate, even verification and deletion.
+        // Reject in input order and remove each loser from subsequent checks.
+        for (slot, name, mut aliases, old, raw) in checked {
+            let edit = &tx.edits[slot];
+            let original = edit.name.as_bytes();
+            if raw.is_none() || matches!(edit.change, Change::Set(_) | Change::Symbolic(_)) {
                 let refs = &self.stack(name).refs;
+                let pending = missing.contains(name);
+                let parent = memchr::memchr_iter(b'/', name)
+                    .map(|pos| &name[..pos])
+                    .find(|key| Some(*key) != moving && (refs.contains_key(*key) || pending && missing.contains(*key)));
                 let mut prefix = name.to_vec();
                 prefix.push(b'/');
-                let other = refs
-                    .range(prefix.clone()..)
-                    .map(|(n, _)| n.as_slice())
-                    .take_while(|n| n.starts_with(&prefix))
-                    .chain(
-                        memchr::memchr_iter(b'/', name)
-                            .filter_map(|pos| name.get(..pos))
-                            .filter(|n| refs.contains_key(*n)),
-                    )
-                    .find(|n| Some(*n) != moving);
+                let other = parent
+                    .or_else(|| {
+                        refs.range(prefix.clone()..)
+                            .map(|(n, _)| n.as_slice())
+                            .take_while(|n| n.starts_with(&prefix))
+                            .find(|n| Some(*n) != moving)
+                    })
+                    .or_else(|| if pending { crate::publish::pending_child(&missing, name) } else { None });
                 if let Some(other) = other {
                     if let Some(rows) = rejected.as_deref_mut()
                         && edit.follow == Follow::NoDeref
@@ -569,33 +581,11 @@ impl<H: HashKind> View<'_, H> {
                         rows.push(crate::Rejection::NameConflict(name.to_vec()));
                         continue;
                     }
-                    let error = Error::invalid(format!(
-                        "'{}' exists; cannot create '{}'",
-                        String::from_utf8_lossy(other),
-                        String::from_utf8_lossy(name)
-                    ));
-                    let Some(hook) = &mut tx.hook else { return Err(error) };
-                    hook.reject(slot, name, "refname conflict", error)?;
-                    continue;
-                }
-            }
-            if raw.is_none() && tx.edits.len() > 1 && moving.is_none() && rejected.is_none() {
-                missing.insert(name.to_vec());
-            }
-            checked.push((slot, name, aliases, old, raw));
-        }
-        // Tables have no per-name directory locks. In input order the first
-        // conflicting missing slot loses, including a verification or deletion.
-        for (slot, name, mut aliases, old, raw) in checked {
-            let edit = &tx.edits[slot];
-            let original = edit.name.as_bytes();
-            if missing.contains(name) {
-                let other = memchr::memchr_iter(b'/', name)
-                    .map(|pos| &name[..pos])
-                    .find(|parent| missing.contains(*parent))
-                    .or_else(|| crate::publish::pending_child(&missing, name));
-                if let Some(other) = other {
-                    let error = crate::publish::pending_conflict(name, other);
+                    let error = if refs.contains_key(other) {
+                        crate::publish::conflict(name, other, None)
+                    } else {
+                        crate::publish::pending_conflict(name, other)
+                    };
                     let Some(hook) = &mut tx.hook else { return Err(error) };
                     hook.reject(slot, name, "refname conflict", error)?;
                     missing.remove(name);

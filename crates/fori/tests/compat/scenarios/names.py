@@ -4236,6 +4236,50 @@ def batch_namespace(r):
     yield step('show-ref')
 
 
+def namespace_existing(r):
+    seed(r)
+    r.setup('branch', 'victim')
+    r.setup('branch', 'packed/child')
+    r.setup('branch', 'mixed/b')
+    r.setup('tag', 'parent')
+    r.setup('pack-refs', '--all')
+    r.setup('branch', 'loose/child')
+    r.setup('branch', 'direct')
+    r.setup('branch', 'mixed/z')
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    for i, name in enumerate(('heads/packed', 'heads/loose', 'tags/parent/sub', 'heads/mixed', 'heads/direct/sub')):
+        for action in ('verify', 'delete'):
+            guard = f'{action} refs/{name}\n'
+            yield step('update-ref', '--stdin', data=('delete refs/heads/victim HEAD\n' + guard).encode())
+            yield step('update-ref', '--stdin', '--batch-updates',
+                       data=(guard + f'create refs/heads/ok-{action}-{i} HEAD\n').encode())
+        yield step('update-ref', '--stdin', data=f'verify refs/{name} HEAD\n'.encode())
+    yield step('show-ref', '--verify', 'refs/heads/victim')
+    yield step('update-ref', '--stdin', '--batch-updates',
+               data=b'delete refs/heads/packed\ndelete refs/heads/victim HEAD\ncreate refs/heads/ok HEAD\n')
+    yield step('show-ref')
+
+
+def namespace_order(r):
+    seed(r)
+    r.setup('branch', 'present/c')
+    r.setup('pack-refs', '--all')
+    r.setup('branch', 'loose/c')
+    for edits in (
+            ('verify x/a/b', 'verify x/a', 'verify x'),
+            ('verify x/b', 'verify x', 'verify x/a'),
+            ('verify x/a/c', 'verify x/a', 'verify x', 'verify x/a/b'),
+            ('verify present/b', 'verify present'),
+            ('verify loose/b', 'verify loose'),
+            ('verify present', 'verify missing HEAD'),
+            ('verify x/a HEAD', 'verify x', 'verify x/b'),
+            ('verify x/b', 'verify x', 'verify x/a HEAD')):
+        data = ''.join(line.replace('verify ', 'verify refs/heads/') + '\n' for line in edits).encode()
+        yield step('update-ref', '--stdin', data=data)
+        yield step('update-ref', '--stdin', '--batch-updates', data=data)
+    yield step('show-ref')
+
+
 def batch_namespace_guards(r):
     seed(r)
     for i, edits in enumerate((
@@ -4876,6 +4920,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.stream-hook-veto': stream_hook_veto,
          'names.batch-namespace': batch_namespace,
          'names.batch-namespace-guards': batch_namespace_guards,
+         'names.namespace-existing': namespace_existing, 'names.namespace-order': namespace_order,
          'names.stream-rejected': stream_rejected, 'names.stream-order': stream_order,
          'names.stream-option': stream_option,
          'names.stream-incomplete': stream_incomplete,

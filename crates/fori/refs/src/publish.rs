@@ -1503,18 +1503,24 @@ impl<H: HashKind> Files<H> {
         }
         let mut names = BTreeSet::new();
         let mut deletes = Vec::new();
+        let mut delete_lines = Vec::new();
         let mut spellings = Spellings::default();
         let head = RefName::new(b"HEAD")?;
         let head_target = self.read(head)?;
         let mut rows = crate::transaction::HookRows::default();
         let mut pending_sets = Vec::new();
         let mut missing = BTreeSet::new();
+        let mut future = BTreeSet::new();
+        if tx.edits.len() > 1 {
+            future.extend(tx.edits.iter().map(|edit| edit.name.as_bytes()));
+        }
         let mut candidates = Vec::new();
         let mut destinations = Vec::new();
         let mut blocked = BTreeMap::new();
         let symbolic = tx.edits.iter().any(|edit| matches!(edit.change, Change::Symbolic(_)));
         let mut steps = Vec::new();
         'edits: for (slot, edit) in tx.edits.iter().enumerate() {
+            future.remove(edit.name.as_bytes());
             let mut current = edit.name.as_bytes().to_vec();
             let created = prepared.created.0.len();
             let mut chain = Vec::new();
@@ -1565,7 +1571,9 @@ impl<H: HashKind> Files<H> {
                             } else {
                                 ("refname conflict", conflict)
                             };
-                            hook.reject(slot, &current, reason, error)?;
+                            hook.reject(slot, &current, reason, error)
+                                .inspect_err(|_| abort_deletes(&mut tx.hook, &delete_lines))?;
+                            names.remove(&current);
                             rows.push(chain.len(), edit, &current);
                             continue 'edits;
                         }
@@ -1658,13 +1666,14 @@ impl<H: HashKind> Files<H> {
                 if edit.expected == Expected::Missing && old.is_none() && matches!(raw, Some(Target::Symbolic(_))) {
                     return Err(crate::transaction::locked_mismatch(edit, &current, old, raw.as_ref()));
                 }
-                crate::transaction::mismatch(&mut tx.hook, slot, edit, &current, old, raw.as_ref())?;
+                let dirs = prepared.created.0.split_off(created);
+                crate::transaction::mismatch(&mut tx.hook, slot, edit, &current, old, raw.as_ref())
+                    .inspect_err(|_| abort_deletes(&mut tx.hook, &delete_lines))?;
                 names.remove(&current);
                 // A rejected probe leaves its directories on abort. Only retire them
                 // on commit if they obstruct an earlier, still locked destination.
                 drop(lock);
                 drop(chain);
-                let dirs = prepared.created.0.split_off(created);
                 if let Some(parent) = memchr::memchr_iter(b'/', &current)
                     .map(|pos| &current[..pos])
                     .find(|parent| missing.contains(*parent))
@@ -1676,30 +1685,50 @@ impl<H: HashKind> Files<H> {
                 }
                 continue 'edits;
             }
-            if raw.is_none()
-                && matches!(edit.change, Change::Verify | Change::Delete)
-                && let Some(child) = pending_child(&missing, &current)
-            {
-                let error = locked_pending(edit.name, &current, child);
-                let Some(hook) = &mut tx.hook else { return Err(error) };
-                hook.reject(slot, &current, "refname conflict", error)?;
-                names.remove(&current);
-                continue 'edits;
-            }
             let path = self.path(name, false)?;
+            // Absence is a namespace condition even for verify and delete. Check
+            // it before staging a deletion or writing a destination draft.
+            let deferred = raw.is_none() && rejected.is_none();
+            let unchanged =
+                matches!((&raw, edit.change), (Some(Target::Direct(old, _)), Change::Set(new)) if *old == new);
+            if raw.is_none()
+                || !unchanged && matches!(edit.change, Change::Set(_) | Change::Symbolic(_))
+                || recreate.is_some()
+            {
+                let conflict = self.check_conflicts(edit.name, name, &names, &missing, &future, deferred)?;
+                if let Some(error) = conflict {
+                    names.remove(&current);
+                    if let Some(rows) = rejected.as_deref_mut()
+                        && edit.follow == Follow::NoDeref
+                        && matches!(edit.change, Change::Set(_))
+                    {
+                        rows.push(crate::Rejection::NameConflict(current));
+                        continue 'edits;
+                    }
+                    let Some(hook) = &mut tx.hook else { return Err(error) };
+                    hook.reject(slot, &current, "refname conflict", error)
+                        .inspect_err(|_| abort_deletes(&mut tx.hook, &delete_lines))?;
+                    continue 'edits;
+                }
+            }
             let mut write_id = recreate;
             let (action, new) = match edit.change {
                 // Split log-only updates carry the null new OID even on verification.
                 Change::Verify => (Action::Hold, Some(Id::null())),
                 Change::Delete => {
                     if current.starts_with(b"refs/") {
+                        // Packed hook input is fixed at acquisition, even if the later
+                        // namespace pass rejects this deletion. Never stage its write.
+                        hook_line(
+                            &mut delete_lines,
+                            &Edit { name, expected: Expected::Any, follow: Follow::NoDeref, ..*edit },
+                            &current,
+                        );
                         deletes.push((prepared.updates.len() + chain.len(), current.clone()));
                     }
                     (Action::Delete(prune_depth(name)), Some(Id::null()))
                 }
-                Change::Set(id) if matches!(raw, Some(Target::Direct(prev, _)) if prev == id) => {
-                    (Action::Hold, Some(id))
-                }
+                Change::Set(id) if unchanged => (Action::Hold, Some(id)),
                 Change::Set(id) => {
                     write_id = Some(id);
                     (Action::Publish, Some(id))
@@ -1722,29 +1751,6 @@ impl<H: HashKind> Files<H> {
             }
             if matches!(action, Action::Publish | Action::Symlink(..)) || recreate.is_some() {
                 adjust(lock.file(), &path, self.shared)?;
-                let conflict = self.check_conflicts(edit.name, name, &names, &missing).or_else(|error| {
-                    if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg == "reference has descendants") {
-                        let requested = String::from_utf8_lossy(edit.name.as_bytes());
-                        let target = String::from_utf8_lossy(&current);
-                        let display = std::env::current_dir().ok().and_then(|cwd| path.strip_prefix(cwd).ok()).unwrap_or(&path);
-                        return Ok(Some(Error::invalid(format!("cannot lock ref '{requested}': there is a non-empty directory '{}' blocking reference '{target}'", display.display()))));
-                    }
-                    Err(error)
-                })?;
-                if let Some(error) = conflict {
-                    if let Some(rows) = rejected.as_deref_mut()
-                        && edit.follow == Follow::NoDeref
-                        && matches!(edit.change, Change::Set(_))
-                    {
-                        names.remove(&current);
-                        rows.push(crate::Rejection::NameConflict(current));
-                        continue 'edits;
-                    }
-                    let Some(hook) = &mut tx.hook else { return Err(error) };
-                    hook.reject(slot, &current, "refname conflict", error)?;
-                    names.remove(&current);
-                    continue 'edits;
-                }
             }
             let record = |n: &[u8]| {
                 new.map(|id| {
@@ -1816,16 +1822,14 @@ impl<H: HashKind> Files<H> {
                     record: record(b"HEAD"),
                 });
             }
-            if edit.change == Change::Verify && raw.is_none() {
+            if matches!(edit.change, Change::Verify | Change::Delete) && raw.is_none() {
                 prepared.verification_dirs.0.extend(prepared.created.0.drain(created..));
             }
-            if raw.is_none() && rejected.is_none() {
+            if deferred {
                 if tx.edits.len() > 1 {
                     missing.insert(current.clone());
-                    candidates.push((slot, current.clone(), index - hops..prepared.updates.len(), publish));
-                } else if publish {
-                    destinations.push(current.clone());
                 }
+                candidates.push((slot, current.clone(), index - hops..prepared.updates.len(), publish));
             }
             if symbolic && publish {
                 steps.push(LogStep { index, depth: hops, name: current, edit, old, implicit_head });
@@ -1838,23 +1842,30 @@ impl<H: HashKind> Files<H> {
                 pending_sets.push((index..prepared.updates.len(), edit.name));
             }
         }
-        // A later child lock occupies its parent's destination. Reject the parent
-        // before any sibling can publish, including when the child only verifies absence.
+        // Check packed names once after all loose locks and expected values.
+        // A later child lock also occupies its parent's destination.
+        let data = (!candidates.is_empty()).then(|| self.packed()).transpose()?;
+        let packed = PackedRefs::<H>::parse(data.as_deref().unwrap_or_default())?;
         for (slot, name, range, publish) in candidates {
-            let Some(child) = pending_child(&missing, &name) else {
+            let conflict = packed_conflict(&packed, &name)?
+                .or_else(|| pending_child(&missing, &name).map(|child| pending_conflict(&name, child)));
+            let Some(error) = conflict else {
                 if publish {
                     destinations.push(name);
                 }
                 continue;
             };
-            let error = pending_conflict(&name, child);
+            missing.remove(&name);
             let Some(hook) = &mut tx.hook else { return Err(error) };
-            hook.reject(slot, &name, "refname conflict", error)?;
+            hook.reject(slot, &name, "refname conflict", error)
+                .inspect_err(|_| abort_deletes(&mut tx.hook, &delete_lines))?;
             for update in &mut prepared.updates[range] {
                 update.action = Action::Hold;
                 update.record = None;
             }
         }
+        drop(packed);
+        drop(data);
         if symbolic {
             prepared.symbolic_logs = Some(symbolic_logs(self.clone(), steps, tx.logs, tx.committer));
         }
@@ -1912,7 +1923,10 @@ impl<H: HashKind> Files<H> {
             .filter_map(|(i, name)| matches!(prepared.updates[i].action, Action::Delete(_)).then_some(name))
             .collect();
         if !deletes.is_empty() {
-            prepared.packed = Some(Box::new(self.stage_deletes(&deletes, &mut tx.hook)?));
+            let mut payload = tx.hook.as_mut().map(|hook| (&mut **hook as &mut dyn TransactionHook, delete_lines));
+            prepared.packed = Some(Box::new(self.stage_deletes(&deletes, &mut payload)?));
+        } else {
+            abort_deletes(&mut tx.hook, &delete_lines);
         }
         prepared.hook = tx.hook;
         notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
@@ -1969,19 +1983,54 @@ impl<H: HashKind> Files<H> {
         name: RefName<'_>,
         names: &BTreeSet<Vec<u8>>,
         missing: &BTreeSet<Vec<u8>>,
+        future: &BTreeSet<&[u8]>,
+        deferred: bool,
     ) -> Result<Option<Error>> {
         let bytes = name.as_bytes();
-        let data = self.packed()?;
-        let packed = PackedRefs::<H>::parse(&data)?;
-        if let Some(error) = packed_conflict(&packed, bytes)? {
-            return Ok(Some(error));
+        let path = self.path(name, false)?;
+        let blocked = match remove_empty_tree(&path) {
+            Ok(()) => false,
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "reference has descendants") => {
+                true
+            }
+            Err(e) => return Err(e),
+        };
+        if blocked {
+            // The directory may contain only our locks. Git checks all requested
+            // ancestors first, then actual descendants, then pending descendants.
+            for pos in memchr::memchr_iter(b'/', bytes) {
+                let parent = &bytes[..pos];
+                if names.contains(parent) || future.contains(parent) {
+                    return Ok(Some(locked_pending(requested, bytes, parent)));
+                }
+            }
+            let mut prefix = bytes.to_vec();
+            prefix.push(b'/');
+            let mut loose = BTreeMap::new();
+            self.overlay(&prefix, false, &mut loose, &mut BTreeSet::new())?;
+            let data = self.packed()?;
+            let packed = PackedRefs::<H>::parse(&data)?;
+            let first = packed.scan(&prefix).next().map(|r| r.name.as_bytes());
+            if let Some(child) = first.into_iter().chain(loose.keys().next().map(Vec::as_slice)).min() {
+                return Ok(Some(conflict(bytes, child, Some(requested))));
+            }
+            let prior = pending_child(names, bytes);
+            if let Some(child) = prior.into_iter().chain(pending_child(future, bytes)).min() {
+                return Ok(Some(locked_pending(requested, bytes, child)));
+            }
+            let requested = String::from_utf8_lossy(requested.as_bytes());
+            let target = String::from_utf8_lossy(bytes);
+            let display = std::env::current_dir().ok().and_then(|cwd| path.strip_prefix(cwd).ok()).unwrap_or(&path);
+            return Ok(Some(Error::invalid(format!(
+                "cannot lock ref '{requested}': there is a non-empty directory '{}' blocking reference '{target}'",
+                display.display()
+            ))));
         }
-        if let Some(child) = pending_child(names, bytes) {
-            return Ok(Some(if self.read(RefName::for_deletion(child)?)?.is_some() {
-                conflict(bytes, child, None)
-            } else {
-                locked_pending(requested, bytes, child)
-            }));
+        if !deferred {
+            let data = self.packed()?;
+            if let Some(error) = packed_conflict(&PackedRefs::<H>::parse(&data)?, bytes)? {
+                return Ok(Some(error));
+            }
         }
         for i in memchr::memchr_iter(b'/', bytes) {
             let parent = &bytes[..i];
@@ -1989,18 +2038,13 @@ impl<H: HashKind> Files<H> {
                 return Ok(Some(pending_conflict(parent, bytes)));
             }
         }
-        if let Err(e) = remove_empty_tree(&self.path(name, false)?) {
-            let mut prefix = bytes.to_vec();
-            prefix.push(b'/');
-            let mut refs = std::collections::BTreeMap::new();
-            if self.overlay(&prefix, false, &mut refs, &mut BTreeSet::new()).is_ok()
-                && let Some((child, _)) = refs.first_key_value()
-            {
-                return Ok(Some(conflict(bytes, child, Some(requested))));
-            }
-            return Err(e);
-        }
         Ok(None)
+    }
+}
+
+fn abort_deletes(hook: &mut Option<&mut dyn TransactionHook>, lines: &[u8]) {
+    if !lines.is_empty() {
+        let _ = notify(hook, Phase::Aborted, lines);
     }
 }
 
@@ -2018,7 +2062,7 @@ fn packed_conflict<H: HashKind>(packed: &PackedRefs<'_, H>, bytes: &[u8]) -> Res
     }
     for pos in memchr::memchr_iter(b'/', bytes) {
         let parent = &bytes[..pos];
-        if packed.get(RefName::new(parent)?).is_some() {
+        if packed.get(RefName::for_deletion(parent)?).is_some() {
             return Ok(Some(conflict(bytes, parent, None)));
         }
     }
@@ -2030,7 +2074,10 @@ fn locked_pending(requested: RefName<'_>, name: &[u8], child: &[u8]) -> Error {
     Error::invalid(format!("cannot lock ref '{requested}': {}", pending_conflict(name, child)))
 }
 
-pub(crate) fn pending_child<'a>(names: &'a BTreeSet<Vec<u8>>, name: &[u8]) -> Option<&'a [u8]> {
+pub(crate) fn pending_child<'a, T: Ord + std::borrow::Borrow<[u8]>>(
+    names: &'a BTreeSet<T>,
+    name: &[u8],
+) -> Option<&'a [u8]> {
     if names.is_empty() {
         return None;
     }
@@ -2038,7 +2085,8 @@ pub(crate) fn pending_child<'a>(names: &'a BTreeSet<Vec<u8>>, name: &[u8]) -> Op
     prefix.push(b'/');
     let first =
         names.range::<[u8], _>((std::ops::Bound::Included(prefix.as_slice()), std::ops::Bound::Unbounded)).next()?;
-    first.starts_with(&prefix).then_some(first.as_slice())
+    let key = first.borrow();
+    key.starts_with(&prefix).then_some(key)
 }
 
 pub(crate) fn pending_conflict(parent: &[u8], child: &[u8]) -> Error {
@@ -2049,7 +2097,7 @@ pub(crate) fn pending_conflict(parent: &[u8], child: &[u8]) -> Error {
     ))
 }
 
-fn conflict(name: &[u8], existing: &[u8], requested: Option<RefName<'_>>) -> Error {
+pub(crate) fn conflict(name: &[u8], existing: &[u8], requested: Option<RefName<'_>>) -> Error {
     let name = String::from_utf8_lossy(name);
     let existing = String::from_utf8_lossy(existing);
     let reason = format!("'{existing}' exists; cannot create '{name}'");
@@ -2105,27 +2153,21 @@ impl<H: HashKind> Files<H> {
         Ok(())
     }
 
-    fn stage_deletes(&self, deletes: &[Vec<u8>], hook: &mut Option<&mut dyn TransactionHook>) -> Result<PackedDelete> {
+    fn stage_deletes(
+        &self,
+        deletes: &[Vec<u8>],
+        payload: &mut Option<(&mut dyn TransactionHook, Vec<u8>)>,
+    ) -> Result<PackedDelete> {
+        let (mut hook, lines) = payload.take().unzip();
+        let hook = &mut hook;
+        let lines = lines.unwrap_or_default();
         let guard = self.lock_packed()?;
         let path = guard.path.clone();
         let bytes = Self::packed_at(&path)?;
         let packed = PackedRefs::<H>::parse(&bytes)?;
-        let mut lines = Vec::new();
         let mut needed = false;
         for n in deletes {
-            let name = RefName::for_deletion(n)?;
-            needed |= packed.get(name).is_some();
-            hook_line(
-                &mut lines,
-                &Edit::<H> {
-                    name,
-                    expected: Expected::Any,
-                    change: Change::Delete,
-                    follow: Follow::NoDeref,
-                    message: b"",
-                },
-                n,
-            );
+            needed |= packed.get(RefName::for_deletion(n)?).is_some();
         }
         let replacement = if needed {
             if let Err(err) = notify(hook, Phase::Preparing, &lines) {
