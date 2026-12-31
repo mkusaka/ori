@@ -61,6 +61,8 @@ pub(super) struct Preimages {
     pruned: Mutex<BTreeMap<Vec<u8>, Pruned>>,
     // Only directories created in place of a retired blocker, never pre-existing parents.
     pub(super) created: Mutex<BTreeMap<Vec<u8>, (Identity, Identity)>>,
+    // Earlier outputs removed by a folded collision: absent leaf or replacement directory.
+    superseded: OnceLock<Mutex<BTreeMap<Vec<u8>, Option<Identity>>>>,
     // A rename or unlink changes the stat of every other name for the same input.
     links: Mutex<BTreeMap<Identity, Input>>,
 }
@@ -113,6 +115,7 @@ impl Preimages {
             slots,
             pruned: Mutex::default(),
             created: Mutex::default(),
+            superseded: OnceLock::new(),
             links: Mutex::default(),
         }
     }
@@ -180,12 +183,26 @@ impl Preimages {
         }
     }
 
+    pub(super) fn supersede(&self, name: &[u8], directory: Option<Identity>) {
+        self.superseded
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.to_vec(), directory);
+    }
+
+    pub(super) fn replacement(&self, name: &[u8]) -> Option<Option<Identity>> {
+        self.superseded.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).copied()
+    }
+
     pub(super) fn unopened(&self) -> impl Iterator<Item = &[u8]> {
         self.slots
             .iter()
-            .filter(|(_, s)| {
+            .filter(|(name, s)| {
                 s.parent.get().is_some()
-                    && (s.opened.get().is_none() || s.moved.get().is_none() && s.restored.get().is_some())
+                    && (s.opened.get().is_none()
+                        || self.replacement(name).is_some_and(|dir| dir.is_some())
+                        || s.moved.get().is_none() && s.restored.get().is_some())
             })
             .map(|(name, _)| name.as_slice())
     }

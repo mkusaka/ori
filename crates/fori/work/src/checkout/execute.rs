@@ -673,6 +673,24 @@ impl Worktree {
         })
     }
 
+    /// An ordered collision can retire an output without changing its index stat.
+    pub fn superseded(&self, name: &[u8]) -> Result<bool> {
+        let Some(expected) = self.preimages.as_ref().and_then(|saved| saved.replacement(name)) else {
+            return Ok(false);
+        };
+        let current = self.at(name, |dir, leaf| fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW));
+        match (expected, current) {
+            (None, Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP)) => Ok(true),
+            (Some(id), Ok(stat))
+                if super::preimages::identity(&stat) == id
+                    && fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory =>
+            {
+                Ok(true)
+            }
+            _ => Err(Error::invalid(format!("checkout alias '{}' changed", String::from_utf8_lossy(name)))),
+        }
+    }
+
     /// An editor may still hold a writable descriptor or another link to a retired file.
     pub fn verify_saved_inputs(&self) -> Result<()> {
         if let Some(saved) = &self.preimages {
@@ -697,6 +715,9 @@ impl Worktree {
     /// bytes may be discarded when its index could not be published.
     pub fn discard_written(&self, name: RepoPath<'_>, written: StatData, data: &[u8]) -> bool {
         use std::io::Read;
+        if self.superseded(name.as_bytes()).unwrap_or(false) {
+            return true;
+        }
         self.at(name.as_bytes(), |dir, leaf| {
             let current = || fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW).map(crate::FileStat::from);
             let before = current()?;
@@ -736,13 +757,6 @@ impl Worktree {
             Ok(true)
         })
         .unwrap_or(false)
-    }
-
-    fn remove(&self, name: &[u8], prune: bool) -> Result<()> {
-        if self.remove_cached(name, &mut None, None, 0)? && prune {
-            self.prune_parents(name);
-        }
-        Ok(())
     }
 
     fn remove_cached<'a>(
@@ -863,8 +877,16 @@ impl Worktree {
             let Some(((prior, _), stat)) = plan.files.iter().zip(stats).find(|((p, _), _)| self.fold(*p) == key) else {
                 return Err(Error::invalid("delayed checkout parent changed"));
             };
-            self.replace_alias(*prior, parent, *stat)?;
+            if !self.replace_alias(*prior, parent, *stat)? {
+                return Err(Error::invalid("delayed checkout parent changed"));
+            }
             self.mkdir(parent.as_bytes(), &mut None)?;
+            if let Some(saved) = &self.preimages
+                && let Some(&(_, child)) =
+                    saved.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(parent.as_bytes())
+            {
+                saved.supersede(prior.as_bytes(), Some(child));
+            }
         }
         if !matches!(mode, 0o100644 | 0o100755) {
             return Err(Error::invalid("delayed checkout mode"));
@@ -1117,10 +1139,21 @@ impl Worktree {
         let mut scratch = String::new();
         let identity = |name: &[u8]| {
             self.at(name, |dir, leaf| fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW))
-                .map(|s| (s.st_dev, s.st_ino))
+                .map(|s| super::preimages::identity(&s))
                 .map_err(|e| Error::io("inspect checkout directory", path(name), e.into()))
         };
         let expected = identity(current.as_bytes())?;
+        let mut created = self
+            .preimages
+            .as_ref()
+            .map(|saved| saved.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let original = plan.directories.iter().find(|p| self.input_name(p.as_bytes()) == current.as_bytes());
+        if let Some(name) = original
+            && let Some(&(_, child)) = created.as_ref().and_then(|dirs| dirs.get(name.as_bytes()))
+            && child != expected
+        {
+            return Err(Error::invalid("checkout directory changed"));
+        }
         for ((path, _), &stat) in plan.files.iter().zip(stats) {
             if stat == StatData::default() || !self.below(*path, &prefix, &mut scratch) {
                 continue;
@@ -1131,16 +1164,22 @@ impl Worktree {
                 .nth(depth)
                 .ok_or_else(|| Error::invalid("checkout alias depth"))?;
             let (parent, _) = path.as_bytes().split_at(slash);
-            if identity(parent)? == expected && self.stat(*path)?.is_some_and(|f| f.stat == stat) {
-                self.remove(path.as_bytes(), true)?;
+            if identity(parent)? != expected {
+                continue;
             }
+            if !self.replace_alias(*path, *path, stat)? {
+                return Err(Error::invalid("checkout alias changed"));
+            }
+            if let Some(saved) = &self.preimages {
+                saved.supersede(path.as_bytes(), None);
+            }
+            self.prune_until(path.as_bytes(), |dir| dir == parent);
         }
-        if self.stat(current)?.is_some() {
-            if identity(current.as_bytes())? != expected {
-                return Err(Error::invalid("checkout directory changed"));
-            }
-            self.at(current.as_bytes(), |dir, leaf| self.rmdir(dir, leaf))
-                .map_err(|e| Error::io("remove checkout directory", path(current.as_bytes()), e.into()))?;
+        // Do not let pruning the last child remove the parent before its identity check.
+        self.at(current.as_bytes(), |dir, leaf| self.prune(dir, leaf, None, Some(expected)))
+            .map_err(|e| Error::io("remove checkout directory", path(current.as_bytes()), e.into()))?;
+        if let (Some(dirs), Some(name)) = (&mut created, original) {
+            dirs.remove(name.as_bytes());
         }
         Ok(())
     }
@@ -1163,6 +1202,7 @@ impl Worktree {
             };
             let previous = self.at(prior.as_bytes(), |fd, name| fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW))?;
             if (found.st_dev, found.st_ino) != (previous.st_dev, previous.st_ino)
+                || found.st_nlink != 1
                 || crate::FileStat::from(found).stat != written
             {
                 return Err(Errno::EXIST);

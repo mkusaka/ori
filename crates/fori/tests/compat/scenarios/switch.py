@@ -5966,9 +5966,14 @@ def delayed_alias(r):
     r.setup('commit', '-qm', 'alias')
     r.setup('checkout', '-qf', 'plain')
     (r.root / 'target').mkdir()
+    local = r.root / 'target/local'
+    local.write_bytes(b'keep\n')
     delay_driver(r)
     yield step('switch', '-q', 'main')
     assert not (r.root / 'target/z').exists()
+    assert local.read_bytes() == b'keep\n'
+    assert not (r.root / 'A').is_symlink()
+    assert (r.root / 'A/z').is_file()
 
 
 DELAY_DRIVER = br'''import sys

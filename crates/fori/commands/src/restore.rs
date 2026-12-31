@@ -807,6 +807,9 @@ pub(super) fn output_check<H: HashKind>(
         for &(end, slot) in &checks {
             let name = &names[start..end];
             start = end;
+            if slot.is_some() && tree.superseded(name)? {
+                continue;
+            }
             let current = probe(RepoPath::new(name)?)?;
             let valid = match slot {
                 // An omitted filter response or missing blob left this slot unwritten.
