@@ -321,10 +321,12 @@ impl Batch {
             let spec = crate::transfer::refspec::Spec::fetch(raw)?;
             mappings.insert(spec.source, spec);
         }
-        if has_exact && selected.is_none() && head.is_none() {
+        // Inferring a branch cannot account for a separate private result for HEAD itself.
+        let maps_head = mappings.contains_key(b"HEAD".as_slice());
+        if maps_head && selected.is_none() && head.is_none() {
             return Err(Error::unsupported("selection outside exact helper mapping"));
         }
-        let import_head = mappings.contains_key(b"HEAD".as_slice()) && selected.as_deref() == Some(b"HEAD");
+        let import_head = maps_head && selected.as_deref() == Some(b"HEAD");
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
         // Single-branch requests need a name now. A full import can resolve '?' before choosing.
         let mut deferred = None;
