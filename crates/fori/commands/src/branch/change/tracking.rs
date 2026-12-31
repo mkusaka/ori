@@ -353,7 +353,7 @@ pub(super) fn update<H: HashKind>(
             return Err(Error::invalid(format!("branch '{}' does not exist", String::from_utf8_lossy(short))));
         };
         let point = super::start::Start::<H>::read(ctx, short, target, Mode::Direct)?;
-        point.check(ctx, target)?;
+        point.check(ctx)?;
         if let Some(plan) = point.tracking {
             let name = short.to_vec();
             branch.check(ctx, store, opts, Some(before))?;

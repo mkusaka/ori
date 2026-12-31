@@ -2927,6 +2927,108 @@ def recursive_preparation(base, trace, table, algorithm):
         r.git('fsck --full --strict')
 
 
+def origin_races(base, trace, table, algorithm):
+    # Keep the destination fixed while changing only the selected source.
+    for case, command, peer in (
+        ('head', 'tag -f release', 'checkout -q other'),
+        ('same-tip', 'tag -f release HEAD', 'checkout -q twin'),
+        ('annotated', 'tag -fm replace release main', 'update-ref refs/heads/main HEAD~'),
+        ('ambiguous', 'tag -f release main', 'tag main HEAD~'),
+        ('alias', 'tag -f release alias', 'symbolic-ref refs/heads/alias refs/heads/twin'),
+        ('ancestor', 'tag -f release main~', 'update-ref refs/heads/main HEAD~'),
+        ('tree', 'tag -f release main^{tree}', 'update-ref refs/heads/main HEAD~'),
+        ('path', 'tag -f release main:one', 'update-ref refs/heads/main HEAD~'),
+        ('same-blob', 'tag -f release main:two', 'update-ref refs/heads/main HEAD~'),
+        ('removed', 'tag -f release twin', 'branch -D twin'),
+        ('push', 'tag -f release main@{p}', 'config push.default nothing'),
+        ('previous', 'tag -f release @{-1}', 'checkout -q other'),
+        ('log', 'tag -f release main@{1}', 'update-ref -m peer refs/heads/main HEAD~'),
+        ('tracking', 'tag -f release @{u}', 'config branch.main.merge refs/heads/other'),
+        ('link', 'tag -f link main', 'update-ref refs/heads/main HEAD~'),
+        ('force', 'branch -f release main~', 'update-ref refs/heads/main HEAD~'),
+        ('peeled', 'branch -f release main^{commit}', 'update-ref refs/heads/main HEAD~'),
+        ('left', 'branch -f release twin...main', 'branch -f twin HEAD~'),
+        ('right', 'branch -f release main...twin', 'branch -f twin HEAD~'),
+        ('implicit', 'branch -f release ...twin', 'checkout -q other'),
+        ('upstream', 'branch -f release @{u}', 'config branch.main.merge refs/heads/other'),
+        ('literal', 'tag -f release OID', 'checkout -q other'),
+        ('unrelated', 'tag -f release main', 'branch -f twin HEAD~'),
+        ('stable', 'branch -f release main~', 'branch -f twin HEAD~'),
+    ):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        if FORI == r.upstream:
+            return
+        r.git('branch other')
+        (r.root / 'one').write_bytes(b'changed\n')
+        r.git('commit -qam third')
+        tip = r.oid()
+        r.git('branch twin')
+        r.git('symbolic-ref refs/heads/alias refs/heads/main')
+        r.git('config branch.main.remote .')
+        r.git('config branch.main.merge refs/heads/twin')
+        if case == 'push':
+            r.git('config push.default upstream')
+        if case == 'previous':
+            r.git('checkout -q twin')
+            r.git('checkout -q main')
+        tag = command.startswith('tag ')
+        if tag:
+            r.git('tag --create-reflog release HEAD~2')
+            r.git('symbolic-ref refs/tags/link refs/tags/release')
+        else:
+            r.git('branch release HEAD~2')
+        ref = 'refs/tags/release' if tag else 'refs/heads/release'
+        gate = 'create ' + ('tables.list.lock' if table else ref + '.lock')
+        success = case in ('literal', 'unrelated', 'stable')
+        observed = []
+
+        def state():
+            return (r.git('for-each-ref --format=%(refname):%(objectname):%(symref)'),
+                    r.git('symbolic-ref HEAD'), r.git('reflog show --format=%H:%gs ' + ref),
+                    (r.dot / 'config').read_bytes())
+
+        status = r.overlap(command.replace('OID', tip), gate, peer, pause_candidate=True,
+                           success=(success, True), receipt=lambda: observed.append(state()),
+                           expected_stdout=None if success else b'')
+        check(status == (0 if success else 128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+        if success:
+            check(r.oid(ref) == (r.b if case == 'stable' else tip), case)
+        else:
+            reason = b'tag target changed' if tag else b'branch starting point changed'
+            check(reason in r.gated_stderr, (case, r.gated_stderr))
+            check(observed == [state()] and r.oid(ref) == r.a, case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
+def tag_editor_origin(base, table, algorithm):
+    from select import select
+    import subprocess as sp
+    from overlap import argv
+
+    r = Repo(base, FORI, {}, table, algorithm=algorithm)
+    if FORI == r.upstream:
+        return
+    r.git('tag --create-reflog release HEAD~')
+    r.git('branch other HEAD~')
+    r.env['GIT_EDITOR'] = 'printf ready; read answer; printf "release notes\\n" >"$1"; :'
+    with sp.Popen(argv(FORI, 'tag -fa release'), cwd=r.root, env=r.env, bufsize=0,
+                  stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+        try:
+            check(select([p.stdout], [], [], 10)[0] and p.stdout.read(5) == b'ready', 'tag editor')
+            r.git('checkout -q other')
+            before = r.git('show-ref --head'), r.git('reflog show --format=%H:%gs refs/tags/release')
+            out, err = p.communicate(b'ok\n', timeout=10)
+        finally:
+            if p.poll() is None:
+                p.kill()
+    check(p.returncode == 128 and not out and b'tag target changed' in err, (p.returncode, out, err))
+    check(before == (r.git('show-ref --head'), r.git('reflog show --format=%H:%gs refs/tags/release')), 'tag changed')
+    check((r.dot / 'TAG_EDITMSG').read_bytes() == b'release notes\n', 'lost edited notes')
+    check(not list(r.dot.rglob('*.lock')), 'tag lock leaked')
+    r.git('fsck --full --strict')
+
+
 def overwrite_races(base, trace, table, algorithm):
     for case, command, peer in (
         ('start-shadow', 'branch -f topic source', 'tag source'),
@@ -4108,5 +4210,7 @@ if __name__ == '__main__':
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
                 unborn_creation(root / f'unborn-{algo}-{tables}', trace, tables, algo)
                 recursive_preparation(root / f'propagate-{algo}-{tables}', trace, tables, algo)
+                tag_editor_origin(root / f'tag-editor-{algo}-{tables}', tables, algo)
+                origin_races(root / f'origins-{algo}-{tables}', trace, tables, algo)
                 overwrite_races(root / f'overwrite-{algo}-{tables}', trace, tables, algo)
         print('Stopped branch changes passed in all four formats')

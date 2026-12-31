@@ -685,6 +685,33 @@ pub(super) fn parse_named<H: HashKind>(
     parse_with_logs(ctx, arg, hint, report, loaded, Logs::Strict)
 }
 
+pub(super) struct Origin<H: HashKind> {
+    pub arg: Vec<u8>,
+    pub hint: Hint,
+    pub id: Id<H>,
+    pub name: Option<Vec<u8>>,
+    pub ambiguous: bool,
+}
+
+// Keep the selected base only if the complete expression resolved successfully.
+pub(super) fn parse_watched<H: HashKind>(
+    ctx: &Context<'_>,
+    arg: &[u8],
+    hint: Hint,
+    origins: &mut Vec<Origin<H>>,
+) -> Result<(Revision<H>, bool)> {
+    let mut ambiguous = false;
+    let mut origin = None;
+    let mut loaded = false;
+    let source = Source::Parse(&mut loaded, Some(&mut ambiguous), Logs::Strict);
+    let rev = resolve_tracking(ctx, arg, hint, true, source, None, Some(&mut origin))?;
+    if let Some(mut base) = origin {
+        base.ambiguous = ambiguous;
+        origins.push(base);
+    }
+    Ok((rev, ambiguous))
+}
+
 // Writers using parse_named must not silently switch to a later ref with a log.
 #[derive(Clone, Copy)]
 pub(super) enum Logs {
@@ -775,7 +802,7 @@ fn resolve_using<H: HashKind>(
     report: bool,
     source: Source<'_, H>,
 ) -> Result<Revision<H>> {
-    resolve_tracking(ctx, arg, hint, report, source, None)
+    resolve_tracking(ctx, arg, hint, report, source, None, None)
 }
 
 // An excluded annotated tag marks parents through commits already parsed by
@@ -786,7 +813,7 @@ pub(super) fn reflog_object<H: HashKind>(
     objects: &ObjectStore<H>,
     parsed: Option<&mut std::collections::HashSet<Id<H>>>,
 ) -> Result<Revision<H>> {
-    resolve_tracking(ctx, arg, Hint::Any, false, Source::Display(objects, Logs::Listing), parsed)
+    resolve_tracking(ctx, arg, Hint::Any, false, Source::Display(objects, Logs::Listing), parsed, None)
 }
 
 fn resolve_tracking<H: HashKind>(
@@ -796,6 +823,7 @@ fn resolve_tracking<H: HashKind>(
     report: bool,
     mut source: Source<'_, H>,
     mut parsed: Option<&mut std::collections::HashSet<Id<H>>>,
+    origin: Option<&mut Option<Origin<H>>>,
 ) -> Result<Revision<H>> {
     let (spec, path) = split_path(arg);
     if spec.is_empty() {
@@ -810,7 +838,14 @@ fn resolve_tracking<H: HashKind>(
         outer = rest;
     }
     let report_base = report || matches!(source, Source::Parse(..)) && matches!(outer, [b'^' | b'~', ..]);
-    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report_base, &mut source)?;
+    let base_hint = hint.context(suffix, path.is_some());
+    let mut rev = base(ctx, name, base_hint, report_base, &mut source)?;
+    if let Some(origin) = origin
+        && Id::<H>::from_hex(name).is_none()
+    {
+        *origin =
+            Some(Origin { arg: name.to_vec(), hint: base_hint, id: rev.id, name: rev.name.clone(), ambiguous: false });
+    }
     if suffix.is_empty() && path.is_none() {
         return Ok(rev);
     }

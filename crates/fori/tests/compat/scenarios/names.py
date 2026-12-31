@@ -3995,6 +3995,25 @@ def tag_link_create(r):
     yield step('reflog', 'exists', 'refs/tags/new')
 
 
+def tag_origins(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'topic')
+    r.setup('tag', 'topic', 'HEAD~')
+    r.setup('branch', 'equal')
+    r.setup('tag', 'equal')
+    r.setup('tag', 'prior')
+    r.setup('pack-refs', '--all')
+    for i, target in enumerate(('topic', 'equal', 'topic~', 'equal^', 'equal^{commit}', 'topic^{tree}',
+                                'refs/heads/topic', 'refs/tags/topic', '@', 'HEAD@{0}')):
+        yield step('tag', f'point-{i}', target)
+    yield step('tag', '-f', 'prior', 'topic')
+    yield step('tag', '-m', 'note', 'release', 'topic')
+    yield step('tag', '-f', 'release', 'equal')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'tag', 'quiet', 'topic')
+    yield step('show-ref', '--tags')
+
+
 def tag_creation_order(r):
     seed(r)
     r.setup('tag', 'keep')
@@ -5379,6 +5398,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.branch-action-errors': branch_action_errors,
          'names.branch-option-boundaries': branch_option_boundaries,
          'names.inherit-sources': inherit_sources, 'names.tag-creation-order': tag_creation_order,
+         'names.tag-origins': tag_origins,
          'names.tag-link-updates': tag_link_updates, 'names.tag-link-create': tag_link_create,
          'names.duplicate-deletes': duplicate_deletes, 'names.tag-links-delete': tag_links_delete,
          'names.deletion-operands': deletion_operands, 'names.deletion-checkout': deletion_checkout,

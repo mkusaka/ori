@@ -5,6 +5,7 @@ pub(crate) use protected::{in_use_batch, in_use_rebase_batch};
 mod recursive;
 mod relocate;
 mod start;
+pub(crate) use start::check_origins;
 pub(crate) mod tracking;
 use crate::{Context, ExitStatus, config, effects::refs, for_each_ref::tracking as upstream, ranges, revision};
 use fori_core::{Error, HashKind, Result};
@@ -264,7 +265,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
         if rest.is_empty() && store.resolve(head_name)?.name != head.name {
             return Err(Error::invalid("checkout changed during branch creation"));
         }
-        point.check(ctx, start)?;
+        point.check(ctx)?;
         if let Some(plan) = &point.tracking {
             plan.check_source(ctx, short, false)?;
         }

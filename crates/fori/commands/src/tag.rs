@@ -1,4 +1,4 @@
-use crate::{Context, ExitStatus, config::editor, effects::refs, for_each_ref, revision};
+use crate::{Context, ExitStatus, config::editor, effects::refs, for_each_ref, revision, revision::ambiguity::Hint};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName, Target};
@@ -331,18 +331,16 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
                 return Err(Error::invalid("too many arguments"));
             }
             let target = opt.names.get(1).copied().unwrap_or(b"HEAD");
-            let id = revision::resolve::<H>(ctx, target)
-                .map_err(|error| {
-                    if revision::is_missing(&error) {
-                        Error::invalid(format!(
-                            "Failed to resolve '{}' as a valid ref.",
-                            String::from_utf8_lossy(target)
-                        ))
-                    } else {
-                        error
-                    }
-                })?
-                .id;
+            let mut origins = Vec::new();
+            let resolved = revision::parse_watched::<H>(ctx, target, Hint::Any, &mut origins);
+            let (origin, _) = resolved.map_err(|error| {
+                if revision::is_missing(&error) {
+                    Error::invalid(format!("Failed to resolve '{}' as a valid ref.", String::from_utf8_lossy(target)))
+                } else {
+                    error
+                }
+            })?;
+            let id = origin.id;
             if tag == b"HEAD" || tag.starts_with(b"-") {
                 return Err(invalid());
             }
@@ -383,7 +381,10 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             };
             let edit = Edit { name, expected, change: Change::Set(new), follow, message: &log };
             refs::publish_named_with(ctx, &*store, edit, opt.log, || {
-                if links.is_empty() { Ok(()) } else { unchanged(&*store, &full, old, &links) }
+                if !links.is_empty() {
+                    unchanged(&*store, &full, old, &links)?;
+                }
+                crate::branch::change::check_origins(ctx, &origins, "tag target changed during creation")
             })?;
             if opt.edit || (opt.annotate && opt.messages.is_empty() && opt.file.is_none()) {
                 crate::effects::message::Message::discard_tag(ctx);
