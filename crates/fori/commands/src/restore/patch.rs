@@ -314,6 +314,9 @@ fn install<H: HashKind>(
         }
         let stats = checkout_index::write_bodies(work, &plan, &bodies).inspect_err(|_| work.restore_unopened())?;
         let stats = written.insert(stats);
+        if checkout {
+            super::output_check(&plan, &[])(work, stats)?;
+        }
         // A hunk applied to a different index image cannot borrow the worktree stat.
         Ok(plan
             .files

@@ -766,7 +766,7 @@ fn check_path_rules<H: HashKind>(
 }
 
 // A later filter or index write may have given a peer time to replace an earlier output.
-fn output_check<H: HashKind>(
+pub(super) fn output_check<H: HashKind>(
     plan: &Plan<'_, H>,
     retained: &[RepoPath<'_>],
 ) -> impl FnOnce(&Worktree, &[StatData]) -> Result<()> + use<H> {

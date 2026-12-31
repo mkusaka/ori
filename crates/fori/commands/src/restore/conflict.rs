@@ -372,8 +372,9 @@ pub(super) fn recreate<H: HashKind>(
         Ok(())
     })?;
     let local = can_save_inputs(&plan);
+    let guarded = local || plan.removals.is_empty();
     let original = (!drivers.is_empty()).then(|| checkout_index::index_identity(&base));
-    let mut cleanup = original.is_none().then(|| prepared.cleanup_paths(&base, &plan, false, None, local));
+    let mut cleanup = original.is_none().then(|| prepared.cleanup_paths(&base, &plan, false, None, guarded));
     let mut written = Vec::new();
     let conflicts = regular.iter().filter(|&&file| !file).count();
     let checked = lock.bind(base)?.check(ctx, updates)?;
@@ -399,7 +400,7 @@ pub(super) fn recreate<H: HashKind>(
                 if checkout_index::index_identity(&current) != original {
                     return Err(Error::invalid("index changed during merge driver"));
                 }
-                cleanup = Some(prepared.cleanup_paths(&current, &plan, false, None, local));
+                cleanup = Some(prepared.cleanup_paths(&current, &plan, false, None, guarded));
             }
             let mut transaction = objects.transaction();
             for bytes in merged {
@@ -414,6 +415,9 @@ pub(super) fn recreate<H: HashKind>(
             }
             written = checkout_index::materialize(ctx, objects, prepared, &tree, &plan)
                 .inspect_err(|_| tree.restore_unopened())?;
+            if guarded {
+                super::output_check(&plan, &[])(&tree, &written)?;
+            }
             Ok(plan
                 .files
                 .iter()

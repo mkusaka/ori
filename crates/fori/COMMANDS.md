@@ -89,6 +89,12 @@ source restore this check precedes releasing the index lock. A detected
 change stops publication and leaves disputed paths for inspection. This
 check is not atomic with the final rename and does not cover partial results.
 
+Worktree patches, conflict recreation and side selection make the same
+file checks after writing the batch, before passing stats to the index
+writer. A later edit during index encoding or publication can still go
+undetected. `checkout-index -u` checks before publishing a successful
+refresh. Without `-u`, there is no such index publication check.
+
 For these operations, recovery can
 compare up to 8 MiB of filter output in batches of up to 128 files, including
 delayed responses. This does not limit successful checkouts. Recovery does not

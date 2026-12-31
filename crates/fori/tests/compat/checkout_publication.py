@@ -3,6 +3,7 @@ import errno
 import os
 import stat
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -559,6 +560,102 @@ def path_conversion_peers(base, trace, table):
             writers.check_locks(r)
             r.git('fsck --strict')
             print('path conversion peer', table, late, case, 'PASS')
+
+
+def selection_peers(base, trace, table):
+    commands = {'both': 'restore -pSW -s HEAD -- one two', 'work': 'checkout -p -- one two',
+                'source': 'restore -ps HEAD -- one two', 'merge': 'checkout -m one two',
+                'side': 'restore --theirs -- one two',
+                'index': 'checkout-index -fu one two', 'stage': 'checkout-index -fu --stage=3 one two'}
+    for kind, cmd in commands.items():
+        seed = Repo(base/kind/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        answers = b'y\ny\n' if kind in ('both', 'work', 'source') else b''
+        if kind in ('merge', 'side', 'stage'):
+            names = ('one', 'two') if kind == 'stage' else ('one',)
+            a, b = seed.oid(':one'), seed.oid(':two')
+            rows = ''.join(f'100644 {a} 2\t{n}\n100644 {b} 3\t{n}\n' for n in names)
+            seed.git('update-index --force-remove ' + ' '.join(names))
+            seed.git('update-index --index-info', rows.encode())
+        for name in ('one', 'two'):
+            (seed.root/name).write_bytes(b'pending ' + name.encode() + b'\n')
+        if kind in ('both', 'source'):
+            seed.git('add one two')
+        if kind == 'merge':
+            seed.git('add one')
+            check(seed.git('ls-files --resolve-undo'), kind)
+        if kind == 'index':
+            (seed.dot/'info/attributes').write_bytes(b'* filter=view\n')
+            seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z'])
+        index = (seed.dot/'index').read_bytes()
+        stages = seed.git('ls-files --stage --resolve-undo')
+        for case in ('edit', 'replace', 'link', 'held', 'missing', 'control'):
+            if case == 'missing' and kind == 'both':
+                # Combined checkout requires the worktree to match the staged preimage.
+                continue
+            r = Repo(base/kind/case, FORI, trace, table, seed=seed)
+            one, two, peer = (r.root/n for n in ('one', 'two', 'peer'))
+            old, sibling = one.stat(), two.stat()
+            if case == 'missing':
+                one.unlink()
+                two.unlink()
+            expected = b'two\n' if kind in ('stage', 'side') else b'one\n'
+            if kind == 'index':
+                expected = expected.upper()
+            with one.open('r+b', buffering=0) if case == 'held' else nullcontext() as held:
+                def edit():
+                    check(not two.exists(), (cmd, case))
+                    body = one.read_bytes()
+                    check(b'<<<<<<<' in body if kind == 'merge' else body == expected, (cmd, body))
+                    if case == 'held':
+                        held.write(b'peer edit through descriptor\n')
+                    elif case == 'link':
+                        os.link(one, peer)
+                    elif case == 'replace':
+                        peer.write_bytes(b'peer replacement\n')
+                        peer.replace(one)
+                    elif case == 'control':
+                        peer.write_bytes(b'unrelated\n')
+                    else:
+                        one.write_bytes(b'peer edit\n')
+
+                ok = case == 'control'
+                status = r.overlap(cmd, 'create two', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
+                                   held=['index.lock'], receipt=edit, success=(ok, True))
+            check(status == (0 if ok else 128, 0) and not r.errors, (cmd, case, status, r.errors, r.gated_stderr))
+            saved = list(r.dot.glob('.fori-stage-*/*'))
+            if kind == 'index':
+                check((r.dot/'calls').read_bytes() == b'one\ntwo\n', (cmd, case))
+            if ok:
+                check(not saved and peer.read_bytes() == b'unrelated\n', cmd)
+                check(two.read_bytes() == (b'TWO\n' if kind == 'index' else b'two\n'), cmd)
+                if kind == 'merge':
+                    check(r.git('ls-files -u') and b'Recreated 1 merge conflict' in r.gated_stderr, cmd)
+                elif kind == 'both':
+                    check(r.git('show :one') == b'one' and r.git('show :two') == b'two', cmd)
+                elif kind == 'source':
+                    check((r.dot/'index').read_bytes() == index, cmd)
+                else:
+                    check(r.git('ls-files --stage --resolve-undo') == stages, cmd)
+            else:
+                error = b'verify saved checkout input' if case == 'held' else b"path 'one' changed before checkout publication"
+                check(error in r.gated_stderr and b'Updated ' not in r.gated_stderr and b'Recreated ' not in r.gated_stderr,
+                      (cmd, case, r.gated_stderr))
+                check((r.dot/'index').read_bytes() == index and r.git('ls-files --stage --resolve-undo') == stages, cmd)
+                if case == 'missing':
+                    check(not two.exists() and not saved, (cmd, saved))
+                else:
+                    original, = saved
+                    check(os.fsencode(original) in r.gated_stderr and os.path.samestat(old, original.stat()), cmd)
+                    data = b'peer edit through descriptor\n' if case == 'held' else b'pending one\n'
+                    check(original.read_bytes() == data, cmd)
+                    check(os.path.samestat(sibling, two.stat()) and two.read_bytes() == b'pending two\n', cmd)
+                if case == 'link':
+                    check(peer.samefile(one), cmd)
+                elif case != 'held':
+                    check(one.read_bytes() == (b'peer replacement\n' if case == 'replace' else b'peer edit\n'), cmd)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+            print('selection peer', table, kind, case, 'PASS')
 
 
 def held_checkout_inputs(base, trace, table):
@@ -2042,6 +2139,35 @@ def structural_resolution_inputs(base, trace, table):
         restored(r, r.run(cmd, answers, exe=FORI))
         print('structural resolution retry', table, op, leaf, 'PASS')
 
+    for case in ('recreate', 'held'):
+        r = Repo(base/case, FORI, trace, table, seed=seed)
+        one, two, three = (r.root/n for n in ('one', 'two', 'three'))
+        removed, sibling = three.stat(), two.stat()
+        with three.open('r+b', buffering=0) as editor:
+            def edit():
+                check(one.read_bytes() == b'one\n' and not three.exists() and not two.exists(), cmd)
+                if case == 'held':
+                    editor.write(b'edited after removal\n')
+                else:
+                    three.write_bytes(b'recreated by peer\n')
+
+            status = r.overlap(cmd, 'create two', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
+                               held=['index.lock'], receipt=edit, success=(False, True))
+        check(status == (128, 0) and not r.errors, (cmd, status, r.errors, r.gated_stderr))
+        check(not one.exists() and (r.dot/'index').read_bytes() == before, cmd)
+        check(os.path.samestat(sibling, two.stat()) and two.read_bytes() == b'unsaved sibling\n', cmd)
+        saved, = r.dot.glob('.fori-stage-*/*')
+        check(os.path.samestat(removed, saved.stat()) and os.fsencode(saved) in r.gated_stderr, cmd)
+        if case == 'held':
+            check(b'verify saved checkout input' in r.gated_stderr and not three.exists(), r.gated_stderr)
+            check(saved.read_bytes() == b'edited after removal\n', cmd)
+        else:
+            check(b"path 'three' changed before checkout publication" in r.gated_stderr, r.gated_stderr)
+            check(three.read_bytes() == b'recreated by peer\n' and saved.read_bytes() == b'pending removal\n', cmd)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+        print('resolution removal peer', table, case, 'PASS')
+
 
 def resolution_preflight(base, trace, table):
     # An unsupported later conflict must not consume the earlier sibling's answer.
@@ -2437,6 +2563,55 @@ def index_expansion_receipts(base, trace):
             check(r.git(listing + '--resolve-undo -z') == undo, label)
             check(b'S outside/file' in r.git(listing + '-t').splitlines(), label)
             r.git('fsck --strict')
+
+
+def filtered_index_inputs(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    (seed.dot/'info/attributes').write_bytes(b'* filter=view\n')
+    seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z'])
+    cmd = 'checkout-index -fu one two'
+    args = argv(FORI, cmd)
+    before = (seed.dot/'index').read_bytes()
+    for missing in (False, True):
+        def prepare(key):
+            r = Repo(base/str(missing)/key, FORI, trace, table, seed=seed)
+            for n in ('one', 'two'):
+                if missing:
+                    (r.root/n).unlink()
+                else:
+                    (r.root/n).write_bytes(b'pending ' + n.encode() + b'\n')
+            return r
+
+        def verify(r, p):
+            check(not p.returncode and (r.dot/'calls').read_bytes() == b'one\ntwo\n', p)
+            check((r.root/'one').read_bytes() == b'ONE\n' and (r.root/'two').read_bytes() == b'TWO\n', cmd)
+            check(not list(r.dot.glob('.fori-stage-*')), cmd)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+
+        control = prepare('control')
+        p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'checkout-index')
+        verify(control, p)
+        for op, leaf in (('write', '.git/index.lock'), ('close', '.git/index.lock'), ('rename', '.git/index')):
+            site = next(s for s in sites if s[0] == op and s[2] == leaf)
+            r = prepare(op)
+            paths = [r.root/n for n in ('one', 'two')]
+            old = {p: (p.stat(), p.read_bytes()) for p in paths if p.exists()}
+            full = op == 'write'
+            failure = (*site, errno.ENOSPC if full else errno.EIO)
+            p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', failure, 'checkout-index', full=full)
+            check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p))
+            check((r.dot/'calls').read_bytes() == b'one\ntwo\n' and not list(r.dot.glob('.fori-stage-*')), p)
+            for path in paths:
+                if missing:
+                    check(not path.exists(), (site, path))
+                else:
+                    stat, data = old[path]
+                    check(os.path.samestat(stat, path.stat()) and path.read_bytes() == data, (site, path))
+            writers.check_locks(r)
+            (r.dot/'calls').unlink()
+            verify(r, r.run(cmd, exe=FORI))
+            print('filtered index retry', table, missing, op, 'PASS')
 
 
 def index_inputs(base, trace, kind):
@@ -3384,7 +3559,10 @@ def patch_publication(base, trace, filtered):
 
         status = r.overlap(cmd, 'create two', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
                            held=['index.lock'], receipt=replace, success=(False, True))
-        check_index_stop(r, status, hit, peer_stat)
+        if case == 'editor':
+            check_early_stop(r, status, hit)
+        else:
+            check_index_stop(r, status, hit, peer_stat)
         check(index.read_bytes() == before and not (r.dot/'index.lock').exists(), case)
         saved = list(r.dot.glob('.fori-stage-*/*'))
         check(len(saved) == (1 if case == 'editor' else 2) and all(f.read_bytes() == current for f in saved), case)
@@ -4550,6 +4728,8 @@ if __name__ == '__main__':
             path_conversion_peers(root/f'conversion-peers-{table}', trace, table)
             displaced_rule_peers(root/f'displaced-rules-{table}', trace, table)
             held_checkout_inputs(root/f'held-inputs-{table}', trace, table)
+            selection_peers(root/f'selection-peers-{table}', trace, table)
+            filtered_index_inputs(root/f'filtered-index-{table}', trace, table)
             path_output_peers(root/f'output-peers-{table}', trace, table)
             structural_resolution_inputs(root/f'structural-resolution-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)

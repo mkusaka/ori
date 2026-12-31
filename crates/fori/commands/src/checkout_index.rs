@@ -541,7 +541,12 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     if local {
         crate::restore::save_displaced(ctx, &mut tree, &plan, displaced.iter().map(|(name, _)| name.as_slice()))?;
     }
-    let cleanup = opts.update.then(|| prepared.cleanup_paths(base, &plan, false, None, local));
+    let guarded = local || plan.removals.is_empty();
+    let check = (opts.update && status == ExitStatus::Success && guarded).then(|| {
+        prepared.remember_outputs();
+        crate::restore::output_check(&plan, &[])
+    });
+    let cleanup = opts.update.then(|| prepared.cleanup_paths(base, &plan, false, None, guarded));
     let stats = match materialize(ctx, &store, prepared, &tree, &plan) {
         Ok(stats) => stats,
         Err(error) => {
@@ -584,7 +589,10 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
                 } else if let Some(cache) = cache {
                     checked.prime(ctx, &cache)?;
                 }
-                checked.publish_after(ctx, verify)
+                checked.publish_after(ctx, || {
+                    verify()?;
+                    check.map_or(Ok(()), |check| check(&tree, &stats))
+                })
             })
         } else {
             held.release_submodule()
