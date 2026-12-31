@@ -31,6 +31,42 @@ struct Replacement<H: HashKind> {
     index_data: Option<Vec<u8>>,
 }
 
+// A clean command would need to observe the installed file during Git's refresh.
+fn smudge_only(config: &fori_repo::Conversion, name: &[u8]) -> bool {
+    config.driver(name).is_some_and(|driver| {
+        !driver.required
+            && driver.process.is_none()
+            && driver.clean.is_none()
+            && driver.smudge.as_ref().is_some_and(|cmd| !cmd.is_empty())
+    })
+}
+
+fn verify_drivers<H: HashKind>(ctx: &Context<'_>, choices: &[Replacement<H>]) -> Result<()> {
+    let mut names = choices.iter().filter_map(|choice| choice.recipe.1.as_deref()).peekable();
+    if names.peek().is_none() {
+        return Ok(());
+    }
+    let fresh = crate::sparse_checkout::current_repo(ctx)?;
+    let old = &ctx.repo.policies()?.conversion;
+    let new = &fresh.policies()?.conversion;
+    let changed = || Error::invalid("filter settings changed during patch selection");
+    if old.auto != new.auto
+        || old.input != new.input
+        || old.crlf != new.crlf
+        || ctx.repo.config.raw("core.attributesfile") != fresh.config.raw("core.attributesfile")
+    {
+        return Err(changed());
+    }
+    for name in names {
+        let a = old.driver(name).ok_or_else(changed)?;
+        let b = new.driver(name).ok_or_else(changed)?;
+        if a.required != b.required || a.clean != b.clean || a.smudge != b.smudge || a.process != b.process {
+            return Err(changed());
+        }
+    }
+    Ok(())
+}
+
 /// An interactive editor may have run for minutes. Validate the entire
 /// selection before removing anything, and never follow a replacement link.
 fn install<H: HashKind>(
@@ -46,6 +82,7 @@ fn install<H: HashKind>(
     }
     let staged = !matches!(destination, Destination::Work | Destination::ApplyWork | Destination::Stash);
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
+    verify_drivers(ctx, &choices)?;
     let mut states = Vec::new();
     let mut bodies = Vec::new();
     let mut updates = Updates::for_image(&snapshot);
@@ -179,21 +216,23 @@ fn install<H: HashKind>(
                 Ok(())
             })?;
             if prepared.has_filters() {
+                verify_drivers(ctx, &choices)?;
                 let current = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
                 if !current.recipes().iter().eq(selected) {
                     return Err(Error::invalid("attributes changed during patch conversion"));
                 }
             }
-            if !staged && choices.iter().any(|c| c.before.is_none() && c.recipe.0.is_some()) {
+            if choices.iter().any(|c| c.before.is_none() && c.recipe != (None, None)) {
+                let config = &ctx.repo.policies()?.conversion;
                 let mut cleaner = local_rules()?;
                 let mut index = snapshot.index.cursor();
                 let outputs = choices.iter().filter(|c| c.mode != 0);
                 for ((choice, bytes), same) in outputs.zip(&converted).zip(&mut refresh) {
-                    if choice.before.is_some() || choice.recipe.0.is_none() || choice.recipe.1.is_some() {
-                        continue;
-                    }
-                    let Some(entry) = index.get(&choice.name, 0)? else { continue };
-                    if entry.flags.intent_to_add || entry.flags.skip_worktree || entry.mode != choice.mode {
+                    if choice.before.is_some()
+                        || choice.recipe == (None, None)
+                        || *same
+                        || choice.recipe.1.as_deref().is_some_and(|name| !smudge_only(config, name))
+                    {
                         continue;
                     }
                     // Only refresh a missing file if its actual output cleans back to the staged blob.
@@ -204,12 +243,19 @@ fn install<H: HashKind>(
                         continue;
                     }
                     let attrs = cleaner.attributes(&choice.name, false)?;
-                    if matches!(attrs.get(b"filter"), fori_repo::Attribute::Value(_)) {
-                        continue;
+                    if checkout_index::recipe(&attrs, config)? != choice.recipe {
+                        return Err(Error::invalid("attributes changed before patch refresh"));
                     }
                     let mut canonical = bytes.to_vec();
                     cleaner.convert_input(&choice.name, &mut canonical)?;
-                    if hash_object::<H>(ObjectKind::Blob, &canonical)? == entry.id {
+                    if staged && !choice.work_only {
+                        *same = canonical == choice.index_data.as_ref().unwrap_or(&choice.data).as_slice();
+                    } else if let Some(entry) = index.get(&choice.name, 0)?
+                        && !entry.flags.intent_to_add
+                        && !entry.flags.skip_worktree
+                        && entry.mode == choice.mode
+                        && hash_object::<H>(ObjectKind::Blob, &canonical)? == entry.id
+                    {
                         updates.push(
                             &choice.name,
                             Action::Stage(0, entry.id, entry.mode, Default::default(), entry.flags),
@@ -1095,7 +1141,9 @@ fn collect<H: HashKind>(
                 files.push(Slot::Binary(name.to_vec(), from, to));
                 continue;
             }
-            if recipe.1.is_some() {
+            if let Some(name) = &recipe.1
+                && !smudge_only(&ctx.repo.policies()?.conversion, name)
+            {
                 return Err(Error::unsupported("driver-filtered interactive binary deletion"));
             }
         } else if binary || before == after && (!structural || destination == Destination::Stash) {
@@ -1639,6 +1687,10 @@ fn interact<H: HashKind>(
                 if hash_object::<H>(ObjectKind::Blob, &file.before)? != item.id {
                     return Err(Error::invalid("binary patch object changed"));
                 }
+                // On fallback a smudge can change the bytes. Leave the original index entry
+                // untouched until the converted output has proved it can refresh that entry.
+                let work_only = fallback
+                    && (file.recipe.1.is_some() || !matches!(file.index, IndexCheck::Exists { refresh: true }));
                 choices.push(Replacement {
                     name: file.name,
                     before: file.stat.map(|stat| (stat, item)),
@@ -1647,7 +1699,7 @@ fn interact<H: HashKind>(
                     mode: if forward { 0 } else { item.mode },
                     data: if forward { Vec::new() } else { file.before },
                     saved: None,
-                    work_only: fallback && !matches!(file.index, IndexCheck::Exists { refresh: true }),
+                    work_only,
                     allow_same: false,
                     index_data: None,
                 });

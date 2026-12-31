@@ -611,7 +611,12 @@ def patch_named_addition(r, command, empty):
 def converted_binary(command, conversion, case):
     def scenario(r):
         rule = {'crlf': 'text eol=crlf', 'ident': 'ident', 'wide': 'working-tree-encoding=UTF-16LE',
-                'latin': 'working-tree-encoding=ISO-8859-1'}[conversion]
+                'latin': 'working-tree-encoding=ISO-8859-1', 'smudge': 'filter=view', 'copy': 'filter=view',
+                'smudge-crlf': 'filter=view text eol=crlf', 'copy-wide': 'filter=view working-tree-encoding=UTF-16LE'}[conversion]
+        driver = conversion.startswith(('smudge', 'copy'))
+        if driver:
+            body = 'sed "s/^/view:/"' if conversion.startswith('smudge') else 'cat'
+            r.setup('config', 'filter.view.smudge', 'echo %f >>.git/calls; tee .git/input | ' + body)
         r.write('.git/info/attributes', f'a -diff {rule}\n'.encode())
 
         def canonical(label):
@@ -619,7 +624,9 @@ def converted_binary(command, conversion, case):
 
         def display(label):
             data = canonical(label)
-            if conversion == 'crlf':
+            if conversion in ('smudge', 'copy'):
+                return data
+            if conversion in ('crlf', 'smudge-crlf'):
                 return data.replace(b'\n', b'\r\n')
             if conversion == 'ident':
                 oid = r.setup('hash-object', '--stdin', data=data).strip()
@@ -660,7 +667,14 @@ def converted_binary(command, conversion, case):
             if forward or case in ('short', 'decline'):
                 assert not path.exists()
             else:
-                assert path.read_bytes() == display(b'base')
+                prefix = b'view:' if conversion.startswith('smudge') else b''
+                assert path.read_bytes() == prefix + display(b'base')
+            if driver:
+                calls, received = r.root/'.git/calls', r.root/'.git/input'
+                if path.exists():
+                    assert calls.read_bytes() == b'a\n' and received.read_bytes() == display(b'base')
+                else:
+                    assert not calls.exists() and not received.exists()
             if case == 'add':
                 assert not r.setup('ls-files', '--', 'a')
             else:
@@ -9621,7 +9635,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-names-{case}': (lambda r, cmd=cmd, case=case: patch_named_addition(r, cmd, case == 'empty'))
             for cmd in ('checkout', 'restore', 'reset') for case in ('empty', 'addition')},
          **{f'{cmd}.patch-converted-binary-{conversion}-{case}': converted_binary(cmd, conversion, case)
-            for cmd in ('checkout', 'restore') for conversion in ('crlf', 'ident', 'latin', 'wide')
+            for cmd in ('checkout', 'restore')
+            for conversion in ('crlf', 'ident', 'latin', 'wide', 'smudge', 'copy', 'smudge-crlf', 'copy-wide')
             for case in ('same', 'staged', 'missing', 'add', 'dirty', 'decline', 'short')
             + (('work', 'keep') if cmd == 'restore' else ())},
          **{f'{cmd}.patch-combined-binary-{kind}-{case}': combined_binary(cmd, kind, case)

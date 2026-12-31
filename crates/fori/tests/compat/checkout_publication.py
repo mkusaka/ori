@@ -546,6 +546,101 @@ def patch_policy_inputs(base, trace, table):
         verify(r, r.run(cmd, answers, exe=FORI))
 
 
+def patch_smudge_creation(base, trace):
+    for table in (False, True):
+        seed = Repo(base/str(table)/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        (seed.dot/'info/attributes').write_bytes(b'one -diff filter=view\n')
+        (seed.root/'one').unlink()
+        (seed.root/'two').write_bytes(b'local edit\n')
+        seed.git('add -A')
+        args = argv(FORI, '-c core.abbrev=no restore -SWp -- one two')
+        answers = b'y\ny\n'
+
+        def prepare(case):
+            r = Repo(base/str(table)/case, FORI, trace, table, seed=seed)
+            actions = {'file': 'printf peer >one', 'sibling': 'printf peer >two',
+                       'index': 'mv .git/peer .git/index', 'rules': 'printf "one -diff\\n" >.git/info/attributes'}
+            script = 'echo %f >>.git/calls; sed "s/^/view:/"'
+            if case in actions:
+                script += '; ' + actions[case]
+            if case == 'index':
+                (r.dot/'peer').write_bytes((r.dot/'index').read_bytes())
+            r.git(['config', 'filter.view.smudge', script])
+            return r
+
+        def installed(r):
+            check((r.root/'one').read_bytes() == b'view:one\n' and r.git('show :one') == b'one', r.base)
+            check((r.root/'two').read_bytes() == b'two\n' and r.git('show :two') == b'two', r.base)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), r.base)
+            r.git('fsck --strict')
+
+        control = prepare('control')
+        p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+        check(not p.returncode and (control.dot/'calls').read_bytes() == b'one\n', p)
+        installed(control)
+        targets = [('write', 'one'), ('close', 'two'), ('write', '.git/index.lock'),
+                   ('close', '.git/index.lock'), ('rename', '.git/index')]
+        for i, (op, target) in enumerate(targets):
+            site = next(s for s in sites if s[0] == op and s[2] == target)
+            r = prepare(str(i))
+            before, sibling = (r.dot/'index').read_bytes(), (r.root/'two').stat()
+            error = errno.ENOSPC if op == 'write' else errno.EIO
+            p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
+            check(p.returncode == 128 and (r.dot/'calls').read_bytes() == b'one\n', (site, p))
+            check((r.dot/'index').read_bytes() == before and not (r.root/'one').exists(), site)
+            check(os.path.samestat(sibling, (r.root/'two').stat()) and (r.root/'two').read_bytes() == b'local edit\n', site)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), site)
+            r.run(args[1:], answers, exe=FORI).check_returncode()
+            check((r.dot/'calls').read_bytes() == b'one\none\n', site)
+            installed(r)
+        for case in ('before', 'after', 'unrelated', 'override'):
+            r = prepare(case)
+            config = r.dot/'config'
+            swap = 'mv .git/changed .git/config'
+            show = 'printf display >>.git/events; cat'
+            smudge = 'printf smudge >>.git/events; cat'
+            if case == 'after':
+                smudge += '; ' + swap
+            else:
+                show += '; ' + swap
+            r.git(['config', 'filter.view.smudge', smudge])
+            extra = b'\n[unrelated]\n\tkey = yes\n' if case == 'unrelated' else b'\n[filter "view"]\n\tsmudge = false\n'
+            changed = config.read_bytes() + extra
+            (r.dot/'changed').write_bytes(changed)
+            before, sibling = (r.dot/'index').read_bytes(), (r.root/'two').stat()
+            options = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=' + show]
+            if case == 'override':
+                options += ['-c', 'filter.view.smudge=' + smudge]
+            p = r.run([*options, *args[1:]], answers, exe=FORI)
+            check(config.read_bytes() == changed, case)
+            check((r.dot/'events').read_bytes() == (b'display' if case == 'before' else b'displaysmudge'), case)
+            if case in ('unrelated', 'override'):
+                check(not p.returncode and (r.root/'one').read_bytes() == b'one\n', p)
+                check((r.root/'two').read_bytes() == b'two\n' and r.git('show :two') == b'two', case)
+            else:
+                check(p.returncode == 128 and b'filter settings changed' in p.stderr, p)
+                check((r.dot/'index').read_bytes() == before and not (r.root/'one').exists(), case)
+                check(os.path.samestat(sibling, (r.root/'two').stat()) and (r.root/'two').read_bytes() == b'local edit\n', case)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
+            r.git('fsck --strict')
+            print('patch smudge config', table, case, 'PASS')
+        for case in ('file', 'sibling', 'index', 'rules'):
+            r = prepare(case)
+            before = (r.dot/'index').read_bytes()
+            identity = (r.dot/('peer' if case == 'index' else 'index')).stat()
+            p = r.run(args[1:], answers, exe=FORI)
+            check(p.returncode == 128 and (r.dot/'calls').read_bytes() == b'one\n', (case, p))
+            check(os.path.samestat(identity, (r.dot/'index').stat()) and (r.dot/'index').read_bytes() == before, case)
+            if case == 'file':
+                check((r.root/'one').read_bytes() == b'peer', case)
+            else:
+                check(not (r.root/'one').exists(), case)
+            check((r.root/'two').read_bytes() == (b'peer' if case == 'sibling' else b'local edit\n'), case)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
+            r.git('fsck --strict')
+        print('patch smudge creation', table, 'PASS five faults and four peers')
+
+
 def patch_conversion_stats(base, trace):
     for table in (False, True):
         for case in ('canonical', 'raw', 'other'):
@@ -574,7 +669,7 @@ def patch_conversion_stats(base, trace):
 
 def patch_removal_rules(base, trace):
     for table in (False, True):
-        for case in ('display', 'late', 'plain', 'only', 'same', 'driver'):
+        for case in ('display', 'late', 'plain', 'only', 'same', 'driver', 'smudge', 'clean', 'required', 'process'):
             r = Repo(base/str(table)/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
             one, two = r.root/'one', r.root/'two'
             rules = r.dot/'info/attributes'
@@ -582,7 +677,8 @@ def patch_removal_rules(base, trace):
             r.git('commit -qm absent')
             plain = case in ('plain', 'only')
             initial = b'one -diff' if plain else b'one -diff text eol=crlf'
-            if case == 'driver':
+            blocked = case in ('clean', 'required', 'process')
+            if blocked or case in ('driver', 'smudge'):
                 initial += b' filter=view'
             rules.write_bytes(initial + b'\ntwo filter=view\n')
             one.write_bytes(b'local\n' if plain else b'local\r\n')
@@ -592,7 +688,8 @@ def patch_removal_rules(base, trace):
                 one.write_bytes(b'unsaved local\r\n')
             before = (r.dot/'index').read_bytes()
             files = [(p, p.stat(), p.read_bytes()) for p in (one, two)]
-            changed = initial if case == 'same' else b'one -diff text eol=lf'
+            equivalent = case in ('same', 'smudge')
+            changed = initial if equivalent else b'one -diff text eol=lf'
             (r.dot/'replacement').write_bytes(changed + b'\ntwo filter=view\n')
             swap = 'mv .git/replacement .git/info/attributes'
             display = 'printf display >>.git/events; cat'
@@ -602,23 +699,31 @@ def patch_removal_rules(base, trace):
             else:
                 display += '; ' + swap
             r.git(['config', 'filter.view.smudge', smudge])
+            if case == 'clean':
+                r.git('config filter.view.clean cat')
+            if case == 'required':
+                r.git('config filter.view.required true')
+            if case == 'process':
+                r.git(['config', 'filter.view.process', 'printf process >>.git/events; exit 1'])
             args = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=' + display,
                     '-c', 'core.abbrev=no', 'restore', '-SWps', 'HEAD^0', '--', 'one']
             if case != 'only':
                 args.append('two')
             p = r.run(args, b'y\ny\ny\n' if plain else b'y\ny\n', exe=FORI)
             events = r.dot/'events'
-            if case == 'driver':
-                check(not events.exists() and not p.stdout and b'driver-filtered' in p.stderr, p)
+            if blocked:
+                check(not events.exists() and not p.stdout and p.stderr, p)
+                if case == 'clean':
+                    check(b'driver-filtered' in p.stderr, p)
             else:
                 check(events.read_bytes() == (b'display' if case == 'only' else b'displaysmudge'), (case, p))
                 check(rules.read_bytes() == changed + b'\ntwo filter=view\n', case)
-            if case == 'same':
+            if equivalent:
                 check(not p.returncode and not one.exists() and not r.git('ls-files one'), p)
                 check(two.read_bytes() == b'two\n' and r.git('show :two') == b'two', p)
             else:
                 check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (case, p))
-                if case != 'driver':
+                if not blocked:
                     check(b'attributes changed before patch removal' in p.stderr, p)
                 for path, stat, data in files:
                     check(os.path.samestat(stat, path.stat()) and path.read_bytes() == data, (case, path))
@@ -3295,6 +3400,7 @@ if __name__ == '__main__':
         patch_display_inputs(root/'patch-display', trace)
         patch_removal_rules(root/'patch-removal-rules', trace)
         patch_conversion_stats(root/'patch-conversion-stats', trace)
+        patch_smudge_creation(root/'patch-smudge-creation', trace)
         patch_name_preflight(root/'patch-names-preflight', trace)
         binary_patch_inputs(root/'binary-patch', trace)
         print('Interactive checkout, restore and reset preserved binary inputs and applied forced text')
