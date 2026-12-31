@@ -1257,7 +1257,10 @@ exec git-upload-pack ../source
             # Only the last peer, contacted after the first two plans, sees
             # the new cut during verification and needs an independent pack.
             assert middle not in receipt.read_bytes()
-            assert b'fetch> want '+middle not in (base/'before-cut').read_bytes()
+            # The client trace can still be buffered during the last contact.
+            early = (base/'before-cut').read_bytes()
+            assert early.count(b'upload-pack< want '+tip) == 1 and b'upload-pack< want '+middle not in early
+            assert b'fetch> want '+middle not in early
             assert packets.read_bytes().count(b'fetch> want '+middle) == 1
             print(algo, 'staged interior retained peer cut and only the first receipt PASS', flush=True)
         else:
@@ -1303,6 +1306,99 @@ exec git-upload-pack ../source
         print(algo, 'staged tag stayed private and retried with one tag receipt PASS', flush=True)
     else:
         print(algo, 'staged aliases stayed private through failure and retried with one transfer PASS', flush=True)
+
+
+def staged_alias_boundary(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.git('clone -q --no-local . ../source')
+    r.git('-C ../source commit --allow-empty -qm middle')
+    r.git('-C ../source branch middle')
+    middle = r.git('-C ../source rev-parse HEAD')
+    r.git('-C ../source commit --allow-empty -qm tip')
+    tip = r.git('-C ../source rev-parse HEAD')
+    (r.dot/'modules').mkdir()
+    for name in ('one', 'two', 'last'):
+        source = 'main' if name == 'one' else 'middle'
+        r.git('remote add '+name+' '+name+':src')
+        r.git('config remote.'+name+'.fetch +refs/heads/'+source+':refs/remotes/'+name+'/main')
+    before = r.git('for-each-ref')
+    receipt = r.dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    cut = r.dot/'shallow'
+    lock = r.dot/'shallow.lock'
+    roots = sorted([r.a.encode(), r.b.encode()])
+    original = b'\n'.join(reversed(roots))+b'\n'
+    cut.write_bytes(original)
+    packets = base/'packets'
+    calls = base/'calls'
+    ssh = base/'ssh'
+    ssh.write_text('''#!/bin/sh
+set -eu
+echo "$1" >>../calls
+if git --no-lazy-fetch cat-file -e "$TIP" 2>/dev/null ||
+   git --no-lazy-fetch cat-file -e "$MIDDLE" 2>/dev/null ||
+   test "$(cat .git/FETCH_HEAD)" != previous ||
+   test -n "$(git for-each-ref refs/remotes)"; then
+    echo premature >>../calls
+    exit 1
+fi
+if test "$1" = last; then
+    cp ../packets ../planned
+    case "$CHANGE" in
+        disconnect) exit 1 ;;
+        reorder|replace) mv ../peer .git/shallow ;;
+        remove) mv .git/shallow ../saved ;;
+        lock) mv ../peer .git/shallow.lock ;;
+    esac
+fi
+exec git-upload-pack ../source
+''')
+    ssh.chmod(0o755)
+    r.env.update(GIT_SSH=str(ssh.resolve()), GIT_SSH_VARIANT='simple', TIP=tip.decode(), MIDDLE=middle.decode(),
+                 GIT_TRACE_PACKET=str(packets.resolve()))
+    for change in ('disconnect', 'reorder', 'replace', 'remove', 'lock', 'retry'):
+        inode = cut.stat().st_ino
+        r.env['CHANGE'] = change
+        packets.write_bytes(b'')
+        calls.write_bytes(b'')
+        peer = base/'peer'
+        if change in ('reorder', 'replace', 'lock'):
+            data = {'reorder': b'\n'.join(roots)+b'\n', 'replace': r.b.encode()+b'\n', 'lock': b'peer\n'}[change]
+            peer.write_bytes(data)
+            peer_inode = peer.stat().st_ino
+        result = r.run('fetch -q --jobs=1 --multiple one two last', exe=cli)
+        assert calls.read_text().splitlines() == ['one', 'two', 'last'], result
+        planned = (base/'planned').read_bytes()
+        assert planned.count(b'upload-pack< want '+tip) == 1 and b'upload-pack< want '+middle not in planned
+        assert all(planned.count(b'upload-pack< shallow '+oid) == 1 for oid in roots)
+        assert not list(r.dot.rglob('*.keep'))
+        if change in ('reorder', 'replace', 'remove'):
+            assert result.returncode == 128 and b'shallow file changed during fetch' in result.stderr, result
+            if change == 'remove':
+                saved = base/'saved'
+                assert not cut.exists() and saved.stat().st_ino == inode and saved.read_bytes() == original
+                saved.rename(cut)
+            else:
+                assert cut.stat().st_ino == peer_inode and cut.read_bytes() == data
+                cut.write_bytes(original)
+        else:
+            assert cut.stat().st_ino == inode and cut.read_bytes() == original
+        if change == 'lock':
+            assert result.returncode and lock.stat().st_ino == peer_inode and lock.read_bytes() == data, result
+            lock.unlink()
+        assert not list(r.dot.rglob('*.lock'))
+        if change == 'retry':
+            assert not result.returncode and packets.read_bytes().count(b'fetch> want ') == 1, result
+            assert [line.split(b'\t')[0] for line in receipt.read_bytes().splitlines()] == [tip, middle, middle]
+            assert r.git('rev-parse one/main') == tip
+            assert r.git('rev-parse two/main') == r.git('rev-parse last/main') == middle
+        else:
+            assert result.returncode and r.git('for-each-ref') == before, result
+            assert receipt.read_bytes() == b'previous\n'
+            assert r.run('cat-file -e '+tip.decode()).returncode and r.run('cat-file -e '+middle.decode()).returncode
+        r.git('--no-lazy-fetch fsck --full --strict')
+        print(algo, 'serial shallow alias', change, 'PASS', flush=True)
 
 
 def family_preflight(base, cli, trace, table):
@@ -1647,6 +1743,7 @@ def check(base, cli):
         staged_alias_retry(base/('alias-tag'+str(table)), cli, trace, table, tagged=True)
         staged_alias_retry(base/('interior'+str(table)), cli, trace, table, interior=True)
         staged_alias_retry(base/('interior-cut'+str(table)), cli, trace, table, interior=True, peer_cut=True)
+        staged_alias_boundary(base/('alias-boundary'+str(table)), cli, trace, table)
         family_preflight(base/('family'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)

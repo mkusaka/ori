@@ -489,7 +489,7 @@ pub(super) fn multiple<H: HashKind>(
     jobs: usize,
 ) -> Result<ExitStatus> {
     use std::os::unix::ffi::OsStrExt;
-    let plan = |ctx: &mut Context<'_>, name: &OsString, serial: Option<&stage::Serial>| {
+    let plan = |ctx: &mut Context<'_>, name: &OsString, serial: Option<&stage::Serial<H>>| {
         let config = &ctx.repo.config;
         let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
         // Staging bypasses the child argument parser. Copy only child_args

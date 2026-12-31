@@ -73,13 +73,18 @@ pub(crate) struct Pending<H: HashKind> {
 // Tag names accumulate even when no download was needed. Only one
 // independent pack store is available for object reuse.
 #[derive(Default)]
-pub(super) struct Serial {
+pub(super) struct Serial<H: HashKind> {
     tags: HashSet<Vec<u8>>,
-    scratch: Option<Arc<Claimed>>,
+    producer: Option<(Arc<Claimed>, Vec<Id<H>>)>,
 }
 
-impl Serial {
-    pub(super) fn remember<H: HashKind>(&mut self, plan: &Pending<H>) {
+// Both ends must use ordinary connectivity without changing the cut.
+fn can_share(opts: &Options) -> bool {
+    opts.depth.is_none() && !opts.update_shallow && !opts.refetch && opts.filter.is_none() && !opts.existing_promises
+}
+
+impl<H: HashKind> Serial<H> {
+    pub(super) fn remember(&mut self, plan: &Pending<H>) {
         if !plan.opts.dry_run {
             for (name, _) in &plan.stale {
                 self.tags.remove(name);
@@ -92,8 +97,13 @@ impl Serial {
                 }
             }
         }
-        if plan.supplies_pack() {
-            self.scratch = Some(plan.scratch.clone());
+        if !plan.reused
+            && !plan.packs.is_empty()
+            && can_share(&plan.opts)
+            && plan.shallow.as_ref().is_none_or(|b| !b.changed())
+        {
+            let cut = plan.shallow.as_ref().map(|b| b.original.clone()).unwrap_or_default();
+            self.producer = Some((plan.scratch.clone(), cut));
         }
     }
 }
@@ -149,7 +159,7 @@ pub(super) fn prepare<H: HashKind>(
     mut required: Vec<Id<H>>,
     fallback: Option<&[u8]>,
     depth: usize,
-    serial: Option<&Serial>,
+    serial: Option<&Serial<H>>,
 ) -> Result<Option<Pending<H>>> {
     use crate::fetch::Integration;
     let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
@@ -211,20 +221,17 @@ pub(super) fn prepare<H: HashKind>(
     if session.shallow() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));
     }
-    // Git's next child sees interior objects as well as the previous tips.
-    // Select tags in advertisement order against that view, even if a new
-    // annotated tag will require an independent transfer.
+    // Compare the original order, not the canonical private shallow file.
+    let cut = shallow.as_ref().map_or(&[][..], |b| b.original.as_slice());
     let candidate = serial
-        .and_then(|s| s.scratch.as_deref())
-        .filter(|_| {
-            !stage_boundary
-                && opts.filter.is_none()
-                && !opts.existing_promises
-                && !opts.refetch
-                && matches!(session, transfer::source::Download::Wire(_))
+        .and_then(|s| s.producer.as_ref())
+        .filter(|(_, prior_cut)| {
+            can_share(&opts) && prior_cut == cut && matches!(session, transfer::source::Download::Wire(_))
         })
-        .map(|prior| staged_store(ctx, &scratch, Some(prior)))
+        .map(|(prior, _)| staged_store(ctx, &scratch, Some(prior)))
         .transpose()?;
+    // Select tags against the prior pack even if a new annotated tag
+    // requires an independent transfer.
     let plan = opts.plan(&list, remote, &specs, &configured, candidate.as_ref().unwrap_or(&store), &mut session)?;
     // find_non_local_tags skips names, not target IDs. Explicit mappings
     // still require their own receipt and update checks.
@@ -285,7 +292,7 @@ pub(super) fn prepare<H: HashKind>(
         let mut present = Vec::new();
         candidate.probe(&ids, &mut present)?;
         if !present.contains(&false) {
-            match receive::verify_reused(&options, &*refs, &candidate, &ids) {
+            match receive::verify_reused(&options, &*refs, &candidate, &ids, cut) {
                 Ok(true) => {
                     store = candidate;
                     reused = true;
@@ -601,14 +608,6 @@ fn invalidate_head<H: HashKind>(ctx: &Context<'_>, opts: &Options) -> Result<()>
 }
 
 impl<H: HashKind> Pending<H> {
-    fn supplies_pack(&self) -> bool {
-        !self.reused
-            && !self.packs.is_empty()
-            && self.shallow.is_none()
-            && self.opts.filter.is_none()
-            && !self.opts.existing_promises
-    }
-
     pub(crate) fn store(&self, ctx: &Context<'_>) -> Result<ObjectStore<H>> {
         staged_store(ctx, &self.scratch, None)
     }
@@ -666,6 +665,14 @@ impl<H: HashKind> Pending<H> {
                 result => installed.extend(result?),
             }
         }
+        if self.reused {
+            // Verify the destination while the original cut is still reserved.
+            let tips: Vec<_> = rows.iter().map(|row| row.new).collect();
+            let cut = self.shallow.as_ref().map_or(&[][..], |b| b.original.as_slice());
+            if !receive::verify_reused(&options, &*refs, &store, &tips, cut)? {
+                return Err(Error::invalid("shallow boundary changed during grouped fetch"));
+            }
+        }
         if let Some((boundary, prepared)) = prepared {
             if self.opts.depth.is_some() {
                 let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
@@ -674,14 +681,6 @@ impl<H: HashKind> Pending<H> {
             }
             // Even a dry run installs objects, so it needs their verified cut.
             prepared.finish(&store)?;
-        }
-        if self.reused {
-            // The previous scratch directory is gone. Prove connectivity from
-            // the destination before writing even the first receipt byte.
-            let tips: Vec<_> = rows.iter().map(|row| row.new).collect();
-            if !receive::verify_reused(&options, &*refs, &store, &tips)? {
-                return Err(Error::invalid("shallow boundary changed during grouped fetch"));
-            }
         }
         let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };
         let mut deletions = self

@@ -4934,14 +4934,30 @@ def named_http(r, mode):
         assert not list((r.root/'.git').rglob('*.lock'))
 
 
-def staged_interior(r, mode, version='2'):
+def staged_interior(r, mode, version='2', *, shallow=False):
     clone_source(r)
     client = ('-C', '../client')
     dot = r.base/'client/.git'
     r.setup('init', '-qb', 'local', '../client')
-    r.setup(*client, 'fetch', '-qu', '../repo', 'main:local')
-    (dot/'modules').mkdir()
+    if shallow:
+        missing = r.setup('rev-parse', 'HEAD').strip()
+        r.setup('commit', '-qm', 'boundary', '--allow-empty')
     base = r.setup('rev-parse', 'HEAD').strip()
+    depth = ['--depth=1'] if shallow else []
+    r.setup(*client, 'fetch', '-qu', *depth, '../repo', 'main:local')
+    (dot/'modules').mkdir()
+    if shallow:
+        roots = [base]
+        cut = dot/'shallow'
+        if mode == 'two-cuts':
+            side = r.setup('commit-tree', 'HEAD:', '-p', missing.decode(), '-m', 'side').strip()
+            r.setup('branch', 'side', side.decode())
+            r.setup(*client, 'fetch', '-q', '--depth=1', '../repo', 'side:aux')
+            roots.append(side)
+            # A private seed is sorted; the live file must not be rewritten.
+            cut.write_bytes(b''.join(oid+b'\n' for oid in sorted(roots, reverse=True)))
+        original, inode = cut.read_bytes(), cut.stat().st_ino
+        assert sorted(original.splitlines()) == sorted(roots)
     r.setup('branch', 'old')
     r.write('new', b'interior\n')
     r.setup('add', 'new')
@@ -4954,7 +4970,9 @@ def staged_interior(r, mode, version='2'):
     r.setup('commit', '-qm', 'tip', '--allow-empty')
     tip = r.setup('rev-parse', 'HEAD').strip()
     targets = [('refs/heads/inner', inner)]
-    if mode in ('tree', 'blob'):
+    if mode == 'same':
+        targets = [('refs/heads/main', tip)]
+    elif mode in ('tree', 'blob'):
         name = 'refs/interior/'+mode
         oid = r.setup('rev-parse', 'inner:' if mode == 'tree' else 'inner:new').strip()
         r.setup('update-ref', name, oid.decode())
@@ -5018,7 +5036,15 @@ def staged_interior(r, mode, version='2'):
     else:
         assert wants == [tip], (mode, wants)
         haves = [line.split(b'fetch> have ')[1] for line in trace.splitlines() if b'fetch> have ' in line]
-        assert haves == ([] if mode == 'noop' else [base]), (mode, haves)
+        if mode == 'two-cuts':
+            assert sorted(haves) == sorted(roots), haves
+        else:
+            assert haves == ([] if mode == 'noop' else [base]), (mode, haves)
+    if shallow:
+        advertised = [line.split(b'fetch> shallow ')[1] for line in trace.splitlines() if b'fetch> shallow ' in line]
+        assert sorted(advertised) == sorted(roots)*(2 if mode in ('repair', 'mixed') else 1), advertised
+        assert (cut.read_bytes(), cut.stat().st_ino) == (original, inode)
+        assert r.call(r.git, [*client, '--no-lazy-fetch', 'cat-file', '-e', missing.decode()])[0] != 0
     if mode == 'dry':
         assert receipt.read_bytes() == b'previous\n' and not r.setup(*client, 'for-each-ref', 'refs/remotes')
         assert r.setup(*client, 'cat-file', '-t', inner.decode()) == b'commit\n'
@@ -16049,6 +16075,22 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
          'fetch.family-tags': lambda r: family_backfill(r, False),
          'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.serial-cut-same': lambda r: staged_interior(r, 'same', shallow=True),
+         'fetch.serial-cut-interior': lambda r: staged_interior(r, 'commit', '0', shallow=True),
+         'fetch.serial-cut-tree': lambda r: staged_interior(r, 'tree', shallow=True),
+         'fetch.serial-cut-blob': lambda r: staged_interior(r, 'blob', '1', shallow=True),
+         'fetch.serial-cut-three': lambda r: staged_interior(r, 'three', shallow=True),
+         'fetch.serial-cut-many': lambda r: staged_interior(r, 'many', shallow=True),
+         'fetch.serial-cut-roots': lambda r: staged_interior(r, 'two-cuts', shallow=True),
+         'fetch.serial-cut-tags': lambda r: staged_interior(r, 'tags', '0', shallow=True),
+         'fetch.serial-cut-existing': lambda r: staged_interior(r, 'existing', shallow=True),
+         'fetch.serial-cut-unrelated': lambda r: staged_interior(r, 'unrelated', shallow=True),
+         'fetch.serial-cut-mixed': lambda r: staged_interior(r, 'mixed', shallow=True),
+         'fetch.serial-cut-hidden': lambda r: staged_interior(r, 'hidden', shallow=True),
+         'fetch.serial-cut-packed': lambda r: staged_interior(r, 'packed', shallow=True),
+         'fetch.serial-cut-dry': lambda r: staged_interior(r, 'dry', shallow=True),
+         'fetch.serial-cut-noop': lambda r: staged_interior(r, 'noop', shallow=True),
+         'fetch.serial-cut-repair': lambda r: staged_interior(r, 'repair', shallow=True),
          'fetch.interior-commit': lambda r: staged_interior(r, 'commit'),
          'fetch.interior-tree': lambda r: staged_interior(r, 'tree', '0'),
          'fetch.interior-blob': lambda r: staged_interior(r, 'blob'),

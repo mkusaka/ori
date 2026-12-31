@@ -478,16 +478,18 @@ enum Sources<'a, 'b, H: HashKind> {
     Mapped(Vec<&'a mut super::updates::Mapped<'b, H>>, Option<&'a super::map::Listing<H>>),
 }
 
-// A new cut disqualifies the private view during planning and invalidates
+// A changed cut disqualifies the private view during planning and invalidates
 // a previously accepted dependency at publication. Other errors propagate.
 pub(crate) fn verify_reused<H: HashKind>(
     options: &Options<'_, '_>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     tips: &[Id<H>],
+    cut: &[Id<H>],
 ) -> Result<bool> {
-    let boundary = Boundary::open(options.dir, None)?;
-    if !boundary.original.is_empty() {
+    // options.dir may hold the private, sorted seed rather than the live cut.
+    let boundary = Boundary::open(&options.ctx.repo.layout.common_dir, None)?;
+    if boundary.original != cut {
         return Ok(false);
     }
     let stops = if options.algorithm == Algorithm::Noop {
