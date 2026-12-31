@@ -146,7 +146,7 @@ impl Parent {
     }
 }
 
-fn settings(config: &Config) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+pub(super) fn settings(config: &Config) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
     config.entries().filter(|(_, k, _)| *k != b"core.worktree").map(|(_, k, v)| (k, v))
 }
 
@@ -1021,7 +1021,7 @@ impl<H: HashKind> Fresh<H> {
         if !self.nested.is_empty() {
             Self::check_checkout(&child, self.target)?;
             child.cwd = top.to_owned();
-            super::execute::<H>(&child, super::Operation::Init, listing, &[], 0)?;
+            super::execute::<H>(&child, super::Operation::Init, listing, &[], 0, None)?;
             child.cwd = self.dir;
             Self::install_all(self.nested, &mut child, listing, top, policy, references)?;
         }

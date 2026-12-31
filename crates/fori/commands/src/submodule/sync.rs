@@ -181,6 +181,13 @@ impl Plan {
         Ok(())
     }
 
+    pub(super) fn snapshot<H: HashKind>(&mut self, ctx: &Context<'_>) -> Result<Snapshot<H>> {
+        let file = &ctx.repo.layout.index_file;
+        let snapshot = Snapshot::<H>::read(file)?;
+        self.indexes.push(Bindings::capture(file, &snapshot, None)?);
+        Ok(crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0)
+    }
+
     pub(super) fn visit<H: HashKind>(
         &mut self,
         ctx: &Context<'_>,
@@ -188,10 +195,7 @@ impl Plan {
         base: Option<&[u8]>,
         depth: u8,
     ) -> Result<bool> {
-        let file = &ctx.repo.layout.index_file;
-        let snapshot = Snapshot::<H>::read(file)?;
-        self.indexes.push(Bindings::capture(file, &snapshot, None)?);
-        let (snapshot, _) = crate::sparse_checkout::expand_snapshot(ctx, snapshot)?;
+        let snapshot = self.snapshot::<H>(ctx)?;
         let manifest = super::mapping::load(ctx, &snapshot)?;
         let modules = super::mapping::by_path(&manifest)?;
         let mut selection = super::Selection::new(ctx, paths)?;
@@ -209,8 +213,20 @@ impl Plan {
         Ok(true)
     }
 
+    pub(super) fn prepare_init(&self, ctx: &Context<'_>, parent: Option<Inputs>) -> Result<Configs> {
+        let timeout = fori_refs::LockTimeout::from_millis(ctx.repo.config.integer("core.configlocktimeout", 1000)?)?;
+        let configs = Configs::init(&self.edits, timeout)?;
+        self.check(ctx, parent)?;
+        Ok(configs)
+    }
+
     pub(super) fn prepare(&self, ctx: &Context<'_>, parent: Option<Inputs>) -> Result<Configs> {
         let configs = Configs::sync(&self.edits)?;
+        self.check(ctx, parent)?;
+        Ok(configs)
+    }
+
+    fn check(&self, ctx: &Context<'_>, parent: Option<Inputs>) -> Result<()> {
         for index in &self.indexes {
             index.check()?;
         }
@@ -227,7 +243,7 @@ impl Plan {
         if let Some(inputs) = parent {
             inputs.check(&ctx.repo.layout)?;
         }
-        Ok(configs)
+        Ok(())
     }
 }
 

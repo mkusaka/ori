@@ -108,8 +108,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, cached: bool,
     }
     let mut listing = status::Listing { quiet, cached, recursive, super_prefix, ..Default::default() };
     let matched = match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, op, &mut listing, &paths, 0)?,
-        Format::Sha256 => execute::<Sha256>(ctx, op, &mut listing, &paths, 0)?,
+        Format::Sha1 => execute::<Sha1>(ctx, op, &mut listing, &paths, 0, None)?,
+        Format::Sha256 => execute::<Sha256>(ctx, op, &mut listing, &paths, 0, None)?,
     };
     if !matched {
         return Ok(ExitStatus::Failure);
@@ -181,19 +181,28 @@ fn display_path(prefix: &[u8], top: &std::path::Path, dir: &std::path::Path) -> 
     if prefix.is_empty() { relative } else { [prefix, &relative].concat() }
 }
 
+struct InitGuard<'a> {
+    parent: &'a mut fresh::Parent,
+    verify: &'a dyn Fn() -> Result<()>,
+}
+
 fn execute<H: HashKind>(
     ctx: &Context<'_>,
     op: Operation,
     listing: &mut status::Listing,
     paths: &[OsString],
     depth: u8,
+    guard: Option<InitGuard<'_>>,
 ) -> Result<bool> {
     let root = ctx.root()?;
     let mut selection = Selection::new(ctx, paths)?;
-    let (image, _) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
+    let mut plan = sync::Plan::default();
+    let inputs = (op == Operation::Init).then(|| sync::Inputs::capture(ctx)).transpose()?;
+    let image =
+        if inputs.is_some() { plan.snapshot::<H>(ctx)? } else { crate::sparse_checkout::read_expanded::<H>(ctx)?.0 };
     let cfg = mapping::load(ctx, &image)?;
     let mappings = mapping::by_path(&cfg)?;
-    let mut links = Vec::new();
+    let mut edits = sync::Edits::new();
     let mut last_conflict = None;
     let Some(slots) = selection.gitlinks(&image.index, paths)? else { return Ok(false) };
     for slot in slots {
@@ -251,49 +260,62 @@ fn execute<H: HashKind>(
             listing.push(ctx, &dir, entry, populated, depth)?;
             continue;
         }
-        links.push((entry, module, key, active, resolved));
-    }
-    if op == Operation::Status || links.is_empty() {
-        return Ok(true);
-    }
-    if !ctx.repo.layout.common_dir.join("config").symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Err(Error::invalid("expected regular repository config"));
-    }
-    for (entry, module, key, active, resolved) in links {
-        {
-            if !active {
-                crate::config::set_local(ctx, format!("{key}.active").as_bytes(), Some(b"true"))?;
-            }
-            if let Some(value) = resolved {
-                crate::config::set_local(ctx, format!("{key}.url").as_bytes(), Some(&value))?;
-                if !listing.quiet {
-                    let url = if value.contains(&b'@') && value.windows(3).any(|s| s == b"://") {
-                        b"<redacted>".as_slice()
-                    } else {
-                        &value
-                    };
-                    let dir = root.join(std::ffi::OsStr::from_bytes(entry.path));
-                    io::stderr()
-                        .write_all(
-                            &[
-                                b"Submodule '".as_slice(),
-                                module.name,
-                                b"' (",
-                                url,
-                                b") registered for path '",
-                                &display_path(&listing.super_prefix, &ctx.cwd, &dir),
-                                b"'\n",
-                            ]
-                            .concat(),
-                        )
-                        .map_err(output_error)?;
-                }
-            }
-            let update = format!("{key}.update");
-            if module.update.is_some() && ctx.repo.config.raw(&update).is_none() {
-                crate::config::set_local(ctx, update.as_bytes(), module.update)?;
-            }
+        if !active {
+            edits.push((format!("{key}.active").into_bytes(), b"true".to_vec()));
         }
+        if let Some(value) = resolved {
+            if !listing.quiet {
+                let url = if value.contains(&b'@') && value.windows(3).any(|s| s == b"://") {
+                    b"<redacted>".as_slice()
+                } else {
+                    &value
+                };
+                plan.messages.extend_from_slice(
+                    &[
+                        b"Submodule '".as_slice(),
+                        module.name,
+                        b"' (",
+                        url,
+                        b") registered for path '",
+                        &display_path(&listing.super_prefix, &ctx.cwd, &dir),
+                        b"'\n",
+                    ]
+                    .concat(),
+                );
+            }
+            edits.push((format!("{key}.url").into_bytes(), value.into_owned()));
+        }
+        let update = format!("{key}.update");
+        if let Some(value) = module.update
+            && ctx.repo.config.raw(&update).is_none()
+        {
+            edits.push((update.into_bytes(), value.to_vec()));
+        }
+    }
+    if !edits.is_empty() {
+        plan.edits.insert(ctx.repo.layout.common_dir.join("config"), edits);
+        let configs = plan.prepare_init(ctx, inputs)?;
+        // Discovery may predate the first config stamp, including during a private clone.
+        let current = fori_repo::Repository::discover_child(root, &ctx.overrides)?;
+        if current.layout.git_dir != ctx.repo.layout.git_dir
+            || current.layout.common_dir != ctx.repo.layout.common_dir
+            || current.layout.worktree != ctx.repo.layout.worktree
+            || !fresh::settings(&current.config).eq(fresh::settings(&ctx.repo.config))
+        {
+            return Err(Error::invalid("configuration changed during submodule initialization"));
+        }
+        if let Some(guard) = &guard {
+            guard.parent.check(&ctx.repo)?;
+            (guard.verify)()?;
+        }
+        configs.publish_init(|| {
+            if let Some(guard) = guard {
+                guard.parent.registered(ctx)?;
+                (guard.verify)()?;
+            }
+            Ok(())
+        })?;
+        io::stderr().write_all(&plan.messages).map_err(output_error)?;
     }
     Ok(true)
 }

@@ -71,9 +71,20 @@ pub(super) fn unlock(lock: Lock) -> Result<()> {
 
 impl Configs {
     pub(crate) fn sync(changes: &BTreeMap<PathBuf, sync::Edits>) -> Result<Self> {
+        Self::prepare(changes, None)
+    }
+
+    pub(crate) fn init(changes: &BTreeMap<PathBuf, sync::Edits>, timeout: fori_refs::LockTimeout) -> Result<Self> {
+        Self::prepare(changes, Some(timeout))
+    }
+
+    fn prepare(changes: &BTreeMap<PathBuf, sync::Edits>, timeout: Option<fori_refs::LockTimeout>) -> Result<Self> {
         let mut locks = Vec::new();
         for (file, edits) in changes {
-            let lock = Lock::take(file, FileMode::Private)?;
+            let lock = match timeout {
+                Some(wait) => wait.take_with_mode(file, FileMode::Private)?,
+                None => Lock::take(file, FileMode::Private)?,
+            };
             lock.protect_empty()?;
             let (mut old, meta) = read(file, CONFIG_LIMIT)?;
             let original = Image::new(&meta, &old)?;
@@ -95,6 +106,16 @@ impl Configs {
 
     fn check(&self) -> Result<()> {
         self.0.iter().try_for_each(PreparedConfig::check)
+    }
+
+    pub(crate) fn publish_init(self, registered: impl FnOnce() -> Result<()>) -> Result<()> {
+        let [config]: [_; 1] = self.0.try_into().map_err(|_| Error::invalid("expected one init config"))?;
+        let (bytes, _) = read(config.lock.path(), CONFIG_LIMIT)?;
+        config.check()?;
+        let verify = config.pin(&bytes)?;
+        config.publish()?;
+        registered()?;
+        verify()
     }
 
     pub(crate) fn publish(self) -> Result<()> {

@@ -2072,6 +2072,98 @@ def recursive_pool_peer(base, trace, table, seed, staged, locked, change):
     r.git('-C ../pool fsck --full --strict')
 
 
+def init_peer(base, trace, table, seed, mode, case):
+    r = Repo(base/mode/case, FORI, trace, table, seed=seed)
+    nested = mode == 'nested'
+    admin = r.dot/'modules/parent' if nested else r.dot
+    root = r.root/'middle' if nested else r.root
+    config = admin/'config'
+    manifest = root/'.gitmodules'
+    args = '-C middle ' if nested else ''
+    command = 'submodule init'
+    if mode == 'helper':
+        command = 'submodule--helper init -- sub'
+    elif mode in ('update', 'nested'):
+        command = '-c protocol.file.allow=always submodule update --init --recursive'
+    lock = ('modules/parent/' if nested else '/.git/') + 'config.lock'
+    gate = 'after-create ' + lock
+    if case.startswith('published'):
+        gate = 'after-rename ' + lock[:-5]
+    saved = []
+
+    def state():
+        files = (config, manifest, admin/'index', r.dot/'index', r.root/'.gitmodules')
+        return [(path.stat().st_ino, path.read_bytes()) for path in files]
+
+    def edit():
+        if case == 'clean':
+            check(not (admin/'config.lock').stat().st_mode & 0o077, 'init draft is not private')
+        if case in ('config', 'published'):
+            with config.open('ab') as f:
+                f.write(b'\n[peer]\n\tvalue = keep\n')
+        elif case in ('replace', 'published-replace'):
+            (admin/'copy').write_bytes(config.read_bytes())
+            (admin/'copy').replace(config)
+        elif case == 'manifest':
+            r.git(args + 'config -f .gitmodules submodule.sub.url ../changed')
+        elif case == 'pin':
+            r.git(args + 'update-index --cacheinfo 160000,' + r.a + ',sub')
+        elif case == 'branch':
+            r.git(args + 'branch peer HEAD')
+            r.git(args + 'symbolic-ref HEAD refs/heads/peer')
+        elif case in ('outer-pin', 'published-outer-pin'):
+            r.git('update-index --cacheinfo 160000,' + r.a + ',middle')
+        elif case == 'outer-manifest':
+            r.git('config -f .gitmodules submodule.parent.url ../changed')
+        elif case in ('pointer', 'published-pointer'):
+            (root/'copy').write_bytes((root/'.git').read_bytes())
+            (root/'copy').replace(root/'.git')
+        elif case == 'unrelated':
+            r.git(args + 'branch peer HEAD')
+        elif case == 'ordinary':
+            (root/'extra').write_bytes(b'keep')
+            r.git(args + 'add extra')
+        saved.append(state())
+
+    ok = case in ('clean', 'ordinary', 'unrelated')
+    held = [] if case.startswith('published') else [lock if nested else 'config.lock']
+    result = r.overlap(command, gate, 'rev-parse HEAD', pause_candidate=True, receipt=edit,
+                       held=held, success=(ok, True))
+    check(result == (0 if ok else 128, 0) and not r.errors, (mode, case, result, r.errors, r.gated_stderr))
+    if ok:
+        check(r.git(args + 'config submodule.sub.active') == b'true', case)
+        check(r.git(args + 'config submodule.sub.url') == r.git(args + 'config -f .gitmodules submodule.sub.url'), case)
+        if case == 'ordinary':
+            check(r.git(args + 'show :extra') == b'keep', case)
+        if mode in ('update', 'nested'):
+            check(r.git(args + '-C sub rev-parse HEAD').decode() == r.b, case)
+    else:
+        check(saved == [state()], (mode, case, 'disputed registration changed'))
+        check(not (admin/'modules/sub').exists() and not (root/'sub/.git').exists(), case)
+        check(b'registered for path' not in r.gated_stderr, case)
+    check(not list(r.dot.rglob('*.lock')), case)
+    r.git('fsck --strict')
+    if nested:
+        r.git('-C middle fsck --strict')
+
+
+def init_peers(base, trace, table, seed):
+    outer = Repo(base/'outer', FORI, trace, table)
+    outer.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    outer.git('-c protocol.file.allow=always submodule add -q --name parent ' + shlex.quote(str(seed.root)) + ' middle')
+    outer.git('commit -qm register')
+    for mode in ('init', 'helper', 'update', 'nested'):
+        cases = ['config', 'replace', 'manifest', 'pin', 'branch', 'unrelated', 'clean']
+        if mode in ('init', 'helper'):
+            cases.append('ordinary')
+        else:
+            cases.extend(('published', 'published-replace'))
+        if mode == 'nested':
+            cases.extend(('outer-pin', 'outer-manifest', 'pointer', 'published-outer-pin', 'published-pointer'))
+        for case in cases:
+            init_peer(base, trace, table, outer if mode == 'nested' else seed, mode, case)
+
+
 def initial_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
@@ -2081,6 +2173,7 @@ def initial_peers(base, trace, table):
     seed.git('add .gitmodules')
     seed.git('update-index --add --cacheinfo 160000,' + seed.b + ',sub')
     seed.git('commit -qm register')
+    init_peers(base/'init', trace, table, seed)
     for staged, locked in ((False, False), (True, False), (True, True)):
         for change in ('redirect', 'replace', 'unrelated'):
             recursive_pool_peer(base/'pools'/str(staged)/str(locked)/change, trace, table, seed, staged, locked, change)

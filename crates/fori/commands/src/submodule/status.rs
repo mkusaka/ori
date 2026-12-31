@@ -91,7 +91,7 @@ impl Listing {
             self.bytes.push(b'\n');
         }
         if self.recursive {
-            super::execute::<H>(&child, super::Operation::Status, self, &[], depth.saturating_add(1))?;
+            super::execute::<H>(&child, super::Operation::Status, self, &[], depth.saturating_add(1), None)?;
         }
         Ok(())
     }

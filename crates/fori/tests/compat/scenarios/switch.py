@@ -7797,6 +7797,36 @@ def module_helper_force(r):
     assert not list((r.root / 'sub').iterdir())
 
 
+def module_init_batch(r, helper):
+    registered_child(r)
+    r.setup('config', '--remove-section', 'submodule.sub')
+    r.setup('remote', 'add', 'origin', 'host:team/project')
+    tip = r.setup('rev-parse', ':sub').strip().decode()
+    r.setup('config', '-f', '.gitmodules', 'submodule.sub.update', 'checkout')
+    for name, path in (('second', 'lib/two'), ('third', 'lib/three')):
+        key = 'submodule.' + name
+        r.setup('config', '-f', '.gitmodules', key + '.path', path)
+        r.setup('config', '-f', '.gitmodules', key + '.url', '../' + name)
+        r.setup('config', '-f', '.gitmodules', key + '.update', 'merge')
+        r.setup('update-index', '--add', '--cacheinfo', '160000', tip, path)
+    r.setup('add', '.gitmodules')
+    r.setup('config', 'submodule.second.active', 'false')
+    r.setup('config', 'submodule.third.url', 'chosen')
+    r.setup('config', 'submodule.third.update', 'none')
+    command = ('submodule--helper', 'init', '--', 'lib', 'sub') if helper else ('submodule', 'init')
+    yield step(*command)
+    for name, url, update in (('sub', 'host:team/child', 'checkout'), ('second', 'host:team/second', 'merge'),
+                              ('third', 'chosen', 'none')):
+        key = 'submodule.' + name
+        assert r.setup('config', '--get-all', key + '.url').strip() == url.encode()
+        assert r.setup('config', '--get-all', key + '.update').strip() == update.encode()
+    assert r.setup('config', 'submodule.second.active') == b'true\n'
+    config = r.root/'.git/config'
+    before = config.stat().st_ino, config.read_bytes()
+    yield step(*command)
+    assert (config.stat().st_ino, config.read_bytes()) == before
+
+
 def module_helper_init(r):
     registered_child(r)
     r.setup('config', '--remove-section', 'submodule.sub')
@@ -10229,6 +10259,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.helper-usage': module_helper_usage,
          'submodule.helper-force': module_helper_force,
          'submodule.helper-init': module_helper_init,
+         'submodule.init-batch': lambda r: module_init_batch(r, False),
+         'submodule.init-batch-helper': lambda r: module_init_batch(r, True),
          'submodule.helper-sync': module_helper_sync,
          'submodule.sync-edits': module_sync_edits,
          'submodule.helper-abbreviations': module_helper_abbreviations,

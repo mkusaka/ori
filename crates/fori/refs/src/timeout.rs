@@ -22,10 +22,15 @@ impl LockTimeout {
 
     /// Acquire a normal lock using Git's bounded quadratic backoff, also used for config files.
     pub fn take(self, path: &Path) -> Result<Lock> {
+        self.take_with_mode(path, FileMode::Normal)
+    }
+
+    /// Choose the reservation mode before any draft bytes become visible.
+    pub fn take_with_mode(self, path: &Path, mode: FileMode) -> Result<Lock> {
         let start = Instant::now();
         let mut step = 1u64;
         loop {
-            match Lock::take(path, FileMode::Normal) {
+            match Lock::take(path, mode) {
                 Err(e) if matches!(e.reason(), Reason::Locked(_)) => {
                     let mut wait = Duration::from_millis(step * step);
                     if let Some(limit) = self.0 {

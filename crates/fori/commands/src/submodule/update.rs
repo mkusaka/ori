@@ -86,6 +86,7 @@ struct Initial<H: HashKind> {
 
 struct Nested<H: HashKind> {
     repo: Repository,
+    checkout: batch::Checkout<H>,
     path: Vec<u8>,
     head: Id<H>,
     initial: Initial<H>,
@@ -481,7 +482,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             let repo = nested.reopen(ctx)?;
             let mut child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, ctx.out);
             let mut inputs = Parent::capture(&child)?;
-            if !nested.initial.install(&mut child, &plan.opts, &[], &mut inputs)? {
+            let verify = || {
+                parent.check(&ctx.repo)?;
+                nested.checkout.check_identity(&nested.repo, Some(nested.head))
+            };
+            let guard = super::InitGuard { parent: &mut inputs, verify: &verify };
+            if !nested.initial.install(&mut child, &plan.opts, &[], guard)? {
                 return Ok(ExitStatus::Failure);
             }
         }
@@ -535,7 +541,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     initial.stage(ctx, &plan.opts)?;
     parent.check(&ctx.repo)?;
-    if !initial.install(ctx, &plan.opts, paths, &mut parent)? {
+    let guard = super::InitGuard { parent: &mut parent, verify: &|| Ok(()) };
+    if !initial.install(ctx, &plan.opts, paths, guard)? {
         return Ok(ExitStatus::Failure);
     }
     let top = ctx.cwd.clone();
@@ -676,7 +683,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             }
             if plan.opts.init && !fresh.is_empty() {
                 let cwd = std::mem::replace(&mut child.cwd, top.clone());
-                super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
+                super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0, None)?;
                 child.cwd = cwd;
             }
             Fresh::install_all(
@@ -701,14 +708,11 @@ impl<H: HashKind> Nested<H> {
     fn reopen(&self, ctx: &Context<'_>) -> Result<Repository> {
         let dir = mapping::directory(ctx.root()?, &self.path)?;
         super::children::check_refresh(&ctx.repo, &self.repo, &self.path)?;
-        if Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&self.repo.layout.git_dir) {
-            return Err(Error::invalid("submodule changed during update"));
-        }
+        self.checkout.check_identity(&self.repo, Some(self.head))?;
         let current = Repository::discover_child(&dir, &ctx.overrides)?;
         if current.layout.git_dir != self.repo.layout.git_dir
             || current.layout.common_dir != current.layout.git_dir
             || current.layout.worktree.as_ref() != Some(&dir)
-            || revision::head::<H>(&current.layout)?.id != Some(self.head)
             || !same_config(&current.config, &self.repo.config)
         {
             return Err(Error::invalid("submodule changed during update"));
@@ -756,13 +760,16 @@ impl<H: HashKind> Initial<H> {
         Ok(())
     }
 
-    fn install(self, ctx: &mut Context<'_>, opts: &Options, paths: &[OsString], parent: &mut Parent) -> Result<bool> {
+    fn install(
+        self,
+        ctx: &mut Context<'_>,
+        opts: &Options,
+        paths: &[OsString],
+        guard: super::InitGuard<'_>,
+    ) -> Result<bool> {
         let mut listing = opts.listing();
-        if self.register {
-            if !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)? {
-                return Ok(false);
-            }
-            parent.registered(ctx)?;
+        if self.register && !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0, Some(guard))? {
+            return Ok(false);
         }
         let top = ctx.cwd.clone();
         Fresh::install_all(self.clones, ctx, &mut listing, &top, opts.clone, &opts.references)?;
@@ -1050,6 +1057,7 @@ impl<H: HashKind> Plan<H> {
                     }
                     self.nested.push(Nested {
                         repo: child.repo,
+                        checkout,
                         path: entry.path.to_vec(),
                         head: target,
                         initial: pending,

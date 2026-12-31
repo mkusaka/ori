@@ -175,7 +175,7 @@ impl<H: HashKind> Checkout<H> {
         Ok(self)
     }
 
-    pub(super) fn check(&self, repo: &Repository, overrides: &[OsString], head: Option<Id<H>>) -> Result<()> {
+    fn root<'a>(&self, repo: &'a Repository) -> Result<&'a Path> {
         let layout = &repo.layout;
         let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         if directory(root)? != self.root
@@ -185,6 +185,29 @@ impl<H: HashKind> Checkout<H> {
         {
             return Err(Error::invalid("submodule directory changed during update"));
         }
+        Ok(root)
+    }
+
+    pub(super) fn check_identity(&self, repo: &Repository, head: Option<Id<H>>) -> Result<()> {
+        self.root(repo)?;
+        self.check_head(repo, head)
+    }
+
+    fn check_head(&self, repo: &Repository, head: Option<Id<H>>) -> Result<()> {
+        let layout = &repo.layout;
+        if alternates(&layout.objects_dir)? != self.alternates {
+            return Err(Error::invalid("submodule alternates changed during update"));
+        }
+        let resolved = revision::head::<H>(layout)?;
+        if resolved.id != head || resolved.name != self.name || Stamp::get(&layout.index_file)? != self.index {
+            return Err(Error::invalid("submodule HEAD or index changed during update"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check(&self, repo: &Repository, overrides: &[OsString], head: Option<Id<H>>) -> Result<()> {
+        let layout = &repo.layout;
+        let root = self.root(repo)?;
         let current = Repository::discover_child(root, overrides)?;
         if current.layout.git_dir != layout.git_dir
             || current.layout.common_dir != layout.common_dir
@@ -197,9 +220,6 @@ impl<H: HashKind> Checkout<H> {
         {
             return Err(Error::invalid("submodule configuration changed during update"));
         }
-        if alternates(&layout.objects_dir)? != self.alternates {
-            return Err(Error::invalid("submodule alternates changed during update"));
-        }
         for (path, expected) in &self.discard {
             let (file, _) = super::mapping::status_path(root, path)?;
             if Stamp::get(&file)? != *expected {
@@ -211,11 +231,7 @@ impl<H: HashKind> Checkout<H> {
         {
             return Err(Error::invalid("submodule tracking branch changed during update"));
         }
-        let resolved = revision::head::<H>(&current.layout)?;
-        if resolved.id != head || resolved.name != self.name || Stamp::get(&layout.index_file)? != self.index {
-            return Err(Error::invalid("submodule HEAD or index changed during update"));
-        }
-        Ok(())
+        self.check_head(repo, head)
     }
 }
 
