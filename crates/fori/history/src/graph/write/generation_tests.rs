@@ -185,6 +185,27 @@ fn a_completed_shared_parent_is_not_an_active_back_edge() -> Result<()> {
 }
 
 #[test]
+fn disconnected_walks_finish_each_unseen_row_once() -> Result<()> {
+    // Row 2 returns through a linear child before row 0 reuses it. The
+    // second tip shares that child; the last row is independent.
+    let mut graph = plan(&[vec![1, 2], vec![2], vec![], vec![1, 4], vec![], vec![]]);
+    graph.rows[4].generation = Generation { level: 7, date: 800 };
+    EDGES.set(0);
+    graph.generations()?;
+    assert_eq!(EDGES.get(), 5);
+    assert_eq!(STEPS.get(), 5 + 2); // Five completions and two descents.
+    assert!(graph.order.is_empty());
+    let expected = [(3, 64), (2, 63), (1, 62), (8, 801), (7, 800), (1, 54)];
+    for (row, pair) in graph.rows.iter().zip(expected) {
+        assert_eq!((row.generation.level, row.generation.date), pair);
+    }
+    EDGES.set(0);
+    graph.generations()?;
+    assert_eq!((EDGES.get(), STEPS.get()), (0, 0));
+    Ok(())
+}
+
+#[test]
 fn invalid_parent_cycles_and_date_overflow_still_fail() {
     for parents in [vec![vec![0]], vec![vec![1, 2], vec![], vec![3], vec![1, 0]]] {
         assert_eq!(plan(&parents).generations().unwrap_err().to_string(), "corrupt data: cycle in commit ancestry");

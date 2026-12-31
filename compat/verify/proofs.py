@@ -2230,6 +2230,9 @@ PROOFS = [
         ("edge", GRAPH_DATES, "range.next()", "None", "postcondition not satisfied"),
         ("local", GRAPH_PARENTS, "pos.checked_sub(start)", "start.checked_sub(pos)", "postcondition not satisfied"),
         ("scan", "compat/verify/graph_path.rs", "let next = dates::merge(g,p);", "let next = p;", "precondition not satisfied"),
+        ("next_level", GRAPH_DATES, "parent.saturating_add(1).min(MAX_LEVEL)", "parent.min(MAX_LEVEL)", "postcondition not satisfied"),
+        ("resume", GRAPH_DATES, "*remaining = next..edges.end;", "*remaining = edges.start..edges.end;", "postcondition not satisfied"),
+        ("generations", "compat/verify/graph_path.rs", "while root < rows.len()", "while root < rows.len() && root != 1", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

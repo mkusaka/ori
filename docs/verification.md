@@ -3913,6 +3913,32 @@ array. This does not verify base I/O, the outer DFS loop or overall graph
 coverage. Controls stop iteration prematurely, reverse the subtraction and
 lose the previous maxima.
 
+### F181–F183 — generation traversal progress and coverage (F163 root)
+
+`graph_path.rs` composes the F175–F180 transitions in a verification-only
+traversal. It uses the production entry, edge, translation, visit, merge,
+suspend, completion and resume operations imported by `fori_graph_dates.rs`.
+
+* F181: `budget` assigns two units to each unseen row and one to each
+  active row. Entry and completion each spend exactly one unit. Neither
+  can change a completed row, including its corrected date.
+* F182: `traverse` terminates even if the graph is cyclic. Between scans
+  it must descend, complete a row or stop. A linear return may leave the
+  exhausted cursor at another row's end; a nonempty cursor must still
+  refer to the resumed row. Success finishes the root and clears active
+  markers. Failure identifies an out-of-range edge, a positive-length
+  local cycle or a row whose accumulated date cannot be incremented.
+* F183: `generations` projects the supplied global edges and visits roots
+  in order. On success every local row has a positive 30-bit level, even
+  across disconnected components. Initially completed rows are unchanged.
+
+This assumes matching row, timestamp and range counts, in-bounds ranges,
+readable dense base generations and initial levels of zero or completed
+30-bit values. There is no acyclicity premise. The proof does not verify
+`Plan::generations` itself, its partial state on error, allocation, I/O,
+or the exact final date recurrence across an entire graph. Controls omit
+level advancement, replay a merge prefix and stop the root loop early.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

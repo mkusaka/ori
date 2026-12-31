@@ -61,6 +61,7 @@ fn begin(rows: &mut Vec<Generation>, root: usize, ranges: &[Range<usize>], edges
     requires root < old(rows)@.len() == ranges@.len(), old(rows)@[root as int].level == 0,
         forall|i: int| 0 <= i < old(rows)@.len() ==> (#[trigger] old(rows)@[i]).level <= 0x3fff_ffff,
     ensures marked(final(rows)@,Seq::empty(),root),
+        final(rows)@ == old(rows)@.update(root as int,final(rows)@[root as int]),
         chain(ranges@,edges@,Seq::empty(),root,Seq::empty(),Seq::empty()),
         final(rows)@.len() == old(rows)@.len(),
 {
@@ -318,10 +319,12 @@ fn segment(base: &[Generation], rows: &mut Vec<Generation>, path: &mut Vec<usize
             &&& match out.1 {
                 Stop::End => next == old(cursor).end,
                 Stop::Bad => raw@[i] >= base@.len()+old(rows)@.len(),
-                Stop::Cycle => exists|n: int| 1 <= n <= old(path)@.len()+1 &&
+                Stop::Cycle => local@[i] < ranges@.len() && exists|n: int| 1 <= n <= old(path)@.len()+1 &&
                     #[trigger] reaches(ranges@,local@,local@[i],local@[i],n),
                 Stop::Descend(p) => {
                     &&& raw@[i] == base@.len()+p
+                    &&& p < old(rows)@.len() && old(rows)@[p as int].level == 0
+                    &&& final(rows)@ == old(rows)@.update(p as int,final(rows)@[p as int])
                     &&& marked(final(rows)@,final(path)@,p)
                     &&& chain(ranges@,local@,final(path)@,p,stack.push((next,out.0)),final(frames)@)
                 },
@@ -341,6 +344,7 @@ fn segment(base: &[Generation], rows: &mut Vec<Generation>, path: &mut Vec<usize
         assert(exists|n: int| 1 <= n <= old(path)@.len()+1 && #[trigger] reaches(ranges@,local@,p,p,n));
         (maximum,Stop::Cycle)
     } else {
+        assert(rows@ =~= old(rows)@.update(p as int,rows@[p as int]));
         assert(chain(ranges@,local@,path@,p,stack.push((cursor.start,maximum)),frames@));
         (maximum,Stop::Descend(p))
     }
@@ -360,6 +364,7 @@ fn unwind(rows: &mut Vec<Generation>, path: &mut Vec<usize>, frames: &mut Vec<Fr
             let (child,g) = result->Some_0;
             let r = ranges@[child as int];
             let (next,prev) = saved.last();
+            &&& saved.len() > 0
             &&& child == old(path)@.last() && final(path)@ == old(path)@.drop_last()
             &&& marked(final(rows)@,final(path)@,child)
             &&& chain(ranges@,edges@,final(path)@,child,saved.drop_last(),final(frames)@)
@@ -401,5 +406,193 @@ fn unwind(rows: &mut Vec<Generation>, path: &mut Vec<usize>, frames: &mut Vec<Fr
     assert(chain(ranges@,edges@,path@,child,saved.drop_last(),frames@));
     assert(marked(rows@,path@,child));
     Some((child,maximum))
+}
+
+// Charge each unseen row once for entry and once for completion. A scan
+// handles an arbitrary run of reused edges before spending another unit.
+spec fn cost(g: Generation) -> nat {
+    if g.level == 0 { 2 } else if g.level == 0x8000_0000 { 1 } else { 0 }
+}
+
+#[verifier::opaque]
+spec fn budget(s: Seq<Generation>) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 { 0 } else { budget(s.drop_last()) + cost(s.last()) }
+}
+
+proof fn spend(s: Seq<Generation>, i: int, g: Generation)
+    requires 0 <= i < s.len(), cost(s[i]) == cost(g)+1,
+    ensures budget(s.update(i,g))+1 == budget(s),
+    decreases s.len(),
+{
+    reveal(budget);
+    let t = s.update(i,g);
+    if i == s.len()-1 {
+        assert(t.drop_last() =~= s.drop_last());
+    } else {
+        assert(t.drop_last() =~= s.drop_last().update(i,g));
+        spend(s.drop_last(),i,g);
+    }
+}
+
+spec fn kept(s: Seq<Generation>, t: Seq<Generation>) -> bool {
+    &&& s.len() == t.len()
+    &&& forall|i: int| 0 <= i < s.len() && cost(s[i]) == 0 ==> #[trigger] t[i] == s[i]
+}
+
+proof fn progress(initial: Seq<Generation>, before: Seq<Generation>, after: Seq<Generation>, i: int)
+    requires kept(initial,before), 0 <= i < before.len(), after == before.update(i,after[i]),
+        cost(before[i]) == cost(after[i])+1,
+    ensures kept(initial,after), budget(after)+1 == budget(before),
+{
+    spend(before,i,after[i]);
+    assert(cost(initial[i]) != 0);
+}
+
+spec fn valid(ranges: Seq<Range<usize>>, n: nat) -> bool {
+    forall|i: int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).start <= ranges[i].end <= n
+}
+
+spec fn idle(s: Seq<Generation>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).level <= 0x3fff_ffff
+}
+
+// The linear shortcut leaves an exhausted cursor in the coordinates of
+// the last completed row. Only a nonempty cursor needs to name this row.
+spec fn pending(r: Range<usize>, cursor: Range<usize>) -> bool {
+    cursor.start == cursor.end || r.start <= cursor.start < cursor.end == r.end
+}
+
+enum Failure {
+    Invalid(usize),
+    Cycle(usize),
+    Overflow(usize,Generation),
+}
+
+spec fn evidence(f: Failure, start: int, ranges: Seq<Range<usize>>, raw: Seq<u32>, local: Seq<usize>) -> bool {
+    match f {
+        Failure::Invalid(i) => i < raw.len() && raw[i as int] >= start+ranges.len(),
+        Failure::Cycle(p) => p < ranges.len() && exists|n: int| n > 0 && #[trigger] reaches(ranges,local,p,p,n),
+        Failure::Overflow(i,g) => i < ranges.len() && g.date == u64::MAX,
+    }
+}
+
+proof fn cycle(start: int, ranges: Seq<Range<usize>>, raw: Seq<u32>, local: Seq<usize>, p: usize, n: int)
+    requires p < ranges.len(), n > 0, reaches(ranges,local,p,p,n),
+    ensures evidence(Failure::Cycle(p),start,ranges,raw,local),
+{
+}
+
+fn traverse(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
+    ranges: &[Range<usize>], raw: &[u32], local: &[usize], root: usize) -> (failure: Option<Failure>)
+    requires projected(raw@,base@.len() as int,local@), valid(ranges@,raw@.len()),
+        root < old(rows)@.len() == ranges@.len() == stamps@.len(),
+        idle(old(rows)@), old(rows)@[root as int].level == 0,
+    ensures failure is Some ==> evidence(failure->Some_0,base@.len() as int,ranges@,raw@,local@),
+        failure is None ==> idle(final(rows)@) && kept(old(rows)@,final(rows)@) &&
+        cost(final(rows)@[root as int]) == 0 && budget(final(rows)@) < budget(old(rows)@),
+{
+    let mut path = Vec::new();
+    let mut frames = Vec::new();
+    let ghost mut stack: Seq<Frame> = Seq::empty();
+    let mut current = root;
+    begin(rows,root,ranges,local);
+    proof { progress(old(rows)@,old(rows)@,rows@,root as int); }
+    let mut cursor = ranges[root].start..ranges[root].end;
+    let mut maximum = Generation { level: 0, date: 0 };
+    loop
+        invariant
+            projected(raw@,base@.len() as int,local@), valid(ranges@,raw@.len()),
+            root < rows@.len() == ranges@.len() == stamps@.len(),
+            current < rows@.len(), rows@[root as int].level != 0,
+            kept(old(rows)@,rows@), budget(rows@) < budget(old(rows)@),
+            marked(rows@,path@,current), chain(ranges@,local@,path@,current,stack,frames@),
+            pending(ranges@[current as int],cursor),
+        decreases budget(rows@),
+    {
+        let ghost before = rows@;
+        if cursor.start != cursor.end {
+            let ghost depth = path@.len();
+            let (g,stop) = segment(base,rows,&mut path,&mut frames,ranges,raw,local,current,
+                &mut cursor,maximum,Ghost(stack));
+            match stop {
+                Stop::Descend(p) => {
+                    proof {
+                        progress(old(rows)@,before,rows@,p as int);
+                        stack = stack.push((cursor.start,g));
+                    }
+                    current = p;
+                    cursor = ranges[p].start..ranges[p].end;
+                    maximum = Generation { level: 0, date: 0 };
+                    continue;
+                },
+                Stop::End => { maximum = g; },
+                Stop::Bad => return Some(Failure::Invalid(cursor.start-1)),
+                Stop::Cycle => {
+                    let p = local[cursor.start-1];
+                    proof {
+                        let n = choose|n: int| 1 <= n <= depth+1 && #[trigger] reaches(ranges@,local@,p,p,n);
+                        cycle(base@.len() as int,ranges@,raw@,local@,p,n);
+                    }
+                    return Some(Failure::Cycle(p));
+                },
+            }
+        }
+        let level = dates::next_level(maximum.level);
+        let Some(date) = dates::next_date(stamps[current],maximum.date) else {
+            return Some(Failure::Overflow(current,maximum));
+        };
+        let result = unwind(rows,&mut path,&mut frames,ranges,local,current,
+            Generation { level, date },&mut cursor,Ghost(stack));
+        proof {
+            assert(before[current as int].level == 0x8000_0000);
+            progress(old(rows)@,before,rows@,current as int);
+        }
+        let Some((child,g)) = result else {
+            assert(rows@[root as int].level <= 0x3fff_ffff);
+            return None;
+        };
+        proof { stack = stack.drop_last(); }
+        current = child;
+        maximum = g;
+    }
+}
+
+// Disconnected tips start new walks. A previous walk may already have
+// completed a later root; neither its date nor its level can change again.
+fn generations(base: &[Generation], rows: &mut Vec<Generation>, stamps: &[u64],
+    ranges: &[Range<usize>], raw: &[u32]) -> (failure: Option<Failure>)
+    requires valid(ranges@,raw@.len()), old(rows)@.len() == ranges@.len() == stamps@.len(),
+        idle(old(rows)@),
+    ensures failure is Some ==> exists|local: Seq<usize>| #[trigger] projected(raw@,base@.len() as int,local) &&
+            evidence(failure->Some_0,base@.len() as int,ranges@,raw@,local),
+        failure is None ==> kept(old(rows)@,final(rows)@) &&
+        forall|i: int| 0 <= i < final(rows)@.len() ==> 0 < (#[trigger] final(rows)@[i]).level <= 0x3fff_ffff,
+{
+    let local = project(raw,base.len());
+    let mut root = 0;
+    while root < rows.len()
+        invariant root <= rows@.len() == ranges@.len() == stamps@.len(),
+            valid(ranges@,raw@.len()), projected(raw@,base@.len() as int,local@),
+            idle(rows@), kept(old(rows)@,rows@),
+            forall|i: int| 0 <= i < root ==> cost(#[trigger] rows@[i]) == 0,
+        decreases rows@.len()-root,
+    {
+        let ghost before = rows@;
+        if rows[root].level == 0 {
+            let failure = traverse(base,rows,stamps,ranges,raw,&local,root);
+            if failure.is_some() { return failure; }
+            assert forall|i: int| 0 <= i < root implies cost(#[trigger] rows@[i]) == 0 by {
+                assert(cost(before[i]) == 0);
+            }
+            assert forall|i: int| 0 <= i < old(rows)@.len() && cost(old(rows)@[i]) == 0
+                implies #[trigger] rows@[i] == old(rows)@[i] by {
+                assert(before[i] == old(rows)@[i]);
+            }
+        }
+        root += 1;
+    }
+    None
 }
 }
