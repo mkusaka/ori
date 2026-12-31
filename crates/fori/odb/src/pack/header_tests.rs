@@ -66,7 +66,7 @@ fn a_contiguous_header_needs_one_cursor_access() -> Result<()> {
                 for split in 1..=used {
                     let mut input = BufReader::with_capacity(split, data.as_slice());
                     assert_eq!(buffered_header::<H>(&mut input, 268)?, expected);
-                    assert_eq!(byte(&mut input)?, 0x78);
+                    assert_eq!(byte(&mut input), Some(0x78));
                 }
             }
         }
@@ -99,6 +99,36 @@ fn invalid_headers_preserve_the_streaming_failure_position() {
         let mut input = &data[..n];
         assert!(buffered_header::<Sha256>(&mut input, 13).is_err());
     }
+}
+
+#[test]
+fn ofs_at_the_first_object_keeps_the_exact_cursor_at_both_width_limits() -> Result<()> {
+    // Maximum size, then the biased encoding of u64::MAX - 12.
+    let mut data = vec![0xef];
+    data.extend([0xff; 8]);
+    data.extend([15, 128]);
+    data.extend([254; 8]);
+    data.push(115);
+    data.extend([0x78; 16]);
+    for split in 1..=20 {
+        let mut input = BufReader::with_capacity(split, data.as_slice());
+        assert_eq!(buffered_header::<Sha1>(&mut input, u64::MAX)?, (Entry::Ofs(12), u64::MAX));
+        assert_eq!(byte(&mut input), Some(0x78));
+    }
+    let mut probe = Probe::new(&data);
+    assert_eq!(buffered_header::<Sha1>(&mut probe, u64::MAX)?, (Entry::Ofs(12), u64::MAX));
+    assert_eq!(probe.bytes, &data[20..]);
+    // One byte before the first object, an overflowing distance, and an
+    // eleventh group after a representable but continued tenth group.
+    for (pos, value, used) in [(19, 116, 20), (10, 129, 20), (19, 243, 21), (9, 143, 11), (9, 16, 10)] {
+        let mut bad = data.clone();
+        bad[pos] = value;
+        let mut probe = Probe::new(&bad);
+        assert!(buffered_header::<Sha1>(&mut probe, u64::MAX).is_err());
+        assert_eq!(probe.bytes, &bad[used..]);
+        assert_eq!((probe.calls, probe.consumes), (1, 1));
+    }
+    Ok(())
 }
 
 #[test]

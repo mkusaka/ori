@@ -3578,6 +3578,38 @@ a peeled ID, then checks a 128-byte symbolic target followed by a compressed
 key. Controls exchange the two IDs, use ID width for a symbolic name, or
 restart at the beginning of the block instead of the selected record.
 
+### F145–F147 — pack entry sizes, OFS bases and buffered reads (F145 root)
+
+`compat/verify/fori_entry.rs` imports `crates/fori/odb/src/pack/entry.rs`.
+`pack::header` uses the same `size` and `ofs` loops for streaming and
+resident bytes. Their contracts describe the reader by the sequence of
+bytes available up to EOF or the first read failure. A call returns and
+removes the first byte or reports failure on an empty sequence. This view
+is verification-only. The harness supplies a checked slice reader.
+
+* F145: `size` returns the three type bits and the four low size bits plus
+  successive seven-bit groups in increasing significance. Only four bits
+  fit in the tenth byte. If they fit but the continuation bit is set, the
+  parser attempts an eleventh read before rejecting the size. The contract
+  specifies the unread bytes on truncation and overflow as well as success.
+* F146: `ofs` accumulates a big-endian distance, adding one before shifting
+  in each subsequent group. It checks against mathematical integers and
+  returns a base exactly when the distance is positive and subtracting it
+  from the entry position leaves at least 12 bytes for the pack header.
+  This proves strict backward movement, not that the location is an entry.
+* F147: from a prefix of at least `SIZE_BYTES + H::LEN` bytes (30 or 42),
+  adding any suffix cannot change the header decision or consumption.
+  The size and distance each need at most ten bytes on success, eleven on
+  malformed input. Even ten continued groups with zero payload force OFS
+  overflow on the next group. A REF name still fits after the longest size.
+
+The prefix proof uses a dispatch adapter for whole, OFS, REF and invalid
+kinds. It does not verify `Read`, `BufRead`, retries, the enclosing match,
+ID conversion, index membership or inflation. The regression exercises
+stream splits and a contiguous buffer at the maximum size and a base of
+12, including the exact cursor after overflow. Controls change the size
+shift, omit the distance bias or allow a base inside the pack header.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

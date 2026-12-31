@@ -5,6 +5,7 @@ mod boundary_tests;
 #[cfg(test)]
 mod catalog_tests;
 mod decode_work;
+mod entry;
 #[cfg(test)]
 mod header_tests;
 mod headers;
@@ -16,6 +17,7 @@ use super::{
     index::{Index, OpenedPack, PackStamp},
     loose::Decoder,
 };
+use entry::SIZE_BYTES;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use headers::Header;
 use ordered::Link;
@@ -43,14 +45,11 @@ pub(super) enum Entry<H: HashKind> {
 fn invalid() -> Error {
     Error::corrupt("bad packed object")
 }
-fn byte(input: &mut impl Read) -> Result<u8> {
+fn byte(input: &mut impl Read) -> Option<u8> {
     let mut b = [0];
-    input.read_exact(&mut b).map_err(|_| invalid())?;
-    Ok(b[0])
+    input.read_exact(&mut b).ok()?;
+    Some(b[0])
 }
-// A size takes at most ten bytes. A REF name is longer than any OFS
-// distance. Leave short spans to the streaming parser, including split IDs.
-const SIZE_BYTES: usize = 10;
 
 pub(super) fn buffered_header<H: HashKind>(input: &mut impl BufRead, offset: u64) -> Result<(Entry<H>, u64)> {
     let mut bytes = loop {
@@ -61,6 +60,7 @@ pub(super) fn buffered_header<H: HashKind>(input: &mut impl BufRead, offset: u64
             Err(_) => return Err(invalid()),
         }
     };
+    // An ID is longer than even a malformed OFS distance. Stream split headers.
     if bytes.len() < SIZE_BYTES + H::LEN {
         return header(input, offset);
     }
@@ -72,36 +72,13 @@ pub(super) fn buffered_header<H: HashKind>(input: &mut impl BufRead, offset: u64
 }
 
 pub(super) fn header<H: HashKind>(input: &mut impl Read, offset: u64) -> Result<(Entry<H>, u64)> {
-    let first = byte(input)?;
-    let mut size = u64::from(first & 15);
-    let mut shift = 4;
-    let mut b = first;
-    while b & 128 != 0 {
-        b = byte(input)?;
-        if shift >= 64 || u64::from(b & 127) > (u64::MAX >> shift) {
-            return Err(invalid());
-        }
-        size |= u64::from(b & 127) << shift;
-        shift += 7;
-    }
-    let entry = match (first >> 4) & 7 {
+    let (kind, size) = entry::size(input, byte).ok_or_else(invalid)?;
+    let entry = match kind {
         1 => Entry::Whole(ObjectKind::Commit),
         2 => Entry::Whole(ObjectKind::Tree),
         3 => Entry::Whole(ObjectKind::Blob),
         4 => Entry::Whole(ObjectKind::Tag),
-        6 => {
-            let mut b = byte(input)?;
-            let mut distance = u64::from(b & 127);
-            while b & 128 != 0 {
-                b = byte(input)?;
-                distance =
-                    distance.checked_add(1).and_then(|n| n.checked_mul(128)).ok_or_else(invalid)? | u64::from(b & 127);
-            }
-            if distance == 0 {
-                return Err(invalid());
-            }
-            Entry::Ofs(offset.checked_sub(distance).filter(|n| *n >= 12).ok_or_else(invalid)?)
-        }
+        6 => Entry::Ofs(entry::ofs(offset, input, byte).ok_or_else(invalid)?),
         7 => {
             let mut buf = H::Bytes::default();
             input.read_exact(buf.as_mut()).map_err(|_| invalid())?;

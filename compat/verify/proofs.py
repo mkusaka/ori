@@ -83,6 +83,7 @@ PAINT = "crates/fori/history/src/reach/paint.rs"
 MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
+PACK_ENTRY = "crates/fori/odb/src/pack/entry.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_STAT = "crates/fori/index/src/stat.rs"
 INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
@@ -2181,6 +2182,11 @@ PROOFS = [
         ("scan", SPARSE_ROWS, "if overlaps(prev, path, seen) { return Err(i); }", "if overlaps(prev, path, seen) { return Err(i-1); }", "postcondition not satisfied"),
         ("check", SPARSE_ROWS, "extension::admit(empty, seen, link, sdir, width)", "extension::admit(empty, false, link, sdir, width)", "assertion failed"),
         ("check", SPARSE_ROWS, "extension::admit(empty, seen, link, sdir, width)", "extension::admit(empty, seen, sdir, link, width)", "assertion failed"),
+    ]),
+    ("F145", "verus", "compat/verify/fori_entry.rs", set(), [
+        ("size", PACK_ENTRY, "shift += 7;", "shift += 6;", "invariant not satisfied at end of loop body"),
+        ("ofs", PACK_ENTRY, "value.checked_add(1)?", "value.checked_add(0)?", "invariant not satisfied at end of loop body"),
+        ("base", PACK_ENTRY, "(pos >= 12).then_some(pos)", "(pos >= 11).then_some(pos)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
