@@ -1,6 +1,7 @@
 //! Maintenance tasks share a lock in the primary object directory.
 pub(super) mod background;
 mod register;
+mod usage;
 use crate::effects::hooks::{Hook, Outcome};
 use crate::{Context, ExitStatus, commit_graph, gc, prune_packed::Stamp, reflog, refs};
 use fori_core::{Error, FileMode, Lock, Reason, Result};
@@ -50,26 +51,27 @@ pub(super) fn show_progress(start: std::time::Instant) -> bool {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    const USAGE: &str = "usage: git maintenance <subcommand> [<options>]\n";
-    let Some((action, rest)) = args.split_first() else {
-        let _ = report(format_args!("error: need a subcommand\n{USAGE}"));
-        return Ok(ExitStatus::Usage);
+    let Some((action, rest)) =
+        args.split_first().filter(|(arg, _)| !matches!(arg.as_bytes(), b"--" | b"--end-of-options"))
+    else {
+        let _ = report(format_args!("error: need a subcommand"));
+        return usage::Usage::Root.error();
     };
-    if action == "-h" && rest.is_empty() {
-        ctx.line(USAGE.as_bytes())?;
-        return Ok(ExitStatus::Success);
-    }
     if action == "register" || action == "unregister" {
         return register::run(ctx, rest, action == "unregister");
     }
     let query = action == "is-needed";
     if action != "run" && !query {
-        if matches!(action.as_bytes(), b"start" | b"stop") || action.as_bytes().starts_with(b"-") {
+        if matches!(action.as_bytes(), b"start" | b"stop") {
             return Err(Error::unsupported("maintenance subcommand"));
         }
-        let _ = report(format_args!("error: unknown subcommand: `{}'\n{USAGE}", action.to_string_lossy()));
-        return Ok(ExitStatus::Usage);
+        if action != "-" && action.as_bytes().starts_with(b"-") {
+            return usage::Usage::Root.unparsed(ctx, action.as_bytes());
+        }
+        let _ = report(format_args!("error: unknown subcommand: `{}'", action.to_string_lossy()));
+        return usage::Usage::Root.error();
     }
+    let usage = if query { usage::Usage::Query } else { usage::Usage::Run };
     let (child, rest) = if query { (false, rest) } else { background::enter(rest)? };
     let (watched, rest) = background::watched(rest)?;
     let mut detach = false;
@@ -101,6 +103,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 continue;
             }
             b"--" if args.len() == 0 => break,
+            b"--" | b"--end-of-options" => return usage.error(),
             b"--no-schedule" if !query => return Err(Error::invalid("--no-schedule is not allowed")),
             raw if !query && (raw == b"--schedule" || raw.starts_with(b"--schedule=")) => {
                 let Some(value) = raw.strip_prefix(b"--schedule=").or_else(|| args.next().map(|s| s.as_bytes())) else {
@@ -121,7 +124,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             raw => raw.strip_prefix(b"--task="),
         };
-        let name = task.ok_or_else(|| Error::unsupported("maintenance task or option"))?;
+        let Some(name) = task else {
+            if child || watched {
+                return Err(Error::unsupported("maintenance task or option"));
+            }
+            return usage.unparsed(ctx, arg.as_bytes());
+        };
         let task = match name {
             t if t.eq_ignore_ascii_case(b"commit-graph") => Task::Graph,
             t if t.eq_ignore_ascii_case(b"pack-refs") => Task::PackRefs,

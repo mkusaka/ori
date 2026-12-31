@@ -1,4 +1,5 @@
 //! Registration edits configuration, never the scheduler.
+use super::usage::Usage;
 use crate::config::{self, LocalPair, Matcher, Outcome, Request};
 use crate::{Context, ExitStatus};
 use fori_core::{Error, Result};
@@ -55,7 +56,9 @@ fn publish(path: &Path, prior: Option<&[u8]>, request: Request<'_>, timeout: i64
     Ok(())
 }
 
-pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<ExitStatus> {
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], remove: bool) -> Result<ExitStatus> {
+    let usage = if remove { Usage::Unregister } else { Usage::Register };
+    let mut operand = false;
     let mut force = false;
     let mut file = None;
     let mut args = args.iter();
@@ -66,15 +69,22 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<
             b"--no-force" if remove => force = false,
             b"--no-config-file" => file = None,
             b"--config-file" => {
-                let Some(path) = args.next() else { return Ok(ExitStatus::Usage) };
+                let Some(path) = args.next() else {
+                    let _ = super::report(format_args!("error: option `config-file' requires a value"));
+                    return Ok(ExitStatus::Usage);
+                };
                 file = Some(path.as_os_str());
             }
             b"--" if args.len() == 0 => break,
-            raw => {
-                let Some(path) = raw.strip_prefix(b"--config-file=") else { return Ok(ExitStatus::Usage) };
-                file = Some(OsStr::from_bytes(path));
-            }
+            b"--" | b"--end-of-options" => return usage.error(),
+            raw if let Some(path) = raw.strip_prefix(b"--config-file=") => file = Some(OsStr::from_bytes(path)),
+            raw if raw == b"-" || !raw.starts_with(b"-") => operand = true,
+            raw => return usage.unparsed(ctx, raw),
         }
+    }
+    // Registration, unlike run and is-needed, parses options past operands.
+    if operand {
+        return usage.error();
     }
     let layout = &ctx.repo.layout;
     let root = layout.worktree.as_ref().unwrap_or(&layout.git_dir);
