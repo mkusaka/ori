@@ -1673,7 +1673,7 @@ fn stale_refs<H: HashKind>(
     opts: &Options,
     specs: &[Spec<'_>],
     configured: &[Spec<'_>],
-    tags: Option<&transfer::map::PlannedTags<H>>,
+    planned: Option<&transfer::map::PlannedRefs<H>>,
 ) -> Result<Vec<(Vec<u8>, Id<H>)>> {
     if opts.prune != Some(true) {
         return Ok(Vec::new());
@@ -1682,7 +1682,7 @@ fn stale_refs<H: HashKind>(
         explicit: !specs.is_empty() && (configured.is_empty() || opts.empty_refmap),
         empty_refmap: opts.empty_refmap,
     };
-    let stale = list.stale_with_tags(refs, if specs.is_empty() { configured } else { specs }, scope, tags)?;
+    let stale = list.stale_with_plans(refs, if specs.is_empty() { configured } else { specs }, scope, planned)?;
     updates::check_prune(ctx, refs, stale.iter().map(|(name, _)| name.as_slice()))?;
     Ok(stale)
 }

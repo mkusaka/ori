@@ -5319,6 +5319,90 @@ def staged_successor(r, mode, version='2', *, partial=False, shallow=False):
     r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
 
 
+def staged_tracking(r, mode, version='2'):
+    clone_source(r)
+    c, p = ('-C', '../client'), ('-C', '../peer')
+    dot = r.base/'client/.git'
+    for path in ('../client', '../peer'):
+        r.setup('init', '-qb', 'main', path)
+        r.setup('-C', path, 'fetch', '-qu', '../repo', 'main:main')
+    (dot/'modules').mkdir()
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'left')
+    r.setup('branch', 'feature/topic')
+    left = r.setup('rev-parse', 'HEAD').strip()
+    r.setup(*p, 'branch', 'feature/other')
+    prefix = 'refs/prefetch/demo/' if mode == 'prefetch' else 'refs/remotes/shared/'
+    if mode in ('gone', 'again', 'existing', 'packed', 'replace-old', 'old-back'):
+        for name in ('topic', 'stale'):
+            r.setup(*c, 'update-ref', prefix+name, 'HEAD')
+        if mode == 'packed':
+            r.setup(*c, 'pack-refs', '--all')
+    first = {'topic': left}
+    second = {'other': base}
+    if mode in ('advance', 'no-force', 'same'):
+        r.setup(*p, 'fetch', '-q', '../repo', 'feature/topic:feature/topic')
+        if mode != 'same':
+            r.setup(*p, 'checkout', '-q', 'feature/topic')
+            r.setup(*p, 'commit', '--allow-empty', '-qm', 'next')
+        second['topic'] = r.setup(*p, 'rev-parse', 'feature/topic').strip()
+    if mode in ('replace', 'replace-old', 'rewind'):
+        if mode != 'rewind':
+            r.setup(*p, 'commit', '--allow-empty', '-qm', 'right')
+        r.setup(*p, 'branch', 'feature/topic')
+        second['topic'] = r.setup(*p, 'rev-parse', 'feature/topic').strip()
+    if mode == 'nested':
+        for name in ('b', 'sub/deep'):
+            r.setup('branch', 'feature/'+name)
+            first[name] = left
+    peers = [('one', first), ('two', second)]
+    if mode in ('gone', 'again', 'old-back'):
+        peers[0] = ('one', second)
+    if mode in ('again', 'third', 'return', 'old-back'):
+        peers.append(('three', first if mode in ('return', 'old-back') else second))
+    for name, refs in peers:
+        r.setup(*c, 'remote', 'add', name, '../repo' if refs is first else '../peer')
+        force = '' if mode == 'no-force' else '+'
+        r.setup(*c, 'config', 'remote.'+name+'.fetch', force+'refs/heads/feature/*:'+prefix+'*')
+        r.setup(*c, 'config', 'remote.'+name+'.followRemoteHEAD', 'never')
+    if mode == 'exclude':
+        r.setup(*c, 'config', '--add', 'remote.two.fetch', '^refs/heads/feature/topic')
+    if mode in ('overlap', 'narrow'):
+        # A stale name covered by two inverse mappings is still one delete.
+        if mode == 'overlap':
+            r.setup(*c, 'config', '--add', 'remote.two.fetch', '+refs/heads/feature/t*:'+prefix+'t*')
+        else:
+            r.setup(*c, 'config', 'remote.two.fetch', '+refs/heads/feature/o*:'+prefix+'o*')
+    flags = ['--no-prune' if mode == 'no-prune' else '--prune']
+    if mode in ('dry-run', 'append', 'no-write-fetch-head'):
+        flags.append('--'+mode)
+    if mode != 'report':
+        flags.append('-q')
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    config = (dot/'config').read_bytes()
+    yield step(*c, '-c', 'protocol.version='+version, 'fetch', '--jobs=1', '--no-auto-maintenance',
+               *flags, '--multiple', *(name for name, _ in peers))
+    assert (dot/'config').read_bytes() == config
+    expected = dict(peers[-1][1])
+    if mode in ('exclude', 'narrow', 'no-prune'):
+        expected.update(first)
+    if mode == 'dry-run':
+        expected.clear()
+    actual = r.setup(*c, 'for-each-ref', '--format=%(refname) %(objectname)', prefix)
+    assert actual.splitlines() == [(prefix+name).encode()+b' '+oid for name, oid in sorted(expected.items())], actual
+    if mode in ('dry-run', 'no-write-fetch-head'):
+        assert receipt.read_bytes() == b'previous\n'
+    else:
+        lines = receipt.read_bytes().splitlines()
+        if mode == 'append':
+            assert lines.pop(0) == b'previous'
+        ids = [oid for _, refs in peers for _, oid in sorted(refs.items())]
+        assert [line.split(b'\t')[0] for line in lines] == ids, (mode, lines)
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def staged_tag_prune(r, mode, version='2'):
     clone_source(r)
     c = ('-C', '../client')
@@ -17645,6 +17729,30 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.interior-dry': lambda r: staged_interior(r, 'dry'),
          'fetch.interior-noop': lambda r: staged_interior(r, 'noop'),
          'fetch.interior-repair': lambda r: staged_interior(r, 'repair'),
+         'fetch.shared-new': lambda r: staged_tracking(r, 'new'),
+         'fetch.shared-gone': lambda r: staged_tracking(r, 'gone'),
+         'fetch.shared-again': lambda r: staged_tracking(r, 'again'),
+         'fetch.shared-existing': lambda r: staged_tracking(r, 'existing'),
+         'fetch.shared-packed': lambda r: staged_tracking(r, 'packed'),
+         'fetch.shared-same': lambda r: staged_tracking(r, 'same'),
+         'fetch.shared-advance': lambda r: staged_tracking(r, 'advance'),
+         'fetch.shared-no-force': lambda r: staged_tracking(r, 'no-force', '0'),
+         'fetch.shared-replace': lambda r: staged_tracking(r, 'replace'),
+         'fetch.shared-replace-old': lambda r: staged_tracking(r, 'replace-old'),
+         'fetch.shared-rewind': lambda r: staged_tracking(r, 'rewind'),
+         'fetch.shared-return': lambda r: staged_tracking(r, 'return'),
+         'fetch.shared-exclude': lambda r: staged_tracking(r, 'exclude'),
+         'fetch.shared-overlap': lambda r: staged_tracking(r, 'overlap'),
+         'fetch.shared-narrow': lambda r: staged_tracking(r, 'narrow'),
+         'fetch.shared-dry': lambda r: staged_tracking(r, 'dry-run'),
+         'fetch.shared-third': lambda r: staged_tracking(r, 'third'),
+         'fetch.shared-no-head': lambda r: staged_tracking(r, 'no-write-fetch-head'),
+         'fetch.shared-append': lambda r: staged_tracking(r, 'append'),
+         'fetch.shared-report': lambda r: staged_tracking(r, 'report'),
+         'fetch.shared-old-back': lambda r: staged_tracking(r, 'old-back'),
+         'fetch.shared-prefetch': lambda r: staged_tracking(r, 'prefetch'),
+         'fetch.shared-nested': lambda r: staged_tracking(r, 'nested', '1'),
+         'fetch.shared-no-prune': lambda r: staged_tracking(r, 'no-prune'),
          'fetch.serial-prune-new': lambda r: staged_tag_prune(r, 'new'),
          'fetch.serial-prune-gone': lambda r: staged_tag_prune(r, 'gone'),
          'fetch.serial-prune-again': lambda r: staged_tag_prune(r, 'again', '0'),

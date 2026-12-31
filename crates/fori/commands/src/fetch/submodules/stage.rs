@@ -72,11 +72,11 @@ pub(crate) struct Pending<H: HashKind> {
     children: Vec<Child<H>>,
 }
 
-// Tag names accumulate even when no download was needed. Keep at most
+// Ref edits accumulate even when no download was needed. Keep at most
 // two stores for local reads, never a chain of dependent alternates.
 #[derive(Default)]
 pub(super) struct Serial<H: HashKind> {
-    tags: transfer::map::PlannedTags<H>,
+    planned: transfer::map::PlannedRefs<H>,
     producer: Option<Producer<H>>,
 }
 
@@ -85,6 +85,12 @@ struct Producer<H: HashKind> {
     companion: Option<Arc<Claimed>>,
     cut: Vec<Id<H>>,
     offers: Option<(Vec<u8>, HashSet<Id<H>>)>,
+}
+
+impl<H: HashKind> Producer<H> {
+    fn view(&self, ctx: &Context<'_>, scratch: &Claimed) -> Result<ObjectStore<H>> {
+        staged_store(ctx, scratch, &[Some(&self.scratch), self.companion.as_deref()])
+    }
 }
 
 // Only direct local peers with ordinary negotiation on both sides can use
@@ -132,13 +138,13 @@ impl<H: HashKind> Serial<H> {
     pub(super) fn remember(&mut self, plan: &Pending<H>) {
         if !plan.opts.dry_run {
             for (name, _) in &plan.stale {
-                self.tags.record(name, None);
+                self.planned.record(name, None);
             }
             for row in &plan.rows {
                 if let Some(name) = &row.dest
                     && row.action != Action::Same
                 {
-                    self.tags.record(name, Some(row.new));
+                    self.planned.record(name, Some(row.new));
                 }
             }
         }
@@ -291,23 +297,20 @@ pub(super) fn prepare<H: HashKind>(
     let candidate = serial
         .and_then(|s| s.producer.as_ref())
         .filter(|prior| share && prior.cut == cut)
-        .map(|prior| {
-            let sources = [Some(&*prior.scratch), prior.companion.as_deref()];
-            staged_store(ctx, &scratch, &sources).map(|store| (prior, store))
-        })
+        .map(|prior| prior.view(ctx, &scratch).map(|store| (prior, store)))
         .transpose()?;
     // Select tags against both stores even if the transfer needs a new pack.
     let view = candidate.as_ref().map_or(&store, |(_, store)| store);
     let plan = opts.plan(&list, remote, &specs, &configured, view, &mut session)?;
-    let tags = serial.map(|s| &s.tags);
-    let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, tags, opts.force, opts.update_head)?;
-    let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured, tags)?;
+    let planned = serial.map(|s| &s.planned);
+    let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, planned, opts.force, opts.update_head)?;
+    let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured, planned)?;
     if let Some(policy) = &mut follow {
         policy.plan_prune(remote.name, &stale)?;
     }
     if stale.iter().any(|(name, id)| {
         let original = observed.get(name).copied();
-        tags.map_or(original, |tags| tags.expected(name, original)) != Some(*id)
+        planned.map_or(original, |p| p.expected(name, original)) != Some(*id)
     }) {
         return Err(Error::invalid("tracking reference changed during transfer"));
     }
@@ -419,7 +422,7 @@ pub(super) fn prepare<H: HashKind>(
     let backfill;
     if plan.follow_tags && !local {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
-        let extra = updates::prepare(ctx, &*refs, &backfill, &observed, tags, false, opts.update_head)?;
+        let extra = updates::prepare(ctx, &*refs, &backfill, &observed, planned, false, opts.update_head)?;
         if !extra.is_empty() {
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
             if let Some(session) = opts.tag_session(ctx, remote, &store, &ids)? {
@@ -504,7 +507,30 @@ pub(super) fn prepare<H: HashKind>(
             options.verify_staged_depth(&store, boundary, tips.clone())?;
         }
     }
-    let rows = updates::decide(ctx, &store, rows, empty, opts.skip_forced_check, shallow.as_ref())?;
+    // The old tracking tip may exist only in an earlier private pack.
+    // This view is for ancestry classification, never for negotiation.
+    let comparison = if !local
+        && let Some(serial) = serial
+        && let Some(prior) = &serial.producer
+        && rows.iter().any(|row| {
+            row.old.is_some()
+                && row.old != Some(row.new)
+                && row.dest.is_some_and(|name| {
+                    !name.as_bytes().starts_with(b"refs/tags/") && serial.planned.contains(name.as_bytes())
+                })
+        }) {
+        Some(prior.view(ctx, &scratch)?)
+    } else {
+        None
+    };
+    let rows = updates::decide(
+        ctx,
+        comparison.as_ref().unwrap_or(&store),
+        rows,
+        empty,
+        opts.skip_forced_check,
+        shallow.as_ref(),
+    )?;
     if rows.iter().any(|r| r.action == Action::Reject) {
         return Err(Error::invalid("recursive fetch update rejected"));
     }
@@ -741,8 +767,8 @@ impl<H: HashKind> Pending<H> {
         for row in &mut rows {
             if let Some(name) = row.dest
                 && row.action != Action::Same
-                // Later prunes rely on this creation, not a peer's identical tag.
-                && !(self.serial && name.as_bytes().starts_with(b"refs/tags/"))
+                // Later prunes rely on this creation, not a peer's identical ref.
+                && !(self.serial && transfer::map::PlannedRefs::<H>::manages(name.as_bytes()))
                 && refs.resolve(name)?.id == Some(row.new)
             {
                 row.action = Action::Same;

@@ -15,16 +15,22 @@ use std::{
 };
 
 // Keep tombstones out of the live scan when successive children prune
-// disjoint tag sets. Neither view is a substitute for publication CAS.
+// disjoint ref sets. Neither view is a substitute for publication CAS.
 #[derive(Default)]
-pub(crate) struct PlannedTags<H: HashKind> {
+pub(crate) struct PlannedRefs<H: HashKind> {
     live: std::collections::BTreeMap<Vec<u8>, Id<H>>,
     deleted: HashSet<Vec<u8>>,
 }
 
-impl<H: HashKind> PlannedTags<H> {
+impl<H: HashKind> PlannedRefs<H> {
+    pub(crate) fn manages(name: &[u8]) -> bool {
+        name.starts_with(b"refs/tags/")
+            || name.starts_with(b"refs/prefetch/")
+            || name.starts_with(b"refs/remotes/") && !name.ends_with(b"/HEAD")
+    }
+
     pub(crate) fn record(&mut self, name: &[u8], id: Option<Id<H>>) {
-        if !name.starts_with(b"refs/tags/") {
+        if !Self::manages(name) {
             return;
         }
         if let Some(id) = id {
@@ -34,6 +40,10 @@ impl<H: HashKind> PlannedTags<H> {
             self.live.remove(name);
             self.deleted.insert(name.to_vec());
         }
+    }
+
+    pub(crate) fn contains(&self, name: &[u8]) -> bool {
+        self.deleted.contains(name) || self.live.contains_key(name)
     }
 
     pub(crate) fn expected(&self, name: &[u8], original: Option<Id<H>>) -> Option<Id<H>> {
@@ -242,15 +252,15 @@ impl<H: HashKind> Listing<H> {
         specs: &[Spec<'_>],
         scope: Prune,
     ) -> Result<Vec<(Vec<u8>, Id<H>)>> {
-        self.stale_with_tags(refs, specs, scope, None)
+        self.stale_with_plans(refs, specs, scope, None)
     }
 
-    pub(crate) fn stale_with_tags(
+    pub(crate) fn stale_with_plans(
         &self,
         refs: &dyn fori_refs::RefStore<H>,
         specs: &[Spec<'_>],
         scope: Prune,
-        tags: Option<&PlannedTags<H>>,
+        planned: Option<&PlannedRefs<H>>,
     ) -> Result<Vec<(Vec<u8>, Id<H>)>> {
         let advertised: HashSet<_> = self.tips().map(|tip| tip.name).collect();
         let mut inverse = Vec::new();
@@ -281,7 +291,6 @@ impl<H: HashKind> Listing<H> {
         }
         let mut stale = Vec::new();
         let mut source = Vec::new();
-        let tags = tags.filter(|_| inverse.iter().any(|s| s.source.starts_with(b"refs/tags/")));
         let mut consider = |name: &[u8], id| -> Result<()> {
             let mut tracked = false;
             for spec in inverse.iter().filter(|spec| spec.matches(name)) {
@@ -298,15 +307,28 @@ impl<H: HashKind> Listing<H> {
         };
         crate::ranges::ref_pages(refs, b"refs/", |page| {
             for row in page.rows().filter(|row| row.symbolic.is_none()) {
-                if !tags.is_some_and(|tags| tags.deleted.contains(row.name) || tags.live.contains_key(row.name)) {
+                if !planned.is_some_and(|planned| planned.contains(row.name)) {
                     consider(row.name, row.id)?;
                 }
             }
             Ok(())
         })?;
-        if let Some(tags) = tags.filter(|tags| !tags.live.is_empty()) {
-            for (name, id) in &tags.live {
-                consider(name, *id)?;
+        if let Some(planned) = planned.filter(|p| !p.live.is_empty()) {
+            use std::ops::Bound::{Included, Unbounded};
+            // Avoid rescanning all preceding remotes for each disjoint namespace.
+            let mut prefixes: Vec<_> =
+                inverse.iter().map(|spec| spec.source.split(|&c| c == b'*').next().unwrap_or_default()).collect();
+            prefixes.sort_unstable();
+            let mut previous: Option<&[u8]> = None;
+            for prefix in prefixes {
+                if previous.is_some_and(|p| prefix.starts_with(p)) {
+                    continue;
+                }
+                previous = Some(prefix);
+                let range = planned.live.range::<[u8], _>((Included(prefix), Unbounded));
+                for (name, id) in range.take_while(|(name, _)| name.starts_with(prefix)) {
+                    consider(name, *id)?;
+                }
             }
             stale.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         }

@@ -107,7 +107,7 @@ pub(crate) fn prepare<'a, H: HashKind>(
     refs: &dyn RefStore<H>,
     plan: &'a Plan<'_, H>,
     observed: &HashMap<Vec<u8>, Id<H>>,
-    tags: Option<&super::map::PlannedTags<H>>,
+    planned: Option<&super::map::PlannedRefs<H>>,
     force: bool,
     update_head: bool,
 ) -> Result<Vec<Mapped<'a, H>>> {
@@ -165,11 +165,10 @@ pub(crate) fn prepare<'a, H: HashKind>(
     rows.retain_mut(|row| {
         let Some(name) = row.dest.map(RefName::as_bytes) else { return true };
         let mut current = old.get(name).copied();
-        if let Some(tags) = tags
-            && name.starts_with(b"refs/tags/")
+        if let Some(planned) = planned
             && !matches!(current, Some((_, true)))
         {
-            current = tags.expected(name, current.map(|(id, _)| id)).map(|id| (id, false));
+            current = planned.expected(name, current.map(|(id, _)| id)).map(|id| (id, false));
         }
         let Some((id, symbolic)) = current else { return true };
         if row.entry == Entry::AutoTag {
@@ -192,7 +191,8 @@ pub(crate) fn prepare<'a, H: HashKind>(
         if let Some(name) = row.dest.map(RefName::as_bytes)
             && !name.starts_with(b"refs/tags/")
         {
-            row.action.peer_changed = observed.get(name).copied() != row.old;
+            // Compare the physical observation, not the earlier child's future edit.
+            row.action.peer_changed = observed.get(name).copied() != old.get(name).map(|&(id, _)| id);
             row.check_tracking()?;
         }
     }
@@ -396,6 +396,31 @@ pub(crate) fn publish_tracking_with<H: HashKind>(
     })
 }
 
+// An ID comparison alone can accept a peer's new symref to the same
+// commit. Check the raw shape after prepare, while the edits are locked.
+fn check_direct<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>]) -> Result<()> {
+    let names: Vec<_> = edits.iter().filter(|e| matches!(e.expected, Expected::Id(_))).map(|e| e.name).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let refs = effects::refs::store::<H>(ctx)?;
+    let mut page = RefPage::default();
+    let next = refs.read_batch(Query::Candidates(&names), &mut page)?;
+    let current: HashMap<_, _> = complete_destinations(&page, next)?
+        .rows()
+        .filter(|row| row.symbolic.is_none())
+        .map(|row| (row.name, row.id))
+        .collect();
+    for edit in edits {
+        if let Expected::Id(id) = edit.expected
+            && current.get(edit.name.as_bytes()) != Some(&id)
+        {
+            return Err(Error::invalid("tracking reference changed during fetch"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn publish<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
@@ -436,7 +461,17 @@ pub(crate) fn publish<H: HashKind>(
     }
     // Git invokes reference-transaction even for an empty fetch or a dry run.
     match mode {
-        Publication::Atomic => publish_tracking_with(ctx, refs, deletions, &edits, prune_receipt).map(|()| Vec::new()),
+        Publication::Atomic => {
+            if deletions.is_empty() {
+                effects::refs::publish_with(ctx, refs, &edits, false, || check_direct(ctx, &edits))?;
+            } else {
+                publish_tracking_with(ctx, refs, deletions, &edits, || {
+                    check_direct(ctx, &edits)?;
+                    prune_receipt()
+                })?;
+            }
+            Ok(Vec::new())
+        }
         Publication::DryRun => effects::refs::publish(ctx, refs, &[], false).map(|()| Vec::new()),
         Publication::Each => effects::refs::publish_partial(ctx, refs, &edits),
     }
