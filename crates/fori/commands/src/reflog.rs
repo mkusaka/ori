@@ -170,11 +170,6 @@ fn edit_log<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, input: &[u8]
     Ok(None)
 }
 
-pub(crate) fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
-    let input = if matches!(input, b"" | b"@") { b"HEAD".as_slice() } else { input };
-    find(refs, input)?.ok_or_else(|| Error::invalid(format!("no reflog for '{}'", String::from_utf8_lossy(input))))
-}
-
 pub(crate) fn find<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Option<Vec<u8>>> {
     for &(prefix, suffix) in revision::REF_RULES {
         let full = [prefix, input, suffix].concat();

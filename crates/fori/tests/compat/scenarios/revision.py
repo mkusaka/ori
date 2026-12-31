@@ -334,6 +334,146 @@ def walk_marks(*names):
         yield step('rev-list', '-g', '--count', name)
 
 
+def push_mark_remote(r, name, source):
+    r.setup('config', f'remote.{name}.fetch', f'+refs/heads/*:refs/remotes/{name}/*')
+    for branch in ('main', 'topic'):
+        r.setup('update-ref', f'refs/remotes/{name}/{branch}', source)
+
+
+def push_mark_setup(r, fork=False):
+    checkout_marks(r)
+    r.setup('config', '--unset', 'push.default')
+    r.setup('config', '--remove-section', 'branch.main')
+    push_mark_remote(r, 'team', 'topic')
+    if fork:
+        push_mark_remote(r, 'fork', 'main')
+        r.setup('config', 'branch.main.remote', 'team')
+        r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+
+
+def push_queries(*settings):
+    options = [arg for setting in settings for arg in ('-c', setting)]
+    yield step(*options, 'rev-parse', '--verify', '@{push}')
+    yield step(*options, 'rev-parse', '--symbolic-full-name', 'HEAD@{p}')
+    yield step(*options, 'log', '-g', '--format=%gD:%s', 'main@{P}@{0}')
+    yield step(*options, 'rev-list', '--count', '@{p}')
+
+
+def push_mark_default(r):
+    push_mark_setup(r)
+    yield from push_queries('push.default=current')
+    yield from push_queries('remote.team.mirror=true')
+    yield from push_queries('push.default=matching')
+
+
+def push_mark_missing(r):
+    seed(r)
+    for name in ('@{push}', 'missing@{P}', '@@{push}', '@{p}^', '@{p}..main', '@{p}@{1}'):
+        yield step('rev-parse', '--verify', '-q', name)
+        yield step('log', '-g', name)
+
+
+def push_mark_policies(r):
+    push_mark_setup(r, fork=True)
+    for policy in ('simple', 'nothing', 'current'):
+        yield from push_queries('push.default=' + policy)
+        yield step('-c', 'push.default=' + policy, 'rev-parse', '--verify', '-q', '@{push}@{0}')
+
+
+def push_mark_triangular(r):
+    push_mark_setup(r, fork=True)
+    for policy in ('upstream', 'tracking', 'simple'):
+        yield from push_queries('push.default=' + policy, 'remote.pushDefault=fork')
+    yield from push_queries('remote.pushDefault=team', 'branch.main.pushRemote=fork')
+
+
+def push_mark_explicit(r):
+    push_mark_setup(r, fork=True)
+    for spec in (':', 'refs/heads/main', 'refs/heads/main:refs/heads/topic', 'refs/heads/main:refs/tags/t'):
+        yield from push_queries('remote.team.push=' + spec)
+
+
+def push_mark_invalid_config(r):
+    push_mark_setup(r, fork=True)
+    r.write('report', b'preserve\n')
+    for args in (('-c', 'push.default'), ('-c', 'push.default=Current', '-c', 'push.default=current')):
+        yield step(*args, 'rev-parse', '--verify', '-q', '@{p}')
+        yield step(*args, 'rev-list', '--count', 'HEAD')
+        yield step(*args, 'reflog', 'show', 'main')
+        yield step(*args, 'log', '-g', '@{push}')
+        yield step(*args, 'show', '--output=report', 'HEAD')
+        yield step(*args, 'log', '--output=report', '@{push}')
+
+
+def revision_branch_defaults(r):
+    seed(r)
+    for setting in ('branch.autoSetupMerge=bad', 'branch.autoSetupRebase=bad', 'color.pager=bad', 'pager.color=bad'):
+        yield step('-c', setting, 'rev-parse', 'HEAD')
+        yield step('-c', setting, 'log', '-1', '--format=%s')
+        yield step('-c', setting, 'rev-list', '-g', '--count', 'main')
+
+
+def push_mark_exclusions(r):
+    push_mark_setup(r, fork=True)
+    mapping = 'remote.team.push=refs/heads/*:refs/heads/*'
+    yield from push_queries(mapping, 'remote.team.push=^refs/heads/main')
+    yield from push_queries(mapping, 'remote.team.push=^refs/heads/topic')
+    yield from push_queries('push.default=current', 'remote.team.fetch=^refs/heads/main')
+
+
+def reflog_ancestry(r):
+    checkout_marks(r)
+    yield from walk_marks('main^', '@{p}~1', '@{-1}^0', '@{u}^{commit}', 'topic^{tree}', 'main~4')
+    yield step('log', '-g', '--format=%gd', 'main^', 'topic')
+    yield step('log', '-g', '--not', '@{p}^')
+
+
+def reflog_entry_suffixes(r):
+    checkout_marks(r)
+    yield from walk_marks('main@{0}^', '@{u}@{0}~1', 'topic@{1}^0', 'main@{1}^', '@{p}@{1}^{commit}')
+    yield step('log', '-g', '--not', '@{p}@{0}^')
+
+
+def reflog_ranges(r):
+    checkout_marks(r)
+    yield from walk_marks('topic..main', '@{push}..main', '@{-1}...main', 'main^..topic', 'main..missing')
+    for name in ('..main', 'main..', '@{u}..HEAD', 'main...topic'):
+        yield step('log', '-g', '--not', name)
+
+
+def reflog_parent_sets(r):
+    from scenarios.patches import resolve_merge
+    resolve_merge(r)
+    yield from walk_marks('HEAD^@', 'HEAD@{0}^@', 'HEAD^!', 'HEAD^-2', 'HEAD^-3', 'HEAD^^^@')
+    yield step('log', '-g', '--format=%gD', 'HEAD^^^!')
+
+
+def reflog_tag_parents(r):
+    checkout_marks(r)
+    r.setup('update-ref', '--create-reflog', 'refs/tags/v', 'HEAD')
+    r.setup('tag', '-fa', 'v', '-m', 'annotated', 'topic')
+    yield from walk_marks('v', 'v^@', 'v@{0}^@', 'v^!', 'v^-')
+    for name in ('v^@', 'v^!', 'v^-'):
+        yield step('log', '-g', '--format=%gd|%s', '--not', name)
+
+
+def revision_bad_suffix(r):
+    checkout_marks(r)
+    for name in ('HEAD^x', 'HEAD~x', '@{push}^0x', 'HEAD^!^!'):
+        yield step('rev-parse', '--verify', '-q', name)
+        yield step('rev-parse', '--verify', name)
+        yield step('log', '-g', name)
+    yield from walk_marks('HEAD^{tree}^@', 'HEAD^{tree}^-')
+
+
+def reflog_nonref_tips(r):
+    checkout_marks(r)
+    oid = r.setup('rev-parse', 'HEAD').strip().decode()
+    yield from walk_marks(oid, oid[:10], 'missing', 'HEAD:')
+    yield step('log', '-g', '--not', oid)
+    yield step('log', '-g', 'missing', '--')
+
+
 def prior_entries(r):
     checkout_marks(r)
     yield from walk_marks('@{-1}@{0}', '@{-2}@{1}', '@{-1}@{now}', '@{-1}@{100000001}')
@@ -4273,6 +4413,21 @@ cases = {
     'revision.mark-prior-detached': prior_detached,
     'revision.mark-prior-dropped': prior_dropped,
     'revision.mark-quiet': quiet_marks,
+    'revision.push-mark-default': push_mark_default,
+    'revision.push-mark-missing': push_mark_missing,
+    'revision.push-mark-policies': push_mark_policies,
+    'revision.push-mark-triangular': push_mark_triangular,
+    'revision.push-mark-explicit': push_mark_explicit,
+    'revision.push-mark-exclusions': push_mark_exclusions,
+    'revision.push-mark-invalid-config': push_mark_invalid_config,
+    'revision.branch-defaults': revision_branch_defaults,
+    'revision.reflog-ancestry': reflog_ancestry,
+    'revision.reflog-entry-suffixes': reflog_entry_suffixes,
+    'revision.reflog-ranges': reflog_ranges,
+    'revision.reflog-parent-sets': reflog_parent_sets,
+    'revision.reflog-nonref-tips': reflog_nonref_tips,
+    'revision.reflog-tag-parents': reflog_tag_parents,
+    'revision.bad-suffix': revision_bad_suffix,
     'revision.selector-empty': selector_empty,
     'revision.selector-symbolic': selector_symbolic,
     'revision.selector-dropped': selector_dropped,

@@ -627,6 +627,7 @@ pub(super) fn usage_error() -> Result<ExitStatus> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    crate::refs::default_config(ctx)?;
     let single = match args {
         [arg] => Some(arg.as_bytes()),
         _ => None,

@@ -241,6 +241,7 @@ pub(super) enum Mode {
 }
 
 pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> Result<ExitStatus> {
+    crate::refs::default_config(ctx)?;
     let show = matches!(mode, Mode::Show);
     let mut walk = Vec::new();
     let mut stdin = None;

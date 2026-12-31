@@ -256,7 +256,7 @@ fn mark_branch<'a, H: HashKind>(store: &dyn RefStore<H>, name: &'a [u8]) -> Resu
     Ok(std::borrow::Cow::Owned(branch.to_vec()))
 }
 
-fn mark_target<'a, 'b, H: HashKind>(
+pub(crate) fn mark_target<'a, 'b, H: HashKind>(
     mappings: &'b mut for_each_ref::Selectors<'a>,
     tracking: &'b [for_each_ref::tracking::Tracking<'a>],
     store: &dyn RefStore<H>,

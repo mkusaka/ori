@@ -104,6 +104,7 @@ pub(super) fn relative(cwd: &Path, target: &Path) -> Vec<u8> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    crate::refs::default_config(ctx)?;
     match ctx.repo.layout.format {
         Format::Sha1 => parse::<Sha1>(ctx, args),
         Format::Sha256 => parse::<Sha256>(ctx, args),
@@ -768,7 +769,11 @@ fn mark_failure(error: &Error) -> bool {
         if msg == "HEAD does not point to a branch"
             || msg.starts_with("no such branch: '")
             || msg.starts_with("no upstream configured for branch '")
-            || msg.starts_with("upstream branch '"))
+            || msg.starts_with("upstream branch '")
+            || msg.starts_with("push refspecs for '")
+            || msg.starts_with("push destination '")
+            || msg.starts_with("push has no destination (")
+            || msg.starts_with("cannot resolve 'simple' push"))
 }
 
 // object-name.c:reinterpret and repo_dwim_log resolve their inner branch

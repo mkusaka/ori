@@ -1,7 +1,12 @@
 //! Render the whole record in one pretty-format pass. Reflog values are data, not format strings.
 use super::MergeDiff;
 use crate::{
-    Context, ExitStatus, for_each_ref::object::date_value, pretty, ranges::groups, revision, revision::reflog::Selector,
+    Context, ExitStatus,
+    for_each_ref::object::date_value,
+    pretty,
+    ranges::{self, groups},
+    revision,
+    revision::reflog::Selector,
 };
 use fori_core::{Error, HashKind, ObjectKind, Result};
 use fori_refs::{RefName, RefStore};
@@ -41,12 +46,41 @@ pub(crate) fn show_stash<H: HashKind>(
     display(ctx, refs, args, Walk::Stash { tag_tip })
 }
 
+fn invalid_revision(input: &[u8], explicit: bool) -> Error {
+    if explicit {
+        Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input)))
+    } else {
+        revision::unknown_argument(input)
+    }
+}
+
+enum Set<'a> {
+    Range { symmetric: bool },
+    Parents { name: &'a [u8], index: Option<usize> },
+}
+
+fn revision_set(input: &[u8]) -> Result<Option<Set<'_>>> {
+    if ranges::object_path(input) || revision::message_search(input) {
+        return Ok(None);
+    }
+    if let Some((_, _, symmetric)) = ranges::dots(input) {
+        return Ok(Some(Set::Range { symmetric }));
+    }
+    if let Some(name) = input.strip_suffix(b"^@").or_else(|| input.strip_suffix(b"^!")) {
+        return Ok(Some(Set::Parents { name, index: None }));
+    }
+    Ok(ranges::parent_range(input)?.map(|(name, index)| Set::Parents { name, index: Some(index) }))
+}
+
 fn display<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
     args: &[OsString],
     walk: Walk,
 ) -> Result<ExitStatus> {
+    if matches!(walk, Walk::Log | Walk::Reflog) {
+        crate::refs::default_config(ctx)?;
+    }
     let rev_list = walk == Walk::RevList;
     let stash_list = matches!(walk, Walk::Stash { .. });
     let (args, paths) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
@@ -407,7 +441,75 @@ fn display<H: HashKind>(
         Ok(None)
     }
     let mut logs = Vec::new();
-    for (target, negative) in targets {
+    let mut history = None;
+    targets.reverse();
+    while let Some((mut target, mut negative)) = targets.pop() {
+        let mut copies = 1;
+        let mut parent_set = None;
+        if !stash_list
+            && let Target::Named(input) = target
+            && let Some(set) = revision_set(input).map_err(|_| invalid_revision(input, !path_args.is_empty()))?
+        {
+            let invalid = || invalid_revision(input, !path_args.is_empty());
+            let lookup_error = |err| if revision::is_missing(&err) { invalid() } else { err };
+            let walk = match &mut history {
+                Some(walk) => walk,
+                None => history.insert(ranges::display_history(ctx, &store)?),
+            };
+            match set {
+                Set::Range { symmetric } => {
+                    // Validate both endpoints before rejecting an uninteresting commit.
+                    let mut range = ranges::Range::display();
+                    let Some([a, b]) = range.add_with_endpoints(ctx, &store, walk, input).map_err(lookup_error)? else {
+                        return Err(invalid());
+                    };
+                    if symmetric
+                        && !negative
+                        && let Some(base) = range.negative.first()
+                    {
+                        return Err(Error::invalid(format!("cannot walk reflogs for {base}")));
+                    }
+                    // revision.c:handle_commit limits the pending walk after peeling
+                    // an excluded tag. Ignoring that tag would emit excluded rows.
+                    let excluded = if negative { &b.1 } else { &a.1 };
+                    if !symmetric && excluded.named != excluded.target {
+                        return Err(Error::unsupported("reflog range excluding an annotated tag"));
+                    }
+                    // UNINTERESTING belongs to the object, even under two names.
+                    let same = !symmetric && a.1.named == b.1.named;
+                    for (name, _, excluded) in [b, a] {
+                        targets.push((
+                            Target::Named(if name.is_empty() { b"HEAD" } else { name }),
+                            same || (negative ^ excluded),
+                        ));
+                    }
+                    continue;
+                }
+                // revision.c:add_parents_only adds a cursor per parent under the
+                // original name. A root has none, but ^! also includes the tip.
+                Set::Parents { name, index } => {
+                    let named = revision::display_commit(ctx, name, &store).map_err(lookup_error)?.id;
+                    let id = ranges::peel(&store, named, &mut Vec::new())?.ok_or_else(invalid)?;
+                    let pos = walk.position(id)?;
+                    let count = walk.get(pos)?.parents.len();
+                    if index.is_some_and(|i| i >= count) {
+                        return Err(invalid());
+                    }
+                    if input.ends_with(b"^@") {
+                        if count == 0 {
+                            continue;
+                        }
+                        copies = count;
+                    } else if count > 0 {
+                        // Inverted ^! excludes the tip, but tags don't start cursors.
+                        negative = !negative || named == id;
+                        copies = if index.is_some() { 1 } else { count };
+                    }
+                    parent_set = (count > 0).then_some(id);
+                    target = Target::Named(name);
+                }
+            }
+        }
         let check = |name: &[u8], id| {
             let commit = is_commit(id, Some(name))?;
             if negative && commit {
@@ -425,7 +527,7 @@ fn display<H: HashKind>(
                     if short != full
                         && let Some((name, log)) = direct(short, &mut read)?
                     {
-                        logs.push((name, log, short.to_vec(), None, None));
+                        logs.push((name, log, short.to_vec(), None, None, 1));
                         return Ok(());
                     }
                     let reference = RefName::new(full)?;
@@ -436,7 +538,7 @@ fn display<H: HashKind>(
                         log = read(RefName::new(&refs.resolve(reference)?.name)?)?;
                     }
                     if let Some(log) = log {
-                        logs.push((full.to_vec(), log, full.to_vec(), None, None));
+                        logs.push((full.to_vec(), log, full.to_vec(), None, None, 1));
                     }
                     Ok(())
                 })?;
@@ -445,17 +547,26 @@ fn display<H: HashKind>(
                 if matches!(walk, Walk::Stash { tag_tip: true }) && input == b"refs/stash" {
                     continue;
                 }
-                let (spelling, start, cutoff) = crate::reflog::selector(input, |date| {
+                let invalid = || invalid_revision(input, !path_args.is_empty());
+                let lookup_error = |err| if revision::is_missing(&err) { invalid() } else { err };
+                let mut base = input;
+                let mut selected = None;
+                if !stash_list && let Some(end) = input.iter().position(|b| matches!(b, b'^' | b'~')) {
+                    // Resolve ancestry first. A suffix alone names no log, but
+                    // reflog-walk.c still uses an explicit selector before it.
+                    let id = revision::show_object(ctx, input, &store).map_err(lookup_error)?.id;
+                    if !is_commit(id, Some(input))? {
+                        continue;
+                    }
+                    base = &input[..end];
+                    if !negative && (revision::branch_mark(base) || !base.ends_with(b"}")) {
+                        continue;
+                    }
+                    selected = Some(id);
+                }
+                let (spelling, start, cutoff) = crate::reflog::selector(base, |date| {
                     crate::rev_list::time(date).or_else(|_| crate::reflog::absolute_date(date))
                 })?;
-                let invalid = || {
-                    if path_args.is_empty() {
-                        revision::unknown_argument(input)
-                    } else {
-                        Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input)))
-                    }
-                };
-                let lookup_error = |err| if revision::is_missing(&err) { invalid() } else { err };
                 let expanded;
                 let requested = if revision::branch_mark(spelling) {
                     let branch = revision::reflog::spelling(spelling);
@@ -472,7 +583,7 @@ fn display<H: HashKind>(
                         if start.is_some() || cutoff.is_some() {
                             return Err(invalid());
                         }
-                        check(&prior, id)?;
+                        check(&[prior.as_slice(), &input[base.len()..]].concat(), selected.unwrap_or(id))?;
                         continue;
                     }
                     expanded = crate::refs::checked_branch(spelling, [b"refs/heads/".as_slice(), &prior].concat())?;
@@ -490,6 +601,12 @@ fn display<H: HashKind>(
                     requested
                 };
                 let selector = start.map(Selector::decimal).or_else(|| cutoff.map(Selector::Time));
+                if let Some(id) = selected
+                    && selector.is_none()
+                {
+                    check(&[requested, &input[base.len()..]].concat(), id)?;
+                    continue;
+                }
                 let (full, target, tip) = if !stash_list
                     && let Some(found) =
                         revision::reflog::lookup(ctx, refs, requested, spelling, selector.is_some(), true)?
@@ -503,7 +620,12 @@ fn display<H: HashKind>(
                     } else if selector.is_some() || requested != spelling {
                         return Err(invalid());
                     } else {
-                        crate::reflog::resolve(refs, label)?
+                        let Some(full) = crate::reflog::find(refs, label)? else {
+                            let id = revision::show_object(ctx, input, &store).map_err(lookup_error)?.id;
+                            check(input, id)?;
+                            continue;
+                        };
+                        full
                     };
                     let target = refs.resolve(RefName::new(&full)?)?;
                     (full, target.name, target.id)
@@ -536,7 +658,9 @@ fn display<H: HashKind>(
                         return Err(Error::invalid(format!("log for '{name}' only has {count} entries")));
                     }
                 } else if let Some(mut id) = tip {
-                    if let Some(selector) = selector {
+                    if let Some(resolved) = parent_set.or(selected) {
+                        id = resolved;
+                    } else if let Some(selector) = selector {
                         let selected = if follow && !own { &target } else { &full };
                         if let Some(log) = &log {
                             id = selector.select_log(log, id, spelling, selected, true)?;
@@ -558,7 +682,7 @@ fn display<H: HashKind>(
                     }
                 }
                 if dwim && let Some((name, log)) = direct(label, &mut read)? {
-                    logs.push((name, log, label.to_vec(), start, cutoff));
+                    logs.push((name, log, label.to_vec(), start, cutoff, copies));
                     continue;
                 }
                 if follow && own {
@@ -568,11 +692,12 @@ fn display<H: HashKind>(
                 let label = if dwim { full.as_slice() } else { label };
                 if let Some(log) = log {
                     let label = label.to_vec();
-                    logs.push((full, log, label, start, cutoff));
+                    logs.push((full, log, label, start, cutoff, copies));
                 }
             }
         }
     }
+    drop(history);
     drop(cache);
     if logs.is_empty() && !count {
         return Ok(ExitStatus::Success);
@@ -593,10 +718,11 @@ fn display<H: HashKind>(
     // by date. Clocks can run backwards. Ties retain ref iteration order.
     let mut cursors: Vec<_> = logs
         .iter()
-        .map(|(_, log, _, start, cutoff)| {
+        .enumerate()
+        .flat_map(|(slot, (_, log, _, start, cutoff, copies))| {
             let skip = cutoff
                 .map_or(start.unwrap_or(0), |time| log.entries().rev().take_while(|e| e.timestamp > time).count());
-            log.entries().rev().enumerate().skip(skip).peekable()
+            (0..*copies).map(move |_| (slot, log.entries().rev().enumerate().skip(skip).peekable()))
         })
         .collect();
     let mut pending = std::collections::BinaryHeap::new();
@@ -604,7 +730,7 @@ fn display<H: HashKind>(
     while limits.max_count != Some(shown) {
         // Compare reflog timestamps only after skipping tags, even if clocks ran backwards.
         for pos in refill {
-            let cursor = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
+            let (_, cursor) = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
             while let Some((_, record)) = cursor.peek() {
                 if !record.new.is_null() && is_commit(record.new, None)? {
                     pending.push((record.timestamp, std::cmp::Reverse(pos)));
@@ -615,9 +741,9 @@ fn display<H: HashKind>(
         }
         let Some((_, std::cmp::Reverse(pos))) = pending.pop() else { break };
         refill = pos..pos + 1;
-        let cursor = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
+        let (slot, cursor) = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
         let (index, record) = cursor.next().ok_or_else(|| Error::invalid("empty reflog cursor"))?;
-        let (full, _, label, start, cutoff) = logs.get(pos).ok_or_else(|| Error::invalid("missing reflog"))?;
+        let (full, _, label, start, cutoff, _) = logs.get(*slot).ok_or_else(|| Error::invalid("missing reflog"))?;
         let label = label.as_slice();
         if limits.since.is_some_and(|min| record.timestamp < min)
             || limits.since_as_filter.is_some_and(|min| record.timestamp < min)
@@ -750,7 +876,7 @@ fn display<H: HashKind>(
             who: pretty::Person::parse(record.committer, b""),
             selector: &mut |short, line| {
                 let name = if short {
-                    let slot = short_names.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog"))?;
+                    let slot = short_names.get_mut(*slot).ok_or_else(|| Error::invalid("missing reflog"))?;
                     match *slot {
                         Some(name) => name,
                         None => *slot.insert(if full == b"refs/stash" {

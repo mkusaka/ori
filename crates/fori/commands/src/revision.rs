@@ -247,7 +247,12 @@ fn base<H: HashKind>(
                 // The selector takes a branch name, not a fully qualified ref.
                 branch
             };
-            let target = if push {
+            let target = if push && listing {
+                // Listing follows branch_get_push, not the destination of a prospective write.
+                let mut mappings = crate::for_each_ref::Selectors::read(&ctx.repo)?;
+                let records = crate::for_each_ref::tracking::read_for(&ctx.repo.config, &*store, branch, true)?;
+                crate::branch::mark_target(&mut mappings, &records, &*store, branch, true)?.to_vec()
+            } else if push {
                 push::target(&ctx.repo.config, branch)?
             } else {
                 let tracking = crate::for_each_ref::tracking::read(&ctx.repo.config)?;
@@ -852,6 +857,10 @@ fn resolve_using<H: HashKind>(
                     rev.id = parent(objects, &replacements, rev.id, 1, &mut buf, &mut on_commit)?;
                     remaining -= 1;
                 }
+            }
+            // After a parent or peel, only another ^ or ~ can continue the revision.
+            _ if matches!(source, Source::Parse(_, _, Logs::Listing) | Source::Display(_, Logs::Listing)) => {
+                return Err(missing());
             }
             _ => return Err(Error::unsupported("revision suffix")),
         }
