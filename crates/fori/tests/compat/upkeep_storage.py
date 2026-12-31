@@ -4586,6 +4586,112 @@ def check_sidecar_scope(repo, tool, case):
     git('fsck', '--full', '--strict')
 
 
+def check_chain_inspection(repo, tool, case):
+    mode = case.removeprefix('chain-inspect-')
+    seed(repo)
+    git = repo.setup
+    packs = repo.root / '.git/objects/pack'
+    directory = packs / 'multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    for i in range(2):
+        if i:
+            git('commit', '--allow-empty', '-qm', 'second layer')
+        git('repack', '-dn')
+        git('multi-pack-index', 'write', '--incremental', '--bitmap')
+    git('multi-pack-index', 'verify')
+    git('fsck', '--full', '--strict')
+    raw = chain.read_bytes()
+    first, last = raw.splitlines(keepends=True)
+    width = len(first) - 1
+    missing = b'1' * width + b'\n'
+    invalid = b'z' * width + b'\n'
+    assert missing not in raw
+    # A single active bitmap distinguishes prefix verification from treating
+    # any incomplete chain as empty, or silently skipping over a missing layer.
+    active = {
+        'empty': (b'', None),
+        'short': (b'bad\n', None),
+        'no-lf': (first[:-1], None),
+        'cut': (raw[:-1], first),
+        'fragment': (first + last[:8], first),
+        'tail': (raw + b'z', last),
+        'blank': (b'\n' + raw, None),
+        'invalid': (invalid + last, None),
+        'invalid-tip': (first + invalid, first),
+        'missing': (missing + last, None),
+        'missing-tip': (first + missing, first),
+        'gap': (first + missing + last, first),
+        'upper': (raw.upper(), last),
+        'suffix': (first[:-1] + b' ignored\n' + last, last),
+        'crlf': (raw.replace(b'\n', b'\r\n'), last),
+    }
+    saved = repo.root / 'saved.midx'
+    if mode in active:
+        content, tip = active[mode]
+        chain.write_bytes(content)
+    elif mode == 'directory':
+        chain.rename(saved)
+        chain.mkdir()
+        tip = None
+    else:
+        damage, position = mode.split('-')
+        layer = first if position == 'base' else last
+        tip = None if position == 'base' else first
+        path = directory / ('multi-pack-index-' + layer.strip().decode() + '.midx')
+        path.rename(saved)
+        if damage == 'small':
+            path.write_bytes(b'MIDX')
+        elif damage == 'hash':
+            damaged = bytearray(saved.read_bytes())
+            damaged[5] = 255
+            path.write_bytes(damaged)
+        else:
+            assert damage == 'lost'
+    expected_warning = None
+    if mode in ('invalid', 'invalid-tip', 'blank'):
+        expected_warning = b'invalid multi-pack-index chain'
+    elif mode in ('gap', 'missing', 'missing-tip') or mode.startswith(('lost-', 'small-', 'hash-')):
+        expected_warning = b'unable to find all multi-pack index files'
+    elif mode == 'short':
+        expected_warning = b'chain file too small'
+    for row in (None, first, last):
+        if row:
+            bitmap = directory / ('multi-pack-index-' + row.strip().decode() + '.bitmap')
+            original = bitmap.read_bytes()
+            bitmap.chmod(0o600)
+            bitmap.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        before = verification_image(repo)
+        for args in (['multi-pack-index', 'verify'], ['fsck', '--full']):
+            expected = repo.call(repo.git, args)
+            status = int(args[0] == 'fsck' and row is not None and row == tip)
+            assert expected[:2] == (status, b''), (case, args, row, expected)
+            actual = repo.call(tool, args)
+            assert actual[:2] == expected[:2], (case, args, row, expected, actual)
+            if status:
+                assert bitmap.name.encode() in actual[2] and b'invalid checksum' in actual[2], actual
+            if expected_warning and args[0] == 'multi-pack-index':
+                assert expected_warning in expected[2] and expected_warning in actual[2], (case, expected, actual)
+            assert verification_image(repo) == before
+        if row:
+            bitmap.write_bytes(original)
+    if tool != repo.git and mode != 'upper':
+        # A readable prefix is not permission to retire the chain or append to it.
+        before = verification_image(repo)
+        for flags in ([], ['--incremental']):
+            code, out, err = repo.call(tool, ['multi-pack-index', 'write', *flags])
+            assert code == 128 and not out and err, (case, flags, code, out, err)
+            assert verification_image(repo) == before
+    if mode in active:
+        chain.write_bytes(raw)
+    elif mode == 'directory':
+        chain.rmdir()
+        saved.rename(chain)
+    else:
+        saved.replace(path)
+    candidate(repo, tool, 'multi-pack-index', 'verify')
+    git('fsck', '--full', '--strict')
+
+
 def check_midx_frame(repo, tool, case):
     mode = case.removeprefix('midx-frame-')
     seed(repo)
@@ -10380,6 +10486,9 @@ def main():
                   *(f'fsck-frame-trailer-{source}' for source in ('older', 'disabled', 'loose')),
                   *(f'sidecar-scope-{layout}-{damage}' for layout in ('pack', 'reverse', 'flat', 'layer', 'base', 'tip')
                     for damage in ('body', 'checksum', 'short', 'directory', 'link', 'missing')),
+                  *(f'chain-inspect-{mode}' for mode in ('empty', 'short', 'no-lf', 'cut', 'fragment', 'tail', 'blank',
+                    'invalid', 'invalid-tip', 'missing', 'missing-tip', 'gap', 'upper', 'suffix', 'crlf', 'directory',
+                    'lost-base', 'lost-tip', 'small-base', 'small-tip', 'hash-base', 'hash-tip')),
                   *(f'midx-frame-{mode}' for mode in ('signature', 'version', 'count', 'short', 'cut', 'append',
                     'trailer', 'bitmap', 'base', 'tip', 'duplicate', 'unused', 'unindexed', 'body')),
                   *(f'verify-queued-{mode}' for mode in ('absent', 'shared', 'wrong', 'line', 'only', 'module',
@@ -10871,6 +10980,8 @@ def main():
                 check_fsck_frame(repo, args.fori.resolve(), case)
             elif case.startswith('sidecar-scope-'):
                 check_sidecar_scope(repo, args.fori.resolve(), case)
+            elif case.startswith('chain-inspect-'):
+                check_chain_inspection(repo, args.fori.resolve(), case)
             elif case.startswith('midx-frame-'):
                 check_midx_frame(repo, args.fori.resolve(), case)
             elif case.startswith('verify-queued-'):

@@ -30,6 +30,13 @@ pub(super) struct MultiIndex {
     pub(super) incremental: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Load {
+    Lookup,
+    Required,
+    Inspect,
+}
+
 struct Layer {
     data: Table,
     packs: Vec<Option<usize>>,
@@ -117,10 +124,10 @@ impl ReadPolicy {
         slots: &mut PackSlots,
     ) -> Result<Option<MultiIndex>> {
         match self {
-            Self::Strict => MultiIndex::read(dir, indexes, slots, None, false),
+            Self::Strict => MultiIndex::read(dir, indexes, slots, None, Load::Lookup),
             Self::Disabled => Ok(None),
             Self::Display(report) => {
-                MultiIndex::read(dir, indexes, slots, Some(*report), false).map_err(|err| match err.reason() {
+                MultiIndex::read(dir, indexes, slots, Some(*report), Load::Lookup).map_err(|err| match err.reason() {
                     fori_core::Reason::Corrupt(message) => Error::invalid(message.to_string()),
                     _ => err,
                 })
@@ -194,13 +201,17 @@ fn pack_slots_distinguish_stores_without_opening_indexes() {
     assert_eq!(map.visits, 3);
 }
 
+fn report_layer_error(message: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "error: {message}");
+}
+
 impl MultiIndex {
     #[cfg(test)]
     pub(super) fn bytes_read(&self) -> usize {
         self.layers.iter().map(|layer| layer.data.bytes_read()).sum()
     }
     pub(super) fn load<H: HashKind>(dir: &Path, indexes: &[Slot<H>]) -> Result<Option<Self>> {
-        Self::read(dir, indexes, &mut PackSlots::default(), None, true)
+        Self::read(dir, indexes, &mut PackSlots::default(), None, Load::Required)
     }
 
     fn read<H: HashKind>(
@@ -208,7 +219,7 @@ impl MultiIndex {
         indexes: &[Slot<H>],
         slots: &mut PackSlots,
         report: Option<fn(&str)>,
-        verify: bool,
+        mode: Load,
     ) -> Result<Option<Self>> {
         // Both probes usually miss. Keep the same path buffer through a
         // chain retry, but always reopen the file to observe a new layer set.
@@ -222,11 +233,12 @@ impl MultiIndex {
                 .map(|layer| Self { layers: vec![layer], incremental: false }));
         }
         // A writer can retire a layer between reading the chain and opening it.
-        // Only an explicit verification needs the index itself to be usable.
+        // Only ordinary lookups retry and fall back to individual packs.
         path.set_extension("d");
         path.push(CHAIN);
-        match Self::chain(dir, &path, indexes, slots, report) {
-            Err(_) if !verify => Self::chain(dir, &path, indexes, slots, report).or_else(|err| {
+        let mut load = || Self::chain(dir, &path, indexes, slots, report, mode);
+        match load() {
+            Err(_) if mode == Load::Lookup => load().or_else(|err| {
                 let _ = writeln!(std::io::stderr().lock(), "warning: ignoring multi-pack-index chain: {err}");
                 Ok(None)
             }),
@@ -240,23 +252,72 @@ impl MultiIndex {
         indexes: &[Slot<H>],
         slots: &mut PackSlots,
         report: Option<fn(&str)>,
+        mode: Load,
     ) -> Result<Option<Self>> {
-        let Some(table) = Table::open(chain)? else { return Ok(None) };
+        let inspect = mode == Load::Inspect;
+        let table = match Table::open(chain) {
+            Ok(Some(table)) => table,
+            Ok(None) => return Ok(None),
+            Err(err)
+                if inspect
+                    && matches!(err.reason(), fori_core::Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::IsADirectory) =>
+            {
+                // A directory supplies no lines to Git's chain reader.
+                return Ok(Some(Self { layers: Vec::new(), incremental: true }));
+            }
+            Err(err) => return Err(err),
+        };
         let directory = chain.parent().ok_or_else(invalid)?;
-        let raw = table.all()?.strip_suffix(b"\n").ok_or_else(invalid)?;
+        let raw = table.all()?;
+        let width = H::LEN * 2;
+        // Git bounds the number of lines by the observed file size and stops
+        // at the first unavailable layer. Never use this prefix to plan a write.
+        let (raw, count) = if inspect {
+            if !raw.is_empty() && raw.len() < width {
+                let _ = writeln!(std::io::stderr().lock(), "warning: multi-pack-index chain file too small");
+            }
+            (raw, raw.len() / (width + 1))
+        } else {
+            (raw.strip_suffix(b"\n").ok_or_else(invalid)?, usize::MAX)
+        };
         let mut seen = std::collections::HashSet::new();
         let mut layers = Vec::new();
         let slots = slots.extend(indexes);
-        for line in raw.split(|&b| b == b'\n') {
-            let sum = Id::<H>::from_hex(line).ok_or_else(invalid)?;
+        for line in raw.split(|&b| b == b'\n').take(count) {
+            let name = if inspect { line.get(..width).unwrap_or(line) } else { line };
+            let Some(sum) = Id::<H>::from_hex(name) else {
+                if !inspect {
+                    return Err(invalid());
+                }
+                let _ =
+                    writeln!(std::io::stderr().lock(), "warning: invalid multi-pack-index chain: line is not a hash");
+                break;
+            };
             if !seen.insert(sum) {
                 return Err(invalid());
             }
             let path = directory.join(format!("multi-pack-index-{sum}.midx"));
-            let data = Table::open(&path)?.ok_or_else(invalid)?;
-            let end = data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
-            data.with(end..data.len(), |trailer| if trailer == sum.as_bytes() { Ok(()) } else { Err(invalid()) })?;
-            layers.push(Layer::read::<H>(dir, &path, data, slots, report)?.ok_or_else(invalid)?);
+            let layer = if let Some(data) = Table::open(&path)? {
+                if !inspect || data.len() >= 12 + H::LEN {
+                    let end = data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
+                    data.with(
+                        end..data.len(),
+                        |trailer| if trailer == sum.as_bytes() { Ok(()) } else { Err(invalid()) },
+                    )?;
+                }
+                let report = if inspect { Some(report_layer_error as fn(&str)) } else { report };
+                Layer::read::<H>(dir, &path, data, slots, report)?
+            } else {
+                None
+            };
+            match layer {
+                Some(layer) => layers.push(layer),
+                None if inspect => {
+                    let _ = writeln!(std::io::stderr().lock(), "warning: unable to find all multi-pack index files");
+                    break;
+                }
+                None => return Err(invalid()),
+            }
         }
         Ok(Some(Self { layers, incremental: true }))
     }

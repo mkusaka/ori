@@ -45,6 +45,31 @@ fn incremental_lookup_reopens_the_chain_and_checks_each_layer() -> Test {
         let paths: Vec<_> = names.lines().map(|sum| dir.join(format!("multi-pack-index-{sum}.bitmap"))).collect();
         assert_eq!(paths.len(), 2);
         let expected = (2, 2, Some(paths[1].clone()));
+        let prefix = (1, 1, Some(paths[0].clone()));
+        let base = names.lines().next().ok_or("missing base")?;
+        let absent = "1".repeat(2 * H::LEN);
+        let incomplete = format!("{base}\n{absent}\n");
+        for text in [names.trim_end(), &incomplete, &format!("{base}\ninvalid\n")] {
+            fs::write(&chain, text)?;
+            assert_eq!(store.verify_multi_pack_entries(&objects)?, prefix);
+            // The very same store must not plan work from the inspection result.
+            assert!(store.verify_multi_pack_index(&objects).is_err());
+            assert!(store.multi_pack_layout(&objects, |_, _, _| {}).is_err());
+            assert!(store.visit_multi_pack_paths(&objects, |_, _| {}).is_err());
+            assert_eq!(fs::read_to_string(&chain)?, text);
+        }
+        // A missing suffix cannot excuse a bad checksum in the retained prefix.
+        let layer = paths[0].with_extension("midx");
+        let saved = layer.with_extension("saved");
+        fs::rename(&layer, &saved)?;
+        let mut damaged = fs::read(&saved)?;
+        *damaged.last_mut().ok_or("empty layer")? ^= 1;
+        fs::write(&layer, damaged)?;
+        assert!(store.verify_multi_pack_entries(&objects).is_err());
+        fs::rename(&saved, &layer)?;
+        assert_eq!(store.verify_multi_pack_entries(&objects)?, prefix);
+        fs::write(&chain, &names)?;
+        assert_eq!(store.verify_multi_pack_entries(&objects)?, expected);
         for path in &paths {
             assert!(!path.exists());
             fs::write(path, b"short")?;
