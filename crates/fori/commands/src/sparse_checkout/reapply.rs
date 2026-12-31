@@ -192,10 +192,27 @@ pub(super) fn apply<H: HashKind>(
         return Err(Error::invalid("sparse checkout refused"));
     };
     cleanup.include(&mut plan, observed)?;
-    let prepared = checkout_index::prepare(ctx, &store, &base, None, &plan)?;
+    let mut prepared = checkout_index::prepare(ctx, &store, &base, None, &plan)?;
+    prepared.remember_outputs();
+    let outputs = crate::restore::output_check(&plan, &[], false);
+    // Ignored files are displaced without an index edit. A peer can recreate
+    // their parent for an unrelated file, but must not take over a saved name.
+    let ignored = cleanup
+        .names
+        .iter()
+        .zip(&cleanup.before)
+        .filter(|(_, file)| file.mode & 0o170000 != 0o040000)
+        .map(|(name, _)| RepoPath::new(name))
+        .collect::<Result<Vec<_>>>()?;
+    let verify = |tree: &Worktree, written: &[_]| {
+        patterns.verify(ctx)?;
+        cleanup.verify_exclusions(ctx, tree, true)?;
+        tree.verify_absent(&ignored)?;
+        outputs(tree, written)
+    };
     updates.updated_workdir = !changes.is_empty();
     updates.updated_skipworktree = true;
-    let discard = prepared.cleanup_paths(&base, &plan, false, None, !plan.removals.is_empty());
+    let discard = prepared.cleanup_paths(&base, &plan, false, None, true);
     let mut written = Vec::new();
     let mut finish = None;
     let edit = || {
@@ -214,8 +231,7 @@ pub(super) fn apply<H: HashKind>(
         }
         finish = Some(metadata.start()?);
         written = checkout_index::materialize(ctx, &store, prepared, &tree, &plan)?;
-        patterns.verify(ctx)?;
-        cleanup.verify_exclusions(ctx, &tree, true)?;
+        verify(&tree, &written)?;
         Ok(plan.files.iter().zip(&written).map(|((path, _), &stat)| (path.as_bytes().to_vec(), stat)).collect())
     };
     let result = if conversion == Some(true) {
@@ -228,13 +244,9 @@ pub(super) fn apply<H: HashKind>(
     let result = result.inspect_err(|_| discard(ctx, &tree, &written)).and_then(|()| {
         let finish = finish.ok_or_else(|| Error::invalid("missing sparse checkout transition"))?;
         // post-index-change ran after the last worktree check.
-        cleanup
-            .verify_exclusions(ctx, &tree, true)
-            .and_then(|()| patterns.verify(ctx))
-            .and_then(|()| finish.publish())
-            .inspect_err(|_| {
-                eprintln!("warning: sparse index update was installed; inspect sparse settings before retrying");
-            })
+        verify(&tree, &written).and_then(|()| finish.publish()).inspect_err(|_| {
+            eprintln!("warning: sparse index update was installed; inspect sparse settings before retrying");
+        })
     });
     // Tracked-only evictions are byte-proven against the installed index.
     // A batch containing ignored inputs has no such backup on metadata failure.

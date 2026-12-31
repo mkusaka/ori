@@ -3255,6 +3255,157 @@ def sparse_move(base, trace):
                 verify(r)
 
 
+def sparse_outputs(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    for name in ('in/old', 'out/tracked', 'next/first', 'next/second'):
+        path = seed.root/name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(name + '\n')
+    seed.git('add .')
+    seed.git('commit -qm sparse')
+    seed.git('sparse-checkout set --no-sparse-index in')
+    (seed.dot/'info/exclude').write_bytes(b'out/\n')
+    (seed.dot/'info/attributes').write_bytes(b'next/first filter=view\n')
+    seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z'])
+
+    def prepare(kind, key):
+        r = Repo(base/kind/key, FORI, trace, table, seed=seed)
+        if kind == 'reapply':
+            (r.dot/'info/sparse-checkout').write_bytes(b'/*\n!/*/\n/next/\n')
+        paths = [r.root/'in/old']
+        if kind != 'add':
+            local = r.root/'out/local'
+            local.parent.mkdir()
+            local.write_bytes(b'unsaved\n')
+            paths.append(local)
+        return r, {p: (p.stat(), p.read_bytes()) for p in paths}
+
+    def settings(r):
+        return [(r.dot/name).read_bytes() for name in ('info/sparse-checkout', 'config', 'config.worktree')]
+
+    def verify(r):
+        check((r.dot/'calls').read_bytes() == b'next/first\n', r.root)
+        check(r.oid() == seed.oid(), r.root)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    commands = {'set': 'set next', 'collapse': 'set --sparse-index next', 'reapply': 'reapply', 'add': 'add next'}
+    for kind, args in commands.items():
+        cmd = 'sparse-checkout ' + args
+        cases = ['edit', 'link', 'hook', 'control']
+        if kind != 'add':
+            cases.extend(('recreate', 'ignored', 'held', 'hook-ignored'))
+        for case in cases:
+            r, original = prepare(kind, case)
+            first, second = r.root/'next/first', r.root/'next/second'
+            old, local, alias = r.root/'in/old', r.root/'out/local', r.root/'peer'
+            index = r.dot/'index'
+            before, rules = index.read_bytes(), settings(r)
+            late = case.startswith('hook')
+            if late:
+                hook = r.dot/'hooks/post-index-change'
+                action = 'mkdir out; echo peer >out/local' if case == 'hook-ignored' else 'echo peer >next/first'
+                hook.write_text('#!/bin/sh\nset -e\n' + action + '\necho ran >>.git/receipt\n')
+                hook.chmod(0o755)
+            ok = case == 'control'
+            with (old if kind == 'add' else local).open('r+b', buffering=0) as editor:
+                def edit():
+                    check(first.read_bytes() == b'NEXT/FIRST\n' and not second.exists(), cmd)
+                    check(old.exists() == (kind == 'add') and not local.exists(), cmd)
+                    if case == 'held':
+                        editor.write(b'descriptor edit\n')
+                    elif case == 'link':
+                        os.link(first, alias)
+                    elif case in ('ignored', 'recreate'):
+                        path = local if case == 'ignored' else old
+                        path.parent.mkdir(exist_ok=True)
+                        path.write_bytes(b'peer\n')
+                    elif case == 'edit':
+                        first.write_bytes(b'peer\n')
+                    elif ok:
+                        alias.write_bytes(b'unrelated\n')
+
+                status = r.overlap(cmd, 'create second', 'rev-parse HEAD', pause_candidate=True,
+                                   held=['index.lock'], receipt=edit, success=(ok, True))
+            err = r.gated_stderr
+            check(status == (0 if ok else 128, 0) and not r.errors, (cmd, case, status, err, r.errors))
+            check((index.read_bytes() != before) == (late or ok), (cmd, case))
+            # Enabling sparse index is visible to filters before the pattern file commits.
+            if kind == 'collapse':
+                check(b'sparse = false' in rules[2], rules[2])
+                rules[2] = rules[2].replace(b'sparse = false', b'sparse = true')
+            current = settings(r)
+            check(current[1:] == rules[1:] and (current[0] != rules[0]) == (ok and kind != 'reapply'), (cmd, case))
+            saved = list(r.dot.glob('.fori-stage-*/*'))
+            check(all(os.fsencode(p) in err for p in saved), err)
+            if late:
+                check((r.dot/'receipt').read_bytes() == b'ran\n' and b'sparse index update was installed' in err, err)
+            if ok:
+                check(alias.read_bytes() == b'unrelated\n' and not saved, cmd)
+            elif case == 'held':
+                check(b'verify saved checkout input' in err, err)
+            elif case in ('ignored', 'hook-ignored'):
+                check(b'appeared during checkout' in err and local.read_bytes() == b'peer\n', err)
+            else:
+                check(b'changed before checkout publication' in err, err)
+            if case in ('edit', 'hook'):
+                check(first.read_bytes() == b'peer\n', cmd)
+            elif case == 'link':
+                check(alias.samefile(first) and first.read_bytes() == b'NEXT/FIRST\n', cmd)
+            elif ok or late:
+                check(first.read_bytes() == b'NEXT/FIRST\n', cmd)
+            else:
+                check(not first.exists(), cmd)
+            check(second.read_bytes() == b'next/second\n' if ok or late else not second.exists(), cmd)
+            if case == 'recreate':
+                check(old.read_bytes() == b'peer\n', cmd)
+            for path, (st, data) in original.items():
+                if ok and kind != 'add':
+                    check(not path.exists(), path)
+                    continue
+                if kind != 'add' and (late or (path == local and case in ('held', 'ignored'))
+                                      or (path == old and case == 'recreate')):
+                    path, = [p for p in saved if os.path.samestat(st, p.stat())]
+                    saved.remove(path)
+                    if case == 'held':
+                        data = b'descriptor edit\n'
+                check(os.path.samestat(st, path.stat()) and path.read_bytes() == data, path)
+            check(not saved, saved)
+            verify(r)
+            print('sparse output peer', table, kind, case, 'PASS')
+
+        if kind not in ('set', 'add'):
+            continue
+        control, _ = prepare(kind, 'reference')
+        command = argv(FORI, cmd)
+        p, sites = io_errors.run(trace, control.base, control.root, command, control.env, b'', None, 'sparse')
+        check(p.returncode == 0, p.stderr)
+        verify(control)
+        for op, leaf in (('write', '.git/index.lock'), ('close', '.git/index.lock'), ('rename', '.git/index')):
+            site = next(s for s in sites if s[0] == op and s[2] == leaf)
+            r, original = prepare(kind, op)
+            # An unrelated directory is not a displaced input and must not be pruned.
+            parent = r.root/'next'
+            parent.mkdir()
+            prior = parent.stat()
+            before, rules = (r.dot/'index').read_bytes(), settings(r)
+            full = op == 'write'
+            failure = (*site, errno.ENOSPC if full else errno.EIO)
+            p, _ = io_errors.run(trace, r.base, r.root, command, r.env, b'', failure, 'sparse', full=full)
+            check(p.returncode == 128 and (r.dot/'index').read_bytes() == before and settings(r) == rules, (site, p))
+            for path, (st, data) in original.items():
+                check(os.path.samestat(st, path.stat()) and path.read_bytes() == data, site)
+            check(os.path.samestat(prior, parent.stat()) and not list(parent.iterdir()), site)
+            check(not list(r.dot.glob('.fori-stage-*')), site)
+            verify(r)
+            (r.dot/'calls').unlink()
+            r.run(cmd, exe=FORI).check_returncode()
+            check(settings(r) == settings(control) and r.git('ls-files -t') == control.git('ls-files -t'), site)
+            check((r.root/'next/first').read_bytes() == b'NEXT/FIRST\n', site)
+            verify(r)
+            print('sparse output retry', table, kind, op, 'PASS')
+
+
 def sparse_inputs(base, trace, kind):
     table = kind == 'reapply'
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -5311,6 +5462,8 @@ if __name__ == '__main__':
         print('Forced checkout-index recovered displaced trees and left peer directories untouched')
         for kind in ('clean', 'reapply', 'set'):
             sparse_inputs(root/f'sparse-{kind}', trace, kind)
+        for table in (False, True):
+            sparse_outputs(root/f'sparse-outputs-{table}', trace, table)
         print('Sparse cleanup retained tracked and private files through unlock, index and pattern failures')
         print('Sparse publication preserved hook edits after index installation')
         sparse_move(root/'sparse-move', trace)

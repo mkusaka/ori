@@ -1822,6 +1822,36 @@ def cleanup_aliases(clean):
     return scenario
 
 
+def sparse_outputs(operation, filtered):
+    def scenario(r):
+        for name in ('inside/old', 'next/first', 'next/second', 'out/tracked'):
+            path = r.write(name, name.encode() + b'\n')
+            os.utime(path, (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'inside')
+        if filtered:
+            r.write('.git/info/attributes', b'next/first filter=view\n')
+            r.setup('config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z')
+        if operation == 'reapply':
+            r.write('.git/info/sparse-checkout', b'/*\n!/*/\n/next/\n')
+        if operation in ('set', 'reapply', 'collapse'):
+            r.write('.git/info/exclude', b'out/\n')
+            r.write('out/local', b'ignored\n')
+        args = {'set': ['set', 'next'], 'collapse': ['set', '--sparse-index', 'next'],
+                'reapply': ['reapply'], 'add': ['add', 'next'], 'disable': ['disable']}
+        with (r.root/'inside/old').open('rb'):
+            yield step('sparse-checkout', *args[operation])
+        assert (r.root/'inside/old').exists() == (operation in ('add', 'disable'))
+        assert not (r.root/'out/local').exists() and not list((r.root/'.git').glob('.fori-stage-*'))
+        assert (r.root/'next/first').read_bytes() == (b'NEXT/FIRST\n' if filtered else b'next/first\n')
+        assert (r.root/'next/second').read_bytes() == b'next/second\n'
+        if filtered:
+            assert (r.root/'.git/calls').read_bytes() == b'next/first\n'
+        yield step('ls-files', '-t', '--sparse')
+    return scenario
+
+
 def reapply_staged(r):
     r.write('one/a', b'one\n')
     r.write('two/b', b'two\n')
@@ -1931,6 +1961,9 @@ cases['sparse.stash-create'] = stash_create(False)
 cases['sparse.stash-create-index'] = stash_create(True)
 cases['sparse.apply-outside'] = apply_outside
 cases['sparse.reapply-staged'] = reapply_staged
+for operation in ('set', 'collapse', 'reapply', 'add', 'disable'):
+    for driver in ('plain', 'filtered'):
+        cases[f'sparse.outputs-{operation}-{driver}'] = sparse_outputs(operation, driver == 'filtered')
 cases['sparse.clean-aliases'] = cleanup_aliases(True)
 cases['sparse.cleanup-layers'] = cleanup_layers
 cases['sparse.clean-force'] = clean_force

@@ -769,7 +769,7 @@ pub(super) fn output_check<H: HashKind>(
     plan: &Plan<'_, H>,
     retained: &[RepoPath<'_>],
     partial: bool,
-) -> impl FnOnce(&Worktree, &[StatData]) -> Result<()> + use<H> {
+) -> impl Fn(&Worktree, &[StatData]) -> Result<()> + use<H> {
     // Publication consumes the index that owns the path slices.
     let mut names = Vec::new();
     let mut checks = Vec::new();
@@ -804,7 +804,7 @@ pub(super) fn output_check<H: HashKind>(
     move |tree, stats| {
         let mut probe = tree.candidates(true);
         let mut start = 0;
-        for (end, slot) in checks {
+        for &(end, slot) in &checks {
             let name = &names[start..end];
             start = end;
             let current = probe(RepoPath::new(name)?)?;

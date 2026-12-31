@@ -134,6 +134,19 @@ For small filtered batches (at most 128 files and 8 MiB of retained output),
 recovery compares the actual filter response without running the helper again.
 These checks do not make worktree changes atomic with index or ref updates.
 
+### Interrupted sparse checkout updates
+
+When a sparse update writes files or retires local inputs, fori checks the
+outputs, evictions and saved originals before publishing the index and again
+after `post-index-change`. If the hook changes a checked file, the index is
+already installed. The pending pattern file is not published. Inspect the
+worktree and any saved originals named in the error before retrying.
+
+Enabling sparse settings can change `config.worktree` before checkout runs.
+The index, settings and patterns are not an atomic transaction. Recovery of
+filtered files uses the same bounded output retention as branch changes;
+it does not rerun the filter or remove unverified directories.
+
 ### Filtered resets during stash push
 
 When `stash push` resets tracked files, a smudge filter can change `HEAD` or
