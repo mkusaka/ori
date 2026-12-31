@@ -350,8 +350,28 @@ impl<H: HashKind> Labels<H> {
         }
     }
     pub(super) fn finish(&self, ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
+        if self.list.is_empty() {
+            return Ok(());
+        }
+        let head = RefName::new(b"HEAD")?;
+        let checkout = store.resolve(head)?;
         for (full, id) in &self.list {
             update(ctx, store, full, Expected::Direct(*id), Change::Delete, b"")?;
+            let current = store.resolve(head)?;
+            if current.name != checkout.name || current.id != checkout.id {
+                return Err(Error::invalid(
+                    "HEAD changed during rebase label cleanup; inspect the checkout and remaining labels",
+                ));
+            }
+        }
+        // A committed hook can recreate even a label deleted by an earlier transaction.
+        for (full, _) in &self.list {
+            if store.read(RefName::new(full)?)?.is_some() {
+                return Err(Error::invalid(format!(
+                    "{} reappeared during rebase label cleanup; inspect the remaining labels",
+                    String::from_utf8_lossy(full)
+                )));
+            }
         }
         Ok(())
     }

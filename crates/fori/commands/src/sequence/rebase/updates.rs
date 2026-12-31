@@ -218,6 +218,23 @@ impl<H: HashKind> Updates<H> {
         entry.1 = tip;
         self.save(ctx)
     }
+    fn check_tip(&self, store: &dyn RefStore<H>, key: &[u8]) -> Result<()> {
+        let (_, expected) = self.entries[key];
+        if !matches!(store.read(name(key)?)?, Some(fori_refs::Target::Direct(id, _)) if id == expected) {
+            return Err(Error::invalid(format!(
+                "{} changed after rebase updated it to {expected}; inspect the refs and do not retry",
+                String::from_utf8_lossy(key)
+            )));
+        }
+        Ok(())
+    }
+    // Later transactions (including label cleanup) can displace an earlier successful update.
+    pub(super) fn check_published(&self, store: &dyn RefStore<H>, updated: &[Vec<u8>]) -> Result<()> {
+        for key in updated {
+            self.check_tip(store, key)?;
+        }
+        Ok(())
+    }
     pub(super) fn finish(
         &self,
         ctx: &Context<'_>,
@@ -256,6 +273,7 @@ impl<H: HashKind> Updates<H> {
                     Ok(())
                 })
             };
+            let published = result.is_ok();
             match result {
                 Ok(()) => updated.push(key.to_vec()),
                 Err(error) => {
@@ -264,14 +282,18 @@ impl<H: HashKind> Updates<H> {
                 }
             }
             check().inspect_err(|_| {
-                if updated.last().is_some_and(|last| last == key) {
+                if published {
                     eprintln!(
                         "warning: {} was updated to {new} (previously {old}); do not retry",
                         String::from_utf8_lossy(key)
                     );
                 }
             })?;
+            if published {
+                self.check_tip(store, key)?;
+            }
         }
+        self.check_published(store, &updated)?;
         if failed.is_empty() {
             return Ok(Some(updated));
         }

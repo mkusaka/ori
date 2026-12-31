@@ -3119,6 +3119,7 @@ impl<H: HashKind> Chain<H> {
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");
         if let Err(error) = state::retire_rebase_with(&dir, saved.map(|s| s.id), || {
             checkpoint.check(ctx, refs, &labels, &updates, "rebase cleanup")?;
+            check_checkout(refs, branch, head)?;
             check_saved(ctx, false, saved)
         }) {
             // The branch is already published. Retrying the pick or aborting can undo it.
@@ -3130,7 +3131,12 @@ impl<H: HashKind> Chain<H> {
             }
             return Ok(ExitStatus::Fatal);
         }
-        labels.finish(ctx, refs)?;
+        labels.finish(ctx, refs)
+            .and_then(|()| updates.check_published(refs, &updated))
+            .and_then(|()| check_checkout(refs, branch, head))
+            .inspect_err(|_| {
+                eprintln!("hint: The rebase journal is already retired. Verify the checkout and refs; do not replay the commits.");
+            })?;
         if !request.quiet {
             eprintln!("Successfully rebased and updated {}.", String::from_utf8_lossy(branch));
             updates::report(&updated, &[]);

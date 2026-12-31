@@ -303,6 +303,7 @@ def check_retry(base, trace, kind):
         check_graph_reload(base/'graph-reload', kind)
         check_graph_worktree(base/'graph-worktree', kind)
         check_graph_ownership(base/'graph-ownership', kind)
+        check_rebase_publication(base/'published-refs', kind)
         check_root_checkpoint(base/'root-checkpoint', kind)
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
@@ -1709,6 +1710,178 @@ def check_root_checkpoint(base, kind):
             if stage != 'continue':
                 assert r.setup('rev-parse', 'HEAD') == original
             r.setup('fsck', '--strict')
+
+
+def check_rebase_publication(base, kind):
+    from scenarios.sequence import merge_spine
+
+    def install(r, trigger, command):
+        r.env['TEST_GIT'] = str(r.git)
+        script = ('#!/bin/sh\ntest "$1" = committed && grep -q " '+trigger+'$" && '
+                  'mkdir .git/fired 2>/dev/null || exit 0\n'+command+' && echo hit >.git/fired/result\n')
+        r.write('.git/hooks/reference-transaction', script.encode()).chmod(0o755)
+
+    def refuse(r, args):
+        code, _, err = r.call(TOOLS[1], args)
+        assert code == 128 and (r.root/'.git/fired/result').read_bytes() == b'hit\n', (args, code, err)
+        assert b'Successfully rebased' not in err and b'Updated the following refs' not in err, err
+        return err
+
+    for backend in ('--merge', '--apply', '--rebase-merges'):
+        directory = '.git/rebase-apply' if backend == '--apply' else '.git/rebase-merge'
+        redirect = '"$TEST_GIT" update-ref refs/heads/peer HEAD && "$TEST_GIT" symbolic-ref HEAD refs/heads/peer'
+        r = Repo(base/backend/'abort', TOOLS[0], kind)
+        divergence(r, True)
+        old = r.setup('rev-parse', 'main')
+        assert r.call(r.git, ['rebase', backend, 'topic'])[0] == 1
+        install(r, '00* REBASE_HEAD', redirect)
+        err = refuse(r, ['rebase', '--abort'])
+        assert b'HEAD changed during rebase' in err and (r.root/directory).is_dir(), err
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n'
+        assert r.setup('rev-parse', 'peer') == r.setup('rev-parse', 'main') == old
+        assert not r.setup('status', '--short')
+        if backend == '--rebase-merges':
+            assert r.setup('rev-parse', 'refs/rewritten/onto') == r.setup('rev-parse', 'topic')
+        r.setup('fsck', '--full', '--strict')
+
+        for phase in ('save', 'cleanup') if backend == '--rebase-merges' else ('save',):
+            for event, command in {
+                'delete': '"$TEST_GIT" update-ref -d refs/stash',
+                'move': '"$TEST_GIT" update-ref refs/stash main',
+                'alias': '"$TEST_GIT" update-ref refs/heads/peer refs/stash && "$TEST_GIT" symbolic-ref refs/stash refs/heads/peer',
+                'redirect': redirect,
+                'clean': ':',
+            }.items():
+                r = Repo(base/backend/phase/event, TOOLS[0], kind)
+                divergence(r, True)
+                r.write('file', b'unsaved work\n')
+                assert r.call(r.git, ['rebase', backend, '--autostash', 'topic'])[0] == 1
+                receipt = r.root/directory/'autostash'
+                saved = receipt.read_bytes()
+                stages = r.setup('ls-files', '-u')
+                conflict = (r.root/'file').read_bytes()
+                install(r, 'refs/stash' if phase == 'save' else '00* refs/rewritten/onto', command)
+                if event == 'clean':
+                    code, _, err = r.call(TOOLS[1], ['rebase', '--quit'])
+                    assert code == 0 and b'Your changes are safe in the stash' in err and not receipt.parent.exists(), err
+                    assert (r.root/'.git/fired/result').read_bytes() == b'hit\n'
+                    assert r.setup('rev-parse', 'refs/stash') == saved
+                else:
+                    err = refuse(r, ['rebase', '--quit'])
+                    assert b'Your changes are safe in the stash' not in err and receipt.read_bytes() == saved, err
+                    if event == 'redirect':
+                        assert b'HEAD changed during rebase' in err
+                        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n'
+                        assert r.setup('rev-parse', 'refs/stash') == saved
+                    else:
+                        assert saved.strip() in err, err
+                        if event == 'delete':
+                            assert r.call(r.git, ['show-ref', '--verify', '-q', 'refs/stash'])[0] == 1
+                        elif event == 'move':
+                            assert r.setup('rev-parse', 'refs/stash') == r.setup('rev-parse', 'main') != saved
+                        else:
+                            assert r.setup('symbolic-ref', 'refs/stash') == b'refs/heads/peer\n'
+                            assert r.setup('rev-parse', 'peer') == saved
+                assert r.setup('ls-files', '-u') == stages and stages and (r.root/'file').read_bytes() == conflict
+                assert r.setup('show', saved.strip().decode()+':file') == b'unsaved work\n'
+                r.setup('fsck', '--full', '--strict')
+
+    def inspect_ref(r, ref, event):
+        if event == 'alias':
+            assert r.setup('symbolic-ref', ref) == b'refs/heads/main\n'
+            assert r.setup('rev-parse', ref) == r.setup('rev-parse', 'main')
+        elif event == 'delete':
+            assert r.call(r.git, ['show-ref', '--verify', '-q', ref])[0] == 1
+        else:
+            assert r.setup('rev-parse', ref) == r.setup('rev-parse', 'HEAD^')
+
+    # A committed hook can displace its own update or an earlier successful one.
+    for phase in ('own', 'later', 'partial'):
+        for event, command in {
+            'move': '"$TEST_GIT" update-ref refs/heads/mid HEAD^',
+            'delete': '"$TEST_GIT" update-ref -d refs/heads/mid',
+            'alias': '"$TEST_GIT" symbolic-ref refs/heads/mid refs/heads/main',
+        }.items():
+            r = Repo(base/phase/event, TOOLS[0], kind)
+            divergence(r, False)
+            r.setup('branch', 'mid')
+            r.setup('branch', 'tail')
+            old = r.setup('rev-parse', 'main')
+            if phase == 'partial':
+                r.setup('branch', 'early')
+                r.write('.git/hooks/post-rewrite', b'#!/bin/sh\n"$TEST_GIT" update-ref refs/heads/early topic\n').chmod(0o755)
+            install(r, 'refs/heads/mid' if phase == 'own' else 'refs/heads/tail', command)
+            args = ['rebase', '--update-refs', 'topic']
+            if event == 'delete':
+                args.insert(1, '-q')
+            err = refuse(r, args)
+            head = r.setup('rev-parse', 'main')
+            assert head != old and r.setup('rev-parse', 'HEAD') == head
+            assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+            assert b'refs/heads/mid changed after rebase updated it to '+head.strip() in err and b'do not retry' in err
+            inspect_ref(r, 'refs/heads/mid', event)
+            if phase == 'partial':
+                assert b'update_ref failed for ref \'refs/heads/early\'' in err
+                assert r.setup('rev-parse', 'early') == r.setup('rev-parse', 'topic')
+            # Refuse immediately on displacement, but do not undo an already committed sibling.
+            assert r.setup('rev-parse', 'tail') == (old if phase == 'own' else head)
+            journal = r.root/'.git/rebase-merge'
+            assert (journal/'git-rebase-todo').read_bytes() == b''
+            assert b'refs/heads/mid\n'+old+head in (journal/'update-refs').read_bytes()
+            before = r.setup('for-each-ref', '--format=%(refname) %(objectname) %(symref)')
+            code, _, err = r.call(TOOLS[1], ['rebase', '--quit'])
+            assert code == 0 and not journal.exists(), err
+            assert r.setup('for-each-ref', '--format=%(refname) %(objectname) %(symref)') == before
+            assert not r.setup('status', '--short')
+            r.setup('fsck', '--full', '--strict')
+
+    for operation in ('--continue', '--abort', '--quit'):
+        for event, command in {
+            'redirect': '"$TEST_GIT" update-ref refs/heads/peer HEAD && "$TEST_GIT" symbolic-ref HEAD refs/heads/peer',
+            'recreate': '"$TEST_GIT" update-ref refs/rewritten/onto HEAD',
+            'late': '"$TEST_GIT" update-ref refs/rewritten/onto HEAD',
+            'move': '"$TEST_GIT" update-ref refs/heads/topic HEAD^',
+            'delete': '"$TEST_GIT" update-ref -d refs/heads/topic',
+            'alias': '"$TEST_GIT" symbolic-ref refs/heads/topic refs/heads/main',
+        }.items():
+            if operation != '--continue' and event not in ('redirect', 'recreate'):
+                continue
+            r = Repo(base/operation/event, TOOLS[0], kind)
+            merge_spine(r)
+            r.env.update(GIT_SEQUENCE_EDITOR='awk \'{print} /^label onto/{print "break"}\' "$1" >tmp && mv tmp "$1"; :',
+                         GIT_COMMITTER_DATE='1700001000 +0000')
+            r.setup('rebase', '-fir', '--update-refs', 'start')
+            journal = r.root/'.git/rebase-merge'
+            assert (journal/'refs-to-delete').read_bytes() == b'refs/rewritten/onto\n'
+            # Match deletion only; the other label is also created during --continue.
+            install(r, '00* refs/rewritten/other' if event == 'late' else '00* refs/rewritten/onto', command)
+            err = refuse(r, ['rebase', operation])
+            if operation == '--continue':
+                assert not journal.exists() and b'journal is already retired' in err and b'do not replay' in err, (event, err)
+            else:
+                assert (journal/'refs-to-delete').read_bytes() == b'refs/rewritten/onto\n'
+            if event == 'redirect':
+                assert b'HEAD changed during rebase label cleanup' in err
+                assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n'
+                assert r.setup('rev-parse', 'peer') == r.setup('rev-parse', 'start' if operation == '--quit' else 'main')
+                if operation == '--continue':
+                    assert r.setup('for-each-ref', '--format=%(refname)', 'refs/rewritten/') == (
+                        b'refs/rewritten/other\nrefs/rewritten/topic\n')
+            elif event in ('recreate', 'late'):
+                assert b'refs/rewritten/onto reappeared during rebase label cleanup' in err
+                assert r.setup('rev-parse', 'refs/rewritten/onto') == r.setup('rev-parse', 'HEAD')
+            else:
+                assert b'refs/heads/topic changed after rebase updated it' in err
+                inspect_ref(r, 'refs/heads/topic', event)
+            if journal.exists():
+                # The peer owns any recreated label. Remove it from the fixture's cleanup list before quitting.
+                (journal/'refs-to-delete').write_bytes(b'')
+                before = r.setup('for-each-ref', '--format=%(refname) %(objectname) %(symref)')
+                code, _, err = r.call(TOOLS[1], ['rebase', '--quit'])
+                assert code == 0 and not journal.exists(), err
+                assert r.setup('for-each-ref', '--format=%(refname) %(objectname) %(symref)') == before
+            assert not r.setup('status', '--short')
+            r.setup('fsck', '--full', '--strict')
 
 
 def check_graph_ownership(base, kind):

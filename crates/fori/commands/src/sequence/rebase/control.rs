@@ -245,24 +245,45 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             None => labels.check_cleanup(ctx, "rebase cleanup"),
         }
     };
-    let remove = |ctx: &Context<'_>| {
+    let remove = |ctx: &Context<'_>, checkout: Option<(&[u8], Id<H>)>| {
+        let published = || {
+            if command == b"--quit"
+                && let Some(super::Receipt { id, .. }) = saved
+                && !matches!(refs.read(RefName::new(b"refs/stash")?)?, Some(fori_refs::Target::Direct(tip, _)) if tip == id)
+            {
+                return Err(Error::invalid(format!(
+                    "refs/stash changed after saving autostash {id}; inspect the stash and rebase journal before recovery"
+                )));
+            }
+            if let Some((name, tip)) = checkout {
+                super::check_checkout(&*refs, name, tip)?;
+            }
+            Ok(())
+        };
+        published()?;
         if !apply {
             labels.check_cleanup(ctx, "rebase cleanup")?;
         }
         labels.finish(ctx, &*refs)?;
         super::check_saved(ctx, apply, saved)?;
-        state::retire_rebase_with(&dir, saved.map(|s| s.id), || verify(ctx))
+        state::retire_rebase_with(&dir, saved.map(|s| s.id), || {
+            verify(ctx)?;
+            published()
+        })
     };
     if command == b"--quit" {
         if let Some(super::Receipt { id, .. }) = saved {
+            let head = refs.resolve(RefName::new(b"HEAD")?)?;
             crate::pull::autostash::Saved::resume(ctx, id)?;
             verify(ctx)?;
-            crate::stash::save(ctx, &*refs::store::<H>(ctx)?, id, b"autostash")?;
+            crate::stash::save(ctx, &*refs, id, b"autostash")?;
+            remove(ctx, head.id.map(|tip| (head.name.as_slice(), tip)))?;
             eprintln!(
                 "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
             );
+        } else {
+            remove(ctx, None)?;
         }
-        remove(ctx)?;
         return Ok(ExitStatus::Success);
     }
     let action = super::reflog_action();
@@ -422,14 +443,16 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         }
         super::move_checkout(ctx, &*refs, (&head.name, tip), target, original, &log)?;
         clear_pick(ctx, &*refs)?;
+        super::check_checkout(&*refs, branch, original)?;
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
+        super::check_checkout(&*refs, branch, original)?;
         state::finish_merge(ctx, &*refs)?;
         if let Some(restore) = restore {
             verify(ctx)?;
             super::check_restore(ctx, &*refs, branch, original)?;
             restore.apply(ctx, &objects, &*refs)?;
         }
-        remove(ctx)?;
+        remove(ctx, Some((branch, original)))?;
         return Ok(ExitStatus::Success);
     }
     if command == b"--continue"
