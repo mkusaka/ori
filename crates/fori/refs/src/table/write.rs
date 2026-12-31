@@ -507,6 +507,8 @@ impl<H: HashKind> View<'_, H> {
         let mut delta = Delta::default();
         let mut rows = crate::transaction::HookRows::default();
         let mut names = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        let mut checked = Vec::new();
         for (slot, edit) in tx.edits.iter().enumerate() {
             let original = edit.name.as_bytes();
             let (mut aliases, terminal, old) = match self.follow(original) {
@@ -574,6 +576,29 @@ impl<H: HashKind> View<'_, H> {
                     ));
                     let Some(hook) = &mut tx.hook else { return Err(error) };
                     hook.reject(slot, name, "refname conflict", error)?;
+                    continue;
+                }
+            }
+            if raw.is_none() && tx.edits.len() > 1 && moving.is_none() && rejected.is_none() {
+                missing.insert(name.to_vec());
+            }
+            checked.push((slot, name, aliases, old, raw));
+        }
+        // Tables have no per-name directory locks. In input order the first
+        // conflicting missing slot loses, including a verification or deletion.
+        for (slot, name, mut aliases, old, raw) in checked {
+            let edit = &tx.edits[slot];
+            let original = edit.name.as_bytes();
+            if missing.contains(name) {
+                let other = memchr::memchr_iter(b'/', name)
+                    .map(|pos| &name[..pos])
+                    .find(|parent| missing.contains(*parent))
+                    .or_else(|| crate::publish::pending_child(&missing, name));
+                if let Some(other) = other {
+                    let error = crate::publish::pending_conflict(name, other);
+                    let Some(hook) = &mut tx.hook else { return Err(error) };
+                    hook.reject(slot, name, "refname conflict", error)?;
+                    missing.remove(name);
                     continue;
                 }
             }

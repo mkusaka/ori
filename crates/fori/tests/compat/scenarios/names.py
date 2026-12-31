@@ -4216,6 +4216,49 @@ def stream_rejected(r):
     yield step('show-ref', '--branches')
 
 
+def batch_namespace(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    for i, edits in enumerate((
+            ('create x HEAD', 'create x/child HEAD~'),
+            ('create x/child HEAD~', 'create x HEAD'),
+            ('create x HEAD', 'create x/a HEAD', 'create x/b HEAD~'),
+            ('create x HEAD', 'create x/a HEAD~', 'create x/a/deep HEAD'),
+            ('symref-create x refs/heads/main', 'create x/child HEAD'),
+            ('create x/child HEAD', 'symref-create x refs/heads/main'),
+            ('create x HEAD', 'create x-other HEAD', 'create x.y HEAD', 'create x/z HEAD~'),
+    )):
+        body = ''.join(line.replace(' x', f' refs/heads/set{i}') + '\n' for line in edits)
+        data = f'create refs/heads/first{i} HEAD\n{body}create refs/heads/last{i} HEAD~\n'.encode()
+        yield step('update-ref', '--stdin', data=data)
+        yield step('update-ref', '--stdin', '--batch-updates', '-m', 'partial', data=data)
+    yield step('show-ref')
+
+
+def batch_namespace_guards(r):
+    seed(r)
+    for i, edits in enumerate((
+            ('verify x HEAD', 'create x/a HEAD'),
+            ('verify x/a HEAD', 'create x HEAD'),
+            ('create x HEAD', 'verify x/a HEAD'),
+            ('create x/a HEAD', 'verify x HEAD'),
+            ('verify x', 'create x/a HEAD'),
+            ('create x/a HEAD', 'verify x'),
+            ('create x HEAD', 'verify x/a'),
+            ('verify x/a', 'create x HEAD'),
+            ('delete x', 'create x/a HEAD'),
+            ('create x HEAD', 'delete x/a'),
+            ('verify x', 'verify x/a'),
+            ('create x HEAD', 'verify x/a/one HEAD', 'verify x/b/two HEAD'),
+    )):
+        body = ''.join(line.replace(' x', f' refs/heads/set{i}') + '\n' for line in edits)
+        data = f'start\ncreate refs/heads/first{i} HEAD\n{body}prepare\n'.encode()
+        for close in (b'abort\n', b'commit\n'):
+            yield step('update-ref', '--stdin', '--batch-updates', data=data + close)
+    yield step('show-ref')
+
+
 def stream_order(r):
     seed(r)
     r.setup('branch', 'keep')
@@ -4831,6 +4874,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.stream-hook-order': stream_hook_order,
          'names.stream-hook-close': stream_hook_close,
          'names.stream-hook-veto': stream_hook_veto,
+         'names.batch-namespace': batch_namespace,
+         'names.batch-namespace-guards': batch_namespace_guards,
          'names.stream-rejected': stream_rejected, 'names.stream-order': stream_order,
          'names.stream-option': stream_option,
          'names.stream-incomplete': stream_incomplete,

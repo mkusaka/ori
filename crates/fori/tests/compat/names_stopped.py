@@ -1733,6 +1733,55 @@ def stream_rejection_phase(base, table, algorithm):
     r.git('fsck --full --strict')
 
 
+def namespace_peer(base, algorithm):
+    from select import select
+    import subprocess as sp
+    from overlap import TIMEOUT
+
+    for case in ('loose', 'packed', 'single', 'probe', 'unrelated'):
+        r = Repo(base / case, FORI, {}, False, algorithm=algorithm)
+        if FORI == r.upstream:
+            continue  # Refusal before publishing any sibling is a native guarantee.
+        args = [FORI, 'update-ref', '--stdin', '--batch-updates']
+        data = b'create refs/heads/first HEAD\ncreate refs/heads/base HEAD\n'
+        if case == 'probe':
+            data += b'verify refs/heads/base/nested/absent HEAD\n'
+        data += b'create refs/heads/last HEAD\nprepare\n'
+        if case == 'single':
+            data = b'create refs/heads/base HEAD\nprepare\n'
+
+        def state():
+            return {p.relative_to(r.dot): p.read_bytes() for p in r.dot.rglob('*')
+                    if p.is_file() and not p.name.endswith('.lock')
+                    and p.relative_to(r.dot).parts[0] in ('HEAD', 'refs', 'packed-refs', 'logs')}
+
+        with sp.Popen(args, cwd=r.root, env=r.env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
+            try:
+                p.stdin.write(data)
+                check(select([p.stdout], [], [], TIMEOUT)[0] and p.stdout.readline() == b'prepare: ok\n', case)
+                check((r.dot / 'refs/heads/base.lock').is_file(), case)
+                peer = 'other' if case == 'unrelated' else 'base/child'
+                r.git(f'-c core.logAllRefUpdates=false update-ref refs/heads/{peer} HEAD~')
+                if case in ('packed', 'single', 'unrelated'):
+                    r.git('pack-refs --all')
+                    check(not (r.dot / 'refs/heads' / peer).exists(), case)
+                    check(not (r.dot / 'refs/heads/base').exists(), case)
+                    check(not (r.dot / 'logs/refs/heads/base').exists(), case)
+                saved = state()
+                out, err = p.communicate(b'commit\n', timeout=TIMEOUT)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        if case == 'unrelated':
+            check((p.returncode, out, err) == (0, b'commit: ok\n', b''), (case, out, err))
+            check(all(r.oid(key) == r.b for key in ('first', 'base', 'last')), case)
+        else:
+            check(p.returncode == 128 and not out and err.startswith(b'fatal:'), (case, out, err))
+            check(state() == saved, (case, 'partial publication'))
+        check(r.oid(peer) == r.a and not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
 def stream_revision_peer(base, table, algorithm):
     import select
     import subprocess as sp
@@ -3372,6 +3421,8 @@ if __name__ == '__main__':
             for tables in (False, True):
                 stream_hook_peer(root / f'stream-hook-{tables}' / algo, tables, algo)
                 stream_rejection_phase(root / f'stream-rejection-{tables}' / algo, tables, algo)
+                if not tables:
+                    namespace_peer(root / 'namespace-peer' / algo, algo)
                 stream_revision_peer(root / f'stream-revision-{tables}' / algo, tables, algo)
                 description_peer(root / f'description-{tables}' / algo, tables, algo)
                 if not tables:

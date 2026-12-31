@@ -368,6 +368,9 @@ fn symbolic_logs<'a, H: HashKind>(
         let store = files.for_display();
         for step in &steps {
             let item = &mut updates[step.index];
+            if matches!(item.action, Action::Hold) {
+                continue;
+            }
             let publish = matches!(item.action, Action::Publish | Action::Symlink(..));
             let value = match step.edit.change {
                 Change::Set(id) if publish => Target::Direct(id, crate::Peel::Unknown),
@@ -417,6 +420,7 @@ fn symbolic_log_id<H: HashKind>(resolved: Result<crate::Resolved<H>>) -> Result<
 #[must_use = "dropping a prepared transaction aborts it"]
 pub struct Prepared<'a> {
     symbolic_logs: Option<LogPlan<'a>>,
+    check_new: Option<Box<dyn FnOnce() -> Result<()>>>,
     shared: i32,
     updates: Vec<Update>,
     packed: Option<Box<PackedDelete>>,
@@ -426,6 +430,7 @@ pub struct Prepared<'a> {
     hook: Option<&'a mut dyn TransactionHook>,
     lines: Vec<u8>,
     created: NewParents,
+    verification_dirs: NewParents,
 }
 
 impl Drop for Prepared<'_> {
@@ -873,6 +878,9 @@ impl Prepared<'_> {
     }
     pub fn commit(mut self) -> Result<()> {
         self.resolve_symbolic_logs()?;
+        if let Some(check) = self.check_new.take() {
+            check()?;
+        }
         if let Some(dest) = &self.destination {
             if let Some((draft, _)) = &dest.restore {
                 check_draft(draft.file.path(), &draft.stamp)?;
@@ -1331,6 +1339,7 @@ impl<H: HashKind> Files<H> {
     fn empty_prepared<'a>(&self) -> Prepared<'a> {
         Prepared {
             symbolic_logs: None,
+            check_new: None,
             shared: self.shared,
             updates: Vec::new(),
             packed: None,
@@ -1338,6 +1347,7 @@ impl<H: HashKind> Files<H> {
             destination: None,
             replay: Vec::new(),
             created: NewParents::default(),
+            verification_dirs: NewParents::default(),
             hook: None,
             lines: Vec::new(),
         }
@@ -1435,10 +1445,15 @@ impl<H: HashKind> Files<H> {
         let head_target = self.read(head)?;
         let mut rows = crate::transaction::HookRows::default();
         let mut pending_sets = Vec::new();
+        let mut missing = BTreeSet::new();
+        let mut candidates = Vec::new();
+        let mut destinations = Vec::new();
+        let mut blocked = BTreeMap::new();
         let symbolic = tx.edits.iter().any(|edit| matches!(edit.change, Change::Symbolic(_)));
         let mut steps = Vec::new();
         'edits: for (slot, edit) in tx.edits.iter().enumerate() {
             let mut current = edit.name.as_bytes().to_vec();
+            let created = prepared.created.0.len();
             let mut chain = Vec::new();
             let (mut lock, raw) = loop {
                 if chain.len() >= 5 {
@@ -1579,10 +1594,32 @@ impl<H: HashKind> Files<H> {
                 if edit.expected == Expected::Missing && old.is_none() && matches!(raw, Some(Target::Symbolic(_))) {
                     return Err(crate::transaction::locked_mismatch(edit, &current, old, raw.as_ref()));
                 }
-                if raw.is_none() && matches!(edit.expected, Expected::Id(_)) && self.path(name, false)?.is_dir() {
-                    return Err(unresolved(edit.name, name, ""));
-                }
                 crate::transaction::mismatch(&mut tx.hook, slot, edit, &current, old, raw.as_ref())?;
+                names.remove(&current);
+                // A rejected probe leaves its directories on abort. Only retire them
+                // on commit if they obstruct an earlier, still locked destination.
+                drop(lock);
+                drop(chain);
+                let dirs = prepared.created.0.split_off(created);
+                if let Some(parent) = memchr::memchr_iter(b'/', &current)
+                    .map(|pos| &current[..pos])
+                    .find(|parent| missing.contains(*parent))
+                {
+                    let path = self.path(RefName::new(parent)?, false)?;
+                    if dirs.contains(&path) || blocked.contains_key(&path) {
+                        blocked.entry(path).or_insert_with(Vec::new).extend(dirs);
+                    }
+                }
+                continue 'edits;
+            }
+            if raw.is_none()
+                && matches!(edit.change, Change::Verify | Change::Delete)
+                && let Some(child) = pending_child(&missing, &current)
+            {
+                let error = locked_pending(edit.name, &current, child);
+                let Some(hook) = &mut tx.hook else { return Err(error) };
+                hook.reject(slot, &current, "refname conflict", error)?;
+                names.remove(&current);
                 continue 'edits;
             }
             let path = self.path(name, false)?;
@@ -1592,7 +1629,7 @@ impl<H: HashKind> Files<H> {
                 Change::Verify => (Action::Hold, Some(Id::null())),
                 Change::Delete => {
                     if current.starts_with(b"refs/") {
-                        deletes.push(current.clone());
+                        deletes.push((prepared.updates.len() + chain.len(), current.clone()));
                     }
                     (Action::Delete(prune_depth(name)), Some(Id::null()))
                 }
@@ -1621,7 +1658,7 @@ impl<H: HashKind> Files<H> {
             }
             if matches!(action, Action::Publish | Action::Symlink(..)) || recreate.is_some() {
                 adjust(lock.file(), &path, self.shared)?;
-                let conflict = self.check_conflicts(edit.name, name, &names).or_else(|error| {
+                let conflict = self.check_conflicts(edit.name, name, &names, &missing).or_else(|error| {
                     if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg == "reference has descendants") {
                         let requested = String::from_utf8_lossy(edit.name.as_bytes());
                         let target = String::from_utf8_lossy(&current);
@@ -1706,6 +1743,17 @@ impl<H: HashKind> Files<H> {
                     record: record(b"HEAD"),
                 });
             }
+            if edit.change == Change::Verify && raw.is_none() {
+                prepared.verification_dirs.0.extend(prepared.created.0.drain(created..));
+            }
+            if raw.is_none() && rejected.is_none() {
+                if tx.edits.len() > 1 {
+                    missing.insert(current.clone());
+                    candidates.push((slot, current.clone(), index - hops..prepared.updates.len(), publish));
+                } else if publish {
+                    destinations.push(current.clone());
+                }
+            }
             if symbolic && publish {
                 steps.push(LogStep { index, depth: hops, name: current, edit, old, implicit_head });
             }
@@ -1717,6 +1765,23 @@ impl<H: HashKind> Files<H> {
                 pending_sets.push((index..prepared.updates.len(), edit.name));
             }
         }
+        // A later child lock occupies its parent's destination. Reject the parent
+        // before any sibling can publish, including when the child only verifies absence.
+        for (slot, name, range, publish) in candidates {
+            let Some(child) = pending_child(&missing, &name) else {
+                if publish {
+                    destinations.push(name);
+                }
+                continue;
+            };
+            let error = pending_conflict(&name, child);
+            let Some(hook) = &mut tx.hook else { return Err(error) };
+            hook.reject(slot, &name, "refname conflict", error)?;
+            for update in &mut prepared.updates[range] {
+                update.action = Action::Hold;
+                update.record = None;
+            }
+        }
         if symbolic {
             prepared.symbolic_logs = Some(symbolic_logs(self.clone(), steps, tx.logs, tx.committer));
         }
@@ -1724,7 +1789,10 @@ impl<H: HashKind> Files<H> {
         // A later child lock can turn an earlier destination into a directory
         // even when the two byte prefixes differ on a folding filesystem.
         for (range, name) in pending_sets {
-            if prepared.updates[range.start].path.is_dir() {
+            if matches!(prepared.updates[range.start].action, Action::Publish)
+                && !blocked.contains_key(&prepared.updates[range.start].path)
+                && prepared.updates[range.start].path.is_dir()
+            {
                 let Some(rows) = rejected.as_deref_mut() else {
                     let target = String::from_utf8_lossy(name.as_bytes());
                     return Err(Error::invalid(format!(
@@ -1743,13 +1811,65 @@ impl<H: HashKind> Files<H> {
         {
             return Err(Error::invalid("incomplete branch rewrite"));
         }
+        if !destinations.is_empty() && prepared.rewrite.is_none() && hook_count == tx.edits.len() {
+            let files = self.clone();
+            let mut cleanup = Vec::new();
+            for bytes in &destinations {
+                if blocked.is_empty() {
+                    break;
+                }
+                if let Some(dirs) = blocked.remove(&self.path(RefName::new(bytes)?, false)?) {
+                    for dir in dirs {
+                        let meta = dir.symlink_metadata().map_err(|e| Error::io("inspect probe directory", &dir, e))?;
+                        cleanup.push((dir, meta));
+                    }
+                }
+            }
+            prepared.check_new = Some(Box::new(move || {
+                for (dir, stamp) in &cleanup {
+                    check_draft(dir, stamp)?;
+                }
+                drop(NewParents(cleanup.into_iter().map(|(dir, _)| dir).collect()));
+                files.check_new_destinations(&destinations)
+            }));
+        }
         prepared.lines = rows.finish();
+        let deletes: Vec<_> = deletes
+            .into_iter()
+            .filter_map(|(i, name)| matches!(prepared.updates[i].action, Action::Delete(_)).then_some(name))
+            .collect();
         if !deletes.is_empty() {
             prepared.packed = Some(Box::new(self.stage_deletes(&deletes, &mut tx.hook)?));
         }
         prepared.hook = tx.hook;
         notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
         Ok(prepared)
+    }
+
+    // A peer can install a child beneath a locked absent parent, then pack it
+    // and prune the directory. Check both stores before publishing any sibling.
+    fn check_new_destinations(&self, names: &[Vec<u8>]) -> Result<()> {
+        for bytes in names {
+            let name = RefName::new(bytes)?;
+            let path = self.path(name, false)?;
+            check_path(&path, name, false)?;
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::io("check new reference", path, e)),
+                Ok(_) => return Err(Error::invalid("new reference destination changed during transaction")),
+            }
+        }
+        let data = self.packed()?;
+        let packed = PackedRefs::<H>::parse(&data)?;
+        for bytes in names {
+            if packed.get(RefName::new(bytes)?).is_some() {
+                return Err(Error::invalid("new reference destination changed during transaction"));
+            }
+            if let Some(error) = packed_conflict(&packed, bytes)? {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn ancestor_conflict(&self, requested: RefName<'_>, name: RefName<'_>, error: &Error) -> Option<Error> {
@@ -1775,33 +1895,30 @@ impl<H: HashKind> Files<H> {
         requested: RefName<'_>,
         name: RefName<'_>,
         names: &BTreeSet<Vec<u8>>,
+        missing: &BTreeSet<Vec<u8>>,
     ) -> Result<Option<Error>> {
         let bytes = name.as_bytes();
-        let mut prefix = bytes.to_vec();
-        prefix.push(b'/');
         let data = self.packed()?;
         let packed = PackedRefs::<H>::parse(&data)?;
-        if let Some(child) = packed.scan(&prefix).next() {
-            return Ok(Some(conflict(bytes, child.name.as_bytes(), None)));
+        if let Some(error) = packed_conflict(&packed, bytes)? {
+            return Ok(Some(error));
         }
-        if let Some(child) = names.iter().find(|n| n.starts_with(&prefix)) {
+        if let Some(child) = pending_child(names, bytes) {
             return Ok(Some(if self.read(RefName::for_deletion(child)?)?.is_some() {
                 conflict(bytes, child, None)
             } else {
-                pending_conflict(bytes, child)
+                locked_pending(requested, bytes, child)
             }));
         }
         for i in memchr::memchr_iter(b'/', bytes) {
-            if let Some(parent) = bytes.get(..i) {
-                if packed.get(RefName::new(parent)?).is_some() {
-                    return Ok(Some(conflict(bytes, parent, None)));
-                }
-                if names.contains(parent) {
-                    return Ok(Some(pending_conflict(parent, bytes)));
-                }
+            let parent = &bytes[..i];
+            if names.contains(parent) && !missing.contains(parent) {
+                return Ok(Some(pending_conflict(parent, bytes)));
             }
         }
         if let Err(e) = remove_empty_tree(&self.path(name, false)?) {
+            let mut prefix = bytes.to_vec();
+            prefix.push(b'/');
             let mut refs = std::collections::BTreeMap::new();
             if self.overlay(&prefix, false, &mut refs, &mut BTreeSet::new()).is_ok()
                 && let Some((child, _)) = refs.first_key_value()
@@ -1818,6 +1935,37 @@ fn unresolved(requested: RefName<'_>, target: RefName<'_>, suffix: &str) -> Erro
     let requested = String::from_utf8_lossy(requested.as_bytes());
     let target = String::from_utf8_lossy(target.as_bytes());
     Error::invalid(format!("cannot lock ref '{requested}': unable to resolve reference '{target}'{suffix}"))
+}
+
+fn packed_conflict<H: HashKind>(packed: &PackedRefs<'_, H>, bytes: &[u8]) -> Result<Option<Error>> {
+    let mut prefix = bytes.to_vec();
+    prefix.push(b'/');
+    if let Some(child) = packed.scan(&prefix).next() {
+        return Ok(Some(conflict(bytes, child.name.as_bytes(), None)));
+    }
+    for pos in memchr::memchr_iter(b'/', bytes) {
+        let parent = &bytes[..pos];
+        if packed.get(RefName::new(parent)?).is_some() {
+            return Ok(Some(conflict(bytes, parent, None)));
+        }
+    }
+    Ok(None)
+}
+
+fn locked_pending(requested: RefName<'_>, name: &[u8], child: &[u8]) -> Error {
+    let requested = String::from_utf8_lossy(requested.as_bytes());
+    Error::invalid(format!("cannot lock ref '{requested}': {}", pending_conflict(name, child)))
+}
+
+pub(crate) fn pending_child<'a>(names: &'a BTreeSet<Vec<u8>>, name: &[u8]) -> Option<&'a [u8]> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut prefix = name.to_vec();
+    prefix.push(b'/');
+    let first =
+        names.range::<[u8], _>((std::ops::Bound::Included(prefix.as_slice()), std::ops::Bound::Unbounded)).next()?;
+    first.starts_with(&prefix).then_some(first.as_slice())
 }
 
 pub(crate) fn pending_conflict(parent: &[u8], child: &[u8]) -> Error {
