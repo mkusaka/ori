@@ -171,9 +171,18 @@ def compare(base, git, candidate, kind, scenario, row=None):
         row = {}
     row.update(steps=0, fsck={})
     # A one-byte difference in a clone URL can change reftable compaction.
-    repos = [Repo(base/side,git,kind) for side in ('client-a','client-b')]
+    build = lambda: [Repo(base/side,git,kind) for side in ('client-a','client-b')]
+    repos = build()
     try:
         result, detail = run_steps(base, repos, candidate, scenario, row)
+        if result == 'failed' and not row['steps'] and detail.startswith('fixture/'):
+            # Git made both sides and no client has run yet. Some hosts rarely
+            # change a file time after it was indexed. Build them again, once.
+            row['rebuilt'] = detail
+            for side in ('client-a','client-b'):
+                shutil.rmtree(base/side)
+            repos = build()
+            result, detail = run_steps(base, repos, candidate, scenario, row)
     except Exception:
         # An assertion in a generator can fail after the client has already written.
         result, detail = 'failed', traceback.format_exc()
