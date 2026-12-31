@@ -211,32 +211,34 @@ pub(super) fn start(
     Err(Error::invalid("too many remote helper capabilities"))
 }
 
-// Accept only disjoint sources and private destinations, independent of advertisement order.
+// Preserve source precedence while requiring disjoint private destinations.
 fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     // Preserve branch-first planning for the two wildcard namespaces.
-    if specs.len() == 2 && specs[0].starts_with(b"refs/tags/*:") {
+    if specs.len() == 2 && specs[0].starts_with(b"refs/tags/*:") && specs[1].starts_with(b"refs/heads/") {
         specs.swap(0, 1);
     }
     let mut sources = std::collections::HashSet::new();
     let mut destinations = Vec::new();
-    let mut heads = 0;
-    let mut tags = 0;
+    let mut keep = Vec::new();
+    let mut heads = false;
     for raw in &specs {
         let mut fields = raw.splitn(2, |&b| b == b':');
         let source = fields.next().unwrap_or_default();
         let Some(dst) = fields.next().filter(|name| name.starts_with(b"refs/private/")) else {
             return Vec::new();
         };
-        if !sources.insert(source) {
-            return Vec::new();
-        }
-        if source.starts_with(b"refs/heads/") {
-            heads += 1;
+        let covered = if source.starts_with(b"refs/heads/") {
+            heads = true;
+            sources.contains(b"refs/heads/*".as_slice())
         } else if source.starts_with(b"refs/tags/") {
-            tags += 1;
-        } else if source != b"HEAD" {
+            sources.contains(b"refs/tags/*".as_slice())
+        } else if source == b"HEAD" {
+            false
+        } else {
             return Vec::new();
-        }
+        };
+        // The first applicable helper mapping wins. Validate even fully shadowed destinations.
+        keep.push(!covered && sources.insert(source));
         // Compare whole namespace roots, including exact names that would block a directory.
         if raw.contains(&b'*') {
             if !matches!(source, b"refs/heads/*" | b"refs/tags/*") || !dst.ends_with(b"/*") {
@@ -247,13 +249,14 @@ fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
             destinations.push([dst, b"/"].concat());
         }
     }
-    if sources.contains(b"refs/heads/*".as_slice()) && heads != 1
-        || sources.contains(b"refs/tags/*".as_slice()) && (tags != 1 || heads == 0)
-    {
+    if sources.contains(b"refs/tags/*".as_slice()) && !heads {
         return Vec::new();
     }
     destinations.sort_unstable();
-    if destinations.windows(2).any(|pair| pair[1].starts_with(&pair[0])) { Vec::new() } else { specs }
+    if destinations.windows(2).any(|pair| pair[1].starts_with(&pair[0])) {
+        return Vec::new();
+    }
+    specs.into_iter().zip(keep).filter(|(_, keep)| *keep).map(|(spec, _)| spec).collect()
 }
 
 /// Archive starts directly with the argument batch, not upload-pack discovery.

@@ -49,10 +49,10 @@ def serve(mode):
                 specs.append((src, prefix+b'x'*(size-len(src)-1-len(prefix))))
                 remaining -= size
             assert sum(len(src)+1+len(dst) for src, dst in specs) == 65536 + (mode == 'overflow')
-        extra = {'duplicate': (MAIN, DEST[MAIN]), 'source': (MAIN, PRIVATE+b'other'),
+        extra = {'duplicate': (MAIN, DEST[MAIN]), 'source': (MAIN, DEST[ALIAS]),
                  'destination': (b'refs/heads/other', DEST[MAIN]), 'child': (b'refs/heads/other', DEST[MAIN]+b'/child'),
                  'parent': (b'refs/heads/other', PRIVATE+b'heads'), 'outside': (b'refs/heads/other', b'refs/heads/local'),
-                 'wild': (b'refs/heads/*', PRIVATE+b'other/*'), 'short': (b'other', PRIVATE+b'other'),
+                 'wild': (b'refs/heads/*', PRIVATE+b'heads/*'), 'short': (b'other', PRIVATE+b'other'),
                  'foreign': (b'refs/notes/other', PRIVATE+b'other')}
         if mode in extra:
             specs.append(extra[mode])

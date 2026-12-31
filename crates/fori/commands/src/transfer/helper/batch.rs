@@ -347,6 +347,7 @@ impl Batch {
         }
         let mut remaining = 64 * 1024;
         let mut expected = HashMap::new();
+        let mut overlap = false;
         let mut request = Vec::new();
         let guessing = inferred.is_some() || deferred.is_some();
         if guessing && !maps_head {
@@ -378,8 +379,10 @@ impl Batch {
                 } else {
                     b"refs/heads/*".as_slice()
                 };
-                let spec = mappings
-                    .get(branch.name.as_slice())
+                let exact = mappings.get(branch.name.as_slice());
+                // Fully shadowed literals were removed while reading capabilities.
+                overlap |= exact.is_some() && branch.name != b"HEAD" && mappings.contains_key(wildcard);
+                let spec = exact
                     .or_else(|| mappings.get(wildcard))
                     .ok_or_else(|| Error::unsupported("selection outside private helper mapping"))?;
                 let name = spec.mapped(&branch.name)?.ok_or_else(|| Error::invalid("unmapped helper ref"))?;
@@ -402,7 +405,14 @@ impl Batch {
         if expected.is_empty() {
             return Err(Error::invalid("requested helper branch not found"));
         }
-        if has_exact {
+        if overlap {
+            // Clone applies all matching specs. Give it only the winners, with a bounded literal count.
+            if expected.len() > 128 {
+                return Err(Error::unsupported("large overlapping helper mapping"));
+            }
+            private = expected.iter().map(|(dst, row)| [row.name.as_slice(), b":", dst.as_ref()].concat()).collect();
+            private.sort_unstable();
+        } else if has_exact {
             // Unused exact mappings must not select extra refs. Wildcards apply to the narrowed listing.
             private.retain(|raw| {
                 raw.contains(&b'*')
