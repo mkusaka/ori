@@ -20,7 +20,7 @@ pub(super) fn parse(raw: &[u8]) -> Option<u64> {
         .and_then(|v| v.parse().ok())
         .and_then(|n| Timestamp::from_second(n).ok())
         .unwrap_or_else(Timestamp::now);
-    relative(text, now, TimeZone::try_system().ok()?)
+    relative(text, now, fori_repo::local_zone())
 }
 
 fn absolute(text: &str) -> Option<u64> {

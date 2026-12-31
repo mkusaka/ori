@@ -140,7 +140,7 @@ impl<H: HashKind> Import<'_, H> {
                 return Err(bad());
             }
             let now = jiff::Timestamp::now();
-            let minutes = jiff::tz::TimeZone::try_system().map_err(|_| bad())?.to_offset(now).seconds() / 60;
+            let minutes = fori_repo::local_zone().to_offset(now).seconds() / 60;
             let sign = if minutes < 0 { '-' } else { '+' };
             let offset = minutes.unsigned_abs();
             write!(identity, "{} {sign}{:02}{:02}", now.as_second(), offset / 60, offset % 60).map_err(output_error)?;

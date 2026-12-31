@@ -75,10 +75,7 @@ pub(super) fn encode<H: HashKind>(
 ) -> Result<Vec<u8>> {
     let count = u16::try_from(entries.len()).map_err(|_| large())?;
     let timestamp = jiff::Timestamp::new(i64::try_from(stamp).map_err(|_| large())?, 0).map_err(|_| large())?;
-    let zone = match std::env::var("TZ").as_deref() {
-        Ok("UTC" | "UTC0" | "GMT" | "GMT0") => jiff::tz::TimeZone::UTC,
-        _ => jiff::tz::TimeZone::system(),
-    };
+    let zone = fori_repo::local_zone();
     let local = zone.to_datetime(timestamp);
     let date = (i32::from(local.day()) + 32 * i32::from(local.month()) + 512 * (i32::from(local.year()) - 1980)) as u16;
     let time = (i32::from(local.second()) / 2 + 32 * i32::from(local.minute()) + 2048 * i32::from(local.hour())) as u16;

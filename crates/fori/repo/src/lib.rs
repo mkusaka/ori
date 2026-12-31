@@ -5,7 +5,7 @@ mod child;
 pub use child::parameters as child_parameters;
 mod config;
 mod date;
-pub use date::{parse as parse_date, unit_seconds};
+pub use date::{local_zone, parse as parse_date, unit_seconds};
 mod hooks;
 mod identity;
 pub fn hostname() -> Option<std::ffi::OsString> {

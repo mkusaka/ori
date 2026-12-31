@@ -87,7 +87,7 @@ fn cutoff(value: &[u8]) -> Result<u64> {
     };
     let invalid = || Error::unsupported("blame color date");
     let n = std::str::from_utf8(count).ok().and_then(|s| s.parse::<u32>().ok()).ok_or_else(invalid)?;
-    let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+    let zone = fori_repo::local_zone();
     let now = jiff::Timestamp::now().to_zoned_datetime(zone.clone());
     // Normalize days past the end of the target month into the next month.
     let months = jiff::Span::new().try_months(i64::from(n)).map_err(|_| invalid())?;

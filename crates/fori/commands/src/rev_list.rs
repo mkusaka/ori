@@ -152,7 +152,7 @@ pub(crate) fn approximate(text: &str, author: bool) -> Result<u64> {
         && (matches!(unit, "month" | "year") || fori_repo::unit_seconds(unit.as_bytes()).is_some())
     {
         if matches!(unit, "month" | "year") {
-            let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+            let zone = fori_repo::local_zone();
             let local = now.to_zoned_datetime(zone.clone()).datetime();
             // Normalize overflow like mktime (March 31 minus a month can land in March).
             let months = i64::from(amount) * if unit == "year" { 12 } else { 1 };
@@ -169,7 +169,7 @@ pub(crate) fn approximate(text: &str, author: bool) -> Result<u64> {
         let age = u64::from(amount).checked_mul(seconds).ok_or_else(invalid)?;
         return u64::try_from(now.as_second()).ok().and_then(|n| n.checked_sub(age)).ok_or_else(invalid);
     }
-    let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+    let zone = fori_repo::local_zone();
     let current = now.to_zoned_datetime(zone.clone()).datetime();
     let weekday = |name: &str| {
         ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]

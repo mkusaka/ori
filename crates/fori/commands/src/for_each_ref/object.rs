@@ -360,7 +360,7 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
                 Err(_) => return Err(invalid()),
             };
             if matches!(arg, b"human" | b"human-local") && year_shift == 0 {
-                let system = jiff::tz::TimeZone::system();
+                let system = fori_repo::local_zone();
                 let now = jiff::Timestamp::new(date_now(), 0).map_err(|_| invalid())?.to_zoned_datetime(system.clone());
                 let date = if arg == b"human-local" {
                     jiff::Timestamp::new(stamp, 0).map_err(|_| invalid())?.to_zoned_datetime(system)
@@ -396,9 +396,15 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
                 return Ok(());
             }
             if arg == b"local" || arg.ends_with(b"-local") || arg.starts_with(b"format-local:") {
-                let time = jiff::Timestamp::new(stamp, 0)
-                    .map_err(|_| invalid())?
-                    .to_zoned_datetime(jiff::tz::TimeZone::system());
+                let mut time =
+                    jiff::Timestamp::new(stamp, 0).map_err(|_| invalid())?.to_zoned_datetime(fori_repo::local_zone());
+                // As in Git date.c:tm_to_time_t, local years outside this range have no offset.
+                if !(1970..2100).contains(&time.year()) {
+                    if arg == b"raw-local" {
+                        return write!(out, "{stamp} +0000").map_err(output_error);
+                    }
+                    time = time.datetime().to_zoned_datetime(jiff::tz::TimeZone::UTC).map_err(|_| invalid())?;
+                }
                 if let Some(pattern) = arg.strip_prefix(b"format-local:") {
                     let value =
                         jiff::fmt::strtime::format(pattern, &time).map_err(|_| Error::unsupported("date format"))?;

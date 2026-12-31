@@ -475,7 +475,7 @@ fn ssh_verify(
             .ok()
             .and_then(|t| jiff::Timestamp::from_second(t).ok())
             .ok_or_else(|| Error::invalid("invalid signature time"))?;
-        let zone = jiff::tz::TimeZone::try_system().map_err(|_| Error::invalid("invalid local time zone"))?;
+        let zone = fori_repo::local_zone();
         format!("-Overify-time={}", time.to_zoned_datetime(zone).strftime("%Y%m%d%H%M%S"))
     };
     let mut find = Provider::Ssh.command(ctx)?;

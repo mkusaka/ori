@@ -1,5 +1,6 @@
 use fori_core::{Error, Result};
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, sync::OnceLock};
 
 /// Fixed-duration units only. Each date grammar handles plurals and overflow.
 pub fn unit_seconds(unit: &[u8]) -> Option<u64> {
@@ -72,8 +73,29 @@ fn named_zone(s: &str) -> Option<i32> {
         },
     )
 }
-fn local() -> Result<TimeZone> {
-    TimeZone::try_system().map_err(|_| Error::unsupported("system time zone"))
+/// The zone of localtime(3), for Git's local dates. Jiff finds the same zone
+/// through an index of the whole database; only one of its files is needed.
+pub fn local_zone() -> TimeZone {
+    static ZONE: OnceLock<TimeZone> = OnceLock::new();
+    ZONE.get_or_init(|| zone(std::env::var_os("TZ").as_deref())).clone()
+}
+fn zone(value: Option<&OsStr>) -> TimeZone {
+    let read = |path: &Path| TimeZone::tzif("Local", &std::fs::read(path).ok()?).ok();
+    let Some(value) = value else { return read(Path::new("/etc/localtime")).unwrap_or(TimeZone::UTC) };
+    let name = value.as_bytes().strip_prefix(b":").unwrap_or(value.as_bytes());
+    if name.is_empty() {
+        return TimeZone::UTC;
+    }
+    // An absolute name replaces the directory. As in the C library a file wins
+    // over a rule, a rule without dates changes as in the United States, and
+    // anything else is UTC.
+    let directory = std::env::var_os("TZDIR").unwrap_or_else(|| "/usr/share/zoneinfo".into());
+    read(&Path::new(&directory).join(OsStr::from_bytes(name)))
+        .or_else(|| {
+            let rule = std::str::from_utf8(name).ok()?;
+            TimeZone::posix(rule).or_else(|_| TimeZone::posix(&format!("{rule},M3.2.0,M11.1.0"))).ok()
+        })
+        .unwrap_or(TimeZone::UTC)
 }
 fn calendar(s: &str) -> Option<(i16, i8, i8)> {
     let sep = s.bytes().find(|b| !b.is_ascii_digit())?;
@@ -242,7 +264,7 @@ pub fn parse(raw: &str) -> Result<String> {
         let now = Timestamp::now();
         return Ok(format_date(
             now.as_second().try_into().map_err(|_| invalid())?,
-            local()?.to_offset(now).seconds() / 60,
+            local_zone().to_offset(now).seconds() / 60,
         ));
     }
     if let Some((number, tz)) = s.strip_prefix('@').and_then(|s| s.split_once(' '))
@@ -258,7 +280,11 @@ pub fn parse(raw: &str) -> Result<String> {
     let utc = date.to_zoned_datetime(TimeZone::UTC).map_err(|_| invalid())?.timestamp().as_second();
     let minutes = match zone {
         Some(z) => z,
-        None => date.to_zoned_datetime(local()?).map_err(|_| invalid())?.offset().seconds() / 60,
+        // Inside a skipped hour the offset in force afterwards is not the one applied.
+        None => {
+            let local = date.to_zoned_datetime(local_zone()).map_err(|_| invalid())?.timestamp().as_second();
+            ((utc - local) / 60) as i32
+        }
     };
     let stamp = if epoch { utc } else { utc - i64::from(minutes) * 60 };
     if !(0..=4_102_444_799).contains(&stamp) {

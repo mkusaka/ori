@@ -40,7 +40,7 @@ fn info<H: HashKind>(
     raw.clear();
     if id.is_null() {
         let now = jiff::Timestamp::now();
-        let zone = jiff::tz::TimeZone::try_system().map_err(|_| Error::unsupported("system time zone"))?;
+        let zone = fori_repo::local_zone();
         let offset = zone.to_offset(now).seconds() / 60;
         let sign = if offset < 0 { '-' } else { '+' };
         let minutes = offset.unsigned_abs();

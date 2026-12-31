@@ -10,7 +10,7 @@ fn threshold(value: &[u8]) -> Result<u64> {
         return crate::prune::expiry(value);
     }
     let invalid = |_| Error::invalid("invalid pseudo-merge month");
-    let zone = jiff::tz::TimeZone::try_system().map_err(invalid)?;
+    let zone = fori_repo::local_zone();
     let now = jiff::Timestamp::now().to_zoned_datetime(zone.clone());
     // Normalize excess days into the following month, as for Git's approxidate.
     let date = now

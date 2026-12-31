@@ -117,7 +117,7 @@ impl Options {
             }
         }
         let suffix = if let Some(pattern) = suffix {
-            let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+            let now = jiff::Timestamp::now().to_zoned_datetime(fori_repo::local_zone());
             let value = jiff::fmt::strtime::format(pattern, &now)
                 .map_err(|_| Error::refused("--suffix: unsupported date format"))?;
             if value.contains('/') {

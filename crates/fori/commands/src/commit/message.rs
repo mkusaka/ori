@@ -598,9 +598,7 @@ fn author_date(value: &str) -> Result<String> {
             let stamp =
                 jiff::Timestamp::from_second(i64::try_from(seconds).map_err(|_| Error::invalid("invalid date"))?)
                     .map_err(|_| Error::invalid("invalid date"))?;
-            let local = stamp.to_zoned_datetime(
-                jiff::tz::TimeZone::try_system().map_err(|_| Error::unsupported("system time zone"))?,
-            );
+            let local = stamp.to_zoned_datetime(fori_repo::local_zone());
             return Ok(format!("{seconds} {}", local.strftime("%z")));
         }
         Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {

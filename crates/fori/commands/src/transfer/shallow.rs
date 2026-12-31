@@ -43,7 +43,7 @@ fn timestamp(raw: &[u8]) -> Result<u64> {
         let clock = now
             .and_then(|s| jiff::Timestamp::from_second(s.try_into().ok()?).ok())
             .unwrap_or_else(jiff::Timestamp::now)
-            .to_zoned_datetime(jiff::tz::TimeZone::system());
+            .to_zoned_datetime(fori_repo::local_zone());
         dated = format!("{text} {}", clock.strftime("%H:%M:%S"));
         &dated
     } else if compact {

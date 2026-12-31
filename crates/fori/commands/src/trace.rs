@@ -425,7 +425,7 @@ impl Session {
         let location = std::panic::Location::caller();
         let line = location.line();
         let header = |width| {
-            let time = now.to_zoned_datetime(jiff::tz::TimeZone::system());
+            let time = now.to_zoned_datetime(fori_repo::local_zone());
             format!("{} {:<width$}", time.strftime("%H:%M:%S%.6f"), format!("trace.rs:{line}"))
         };
         if self.normal.on() && !normal.is_empty() {
@@ -860,7 +860,7 @@ fn legacy_prefix(bare: bool) -> String {
     if bare {
         return String::new();
     }
-    let local = Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+    let local = Timestamp::now().to_zoned_datetime(fori_repo::local_zone());
     format!("{} {:24}", local.strftime("%H:%M:%S%.6f"), format!("trace.rs:{}", line!()))
 }
 

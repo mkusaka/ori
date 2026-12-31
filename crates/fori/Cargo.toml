@@ -27,7 +27,7 @@ dns-lookup = "3"
 http-body-util = "0.1"
 hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1", "http2"] }
 inotify = { version = "0.11.5", default-features = false }
-jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 memchr = "2.8.4"
 nix = { version = "0.32", default-features = false }
 notify = "9.0.1"

@@ -22,6 +22,27 @@ def timezones(r):
         yield step('var', 'GIT_AUTHOR_IDENT')
 
 
+def zone_lookup(r):
+    # Boundaries of 1970, 2100 and summer time, for each way to name a zone.
+    seconds = (0, 86400, 1585443599, 1585443600, 1603587599, 1603587600, 4102444799, 4102444800)
+    for n in seconds:
+        r.env['GIT_AUTHOR_DATE'] = r.env['GIT_COMMITTER_DATE'] = f'@{n} +0000'
+        r.setup('commit', '-q', '--allow-empty', '-m', str(n))
+    paris = '/usr/share/zoneinfo/Europe/Paris'
+    zones = (None, '', ':', 'Europe/Paris', ':Europe/Paris', paris, ':' + paris, '../zoneinfo/Asia/Tokyo',
+             'EST5EDT', 'EST5EDT,M3.2.0,M11.1.0', '<+0330>-3:30', 'JST-9', 'GMT+3', 'UTC0',
+             'Nope/Zone', 'nonsense', '/nonexistent', '/etc/passwd', 'Asia', 'Asia/Tokyo ')
+    for zone in zones:
+        r.env.pop('TZ', None)
+        if zone is not None:
+            r.env['TZ'] = zone
+        for form in ('iso-local', 'raw-local', 'format-local:%H:%M %z'):
+            yield step('log', '--format=%ad', '--date=' + form)
+        for date in ('2020-07-03 13:07:00', '2020-03-29 02:30:00', '1970-01-01 00:00:00', '1969-12-31 12:00:00'):
+            r.env['GIT_AUTHOR_DATE'] = date
+            yield step('var', 'GIT_AUTHOR_IDENT')
+
+
 def expiry(r):
     seed(r)
     bad = '1 day 18446744073709551615 seconds ago'
@@ -61,6 +82,6 @@ def locales(r):
         yield step('ls-files', '-z')
 
 
-cases = {'platform.booleans': booleans, 'platform.timezones': timezones,
+cases = {'platform.booleans': booleans, 'platform.timezones': timezones, 'platform.zone-lookup': zone_lookup,
          'platform.git-paths': git_paths, 'platform.locales': locales,
          'platform.expiry': expiry}

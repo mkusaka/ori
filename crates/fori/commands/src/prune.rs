@@ -602,7 +602,7 @@ fn weekday(unit: &[u8]) -> Option<i8> {
 
 fn calendar_cutoff(now: u64, calendar: Calendar) -> Result<u64> {
     let invalid = || Error::unsupported("calendar expiry");
-    let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+    let zone = fori_repo::local_zone();
     let stamp = jiff::Timestamp::from_second(i64::try_from(now).map_err(|_| invalid())?).map_err(|_| invalid())?;
     let local = stamp.to_zoned_datetime(zone.clone()).datetime();
     let mut back = 0;
@@ -820,7 +820,7 @@ pub(super) fn expiry(value: &[u8]) -> Result<u64> {
         let invalid = || Error::unsupported("expiry date");
         let date = jiff::civil::Date::strptime("%m-%d-%Y", value).map_err(|_| invalid())?;
         // Date-only expiry keeps the current local clock, not midnight.
-        let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+        let zone = fori_repo::local_zone();
         let now = jiff::Timestamp::now().to_zoned_datetime(zone);
         if date.year() < 1970 || date > now.date() || date.strftime("%m-%d-%Y").to_string() != value {
             return Err(invalid());
@@ -837,7 +837,7 @@ pub(super) fn expiry(value: &[u8]) -> Result<u64> {
     }
     if unit == "month" {
         let invalid = || Error::unsupported("calendar expiry");
-        let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+        let zone = fori_repo::local_zone();
         let now = jiff::Timestamp::now().to_zoned_datetime(zone);
         // Normalize overflow days like mktime rather than clamping to month end.
         let months = jiff::Span::new().try_months(i64::try_from(n).map_err(|_| invalid())?).map_err(|_| invalid())?;

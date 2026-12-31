@@ -116,7 +116,7 @@ impl Selector {
         } else {
             let now = jiff::Timestamp::from_second(crate::for_each_ref::object::date_now())
                 .map_err(|_| missing())?
-                .to_zoned_datetime(jiff::tz::TimeZone::system());
+                .to_zoned_datetime(fori_repo::local_zone());
             let clock = now.strftime("%H:%M:%S");
             fori_repo::parse_date(&format!("{value} {clock}"))
         }
