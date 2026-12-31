@@ -904,10 +904,11 @@ class MixedJobs(unittest.TestCase):
             self.assertIn('if: *full', workflow.split(f'\n  {job}:', 1)[1].split('runs-on:', 1)[0])
         self.assertIn("if: &counts github.event_name != 'push' || github.ref != 'refs/heads/main'", workflow)
 
-    def test_proof_headers_use_configured_mac_with_hosted_fallback(self):
+    def test_proof_headers_use_matching_runners_with_hosted_fallback(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/proofs.yml').read_text()
         headers = workflow.split('\n  headers:', 1)[1].split('\n  plan:', 1)[0]
-        self.assertIn("runs-on: ${{ matrix.os == 'macos-26' && vars.FORI_MACOS || matrix.os }}", headers)
+        self.assertIn("runs-on: ${{ matrix.os == 'macos-26' && vars.FORI_MACOS || "
+                      "matrix.os == 'ubuntu-24.04-arm' && vars.FORI_LINUX_ARM || matrix.os }}", headers)
 
     def test_writer_outputs_share_only_matching_platforms(self):
         systems = {'x64': 'ubuntu-24.04', 'arm': 'ubuntu-24.04-arm', 'macos': 'macos-26'}

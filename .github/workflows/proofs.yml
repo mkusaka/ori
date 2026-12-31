@@ -125,7 +125,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, macos-26]
-    runs-on: ${{ matrix.os == 'macos-26' && vars.FORI_MACOS || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-26' && vars.FORI_MACOS || matrix.os == 'ubuntu-24.04-arm' && vars.FORI_LINUX_ARM || matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -139,7 +139,7 @@ jobs:
     permissions:
       contents: read
     name: Shares
-    runs-on: &linux ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04-arm' }}
+    runs-on: &linux ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 30
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -182,7 +182,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 15
+      max-parallel: 8
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env: {SHARE: '${{ matrix.share }}/${{ matrix.of }}'}
     steps:
@@ -208,12 +208,12 @@ jobs:
     name: All items, each with a result
     needs: [plan, proofs]
     if: always() && needs.plan.outputs.any
-    runs-on: ubuntu-24.04-arm
+    runs-on: *linux
     timeout-minutes: 10
     steps:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {pattern: 'results-*', path: /tmp/results}
+        with: {pattern: 'results-*', path: '${{ runner.temp }}/results'}
       - run: |
           sh compat/verify/ci.sh list >items
-          python3 -B compat/verify/count.py --total items /tmp/results
+          python3 -B compat/verify/count.py --total items "$RUNNER_TEMP/results"

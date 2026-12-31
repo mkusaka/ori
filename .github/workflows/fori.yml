@@ -1009,9 +1009,9 @@ jobs:
           path: ${{ steps.logs.outputs.dir }}/fori-faults-*.txt
           if-no-files-found: error
   count-plan:
-    # Only this hosted job needs a token for artifacts from earlier runs.
+    # Keep PRs on hosted runners; only this job reads artifacts from earlier runs.
     if: *counts
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     permissions:
       contents: read
       actions: read

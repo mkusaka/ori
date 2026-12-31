@@ -244,11 +244,26 @@ class RunnerPlacement(unittest.TestCase):
         self.assertEqual(runner(bench, 'sample-macos'), '${{ matrix.replica.os }}')
         self.assertEqual(runner(bench, 'sample'),
                          "${{ needs.plan.outputs.pilot == 'pool' && vars.FORI_LINUX_ARM || matrix.replica.os }}")
-        self.assertEqual(runner(WORKFLOW, 'count-plan'), 'ubuntu-24.04-arm')
+        self.assertEqual(runner(WORKFLOW, 'count-plan'),
+                         "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || "
+                         "github.event_name == 'schedule') && vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}")
         self.assertIn("vars.FORI_LINUX_X64 || 'ubuntu-24.04'", runner(WORKFLOW, 'static-tools'))
         for job in ('faults', 'counts'):
             self.assertEqual(runner(WORKFLOW, job), '*linux-x64')
 
+    def test_proof_pool_caps_concurrency_not_share_count(self):
+        workflow = (ROOT / '.github/workflows/proofs.yml').read_text()
+        plan, rest = workflow.split('\n  plan:\n')[1].split('\n  proofs:\n')
+        shares, total = rest.split('\n  total:\n')
+        self.assertIn("runs-on: &linux ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}", plan)
+        for job in (shares, total):
+            self.assertIn('runs-on: *linux', job)
+        self.assertIn('max-parallel: 8\n      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}', shares)
+        self.assertIn('fail-fast: false', shares)
+        self.assertIn('sh compat/verify/ci.sh run "$SHARE"', shares)
+        self.assertIn('if: always() && needs.plan.outputs.any', total)
+        self.assertIn("pattern: 'results-*', path: '${{ runner.temp }}/results'", total)
+        self.assertIn('count.py --total items "$RUNNER_TEMP/results"', total)
 
     def test_hour_pilots_are_explicit_and_linux_only(self):
         bench = (ROOT / '.github/workflows/fori-bench.yml').read_text()

@@ -58,8 +58,9 @@ installing them. The workflow runs this advisory check even on a tool cache hit.
 
 ### Where the proofs run
 
-In GitHub Actions (`.github/workflows/proofs.yml`), the proofs run on Linux x86_64 when
-`FORI_LINUX_X64` names a runner, otherwise on Linux arm64. The tools cache is keyed by
+In GitHub Actions (`.github/workflows/proofs.yml`), Linux jobs use `FORI_LINUX_ARM`
+when set, otherwise `ubuntu-24.04-arm`. Each run schedules at most eight shares at a
+time without reducing the number of shares. The tools cache is keyed by
 architecture and the contents of `tools.sh`. The weekly schedule runs all items; a manual run
 runs all of them or those named. The workflow's path filters decide which main pushes qualify.
 Main pushes share a queue without cancelling the running job. A newer pending push can replace
