@@ -617,5 +617,9 @@ fn install<'a, H: HashKind>(
     {
         return Err(Error::invalid("submodule checkout failed"));
     }
+    if public.is_none() {
+        check_parent()?;
+        checkout.check_result(&child.repo, id)?;
+    }
     Ok(child)
 }

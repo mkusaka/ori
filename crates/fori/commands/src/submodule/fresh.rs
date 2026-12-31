@@ -67,7 +67,7 @@ impl Pools {
         let git = Repository::resolve_git_dir(path, &path.join(".git"))?.unwrap_or_else(|| path.to_owned());
         let admin = git.canonicalize().map_err(|e| Error::io("resolve", &git, e))?;
         let objects = admin.join("objects");
-        let identity = reconnect::identity(&objects)?;
+        let identity = super::children::identity(&objects)?;
         Ok((objects, identity))
     }
 
@@ -1044,6 +1044,8 @@ impl<H: HashKind> Fresh<H> {
                 if switch::checkout_reconnected(&mut child, target, &verify)? != ExitStatus::Success {
                     return Err(Error::invalid("staged submodule checkout failed"));
                 }
+                check_parent()?;
+                checkout.check_result(&child.repo, self.target)?;
                 child
             }
             Source::Retained(plan) => {

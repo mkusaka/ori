@@ -3233,6 +3233,96 @@ def populated_peer(base, trace, table, seed, mode, case):
     r.git('-C sub fsck --strict')
 
 
+def checkout_result_peer(base, trace, table, seed, mode, case):
+    r = Repo(base/mode/case, FORI, trace, table, seed=seed)
+    nested = mode == 'nested'
+    path = 'middle/sub' if nested else 'sub'
+    root = r.root/path
+    admin = r.dot/('modules/parent/modules/sub' if nested else 'modules/sub')
+    target = r.git(('-C middle ' if nested else '') + 'rev-parse :sub').decode()
+    command = '-c protocol.file.allow=always submodule update --init --ref-format=' + ('reftable' if table else 'files')
+    if nested:
+        command += ' --recursive'
+    elif mode == 'staged':
+        command += ' --single-branch'
+    elif mode == 'force':
+        command += ' --force'
+    if case == 'quiet':
+        command += ' -q'
+    actions = {
+        'head': 'git update-ref --no-deref HEAD ' + r.a,
+        'quiet': 'git update-ref --no-deref HEAD ' + r.a,
+        'attach': 'git branch peer HEAD && git symbolic-ref HEAD refs/heads/peer',
+        'pointer': 'cp .git replacement && mv replacement .git && ln .git saved',
+        'pin': 'git -C .. update-index --cacheinfo 160000,' + r.a + ',sub',
+        'outer': 'git -C ../.. update-index --cacheinfo 160000,' + r.a + ',middle',
+        'unrelated': 'git branch peer HEAD && git config peer.extra yes && echo keep >extra',
+        'clean': ':',
+    }
+
+    def install():
+        # Introduce the hook only after the child exists, including on a first checkout.
+        hook = admin/'hooks/post-checkout'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\nset -e\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR\n'
+                        'echo "$2" >called\n' + actions[case] + '\necho done >>called\n')
+        hook.chmod(0o755)
+
+    ok = case in ('unrelated', 'clean')
+    lock = str(admin.relative_to(r.dot)/'index.lock')
+    message = f"Submodule path '{path}': checked out '{target}'\n".encode()
+    result = r.overlap(command, 'after-create ' + lock, 'rev-parse HEAD', pause_candidate=True, held=[lock],
+                       receipt=install, success=(ok, True), expected_stdout=message if ok else b'')
+    check((root/'called').read_text().splitlines() == [target, 'done'], (mode, case, r.gated_stderr))
+    args = '-C ' + path + ' '
+    expected = r.a if case in ('head', 'quiet') else target
+    check(r.git(args + 'rev-parse HEAD').decode() == expected, (mode, case, 'lost HEAD'))
+    if mode == 'fetch':
+        check(r.git(args + 'rev-parse origin/main').decode() == target, mode)
+    if case == 'pointer':
+        check((root/'.git').samefile(root/'saved'), mode)
+    if case == 'attach':
+        check(r.git(args + 'symbolic-ref HEAD') == b'refs/heads/peer', mode)
+    else:
+        check(r.run(args + 'symbolic-ref -q HEAD').returncode == 1, (mode, case))
+    if case == 'pin':
+        check(r.git(('-C middle ' if nested else '') + 'rev-parse :sub').decode() == r.a, mode)
+    if case == 'outer':
+        check(r.git('rev-parse :middle').decode() == r.a, mode)
+    if case == 'unrelated':
+        check(r.git(args + 'config peer.extra') == b'yes' and (root/'extra').read_bytes() == b'keep\n', mode)
+    check(result == (0 if ok else 128, 0) and not r.errors, (mode, case, result, r.errors, r.gated_stderr))
+    check(b'not supported by fori yet' not in r.gated_stderr and not list(r.dot.rglob('*.lock')), case)
+    r.git('fsck --strict')
+    r.git(args + 'fsck --strict')
+    if nested:
+        r.git('-C middle fsck --strict')
+
+
+def checkout_result_peers(base, trace, table, populated):
+    retained = Repo(base/'retained-seed', FORI, trace, table, seed=populated)
+    retained.git('remote add origin ' + shlex.quote(str(populated.root)))
+    retained.git('submodule deinit -q -f sub')
+    fresh = Repo(base/'fresh-seed', FORI, trace, table, seed=retained)
+    shutil.rmtree(fresh.dot/'modules/sub')
+    outer = Repo(base/'outer', FORI, trace, table)
+    outer.env['GIT_DEFAULT_REF_FORMAT'] = populated.env['GIT_DEFAULT_REF_FORMAT']
+    outer.git('-c protocol.file.allow=always submodule add -q --name parent '
+              + shlex.quote(str(populated.root)) + ' middle')
+    outer.git('commit -qm parent')
+    outer.git('-C middle -c protocol.file.allow=always submodule update --init -q')
+    outer.git('-C middle/sub switch -q --detach HEAD^')
+    for mode, seed in (('local', populated), ('force', populated), ('nested', outer), ('retained', retained),
+                       ('direct', fresh), ('staged', fresh)):
+        cases = ['head', 'attach', 'pointer', 'pin', 'unrelated', 'clean']
+        if mode == 'nested':
+            cases.append('outer')
+        if mode in ('local', 'direct'):
+            cases.append('quiet')
+        for case in cases:
+            checkout_result_peer(base, trace, table, seed, mode, case)
+
+
 def populated_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     backend = 'reftable' if table else 'files'
@@ -3242,11 +3332,14 @@ def populated_peers(base, trace, table):
     seed.git('commit -qm register')
     seed.git('-C sub switch -q --detach HEAD^')
     check(seed.git('-C sub rev-parse --show-ref-format') == backend.encode(), backend)
+    checkout_result_peers(base/'result', trace, table, seed)
     for mode in ('local', 'force', 'fetch'):
         if mode == 'fetch':
             seed.git('-C ../origin commit --allow-empty -qm incoming')
             tip = seed.git('-C ../origin rev-parse HEAD').decode()
             seed.git('update-index --cacheinfo 160000,' + tip + ',sub')
+            for case in ('head', 'pin', 'unrelated', 'clean'):
+                checkout_result_peer(base/'result', trace, table, seed, mode, case)
         for case in ('parent', 'manifest', 'policy', 'attach', 'config', 'pointer', 'index', 'staged',
                      'introduce', 'rewrite', 'replace', 'directory', 'unrelated', 'borrow', 'unchanged'):
             populated_peer(base, trace, table, seed, mode, case)

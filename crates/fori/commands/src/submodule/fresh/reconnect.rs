@@ -4,7 +4,7 @@ use super::{Context, Error, HashKind, Id, Parent, Path, Repository, Result, Stam
 use crate::{
     effects::{claim::Claimed, gitlink},
     fetch::submodules::{PreparedUpdate, PublishedTarget, UpdateTarget, prepare_update},
-    submodule::children,
+    submodule::children::{self, identity},
 };
 use std::{ffi::OsString, io, path::PathBuf};
 
@@ -15,15 +15,6 @@ pub(super) struct Retained<H: HashKind> {
     identity: (u64, u64),
     former: Option<Vec<u8>>,
     fetch: Option<Box<PreparedUpdate<H>>>,
-}
-
-pub(super) fn identity(admin: &Path) -> Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = admin.symlink_metadata().map_err(|e| Error::io("inspect", admin, e))?;
-    if !meta.is_dir() {
-        return Err(Error::invalid("expected retained submodule directory"));
-    }
-    Ok((meta.dev(), meta.ino()))
 }
 
 // Keep the offline borrow graph fixed across reconnect. A clone can move its
@@ -72,9 +63,7 @@ impl Alternates {
 // Compare the original files at the new location, never adopt a public baseline.
 #[derive(PartialEq)]
 pub(crate) struct Checkout<H: HashKind> {
-    root: (u64, u64),
-    admin: (u64, u64),
-    gitfile: Option<Stamp>,
+    location: children::Location,
     config: Option<Stamp>,
     private_config: Option<Stamp>,
     alternates: Option<Box<Alternates>>,
@@ -88,13 +77,11 @@ impl<H: HashKind> Checkout<H> {
         let layout = &repo.layout;
         let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         let admin = &layout.git_dir;
-        if layout.common_dir != *admin || Repository::resolve_child_git_dir(root)?.as_ref() != Some(admin) {
+        if layout.common_dir != *admin || root.join(".git") == *admin {
             return Err(Error::invalid("submodule gitdir changed before checkout"));
         }
         Ok(Self {
-            root: identity(root)?,
-            admin: identity(admin)?,
-            gitfile: Stamp::get(&root.join(".git"))?,
+            location: children::Location::capture(repo)?,
             config: Stamp::get(&admin.join("config"))?,
             private_config: Stamp::get(&admin.join("config.worktree"))?,
             alternates: Alternates::capture(admin, retained)?,
@@ -113,7 +100,7 @@ impl<H: HashKind> Checkout<H> {
     }
 
     pub(super) fn check_admin(&self, admin: &Path) -> Result<()> {
-        if self.admin != identity(admin)?
+        if self.location.admin != identity(admin)?
             || self.config != Stamp::get(&admin.join("config"))?
             || self.private_config != Stamp::get(&admin.join("config.worktree"))?
             || self.alternates.as_ref().map(|a| a.stamp) != Stamp::get(&admin.join("objects/info/alternates"))?
@@ -136,14 +123,18 @@ impl<H: HashKind> Checkout<H> {
         }
         let current = Self::cloned(repo)?;
         if previous.layout.worktree.is_none() {
-            self.root = current.root;
+            self.location.root = current.location.root;
         }
-        self.gitfile = current.gitfile;
+        self.location.gitfile = current.location.gitfile;
         self.config = current.config;
         if self != current {
             return Err(Error::invalid("submodule changed during clone"));
         }
         Ok(current)
+    }
+
+    pub(crate) fn check_result(&self, repo: &Repository, target: Id<H>) -> Result<()> {
+        self.location.check_result(repo, target)
     }
 
     pub(crate) fn check(&self, repo: &Repository) -> Result<()> {
@@ -335,7 +326,10 @@ impl<H: HashKind> Retained<H> {
     pub(super) fn checkout(&mut self, child: &Context<'_>) -> Result<Checkout<H>> {
         let checkout = Checkout::capture(&child.repo, true)?;
         self.inputs.registered(child)?;
-        if checkout.head != self.head || checkout.admin != self.identity || checkout.alternates != self.alternates {
+        if checkout.head != self.head
+            || checkout.location.admin != self.identity
+            || checkout.alternates != self.alternates
+        {
             return Err(Error::invalid("retained submodule changed before checkout"));
         }
         Ok(checkout)
@@ -369,6 +363,7 @@ impl<H: HashKind> Retained<H> {
         {
             return Err(Error::invalid("unable to checkout retained submodule"));
         }
-        Ok(())
+        guard.check(&ctx.repo)?;
+        checkout.check_result(&child.repo, target)
     }
 }

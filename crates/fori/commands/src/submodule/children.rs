@@ -10,6 +10,55 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) fn identity(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.symlink_metadata().map_err(|e| Error::io("inspect submodule directory", path, e))?;
+    if !meta.is_dir() {
+        return Err(Error::invalid("expected submodule directory"));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[derive(PartialEq)]
+pub(super) struct Location {
+    pub(super) root: (u64, u64),
+    pub(super) admin: (u64, u64),
+    pub(super) gitfile: Option<Stamp>,
+}
+
+impl Location {
+    pub(super) fn capture(repo: &Repository) -> Result<Self> {
+        let layout = &repo.layout;
+        let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        let root_id = identity(root)?;
+        let admin = identity(&layout.git_dir)?;
+        let dot = root.join(".git");
+        let gitfile = if dot == layout.git_dir { None } else { Stamp::get(&dot)? };
+        if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&layout.git_dir) {
+            return Err(Error::invalid("submodule gitdir changed during checkout"));
+        }
+        Ok(Self { root: root_id, admin, gitfile })
+    }
+
+    pub(super) fn check(&self, repo: &Repository) -> Result<()> {
+        if *self != Self::capture(repo)? {
+            return Err(Error::invalid("submodule directory changed during update"));
+        }
+        Ok(())
+    }
+
+    // Checkout intentionally changes HEAD and the index. A successful hook
+    // can still move HEAD again or reconnect the path to a different child.
+    pub(super) fn check_result<H: HashKind>(&self, repo: &Repository, target: fori_core::Id<H>) -> Result<()> {
+        self.check(repo)?;
+        let head = crate::revision::head::<H>(&repo.layout)?;
+        if head.name != b"HEAD" || head.id != Some(target) {
+            return Err(Error::invalid("submodule HEAD changed during checkout"));
+        }
+        Ok(())
+    }
+}
+
 /// Discovery, not initialization or opening the retained storage of an absent child.
 pub(crate) struct Child<'a> {
     pub(crate) repo: Repository,

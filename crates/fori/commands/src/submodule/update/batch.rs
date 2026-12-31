@@ -3,7 +3,7 @@
 use super::{Context, Destination, Error, HashKind, Id, Move, PreparedUpdate, Result, prepare_update, switch};
 use crate::{prune_packed::Stamp, revision, submodule::children};
 use fori_repo::Repository;
-use std::{ffi::OsString, io, os::unix::fs::MetadataExt, path::Path};
+use std::{ffi::OsString, io, path::Path};
 
 // Force applies to the inspected index, not a peer's new staging while
 // a fetch or an earlier sibling's checkout was running.
@@ -12,18 +12,8 @@ pub(super) struct Checkout<H: HashKind> {
     tracking: Option<(Vec<u8>, fori_refs::Resolved<H>)>,
     discard: Vec<(Vec<u8>, Option<Stamp>)>,
     index: Option<Stamp>,
-    gitfile: Option<Stamp>,
     alternates: Option<Stamp>,
-    root: (u64, u64),
-    admin: (u64, u64),
-}
-
-fn directory(path: &Path) -> Result<(u64, u64)> {
-    let meta = path.symlink_metadata().map_err(|e| Error::io("inspect submodule directory", path, e))?;
-    if !meta.is_dir() {
-        return Err(Error::invalid("expected submodule directory"));
-    }
-    Ok((meta.dev(), meta.ino()))
+    pub(super) location: children::Location,
 }
 
 // Populated children can already have a symlink to an alternates file.
@@ -37,24 +27,16 @@ fn alternates(objects: &Path) -> Result<Option<Stamp>> {
     }
 }
 
-fn gitfile(root: &Path, admin: &Path) -> Result<Option<Stamp>> {
-    let dot = root.join(".git");
-    if dot == admin { Ok(None) } else { Stamp::get(&dot) }
-}
-
 impl<H: HashKind> Checkout<H> {
     pub(super) fn capture(repo: &Repository, name: Vec<u8>) -> Result<Self> {
         let layout = &repo.layout;
-        let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         Ok(Self {
             name,
             tracking: None,
             discard: Vec::new(),
             index: Stamp::get(&layout.index_file)?,
-            gitfile: gitfile(root, &layout.git_dir)?,
             alternates: alternates(&layout.objects_dir)?,
-            root: directory(root)?,
-            admin: directory(&layout.git_dir)?,
+            location: children::Location::capture(repo)?,
         })
     }
 
@@ -178,21 +160,8 @@ impl<H: HashKind> Checkout<H> {
         Ok(self)
     }
 
-    fn root<'a>(&self, repo: &'a Repository) -> Result<&'a Path> {
-        let layout = &repo.layout;
-        let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
-        if directory(root)? != self.root
-            || directory(&layout.git_dir)? != self.admin
-            || gitfile(root, &layout.git_dir)? != self.gitfile
-            || Repository::resolve_child_git_dir(root)?.as_ref() != Some(&layout.git_dir)
-        {
-            return Err(Error::invalid("submodule directory changed during update"));
-        }
-        Ok(root)
-    }
-
     pub(super) fn check_identity(&self, repo: &Repository, head: Option<Id<H>>) -> Result<()> {
-        self.root(repo)?;
+        self.location.check(repo)?;
         self.check_head(repo, head)
     }
 
@@ -210,7 +179,8 @@ impl<H: HashKind> Checkout<H> {
 
     pub(super) fn check(&self, repo: &Repository, overrides: &[OsString], head: Option<Id<H>>) -> Result<()> {
         let layout = &repo.layout;
-        let root = self.root(repo)?;
+        self.location.check(repo)?;
+        let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         let current = Repository::discover_child(root, overrides)?;
         if current.layout.git_dir != layout.git_dir
             || current.layout.common_dir != layout.common_dir

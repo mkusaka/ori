@@ -494,7 +494,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             let mut child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, ctx.out);
             let mut inputs = Parent::capture(&child)?;
             let verify = |repo: &Repository| {
-                parent.check(&ctx.repo)?;
+                parent.check(&ctx.repo).map_err(|e| match e.reason() {
+                    Reason::Invalid(_) => Error::invalid(format!("nested submodule inputs changed: {e}")),
+                    _ => e,
+                })?;
                 nested.checkout.check_identity(repo, Some(nested.head))
             };
             let guard = super::InitGuard { parent: &mut inputs, verify: &verify };
@@ -683,6 +686,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                     report_parents()?;
                     return Ok(status);
                 }
+                parent.check(&ctx.repo)?;
+                // A completed subtree no longer depends on its manifest or update policy.
+                for scope in scopes[i].iter().copied().chain(&active) {
+                    let ancestor = &scope.ancestor;
+                    ancestor.checkout.check_identity(&ancestor.repo, Some(ancestor.head))?;
+                }
+                checkout.location.check_result(&child.repo, target)?;
                 if !plan.opts.quiet {
                     child
                         .out
