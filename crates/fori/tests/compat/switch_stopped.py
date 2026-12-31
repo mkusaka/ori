@@ -784,8 +784,10 @@ def patch_name_peers(base, trace):
 
 def binary_deletion_peers(base, trace):
     for table in (False, True):
-        for forward in (False, True):
-            r = Repo(base/str(table)/str(forward), FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        for command, forward, combined in (('checkout -p', False, False), ('restore -ps HEAD^0', True, False),
+                                           ('checkout -p HEAD', False, True), ('restore -SWps HEAD^0', True, True)):
+            r = Repo(base/str(table)/str(combined)/str(forward), FORI, trace, table,
+                     algorithm='sha256' if table else 'sha1')
             one, two = r.root/'one', r.root/'two'
             one.write_bytes(b'original\0binary\n')
             r.git('add one')
@@ -797,6 +799,10 @@ def binary_deletion_peers(base, trace):
             else:
                 one.unlink()
             two.write_bytes(b'unsaved edit\n')
+            if combined:
+                r.git('add two')
+                if forward:
+                    one.write_bytes(b'unstaged\0binary\n')
             before = (r.dot/'index').read_bytes()
             receipts = []
 
@@ -807,9 +813,9 @@ def binary_deletion_peers(base, trace):
                 peer.replace(one)
                 receipts.append(one.stat())
 
-            command = 'restore -ps HEAD^0' if forward else 'checkout -p'
+            answers = b'y\ny\ny\n' if combined else b'y\ny\n'
             r.overlap(f'-c core.abbrev=no {command} -- one two', 'after-create index.lock', 'rev-parse HEAD',
-                      stdin=b'y\ny\n', pause_candidate=True, held=['index.lock'], receipt=replace,
+                      stdin=answers, pause_candidate=True, held=['index.lock'], receipt=replace,
                       success=(False, True), expected_status=128)
             check(not r.errors and len(receipts) == 1, r.errors)
             check(os.path.samestat(receipts[0], one.stat()) and one.read_bytes() == b'peer\0replacement\n', command)

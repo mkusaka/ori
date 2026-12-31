@@ -46,6 +46,8 @@ def path_inputs(base, trace, kind):
            'patch-manual': 'checkout -p one --no-auto-advance two',
            'patch-binary': 'restore -p -- one picture two',
            'patch-binary-delete': '-c core.abbrev=no restore -ps HEAD^0 -- one two',
+           'patch-binary-both': '-c core.abbrev=no checkout -p HEAD^0 -- one two',
+           'patch-binary-fallback': '-c core.abbrev=no restore -SWps HEAD^0 -- one two',
            'patch-names': ['checkout', '-p', '--', *names],
            'hard': 'reset --hard HEAD'}[kind]
     if kind.endswith('-optional'):
@@ -54,7 +56,8 @@ def path_inputs(base, trace, kind):
     writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
-               'patch-binary': b'y\ny\n', 'patch-binary-delete': b'y\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
+               'patch-binary': b'y\ny\n', 'patch-binary-delete': b'y\ny\n',
+               'patch-binary-both': b'y\ny\n', 'patch-binary-fallback': b'y\ny\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
                'patch-resolution-work': b'y\ny\n', 'patch-resolution-both': b'y\ny\ny\ny\n',
                'patch-side': b'y\ny\n', 'patch-style': b'y\ny\n',
                'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
@@ -74,10 +77,16 @@ def path_inputs(base, trace, kind):
     extra = {'patch-options': '-U1', 'patch-manual': '--no-auto-advance', 'patch-binary': 'picture'}.get(kind)
     if kind == 'patch-binary':
         (seed.dot/'info/attributes').write_bytes(b'picture -diff\n')
-    if kind == 'patch-binary-delete':
+    binary_delete = kind in ('patch-binary-delete', 'patch-binary-both', 'patch-binary-fallback')
+    if binary_delete:
         seed.git('update-index --force-remove one')
         seed.git('commit -qm absent')
+        if kind == 'patch-binary-both':
+            (seed.root/'one').write_bytes(b'unsaved\0binary\n')
         seed.git('add one')
+        if kind != 'patch-binary-delete':
+            (seed.root/'two').write_bytes(b'unsaved second\n')
+            seed.git('add two')
     if kind.startswith('overlay-'):
         extra = 'added'
     if kind == 'patch-selection':
@@ -105,7 +114,7 @@ def path_inputs(base, trace, kind):
         r = Repo(base/key, FORI, trace, table, seed=seed)
         a, b = [r.root/n for n in names]
         r.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
-        a.write_bytes(b'unsaved\0binary\n' if kind == 'patch-binary-delete' else b'unsaved first\n')
+        a.write_bytes(b'unsaved\0binary\n' if binary_delete else b'unsaved first\n')
         if kind in ('linked', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both', 'force-tree',
                     'cleared-source-list'):
             b.unlink()
@@ -119,27 +128,34 @@ def path_inputs(base, trace, kind):
     check(not p.returncode and not list(control.dot.glob('.fori-stage-*')), (cmd, p.stderr))
     if kind == 'delete':
         check(not (control.root/'dir').exists(), cmd)
-    elif kind == 'patch-binary-delete':
+    elif binary_delete:
         check(not outputs[0].exists() and outputs[1].read_bytes() == b'two\n', cmd)
-        check(control.git('show :one') == b'one', cmd)
+        if kind == 'patch-binary-both':
+            check(not control.git('ls-files one') and not p.stderr, p)
+        else:
+            check(control.git('show :one') == b'one', cmd)
+        if kind == 'patch-binary-fallback':
+            check(b'Apply them to the worktree anyway?' in p.stdout and b'does not match' in p.stderr, p)
+        check(control.git('show :two') == b'two', cmd)
     else:
         ending = b'\r\n' if kind in ('index', 'hard') else b'\n'
         check([path.read_bytes() for path in outputs] == [b'one' + ending, b'two' + ending], cmd)
     first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
     # A mixed batch retires the replacement before the pure deletion.
-    order = ('1', '0') if kind == 'patch-binary-delete' else ('0', '1')
+    order = ('1', '0') if binary_delete else ('0', '1')
     check((first[2], second[2]) == order, sites)
     targets = [second]
     if kind != 'delete':
-        written = names[1] if kind == 'patch-binary-delete' else names[0]
+        written = names[1] if binary_delete else names[0]
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', written), ('close', names[1])])
     if kind in ('selection-both', 'force-tree') or kind.endswith('-source-list'):
         check([control.git('show :' + name) for name in names] == [b'one', b'two'], cmd)
     if kind.startswith('patch-resolution-'):
         check(control.git('ls-files -u') == stages and not control.git('ls-files --resolve-undo'), cmd)
-    if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names', 'patch-list', 'patch-selection',
-                'patch-side', 'patch-style', 'patch-resolution-work', 'patch-resolution-both', 'patch-binary-delete'):
+    if binary_delete or kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names',
+                                 'patch-list', 'patch-selection', 'patch-side', 'patch-style',
+                                 'patch-resolution-work', 'patch-resolution-both'):
         # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('write', 'close'))
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -3199,6 +3215,7 @@ if __name__ == '__main__':
                      'patch-selection', 'patch-side', 'patch-style', 'patch-resolution-work', 'patch-resolution-both',
                      'overlay-work', 'overlay-both', 'patch-unlock',
                      'patch-options', 'patch-list', 'patch-manual', 'patch-binary', 'patch-binary-delete',
+                     'patch-binary-both', 'patch-binary-fallback',
                      'patch-names'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')

@@ -9,7 +9,7 @@ use crate::checkout_index::{self, Recipe};
 use crate::stage::Snapshot;
 use crate::{
     ExitStatus,
-    add::patch::{Edit, paint::Paint, patch_labels, patch_name, pieces::Pieces},
+    add::patch::{Edit, paint::Paint, patch_labels, patch_name, pieces::Pieces, short_binary_error},
     output_error, working,
 };
 use fori_core::Id;
@@ -548,6 +548,7 @@ impl Destination {
 enum IndexCheck {
     NotNeeded,
     Different(Vec<u8>),
+    Exists { refresh: bool },
     Unmerged,
 }
 
@@ -1040,8 +1041,8 @@ fn collect<H: HashKind>(
                 files.push(Slot::Binary(name.to_vec(), from, to));
                 continue;
             }
-            if matches!(destination, Destination::Both | Destination::ApplyBoth) || recipe != (None, None) {
-                return Err(Error::unsupported("combined or converted interactive binary deletion"));
+            if recipe != (None, None) {
+                return Err(Error::unsupported("converted interactive binary deletion"));
             }
         } else if binary || before == after && (!structural || destination == Destination::Stash) {
             return Err(Error::unsupported("interactive binary or empty change"));
@@ -1050,6 +1051,15 @@ fn collect<H: HashKind>(
             IndexCheck::NotNeeded
         } else if unmerged {
             IndexCheck::Unmerged
+        } else if binary
+            && new.is_none()
+            && let Some(entry) = index
+        {
+            if old.is_none_or(|item| item.mode != entry.mode) {
+                return Err(Error::unsupported("interactive unstaged mode change"));
+            }
+            // Reversing a deletion creates a file, even if the index already has the source blob.
+            IndexCheck::Exists { refresh: old == index }
         } else if new != index {
             let Some(entry) = index.filter(|entry| new.is_some_and(|item| item.mode == entry.mode)) else {
                 return Err(Error::unsupported("interactive unstaged addition, deletion or mode"));
@@ -1216,6 +1226,10 @@ pub(crate) fn index_failure(path: &[u8], position: Option<usize>) -> Result<()> 
     } else {
         writeln!(err, "error: removal patch leaves file contents").map_err(output_error)?;
     }
+    patch_failure(&mut err, path)
+}
+
+fn patch_failure(err: &mut impl Write, path: &[u8]) -> Result<()> {
     err.write_all(b"error: ")
         .and_then(|()| err.write_all(path))
         .and_then(|()| err.write_all(b": patch does not apply\n"))
@@ -1233,6 +1247,34 @@ pub(crate) struct CheckoutEdit<'a> {
 }
 
 impl<H: HashKind> File<H> {
+    fn binary_fallback(&self, full: bool) -> Result<bool> {
+        let path = &self.name;
+        if matches!(self.index, IndexCheck::Exists { .. }) {
+            let mut err = io::stderr().lock();
+            err.write_all(b"error: ")
+                .and_then(|()| err.write_all(path))
+                .and_then(|()| err.write_all(b": already exists in index\n"))
+                .map_err(output_error)?;
+        } else if !full {
+            short_binary_error(path, false)?;
+        } else if let IndexCheck::Different(bytes) = &self.index {
+            let actual = hash_object::<H>(ObjectKind::Blob, bytes)?;
+            let mut err = io::stderr().lock();
+            err.write_all(b"error: the patch applies to '")
+                .and_then(|()| err.write_all(path))
+                .and_then(|()| writeln!(err, "' ({actual}), which does not match the current contents."))
+                .map_err(output_error)?;
+            patch_failure(&mut err, path)?;
+        } else {
+            return Ok(false);
+        }
+        // Checkout checks both destinations before offering a worktree-only retry.
+        if !full {
+            short_binary_error(path, false)?;
+        }
+        Ok(true)
+    }
+
     fn edit<'a>(
         &'a self,
         destination: Destination,
@@ -1525,10 +1567,18 @@ fn interact<H: HashKind>(
         } else {
             pieces.assemble_reverse()?
         };
-        // Empty additions and deletions change existence without changing any bytes.
+        // A header-only decision can change existence without any text hunks.
         if let Body::Binary { full } = body
             && pieces.any_selected()
         {
+            let fallback = both && file.binary_fallback(full)?;
+            if fallback && !worktree_fallback(ctx, &mut input, &paint)? {
+                finish_attempt(ctx)?;
+                if quit {
+                    break;
+                }
+                continue;
+            }
             if full {
                 let item = file.old.ok_or_else(|| Error::invalid("missing binary preimage"))?;
                 if hash_object::<H>(ObjectKind::Blob, &file.before)? != item.id {
@@ -1541,12 +1591,12 @@ fn interact<H: HashKind>(
                     mode: if forward { 0 } else { item.mode },
                     data: if forward { Vec::new() } else { file.before },
                     saved: None,
-                    work_only: false,
+                    work_only: fallback && !matches!(file.index, IndexCheck::Exists { refresh: true }),
                     allow_same: false,
                     index_data: None,
                 });
             } else {
-                crate::add::patch::short_binary_error(path)?;
+                short_binary_error(path, !both)?;
             }
             finish_attempt(ctx)?;
         } else if !hunks.is_empty() || matches!(body, Body::Empty) && pieces.any_selected() {

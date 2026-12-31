@@ -608,6 +608,76 @@ def patch_named_addition(r, command, empty):
         assert r.setup('show', ':' + name) == body
 
 
+def combined_binary(command, kind, case):
+    def scenario(r):
+        forward = kind in ('add', 'dirty', 'intent')
+        full = case not in ('short', 'short-no')
+        name = 'a space\ttab' if case == 'quote' else 'a'
+        source, staged, edited = b'base\0bytes\n', b'pending\0bytes\n', b'unsaved\0edit\n'
+        path = r.root/name
+        sibling = r.write('two', b'original\n')
+        os.utime(sibling, (1577880000,) * 2)
+        if not forward:
+            os.utime(r.write(name, source), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'prior')
+        with ExitStack() as pins:
+            if forward or kind == 'staged':
+                os.utime(r.write(name, staged), (1577880010,) * 2)
+                r.setup('add', *(['-N'] if kind == 'intent' else []), '--', name)
+            pins.enter_context(path.open('rb'))
+            if not forward:
+                path.unlink()
+                if kind == 'missing':
+                    r.setup('update-index', '--force-remove', name)
+            elif kind == 'dirty':
+                os.utime(r.write(name, edited), (1577880020,) * 2)
+            sibling.write_bytes(b'edit two\n')
+            os.utime(sibling, (1577880010,) * 2)
+            pins.enter_context(sibling.open('rb'))
+            r.setup('add', 'two')
+            before = r.setup('ls-files', '-s', '--', name)
+            disk = path.stat() if forward else None
+            options = ['-c', 'core.abbrev=no'] if full else []
+            if case == 'filter':
+                options += ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=tee .git/display-input']
+            if command == 'checkout':
+                options += ['checkout', '-p', 'prior' if forward else 'HEAD']
+            else:
+                options += ['restore', '-SWp']
+                if forward:
+                    options += ['-s', 'prior']
+            fallback = not full or kind not in ('missing', 'add')
+            accept = case not in ('no', 'short-no')
+            answers = b'n\ny\n' if case == 'skip' else b'y\n' + ((b'y\n' if accept else b'n\n') if fallback else b'') + b'y\n'
+            if case == 'quit':
+                answers = b'q\n'
+            yield step(*options, '--', name, 'two', data=answers)
+            applied = full and case not in ('skip', 'quit') and (accept or not fallback)
+            if applied and not fallback:
+                if forward:
+                    assert not r.setup('ls-files', '--', name)
+                else:
+                    assert r.setup('show', ':' + name) == source
+            else:
+                assert r.setup('ls-files', '-s', '--', name) == before
+            if forward and not applied:
+                assert os.path.samestat(disk, path.stat())
+                assert path.read_bytes() == (edited if kind == 'dirty' else staged)
+            elif applied and not forward:
+                assert path.read_bytes() == source
+            else:
+                assert not path.exists()
+            expected = b'edit two\n' if case == 'quit' else b'original\n'
+            assert sibling.read_bytes() == r.setup('show', ':two') == expected
+            assert not (r.root/'.git/index.lock').exists() and not list((r.root/'.git').glob('.fori-stage-*'))
+            if case == 'filter':
+                display = (r.root/'.git/display-input').read_bytes()
+                assert display.count(b'Binary files ') == 1 and b'/dev/null' in display and b'\0' not in display
+    return scenario
+
+
 def binary_structure(command, direction, case):
     def scenario(r):
         staged = direction in ('index', 'index-forward')
@@ -9396,6 +9466,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-names-manual': patch_names(cmd, 'manual') for cmd in ('checkout', 'reset')},
          **{f'{cmd}.patch-names-{case}': (lambda r, cmd=cmd, case=case: patch_named_addition(r, cmd, case == 'empty'))
             for cmd in ('checkout', 'restore', 'reset') for case in ('empty', 'addition')},
+         **{f'{cmd}.patch-combined-binary-{kind}-{case}': combined_binary(cmd, kind, case)
+            for cmd in ('checkout', 'restore') for kind in ('same', 'missing', 'staged', 'add', 'dirty', 'intent')
+            for case in ('short', 'short-no', 'full', 'skip', 'filter')
+            + (('no', 'quote') if kind not in ('missing', 'add') else ('quit',))},
          **{f'{cmd}.patch-structure-{direction}-{case}': binary_structure(cmd, direction, case)
             for cmd, direction in [('checkout', 'work'), ('restore', 'work'), ('restore', 'work-head'),
                                    ('restore', 'work-forward'), ('reset', 'index'), ('restore', 'index'),
