@@ -2711,6 +2711,60 @@ def current_reservations(base, table, algorithm):
         r.git('fsck --full --strict')
 
 
+def description_peer(base, table, algorithm):
+    from select import select
+    import subprocess as sp
+    from overlap import argv
+
+    for case, operand, peer in (
+        ('moved', 'topic', 'branch -m topic moved'),
+        ('checkout', '', 'checkout -q other'),
+        ('previous', '@{-1}', 'checkout -q other'),
+        ('tracking', '@{u}', 'config branch.main.merge refs/heads/other'),
+        ('push', 'main@{p}', 'config push.default nothing'),
+        ('redirect', 'alias', 'symbolic-ref refs/heads/alias refs/heads/other'),
+        ('tip', 'topic', 'update-ref refs/heads/topic HEAD~'),
+        ('conflict', 'topic', 'config branch.topic.description peer'),
+        ('unrelated', 'topic', 'config branch.other.description peer'),
+    ):
+        r = Repo(base / case, FORI, {}, table, algorithm=algorithm)
+        r.git('checkout -qb topic')
+        r.git('checkout -q main')
+        r.git('branch other')
+        if case == 'redirect':
+            r.git('symbolic-ref refs/heads/alias refs/heads/topic')
+        r.git('config branch.main.remote .')
+        r.git('config branch.main.merge refs/heads/topic')
+        r.git('config push.default upstream')
+        r.env['GIT_EDITOR'] = 'printf ready; read answer; printf "edited\\n" >"$1"; :'
+        command = ('branch --edit-description ' + operand).rstrip()
+        with sp.Popen(argv(FORI, command), cwd=r.root, env=r.env, bufsize=0,
+                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            try:
+                check(select([p.stdout], [], [], 10)[0] and p.stdout.read(5) == b'ready', case)
+                r.git(peer)
+                config = (r.dot / 'config').read_bytes()
+                refs = r.git('show-ref --head')
+                out, err = p.communicate(b'ok\n', timeout=10)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        check(not out and r.git('show-ref --head') == refs, case)
+        if case == 'redirect':
+            check(r.git('symbolic-ref refs/heads/alias') == b'refs/heads/other', case)
+        if case in ('checkout', 'previous'):
+            check(r.git('symbolic-ref HEAD') == b'refs/heads/other', case)
+        if case == 'unrelated':
+            check(not p.returncode and not err, case)
+            check(r.git('config branch.topic.description') == b'edited', case)
+            check(r.git('config branch.other.description') == b'peer', case)
+        else:
+            check(p.returncode == 128 and b'changed' in err, (case, p.returncode, err))
+            check((r.dot / 'config').read_bytes() == config, case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
 def inheritance_races(base, trace, table, algorithm):
     gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/child.lock')
     for case, peer in (
@@ -3188,6 +3242,7 @@ if __name__ == '__main__':
         for algo in ('sha1', 'sha256'):
             for tables in (False, True):
                 stream_revision_peer(root / f'stream-revision-{tables}' / algo, tables, algo)
+                description_peer(root / f'description-{tables}' / algo, tables, algo)
                 symbolic_delete_peer(root / f'symbolic-delete-{tables}' / algo, tables, algo)
                 exclude_during_input(root / f'exclude-{tables}' / algo, tables, algo)
                 filter_during_input(root / f'filter-{tables}' / algo, tables, algo)

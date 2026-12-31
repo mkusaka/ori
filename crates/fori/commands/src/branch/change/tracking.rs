@@ -318,41 +318,49 @@ pub(super) fn update<H: HashKind>(
             "too many arguments to set new upstream"
         }));
     }
-    let full = match opts.names.first() {
-        Some(short) => super::local_name(ctx, store, short)?,
-        None => store.resolve(RefName::new(b"HEAD")?)?.name,
-    };
-    let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| {
+    let mut branch = super::ConfigBranch::read(ctx, store, opts)?;
+    if branch.settings.is_none() {
+        crate::transfer::config::check_services(&ctx.repo.config, Some(&ctx.repo.layout))?;
+    }
+    let short = branch.full.strip_prefix(b"refs/heads/").ok_or_else(|| {
         let operation = opts.upstream.map_or_else(
             || "unset upstream of HEAD".to_owned(),
             |target| format!("set upstream of HEAD to {}", String::from_utf8_lossy(target)),
         );
         Error::invalid(format!("could not {operation} when it does not point to any branch"))
     })?;
+    let records = super::upstream::read_for(&ctx.repo.config, store, short, true)?;
     if let Some(target) = opts.upstream {
         let advice = ctx.repo.config.boolean("advice.setupstreamfailure", true)?;
-        if store.read(RefName::new(&full)?)?.is_none() {
-            if opts.names.is_empty() || super::in_use(ctx, store, &full)?.is_some() {
+        let Some(before) = super::existing(store, &branch.full)? else {
+            if opts.names.is_empty() || super::in_use(ctx, store, &branch.full)?.is_some() {
                 return Err(Error::invalid(format!("no commit on branch '{}' yet", String::from_utf8_lossy(short))));
             }
-            let remote = [b"refs/remotes/".as_slice(), target, b"/", short].concat();
-            if let Ok(remote) = RefName::new(&remote)
-                && store.read(remote)?.is_some()
+            if advice
+                && !target.contains(&b'/')
+                && let Some(&input) = opts.names.first()
+                && crate::transfer::config::validated_remote(&ctx.repo.config, &ctx.repo.layout, Some(target))?
+                    .is_some_and(|remote| remote.configured(&ctx.repo.config))
+                && super::existing(store, &[b"refs/remotes/".as_slice(), target, b"/", input].concat())?.is_some()
             {
-                let mut message = "--set-upstream-to takes a single <remote>/<branch> argument".to_owned();
-                if advice {
-                    message.push_str(&format!("\nhint: Did you mean to use: git branch --set-upstream-to={}/{}?\nhint: Disable this message with \"git config set --global advice.setUpstreamFailure false\"", String::from_utf8_lossy(target), String::from_utf8_lossy(short)));
-                }
-                return Err(Error::invalid(message));
+                let disable = super::start::disable_hint(ctx);
+                return Err(Error::invalid(format!(
+                    "--set-upstream-to takes a single <remote>/<branch> argument\nhint: Did you mean to use: git branch --set-upstream-to={}/{}?{disable}",
+                    String::from_utf8_lossy(target),
+                    String::from_utf8_lossy(input)
+                )));
             }
             return Err(Error::invalid(format!("branch '{}' does not exist", String::from_utf8_lossy(short))));
-        }
+        };
         let point = super::start::Start::<H>::read(ctx, short, target, Mode::Direct)?;
+        point.check(ctx, target)?;
         if let Some(plan) = point.tracking {
-            return plan.install_branch(ctx, short, opts.quiet);
+            let name = short.to_vec();
+            branch.check(ctx, store, opts, Some(before))?;
+            return plan.install_branch(ctx, &name, opts.quiet);
         }
     } else {
-        if field(&ctx.repo.config, short, b".merge").is_none() {
+        if records.is_empty() {
             return Err(Error::invalid(format!(
                 "branch '{}' has no upstream information",
                 String::from_utf8_lossy(short)
@@ -360,6 +368,8 @@ pub(super) fn update<H: HashKind>(
         }
         let remote = [b"branch.".as_slice(), short, b".remote"].concat();
         let merge = [b"branch.".as_slice(), short, b".merge"].concat();
+        RefName::new(&branch.full)?;
+        branch.check(ctx, store, opts, None)?;
         use config::LocalPair::ReplaceAll;
         config::set_local_checked(ctx, &[ReplaceAll(&remote, None), ReplaceAll(&merge, None)]).map_err(|e| {
             if matches!(e.reason(), fori_core::Reason::Locked(_)) {

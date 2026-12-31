@@ -2315,6 +2315,99 @@ esac
     yield step('commit', '-S', '-m', 'signed commit', '--allow-empty')
 
 
+def config_selectors(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('branch', 'base-extra')
+    r.setup('checkout', '-qb', 'previous', '--track', 'base')
+    r.setup('checkout', '-q', 'main')
+    r.setup('config', 'push.default', 'upstream')
+    yield step('branch', '-u', 'base', 'HEAD')
+    yield step('branch', '-u', 'main', '@{p}')
+    yield step('branch', '-u', 'previous', '@{-01}@{U}-extra')
+    yield step('config', '--get-regexp', '^branch[.]')
+    yield step('branch', '--unset-upstream', 'main@{push}-extra')
+    yield step('branch', '--unset-upstream', '@{-+1}@{u}')
+    yield step('branch', '--unset-upstream', 'HEAD')
+    yield step('config', '--get-regexp', '^branch[.]')
+    r.setup('checkout', '-q', '--detach')
+    yield step('branch', '-u', 'base', 'HEAD')
+    yield step('branch', '--unset-upstream', 'HEAD')
+    yield step('branch', '-u', 'main', 'base')
+    yield step('config', '--get-regexp', '^branch[.]base[.]')
+
+
+def description_selectors(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('branch', 'base-more')
+    r.setup('checkout', '-qb', 'previous', '--track', 'base')
+    r.setup('checkout', '-q', 'main')
+    r.setup('config', 'push.default', 'upstream')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/base')
+    r.write('edit', b'#!/bin/sh\ncat "$1" >>templates\nprintf "description\\n" >"$1"\n').chmod(0o755)
+    r.env['GIT_EDITOR'] = './edit'
+    for name in ('HEAD', 'bad..name', '@{-9}', '@{u}-missing', '@{p}', '@{-+1}@{upstream}-more', '@{-1}'):
+        yield step('branch', '--edit-description', name)
+    yield step('branch', '--edit-description')
+    yield step('config', '--get-regexp', '^branch[.].*[.]description$')
+    r.setup('update-ref', 'refs/heads/HEAD', 'refs/heads/main')
+    yield step('branch', '--edit-description', 'HEAD')
+    yield step('config', '--get', 'branch.HEAD.description')
+
+
+def upstream_hints(r):
+    seed(r)
+    r.setup('config', 'remote.team.url', '../team')
+    for name in ('team/topic', 'other/topic', 'team/sub/topic'):
+        r.setup('update-ref', 'refs/remotes/' + name, 'HEAD')
+    r.setup('symbolic-ref', 'refs/remotes/team/dangling', 'refs/remotes/team/missing')
+    for target, name in (('team', 'topic'), ('other', 'topic'), ('team/sub', 'topic'), ('team', 'dangling')):
+        yield step('branch', '--set-upstream-to=' + target, name)
+    for advice in ('true', 'false'):
+        yield step('-c', 'advice.setUpstreamFailure=' + advice, 'branch', '-u', 'team', 'topic')
+        yield step('-c', 'advice.setUpstreamFailure=' + advice, 'branch', '-u', 'missing', 'main')
+        yield step('-c', 'advice.setUpstreamFailure=' + advice, 'branch', '--track', 'new', 'missing')
+    r.setup('update-ref', '--no-deref', '-d', 'refs/remotes/team/dangling')
+
+
+def upstream_config(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('config', 'branch.topic.merge', 'refs/heads/main')
+    yield step('branch', '--unset-upstream', 'topic')
+    yield step('config', '--get', 'branch.topic.merge')
+    yield step('-c', 'branch.topic.merge', 'branch', '-u', 'main', 'topic')
+    yield step('-c', 'branch.other.remote', 'branch', '--unset-upstream', 'topic')
+    yield step('-c', 'remote.team.tagOpt', 'branch', '-u', 'main', 'topic')
+    yield step('-c', 'remote.team.tagOpt', 'branch', '--unset-upstream', 'topic')
+    yield step('-c', 'remote.team.tagOpt', 'branch', '-u', 'main', 'absent')
+    r.setup('config', 'branch.topic.remote', '.')
+    r.setup('config', 'branch.topic.merge', 'gone')
+    r.setup('symbolic-ref', 'refs/heads/gone', 'refs/heads/missing')
+    yield step('branch', '--unset-upstream', 'topic')
+    yield step('config', '--get-regexp', '^branch[.]topic[.]')
+    r.setup('update-ref', '--no-deref', '-d', 'refs/heads/gone')
+
+
+def config_missing(r):
+    seed(r)
+    r.env['GIT_EDITOR'] = ':'
+    r.setup('symbolic-ref', 'refs/heads/gone', 'refs/heads/missing')
+    r.setup('symbolic-ref', 'refs/heads/loop', 'refs/heads/loop')
+    r.setup('remote', 'add', 'team', '../team')
+    r.setup('update-ref', 'refs/remotes/team/topic', 'HEAD')
+    r.setup('branch', '-u', 'team/topic', 'main')
+    for name in ('gone', 'loop', 'bad..name', '@{-9}', '@{u}'):
+        yield step('branch', '-u', 'main', name)
+        yield step('branch', '--unset-upstream', name)
+        yield step('branch', '--edit-description', name)
+    yield step('config', '--get-regexp', '^branch[.]')
+    for name in ('gone', 'loop'):
+        r.setup('update-ref', '--no-deref', '-d', 'refs/heads/' + name)
+
+
 def descriptions(r):
     seed(r)
     r.setup('branch', 'topic')
@@ -4613,6 +4706,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.mixed-verification': mixed_verification, 'names.verification-options': verification_options,
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
+         'names.config-selectors': config_selectors, 'names.description-selectors': description_selectors,
+         'names.upstream-hints': upstream_hints, 'names.config-missing': config_missing,
+         'names.upstream-config': upstream_config,
          'names.inherit-multiple': inherit_multiple, 'names.inherit-order': inherit_order,
          'names.inherit-rebase': inherit_rebase, 'names.inherit-failures': inherit_failures,
          'names.inherit-children': inherit_children,

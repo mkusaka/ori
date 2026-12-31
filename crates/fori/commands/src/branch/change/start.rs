@@ -12,6 +12,14 @@ pub(super) struct Start<H: HashKind> {
     source: Revision<H>,
 }
 
+pub(super) fn disable_hint(ctx: &Context<'_>) -> &'static str {
+    if ctx.repo.config.raw("advice.setupstreamfailure").is_none() {
+        "\nhint: Disable this message with \"git config set --global advice.setUpstreamFailure false\""
+    } else {
+        ""
+    }
+}
+
 fn unknown(ctx: &Context<'_>, start: &[u8], mode: Mode) -> Error {
     let name = String::from_utf8_lossy(start);
     if mode != Mode::Direct {
@@ -21,10 +29,13 @@ fn unknown(ctx: &Context<'_>, start: &[u8], mode: Mode) -> Error {
     match ctx.repo.config.boolean("advice.setupstreamfailure", true) {
         Err(e) => return e,
         Ok(false) => (),
-        Ok(true) => message.push_str(concat!("\nhint:\nhint: If you are planning on basing your work on an upstream\n",
+        Ok(true) => {
+            message.push_str(concat!("\nhint:\nhint: If you are planning on basing your work on an upstream\n",
             "hint: branch that already exists at the remote, you may need to\nhint: run \"git fetch\" to retrieve it.\nhint:\n",
             "hint: If you are planning to push out a new local branch that\nhint: will track its remote counterpart, you may want to use\n",
-            "hint: \"git push -u\" to set the upstream config as you push.\nhint: Disable this message with \"git config set --global advice.setUpstreamFailure false\"")),
+            "hint: \"git push -u\" to set the upstream config as you push."));
+            message.push_str(disable_hint(ctx));
+        }
     }
     Error::invalid(message)
 }

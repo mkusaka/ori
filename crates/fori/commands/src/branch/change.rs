@@ -95,11 +95,6 @@ impl Options<'_> {
     }
 }
 
-pub(super) fn upstream_mark(input: &[u8]) -> Option<&[u8]> {
-    let (branch, selector) = input.split_at(input.iter().rposition(|&b| b == b'@')?);
-    (selector.eq_ignore_ascii_case(b"@{u}") || selector.eq_ignore_ascii_case(b"@{upstream}")).then_some(branch)
-}
-
 pub(super) fn upstream_target<'a, H: HashKind>(
     records: &'a [upstream::Tracking<'_>],
     store: &dyn RefStore<H>,
@@ -134,16 +129,64 @@ fn selected_name<H: HashKind>(store: &dyn RefStore<H>, target: &[u8], prefix: &[
     Ok(Some(full))
 }
 
-fn local_name<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
-    if let Some(branch) = upstream_mark(input) {
-        let short = super::mark_branch(store, branch)?;
-        let records = upstream::read_for(&ctx.repo.config, store, &short, true)?;
-        let target = upstream_target(&records, store, &short)?;
-        if let Some(full) = selected_name(store, target, b"refs/heads/")? {
-            return Ok(full);
-        }
+// copy_branchname does not validate a new branch: a rejected mark is a literal lookup.
+struct ConfigBranch<'a> {
+    full: Vec<u8>,
+    head: Vec<u8>,
+    settings: Option<crate::for_each_ref::Selectors<'a>>,
+}
+
+impl<'a> ConfigBranch<'a> {
+    fn read<H: HashKind>(ctx: &'a Context<'_>, store: &dyn RefStore<H>, opts: &Options<'_>) -> Result<Self> {
+        let head = store.resolve(RefName::new(b"HEAD")?)?.name;
+        let mut settings = None;
+        let full = match opts.names.first() {
+            None => head.clone(),
+            Some(input) => {
+                let full = expand_name(ctx, store, input, &mut settings, false)?
+                    .unwrap_or_else(|| [b"refs/heads/".as_slice(), input].concat());
+                // Only tracking calls branch_get, which treats HEAD as the current branch.
+                if !opts.describe && matches!(full.as_slice(), b"refs/heads/HEAD" | b"refs/heads/") {
+                    head.clone()
+                } else {
+                    full
+                }
+            }
+        };
+        Ok(Self { full, head, settings })
     }
-    branch_name(ctx, input)
+
+    fn check<H: HashKind>(
+        &mut self,
+        ctx: &'a Context<'_>,
+        store: &dyn RefStore<H>,
+        opts: &Options<'_>,
+        before: Option<fori_refs::Resolved<H>>,
+    ) -> Result<()> {
+        if let Some(&input) = opts.names.first() {
+            check_selection(ctx, store, &mut self.settings, &self.head, &[(input, &self.full)])?;
+        }
+        if (opts.names.is_empty() || !opts.describe && matches!(opts.names.first().copied(), Some(b"" | b"HEAD")))
+            && store.resolve(RefName::new(b"HEAD")?)?.name != self.head
+        {
+            return Err(Error::invalid("checkout changed during branch configuration"));
+        }
+        if let Some(before) = before
+            && !existing(store, &self.full)?.is_some_and(|now| now.name == before.name && now.id == before.id)
+        {
+            return Err(Error::invalid("branch changed during configuration"));
+        }
+        Ok(())
+    }
+}
+
+fn existing<H: HashKind>(store: &dyn RefStore<H>, full: &[u8]) -> Result<Option<fori_refs::Resolved<H>>> {
+    let Ok(name) = RefName::new(full) else { return Ok(None) };
+    match store.resolve(name) {
+        Ok(target) => Ok(target.id.is_some().then_some(target)),
+        Err(error) if crate::refs::unresolved(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
@@ -649,20 +692,19 @@ fn description<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &O
     if opts.names.len() > 1 {
         return Err(Error::invalid("cannot edit description of more than one branch"));
     }
-    let full = match opts.names.first() {
-        Some(name) => local_name(ctx, store, name)?,
-        None => store.resolve(RefName::new(b"HEAD")?)?.name,
-    };
-    let short =
-        full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("cannot give description to detached HEAD"))?;
-    if store.resolve(RefName::new(&full)?)?.id.is_none() {
-        if opts.names.is_empty() || in_use(ctx, store, &full)?.is_some() {
+    let mut branch = ConfigBranch::read(ctx, store, opts)?;
+    let short = branch
+        .full
+        .strip_prefix(b"refs/heads/")
+        .ok_or_else(|| Error::invalid("cannot give description to detached HEAD"))?;
+    let Some(before) = existing(store, &branch.full)? else {
+        if opts.names.is_empty() || in_use(ctx, store, &branch.full)?.is_some() {
             eprintln!("error: no commit on branch '{}' yet", String::from_utf8_lossy(short));
         } else {
             eprintln!("error: no branch named '{}'", String::from_utf8_lossy(short));
         }
         return Ok(ExitStatus::Failure);
-    }
+    };
     let key = [b"branch.".as_slice(), short, b".description"].concat();
     let old = ctx.repo.config.entries().rev().find(|(_, k, _)| *k == key).and_then(|(_, _, v)| v);
     let mut template = old.unwrap_or_default().to_vec();
@@ -696,6 +738,7 @@ fn description<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &O
     let mut value = Vec::new();
     editor::strip(&raw, Some(c), &mut value);
     if !value.is_empty() || old.is_some() {
+        branch.check(ctx, store, opts, Some(before))?;
         let edit = config::LocalPair::ReplaceAll(&key, (!value.is_empty()).then_some(value.as_slice()));
         config::set_local_checked(ctx, &[edit])?;
     }
