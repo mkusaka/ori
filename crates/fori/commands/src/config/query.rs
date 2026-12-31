@@ -48,12 +48,8 @@ pub(super) fn run(
         return url::get(&mut output, config, key, url);
     }
     if args.color_raw {
-        let value =
-            key.and_then(|name| std::str::from_utf8(name).ok()).and_then(|name| config.get(name)).or(args.default);
-        if let Some(value) = value {
-            ctx.out.write_all(&crate::colour::parse(value)?).map_err(output_error)?;
-        }
-        return Ok(ExitStatus::Success);
+        let output = Output { args, out: ctx.out, cwd, explicit, list: false };
+        return output.raw_color(config, key.unwrap_or_default());
     }
     // The parser already indexed the last value for every normalized key.
     // Keep the full scan for typed values (earlier matches can fail), filters,
@@ -108,6 +104,14 @@ pub(super) fn run(
             }
         }
     }
+    // Optional paths and relative dates can change between passes. Keep each result once,
+    // borrowing the source, name and unexpanded values instead of copying formatted records.
+    let defer = args.all
+        && !output.list
+        && !args.only_names
+        && (args.color || matches!(args.kind, Some(Kind::Path | Kind::Expiry)));
+    let mut budget = crate::bounded::Budget::new(64 << 20);
+    let mut pending = Vec::new();
     let mut found = false;
     let mut last = None;
     for (index, (source, name, value)) in config.entries().enumerate() {
@@ -115,20 +119,24 @@ pub(super) fn run(
             continue;
         }
         let Row::Value(rendered) = output.render(Some(source), name, value).map_err(|error| {
-            if (args.color || args.kind == Some(Kind::Expiry) || args.kind == Some(Kind::Path) && value.is_none())
-                && let Some(path) = output.path(source)
-                && let Some(line) = config.entry_line(index)
-            {
-                eprintln!("error: {error}");
-                return Error::invalid(format!("bad config line {line} in file {}", path.display()));
+            if args.color || args.kind == Some(Kind::Expiry) || args.kind == Some(Kind::Path) && value.is_none() {
+                output.conversion_error(config, index, source, error)
+            } else {
+                error
             }
-            error
         })?
         else {
             continue;
         };
         found = true;
-        if args.all || output.list {
+        if defer {
+            if let Some(std::borrow::Cow::Owned(bytes)) = &rendered {
+                budget.charge(bytes.capacity())?;
+            }
+            let row = (source, name, rendered);
+            budget.charge(size_of_val(&row))?;
+            pending.push(row);
+        } else if args.all || output.list {
             output.write(source, name, rendered.as_deref())?;
         } else {
             last = Some((source, name, rendered));
@@ -137,7 +145,7 @@ pub(super) fn run(
     if let Some(error) = list_error {
         return Err(error);
     }
-    if let Some((source, name, value)) = last {
+    for (source, name, value) in pending.into_iter().chain(last) {
         output.write(source, name, value.as_deref())?;
     }
     if found || output.list {
@@ -147,7 +155,7 @@ pub(super) fn run(
         let source = Source { scope: Scope::Command, file: None };
         let key = key.unwrap_or_default();
         let row = output.render(None, key, Some(default)).map_err(|e| {
-            if args.kind != Some(Kind::Expiry) {
+            if !args.color && args.kind != Some(Kind::Expiry) {
                 return e;
             }
             eprintln!("error: {e}");
