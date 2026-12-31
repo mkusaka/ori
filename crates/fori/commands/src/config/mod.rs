@@ -35,7 +35,8 @@ impl<'a> Command<'a> {
 
 // The dispatcher needs this before it wraps stdout. Never infer actions from operand text.
 pub(crate) fn auto_pager(args: &[OsString]) -> Result<Option<bool>> {
-    Ok(Args::parse(args)?.map(|(action, opts)| match action {
+    let file = env::var_os("GIT_CONFIG");
+    Ok(Args::parse(args, file.as_deref())?.map(|(action, opts)| match action {
         Action::List => true,
         Action::Get if opts.modern => !opts.color,
         Action::Get => opts.all || opts.url.is_some(),
@@ -44,7 +45,8 @@ pub(crate) fn auto_pager(args: &[OsString]) -> Result<Option<bool>> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((action, mut args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
+    let file = env::var_os("GIT_CONFIG");
+    let Some((action, mut args)) = Args::parse(args, file.as_deref())? else { return Ok(ExitStatus::Usage) };
     if matches!(args.location, Location::Worktree) {
         // Repository format comes from the shared file, not includes or command overrides.
         let shared = ctx.repo.layout.common_dir.join("config");
@@ -76,7 +78,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((action, args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
+    let file = env::var_os("GIT_CONFIG");
+    let Some((action, args)) = Args::parse(args, file.as_deref())? else { return Ok(ExitStatus::Usage) };
     let input = input_config(None, &ctx.cwd, &ctx.overrides, action, &args)?;
     execute(
         &mut Command { config: input.as_ref().unwrap_or(&ctx.config), layout: None, cwd: &ctx.cwd, out: ctx.out },
@@ -118,7 +121,7 @@ fn input_config(
     let mut data = Vec::new();
     let legacy_edit = action == Action::Edit && !args.modern;
     let origin = match args.location {
-        Location::Default if reading && args.includes == Some(false) && env::var_os("GIT_CONFIG").is_none() => {
+        Location::Default if reading && args.includes == Some(false) => {
             return fori_repo::Config::unexpanded(cwd, overrides, ctx.map(|c| &c.repo)).map(Some);
         }
         Location::File(b"-") => {
@@ -344,10 +347,7 @@ pub(crate) fn global_path(ctx: &Context<'_>) -> Result<PathBuf> {
 fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
     let root = ctx.base();
     let (path, scope) = match select {
-        Location::Default => match env::var_os("GIT_CONFIG") {
-            None => return Ok(None),
-            Some(file) => (PathBuf::from(file), Scope::Command),
-        },
+        Location::Default => return Ok(None),
         Location::Blob(_) | Location::File(b"-") => return Ok(None),
         Location::File(file) => (PathBuf::from(OsStr::from_bytes(file)), Scope::Command),
         Location::System => (fori_repo::Config::system_path(), Scope::System),

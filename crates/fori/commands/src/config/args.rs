@@ -1,5 +1,8 @@
 use fori_core::{Error, Result};
-use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
@@ -30,11 +33,11 @@ impl Action {
     fn accepts(self, key: &[u8]) -> bool {
         use Action::*;
         match key {
-            b"--type" | b"--no-type" | b"-t" | b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str"
-            | b"--path" | b"--expiry-date" => matches!(self, Get | List | Set),
-            b"--includes" | b"--no-includes" | b"--show-origin" | b"--show-scope" | b"--show-names"
-            | b"--name-only" | b"--null" | b"-z" => matches!(self, Get | List),
-            b"--value" | b"--fixed-value" | b"--no-fixed-value" | b"--all" => matches!(self, Get | Set | Unset),
+            b"--type" | b"-t" | b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path"
+            | b"--expiry-date" => matches!(self, Get | List | Set),
+            b"--includes" | b"--show-origin" | b"--show-scope" | b"--show-names" | b"--name-only" | b"--null"
+            | b"-z" => matches!(self, Get | List),
+            b"--value" | b"--fixed-value" | b"--all" => matches!(self, Get | Set | Unset),
             b"--append" | b"--comment" => self == Set,
             b"--regexp" | b"--url" | b"--default" => self == Get,
             _ => true,
@@ -79,6 +82,38 @@ pub(super) enum Location<'a> {
     Worktree,
 }
 
+// Git keeps independent selectors until all repetitions and negations have been parsed.
+#[derive(Default)]
+struct Sources<'a> {
+    file: Option<&'a [u8]>,
+    blob: Option<&'a [u8]>,
+    local: bool,
+    global: bool,
+    system: bool,
+    worktree: bool,
+}
+
+impl<'a> Sources<'a> {
+    fn resolve(&self, inherited: Option<&'a OsStr>) -> Option<Location<'a>> {
+        let mut locations = [
+            self.file.or_else(|| inherited.map(OsStrExt::as_bytes)).map(Location::File),
+            self.blob.map(Location::Blob),
+            self.local.then_some(Location::Local),
+            self.global.then_some(Location::Global),
+            self.system.then_some(Location::System),
+            self.worktree.then_some(Location::Worktree),
+        ]
+        .into_iter()
+        .flatten();
+        let location = locations.next().unwrap_or_default();
+        if locations.next().is_some() {
+            eprintln!("error: only one config file at a time");
+            return None;
+        }
+        Some(location)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ColorQuery {
     Value,
@@ -114,7 +149,7 @@ impl<'a> Args<'a> {
         self.color || self.kind == Some(Kind::Expiry) || self.kind == Some(Kind::Path) && value.is_none()
     }
 
-    pub(super) fn parse(args: &'a [OsString]) -> Result<Option<(Action, Self)>> {
+    pub(super) fn parse(args: &'a [OsString], inherited: Option<&'a OsStr>) -> Result<Option<(Action, Self)>> {
         use Action::*;
         let mut args = args.iter().map(|s| s.as_bytes()).peekable();
         let subcommand = args.peek().copied().and_then(Action::subcommand);
@@ -124,6 +159,7 @@ impl<'a> Args<'a> {
             args.next();
         }
         let mut opts = Self { modern, ..Self::default() };
+        let mut sources = Sources::default();
         let mut selected = None;
         let mut urlmatch = false;
         let mut legacy_mode = None;
@@ -144,35 +180,79 @@ impl<'a> Args<'a> {
                 let mut parts = arg.splitn(2, |&c| c == b'=');
                 (parts.next().unwrap_or_default(), parts.next())
             };
-            if subcommand.is_some_and(|mode| !mode.accepts(key)) || !modern && key == b"--value" {
+            const NEGATABLE: &[&[u8]] = &[
+                b"--file",
+                b"--blob",
+                b"--local",
+                b"--global",
+                b"--system",
+                b"--worktree",
+                b"--type",
+                b"--includes",
+                b"--show-origin",
+                b"--show-scope",
+                b"--show-names",
+                b"--name-only",
+                b"--null",
+                b"--fixed-value",
+                b"--default",
+                b"--comment",
+                b"--all",
+                b"--regexp",
+                b"--append",
+                b"--url",
+                b"--value",
+            ];
+            let negative = key.strip_prefix(b"--no-");
+            let key = if let Some(name) = negative {
+                let Some(&positive) = NEGATABLE.iter().find(|option| &option[2..] == name) else {
+                    super::usage::unknown(subcommand, arg)?;
+                    return Ok(None);
+                };
+                positive
+            } else {
+                key
+            };
+            let enable = negative.is_none();
+            let mode = key.strip_prefix(b"--").is_some_and(legacy_action);
+            if mode && modern
+                || subcommand.is_some_and(|mode| !mode.accepts(key))
+                || !modern && matches!(key, b"--value" | b"--all" | b"--regexp" | b"--append" | b"--url")
+            {
                 super::usage::unknown(subcommand, arg)?;
                 return Ok(None);
             }
-            if !modern && value.is_none() {
-                if let Some(mode) = key.strip_prefix(b"--no-")
-                    && legacy_action(mode)
-                {
-                    eprintln!("error: unknown option `no-{}'", String::from_utf8_lossy(mode));
-                    return Ok(None);
-                }
-                if let Some(mode) = key.strip_prefix(b"--")
-                    && legacy_action(mode)
-                    && let Some(first) = legacy_mode.replace(key)
-                    && first != key
-                {
-                    eprintln!(
-                        "error: options '{}' and '{}' cannot be used together",
-                        String::from_utf8_lossy(key),
-                        String::from_utf8_lossy(first)
-                    );
-                    return Ok(None);
-                }
-            }
-            let value = if matches!(
-                key,
-                b"-f" | b"--file" | b"--blob" | b"-t" | b"--type" | b"--default" | b"--comment" | b"--value"
-            ) || modern && key == b"--url"
+            if mode
+                && value.is_none()
+                && let Some(first) = legacy_mode.replace(key)
+                && first != key
             {
+                eprintln!(
+                    "error: options '{}' and '{}' cannot be used together",
+                    String::from_utf8_lossy(key),
+                    String::from_utf8_lossy(first)
+                );
+                return Ok(None);
+            }
+            let takes_value = matches!(
+                key,
+                b"-f" | b"--file" | b"--blob" | b"-t" | b"--type" | b"--default" | b"--comment" | b"--value" | b"--url"
+            );
+            if value.is_some() && (!enable || !takes_value) && key.starts_with(b"--") {
+                if mode
+                    || NEGATABLE.contains(&key)
+                    || matches!(
+                        key,
+                        b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path" | b"--expiry-date"
+                    )
+                {
+                    crate::options::no_value(&key[2..], enable)?;
+                } else {
+                    super::usage::unknown(subcommand, arg)?;
+                }
+                return Ok(None);
+            }
+            let value = if enable && takes_value {
                 let Some(raw) = value.or_else(|| args.next()) else {
                     if let Some(name) = key.strip_prefix(b"--") {
                         eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(name));
@@ -185,34 +265,24 @@ impl<'a> Args<'a> {
             } else {
                 value
             };
-            let location = match (key, value) {
-                (b"-f" | b"--file", Some(raw)) => Some(Location::File(raw)),
-                (b"--blob", Some(raw)) => Some(Location::Blob(raw)),
-                (b"--local", None) => Some(Location::Local),
-                (b"--global", None) => Some(Location::Global),
-                (b"--system", None) => Some(Location::System),
-                (b"--worktree", None) => Some(Location::Worktree),
-                _ => None,
-            };
-            if let Some(location) = location {
-                if !matches!(opts.location, Location::Default) {
-                    eprintln!("error: only one config file at a time");
-                    return Ok(None);
-                }
-                opts.location = location;
-                continue;
-            }
             match key {
+                b"-f" | b"--file" => sources.file = value,
+                b"--blob" => sources.blob = value,
+                b"--local" => sources.local = enable,
+                b"--global" => sources.global = enable,
+                b"--system" => sources.system = enable,
+                b"--worktree" => sources.worktree = enable,
                 b"--default" => opts.default = value,
                 b"--comment" => opts.comment = value,
                 b"--value" => opts.pattern = value,
-                b"--url" if modern => opts.url = value,
+                b"--url" => opts.url = value,
+                b"--type" if !enable => {
+                    selected = None;
+                    opts.kind = None;
+                    opts.color = false;
+                }
                 b"-t" | b"--type" | b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path"
                 | b"--expiry-date" => {
-                    if !matches!(key, b"-t" | b"--type") && value.is_some() {
-                        crate::options::no_value(&key[2..], true)?;
-                        return Ok(None);
-                    }
                     let name = value.unwrap_or(&key[2..]);
                     if selected.replace(name).is_some_and(|old| old != name) {
                         eprintln!("error: only one type at a time");
@@ -224,26 +294,25 @@ impl<'a> Args<'a> {
                     }
                 }
                 _ if value.is_some() => return Err(Error::unsupported("config option value")),
-                b"--includes" | b"--no-includes" => opts.includes = Some(key == b"--includes"),
-                b"--no-type" => {
-                    selected = None;
-                    opts.kind = None;
-                    opts.color = false;
-                }
+                b"--includes" => opts.includes = Some(enable),
                 b"--get-color" | b"--get-colorbool" if action.is_none() || opts.color_query.is_some() => {
                     action = Some(Get);
                     opts.color_query =
                         Some(if key == b"--get-color" { ColorQuery::Value } else { ColorQuery::Enabled(None) });
                 }
-                b"--show-origin" => opts.origin = true,
-                b"--show-scope" => opts.scope = true,
-                b"--show-names" => opts.names = true,
-                b"--name-only" => opts.only_names = true,
-                b"--null" | b"-z" => opts.null = true,
-                b"--fixed-value" | b"--no-fixed-value" => opts.fixed = key == b"--fixed-value",
-                b"--all" if modern => opts.all = true,
-                b"--append" if modern => opts.append = true,
-                b"--regexp" if modern => opts.regexp = true,
+                b"--show-origin" => opts.origin = enable,
+                b"--show-scope" => opts.scope = enable,
+                b"--show-names" => opts.names = enable,
+                b"--name-only" => opts.only_names = enable,
+                b"--null" | b"-z" => opts.null = enable,
+                b"--fixed-value" => opts.fixed = enable,
+                b"--all" => opts.all = enable,
+                b"--append" => opts.append = enable,
+                b"--regexp" => opts.regexp = enable,
+                _ if key.starts_with(b"--") && !mode => {
+                    super::usage::unknown(subcommand, arg)?;
+                    return Ok(None);
+                }
                 _ if action.is_some() => return Err(Error::unsupported("config option")),
                 _ => {
                     action = Some(match key {
@@ -260,7 +329,6 @@ impl<'a> Args<'a> {
                         b"--get-regexp" => {
                             opts.regexp = true;
                             opts.all = true;
-                            opts.names = true;
                             Get
                         }
                         b"--list" | b"-l" => List,
@@ -283,6 +351,12 @@ impl<'a> Args<'a> {
                     })
                 }
             }
+        }
+        if !modern {
+            // Legacy --get-regexp forces names after parsing display options.
+            opts.names |= opts.regexp;
+            let Some(location) = sources.resolve(inherited) else { return Ok(None) };
+            opts.location = location;
         }
         if action.is_none() && !(1..=3).contains(&opts.operands.len()) {
             eprintln!("error: no action specified");
@@ -393,6 +467,10 @@ impl<'a> Args<'a> {
         {
             return Err(Error::invalid("invalid config arguments"));
         }
+        if modern {
+            let Some(location) = sources.resolve(inherited) else { return Ok(None) };
+            opts.location = location;
+        }
         Ok(Some((action, opts)))
     }
 }
@@ -436,7 +514,7 @@ fn missing_value(arg: &[u8]) {
 fn list_accepts_expiry_dates_in_both_modes() {
     for action in ["list", "--list"] {
         let args = [OsString::from(action), OsString::from("--type=expiry-date")];
-        assert!(matches!(Args::parse(&args), Ok(Some((Action::List, Args { kind: Some(Kind::Expiry), .. })))));
+        assert!(matches!(Args::parse(&args, None), Ok(Some((Action::List, Args { kind: Some(Kind::Expiry), .. })))));
     }
 }
 
