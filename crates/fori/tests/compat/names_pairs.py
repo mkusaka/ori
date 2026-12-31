@@ -650,6 +650,8 @@ def run(base, trace, number, pair, first_candidate, reverse, original, incoming)
     if r.errors:
         check(len(r.errors) == 1 and (
             (held and status in ((0, 1), (0, 128)) and 'index.lock' in r.errors[0])
+            or (held and second == 'gc' and status == (0, 128)
+                and 'cannot prune while an index is locked' in r.errors[0])
             or (first == 'fetch' and second == 'pull' and status == (128, 0)
                 and "refs/remotes/origin/main" in r.errors[0] and 'reference already exists' in r.errors[0])
             or (first_candidate and status == (128, 0) and f'index changed during {first} preflight' in r.errors[0])),

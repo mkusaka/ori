@@ -362,7 +362,7 @@ def path_inputs(base, trace, kind):
 
         status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True,
                            held=['index.lock'], receipt=edit, success=(False, True))
-        if kind == 'index' and case == 'editor':
+        if kind in ('index', 'hard') and case == 'editor':
             check_early_stop(r, status, hit)
         else:
             check_index_stop(r, status, hit, peer_stat)
