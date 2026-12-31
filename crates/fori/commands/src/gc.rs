@@ -645,6 +645,14 @@ pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporar
             continue;
         }
         if meta.is_dir() && suffix.starts_with(b"objdir-") {
+            // Git's temporary object stores have no owner PID. A paused writer
+            // can leave the entire tree unchanged through every claim check.
+            if suffix.starts_with(b"objdir-incoming-")
+                || suffix.starts_with(b"objdir-transaction-")
+                || suffix.starts_with(b"objdir-remerge-diff-")
+            {
+                continue;
+            }
             if let Some(rest) = suffix.strip_prefix(b"objdir-fori-")
                 && let Ok(rest) = std::str::from_utf8(rest)
                 && let Some((pid, _)) = rest.split_once('-')
