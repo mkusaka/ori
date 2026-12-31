@@ -53,18 +53,41 @@ fn config_target(path: &Path) -> Result<PathBuf> {
     Err(Error::invalid("too many nested symlinks in config path"))
 }
 
+fn initialize_global(config: &fori_repo::Config, path: &Path) -> Result<()> {
+    // A dangling symlink is an existing entry, not an invitation to seed its target.
+    match path.symlink_metadata() {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(Error::io("inspect global config", path, e)),
+    }
+    let (name, email) = config.user_defaults()?;
+    let request = super::Request::UserTemplate { name: &name, email: &email };
+    let timeout = config.integer("core.configlocktimeout", 1000)?;
+    if crate::effects::config::apply_absent(path, request, timeout)? != super::Outcome::Changed {
+        return Err(Error::invalid("could not initialize global config"));
+    }
+    Ok(())
+}
+
 pub(super) fn edit_config(
     config: &fori_repo::Config,
     cwd: &Path,
     path: &Path,
+    global: bool,
     prepare: impl FnOnce(&mut Command),
 ) -> Result<ExitStatus> {
     // show_editor runs Git's default config callback even with GIT_EDITOR set.
     for (index, entry @ (_, key, value)) in config.entries().enumerate() {
         match key {
-            b"core.editor" if value.is_none() => return Err(Error::invalid("missing value for 'core.editor'")),
+            b"core.editor" | b"user.name" | b"user.email" | b"author.name" | b"author.email" | b"committer.name"
+            | b"committer.email"
+                if value.is_none() =>
+            {
+                return Err(Error::invalid(format!("missing value for '{}'", String::from_utf8_lossy(key))));
+            }
             b"core.autocrlf" if value.is_some_and(|v| v.eq_ignore_ascii_case(b"input")) => (),
-            b"core.filemode"
+            b"user.useconfigonly"
+            | b"core.filemode"
             | b"core.trustctime"
             | b"core.quotepath"
             | b"core.symlinks"
@@ -77,6 +100,9 @@ pub(super) fn edit_config(
             }
             _ => crate::validate_advice_entry(config, cwd, index, entry, false)?,
         }
+    }
+    if global {
+        initialize_global(config, path)?;
     }
     let editor = match program(config) {
         Ok(editor) => editor,

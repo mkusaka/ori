@@ -247,7 +247,10 @@ fn execute(
     let other = args.operands.get(1).copied();
     let value;
     let request = match action {
-        Action::Edit => return editor::edit_config(ctx.config, ctx.base(), &path, prepare),
+        Action::Edit => {
+            let global = matches!(args.location, Location::Global);
+            return editor::edit_config(ctx.config, ctx.base(), &path, global, prepare);
+        }
         _ if args.operands.is_empty() => return Ok(ExitStatus::Usage),
         Action::Rename | Action::Remove => Request::Section { old: key, new: other },
         _ => {

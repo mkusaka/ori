@@ -18,6 +18,10 @@ pub(crate) enum LocalPair<'a> {
 pub(crate) struct LocalWrites(pub(super) std::collections::HashMap<Vec<u8>, Vec<Option<Vec<u8>>>>);
 
 pub(crate) enum Request<'a> {
+    UserTemplate {
+        name: &'a [u8],
+        email: &'a [u8],
+    },
     Batch {
         path: &'a Path,
         expected: &'a Config,
@@ -220,6 +224,22 @@ fn rewrite_run(
     more: &[LocalPair<'_>],
 ) -> Result<Outcome> {
     let (key, value, matcher, all, append) = match request {
+        Request::UserTemplate { name, email } => {
+            if !bytes.is_empty() {
+                return Err(Error::invalid("global config already exists"));
+            }
+            // Identity suggestions must remain comments, even when supplied by a local config.
+            if name.iter().chain(email).any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+                return Err(Error::invalid("invalid identity for global config template"));
+            }
+            out.extend_from_slice(b"# This is Git's per-user configuration file.\n[user]\n");
+            out.extend_from_slice(b"# Please adapt and uncomment the following lines:\n#\tname = ");
+            out.extend_from_slice(name);
+            out.extend_from_slice(b"\n#\temail = ");
+            out.extend_from_slice(email);
+            out.push(b'\n');
+            return Ok(Outcome::Changed);
+        }
         Request::Batch { path, expected, pairs, series } => return batch(bytes, path, expected, pairs, series, out),
         Request::AddSection { name, fields } => {
             fori_repo::parse(bytes, |key, _| {
@@ -395,6 +415,21 @@ fn batch(
         })?;
     }
     Ok(result)
+}
+
+#[test]
+fn user_template_only_writes_commented_fields() -> Result<()> {
+    let mut out = Vec::new();
+    for (name, email) in [(b"first\nsecond".as_slice(), b"".as_slice()), (b"", b"one\rtwo")] {
+        assert!(rewrite(b"", Request::UserTemplate { name, email }, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+    let request = || Request::UserTemplate { name: b"Example", email: b"sample@example.org" };
+    assert!(rewrite(b"# existing\n", request(), &mut out).is_err());
+    assert!(out.is_empty());
+    assert_eq!(rewrite(b"", request(), &mut out)?, Outcome::Changed);
+    fori_repo::parse(&out, |_, _| Err(Error::invalid("unexpected active setting")))?;
+    Ok(())
 }
 
 #[test]

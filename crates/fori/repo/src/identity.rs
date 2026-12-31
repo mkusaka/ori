@@ -107,6 +107,37 @@ fn append(out: &mut Vec<u8>, s: &[u8]) {
     out.truncate(end)
 }
 impl Config {
+    /// Defaults for the commented user section, not an author or committer identity.
+    pub fn user_defaults(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        // Role-specific configuration suppresses guessing without setting the shared default.
+        let shared = |key: &str, author: &str, committer: &str| {
+            self.get(key)
+                .or_else(|| (self.get(author).is_some() || self.get(committer).is_some()).then_some(b"".as_slice()))
+        };
+        let name = shared("user.name", "author.name", "committer.name");
+        let fallback = env::var_os("EMAIL").filter(|value| !value.is_empty());
+        let email = shared("user.email", "author.email", "committer.email")
+            .or_else(|| fallback.as_deref().map(|value| value.as_bytes().trim_ascii()));
+        if let (Some(name), Some(email)) = (name, email) {
+            return Ok((name.to_vec(), email.to_vec()));
+        }
+        let account = User::from_uid(Uid::current()).map_err(|_| Error::invalid("cannot read identity account"))?;
+        let name = match name {
+            Some(value) => value.to_vec(),
+            None => {
+                account.as_ref().map_or_else(|| b"unknown".to_vec(), |user| account_name(user).trim_ascii().to_vec())
+            }
+        };
+        let email = match email {
+            Some(value) => value.to_vec(),
+            None => {
+                let login = account.as_ref().map_or(b"unknown".as_slice(), |user| user.name.as_bytes());
+                account_email(login, Purpose::Reflog, false)?
+            }
+        };
+        Ok((name, email))
+    }
+
     pub fn author(&self) -> Result<Vec<u8>> {
         self.ident(true, Purpose::Object)
     }
