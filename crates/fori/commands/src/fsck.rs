@@ -12,8 +12,9 @@ use fori_repo::{Layout, RefStorage};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Write, stderr};
+use std::io::{ErrorKind, Read, Write, stderr};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -278,6 +279,7 @@ struct Node {
     ordinal: usize,
     kind: Option<ObjectKind>,
     missing_kind: Option<ObjectKind>,
+    unknown: bool,
     present: bool,
     used: bool,
     reachable: bool,
@@ -421,7 +423,7 @@ impl<H: HashKind> Inventory<H> {
     fn scan(&mut self, ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) -> Result<()> {
         let connectivity = opts.connectivity;
         let partial = has_promisor(ctx)?;
-        let mut reader = store.reader();
+        let mut reader = store.fsck_reader();
         let mut bytes = Vec::new();
         for dir in store.dirs().take(if opts.full || connectivity { usize::MAX } else { 1 }) {
             count_objects::loose_files::<H>(dir, |path, id| {
@@ -500,7 +502,7 @@ impl<H: HashKind> Inventory<H> {
                         continue;
                     }
                     let checked = verify_pack::index(&pack).and_then(|index| {
-                        verify_pack::scan(store, &pack)?.fsck_index(&index, |id, kind| {
+                        reader.fsck_pack(&pack, &index, |id, kind| {
                             self.found(id, Some(kind));
                             if promisor {
                                 let node = lookup(&mut self.nodes, id);
@@ -545,7 +547,7 @@ impl<H: HashKind> Inventory<H> {
         ctx: &mut Context<'_>,
         opts: &Options,
     ) -> Result<()> {
-        let mut reader = store.reader();
+        let mut reader = store.fsck_reader();
         let mut bytes = Vec::new();
         for id in std::mem::take(&mut self.inspect_order) {
             if checker.is_none() {
@@ -558,6 +560,11 @@ impl<H: HashKind> Inventory<H> {
                         continue;
                     }
                     Ok(_) => (),
+                    Err(err) if reader.missing_frame(&err) => {
+                        // Connectivity enumerates index names, even when no frame supplies a type.
+                        lookup(&mut self.nodes, id).unknown = true;
+                        continue;
+                    }
                     Err(err) => {
                         self.corrupt(err);
                         continue;
@@ -649,7 +656,7 @@ impl<H: HashKind> Inventory<H> {
         shallow: &HashSet<Id<H>>,
         lazy: bool,
     ) -> Result<()> {
-        let mut reader = store.reader();
+        let mut reader = store.fsck_reader();
         let mut data = Vec::new();
         let mut children = Vec::new();
         while let Some(id) = pending.pop() {
@@ -831,7 +838,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     }
     let mut have_refs = false;
     let mut roots = Vec::with_capacity(snapshot.len());
-    let mut reader = store.reader();
+    let mut reader = store.fsck_reader();
     for (id, source) in snapshot {
         let node = lookup(&mut inventory.nodes, id);
         if !node.present && node.promised {
@@ -866,6 +873,12 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         if node.kind.is_none() {
             match reader.header(&id) {
                 Ok((kind, _)) => node.kind = Some(kind),
+                Err(err) if opts.connectivity && reader.missing_frame(&err) && matches!(source, Root::Log(..)) => {
+                    // Reflog roots use inventory membership, not a successfully parsed tip.
+                    node.used = true;
+                    node.reachable = true;
+                    continue;
+                }
                 Err(err) => {
                     let _ = writeln!(stderr().lock(), "error: {err}");
                     inventory.errors |= 2;
@@ -896,10 +909,20 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                 index.strip_prefix(&ctx.cwd).unwrap_or(&index).as_os_str().as_bytes()
             };
             index_roots::<H>(&store, dir, &index, |id, expected, source| {
+                let node = lookup(&mut inventory.nodes, id);
+                if opts.connectivity && node.present && matches!(source, IndexSource::CacheTree) {
+                    match reader.header(&id) {
+                        Ok((kind, _)) => node.kind = Some(kind),
+                        Err(err) => {
+                            let _ = writeln!(stderr().lock(), "error: invalid cache-tree {id}: {err}");
+                            inventory.errors |= 8;
+                            return;
+                        }
+                    }
+                }
                 if let Some(labels) = &mut inventory.labels {
                     labels.index(id, prefix, source);
                 }
-                let node = lookup(&mut inventory.nodes, id);
                 if lazy
                     && !node.present
                     && let Ok((kind, _)) = reader.header(&id)
@@ -935,7 +958,10 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     let mut reports = Vec::new();
     #[allow(clippy::iter_over_hash_type)] // Sorted below, before any output or recovery.
     for (&id, node) in &inventory.nodes {
-        let Some(kind) = node.missing_kind.or(node.kind) else { continue };
+        let kind = node.missing_kind.or(node.kind);
+        if kind.is_none() && !node.unknown {
+            continue;
+        }
         let label = if node.reachable && (!node.present || node.missing_kind.is_some()) && !node.promised {
             "missing"
         } else if node.reachable || !node.present {
@@ -953,22 +979,28 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         let positions = report_positions(&inventory.nodes)?;
         reports.sort_unstable_by_key(|(_, _, _, ordinal)| positions.get(*ordinal).copied());
     }
+    let mut recovery = store.fsck_reader();
     for (id, kind, label, _) in reports {
         if label != "dangling" || opts.dangling {
-            let mut line = format!("{label} {} ", kind.name()).into_bytes();
+            let mut line = format!("{label} {} ", kind.map_or("unknown", ObjectKind::name)).into_bytes();
             Inventory::describe(inventory.labels.as_ref(), id, &mut line);
             ctx.line(&line)?;
         }
         if label == "dangling" && opts.lost_found {
-            recover(&ctx.repo.layout.git_dir, &store, id, kind)?;
+            recover(&ctx.repo.layout.git_dir, &mut recovery, id, kind)?;
         }
     }
     Ok(if inventory.errors == 0 { ExitStatus::Success } else { ExitStatus::Code(inventory.errors) })
 }
 
-fn recover<H: HashKind>(dir: &Path, store: &ObjectStore<H>, id: Id<H>, kind: ObjectKind) -> Result<()> {
+fn recover<H: HashKind>(
+    dir: &Path,
+    reader: &mut fori_odb::Reader<'_, H>,
+    id: Id<H>,
+    kind: Option<ObjectKind>,
+) -> Result<()> {
     let mut dir = dir.to_owned();
-    for name in ["lost-found", if kind == ObjectKind::Commit { "commit" } else { "other" }] {
+    for name in ["lost-found", if kind == Some(ObjectKind::Commit) { "commit" } else { "other" }] {
         dir.push(name);
         match fs::create_dir(&dir) {
             Ok(()) => (),
@@ -976,15 +1008,47 @@ fn recover<H: HashKind>(dir: &Path, store: &ObjectStore<H>, id: Id<H>, kind: Obj
             Err(e) => return Err(Error::io("create directory", &dir, e)),
         }
     }
-    let mut file = TempFile::new(&dir, FileMode::Normal)?;
-    if kind == ObjectKind::Blob {
-        if store.stream(&id, &mut file)? != ObjectKind::Blob {
-            return Err(Error::corrupt("wrong lost object type"));
+    let path = dir.join(id.hex().as_str());
+    // An unknown object's name and a recovered blob can share this path. Never replace either.
+    let open = || fori_core::open_regular(&path).map_err(|e| Error::io("open recovered object", &path, e));
+    let (peer, before) = match open() {
+        Err(err) if err.is_not_found() => {
+            let mut file = TempFile::new(&dir, FileMode::Normal)?;
+            if kind == Some(ObjectKind::Blob) {
+                if reader.stream(&id, &mut file)? != ObjectKind::Blob {
+                    return Err(Error::corrupt("wrong lost object type"));
+                }
+            } else {
+                writeln!(file, "{id}").map_err(|e| Error::io("write recovered object", &path, e))?;
+            }
+            match file.persist_new(&path) {
+                Err(err) if matches!(err.reason(), fori_core::Reason::Io { action: "link", source, .. } if source.kind() == ErrorKind::AlreadyExists) => {
+                    open()?
+                }
+                result => return result,
+            }
         }
+        result => result?,
+    };
+    if kind == Some(ObjectKind::Blob) {
+        reader.verify_blob(&id, &peer)?;
     } else {
-        writeln!(file, "{id}").map_err(|e| Error::io("write recovered object", file.path(), e))?;
+        let expected = format!("{id}\n");
+        let mut actual = Vec::new();
+        (&peer)
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut actual)
+            .map_err(|e| Error::io("read recovered object", &path, e))?;
+        if actual != expected.as_bytes() {
+            return Err(Error::invalid("recovered object differs"));
+        }
     }
-    file.persist(&dir.join(id.hex().as_str()))
+    let after = path.symlink_metadata().map_err(|e| Error::io("stat recovered object", &path, e))?;
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec());
+    if stamp(&before) != stamp(&after) {
+        return Err(Error::invalid("recovered object changed"));
+    }
+    Ok(())
 }
 
 pub(super) fn worktree_refs<H: HashKind>(layout: &Layout, dir: &Path) -> Box<dyn RefStore<H>> {

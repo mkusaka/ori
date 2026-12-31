@@ -1,6 +1,6 @@
 use crate::{Context, ExitStatus, Standalone, output_error};
 use fori_core::{Error, Format, HashKind, Reason, Result, Sha1, Sha256};
-use fori_odb::{ObjectStore, PackIndex, PackStat, ReceiveOptions};
+use fori_odb::{PackIndex, PackStat, ReceiveOptions};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Write, stderr};
@@ -153,11 +153,6 @@ pub(super) fn index<H: HashKind>(pack: &Path) -> Result<PackIndex<H>> {
     let idx = pack.with_extension("idx");
     let bytes = fori_odb::read_pack_index(&idx).map_err(|e| Error::io("read", &idx, e))?;
     PackIndex::parse(pack.to_owned(), bytes)
-}
-
-pub(super) fn scan<'a, H: HashKind>(store: &'a ObjectStore<H>, pack: &Path) -> Result<fori_odb::Verified<'a, H>> {
-    let options = ReceiveOptions { pack_path: Some(pack.to_owned()), ..Default::default() };
-    store.receive_file(&options)?.verify(&mut &*store)
 }
 
 pub(super) fn report<H: HashKind>(out: &mut impl Write, stats: &[PackStat<H>], only: bool) -> std::io::Result<()> {

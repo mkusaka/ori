@@ -48,6 +48,20 @@ impl<H: HashKind> Iterator for VerifiedIds<'_, H> {
     }
 }
 
+impl<H: HashKind> crate::Reader<'_, H> {
+    /// Verify each physical pack independently, reusing the private duplicate catalog.
+    pub fn fsck_pack(
+        &mut self,
+        pack: &std::path::Path,
+        index: &crate::PackIndex<H>,
+        found: impl FnMut(fori_core::Id<H>, fori_core::ObjectKind),
+    ) -> Result<Option<Error>> {
+        let options = ReceiveOptions { pack_path: Some(pack.to_owned()), ..Default::default() };
+        let received = self.store.receive_file(&options)?;
+        received.inspect_with(self.fsck_indexes()?, false, |verified, _, _| verified.fsck_index(index, found))
+    }
+}
+
 struct InspectionLinks<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     indexes: Catalog<H>,
@@ -107,6 +121,15 @@ impl<'a, H: HashKind> Received<'a, H> {
         report: impl FnOnce(&Verified<'a, H>, bool, &[fori_core::Id<H>]) -> Result<T>,
     ) -> Result<T> {
         let indexes = self.store.inspection_indexes()?;
+        self.inspect_with(indexes, connected, report)
+    }
+
+    fn inspect_with<T>(
+        self,
+        indexes: Catalog<H>,
+        connected: bool,
+        report: impl FnOnce(&Verified<'a, H>, bool, &[fori_core::Id<H>]) -> Result<T>,
+    ) -> Result<T> {
         let mut links = InspectionLinks { store: self.store, indexes: indexes.clone(), external: false };
         let mut checks = super::fsck::Checks::new(self.store);
         checks.inspection = Some(&indexes);

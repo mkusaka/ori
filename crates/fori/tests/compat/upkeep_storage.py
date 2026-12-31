@@ -4039,6 +4039,131 @@ def check_display_address(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def check_fsck_recovery(repo, tool, case):
+    mode = case.removeprefix('fsck-recovery-')
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    body = b'contents\0' * 1025 if mode != 'empty' else b''
+    if mode == 'commit':
+        oid = git('commit-tree', 'HEAD^{tree}', '-m', 'recover commit').strip()
+    else:
+        oid = git('hash-object', '-w', '--stdin', data=body).strip()
+    name = git('pack-objects', '.git/objects/pack/pack', data=oid + b'\n').strip().decode()
+    git('prune-packed')
+    pack = directory / f'pack-{name}.pack'
+    if mode == 'peer':
+        alias = directory / ('pack-' + '2' * len(oid) + '.pack')
+        for suffix in ('.pack', '.idx'):
+            shutil.copyfile(pack.with_suffix(suffix), alias.with_suffix(suffix))
+        os.utime(alias, (1700000000, 1700000000))
+    if mode in ('peer', 'unknown'):
+        saved = repo.root / 'saved.pack'
+        pack.rename(saved)
+        raw = saved.read_bytes()
+        pack.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        os.utime(pack, (1700000100, 1700000100))
+    group = 'commit' if mode == 'commit' else 'other'
+    target = repo.root / '.git/lost-found' / group / oid.decode()
+    kind = mode.encode() if mode in ('commit', 'unknown') else b'blob'
+    expected = body if kind == b'blob' else oid + b'\n'
+    args = ['fsck', '--lost-found', '--connectivity-only' if mode in ('unknown', 'peer') else '--full']
+    for attempt in range(2):
+        code, out, err = repo.call(tool, args)
+        assert (code, out) == (0, b'dangling ' + kind + b' ' + oid + b'\n'), (case, code, out, err)
+        assert target.read_bytes() == expected
+        if attempt and tool != repo.git:
+            assert verification_image(repo) == before
+        before = verification_image(repo)
+    if tool != repo.git:
+        for disputed in (expected + b'x', expected[:-1], b'x' + expected[1:], body if mode == 'unknown' else oid + b'\n'):
+            if disputed == expected:
+                continue
+            target.write_bytes(disputed)
+            before = verification_image(repo)
+            assert repo.call(tool, args)[0] == 128
+            assert verification_image(repo) == before
+        target.unlink()
+        neighbor = repo.root / 'neighbor'
+        neighbor.write_bytes(expected)
+        target.symlink_to(neighbor)
+        before = verification_image(repo)
+        assert repo.call(tool, args)[0] == 128 and target.is_symlink() and verification_image(repo) == before
+        target.unlink()
+        os.mkfifo(target)
+        inode = target.stat().st_ino
+        p = subprocess.run([tool, *args], cwd=repo.root, env=repo.env, capture_output=True, timeout=10)
+        assert p.returncode == 128 and target.stat().st_ino == inode
+        target.unlink()
+    if mode in ('peer', 'unknown'):
+        pack.unlink()
+        saved.rename(pack)
+    git('fsck', '--full', '--strict')
+
+
+def check_fsck_frame(repo, tool, case):
+    damage, source = case.removeprefix('fsck-frame-').split('-')
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    pack, = directory.glob('*.pack')
+    head = git('rev-parse', 'HEAD').strip()
+    tree = git('rev-parse', 'HEAD^{tree}').strip()
+    if source in ('flat', 'layer', 'sole', 'loose', 'disabled'):
+        flags = ['--incremental'] if source == 'layer' else []
+        git('multi-pack-index', 'write', *flags)
+    if source == 'disabled':
+        git('config', 'core.multiPackIndex', 'false')
+    if source == 'loose':
+        for row in git('cat-file', '--batch-all-objects', '--batch-check').splitlines():
+            oid, kind, _ = row.decode().split()
+            data = git('cat-file', kind, oid)
+            path = directory.parent / oid[:2] / oid[2:]
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(zlib.compress(row.split(b' ', 1)[1] + b'\0' + data))
+    elif source not in ('alone', 'sole'):
+        alias = directory / ('pack-' + '1' * len(head) + '.pack')
+        for suffix in ('.pack', '.idx'):
+            shutil.copyfile(pack.with_suffix(suffix), alias.with_suffix(suffix))
+        os.utime(alias, (1700000100, 1700000100))
+    saved = repo.root / 'saved.pack'
+    pack.rename(saved)
+    data = bytearray(saved.read_bytes())
+    if damage == 'short':
+        del data[10:]
+    elif damage == 'append':
+        data += b'broken'
+    else:
+        data[{'signature': 0, 'version': 7, 'count': 11, 'trailer': -1}[damage]] ^= 4
+    pack.write_bytes(data)
+    stamp = 1700000000 if source == 'older' else 1700000200
+    os.utime(pack, (stamp, stamp))
+    before = verification_image(repo)
+    alone = source in ('alone', 'sole')
+    for flags in (['--full'], ['--full', '--strict'], ['--no-full'], ['--connectivity-only'],
+                  ['--connectivity-only', '--no-dangling'], ['--connectivity-only', '--name-objects'],
+                  ['--connectivity-only', '--no-reflogs']):
+        args = ['fsck', *flags]
+        expected = repo.call(repo.git, args)
+        if flags[0] == '--connectivity-only':
+            output = b'dangling unknown ' + tree + b'\n' if alone and '--no-dangling' not in flags else b''
+            if alone and '--no-reflogs' in flags:
+                assert sorted(expected[1].splitlines()) == sorted(b'dangling unknown ' + oid for oid in (head, tree))
+            else:
+                assert expected[:2] == (10 if alone else 0, output), (case, flags, expected)
+        elif flags[0] == '--full':
+            assert expected[0] == (11 if alone else 1), (case, flags, expected)
+        actual = repo.call(tool, args)
+        assert actual[:2] == expected[:2], (case, flags, expected[:2], actual)
+        assert verification_image(repo) == before
+    pack.unlink()
+    saved.rename(pack)
+    git('fsck', '--full', '--strict')
+    candidate(repo, tool, 'fsck', '--full', '--strict')
+
+
 def check_midx_frame(repo, tool, case):
     mode = case.removeprefix('midx-frame-')
     seed(repo)
@@ -9816,6 +9941,10 @@ def main():
                   *(f'display-address-{mode}' for mode in ('slot', 'max-slot', 'first', 'last', 'offset', 'high',
                     'resealed', 'loose', 'peer', 'layer-slot', 'layer-offset', 'v1', 'v2', 'wide', 'slot-overflow',
                     'disabled', 'slot-disabled', 'without-midx', 'truncated', 'frame', 'frame-peer', 'zero', 'layer-zero')),
+                  *(f'fsck-recovery-{mode}' for mode in ('blob', 'empty', 'peer', 'unknown', 'commit')),
+                  *(f'fsck-frame-{damage}-{source}' for damage in ('signature', 'version', 'count', 'short',
+                    'append', 'trailer') for source in ('alone', 'sole', 'peer', 'flat', 'layer')),
+                  *(f'fsck-frame-trailer-{source}' for source in ('older', 'disabled', 'loose')),
                   *(f'midx-frame-{mode}' for mode in ('signature', 'version', 'count', 'short', 'cut', 'append',
                     'trailer', 'bitmap', 'base', 'tip', 'duplicate', 'unused', 'unindexed', 'body')),
                   *(f'verify-queued-{mode}' for mode in ('absent', 'shared', 'wrong', 'line', 'only', 'module',
@@ -10289,6 +10418,10 @@ def main():
                 check_verify_missing_modules(repo, args.fori.resolve(), case)
             elif case.startswith('display-address-'):
                 check_display_address(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-recovery-'):
+                check_fsck_recovery(repo, args.fori.resolve(), case)
+            elif case.startswith('fsck-frame-'):
+                check_fsck_frame(repo, args.fori.resolve(), case)
             elif case.startswith('midx-frame-'):
                 check_midx_frame(repo, args.fori.resolve(), case)
             elif case.startswith('verify-queued-'):

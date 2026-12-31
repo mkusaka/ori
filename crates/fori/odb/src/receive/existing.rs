@@ -33,6 +33,19 @@ impl<R: Read> Write for Compare<R> {
         Ok(())
     }
 }
+impl<H: HashKind> crate::Reader<'_, H> {
+    /// Compare a recovered file with the complete verified blob without buffering either.
+    pub fn verify_blob(&mut self, id: &Id<H>, input: impl Read) -> Result<()> {
+        let mut compare = Compare { input, differs: false };
+        if self.stream(id, &mut compare)? != ObjectKind::Blob
+            || compare.input.read(&mut [0]).map_err(|_| invalid())? != 0
+        {
+            return Err(Error::invalid("recovered blob differs"));
+        }
+        Ok(())
+    }
+}
+
 fn check<H: HashKind>(
     store: &ObjectStore<H>,
     id: &Id<H>,
@@ -43,7 +56,7 @@ fn check<H: HashKind>(
     let mut compare = Compare { input, differs: false };
     let actual = if let Some(indexes) = inspection {
         let result = store.with_inspection_reader(indexes, |reader| match reader.stream(id, &mut compare) {
-            Err(err) if reader.rejected_frame() && matches!(err.reason(), fori_core::Reason::Missing(_)) => Ok(None),
+            Err(err) if reader.missing_frame(&err) => Ok(None),
             result => result.map(Some),
         });
         let Some(actual) = result.transpose() else { return Ok(()) };

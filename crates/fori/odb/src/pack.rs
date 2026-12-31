@@ -545,6 +545,14 @@ impl<H: HashKind> ObjectStore<H> {
             complete: OnceLock::new(),
         })
     }
+    /// Look up objects for fsck without letting an unusable pack hide a healthy copy.
+    /// Skipped indexes and pinned descriptors stay private to this reader.
+    pub fn fsck_reader(&self) -> Reader<'_, H> {
+        let mut reader = self.reader();
+        reader.frames = Frames::Inspect;
+        reader
+    }
+
     pub fn reader(&self) -> Reader<'_, H> {
         Reader {
             store: self,
@@ -918,6 +926,24 @@ impl<H: HashKind> Reader<'_, H> {
         Ok((first[0] & 0x80 == 0).then_some(u64::from(first[0] & 15)))
     }
 
+    pub(super) fn fsck_indexes(&mut self) -> Result<Catalog<H>> {
+        if matches!(self.frames, Frames::Required) {
+            return Err(Error::invalid("pack inspection requires an fsck reader"));
+        }
+        if self.catalog_moved() {
+            self.catalog = Some(self.store.inspection_indexes()?);
+            self.last = None;
+            self.next_body = None;
+            self.headers = Default::default();
+        }
+        self.catalog.clone().ok_or_else(invalid)
+    }
+
+    /// The last lookup found the name but no structurally usable pack or loose copy.
+    pub fn missing_frame(&self, err: &Error) -> bool {
+        self.rejected_frame() && matches!(err.reason(), fori_core::Reason::Missing(_))
+    }
+
     pub(super) fn rejected_frame(&self) -> bool {
         matches!(self.frames, Frames::Rejected)
     }
@@ -933,6 +959,9 @@ impl<H: HashKind> Reader<'_, H> {
         output: Option<&mut W>,
         prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<Option<(ObjectKind, u64)>> {
+        if !refresh && self.rejected_frame() {
+            self.frames = Frames::Inspect;
+        }
         self.packed_except::<VERIFY, _>(id, refresh, None, output, prefix)
     }
 

@@ -547,6 +547,36 @@ fn packed_tree_header_never_authorizes_the_body() -> Test {
 }
 
 #[test]
+fn fsck_frame_rejection_is_local_to_one_lookup() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("fsck-frames")?;
+        let name = repo.git(&["hash-object", "-w", "--stdin"], b"content");
+        let id = Id::<H>::parse(name.trim_ascii())?;
+        let absent = repo.git(&["hash-object", "--stdin"], b"absent");
+        let sum = repo.git(&["pack-objects", ".git/objects/pack/pack"], &name);
+        repo.git(&["prune-packed"], &[]);
+        let pack = repo.objects().join(format!("pack/pack-{}.pack", std::str::from_utf8(&sum)?.trim()));
+        let saved = pack.with_extension("saved");
+        fs::rename(&pack, &saved)?;
+        fs::write(&pack, b"short")?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut reader = store.fsck_reader();
+        assert!(reader.header(&id).is_err_and(|err| reader.missing_frame(&err)));
+        assert!(reader.header(&Id::parse(absent.trim_ascii())?).is_err_and(|err| !reader.missing_frame(&err)));
+        assert!(store.header(&id).is_err_and(|err| matches!(err.reason(), fori_core::Reason::Corrupt(_))));
+        fs::rename(saved, pack)?;
+        assert_eq!(reader.header(&id)?, (ObjectKind::Blob, 7));
+        reader.verify_blob(&id, &b"content"[..])?;
+        for bad in [b"conten".as_slice(), b"content!", b"changed"] {
+            assert!(reader.verify_blob(&id, bad).is_err());
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn pinned_header_marks_do_not_cross_catalog_refresh() -> Test {
     fn check<H: HashKind>() -> Test {
         let repo = Repo::new::<H>("header-refresh")?;
