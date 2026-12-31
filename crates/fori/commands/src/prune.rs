@@ -1006,9 +1006,13 @@ fn check_ref_writers(ctx: &Context<'_>) -> Result<()> {
                 }
             }
             fori_repo::RefStorage::Files => {
-                if Stamp::get(&dir.join("HEAD.lock"))?.is_some() || Stamp::get(&dir.join("packed-refs.lock"))?.is_some()
+                // A single replay can publish its operation head without a sequencer directory.
+                for lock in
+                    ["HEAD.lock", "packed-refs.lock", "CHERRY_PICK_HEAD.lock", "REVERT_HEAD.lock", "REBASE_HEAD.lock"]
                 {
-                    return Err(busy());
+                    if Stamp::get(&dir.join(lock))?.is_some() {
+                        return Err(busy());
+                    }
                 }
                 pending.push(dir.join("refs"));
             }
