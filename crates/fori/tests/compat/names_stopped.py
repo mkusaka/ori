@@ -2914,6 +2914,37 @@ def head_branch_races(base, trace, table, algorithm):
     r.git('fsck --full --strict')
 
 
+def relocation_selection(base, trace, table, algorithm):
+    for case, command, peer in (
+        ('previous', 'branch -m @{-1} moved', 'checkout -q other'),
+        ('current', 'branch -c moved', 'checkout -q other'),
+        ('source', 'branch -m @{u} moved', 'config branch.main.merge refs/heads/other'),
+        ('target', 'branch -C other main@{p}', 'config branch.main.merge refs/heads/elsewhere'),
+    ):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        r.git('checkout -qb topic')
+        r.git('checkout -q main')
+        r.git('branch other')
+        r.git('branch elsewhere')
+        r.git('config branch.main.remote .')
+        r.git('config branch.main.merge refs/heads/topic')
+        r.git('config branch.topic.description preserved')
+        r.git('config push.default upstream')
+        locked = 'main' if case == 'current' else 'topic'
+        gate = 'create ' + ('tables.list.lock' if table else f'refs/heads/{locked}.lock')
+        observed = []
+
+        def state():
+            return (r.git('show-ref --head'), r.git('symbolic-ref HEAD'), (r.dot / 'config').read_bytes(),
+                    *(r.git('reflog show --format=%H:%gs ' + name) for name in ('topic', 'other', 'HEAD')))
+
+        status = r.overlap(command, gate, peer, pause_candidate=True, success=(False, True),
+                           receipt=lambda: observed.append(state()), expected_stdout=b'')
+        check(status == (128, 0) and not r.errors, (case, status, r.errors))
+        check(observed == [state()] and not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
 def branch_races(base, trace, table, algorithm):
     gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
     for name, command, peer in (
@@ -3205,6 +3236,7 @@ if __name__ == '__main__':
                 current_reservations(root / f'reserve-{algo}-{tables}', tables, algo)
                 inheritance_races(root / f'inherit-{algo}-{tables}', trace, tables, algo)
                 literal_upstream_races(root / f'literal-{algo}-{tables}', trace, tables, algo)
+                relocation_selection(root / f'relocate-{algo}-{tables}', trace, tables, algo)
                 head_branch_races(root / f'head-{algo}-{tables}', trace, tables, algo)
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
                 overwrite_races(root / f'overwrite-{algo}-{tables}', trace, tables, algo)

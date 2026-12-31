@@ -18,19 +18,23 @@ pub(crate) fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
 
 fn with_advice(ctx: &Context<'_>, result: Result<Vec<u8>>) -> Result<Vec<u8>> {
     match result {
-        Err(e)
-            if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.ends_with("is not a valid branch name"))
-                && ctx.repo.config.boolean("advice.refsyntax", true)? =>
-        {
-            let disable = if ctx.repo.config.raw("advice.refsyntax").is_none() {
-                "\nhint: Disable this message with \"git config set --global advice.refSyntax false\""
-            } else {
-                ""
-            };
-            Err(Error::invalid(format!("{e}\nhint: See 'git help check-ref-format'{disable}")))
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.ends_with("is not a valid branch name")) => {
+            syntax_error(ctx, e)
         }
         result => result,
     }
+}
+
+fn syntax_error<T>(ctx: &Context<'_>, error: Error) -> Result<T> {
+    if !ctx.repo.config.boolean("advice.refsyntax", true)? {
+        return Err(error);
+    }
+    let disable = if ctx.repo.config.raw("advice.refsyntax").is_none() {
+        "\nhint: Disable this message with \"git config set --global advice.refSyntax false\""
+    } else {
+        ""
+    };
+    Err(Error::invalid(format!("{error}\nhint: See 'git help check-ref-format'{disable}")))
 }
 
 // -t consumes the rest of its cluster, never the following word.
@@ -183,7 +187,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     let input = *short;
     let mut settings = None;
     let selector = input.windows(2).any(|s| s == b"@{");
-    let checkout = selector && super::branch_marks(input).any(|(branch, _, _)| matches!(branch, b"" | b"HEAD"));
     let head_name = RefName::new(b"HEAD")?;
     let head = store.resolve(head_name)?;
     let full = if selector {
@@ -222,18 +225,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
             plan.check_source(ctx, short, false)?;
         }
         if selector {
-            if let Some(pass) = &mut settings {
-                let push = super::branch_marks(input).any(|(_, push, _)| push);
-                if !deletion::unchanged(ctx, &Default::default(), true, true, push)? {
-                    return Err(Error::invalid("branch configuration changed during creation"));
-                }
-                pass.restart();
-            }
-            if checkout && store.resolve(head_name)?.name != head.name
-                || expand_name(ctx, &*store, input, &mut settings, false)?.as_ref() != Some(&full)
-            {
-                return Err(Error::invalid("branch selector changed during creation"));
-            }
+            check_selection(ctx, &*store, &mut settings, &head.name, &[(input, &full)])?;
         }
         if let Some(expected) = before {
             let changed = || Error::invalid("branch changed during force update");
@@ -304,6 +296,37 @@ fn deletion_name<'a, H: HashKind>(
 pub(crate) fn check_name<H: HashKind>(ctx: &Context<'_>, input: &[u8]) -> Result<Option<Vec<u8>>> {
     let store = revision::refs::<H>(&ctx.repo.layout)?;
     expand_name(ctx, &*store, input, &mut None, true)
+}
+
+// Replay in operand order: resolving one push mark can register a remote for the next.
+fn check_selection<'a, H: HashKind>(
+    ctx: &'a Context<'_>,
+    store: &dyn RefStore<H>,
+    settings: &mut Option<crate::for_each_ref::Selectors<'a>>,
+    head: &[u8],
+    operands: &[(&[u8], &[u8])],
+) -> Result<()> {
+    let marks = || operands.iter().flat_map(|(input, _)| super::branch_marks(input));
+    if let Some(pass) = settings {
+        let push = marks().any(|(_, push, _)| push);
+        if !deletion::unchanged(ctx, &Default::default(), true, true, push)? {
+            return Err(Error::invalid("branch configuration changed during selection"));
+        }
+        pass.restart();
+    }
+    if marks().any(|(branch, _, _)| matches!(branch, b"" | b"HEAD"))
+        && store.resolve(RefName::new(b"HEAD")?)?.name != head
+    {
+        return Err(Error::invalid("checkout changed during branch selection"));
+    }
+    for &(input, expected) in operands {
+        if input.windows(2).any(|s| s == b"@{")
+            && expand_name(ctx, store, input, settings, false)?.as_deref() != Some(expected)
+        {
+            return Err(Error::invalid("branch selector changed during publication"));
+        }
+    }
+    Ok(())
 }
 
 fn expand_name<'a, H: HashKind>(

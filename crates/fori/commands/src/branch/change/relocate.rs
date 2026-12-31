@@ -1,4 +1,4 @@
-use super::{Options, branch_name, config, in_use, protected::Protected, refs};
+use super::{Options, config, expand_name, in_use, protected::Protected, refs, with_advice};
 use crate::{Context, ExitStatus, worktree::registrations};
 use fori_core::{Error, HashKind, Result};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
@@ -20,18 +20,59 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     };
     // Porcelain rejects these names for creation, but a direct ref written
     // by plumbing must still be repairable. Validate the full ref below.
-    let misnamed = opts.rename && (from == b"HEAD" || from.starts_with(b"-"));
-    let old = if misnamed { [b"refs/heads/".as_slice(), from].concat() } else { branch_name(ctx, from)? };
-    let new = branch_name(ctx, to)?;
-    let src = RefName::new(&old)?;
-    let dest = RefName::new(&new)?;
-    let id = match store.read(src)? {
-        Some(Target::Direct(id, _)) => Some(id),
-        None if opts.rename => None,
-        None if head.name == old || in_use(ctx, store, &old)?.is_some() => {
+    let mut settings = None;
+    let old = expand_name(ctx, store, from, &mut settings, false)?.unwrap_or_default();
+    let invalid = || {
+        let error = Error::invalid(format!("invalid branch name: '{}'", String::from_utf8_lossy(from)));
+        super::syntax_error(ctx, error)
+    };
+    let Ok(src) = RefName::new(&old) else { return invalid() };
+    let misnamed = from.starts_with(b"-") || old == b"refs/heads/HEAD";
+    let source = store.read(src)?;
+    let missing = match source {
+        Some(Target::Symbolic(_)) => store.resolve(src)?.id.is_none(),
+        _ => source.is_none(),
+    };
+    if missing {
+        if misnamed {
+            return invalid();
+        }
+        if head.name != old && in_use(ctx, store, &old)?.is_none() {
+            return Err(Error::invalid(format!("no branch named '{}'", String::from_utf8_lossy(from))));
+        }
+        if opts.copy {
             return Err(Error::invalid(format!("no commit on branch '{}' yet", String::from_utf8_lossy(from))));
         }
-        None => return Err(Error::invalid(format!("no branch named '{}'", String::from_utf8_lossy(from)))),
+    }
+    let expanded = expand_name(ctx, store, to, &mut settings, false)?.unwrap_or_default();
+    let new = with_advice(ctx, crate::refs::checked_branch(to, expanded))?;
+    let dest = RefName::new(&new)?;
+    if from == to && old != new {
+        return Err(Error::invalid("branch selection changed during relocation"));
+    }
+    let old_short = &old[b"refs/heads/".len()..];
+    let new_short = &new[b"refs/heads/".len()..];
+    let destination = if old == new { &source } else { &store.read(dest)? };
+    // Only identical operands bypass Git's existing-destination check, not aliases.
+    let expected = match destination {
+        None => Expected::Missing,
+        // A dangling symref does not occupy a branch name. Replace the link
+        // itself, conditional on its exact target, never its missing referent.
+        Some(Target::Symbolic(target)) if from == to || store.resolve(dest)?.id.is_none() => {
+            Expected::Symbolic(RefName::new(target)?)
+        }
+        Some(_) if from != to && !opts.force => {
+            return Err(Error::invalid(format!(
+                "a branch named '{}' already exists",
+                String::from_utf8_lossy(new_short)
+            )));
+        }
+        Some(Target::Direct(id, _)) => Expected::Id(*id),
+        _ => return Err(Error::unsupported("overwrite symbolic branch")),
+    };
+    let id = match source {
+        Some(Target::Direct(id, _)) => Some(id),
+        None => None,
         Some(Target::Symbolic(_)) => {
             let copying = opts.copy || ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable;
             let verb = if copying { "copying" } else { "renaming" };
@@ -39,34 +80,20 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             return Err(Error::invalid(if opts.copy { "branch copy failed" } else { "branch rename failed" }));
         }
     };
-    let destination = store.read(dest)?;
-    let expected = match destination {
-        Some(Target::Direct(id, _)) if old == new => Expected::Id(id),
-        None => Expected::Missing,
-        // A dangling symref does not occupy a branch name. Replace the link
-        // itself, conditional on its exact target, never its missing referent.
-        Some(Target::Symbolic(ref target)) if store.resolve(dest)?.id.is_none() => {
-            Expected::Symbolic(RefName::new(target)?)
-        }
-        Some(_) if !opts.force => {
-            return Err(Error::invalid(format!("a branch named '{}' already exists", String::from_utf8_lossy(to))));
-        }
-        Some(Target::Direct(id, _)) => Expected::Id(id),
-        _ => return Err(Error::unsupported("overwrite symbolic branch")),
-    };
     let check_usage = || {
-        let used = Protected::read(ctx, store, opts.rename.then_some(old.as_slice()))?;
-        if opts.rename && used.get(&old)?.is_some() {
+        let moving = opts.rename && (old != new || from == to);
+        let used = Protected::read(ctx, store, moving.then_some(old.as_slice()))?;
+        if moving && used.get(&old)?.is_some() {
             return Err(Error::invalid("cannot rename a branch in use by an operation"));
         }
         // An unborn HEAD can point at a missing destination after a partial worktree rename.
-        if old != new
+        if from != to
             && matches!(expected, Expected::Id(_))
             && let Some((path, _)) = used.get(&new)?
         {
             return Err(Error::invalid(format!(
                 "cannot force update the branch '{}' used by worktree at '{}'",
-                String::from_utf8_lossy(to),
+                String::from_utf8_lossy(new_short),
                 path.display()
             )));
         }
@@ -87,6 +114,12 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     let prefix = if opts.copy { b"Branch: copied ".as_slice() } else { b"Branch: renamed " };
     let message = [prefix, &old, b" to ", &new].concat();
     let mut late = None;
+    let mut check_selection = || {
+        if opts.names.len() == 1 && store.resolve(RefName::new(b"HEAD")?)?.name != head.name {
+            return Err(Error::invalid("checkout changed during branch relocation"));
+        }
+        super::check_selection(ctx, store, &mut settings, &head.name, &[(from, &old), (to, &new)])
+    };
     // Reftable skips the branch record itself for a same-name move. HEAD still gets its own update.
     if let Some(id) = id
         && (old != new || ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files)
@@ -100,6 +133,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         };
         let target = Edit { name: dest, expected, change: Change::Set(id), follow: Follow::NoDeref, message: &message };
         let check = || {
+            check_selection()?;
             check_usage()?;
             if opts.rename {
                 for wt in registrations(ctx)? {
@@ -129,9 +163,16 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
                 return Err(error);
             }
         }
+    } else {
+        check_selection()?;
     }
     if misnamed {
-        eprintln!("warning: renamed a misnamed branch '{}' away", String::from_utf8_lossy(from));
+        let branch = String::from_utf8_lossy(old_short);
+        if opts.copy {
+            eprintln!("warning: created a copy of a misnamed branch '{branch}'");
+        } else {
+            eprintln!("warning: renamed a misnamed branch '{branch}' away");
+        }
     }
     // The branch is already published. A locked HEAD must not prevent
     // other worktrees from following it to its new name.
@@ -169,8 +210,11 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             String::from_utf8_lossy(to)
         )));
     }
-    let old = [b"branch.".as_slice(), from].concat();
-    let new = [b"branch.".as_slice(), to].concat();
+    if opts.copy && old == new {
+        return late.map_or(Ok(ExitStatus::Success), Err);
+    }
+    let old = [b"branch.".as_slice(), old_short].concat();
+    let new = [b"branch.".as_slice(), new_short].concat();
     let request = if opts.copy {
         config::Request::Copy { old: &old, new: &new }
     } else {

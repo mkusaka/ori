@@ -515,6 +515,67 @@ def mark_dangling(r):
     yield step('show-ref', '--heads')
 
 
+def relocate_previous(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'old')
+    r.setup('checkout', '-q', 'main')
+    r.setup('branch', 'old-tail')
+    r.setup('config', 'branch.old.remote', '.')
+    r.setup('config', 'branch.old.merge', 'refs/heads/main')
+    r.setup('config', 'branch.old-tail.description', 'previous suffix')
+    yield step('branch', '-c', '@{-1}', 'copied')
+    yield step('config', '--get-regexp', '^branch[.]')
+    yield step('branch', '-m', 'old', '@{-1}')
+    yield step('branch', '-M', 'main', 'old@{u}')
+    yield step('branch', '-C', 'main', 'old@{u}')
+    yield step('branch', '-m', '@{-01}-tail', 'renamed')
+    yield step('branch', '-c', 'renamed', '@{-+1}-new')
+    yield step('branch', '-m', '@{-1}', 'moved')
+    yield step('branch', '-c', 'copied', '@{-1}')
+    yield step('config', '--get-regexp', '^branch[.]')
+    yield step('show-ref', '--heads')
+    yield step('reflog', 'show', '--format=%gs', 'moved')
+
+
+def relocate_marks(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    r.setup('config', 'push.default', 'upstream')
+    r.setup('config', 'branch.topic.description', 'keep this')
+    yield step('branch', '-c', '@{u}', 'topic')
+    yield step('branch', '-c', 'main', 'HEAD@{p}')
+    yield step('branch', '-c', 'main@{P}', '@{upstream}-copy')
+    yield step('branch', '-m', '@{u}-copy', 'main@{push}-moved')
+    yield step('branch', '-c', '@{u}', '@{u}')
+    yield step('branch', '-C', 'topic', 'topic')
+    yield step('config', '--get-all', 'branch.topic.description')
+    yield step('branch', '-m', '@{u}', 'renamed')
+    yield step('config', '--get-regexp', '^branch[.]')
+    yield step('show-ref', '--heads')
+    yield step('reflog', 'show', '--format=%gs', 'topic-moved')
+
+
+def relocate_errors(r):
+    seed(r)
+    r.setup('symbolic-ref', 'refs/heads/dangling', 'refs/heads/absent')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/main')
+    for source in ('absent', 'HEAD', 'bad..name', '@{-99}', 'dangling', 'link'):
+        yield step('branch', '-m', source, 'bad..dest')
+    yield step('branch', '-c', 'link', 'main')
+    yield step('branch', '-m', 'link', 'link')
+    yield step('branch', '-c', 'link', 'link')
+    yield step('branch', '-c', '--', '-invalid', 'other')
+    yield step('-c', 'advice.refSyntax=false', 'branch', '-c', 'bad..name', 'other')
+    yield step('branch', '-m', 'missing@{u}', 'other')
+    r.setup('update-ref', 'refs/heads/-repair', 'HEAD')
+    yield step('branch', '-c', '--', '-repair', 'other')
+    yield step('branch', '-m', '--', '-repair', 'repaired')
+    yield step('show-ref', '--heads')
+    r.setup('update-ref', '--no-deref', '-d', 'refs/heads/dangling')
+
+
 def create_marks(r):
     seed(r)
     r.setup('branch', 'topic')
@@ -4594,6 +4655,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.check-branch-marks': check_branch_marks, 'names.check-branch-push': check_branch_push,
          'names.mark-namespace': mark_namespace, 'names.mark-aliases': mark_aliases,
          'names.mark-dangling': mark_dangling, 'names.create-marks': create_marks,
+         'names.relocate-previous': relocate_previous, 'names.relocate-marks': relocate_marks,
+         'names.relocate-errors': relocate_errors,
          'names.create-push-mapping': create_push_mapping,
          'names.check-branch-config': check_branch_config, 'names.check-ref-usage': check_ref_usage,
          'names.rejected-branch-marks': rejected_branch_marks, 'names.check-branch-scope': check_branch_scope,
