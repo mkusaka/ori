@@ -10465,6 +10465,125 @@ def push_includes_policy(r):
     assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'base')
 
 
+def protected_group(r):
+    old = lease_peer(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../other')
+    r.setup('remote', 'add', 'other', '../other')
+    r.setup('push', '-q', 'other', 'published:topic')
+    r.setup('config', 'remotes.pair', 'origin other')
+    r.setup('config', 'remotes.one', 'origin')
+    r.setup('config', 'remotes.outer', 'pair other')
+    for peer in ('../peer', '../other'):
+        r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >>input\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$1" >>events\ncat >>feed\n').chmod(0o755)
+    return old
+
+
+def check_group_tips(r, tips, events):
+    assert (r.root/'events').read_text().splitlines() == events
+    for name, peer, tip in zip(('origin', 'other'), ('../peer', '../other'), tips):
+        assert r.setup('-C', peer, 'for-each-ref', '--format=%(objectname)', 'refs/heads/topic') == tip
+        assert r.setup('for-each-ref', '--format=%(objectname)', 'refs/remotes/'+name+'/topic') == tip
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
+def group_includes(r, case):
+    old = protected_group(r)
+    r.setup('config', 'push.useForceIfIncludes', 'true')
+    target = {'single': 'origin', 'one': 'one', 'nested': 'outer'}.get(case, 'pair')
+    source = {'advance': 'main', 'delete': '', 'integrated-delete': ''}.get(case, 'base')
+    lease = '--force-with-lease=topic'
+    flags = ['--no-force-if-includes']
+    config = []
+    if case == 'exact':
+        lease += ':published'
+    elif case == 'off':
+        config = ['-c', 'push.useForceIfIncludes=false']
+    elif case == 'command':
+        r.setup('config', 'push.useForceIfIncludes', 'false')
+        config = ['-c', 'push.useForceIfIncludes']
+    elif case == 'positive':
+        r.setup('config', 'push.useForceIfIncludes', 'false')
+        flags.append('--force-if-includes')
+    elif case == 'reset':
+        flags.insert(0, '--force-if-includes')
+    elif case == 'dry':
+        flags.append('--dry-run')
+    elif case.startswith('integrated'):
+        r.setup('branch', 'topic', 'published')
+        r.setup('branch', '-f', 'topic', 'base')
+    specs = [source+':topic']
+    if case == 'mixed':
+        specs.append('main:new')
+    yield step(*config, 'push', '--porcelain', lease, *flags, target, *specs)
+    events = ['origin', 'other'] if target == 'pair' else ['origin']
+    if case == 'nested':
+        events = ['origin', 'other', 'other']
+    allowed = case in ('exact', 'integrated', 'integrated-delete', 'off', 'one', 'single')
+    tip = (r.setup('rev-parse', 'base') if source else b'') if allowed else old
+    check_group_tips(r, [tip, tip if len(events) > 1 else old], events)
+    feed = (r.root/'feed').read_bytes().splitlines()
+    assert len(feed) == (len(events) if allowed or case == 'mixed' else 0)
+    for name, peer in (('origin', '../peer'), ('other', '../other')):
+        path = r.root/peer/'input'
+        if case == 'mixed':
+            new = r.setup('rev-parse', 'main').strip()
+            assert path.read_bytes() == b'0'*len(new)+b' '+new+b' refs/heads/new\n'
+            assert r.setup('rev-parse', name+'/new').strip() == new
+            assert r.setup('-C', peer, 'rev-parse', 'new').strip() == new
+        elif allowed and name in events:
+            new = tip.strip() or b'0'*len(old.strip())
+            assert path.read_bytes() == old.strip()+b' '+new+b' refs/heads/topic\n'
+        else:
+            assert not path.exists()
+
+
+def group_sign_policy(r, case):
+    old = protected_group(r)
+    r.setup('config', 'push.gpgSign', 'if-asked' if case == 'optional' else 'true')
+    target = {'one': 'one', 'single': 'origin', 'nested': 'outer'}.get(case, 'pair')
+    flags = ['--no-signed']
+    config = []
+    if case == 'off':
+        config = ['-c', 'push.gpgSign=false']
+    elif case == 'command':
+        r.setup('config', 'push.gpgSign', 'false')
+        config = ['-c', 'push.gpgSign=true']
+    elif case == 'negative':
+        flags = ['--signed=no']
+    elif case == 'reset':
+        flags.insert(0, '--signed=if-asked')
+    elif case == 'positive':
+        flags.append('--signed=if-asked')
+    elif case == 'veto':
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$1" >>events\ncat >>feed\nexit 1\n').chmod(0o755)
+    elif case == 'dry':
+        flags.append('--dry-run')
+    elif case == 'only':
+        flags.append('--recurse-submodules=only')
+    elif case == 'custom-dry':
+        record_push_input(r)
+        flags.extend(['--exec=./receiver', '--dry-run'])
+    yield step(*config, 'push', '--porcelain', *flags, target, 'main:topic')
+    if case == 'custom-dry':
+        assert (r.root/'calls').read_bytes() == b'call\ncall\n'
+        assert (r.root/'received').read_bytes() == b''
+    events = ['origin', 'other'] if target == 'pair' else ['origin']
+    if case == 'nested':
+        events = ['origin', 'other', 'other']
+    new = r.setup('rev-parse', 'main')
+    allowed = case in ('optional', 'off', 'positive', 'one', 'single')
+    tip = new if allowed else old
+    check_group_tips(r, [tip, tip if len(events) > 1 else old], events)
+    assert len((r.root/'feed').read_bytes().splitlines()) == len(events)
+    for name, peer in (('origin', '../peer'), ('other', '../other')):
+        path = r.root/peer/'input'
+        if allowed and name in events:
+            assert path.read_bytes() == old.strip()+b' '+new.strip()+b' refs/heads/topic\n'
+        else:
+            assert not path.exists()
+
+
 def push_includes_window(r):
     old = lease_peer(r)
     r.env['GIT_COMMITTER_DATE'] = '1700000000 +0000'
@@ -16836,6 +16955,35 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.includes-delete': push_includes_delete,
          'push.includes-policy': push_includes_policy,
          'push.includes-window': push_includes_window,
+         'push.group-includes-rewind': lambda r: group_includes(r, 'rewind'),
+         'push.group-includes-advance': lambda r: group_includes(r, 'advance'),
+         'push.group-includes-delete': lambda r: group_includes(r, 'delete'),
+         'push.group-includes-dry': lambda r: group_includes(r, 'dry'),
+         'push.group-includes-mixed': lambda r: group_includes(r, 'mixed'),
+         'push.group-includes-integrated': lambda r: group_includes(r, 'integrated'),
+         'push.group-includes-integrated-delete': lambda r: group_includes(r, 'integrated-delete'),
+         'push.group-includes-command': lambda r: group_includes(r, 'command'),
+         'push.group-includes-off': lambda r: group_includes(r, 'off'),
+         'push.group-includes-positive': lambda r: group_includes(r, 'positive'),
+         'push.group-includes-reset': lambda r: group_includes(r, 'reset'),
+         'push.group-includes-exact': lambda r: group_includes(r, 'exact'),
+         'push.group-includes-nested': lambda r: group_includes(r, 'nested'),
+         'push.group-includes-one': lambda r: group_includes(r, 'one'),
+         'push.group-includes-single': lambda r: group_includes(r, 'single'),
+         'push.group-sign-required': lambda r: group_sign_policy(r, 'required'),
+         'push.group-sign-optional': lambda r: group_sign_policy(r, 'optional'),
+         'push.group-sign-command': lambda r: group_sign_policy(r, 'command'),
+         'push.group-sign-negative': lambda r: group_sign_policy(r, 'negative'),
+         'push.group-sign-reset': lambda r: group_sign_policy(r, 'reset'),
+         'push.group-sign-positive': lambda r: group_sign_policy(r, 'positive'),
+         'push.group-sign-veto': lambda r: group_sign_policy(r, 'veto'),
+         'push.group-sign-dry': lambda r: group_sign_policy(r, 'dry'),
+         'push.group-sign-custom-dry': lambda r: group_sign_policy(r, 'custom-dry'),
+         'push.group-sign-only': lambda r: group_sign_policy(r, 'only'),
+         'push.group-sign-off': lambda r: group_sign_policy(r, 'off'),
+         'push.group-sign-nested': lambda r: group_sign_policy(r, 'nested'),
+         'push.group-sign-one': lambda r: group_sign_policy(r, 'one'),
+         'push.group-sign-single': lambda r: group_sign_policy(r, 'single'),
          'push.includes-partial': lambda r: push_includes_partial(r, False),
          'push.includes-atomic': lambda r: push_includes_partial(r, True),
          'push.includes-tag': lambda r: push_includes_object(r, True),

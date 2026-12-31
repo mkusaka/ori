@@ -46,6 +46,7 @@ struct Receipts {
 #[derive(Clone, Default)]
 struct Options<'a, H: HashKind> {
     signed: Signing,
+    group_signing_conflict: bool,
     set_upstream: bool,
     multiple: bool,
     recursion: Recursion,
@@ -353,7 +354,7 @@ pub(super) fn push_dir<'a>(ctx: &'a Context<'_>) -> &'a std::path::Path {
 
 fn push_targets<'a, H: HashKind>(
     ctx: &'a Context<'_>,
-    opts: Options<'_, H>,
+    mut opts: Options<'_, H>,
     requested: Option<&'a [u8]>,
     specs: Vec<&[u8]>,
     out: &mut Receipts,
@@ -411,10 +412,21 @@ fn push_targets<'a, H: HashKind>(
     if groups.len() >= 32 || groups.contains(&group) {
         return Err(Error::unsupported("cyclic or excessively nested push group"));
     }
-    groups.push(group);
-    let status = push_many(opts, targets.iter().copied(), out, checks, true, |name, mut opts, out, nested| {
-        // Git forwards --mirror as a fresh option to each group member.
+    // Git starts a fresh push per member, forwarding positive protections
+    // but not their negations. Resolve them once, before any member preview.
+    if groups.is_empty() {
         opts.force |= opts.mirror;
+        opts.includes |= ctx.repo.config.boolean("push.useforceifincludes", false)?;
+        if opts.recursion != Recursion::Only
+            && opts.signed == Signing::Off
+            && let Some(value) = ctx.repo.config.raw("push.gpgsign")
+        {
+            opts.signed = signing(value)?;
+            opts.group_signing_conflict = !opts.dry && opts.signed != Signing::Off;
+        }
+    }
+    groups.push(group);
+    let status = push_many(opts, targets.iter().copied(), out, checks, true, |name, opts, out, nested| {
         push_targets::<H>(ctx, opts, Some(name), specs.clone(), out, groups, &mut nested.targets)
     });
     groups.pop();
@@ -847,6 +859,7 @@ fn push_url<H: HashKind>(
         // A receiver can mutate state even during discovery. Only preview
         // direct local pushes whose checks don't need its advertisement.
         if opts.depth != 0
+            || opts.group_signing_conflict
             || opts.recursion != Recursion::No
             || config::vcs_url(config, remote.name, url)?.is_some()
             || !matches!(Endpoint::parse_user(url)?, Endpoint::Local(_) | Endpoint::File(_))
@@ -1358,6 +1371,12 @@ fn push_url<H: HashKind>(
     } else {
         revision::minimum(&ctx.repo.config, &store)?
     };
+    // Never invoke a signer against an explicit opt-out or silently send
+    // unsigned when the member would sign. Check both advertisements.
+    if opts.group_signing_conflict && nonce.is_some() && rows.iter().any(|r| r.decision.send()) {
+        session.finish().map_err(transfer::transport_error)?;
+        return Err(Error::unsupported("--no-signed conflicts with push.gpgSign for a remote group"));
+    }
     // send-pack checks capabilities for the entire ref list, even if no row
     // will be sent. An empty list and a child-only parent never reach that check.
     let empty = rows.is_empty() && destinations().next().is_none();

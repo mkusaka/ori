@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 from run import Repo
 from scenarios.nested import recursive_push
-from scenarios.transfer import child_capability_setup
+from scenarios.transfer import child_capability_setup, push_group
 
 
 def configure_key(r, repo, peer, key):
@@ -27,6 +27,49 @@ def check_certificate(r, peer, url, old, new):
     assert b'pushee '+url in headers.splitlines()
     assert headers.splitlines()[-1] == b'push-option review'
     assert commands.split(b'-----BEGIN SSH SIGNATURE-----', 1)[0] == command
+
+
+def group_signing(upstream, client, kind, policy, conflict):
+    with TemporaryDirectory() as directory:
+        r = Repo(Path(directory), upstream, kind)
+        next(push_group(r))
+        peers = ('../first', '../last')
+        configure_key(r, '.', peers[1], 'group-key')
+        r.setup('config', 'push.gpgSign', policy)
+        r.write('sign', b'#!/bin/sh\necho sign >>calls\nexec ssh-keygen "$@"\n').chmod(0o755)
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$1" >>calls\ncat >/dev/null\n').chmod(0o755)
+        for peer in peers:
+            r.setup('-C', peer, 'config', 'receive.advertisePushOptions', 'true')
+            r.write(peer+'/hooks/pre-receive', b'''#!/bin/sh
+set -e
+cat >>input
+test "$GIT_PUSH_CERT_STATUS:$GIT_PUSH_CERT_NONCE_STATUS" = G:OK
+git cat-file blob "$GIT_PUSH_CERT" >certificate
+''').chmod(0o755)
+        args = ['-o', 'review', 'pair', 'main']
+        if conflict:
+            # The first peer could accept unsigned. The second would need a signer.
+            code, out, err = r.call(client, ['push', '--no-signed', *args])
+            assert code == 128 and not out and b'--no-signed conflicts' in err, (code, out, err)
+            assert not (r.root/'calls').exists()
+            assert not r.setup('for-each-ref', 'refs/remotes')
+            for peer in peers:
+                assert not (r.root/peer/'input').exists()
+                assert not r.setup('-C', peer, 'for-each-ref')
+        r.write('../first/signers', (r.root/'../last/signers').read_bytes())
+        r.setup('-C', peers[0], 'config', 'gpg.ssh.allowedSignersFile', 'signers')
+        r.setup('-C', peers[0], 'config', 'receive.certNonceSeed', 'first')
+        code, out, err = r.call(client, ['push', *args])
+        assert code == 0, (out, err)
+        assert (r.root/'calls').read_bytes() == b'first\nsign\nlast\nsign\n'
+        new = r.setup('rev-parse', 'main').strip()
+        for peer in peers:
+            check_certificate(r, peer, peer.encode(), b'0'*len(new), new)
+            assert r.setup('-C', peer, 'rev-parse', 'main').strip() == new
+            assert r.setup('rev-parse', peer[3:]+'/main').strip() == new
+            r.setup('-C', peer, 'fsck', '--strict')
+        r.setup('fsck', '--strict')
+        assert not list(r.base.rglob('*.lock'))
 
 
 def trial(upstream, client, kind, mode, invalidate=False, sign_child=False):
@@ -207,8 +250,15 @@ if __name__ == '__main__':
     parser.add_argument('--fori', required=True, type=Path)
     parser.add_argument('--kind', default='sha1-files')
     parser.add_argument('--capability-refusals', action='store_true', help='run the separate failed-preview checks')
+    parser.add_argument('--groups', action='store_true', help='check group policy and per-member certificates')
     args = parser.parse_args()
     git, candidate = args.upstream.resolve(), args.fori.resolve()
+    if args.groups:
+        for policy in ('true', 'if-asked'):
+            group_signing(git, git, args.kind, policy, False)
+            group_signing(git, candidate, args.kind, policy, True)
+            print(args.kind, policy, 'blocked conflicting group signing and verified both certificates')
+        raise SystemExit(0)
     if args.capability_refusals:
         for feature in ('signed', 'option'):
             for change in ('repair', 'tracking', 'urls', 'parent-urls', 'sibling', 'nested'):

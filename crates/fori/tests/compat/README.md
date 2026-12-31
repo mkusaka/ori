@@ -325,6 +325,10 @@ Use `run.py --filter '^(push|send-pack)\.refused-'` with both Git and the candid
 
 Use `--filter '^(push|send-pack)\.flush-'` to check a receiver that exits 17 after just `0000`. Compare local and SSH status, output and tracking, including `-u`, dry runs, vetoes and the unused parent in child-only mode. Plumbing preserves the receiver code.
 
+Compare `--filter '^push\.group-(includes|sign)-'` with Git and the candidate. Check each member’s hook feed, actual receive commands, peer refs and tracking refs, including a mixed batch where only the unrelated creation may proceed. Single-member groups must still honor explicit overrides.
+
+Run `python3 -B tests/compat/push_signing.py --groups --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `sha256-reftable`. The candidate must refuse a signing conflict at the second member before either member runs a hook or signer. On a fresh push both clients must produce two independently verified certificates with the expected options and commands.
+
 Use `--filter '^push\.child-wire-'` to check a failed recursive selection before any child command is sent. The parent receiver must see EOF, including when a wrapper exits 42 or masks the failure. A veto still sends `0000`. Check the failing sibling’s path, both hook feeds and the unchanged peer tips. Creating a missing excluded name during the parent hook can allow the checked update; removing one must stop it.
 
 Use `--filter '^(push|send-pack)\.atomic-'` with `receive.advertiseAtomic=false` fixtures to distinguish empty selections from current or rejected refs. Check that an incapable URL stops later publications without undoing earlier receipts. The `push.atomic-last-*` scenarios also check the last URL’s pre-push feed, veto and earlier tracking updates. In child-only mode, the parent must receive no commands and the child must receive the requested push option, not an atomic request inherited from the parent.
