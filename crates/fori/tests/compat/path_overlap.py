@@ -4497,6 +4497,20 @@ def removal_peer(base, trace, table, change):
     check(not retry.returncode and not root.exists() and not admin.exists(), ('remove retry', change, retry.stderr))
 
 
+def clean_removal_peer(base, trace, table):
+    # The edit follows the reservation. The status under it must still find it.
+    r = Repo(base, FORI, trace, table)
+    r.git('worktree add -q --detach ../linked HEAD')
+    root, admin = r.base/'linked', r.dot/'worktrees/linked'
+    result = r.overlap('worktree remove ../linked', 'after-create worktrees/linked/index.lock', 'rev-parse HEAD',
+                       pause_candidate=True, held=['worktrees/linked/gitdir.lock', 'worktrees/linked/index.lock'],
+                       receipt=lambda: (root/'two').write_bytes(b'TWO\n'), success=(False, True))
+    check(result == (128, 0) and not r.errors, (result, r.errors))
+    check((root/'one').is_file() and (root/'two').read_bytes() == b'TWO\n', 'removed a late edit')
+    check(not list(admin.rglob('*.lock')), 'leaked worktree removal lock')
+    r.git('fsck --full --strict')
+
+
 def registration_access_peer(r, command, args):
     admin = r.dot/'worktrees'
     files = [r.dot/'config', admin/'held/index', admin/'held/gitdir']
@@ -6228,6 +6242,7 @@ def retire_refs(base, trace, table):
         destination_peer(base/'move'/change, trace, table, 'move', change)
     for change in ('edit', 'replace', 'export', 'parent', 'registry', 'nested'):
         removal_peer(base/'remove'/change, trace, table, change)
+    clean_removal_peer(base/'remove-clean', trace, table)
     for phase in ('initial', 'index', 'reset', 'refresh'):
         for change in ('move', 'delete', 'retarget', 'unrelated'):
             pending_branch_peer(base/'target'/phase/change, trace, table, phase, change)

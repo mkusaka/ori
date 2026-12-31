@@ -262,7 +262,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         let fd = self.fd()?;
         let Some(stat) = crate::tracked::measure(fd, leaf)? else { return Ok(None) };
         if stat.mode & 0o170000 == 0o100000 {
-            stable_read(fd, leaf, name, &stat, out, false)?;
+            stable_read(fd, leaf, name, stat.mode, |file| file.mode == stat.mode, out)?;
         }
         Ok(Some(stat))
     }
@@ -399,7 +399,8 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         prove: bool,
     ) -> Result<(Cleaned, Option<Id<H>>)> {
         let leaf = self.parent(name)?;
-        let mut stat = stable_read(self.fd()?, leaf, name, expected, out, self.writing)?;
+        let accept = |file: &FileStat| self.writing || file.mode == expected.mode;
+        let mut stat = stable_read(self.fd()?, leaf, name, expected.mode, accept, out)?;
         let raw = prove.then(|| fori_core::hash_object(fori_core::ObjectKind::Blob, out)).transpose()?;
         let filter_ran = stat.mode & 0o170000 == 0o100000 && self.convert(name, out)?;
         // A filter can rewrite its own input and restore its mtime. Compare
@@ -420,18 +421,18 @@ fn stable_read(
     fd: &OwnedFd,
     leaf: &[u8],
     name: &[u8],
-    expected: &FileStat,
+    mode: u32,
+    accept: impl Fn(&FileStat) -> bool,
     out: &mut Vec<u8>,
-    writing: bool,
 ) -> Result<FileStat> {
     let current =
         || fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", path(name), e.into()));
     for _ in 0..3 {
         out.clear();
-        match expected.mode & 0o170000 {
+        match mode & 0o170000 {
             0o120000 => {
                 let before = current()?;
-                if FileStat::from(before).mode != expected.mode {
+                if FileStat::from(before).mode != mode {
                     return Err(changed());
                 }
                 *out = fs::readlinkat(fd, leaf, std::mem::take(out))
@@ -447,7 +448,7 @@ fn stable_read(
                 let raw = fs::fstat(&file).map_err(|e| Error::io("stat", path(name), e.into()))?;
                 let size = usize::try_from(raw.st_size).map_err(|_| Error::invalid("invalid worktree file size"))?;
                 let before = FileStat::from(raw);
-                if before.mode & 0o170000 != 0o100000 || !writing && before.mode != expected.mode {
+                if before.mode & 0o170000 != 0o100000 || !accept(&before) {
                     return Err(changed());
                 }
                 // File::read_to_end queries metadata again. The descriptor's

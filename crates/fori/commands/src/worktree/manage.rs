@@ -286,7 +286,7 @@ impl Write for Porcelain {
     }
 }
 
-fn dirty(ctx: &Context<'_>, wt: &Registration, refresh: bool) -> Result<bool> {
+fn checkout<'a>(ctx: &Context<'_>, wt: &Registration, refresh: bool, out: &'a mut dyn Write) -> Result<Context<'a>> {
     let gitfile = wt.root.join(".git");
     let repo = fori_repo::Repository::discover_with(
         &wt.root,
@@ -298,10 +298,9 @@ fn dirty(ctx: &Context<'_>, wt: &Registration, refresh: bool) -> Result<bool> {
     if repo.layout.index_file != wt.dir.join("index") || repo.layout.common_dir != ctx.repo.layout.common_dir {
         return Err(Error::unsupported("worktree status environment overrides"));
     }
-    let mut output = Porcelain::default();
-    let mut child = Context {
+    Ok(Context {
         repo,
-        out: &mut output,
+        out,
         cwd: wt.root.clone(),
         optional_locks: refresh && ctx.optional_locks,
         overrides: ctx.overrides.clone(),
@@ -309,9 +308,28 @@ fn dirty(ctx: &Context<'_>, wt: &Registration, refresh: bool) -> Result<bool> {
         storage: Default::default(),
         author_env: None,
         paging: false,
-    };
+    })
+}
+
+fn dirty(ctx: &Context<'_>, wt: &Registration, refresh: bool) -> Result<bool> {
+    let mut output = Porcelain::default();
+    let mut child = checkout(ctx, wt, refresh, &mut output)?;
     let status = crate::status::run(&mut child, &["--porcelain".into(), "--ignore-submodules=none".into()])?;
     Ok(status != ExitStatus::Success || output.0)
+}
+
+// A hook or filter must run before the registration is reserved, since it can
+// use the index itself. Without one, a status before the reservation would
+// only refresh an index that is about to be removed.
+fn status_runs_programs(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
+    let mut output = std::io::sink();
+    let child = checkout(ctx, wt, false, &mut output)?;
+    Ok(child
+        .repo
+        .config
+        .entries()
+        .any(|(_, key, _)| matches!(key, b"core.fsmonitor" | b"fori.watch") || key.starts_with(b"filter."))
+        || crate::sequence::rebase::has_hook(&child, "post-index-change")?)
 }
 pub(super) fn prune(ctx: &Context<'_>, dry: bool, verbose: bool, expiry: u64) -> Result<ExitStatus> {
     let trees = super::enumerate(ctx, Some(dry || verbose), read)?;
@@ -687,23 +705,35 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         pins.check(wt)?;
         let mut retirement = Retirement::plan(wt, registration, ctx.repo.layout.ref_storage)?;
         let contents = pins.contents(&retirement)?;
-        if force == 0 {
+        let modified = || {
+            Error::invalid(format!(
+                "'{}' contains modified or untracked files, use --force to delete it",
+                src.to_string_lossy()
+            ))
+        };
+        let preflight = force == 0 && status_runs_programs(ctx, wt)?;
+        if preflight {
             if dirty(ctx, wt, true)? {
-                return Err(Error::invalid(format!(
-                    "'{}' contains modified or untracked files, use --force to delete it",
-                    src.to_string_lossy()
-                )));
+                return Err(modified());
             }
             retirement.refreshed()?;
         }
         let source = retirement.reserve(force)?;
-        // The first refresh can run a hook or race an edit. Recheck without writing another index.
-        source.remove(pins, contents, || {
+        let mut refused = false;
+        // A peer can edit the checkout until this point. Check without writing another index.
+        let removed = source.remove(pins, contents, || {
             if force == 0 && dirty(ctx, wt, false)? {
+                refused = !preflight;
                 return Err(Error::invalid("worktree changed during removal"));
             }
             accessible()
-        })?;
+        });
+        if refused {
+            // As in Git, a refusal leaves a refreshed index. The reservation is released.
+            dirty(ctx, wt, true)?;
+            return Err(modified());
+        }
+        removed?;
     }
     Ok(ExitStatus::Success)
 }

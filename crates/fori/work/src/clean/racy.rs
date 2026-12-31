@@ -32,23 +32,16 @@ pub fn compare_racy<H: HashKind, T: Sync>(
             if entry.mode & 0o170000 != 0o100000 || entry.stat.size > 64 * 1024 || entry.flags.skip_worktree {
                 return Ok(false);
             }
-            let file = match scanned {
-                Some(file) => file,
-                None => {
-                    let Some(file) = cleaner.stat_cached(entry.path)? else { return Ok(false) };
-                    file
-                }
+            // The descriptor supplies the stat; an earlier one by name would only repeat it.
+            let clean = |file: &FileStat| {
+                scanned.is_none_or(|scanned| scanned == *file)
+                    && entry.stat.compare(entry.mode, &file.stat, file.mode, policy, true, false) == Comparison::Clean
             };
-            if entry.stat.compare(entry.mode, &file.stat, file.mode, policy, true, false) != Comparison::Clean
-                || cleaner.would_convert(entry.path)?
-            {
+            if cleaner.would_convert(entry.path)? {
                 return Ok(false);
             }
             let leaf = cleaner.parent(entry.path)?;
-            let actual = stable_read(cleaner.fd()?, leaf, entry.path, &file, &mut data, false)?;
-            if actual != file {
-                return Ok(false);
-            }
+            stable_read(cleaner.fd()?, leaf, entry.path, entry.mode, clean, &mut data)?;
             *matched = hash_object::<H>(ObjectKind::Blob, &data)? == entry.id;
         }
         Ok(true)
