@@ -28,21 +28,85 @@ impl Action {
             _ => return None,
         })
     }
+}
 
-    // Location options are common. All other options belong to specific action tables.
-    fn accepts(self, key: &[u8]) -> bool {
-        use Action::*;
-        match key {
-            b"--type" | b"-t" | b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path"
-            | b"--expiry-date" => matches!(self, Get | List | Set),
-            b"--includes" | b"--show-origin" | b"--show-scope" | b"--show-names" | b"--name-only" | b"--null"
-            | b"-z" => matches!(self, Get | List),
-            b"--value" | b"--fixed-value" | b"--all" => matches!(self, Get | Set | Unset),
-            b"--append" | b"--comment" => self == Set,
-            b"--regexp" | b"--url" | b"--default" => self == Get,
-            _ => true,
+const ACTIONS: &[&[u8]] = &[
+    b"--get",
+    b"--get-all",
+    b"--get-regexp",
+    b"--get-urlmatch",
+    b"--replace-all",
+    b"--add",
+    b"--unset",
+    b"--unset-all",
+    b"--rename-section",
+    b"--remove-section",
+    b"--list",
+    b"--edit",
+    b"--get-color",
+    b"--get-colorbool",
+];
+const ALIASES: &[&[u8]] = &[b"--bool", b"--int", b"--bool-or-int", b"--bool-or-str", b"--path", b"--expiry-date"];
+
+// Table order determines the last two candidates Git names for an ambiguous prefix.
+fn option_groups(action: Option<Action>) -> &'static [&'static [&'static [u8]]] {
+    use Action::*;
+    const LOCATION: &[&[u8]] = &[b"--global", b"--system", b"--local", b"--worktree", b"--file", b"--blob"];
+    const DISPLAY: &[&[u8]] = &[b"--null", b"--name-only", b"--show-origin", b"--show-scope", b"--show-names"];
+    const FILTER: &[&[u8]] = &[b"--all", b"--value", b"--fixed-value"];
+    const TYPE: &[&[u8]] = &[b"--type"];
+    match action {
+        None => {
+            &[LOCATION, ACTIONS, DISPLAY, TYPE, ALIASES, &[b"--default", b"--comment", b"--fixed-value", b"--includes"]]
+        }
+        Some(List) => &[LOCATION, DISPLAY, TYPE, ALIASES, &[b"--includes"]],
+        Some(Get) => &[
+            LOCATION,
+            &[b"--all", b"--regexp", b"--value", b"--fixed-value", b"--url"],
+            DISPLAY,
+            TYPE,
+            ALIASES,
+            &[b"--includes", b"--default"],
+        ],
+        Some(Set) => &[LOCATION, TYPE, ALIASES, FILTER, &[b"--comment", b"--append"]],
+        Some(Unset) => &[LOCATION, FILTER],
+        Some(Rename | Remove | Edit) => &[LOCATION],
+    }
+}
+
+fn long_option(action: Option<Action>, arg: &[u8], key: &[u8]) -> Result<Option<(&'static [u8], bool)>> {
+    let negative = key.starts_with(b"--no-") || matches!(arg, b"--n" | b"--no");
+    let prefix = if negative { key.strip_prefix(b"--no-").unwrap_or_default() } else { &key[2..] };
+    let mut last = None;
+    let mut other = None;
+    for &group in option_groups(action) {
+        if negative && (group == ACTIONS || group == ALIASES) {
+            continue;
+        }
+        for &option in group {
+            let name = &option[2..];
+            if name == prefix {
+                return Ok(Some((option, !negative)));
+            }
+            if name.starts_with(prefix) {
+                other = last.replace(option);
+            }
         }
     }
+    let Some(found) = last else {
+        super::usage::unknown(action, arg)?;
+        return Ok(None);
+    };
+    // Share abbreviation policy and diagnostics without allocating an option list.
+    let candidates: &[&[u8]] = match other {
+        Some(previous) => &[&previous[2..], &found[2..]],
+        None => &[&found[2..]],
+    };
+    if crate::options::long_option(&arg[2..], candidates)?.is_none() {
+        super::usage::error(action)?;
+        return Ok(None);
+    }
+    Ok(Some((found, !negative)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,94 +227,74 @@ impl<'a> Args<'a> {
         let mut selected = None;
         let mut urlmatch = false;
         let mut legacy_mode = None;
-        while let Some(arg) = args.next() {
-            if arg == b"--" {
-                opts.operands.extend(args);
-                break;
-            }
-            if !arg.starts_with(b"-") || arg == b"-" {
-                opts.operands.push(arg);
-                opts.operands.extend(args);
-                break;
-            }
-            // Short options consume the whole suffix: -f=cfg names the file "=cfg".
-            let (key, value) = if matches!(arg, [b'-', b'f' | b't', ..]) {
-                (&arg[..2], arg.get(2..).filter(|s| !s.is_empty()))
-            } else {
-                let mut parts = arg.splitn(2, |&c| c == b'=');
-                (parts.next().unwrap_or_default(), parts.next())
-            };
-            const NEGATABLE: &[&[u8]] = &[
-                b"--file",
-                b"--blob",
-                b"--local",
-                b"--global",
-                b"--system",
-                b"--worktree",
-                b"--type",
-                b"--includes",
-                b"--show-origin",
-                b"--show-scope",
-                b"--show-names",
-                b"--name-only",
-                b"--null",
-                b"--fixed-value",
-                b"--default",
-                b"--comment",
-                b"--all",
-                b"--regexp",
-                b"--append",
-                b"--url",
-                b"--value",
-            ];
-            let negative = key.strip_prefix(b"--no-");
-            let key = if let Some(name) = negative {
-                let Some(&positive) = NEGATABLE.iter().find(|option| &option[2..] == name) else {
-                    super::usage::unknown(subcommand, arg)?;
-                    return Ok(None);
+        let mut short: &[u8] = &[];
+        loop {
+            let (key, value, enable) = if let Some((&flag, rest)) = short.split_first() {
+                let key: &[u8] = match flag {
+                    b'f' => b"-f",
+                    b't' if matches!(subcommand, None | Some(Get | List | Set)) => b"-t",
+                    b'z' if matches!(subcommand, None | Some(Get | List)) => b"-z",
+                    b'l' if !modern => b"-l",
+                    b'e' if !modern => b"-e",
+                    _ => {
+                        super::usage::unknown(subcommand, &[b'-', flag])?;
+                        return Ok(None);
+                    }
                 };
-                positive
+                // Value switches consume the entire suffix, including '=' in -zf=cfg.
+                let attached = matches!(flag, b'f' | b't') && !rest.is_empty();
+                short = if attached { &[] } else { rest };
+                (key, attached.then_some(rest), true)
             } else {
-                key
+                let Some(arg) = args.next() else { break };
+                if arg == b"--" {
+                    opts.operands.extend(args);
+                    break;
+                }
+                if !arg.starts_with(b"-") || arg == b"-" {
+                    opts.operands.push(arg);
+                    opts.operands.extend(args);
+                    break;
+                }
+                if !arg.starts_with(b"--") {
+                    short = &arg[1..];
+                    if short.len() >= 3
+                        && !matches!(short[0], b'f' | b't')
+                        && option_groups(subcommand)
+                            .iter()
+                            .flat_map(|group| group.iter())
+                            .any(|name| crate::options::short_typo(arg, &[&name[2..]]))
+                    {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let mut parts = arg.splitn(2, |&c| c == b'=');
+                let key = parts.next().unwrap_or_default();
+                let Some((key, enable)) = long_option(subcommand, arg, key)? else { return Ok(None) };
+                (key, parts.next(), enable)
             };
-            let enable = negative.is_none();
-            let mode = key.strip_prefix(b"--").is_some_and(legacy_action);
-            if mode && modern
-                || subcommand.is_some_and(|mode| !mode.accepts(key))
-                || !modern && matches!(key, b"--value" | b"--all" | b"--regexp" | b"--append" | b"--url")
-            {
-                super::usage::unknown(subcommand, arg)?;
-                return Ok(None);
-            }
-            if mode
-                && value.is_none()
-                && let Some(first) = legacy_mode.replace(key)
-                && first != key
-            {
-                eprintln!(
-                    "error: options '{}' and '{}' cannot be used together",
-                    String::from_utf8_lossy(key),
-                    String::from_utf8_lossy(first)
-                );
-                return Ok(None);
-            }
             let takes_value = matches!(
                 key,
                 b"-f" | b"--file" | b"--blob" | b"-t" | b"--type" | b"--default" | b"--comment" | b"--value" | b"--url"
             );
             if value.is_some() && (!enable || !takes_value) && key.starts_with(b"--") {
-                if mode
-                    || NEGATABLE.contains(&key)
-                    || matches!(
-                        key,
-                        b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path" | b"--expiry-date"
-                    )
-                {
-                    crate::options::no_value(&key[2..], enable)?;
-                } else {
-                    super::usage::unknown(subcommand, arg)?;
-                }
+                crate::options::no_value(&key[2..], enable)?;
                 return Ok(None);
+            }
+            if !modern && value.is_none() && (matches!(key, b"-l" | b"-e") || ACTIONS.contains(&key)) {
+                if let Some(first) = legacy_mode {
+                    if action_name(first) == action_name(key) {
+                        continue;
+                    }
+                    eprintln!(
+                        "error: options '{}' and '{}' cannot be used together",
+                        String::from_utf8_lossy(key),
+                        String::from_utf8_lossy(first)
+                    );
+                    return Ok(None);
+                }
+                legacy_mode = Some(key);
             }
             let value = if enable && takes_value {
                 let Some(raw) = value.or_else(|| args.next()) else {
@@ -293,7 +337,6 @@ impl<'a> Args<'a> {
                         opts.kind = Some(Kind::parse(name)?);
                     }
                 }
-                _ if value.is_some() => return Err(Error::unsupported("config option value")),
                 b"--includes" => opts.includes = Some(enable),
                 b"--get-color" | b"--get-colorbool" if action.is_none() || opts.color_query.is_some() => {
                     action = Some(Get);
@@ -309,10 +352,6 @@ impl<'a> Args<'a> {
                 b"--all" => opts.all = enable,
                 b"--append" => opts.append = enable,
                 b"--regexp" => opts.regexp = enable,
-                _ if key.starts_with(b"--") && !mode => {
-                    super::usage::unknown(subcommand, arg)?;
-                    return Ok(None);
-                }
                 _ if action.is_some() => return Err(Error::unsupported("config option")),
                 _ => {
                     action = Some(match key {
@@ -475,24 +514,12 @@ impl<'a> Args<'a> {
     }
 }
 
-fn legacy_action(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"get"
-            | b"get-all"
-            | b"get-regexp"
-            | b"get-urlmatch"
-            | b"get-color"
-            | b"get-colorbool"
-            | b"list"
-            | b"add"
-            | b"replace-all"
-            | b"unset"
-            | b"unset-all"
-            | b"edit"
-            | b"rename-section"
-            | b"remove-section"
-    )
+fn action_name(key: &[u8]) -> &[u8] {
+    match key {
+        b"-l" => b"--list",
+        b"-e" => b"--edit",
+        _ => key,
+    }
 }
 
 fn missing_value(arg: &[u8]) {

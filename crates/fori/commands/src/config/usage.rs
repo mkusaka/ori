@@ -93,6 +93,10 @@ fn write(out: &mut dyn Write, action: Option<Action>) -> std::io::Result<()> {
     )
 }
 
+pub(super) fn error(action: Option<Action>) -> Result<()> {
+    write(&mut std::io::stderr().lock(), action).map_err(output_error)
+}
+
 pub(super) fn unknown(action: Option<Action>, arg: &[u8]) -> Result<()> {
     let mut err = std::io::stderr().lock();
     let (prefix, name) = match arg.strip_prefix(b"--") {
