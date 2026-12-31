@@ -16,7 +16,7 @@ use std::{
 #[derive(Debug, Default)]
 pub(crate) struct Warnings {
     config: AtomicBool,
-    ignored: Mutex<HashSet<String>>,
+    ignored: Mutex<HashSet<Vec<u8>>>,
 }
 
 fn warning(parts: &[&[u8]]) {
@@ -193,9 +193,13 @@ fn standalone_jobs(config: &Config, event: &str) -> Result<usize> {
 
 impl<'a> Hooks<'a> {
     /// Explicit custom events must still be a single hook-directory entry.
-    pub fn valid_name(name: &str) -> bool {
-        !matches!(name, "" | "." | "..")
-            && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+' | '@'))
+    /// Listing accepts opaque bytes but still checks every decoded character, even after invalid UTF-8.
+    pub fn valid_name(name: impl AsRef<[u8]>) -> bool {
+        let name = name.as_ref();
+        !matches!(name, b"" | b"." | b"..")
+            && name.utf8_chunks().all(|chunk| {
+                chunk.valid().chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+' | '@'))
+            })
     }
     pub fn is_known(event: &str) -> bool {
         event_name(event.as_bytes())
@@ -461,14 +465,14 @@ impl<'a> Hooks<'a> {
         self.events.get(event.as_bytes()).into_iter().flatten().filter_map(|entry| entry.command)
     }
     /// Includes disabled entries, in the same order used for execution.
-    pub fn names<'s>(&'s self, event: &'s str) -> impl Iterator<Item = (&'a [u8], Scope)> + 's {
-        self.events.get(event.as_bytes()).into_iter().flatten().map(|entry| (entry.name, entry.scope))
+    pub fn names(&self, event: impl AsRef<[u8]>) -> impl Iterator<Item = (&'a [u8], Scope)> + '_ {
+        self.events.get(event.as_ref()).into_iter().flatten().map(|entry| (entry.name, entry.scope))
     }
     pub fn disabled(&self, name: &[u8]) -> bool {
         self.disabled.contains(name)
     }
-    pub fn event_disabled(&self, event: &str) -> bool {
-        self.disabled_events.contains(event.as_bytes())
+    pub fn event_disabled(&self, event: impl AsRef<[u8]>) -> bool {
+        self.disabled_events.contains(event.as_ref())
     }
     pub fn find(&self, name: &str) -> Option<PathBuf> {
         if self.event_disabled(name) {
@@ -477,18 +481,18 @@ impl<'a> Hooks<'a> {
         self.traditional(name)
     }
     pub fn traditional(&self, name: &str) -> Option<PathBuf> {
-        self.lookup(name, false).ok().flatten()
+        self.lookup(name.as_bytes(), false).ok().flatten()
     }
     /// `hook list` does not load the default advice settings used by `hook run`.
-    pub fn listed(&self, name: &str) -> Result<bool> {
-        Ok(self.lookup(name, true)?.is_some())
+    pub fn listed(&self, name: impl AsRef<[u8]>) -> Result<bool> {
+        Ok(self.lookup(name.as_ref(), true)?.is_some())
     }
-    fn lookup(&self, name: &str, listing: bool) -> Result<Option<PathBuf>> {
+    fn lookup(&self, name: &[u8], listing: bool) -> Result<Option<PathBuf>> {
         let Some(directory) = &self.directory else { return Ok(None) };
         if !Self::valid_name(name) {
             return Ok(None);
         }
-        let p = directory.join(name);
+        let p = directory.join(OsStr::from_bytes(name));
         if !p.is_file() {
             return Ok(None);
         }
@@ -505,7 +509,7 @@ impl<'a> Hooks<'a> {
         {
             // Git substitutes the configured directory before the slash in hooks/<name>.
             let path = match repo.config.path("core.hookspath").ok().flatten() {
-                Some(dir) => [dir.as_os_str().as_bytes(), b"/", name.as_bytes()].concat(),
+                Some(dir) => [dir.as_os_str().as_bytes(), b"/", name].concat(),
                 None => p
                     .strip_prefix(repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir))
                     .unwrap_or(&p)

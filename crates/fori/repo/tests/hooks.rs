@@ -2,6 +2,27 @@
 use fori_repo::{Hooks, Repository};
 use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 #[test]
+fn opaque_event_bytes_do_not_hide_path_components() {
+    for name in [b"\xff".as_slice(), b"lint-\xc3", b"\x80@\xce\xb2", b"\xfe.\xff"] {
+        assert!(Hooks::valid_name(name));
+    }
+    for name in [
+        b"\xff/escape".as_slice(),
+        b"../\xff",
+        b"\xe2\x82/dir",
+        b"\x80\\file",
+        b"\xff\0end",
+        b"\xff\nline",
+        b"\xff space",
+        b"\xff\xe2\x80\x8b",
+        b"\xef\xbc\x8f\xff",
+        b"\xff\xef\xbf\xbd",
+    ] {
+        assert!(!Hooks::valid_name(name));
+    }
+}
+
+#[test]
 fn custom_events_are_single_components() {
     for name in ["pre-push", "lint.check", "build_1", "qa.dry_run", "ci:lint", "a+b", "deploy@v2", "stage-\u{3b2}"] {
         assert!(Hooks::valid_name(name));
@@ -104,11 +125,42 @@ fn order() {
         }
         assert_eq!(String::from_utf8(out.stderr).unwrap(), expected, "{tail}")
     }
+    byte_event_lookup().unwrap();
     tracking_job_limit().unwrap();
     reset_moved_registrations().unwrap();
     commands_for_each_event().unwrap();
     tracking_checks_missing_values().unwrap();
     tracking_checks_final_registrations().unwrap();
+}
+
+fn byte_event_lookup() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let settings = [
+        b"core.hooksPath=hooks".as_slice(),
+        b"hook.first.event=task-\xff",
+        b"hook.first.command=false",
+        b"hook.task-\xfe.enabled=false",
+    ];
+    let repo = Repository::discover(Path::new("."), &settings.map(|s| OsStr::from_bytes(s).to_owned()))?;
+    let hooks = Hooks::new(&repo)?;
+    assert_eq!(hooks.names(b"task-\xff").next().ok_or("missing byte event")?.0, b"first");
+    assert!(!hooks.event_disabled(b"task-\xff"));
+    assert!(hooks.event_disabled(b"task-\xfe"));
+    assert_eq!(hooks.names(b"task-\xfe").count(), 0);
+    assert!(!hooks.listed(b"../hooks/pre-commit")?);
+    assert!(!hooks.listed(b"task-\xff")?);
+    #[cfg(target_os = "linux")]
+    {
+        let file = OsStr::from_bytes(b"hooks/task-\xff");
+        fs::write(file, b"#!/bin/sh\nexit 1\n")?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
+        assert!(hooks.listed(b"task-\xff")?);
+        assert!(!hooks.listed(b"task-\xfe")?);
+        assert!(!hooks.listed(b"../hooks/task-\xff")?);
+        fs::remove_file(file)?;
+        assert!(!hooks.listed(b"task-\xff")?);
+    }
+    Ok(())
 }
 
 fn tracking_checks_final_registrations() -> Result<(), Box<dyn std::error::Error>> {

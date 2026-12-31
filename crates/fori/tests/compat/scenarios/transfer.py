@@ -9660,6 +9660,46 @@ def hook_custom_global(r):
     r.cwd = r.root
 
 
+def hook_byte_list(r, case):
+    event = {'single': b'\xfe', 'truncated': b'test-\xe2\x82', 'leading': b'-task-\xff',
+             'mixed': b'\xce\xb2-\xff@v2', 'distinct': b'task-\xfe'}.get(case, b'task-\xff')
+    args = []
+    if case.startswith('outside'):
+        path = r.write('../global', b'[hook "global"]\n  event = task-\xff\n  command = touch seen\n')
+        r.env['GIT_CONFIG_GLOBAL'] = str(path)
+        r.cwd = r.base
+    elif case not in ('absent', 'command', 'incomplete'):
+        r.setup('config', 'hook.local.event', event)
+        r.setup('config', 'hook.local.command', 'touch seen')
+    if case in ('distinct', 'absent'):
+        # Neither a lossy replacement nor a different invalid byte may alias this event.
+        for name, other in [('replacement', 'task-\ufffd'.encode()), ('neighbor', b'task-\xff' if case == 'distinct' else b'task-\xfe')]:
+            r.setup('config', f'hook.{name}.event', other)
+            r.setup('config', f'hook.{name}.command', 'touch seen')
+    if case in ('command', 'both', 'outside-command', 'incomplete', 'raw-name'):
+        name = b'name-\x80' if case == 'raw-name' else b'cli'
+        args.extend(['-c', b'hook.'+name+b'.event='+event])
+        if case != 'incomplete':
+            args.extend(['-c', b'hook.'+name+b'.command=touch seen'])
+    if case in ('disabled', 'event-disabled', 'other-disabled'):
+        key = {'disabled': b'local', 'event-disabled': event, 'other-disabled': b'task-\xfe'}[case]
+        args.extend(['-c', b'hook.'+key+b'.enabled=false'])
+    if case in ('reset', 'reassign'):
+        args.extend(['-c', 'hook.local.event='])
+        if case == 'reassign':
+            args.extend(['-c', b'hook.local.event='+event])
+    args.extend(['hook', 'list', '--allow-unknown-hook-name'])
+    if case != 'plain':
+        args.append('--show-scope')
+    if case not in ('plain', 'lines'):
+        args.append('-z')
+    if case == 'negate':
+        args.append('--no-allow-unknown-hook-name')
+    yield step(*args, '--', event)
+    assert not (r.root/'seen').exists() and not (r.base/'seen').exists()
+    r.cwd = r.root
+
+
 def hook_unknown_bytes(r):
     for op in ('run', 'list'):
         yield step('hook', op, b'lint-\xff')
@@ -18526,6 +18566,26 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'hook.custom-parallel-veto': lambda r: hook_custom_veto(r, True),
          'hook.custom-global': hook_custom_global,
          'hook.unknown-bytes': hook_unknown_bytes,
+         'hook.byte-list-single': lambda r: hook_byte_list(r, 'single'),
+         'hook.byte-list-truncated': lambda r: hook_byte_list(r, 'truncated'),
+         'hook.byte-list-leading': lambda r: hook_byte_list(r, 'leading'),
+         'hook.byte-list-mixed': lambda r: hook_byte_list(r, 'mixed'),
+         'hook.byte-list-distinct': lambda r: hook_byte_list(r, 'distinct'),
+         'hook.byte-list-absent': lambda r: hook_byte_list(r, 'absent'),
+         'hook.byte-list-command': lambda r: hook_byte_list(r, 'command'),
+         'hook.byte-list-both': lambda r: hook_byte_list(r, 'both'),
+         'hook.byte-list-outside': lambda r: hook_byte_list(r, 'outside'),
+         'hook.byte-list-outside-command': lambda r: hook_byte_list(r, 'outside-command'),
+         'hook.byte-list-incomplete': lambda r: hook_byte_list(r, 'incomplete'),
+         'hook.byte-list-raw-name': lambda r: hook_byte_list(r, 'raw-name'),
+         'hook.byte-list-disabled': lambda r: hook_byte_list(r, 'disabled'),
+         'hook.byte-list-event-disabled': lambda r: hook_byte_list(r, 'event-disabled'),
+         'hook.byte-list-other-disabled': lambda r: hook_byte_list(r, 'other-disabled'),
+         'hook.byte-list-reset': lambda r: hook_byte_list(r, 'reset'),
+         'hook.byte-list-reassign': lambda r: hook_byte_list(r, 'reassign'),
+         'hook.byte-list-plain': lambda r: hook_byte_list(r, 'plain'),
+         'hook.byte-list-lines': lambda r: hook_byte_list(r, 'lines'),
+         'hook.byte-list-negate': lambda r: hook_byte_list(r, 'negate'),
          'hook.custom-underscore': lambda r: hook_custom_component(r, 'lint_check'),
          'hook.membership-add': lambda r: hook_membership(r, 'run', 'add'),
          'hook.membership-enable': lambda r: hook_membership(r, 'run', 'enable'),

@@ -1,5 +1,7 @@
 """Compare hook job diagnostics byte for byte, including warnings before failure."""
 import argparse
+import os
+import sys
 from pathlib import Path
 from subprocess import PIPE, Popen
 from tempfile import TemporaryDirectory
@@ -238,6 +240,56 @@ def compare_step(git, candidate, kind, name):
     return actual
 
 
+def byte_events(git, candidate, kind):
+    checks = 0
+    for name in scenarios:
+        if not name.startswith('hook.byte-list-'):
+            continue
+        case = name.removeprefix('hook.byte-list-')
+        code, out, err = compare_step(git, candidate, kind, name)
+        if case in ('absent', 'reset', 'negate'):
+            assert code == 1 and not out and b"'task-\xff'" in err, (case, err)
+        elif case == 'incomplete':
+            assert code == 128 and not out and b'hook.cli.command' in err, err
+        else:
+            expected = {
+                'plain': b'local\n', 'lines': b'local\tlocal\n',
+                'command': b'command\tcli\0', 'both': b'local\tlocal\0command\tcli\0',
+                'outside': b'global\tglobal\0', 'outside-command': b'global\tglobal\0',
+                'raw-name': b'local\tlocal\0command\tname-\x80\0',
+                'disabled': b'local\tdisabled\tlocal\0',
+                'event-disabled': b'local\tevent-disabled\tlocal\0',
+                'reassign': b'command\tlocal\0',
+            }.get(case, b'local\tlocal\0')
+            assert (code, out, err) == (0, expected, b''), (case, code, out, err)
+        checks += 1
+    assert checks == 20, checks
+    print(kind, checks, 'exact byte event listings')
+    if not sys.platform.startswith('linux'):
+        return
+    # Some filesystems reject non-UTF-8 names. Require the actual hookdir on Linux.
+    with TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        event = b'task-\xff'
+        path = r.root/'.git/hooks'/os.fsdecode(event)
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'#!/bin/sh\ntouch seen\n')
+        args = ['-c', b'hook.first.event='+event, '-c', 'hook.first.command=touch seen',
+                'hook', 'list', '--allow-unknown-hook-name', '--show-scope', '-z', event]
+        for mode in (0o755, 0o644):
+            path.chmod(mode)
+            expected, actual = (r.call(tool, args) for tool in (git, candidate))
+            assert expected == actual, (mode, expected, actual)
+            code, out, err = actual
+            assert code == 0 and out.startswith(b'command\tfirst\0')
+            if mode == 0o755:
+                assert out.endswith(b'hook from hookdir\0') and not err
+            else:
+                assert out == b'command\tfirst\0' and event in err
+            assert not (r.root/'seen').exists()
+        print(kind, 'executable and ignored byte hook paths')
+
+
 def transport_colours(git, candidate, kind):
     checks = 0
     for name in scenarios:
@@ -348,8 +400,11 @@ if __name__ == '__main__':
     mode.add_argument('--advice', action='store_true')
     mode.add_argument('--colours', action='store_true')
     mode.add_argument('--transport-colours', action='store_true')
+    mode.add_argument('--byte-events', action='store_true')
     args = parser.parse_args()
-    if args.transport_colours:
+    if args.byte_events:
+        byte_events(args.upstream.resolve(), args.fori.resolve(), args.kind)
+    elif args.transport_colours:
         transport_colours(args.upstream.resolve(), args.fori.resolve(), args.kind)
     elif args.colours:
         colours(args.upstream.resolve(), args.fori.resolve(), args.kind)

@@ -243,8 +243,7 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
         let _ = err.write_all(b"';\nuse --allow-unknown-hook-name to allow non-native hook names\n");
         return Ok(ExitStatus::Failure);
     }
-    let Some(name) = name.to_str() else { return Err(Error::unsupported("non-UTF-8 hook name")) };
-    if !Hooks::valid_name(name) {
+    if !Hooks::valid_name(name.as_bytes()) {
         return Err(Error::invalid("invalid hook name"));
     }
     if listing {
@@ -252,8 +251,9 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
             Site::Repository(ctx) => (Hooks::new(&ctx.repo)?, &mut *ctx.out),
             Site::Outside(ctx) => (Hooks::standalone(&ctx.config)?, &mut *ctx.out),
         };
-        return list(hooks, out, name, scope, end);
+        return list(hooks, out, name.as_bytes(), scope, end);
     }
+    let Some(name) = name.to_str() else { return Err(Error::unsupported("non-UTF-8 hook name")) };
     let event = Event { name, jobs };
     let input = file.map(|path| {
         // Joining an empty filename opens the directory instead of failing at dispatch.
@@ -291,7 +291,7 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
     Ok(if status == 0 { ExitStatus::Success } else { ExitStatus::Code(status) })
 }
 
-fn list(hooks: Hooks<'_>, out: &mut dyn Write, event: &str, show_scope: bool, end: u8) -> Result<ExitStatus> {
+fn list(hooks: Hooks<'_>, out: &mut dyn Write, event: &[u8], show_scope: bool, end: u8) -> Result<ExitStatus> {
     use crate::output_error;
     use fori_repo::Scope;
     let traditional = hooks.listed(event)?;
@@ -324,7 +324,11 @@ fn list(hooks: Hooks<'_>, out: &mut dyn Write, event: &str, show_scope: bool, en
         emit(b"hook from hookdir", None)?;
     }
     if !found {
-        let _ = writeln!(io::stderr(), "warning: no hooks found for event '{event}'");
+        let mut err = io::stderr().lock();
+        err.write_all(b"warning: no hooks found for event '")
+            .and_then(|_| err.write_all(event))
+            .and_then(|_| err.write_all(b"'\n"))
+            .map_err(output_error)?;
         return Ok(ExitStatus::Failure);
     }
     Ok(ExitStatus::Success)
