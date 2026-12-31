@@ -28,6 +28,7 @@ struct Replacement<H: HashKind> {
     saved: Option<Vec<u8>>,
     work_only: bool,
     allow_same: bool,
+    index_mode: u32,
     index_data: Option<Vec<u8>>,
 }
 
@@ -117,12 +118,12 @@ fn install<H: HashKind>(
                     None => item.id,
                 };
                 let entry = cursor.get(path.as_bytes(), 0)?;
-                let same = entry.filter(|e| e.id == id && e.mode == item.mode && !e.flags.intent_to_add);
+                let same = entry.filter(|e| e.id == id && e.mode == choice.index_mode && !e.flags.intent_to_add);
                 if same.is_some() && work.is_none() && choice.allow_same {
                     continue;
                 }
                 stat_only &= same.is_some();
-                Action::Stage(0, id, item.mode, Default::default(), same.map(|e| e.flags).unwrap_or_default())
+                Action::Stage(0, id, choice.index_mode, Default::default(), same.map(|e| e.flags).unwrap_or_default())
             } else {
                 stat_only = false;
                 Action::Remove
@@ -191,7 +192,12 @@ fn install<H: HashKind>(
                 bodies.push(choice.data.as_slice());
                 // A one-shot driver need not round-trip to the staged blob.
                 refresh.push(
-                    restored || staged && !choice.work_only && choice.index_data.is_none() && choice.recipe.1.is_none(),
+                    restored
+                        || staged
+                            && !choice.work_only
+                            && choice.index_mode == choice.mode
+                            && choice.index_data.is_none()
+                            && choice.recipe.1.is_none(),
                 );
             }
         }
@@ -654,7 +660,7 @@ impl Destination {
 
 enum IndexCheck {
     NotNeeded,
-    Different(Vec<u8>),
+    Different { bytes: Vec<u8>, mode: u32 },
     Exists { refresh: bool },
     Unmerged,
 }
@@ -1127,8 +1133,7 @@ fn collect<H: HashKind>(
                     || unmerged
                     || skipped
                     || intent
-                    || work.is_some() && cleaner.would_convert(name)?
-                    || matches!(destination, Destination::Both | Destination::ApplyBoth) && new != index)
+                    || work.is_some() && cleaner.would_convert(name)?)
         {
             return Err(Error::unsupported("interactive mode change"));
         }
@@ -1186,12 +1191,16 @@ fn collect<H: HashKind>(
             // Reversing a deletion creates a file, even if the index already has the source blob.
             IndexCheck::Exists { refresh: old == index }
         } else if new != index {
-            let Some(entry) = index.filter(|entry| new.is_some_and(|item| item.mode == entry.mode)) else {
+            let Some(entry) = index.filter(|entry| {
+                new.is_some_and(|item| {
+                    item.mode == entry.mode || mode_change && matches!(entry.mode, 0o100644 | 0o100755)
+                })
+            }) else {
                 return Err(Error::unsupported("interactive unstaged addition, deletion or mode"));
             };
             let mut bytes = Vec::new();
             crate::merge::read_blob(objects, entry.id, &mut bytes)?;
-            IndexCheck::Different(bytes)
+            IndexCheck::Different { bytes, mode: entry.mode }
         } else {
             IndexCheck::NotNeeded
         };
@@ -1383,7 +1392,7 @@ impl<H: HashKind> File<H> {
                 .map_err(output_error)?;
         } else if !full {
             short_binary_error(path, false)?;
-        } else if let IndexCheck::Different(bytes) = &self.index {
+        } else if let IndexCheck::Different { bytes, .. } = &self.index {
             let actual = hash_object::<H>(ObjectKind::Blob, bytes)?;
             let mut err = io::stderr().lock();
             err.write_all(b"error: the patch applies to '")
@@ -1734,6 +1743,7 @@ fn interact<H: HashKind>(
                     recipe: file.recipe,
                     input_eol: file.input_eol,
                     mode: if forward { 0 } else { item.mode },
+                    index_mode: if forward { 0 } else { item.mode },
                     data: if forward { Vec::new() } else { file.before },
                     saved: None,
                     work_only,
@@ -1805,13 +1815,34 @@ fn interact<H: HashKind>(
             };
             let mut work_only = false;
             let mut index_data = None;
+            let mut index_mode = mode;
             let mut fallback = false;
-            if let IndexCheck::Different(index) = file.index {
+            if let IndexCheck::Different { bytes: index, mode: staged_mode } = file.index {
+                // Without the mode pseudo-hunk, each destination retains its own permissions.
+                let current = if forward { file.old } else { file.new };
+                let warn = || -> Result<()> {
+                    if pieces.mode_selected()
+                        && let Some(item) = current
+                        && item.mode != staged_mode
+                    {
+                        let mut err = io::stderr().lock();
+                        err.write_all(b"warning: ")
+                            .and_then(|()| err.write_all(path))
+                            .and_then(|()| writeln!(err, " has type {staged_mode:o}, expected {:o}", item.mode))
+                            .map_err(output_error)?;
+                    }
+                    Ok(())
+                };
+                warn()?;
                 let applied =
                     crate::apply::selected_with_rules(&index, &hunks, !forward, true, &rules)?.map(|(bytes, _)| bytes);
                 if let Ok(bytes) = &applied
                     && (mode != 0 || bytes.is_empty())
                 {
+                    warn()?;
+                    if !pieces.mode_selected() && file.old.is_some() && file.new.is_some() {
+                        index_mode = staged_mode;
+                    }
                     if mode != 0 && *bytes != data {
                         index_data = applied.ok();
                     }
@@ -1819,7 +1850,7 @@ fn interact<H: HashKind>(
                     index_failure(path, applied.err())?;
                     fallback = true;
                     // Restoring the indexed bytes still refreshes the matching stat.
-                    work_only = mode == 0 || data != index;
+                    work_only = mode == 0 || data != index || mode != staged_mode;
                 }
             } else if matches!(file.index, IndexCheck::Unmerged) {
                 let mut err = io::stderr().lock();
@@ -1857,6 +1888,7 @@ fn interact<H: HashKind>(
                 saved,
                 work_only,
                 allow_same,
+                index_mode,
                 index_data,
             });
             finish_attempt(ctx)?;
