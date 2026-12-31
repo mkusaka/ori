@@ -1151,7 +1151,7 @@ fn collect<H: HashKind>(
         }
         let mode_change = old.zip(new).is_some_and(|(a, b)| a.mode != b.mode);
         if old.into_iter().chain(new).any(|v| !matches!(v.mode, 0o100644 | 0o100755))
-            || mode_change && (destination == Destination::Stash || unmerged || skipped || intent)
+            || mode_change && (destination == Destination::Stash || skipped || intent)
         {
             return Err(Error::unsupported("interactive mode change"));
         }
@@ -1354,6 +1354,14 @@ impl WhitespaceErrors {
     }
 }
 
+fn missing_index_entry(path: &[u8]) -> Result<()> {
+    let mut err = io::stderr().lock();
+    err.write_all(b"error: ")
+        .and_then(|()| err.write_all(path))
+        .and_then(|()| err.write_all(b": does not exist in index\n"))
+        .map_err(output_error)
+}
+
 fn worktree_fallback(ctx: &mut Context<'_>, input: &mut impl io::BufRead, paint: &Paint) -> Result<bool> {
     let colours = ctx.colour("interactive")?;
     let prompt =
@@ -1427,7 +1435,10 @@ impl<H: HashKind> File<H> {
                 return Ok(false);
             }
         }
-        if matches!(self.index, IndexCheck::Exists { .. }) {
+        if matches!(self.index, IndexCheck::Unmerged) {
+            // The index check fails before inspecting binary IDs, even for a mode change.
+            missing_index_entry(path)?;
+        } else if matches!(self.index, IndexCheck::Exists { .. }) {
             let mut err = io::stderr().lock();
             err.write_all(b"error: ")
                 .and_then(|()| err.write_all(path))
@@ -1944,11 +1955,7 @@ fn interact<H: HashKind>(
                     work_only = mode == 0 || data != index || mode != staged_mode || file.recipe != (None, None);
                 }
             } else if matches!(file.index, IndexCheck::Unmerged) {
-                let mut err = io::stderr().lock();
-                err.write_all(b"error: ")
-                    .and_then(|()| err.write_all(path))
-                    .and_then(|()| err.write_all(b": does not exist in index\n"))
-                    .map_err(output_error)?;
+                missing_index_entry(path)?;
                 fallback = true;
                 work_only = true;
             }

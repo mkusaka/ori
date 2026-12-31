@@ -782,6 +782,64 @@ def patch_name_peers(base, trace):
             r.git('fsck --strict')
 
 
+def resolution_mode_peers(base, trace):
+    for table in (False, True):
+        for binary in (False, True):
+            for case in ('chmod', 'replace', 'resolve', 'rules'):
+                r = Repo(base/str(table)/str(binary)/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+                r.git('config core.filemode true')
+                one, two = r.root/'one', r.root/'two'
+                index = r.dot/'index'
+                one.write_bytes(b'peer resolution\n')
+                r.git('add one')
+                resolved = index.read_bytes()
+                ours, theirs = r.oid('HEAD:one'), r.oid(':two')
+                r.git('update-index --force-remove one')
+                r.git('update-index --index-info', f'100644 {ours} 2\tone\n100755 {theirs} 3\tone\n'.encode())
+                stages = r.git('ls-files -u')
+                check(len(stages.splitlines()) == 2, stages)
+                before = index.read_bytes()
+                one.write_bytes(b'pending\0binary\n' if binary else b'pending resolution\n')
+                one.chmod(0o755)
+                two.write_bytes(b'unsaved sibling\n')
+                sibling = two.stat()
+                receipts = []
+
+                def change():
+                    check(index.read_bytes() == before and one.stat().st_mode & 0o100, case)
+                    if case == 'chmod':
+                        one.chmod(0o644)
+                    elif case == 'replace':
+                        replacement = r.root/'replacement'
+                        replacement.write_bytes(b'new resolution\n')
+                        replacement.replace(one)
+                    elif case == 'resolve':
+                        (r.dot/'peer').write_bytes(resolved)
+                        (r.dot/'peer').replace(index)
+                    else:
+                        (r.dot/'info/attributes').write_bytes(b'one text eol=lf\n')
+                    receipts.append((one.stat(), one.read_bytes(), index.read_bytes()))
+
+                cmd = '-c core.abbrev=no restore -SWps HEAD^0' if binary else 'checkout -p HEAD'
+                r.overlap(cmd + ' -- one two', 'after-create index.lock', 'rev-parse HEAD',
+                          stdin=b'y\n' * 5, pause_candidate=True, held=['index.lock'], receipt=change,
+                          success=(False, True), expected_status=128)
+                check(not r.errors and len(receipts) == 1, r.errors)
+                stat, data, expected = receipts[0]
+                check(os.path.samestat(stat, one.stat()) and one.stat().st_mode == stat.st_mode, case)
+                check(one.read_bytes() == data and index.read_bytes() == expected, case)
+                if case == 'resolve':
+                    check(not r.git('ls-files -u') and r.git('show :one') == b'peer resolution', case)
+                else:
+                    check(r.git('ls-files -u') == stages and not r.git('ls-files --resolve-undo'), case)
+                if case == 'rules':
+                    check((r.dot/'info/attributes').read_bytes() == b'one text eol=lf\n', case)
+                check(os.path.samestat(sibling, two.stat()) and two.read_bytes() == b'unsaved sibling\n', case)
+                check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
+                r.git('fsck --strict')
+                print('resolution mode peer', table, binary, case, 'PASS')
+
+
 def patch_mode_peers(base, trace):
     for table in (False, True):
         for case in ('chmod', 'replace', 'index', 'split-chmod', 'split-replace', 'split-index',
@@ -1533,6 +1591,7 @@ def main():
         patch_name_peers(root/'patch-names', trace)
         print('Interactive patch labels distinguished escaped names while preserving peer edits')
         binary_patch_peers(root/'binary-patch', trace)
+        resolution_mode_peers(root/'resolution-mode', trace)
         patch_mode_peers(root/'patch-mode', trace)
         binary_deletion_peers(root/'binary-deletion', trace)
         print('Interactive patches left peer replacements of skipped binary files intact')

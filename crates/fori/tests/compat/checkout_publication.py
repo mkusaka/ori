@@ -15,7 +15,7 @@ def path_inputs(base, trace, kind):
     table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both',
                      'force-tree', 'checkout-source-list', 'cleared-source-list', 'patch-resolution-both',
                      'patch-mode-both', 'patch-mode-text', 'patch-mode-retry', 'patch-mode-wide', 'patch-mode-copy',
-                     'patch-mode-empty')
+                     'patch-mode-empty', 'patch-resolution-binary')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     names = ('one', 'two')
     if kind == 'patch-names':
@@ -43,6 +43,8 @@ def path_inputs(base, trace, kind):
            'patch-selection': 'restore -qSWp --no-st --so HEAD --no-source -- one two',
            'patch-resolution-work': 'restore -ps HEAD -- one two',
            'patch-resolution-both': 'checkout -p HEAD -- one two',
+           'patch-resolution-mode': 'restore -ps HEAD -- one two',
+           'patch-resolution-binary': '-c core.abbrev=no restore -SWps HEAD^0 -- one two',
            'patch-side': 'checkout -qf2p --no-force -- one two',
            'patch-style': 'restore --conflict diff3 --no-merge -W3p -- one two',
            'patch-manual': 'checkout -p one --no-auto-advance two',
@@ -84,6 +86,7 @@ def path_inputs(base, trace, kind):
                'patch-binary-both': b'y\ny\n', 'patch-binary-fallback': b'y\ny\ny\n',
                'patch-binary-wide': b'y\ny\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
                'patch-resolution-work': b'y\ny\n', 'patch-resolution-both': b'y\ny\ny\ny\n',
+               'patch-resolution-mode': b'y\ny\ny\n', 'patch-resolution-binary': b'y\ny\ny\ny\n',
                'patch-side': b'y\ny\n', 'patch-style': b'y\ny\n',
                'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
@@ -121,6 +124,7 @@ def path_inputs(base, trace, kind):
         extra = '--no-st'
     if kind in ('force-path', 'force-tree'):
         extra = '-qf' if kind == 'force-path' else '--force'
+    resolution_mode = kind in ('patch-resolution-mode', 'patch-resolution-binary')
     if kind.startswith('patch-resolution-'):
         ours, theirs = seed.oid(':one'), seed.oid(':two')
         seed.git('update-index --force-remove one')
@@ -152,12 +156,12 @@ def path_inputs(base, trace, kind):
             os.link(a, b)
         else:
             b.write_bytes(b'unsaved second\n')
-        if kind.startswith('patch-mode'):
+        if resolution_mode or kind.startswith('patch-mode'):
             r.git('config core.filemode true')
             if kind == 'patch-mode':
                 a.write_bytes(b'one\n')
             a.chmod(0o755)
-            if kind in ('patch-mode-binary', 'patch-mode-retry'):
+            if kind in ('patch-mode-binary', 'patch-mode-retry', 'patch-resolution-binary'):
                 a.write_bytes(b'pending\0binary\n')
             if kind == 'patch-mode-inactive':
                 (r.dot/'info/attributes').write_bytes(b'one filter=view\n')
@@ -178,7 +182,7 @@ def path_inputs(base, trace, kind):
             if kind == 'patch-mode-crlf':
                 (r.dot/'info/attributes').write_bytes(b'one text eol=crlf\n')
                 a.write_bytes(b'unsaved first\r\n')
-            if kind != 'patch-mode':
+            if not resolution_mode and kind != 'patch-mode':
                 r.git('add one two')
             if kind == 'patch-mode-retry':
                 a.write_bytes(b'unsaved\0edit\n')
@@ -245,7 +249,11 @@ def path_inputs(base, trace, kind):
         check([control.git('show :' + name) for name in names] == [b'one', b'two'], cmd)
     if kind.startswith('patch-resolution-'):
         check(control.git('ls-files -u') == stages and not control.git('ls-files --resolve-undo'), cmd)
-    if binary_delete or kind.startswith('patch-mode') or kind in (
+    if resolution_mode:
+        check(not outputs[0].stat().st_mode & 0o111, cmd)
+        if kind == 'patch-resolution-binary':
+            check(b'one: does not exist in index' in p.stderr and b'Apply them to the worktree anyway?' in p.stdout, p)
+    if binary_delete or resolution_mode or kind.startswith('patch-mode') or kind in (
                                  'patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names',
                                  'patch-list', 'patch-selection', 'patch-side', 'patch-style',
                                  'patch-resolution-work', 'patch-resolution-both'):
@@ -269,7 +277,7 @@ def path_inputs(base, trace, kind):
         for path, (stat, data) in zip(paths, original):
             check(os.path.samestat(stat, path.stat()) and stat.st_nlink == path.stat().st_nlink, (cmd, site, path))
             check(path.read_bytes() == data, (cmd, site, path))
-            if kind.startswith('patch-mode'):
+            if resolution_mode or kind.startswith('patch-mode'):
                 check(path.stat().st_mode == stat.st_mode, (cmd, site, path))
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), (cmd, site))
         if identity:
@@ -291,7 +299,7 @@ def path_inputs(base, trace, kind):
             check(r.git(f'show :{retained.name}') == b'staged addition', site)
         for path, output in zip(paths, outputs):
             check(path.read_bytes() == output.read_bytes() if output.exists() else not path.exists(), (cmd, site, path))
-            if kind.startswith('patch-mode'):
+            if resolution_mode or kind.startswith('patch-mode'):
                 check(path.stat().st_mode == output.stat().st_mode, (cmd, site, path))
         r.git('fsck --strict')
 
@@ -1526,6 +1534,46 @@ def patch_mode_preflight(base, trace, table):
         writers.check_locks(r)
         r.git('fsck --strict')
     print('patch mode preflight', table, 'PASS unread answers')
+
+
+def resolution_mode_preflight(base, trace, table):
+    for case in ('link-stage', 'link-file', 'clean', 'required', 'process'):
+        r = Repo(base/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        r.git('config core.filemode true')
+        ours, theirs = r.oid(':one'), r.oid(':two')
+        mode = '120000' if case == 'link-stage' else '100755'
+        r.git('update-index --force-remove two')
+        r.git('update-index --index-info', f'100644 {ours} 2\ttwo\n{mode} {theirs} 3\ttwo\n'.encode())
+        one, two = r.root/'one', r.root/'two'
+        one.write_bytes(b'unsaved sibling\n')
+        if case == 'link-file':
+            two.unlink()
+            two.symlink_to('one')
+        else:
+            two.write_bytes(b'pending resolution\n')
+            two.chmod(0o755)
+        if case in ('clean', 'required', 'process'):
+            (r.dot/'info/attributes').write_bytes(b'two filter=view\n')
+            r.git(['config', 'filter.view.smudge', 'printf S >>.git/events; cat'])
+            if case == 'required':
+                r.git('config filter.view.required true')
+            else:
+                r.git(['config', 'filter.view.' + case, 'printf C >>.git/events; exit 1'])
+        before = (r.dot/'index').read_bytes()
+        files = [(path, path.lstat(), path.read_bytes()) for path in (one, two)]
+        answers = r.root/'answers'
+        answers.write_bytes(b'y\n' * 5)
+        for command in ('checkout -p HEAD', 'restore -ps HEAD', 'restore -SWps HEAD^0'):
+            with answers.open('rb') as stream:
+                p = subprocess.run(argv(FORI, command + ' -- one two'), cwd=r.root, env=r.env, stdin=stream, capture_output=True)
+                check(p.returncode == 128 and not p.stdout and p.stderr and stream.tell() == 0, (case, p))
+            check(not (r.dot/'events').exists() and (r.dot/'index').read_bytes() == before, case)
+            for path, original, data in files:
+                check(os.path.samestat(original, path.lstat()) and original.st_mode == path.lstat().st_mode, case)
+                check(path.read_bytes() == data, case)
+            writers.check_locks(r)
+        r.git('fsck --strict')
+        print('resolution mode preflight', table, case, 'PASS unread answers')
 
 
 def resolution_preflight(base, trace, table):
@@ -4013,6 +4061,7 @@ if __name__ == '__main__':
             patch_mode_smudge_stats(root/f'mode-smudge-stats-{table}', trace, table)
             patch_mode_stats(root/f'mode-stats-{table}', trace, table)
             resolution_preflight(root/f'resolution-{table}', trace, table)
+            resolution_mode_preflight(root/f'resolution-mode-{table}', trace, table)
             patch_list_preflight(root/f'patch-list-{table}', trace, table)
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
             reset_patch_inputs(root/f'reset-manual-{table}', trace, table, manual=True)
@@ -4042,6 +4091,7 @@ if __name__ == '__main__':
                      'selection-both', 'force-path', 'force-tree', 'checkout-source-list', 'restore-source-list',
                      'cleared-source-list', 'missing-source-list',
                      'patch-selection', 'patch-side', 'patch-style', 'patch-resolution-work', 'patch-resolution-both',
+                     'patch-resolution-mode', 'patch-resolution-binary',
                      'overlay-work', 'overlay-both', 'patch-unlock',
                      'patch-options', 'patch-list', 'patch-manual', 'patch-mode', 'patch-mode-both',
                      'patch-mode-pending', 'patch-mode-text', 'patch-mode-filter',

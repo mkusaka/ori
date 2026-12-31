@@ -54,10 +54,13 @@ ambiguous on `checkout` because of `--track`. Use `--ignore-u` for
 `restore -p --source=<tree>` compares regular files with the selected tree,
 including pending conflict resolutions. `checkout -p <tree>` and
 `restore -p --staged --worktree` ask before applying a selected resolution
-only to the worktree. The conflict stages stay intact. Index-only patches
+only to the worktree. For regular files, this includes executable-bit
+changes. A text hunk and a mode change can be selected independently.
+A mode change with binary content requires full object IDs to apply both.
+The conflict stages stay intact. Index-only patches
 (`reset -p`, `restore -p --staged`) skip unresolved paths, as do worktree
-patches without a tree. Interactive tree comparisons still refuse structural
-changes to unresolved files.
+patches without a tree. Interactive tree comparisons still refuse additions,
+deletions and nonregular stages on unresolved paths.
 
 ### Optional path lists
 

@@ -3692,6 +3692,58 @@ TREE_CONFLICTS = {
 }
 
 
+def patch_resolution_mode(r, command, case):
+    binary = case in ('binary', 'short', 'binary-decline')
+    down = case == 'down'
+    original = b'first\0binary\n' if binary else b'first\n'
+    a = r.write('a', original)
+    a.chmod(0o755 if down else 0o644)
+    b = r.write('b', b'second\n')
+    os.utime(b, (1577880000,) * 2)
+    r.setup('add', 'a', 'b')
+    r.setup('commit', '-qm', 'base')
+    r.setup('tag', 'prior')
+    ours, theirs = (r.setup('rev-parse', ':' + name).strip() for name in ('a', 'b'))
+    r.setup('update-index', '--force-remove', 'a')
+    r.setup('update-index', '--index-info', data=b'100644 ' + ours + b' 2\ta\n100755 ' + theirs + b' 3\ta\n')
+    stages = r.setup('ls-files', '-u')
+    assert len(stages.splitlines()) == 2
+    pending = b'pending\0binary\n' if binary else b'pending resolution\n'
+    if case == 'mode':
+        pending = original
+    if case in ('wide', 'crlf', 'smudge'):
+        attr = {'wide': 'working-tree-encoding=UTF-16LE', 'crlf': 'text eol=crlf', 'smudge': 'filter=view'}[case]
+        r.write('.git/info/attributes', f'a {attr}\n'.encode())
+        if case == 'wide':
+            pending, original = (s.decode().encode('utf-16le') for s in (pending, original))
+        elif case == 'crlf':
+            pending, original = (s.replace(b'\n', b'\r\n') for s in (pending, original))
+        else:
+            r.setup('config', 'filter.view.smudge', 'echo %f >>.git/calls; sed "s/^/view:/"')
+            original = b'view:' + original
+    a.write_bytes(pending)
+    a.chmod(0o644 if down else 0o755)
+    b.write_bytes(b'unsaved sibling\n')
+    before = a.stat()
+    answers = {'text': b'n\ny\n', 'chmod': b'y\nn\n', 'reject': b'n\nn\n',
+               'decline': b'y\ny\nn\n', 'binary-decline': b'y\nn\n'}.get(case, b'')
+    flags = ['-c', 'core.abbrev=no'] if binary and case != 'short' else []
+    with a.open('rb'), b.open('rb'):
+        yield step(*flags, *command.split(), '--', 'a', 'b', data=answers + b'y\n' * 5)
+        assert r.setup('ls-files', '-u') == stages and not r.setup('ls-files', '--resolve-undo')
+        assert not (r.root/'.git/index.lock').exists()
+        keep = case in ('reject', 'short', 'decline', 'binary-decline')
+        assert a.read_bytes() == (pending if keep or case == 'chmod' else original)
+        executable = not down if keep or case == 'text' else down
+        assert bool(a.stat().st_mode & 0o100) == executable
+        if keep:
+            assert os.path.samestat(before, a.stat())
+        if case == 'smudge':
+            assert (r.root/'.git/calls').read_bytes() == b'a\n'
+        assert b.read_bytes() == b'second\n' and r.setup('show', ':b') == b'second\n'
+        yield step('ls-files', '-u', '-z')
+
+
 def patch_tree_conflict(r, command, kind, case):
     a = r.write('a', b'first\n')
     b = r.write('b', b'second\n')
@@ -10149,6 +10201,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-conflict-{case}': patch_conflict(cmd, case, flags, accept)
             for cmd, extra in PATCH_CONFLICT_EXTRA.items()
             for case, (flags, accept) in (PATCH_CONFLICT | extra).items()},
+         **{f'{command.split()[0]}.patch-conflict-mode-{kind}-{case}': partial(
+                patch_resolution_mode, command=command, case=case)
+            for command, kind in TREE_CONFLICTS.items() if not kind.startswith('index')
+            for case in ('mode', 'mixed', 'text', 'chmod', 'down', 'reject', 'binary', 'short', 'wide', 'crlf', 'smudge',
+                         'decline', 'binary-decline') if kind.startswith('both') or not case.endswith('decline')},
          **{f'{command.split()[0]}.patch-resolution-{kind}-{case}': partial(
                 patch_tree_conflict, command=command, kind=kind, case=case)
             for command, kind in TREE_CONFLICTS.items()
