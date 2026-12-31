@@ -176,7 +176,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Success);
     }
     if tasks.contains(&Task::Prefetch) && !auto {
-        let remotes = crate::transfer::config::names(&ctx.repo.config);
+        let remotes = crate::transfer::config::fetch_all_names(&ctx.repo.config)?;
         // These groups validate every later task before fetch and replan after it.
         let supported = matches!(
             tasks.as_slice(),
@@ -184,7 +184,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 | [Task::Prefetch, Task::Graph]
                 | [Task::Prefetch, Task::Loose, Task::Incremental, Task::Graph]
         );
-        if remotes.len() > 1 || (!remotes.is_empty() && (detach || !supported)) {
+        // Fetch --all dispatches a single transfer after applying both skip settings.
+        // Even an empty selection still runs fetch's configuration checks.
+        if remotes.len() > 1
+            || ((detach || !supported) && crate::transfer::config::ordered_names(&ctx.repo.config).next().is_some())
+        {
             return Err(Error::unsupported("grouped or detached prefetch"));
         }
     }
@@ -758,8 +762,9 @@ pub(super) fn group<H: fori_core::HashKind>(
     } else {
         None
     };
-    let remote_prefetch =
-        !run.auto && tasks.contains(&Task::Prefetch) && !crate::transfer::config::names(&ctx.repo.config).is_empty();
+    let remote_prefetch = !run.auto
+        && tasks.contains(&Task::Prefetch)
+        && crate::transfer::config::ordered_names(&ctx.repo.config).next().is_some();
     if remote_prefetch
         && let Some(threshold) = graph
         && ctx.repo.config.boolean("core.commitgraph", true)?
@@ -839,6 +844,7 @@ pub(super) fn group<H: fori_core::HashKind>(
     }
     let grouped = Invocation { phase: Phase::Grouped, child: false, ..run };
     let mut refresh = false;
+    let mut result = ExitStatus::Success;
     for task in tasks {
         permit.check()?;
         match task {
@@ -859,9 +865,20 @@ pub(super) fn group<H: fori_core::HashKind>(
                     if run.quiet {
                         args.push("--quiet".into());
                     }
-                    let status = crate::fetch::run(ctx, &args)?;
-                    if status != ExitStatus::Success {
-                        return Ok(ExitStatus::Failure);
+                    match crate::fetch::run(ctx, &args) {
+                        Ok(ExitStatus::Success) => (),
+                        // No transfer started. Independent local tasks can still run.
+                        Err(err)
+                            if matches!(err.reason(), Reason::Invalid(text) if text == crate::transfer::INITIAL_CONTACT)
+                                && !err.is_ref_published() =>
+                        {
+                            report(format_args!(
+                                "fatal: {err}\nerror: failed to prefetch remotes\nerror: task 'prefetch' failed"
+                            ))?;
+                            result = ExitStatus::Failure;
+                        }
+                        Err(err) => return Err(err),
+                        Ok(_) => return Ok(ExitStatus::Failure),
                     }
                 }
             }
@@ -930,7 +947,7 @@ pub(super) fn group<H: fori_core::HashKind>(
         }
     }
     permit.check()?;
-    Ok(ExitStatus::Success)
+    Ok(result)
 }
 
 #[derive(Clone, Copy)]
