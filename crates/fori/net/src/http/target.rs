@@ -1,5 +1,5 @@
 //! Match HTTP configuration against the original URL, never a redirect.
-use std::{env, fmt::Write, os::unix::ffi::OsStrExt};
+use std::{env, fmt::Write, net::Ipv4Addr, os::unix::ffi::OsStrExt};
 
 pub struct Target<'a> {
     pub secure: bool,
@@ -108,12 +108,13 @@ impl<'a> Target<'a> {
     }
 
     pub fn bypass(&self) -> bool {
+        Self::bypass_host(self.host)
+    }
+
+    /// Match a redirect host against the same proxy exclusions as the initial URL.
+    pub fn bypass_host(host: &str) -> bool {
         let list = env::var("no_proxy").or_else(|_| env::var("NO_PROXY")).unwrap_or_default();
-        let host = self.host.trim_matches(['[', ']']).to_ascii_lowercase();
-        list.split(',').any(|entry| {
-            let name = entry.trim().trim_start_matches('.').to_ascii_lowercase();
-            name == "*" || name == host || host.strip_suffix(&name).is_some_and(|s| s.ends_with('.'))
-        })
+        bypasses(host, &list)
     }
 
     pub fn proxy_env(&self) -> Option<Vec<u8>> {
@@ -124,6 +125,52 @@ impl<'a> Target<'a> {
         };
         keys.iter().find_map(|k| env::var_os(k).map(|s| s.as_bytes().to_vec()))
     }
+}
+
+fn bypasses(host: &str, list: &str) -> bool {
+    if list == "*" {
+        return true;
+    }
+    let host = host.trim_matches(['[', ']']);
+    let mut entries = list.split(',').map(str::trim_ascii);
+    if host.contains(':') {
+        return entries.any(|entry| entry.eq_ignore_ascii_case(host));
+    }
+    // A literal address never matches a domain suffix. Do not resolve names to test ranges.
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return entries.any(|entry| {
+            let Some((network, bits)) = entry.split_once('/') else { return entry == host };
+            let Ok(network) = network.parse::<Ipv4Addr>() else { return false };
+            if !bits.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(bits) = bits.parse::<u32>() else { return false };
+            // libcurl treats a zero prefix as an exact address, not a wildcard.
+            let common = (ip.to_bits() ^ network.to_bits()).leading_zeros();
+            if bits == 0 { ip == network } else { bits <= common }
+        });
+    }
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    entries.any(|entry| {
+        let name = entry.strip_prefix('.').unwrap_or(entry);
+        let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        !name.is_empty() && (name == host || host.strip_suffix(&name).is_some_and(|s| s.ends_with('.')))
+    })
+}
+
+#[test]
+fn proxy_exclusions() {
+    for entry in ["127.0.0.1", "127.0.0.0/8", "other, 127.0.0.0/31", "127.0.0.1/32", "*"] {
+        assert!(bypasses("127.0.0.1", entry), "{entry}");
+    }
+    for entry in ["0.0.1", ".127.0.0.1", "127.0.0.2/31", "127.0.0.1/33", "0.0.0.0/0", "other,*", "127.0.0.1/"] {
+        assert!(!bypasses("127.0.0.1", entry), "{entry}");
+    }
+    assert!(bypasses("build.example.org.", ".EXAMPLE.org"));
+    assert!(bypasses("example.org", "example.org."));
+    assert!(!bypasses("notexample.org", "example.org"));
+    assert!(!bypasses("localhost", "127.0.0.0/8"));
+    assert!(bypasses("[::1]", "::1"));
 }
 
 #[test]

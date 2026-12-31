@@ -79,6 +79,7 @@ pub struct Client<C> {
     pub(crate) retry: super::http_settings::Retry,
     pub(crate) retry_trace: Option<RetryTrace>,
     pub(crate) original_only: bool,
+    pub(crate) bypassed: bool,
     service: Service,
     protocol: Protocol,
     strict: bool,
@@ -606,6 +607,7 @@ where
             retry: Default::default(),
             retry_trace: None,
             original_only: false,
+            bypassed: false,
             service: Service::Upload,
             protocol: Protocol::V2,
             strict: false,
@@ -1229,6 +1231,15 @@ where
                     }
                     if !same(&url, &target) && op.rpc() {
                         return Err(unsupported("cross-origin RPC redirect"));
+                    }
+                    // The worker has only the selected route, never credentials for a bypassed proxy.
+                    if !same(&url, &target)
+                        && (self.bypassed || self.proxy.is_some() || self.socks.is_some())
+                        && target
+                            .host()
+                            .is_some_and(|host| super::http_settings::Target::bypass_host(host) != self.bypassed)
+                    {
+                        return Err(unsupported("redirect changes HTTP proxy bypass policy"));
                     }
                     if self.original_only && self.origin.as_ref().is_some_and(|base| base.scheme() == target.scheme()) {
                         return Err(invalid("redirect to user-only protocol denied"));

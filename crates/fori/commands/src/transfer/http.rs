@@ -272,8 +272,14 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
         }
     }
     // Git http_init applies the named remote after URL matching. Empty means direct.
-    if !target.bypass() {
-        prefs.proxy = remote_proxy.or(proxy).map(<[u8]>::to_vec).or_else(|| target.proxy_env()).unwrap_or_default();
+    let route = remote_proxy.or(proxy);
+    if target.bypass() {
+        prefs.bypassed = match route {
+            Some(value) => !value.is_empty(),
+            None => target.proxy_env().is_some_and(|value| !value.is_empty()),
+        };
+    } else {
+        prefs.proxy = route.map(<[u8]>::to_vec).or_else(|| target.proxy_env()).unwrap_or_default();
         if !prefs.proxy.is_empty() {
             validate_proxy(&prefs.proxy)?;
             if !prefs.proxy.windows(3).any(|w| w == b"://") {

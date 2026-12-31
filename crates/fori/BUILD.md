@@ -119,6 +119,13 @@ to HTTPS but never downgrade. Client identity, authorization, cookies and
 extra headers stay on the original origin. Use a plain HTTP proxy with
 CONNECT (`http.proxy`, `https_proxy` or `HTTPS_PROXY`).
 
+`no_proxy` takes precedence over `NO_PROXY`. Use comma-separated domain
+names, literal addresses or IPv4 ranges such as `192.0.2.0/24`. Address
+ranges match literal IPv4 hosts only, not names that resolve to those
+addresses. Use `*` alone to bypass all proxies. A redirect that would
+switch between a configured proxy and direct access is refused before
+the next request. Update `fori-http` alongside `fori` for this check.
+
 For a proxy connection, `GIT_HTTP_PROXY_AUTHMETHOD` overrides
 `remote.<name>.proxyAuthMethod`, which overrides the URL-matched
 `http.proxyAuthMethod`. Only Basic is supported. If the selected method

@@ -189,6 +189,7 @@ impl Rpc {
         client.retry = settings.retry;
         client.retry_trace = Some(retry_trace);
         client.original_only = settings.original_only;
+        client.bypassed = settings.bypassed;
         let client = if settings.proxy_login.is_empty() {
             client
         } else {

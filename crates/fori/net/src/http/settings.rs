@@ -79,6 +79,7 @@ pub struct Settings {
     pub report_post: bool,
     pub headers: Vec<Vec<u8>>,
     pub proxy: Vec<u8>,
+    pub bypassed: bool,
     pub resolve: Option<std::net::IpAddr>,
     pub proxy_login: Vec<u8>,
     pub cookie_file: Vec<u8>,
@@ -100,6 +101,7 @@ impl Default for Settings {
             report_post: false,
             headers: Vec::new(),
             proxy: Vec::new(),
+            bypassed: false,
             resolve: None,
             proxy_login: Vec::new(),
             cookie_file: Vec::new(),
@@ -141,11 +143,12 @@ impl Settings {
         out.write_all(&[
             u8::from(self.save_cookies),
             u8::from(self.report_post),
-            match self.proactive {
-                None => 0,
-                Some(true) => 1,
-                Some(false) => 2,
-            },
+            (u8::from(self.bypassed) << 7)
+                | match self.proactive {
+                    None => 0,
+                    Some(true) => 1,
+                    Some(false) => 2,
+                },
         ])?;
         field(out, &self.cookie_file)?;
         field(out, &self.proxy)?;
@@ -187,6 +190,10 @@ impl Settings {
         let cookie_file = read(input)?;
         let proxy = read(input)?;
         let proxy_login = read(input)?;
+        let bypassed = proactive & 128 != 0;
+        if bypassed && (!proxy.is_empty() || !proxy_login.is_empty()) {
+            return Err(invalid("unexpected bypassed proxy settings"));
+        }
         let mut headers = Vec::new();
         loop {
             let line = read(input)?;
@@ -248,7 +255,8 @@ impl Settings {
             proxy_login,
             cookie_file,
             save_cookies: save == 1,
-            proactive: match proactive {
+            bypassed,
+            proactive: match proactive & 127 {
                 0 => None,
                 1 => Some(true),
                 2 => Some(false),
@@ -322,6 +330,23 @@ mod tests {
         }
         settings.retry.status_codes(b"");
         assert!(!settings.retry.allows(429));
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_bypass_and_proactive_auth() -> io::Result<()> {
+        for proactive in [None, Some(true), Some(false)] {
+            let mut settings = Settings { bypassed: true, proactive, ..Settings::default() };
+            let mut wire = Vec::new();
+            settings.send(&mut wire)?;
+            let parsed = Settings::receive(&mut wire.as_slice())?;
+            assert!(parsed.bypassed);
+            assert_eq!(parsed.proactive, proactive);
+            settings.proxy = b"http://proxy.invalid".to_vec();
+            wire.clear();
+            settings.send(&mut wire)?;
+            assert!(Settings::receive(&mut wire.as_slice()).is_err());
+        }
         Ok(())
     }
 
