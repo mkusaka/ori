@@ -42,7 +42,7 @@ class InterruptLog(unittest.TestCase):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         for name in ('push-capabilities.txt', 'push-groups.txt', 'push-leases.txt', 'push-includes.txt',
-                     'push-dry.txt', 'push-exit.txt'):
+                     'push-dry.txt', 'push-exit.txt', 'push-atomic.txt'):
             self.assertIn(f'tee -a {name}', before)
             self.assertEqual(inventory.count(name), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
@@ -109,7 +109,12 @@ python3() { printf '%s\\n' "$@"; echo 'signing failed' >&2; return 128; }
                              [('push-dry.txt', ''), ('push-dry.txt', '--atomic-boundary')])
 
     def test_receiver_report_failure_does_not_skip_the_second_format(self):
-        self.check_push_step('Check tracking edits and receiver reports', 'push_exit', [('push-exit.txt', '')])
+        self.check_push_step('Check tracking edits and receiver reports', 'push_exit',
+                             [('push-exit.txt', ''), ('push-exit.txt', '--tracking-config')])
+
+    def test_atomic_refusals_run_both_positions_after_producer_or_log_failure(self):
+        self.check_push_step('Check atomic refusals', 'push_atomic',
+                             [('push-atomic.txt', ''), ('push-atomic.txt', '--intermediate')])
 
     def check_push_step(self, title, producer, modes):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()

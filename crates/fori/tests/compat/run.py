@@ -298,6 +298,9 @@ def run_steps(base, repos, candidate, scenario, row):
         code,out,err = outputs[1]
         if row.get('scenario', '').startswith(('push.child-sign-', 'push.child-cap-')):
             row['child_push_exits'] = [output[0] for output in outputs]
+        if row.get('scenario', '').startswith(('push.atomic-last-', 'push.atomic-urls-',
+                                                'push.tracking-hook-', 'send-pack.tracking-hook-')):
+            row['destination_exits'] = [output[0] for output in outputs]
         if row.get('scenario', '').startswith(('push.atomic-demand-', 'push.atomic-skip-')):
             row['atomic_push_exits'] = [output[0] for output in outputs]
         if row.get('scenario', '').startswith('push.includes-'):

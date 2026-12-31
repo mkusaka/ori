@@ -432,6 +432,7 @@ jobs:
             push-includes.txt
             push-dry.txt
             push-exit.txt
+            push-atomic.txt
             helper-archive.txt
             damaged.txt
             damaged.jsonl
@@ -678,6 +679,23 @@ jobs:
             for kind in sha1-files sha256-reftable; do
               python3 -Bu crates/fori/tests/compat/push_exit.py --upstream "$FORI_GIT" --fori "$FORI" \
                 --kind "$kind" 2>&1 | tee -a push-exit.txt || result=1
+              python3 -Bu crates/fori/tests/compat/push_exit.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" --tracking-config 2>&1 | tee -a push-exit.txt || result=1
+            done
+            exit "$result"
+          fi
+      - name: Check atomic refusals at final and intermediate push URLs
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            result=0
+            for kind in sha1-files sha256-reftable; do
+              python3 -Bu crates/fori/tests/compat/push_atomic.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" 2>&1 | tee -a push-atomic.txt || result=1
+              python3 -Bu crates/fori/tests/compat/push_atomic.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" --intermediate 2>&1 | tee -a push-atomic.txt || result=1
             done
             exit "$result"
           fi

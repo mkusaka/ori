@@ -222,6 +222,32 @@ def includes_exits(rows):
     print(f'Force-if-includes: {successes} paired exits 0, {refusals} paired exits 1')
 
 
+DESTINATION_PLAN = (
+    ('push.atomic-last-', 128, 'new first-veto same first-same both-same reject mixed plain dry quiet verbose '
+                               'no-verify three upstream option lease'),
+    ('push.atomic-last-', 1, 'veto same-veto reject-veto plain-veto dry-veto three-veto'),
+    ('push.atomic-last-', 0, 'reset'),
+    ('push.atomic-urls-', 128, 'first middle first-reject middle-reject first-dry middle-dry'),
+    ('push.tracking-hook-', 0, 'dry only no-fetch unmapped other-map disabled reset reference command warning jobs friendly'),
+    ('push.tracking-hook-', 1, 'stale'),
+    ('send-pack.tracking-hook-', 0, 'dry untracked unmapped reset reference'),
+    ('send-pack.tracking-hook-', 1, 'stale'),
+)
+
+
+def destination_exits(rows):
+    prefixes = tuple(prefix for prefix, _, _ in DESTINATION_PLAN)
+    by_name = {row['scenario']: row for row in rows if row['scenario'].startswith(prefixes)}
+    for prefix, code, cases in DESTINATION_PLAN:
+        for case in cases.split():
+            name = prefix + case
+            paired_exit(by_name, name, 'destination_exits', code)
+            del by_name[name]
+    if by_name:
+        raise ValueError('unexpected push destination case')
+    print('Push destinations: 29 atomic URL and 19 tracking hook checks; 18 paired exits 0, 8 exits 1, 22 exits 128')
+
+
 def atomic_push(rows):
     by_name = {row['scenario']: row for row in rows}
     for policy in ('required', 'optional'):
@@ -312,13 +338,16 @@ def compare_self(native, control, kind, *, require_usage):
 
 def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False,
           against_self=False, require_child_push=False, require_flush_exits=False, require_group_push=False,
-          require_lease_exits=False, require_includes=False, require_publication=None, require_atomic=False):
+          require_lease_exits=False, require_includes=False, require_publication=None, require_atomic=False,
+          require_destinations=False):
     if against_self and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('Git control comparison needs a Linux native comparison')
     if require_folded and kind:
         raise ValueError('folded coverage requires an overlap job')
     if require_publication and kind:
         raise ValueError('publication draft coverage requires an overlap job')
+    if require_destinations and not kind:
+        raise ValueError('push destination exits require a comparison job')
     if require_atomic and not kind:
         raise ValueError('atomic push exits require a comparison job')
     if require_includes and not kind:
@@ -348,7 +377,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
                                              require_child_push=require_child_push, require_flush_exits=require_flush_exits,
                                              require_group_push=require_group_push, require_lease_exits=require_lease_exits,
                                              require_includes=require_includes, require_publication=require_publication,
-                                             require_atomic=require_atomic)
+                                             require_atomic=require_atomic, require_destinations=require_destinations)
             except REVIEW_ERRORS as exc:
                 if kind != 'all':
                     raise
@@ -366,7 +395,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
 
 def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False,
                require_child_push=False, require_flush_exits=False, require_group_push=False, require_lease_exits=False,
-               require_includes=False, require_publication=None, require_atomic=False):
+               require_includes=False, require_publication=None, require_atomic=False, require_destinations=False):
     name, owner, phases = assignment(platform, kind)
     job, artifact = evidence(jobs, manifest, name, owner, phases)
     rows = None
@@ -399,6 +428,8 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                 includes_exits(rows)
             if require_atomic:
                 atomic_push(rows)
+            if require_destinations:
+                destination_exits(rows)
         else:
             overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux',
                                   require_folded=require_folded, require_publication=require_publication)
@@ -422,6 +453,8 @@ if __name__ == '__main__':
                         help='verify paired exit statuses for recursive signing and capability checks')
     parser.add_argument('--require-publication-drafts', choices=('recovery', 'locks'),
                         help='require recovery and packed drafts, or those plus direct lock commits')
+    parser.add_argument('--require-push-destinations', action='store_true',
+                        help='check paired atomic URL and tracking hook exits')
     parser.add_argument('--require-atomic-push', action='store_true',
                         help='check paired exits for atomic recursive sends and signing without verification')
     parser.add_argument('--require-includes-exits', action='store_true',
@@ -441,6 +474,6 @@ if __name__ == '__main__':
               require_child_push=args.require_child_push, require_flush_exits=args.require_flush_exits,
               require_group_push=args.require_group_push, require_lease_exits=args.require_lease_exits,
               require_includes=args.require_includes_exits, require_publication=args.require_publication_drafts,
-              require_atomic=args.require_atomic_push)
+              require_atomic=args.require_atomic_push, require_destinations=args.require_push_destinations)
     except REVIEW_ERRORS as exc:
         parser.error(str(exc))

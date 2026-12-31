@@ -18,6 +18,8 @@ The [writer run at `7cc28933`](https://github.com/mkusaka/ori/actions/runs/52811
 
 [macOS at `7cc28933`](https://github.com/mkusaka/ori/actions/runs/52811262243/job/163572007080) passed 1,821 of 1,854 trials on SHA-1 reftable and all 1,208 on SHA-1 files. All 33 reftable failures involved `filter-branch` refusing to overwrite its backup on retry. Compaction was pending in 31 cases and complete in two. Only 24 faults had matching Git sites. Git's list-lock write was number 13 on macOS and 17 on Linux ARM. These failures are not evidence that recovery succeeded.
 
+[Linux ARM shard 0 at `868d9299`](https://github.com/mkusaka/ori/actions/runs/52882306311/job/163723127409) passed its 48 assigned durability checks after the commit trace correction. Of 5,136 writer trials, 5,069 passed and 67 were classified GC differences. This shard alone covers 48 of 284 durability checks and four of 36 retirement selections.
+
 [Linux ARM shard 0 at `4aaef4dd`](https://github.com/mkusaka/ori/actions/runs/52869671843/job/163682160855) recorded 5,069 passes and 67 classified GC differences in 5,136 writer trials. [Shard 1](https://github.com/mkusaka/ori/actions/runs/52869671843/job/163682160810) recorded 5,067 passes and 67 classified GC differences in 5,134 trials. Both durability checks stopped before the first receipt: the expected commit sequence omitted the native `COMMIT_EDITMSG` replacement between index and commit object publication. The ordinary results do not establish durability.
 
 [Linux ARM at `7cc28933`](https://github.com/mkusaka/ori/actions/runs/52811262243) passed 30,621 of 30,831 writer trials across six shards and all 284 durability checks. Compared with `7c2a8d96`, the eight pack close checks below now pass. For each hash, 67 GC writes, 33 filter retries, three merge-driver writes and two linked restores still failed. In both linked restore orders the named backup allowed offline recovery, but the two stacks did not change atomically.
@@ -81,6 +83,10 @@ A local Git 2.98.0 self-comparison reproduced this split. Equal-length clone pat
 The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
 
 ## Command safety checks
+
+The four [Linux ARM Git self-comparisons at `868d9299`](https://github.com/mkusaka/ori/actions/runs/52882300307) each reported 9,068 scenarios without a failed or different row. Each reftable run left two scenarios unexercised. After the rename fixture change, both steps of `ordinary.advice-color-default-config` matched in all four formats, with clean integrity checks. This confirms the Git control, not native parity.
+
+The [Linux ARM overlap job at `868d9299`](https://github.com/mkusaka/ori/actions/runs/52882300307/job/163723425648) verified 45 checkpoint logs, including 387 writer pairs, 248 path checkpoints, 113 transport interruptions, 1,360 reference orders and 48 later push lease checks. The filesystem distinguished the case variants, so five folding checks did not run. The separate damage campaign recorded 344 exit-class differences across 12,918 commands on 2,153 repositories: 284 Git-only successes and 60 native-only successes.
 
 The [SHA-256 reftable Git self-comparison at `dae8bdba`](https://github.com/mkusaka/ori/actions/runs/52868991712/job/163669351224) differed in one of 8,258 scenarios. In `ordinary.advice-color-default-config`, `mv` left the cached change time current on only one side. Git 2.98.0 locally kept the old value within a second and refreshed it across the boundary. This was a fixture timing difference, not a native result.
 

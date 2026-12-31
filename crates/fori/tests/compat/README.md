@@ -79,6 +79,12 @@ With both strict diagnostic flags, the reader also checks the Git control's five
 
 On revisions that record `group_push_exits`, add `--require-group-push` for the 15 remote group lease cases and 14 signing cases. Require 12 paired exits of 0 and 17 paired exits of 1 at their assigned cases, including both jobs when using `--against-self`. Exit 1 in `push.group-includes-mixed` still requires the unrelated creation on both receivers. The command comparison checks their actual inputs and tips.
 
+On revisions that save `destination_exits`, use `--require-push-destinations` for 48 paired commands per format. With `--against-self` require the same exits in both assigned archives. Check all four families:
+
+- `push.atomic-last-*`: 16 fatal exits (128), six final hook vetoes (1) and one `--no-atomic` reset (0). A veto at the first URL does not prevent the last receiver from reporting a fatal capability error.
+- `push.atomic-urls-*`: six fatal exits at the first or middle URL. Check that no later receiver publishes.
+- `push.tracking-hook-*` and `send-pack.tracking-hook-*`: both stale leases exit 1. The other 17 exit 0. A dry run and an untracked publication can both succeed without updating a tracking ref; the scenario state checks distinguish them.
+
 On revisions that save `atomic_push_exits`, use `--require-atomic-push` for `push.atomic-skip-*` and `push.atomic-demand-*`. Require both clients to exit 128 in each of eight signing cases with `--no-verify`, twelve recursive previews and four live pushes with an already published child. Equal exits alone would also accept two successes. With `--against-self` the rule applies to both archives.
 
 On revisions that save `includes_exits`, add `--require-includes-exits` to check every step of the `push.includes-*` cases. The 50 original cases require 32 paired successes and 24 paired rejections across 56 commands. Where the tested registry includes discovery, also require all 16 discovery cases (14 successes and two rejections), even if the archive omits the entire group. The missing branch case must reject three attempts before accepting the explicit expectation. Deletion, policy and time window each require a rejection followed by success. With `--against-self`, require these sequences in both assigned archives.
@@ -487,7 +493,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 48 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 49 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Before the local sibling checks, require 23 retained submodule peer receipts per backend, including the unchanged controls for initialization, connection, checkout and fetch. The producer prints `False` for files and `True` for reftable. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -604,7 +610,9 @@ On Linux, `push-signing.txt` requires eight ordered SHA-1 files receipts from `p
 
 In `push-dry.txt`, require six `push_dry.py` previews and six live `--atomic-boundary` checks per format. A preview can run child hooks without publishing. A live atomic refusal must keep both the child and later receivers untouched until a fresh invocation.
 
-In `push-exit.txt`, require four competing tracking edits and ten invalid report cases per format from `push_exit.py`. A receiver can publish even when the sender reports failure. Check the receiver and local tracking refs separately. These records do not cover optional tracking configuration checks.
+In `push-exit.txt`, require four competing tracking edits and ten invalid report cases per format from `push_exit.py`, followed by 17 `--tracking-config` checks. A receiver can publish even when the sender reports failure. Check the receiver and local tracking refs separately. The configuration checks require an initial refusal before sending updates, then a fresh push after repair. An older 28-line log does not establish that behavior.
+
+In `push-atomic.txt`, require `push_atomic.py` with the default final receiver and then `--intermediate`, first for SHA-1 files, then for SHA-256 reftable. Each group checks repair, veto, deletion and prior delivery. A hook changing the receiver’s advertised capability must not erase the earlier refusal or undo a completed update. The intermediate cases also check that no later SSH receiver is contacted. Two copies of the original markers do not prove this.
 
 `push-leases.txt` contains 48 candidate-only checks: SHA-1 files then SHA-256 reftable, each with 12 default `push_leases.py` cases followed by 12 `--sources` cases. A pre-push hook or custom receiver changes the inputs before the second destination runs. Require the later stale rejection, exact peer and tracking tips, the unrelated creation in mixed batches, and no later creation in the atomic case. A fresh grant is a separate push. These controls complement, not replace, the 14 paired `push.lease-source-*` comparisons.
 

@@ -18,7 +18,7 @@ Verify remote group lease and signing policy in all four formats with `--require
 
 Check `--require-includes-exits` on all 56 paired commands per format (72 with discovery), including the initial refusals before an explicit or newly supported push. Require separate native evidence for discovery, revoked integration and recursive publication. Do not infer parent success from a completed child.
 
-Use `--require-atomic-push` for 24 paired fatal exits per format. Check recursive previews, live atomic refusals and tracking edits after publication separately. Measure both helper selection steps before extending either schedule.
+Use `--require-atomic-push` for 24 paired fatal exits per format. Add `--require-push-destinations` for 29 atomic URL and 19 tracking hook cases. Check the native final and intermediate receivers separately. Distinguish tracking configuration refusals before sending updates from invalid reports after publication. Measure both helper selection steps before extending either schedule.
 
 Check `--require-lease-exits` against both assigned comparisons in each format. The 18 later destination cases must include eight paired rejections. All 14 source cases must succeed. Keep the candidate-only preflight checks separate.
 

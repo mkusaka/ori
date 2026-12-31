@@ -815,6 +815,15 @@ def push_signing(lines):
     return 'sha1-files parent and child signatures, stale coverage and three child preflight refusals'
 
 
+def push_atomic(lines):
+    expected = [f'{kind} {case} preserved {position} atomic refusal and earlier receipt'
+                for kind in ('sha1-files', 'sha256-reftable')
+                for position in ('original', 'intermediate')
+                for case in ('repair', 'veto', 'delete', 'delivered')]
+    check(lines == expected, 'missing or unexpected final or intermediate atomic refusal')
+    return '8 final and 8 intermediate atomic refusals with earlier receipts'
+
+
 def push_exit(lines):
     expected = []
     for kind in ('sha1-files', 'sha256-reftable'):
@@ -823,8 +832,12 @@ def push_exit(lines):
         expected.extend(f'{kind} {case} kept tracking unchanged after publication'
                         for case in ('single', 'partial', 'batch', 'same', 'push', 'wrong-ref', 'message',
                                      'option', 'control', 'no-name'))
-    check(lines == expected, 'missing or unexpected receiver exit or invalid report')
-    return '8 competing tracking edits and 20 invalid receiver reports after publication'
+        expected.extend(f'{kind} {case} validated hook configuration before tracking push'
+                        for case in ('missing', 'ref', 'unrelated', 'collision', 'reenabled', 'advance', 'delete',
+                                     'same', 'lease', 'upstream', 'mapping', 'mixed', 'atomic', 'send', 'send-ref',
+                                     'send-delete', 'send-mixed'))
+    check(lines == expected, 'missing or unexpected receiver exit, invalid report or tracking hook check')
+    return '8 competing tracking edits, 20 invalid reports and 34 tracking hook checks with retries'
 
 
 def push_dry(lines):
@@ -925,7 +938,7 @@ def audit(path, runner_os='Linux', *, require_folded=False, require_publication=
                         'push-signing.txt': push_signing, 'push-capabilities.txt': push_capabilities,
                         'push-groups.txt': push_groups,
                         'push-leases.txt': push_leases, 'push-includes.txt': push_includes,
-                        'push-dry.txt': push_dry, 'push-exit.txt': push_exit,
+                        'push-dry.txt': push_dry, 'push-exit.txt': push_exit, 'push-atomic.txt': push_atomic,
                         'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
                         'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,

@@ -406,6 +406,54 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'require a comparison job'):
             checks.audit(self.directory, HEAD, ARM, require_includes=True)
 
+    def destination_rows(self):
+        prefixes = ('push.atomic-last-', 'push.atomic-urls-', 'push.tracking-hook-', 'send-pack.tracking-hook-')
+        names = [name for name in run.cases if name.startswith(prefixes)]
+        self.assertEqual([sum(name.startswith(p) for name in names) for p in prefixes], [23, 6, 13, 6])
+        rows = []
+        for i, name in enumerate(names, 1):
+            if name.startswith('push.atomic-'):
+                # An earlier hook veto still leaves the incapable final receiver to visit.
+                code = 128
+                if name.endswith('-veto') and not name.endswith('-first-veto'):
+                    code = 1
+                elif name.endswith('-reset'):
+                    code = 0
+            else:
+                code = int(name.endswith('-stale'))
+            rows.append(self.row | dict(scenario=name, steps=1, destination_exits=[code, code],
+                                        timing=dict(workers=1, start_ns=i, elapsed_ns=1)))
+        return rows
+
+    def test_destination_exits_reject_equal_wrong_status_and_missing_cases(self):
+        rows = self.destination_rows()
+        for i, row in enumerate(rows):
+            code = row['destination_exits'][0]
+            wrong = 1 if code != 1 else 128
+            for pair in ([wrong, wrong], [code, wrong], [wrong, code], [code], [float(code), code]):
+                with self.subTest(row=i, pair=pair), self.assertRaisesRegex(ValueError, row['scenario']):
+                    checks.destination_exits(rows[:i] + [row | dict(destination_exits=pair)] + rows[i+1:])
+            with self.assertRaisesRegex(ValueError, row['scenario']):
+                checks.destination_exits(rows[:i] + rows[i+1:])
+        with self.assertRaisesRegex(ValueError, 'unexpected push destination'):
+            checks.destination_exits(rows + [self.row | dict(scenario='push.atomic-last-unknown')])
+
+    def test_destination_receipts_are_required_in_each_assignment_only_when_requested(self):
+        rows = self.destination_rows()
+        with patch.dict(checks.results.cases, {row['scenario']: None for row in rows}):
+            self.save_pair(rows, rows)
+            self.audit(require_destinations=True, against_self=True)
+            self.assertEqual(self.output.getvalue().count('Push destinations:'), 2)
+            old = deepcopy(rows)
+            del old[-1]['destination_exits']
+            for native, control in ((old, rows), (rows, old)):
+                self.save_pair(native, control)
+                self.audit(against_self=True)
+                with self.assertRaisesRegex(ValueError, 'expected paired exit'):
+                    self.audit(require_destinations=True, against_self=True)
+        with self.assertRaisesRegex(ValueError, 'push destination exits require a comparison job'):
+            checks.audit(self.directory, HEAD, ARM, require_destinations=True)
+
     def test_atomic_push_requires_fatal_exits_in_both_assigned_archives(self):
         names = [name for name in run.cases if name.startswith(('push.atomic-demand-', 'push.atomic-skip-'))]
         self.assertEqual(len(names), 24)
@@ -534,7 +582,9 @@ class SavedCheck(unittest.TestCase):
         for name in ('push.child-sign-only', 'push.child-cap-sign-veto', 'push.child-track-move',
                      'push.flush-ssh', 'send-pack.flush-exit', 'push.group-includes-mixed', 'push.group-sign-only',
                      'push.group-unrelated', 'push.lease-source-tag', 'push.lease-series-revoke', 'push.lease-other',
-                     'push.includes-missing', 'push.atomic-demand-live', 'push.atomic-skip-required', 'push.atomic-new'):
+                     'push.includes-missing', 'push.atomic-demand-live', 'push.atomic-skip-required', 'push.atomic-new',
+                     'push.atomic-last-reset', 'push.atomic-urls-middle', 'push.tracking-hook-dry',
+                     'send-pack.tracking-hook-stale', 'push.tracking-other'):
             repos = [Mock(git='git'), Mock(git='git')]
             for repo, status in zip(repos, (1, 128)):
                 repo.call.return_value = (status, b'', b'')
@@ -544,6 +594,9 @@ class SavedCheck(unittest.TestCase):
                 result, _ = run.run_steps(self.directory.parent, repos, 'fori', lambda r: [(('push',), b'')], row)
             self.assertEqual(result, 'different')
             self.assertEqual(row.get('includes_exits'), [[1, 128]] if name == 'push.includes-missing' else None)
+            destination = name in ('push.atomic-last-reset', 'push.atomic-urls-middle', 'push.tracking-hook-dry',
+                                   'send-pack.tracking-hook-stale')
+            self.assertEqual(row.get('destination_exits'), [1, 128] if destination else None)
             atomic = name in ('push.atomic-demand-live', 'push.atomic-skip-required')
             self.assertEqual(row.get('atomic_push_exits'), [1, 128] if atomic else None)
             child = name in ('push.child-sign-only', 'push.child-cap-sign-veto')

@@ -15,7 +15,8 @@ from overlap_results import (CASES, audit, export_branches, export_options, expo
                              import_direct_head, import_local_revision, import_namespaces, import_private, import_revision,
                              import_selected, import_tag_checkout, import_tags, import_unknown, import_unresolved_head,
                              interruptions, pairs, paths,
-                             push_capabilities, push_dry, push_exit, push_groups, push_includes, push_leases, push_signing, receive_close,
+                             push_atomic, push_capabilities, push_dry, push_exit, push_groups, push_includes,
+                             push_leases, push_signing, receive_close,
                              recursive_clone, reference_pairs, ssh_push,
                              stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
@@ -693,6 +694,15 @@ def dry_rows():
     return rows
 
 
+def atomic_rows():
+    rows = []
+    for kind in ('sha1-files', 'sha256-reftable'):
+        for position in ('original', 'intermediate'):
+            for case in 'repair veto delete delivered'.split():
+                rows.append(f'{kind} {case} preserved {position} atomic refusal and earlier receipt')
+    return rows
+
+
 def exit_rows():
     rows = []
     for kind in ('sha1-files', 'sha256-reftable'):
@@ -700,6 +710,10 @@ def exit_rows():
             rows.append(f'{kind} {case} verified both receipts and preserved competing tracking edit')
         for case in 'single partial batch same push wrong-ref message option control no-name'.split():
             rows.append(f'{kind} {case} kept tracking unchanged after publication')
+        cases = ('missing ref unrelated collision reenabled advance delete same lease upstream mapping mixed '
+                 'atomic send send-ref send-delete send-mixed')
+        for case in cases.split():
+            rows.append(f'{kind} {case} validated hook configuration before tracking push')
     return rows
 
 
@@ -1083,7 +1097,7 @@ class Evidence(unittest.TestCase):
     def test_push_schedules_reject_missing_repeated_and_cross_format_receipts(self):
         leases = lease_rows()
         for review, rows, count in ((push_includes, includes_rows(), 64), (push_dry, dry_rows(), 24),
-                                    (push_exit, exit_rows(), 28)):
+                                    (push_exit, exit_rows(), 62), (push_atomic, atomic_rows(), 16)):
             self.assertEqual(len(rows), count)
             self.assertEqual(len(set(rows)), count)
             review(rows)
@@ -1101,6 +1115,20 @@ class Evidence(unittest.TestCase):
                       rows[:18] + rows[:14] + rows[32:], rows[:14] + rows[18:32] + rows[14:18] + rows[32:]):
             with self.assertRaisesRegex(AssertionError, 'force-if-includes'):
                 push_includes(wrong)
+
+    def test_original_atomic_refusals_cannot_substitute_for_intermediate_receivers(self):
+        rows = atomic_rows()
+        for wrong in (rows[:4] * 2 + rows[8:12] * 2, rows[4:8] + rows[:4] + rows[8:],
+                      rows[:4] + rows[8:12], rows[:8] + rows[12:] + rows[8:12]):
+            with self.assertRaisesRegex(AssertionError, 'intermediate atomic refusal'):
+                push_atomic(wrong)
+
+    def test_receiver_reports_cannot_replace_tracking_hook_preflight(self):
+        rows = exit_rows()
+        for wrong in (rows[:14] + rows[31:45], rows[:14] + rows[31:], rows[:31] + rows[45:],
+                      rows[:14] + rows[45:] + rows[31:45] + rows[14:31]):
+            with self.assertRaisesRegex(AssertionError, 'tracking hook'):
+                push_exit(wrong)
 
     def test_live_atomic_skip_and_invalid_same_report_have_distinct_receipts(self):
         for review, rows, i, j in ((push_dry, dry_rows(), 1, 8), (push_exit, exit_rows(), 2, 7)):
@@ -1405,7 +1433,7 @@ class Evidence(unittest.TestCase):
                     'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING, 'push-capabilities.txt': preview_rows(),
                     'ssh-push.txt': ssh_rows(), 'receive-close.txt': receiver_rows(), 'push-groups.txt': GROUPS,
                     'push-leases.txt': lease_rows(), 'push-includes.txt': includes_rows(),
-                    'push-dry.txt': dry_rows(), 'push-exit.txt': exit_rows(),
+                    'push-dry.txt': dry_rows(), 'push-exit.txt': exit_rows(), 'push-atomic.txt': atomic_rows(),
                     'import-unknown.txt': unknown_rows(), 'import-revision.txt': revision_rows(),
                     'import-local-revision.txt': revision_rows(local=True), 'import-direct-head.txt': direct_rows(),
                     'import-unresolved-head.txt': unresolved_rows(), 'import-guess.txt': guess_rows(),
@@ -1432,6 +1460,8 @@ class Evidence(unittest.TestCase):
                             rows = rows[:6] + rows[12:]
                         if name == 'push-exit.txt':
                             rows = rows[:-1]
+                        if name == 'push-atomic.txt':
+                            rows = rows[:4] * 2 + rows[8:]
                         if name == 'import-exact-default.txt':
                             rows = rows[:40] + rows[41:]
                         if name == 'import-mixed.txt':
@@ -1442,6 +1472,7 @@ class Evidence(unittest.TestCase):
                 self.assertIn('push-includes.txt: missing or unexpected force-if-includes', str(failure.exception))
                 self.assertIn('push-dry.txt: missing or unexpected recursive push', str(failure.exception))
                 self.assertIn('push-exit.txt: missing or unexpected receiver exit', str(failure.exception))
+                self.assertIn('push-atomic.txt: missing or unexpected final or intermediate', str(failure.exception))
                 self.assertIn('import-exact-default.txt: helper line 41 of 100', str(failure.exception))
                 self.assertIn('import-mixed.txt: helper line 53 of 126', str(failure.exception))
                 self.assertNotIn('unexpected output', str(failure.exception))
@@ -1450,7 +1481,7 @@ class Evidence(unittest.TestCase):
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
                          'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt',
                          'ssh-push.txt', 'receive-close.txt', 'push-groups.txt', 'push-leases.txt', 'push-includes.txt',
-                         'push-dry.txt', 'push-exit.txt',
+                         'push-dry.txt', 'push-exit.txt', 'push-atomic.txt',
                          'import-unknown.txt', 'import-revision.txt', 'import-local-revision.txt', 'import-direct-head.txt',
                          'import-unresolved-head.txt', 'import-guess.txt', 'import-exact.txt', 'import-exact-set.txt',
                          'import-exact-default.txt', 'import-mixed.txt', 'import-exact-guess.txt', 'export-shared.txt',
