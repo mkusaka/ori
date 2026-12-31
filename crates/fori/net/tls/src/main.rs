@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod config;
 pub mod family;
+pub mod keepalive;
 mod socks;
 use family::IpFamily;
 use rustls::pki_types::ServerName;
@@ -126,12 +127,15 @@ async fn run() -> io::Result<()> {
         let mut socket = TcpStream::connect(addresses.as_slice())
             .await
             .map_err(|_| io::Error::other("could not connect to HTTP proxy"))?;
+        keepalive::configure(&socket);
         tunnel(&mut socket, &host, port, &login).await?;
         socket
     } else {
         let address = if address.is_empty() { None } else { Some(address.parse::<IpAddr>().map_err(|_| invalid())?) };
         let addresses = family.resolve(&host, port, address).await?;
-        TcpStream::connect(addresses.as_slice()).await?
+        let socket = TcpStream::connect(addresses.as_slice()).await?;
+        keepalive::configure(&socket);
+        socket
     };
     socket.set_nodelay(true)?;
     serve(input, socket, config, name).await

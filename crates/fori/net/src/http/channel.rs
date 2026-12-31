@@ -612,6 +612,13 @@ impl Channel {
         }
         let mut command = Command::new(helper);
         command.current_dir(cwd);
+        for (key, value) in crate::http_settings::keepalive::KEYS.into_iter().zip(settings.keep_alive) {
+            if value >= 0 {
+                command.env(key, value.to_string());
+            } else {
+                command.env_remove(key);
+            }
+        }
         let mut child = Upload::spawn(command)?;
         let protocol = match version {
             Version::V0 => 0,

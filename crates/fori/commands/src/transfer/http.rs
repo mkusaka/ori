@@ -5,8 +5,14 @@ use fori_net::process::Family;
 use fori_repo::{Config, config_boolean, config_integer};
 use std::{collections::HashMap, env, os::unix::ffi::OsStrExt};
 
-fn retry_number(value: &[u8]) -> Result<u32> {
-    u32::try_from(config_integer(value)?.max(0)).map_err(|_| Error::invalid("invalid HTTP retry setting"))
+// Git's set_long_from_env uses decimal strtol, not the scaled config grammar.
+fn environment_number(name: &str) -> Option<i64> {
+    let raw = env::var_os(name)?;
+    let value = raw.to_str().and_then(|s| s.trim_ascii_start().parse().ok());
+    if value.is_none() {
+        eprintln!("warning: failed to parse {name}");
+    }
+    value
 }
 
 pub(crate) fn validate_proxy(proxy: &[u8]) -> Result<()> {
@@ -201,6 +207,9 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
                 prefs.cookie_file = value.into_owned();
             }
             b"savecookies" => prefs.save_cookies = config_boolean(value)?,
+            b"keepaliveidle" => prefs.keep_alive[0] = number()?.into(),
+            b"keepaliveinterval" => prefs.keep_alive[1] = number()?.into(),
+            b"keepalivecount" => prefs.keep_alive[2] = number()?.into(),
             b"lowspeedlimit" => prefs.speed = number()?.max(0) as u64,
             b"lowspeedtime" => prefs.seconds = number()?.max(0) as u64,
             b"proactiveauth" => {
@@ -256,8 +265,8 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
         ("GIT_HTTP_RETRY_AFTER", &mut prefs.retry.after),
         ("GIT_HTTP_MAX_RETRY_TIME", &mut prefs.retry.limit),
     ] {
-        if let Some(value) = env::var_os(name) {
-            *setting = retry_number(value.as_bytes())?;
+        if let Some(value) = environment_number(name) {
+            *setting = u32::try_from(value.max(0)).map_err(|_| Error::invalid("invalid HTTP retry setting"))?;
         }
     }
     if let Some(value) = env::var_os("GIT_HTTP_RETRY_STATUS_CODES") {
@@ -266,8 +275,13 @@ pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Re
     for (name, setting) in
         [("GIT_HTTP_LOW_SPEED_LIMIT", &mut prefs.speed), ("GIT_HTTP_LOW_SPEED_TIME", &mut prefs.seconds)]
     {
-        if let Some(value) = env::var_os(name) {
-            *setting = config_integer(value.as_bytes())?.max(0) as u64;
+        if let Some(value) = environment_number(name) {
+            *setting = value.max(0) as u64;
+        }
+    }
+    for (name, setting) in fori_net::http_settings::keepalive::KEYS.into_iter().zip(&mut prefs.keep_alive) {
+        if let Some(value) = environment_number(name) {
+            *setting = value;
         }
     }
     if prefs.seconds > u64::from(u32::MAX) {

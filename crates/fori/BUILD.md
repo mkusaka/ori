@@ -89,6 +89,18 @@ Use signed 32-bit integers for these two settings, `http.lowSpeedLimit`,
 `http.lowSpeedTime`, `http.maxRetries`, `http.retryAfter` and
 `http.maxRetryTime`. The limit applies after scaling suffixes such as `k`.
 
+The same numeric rules apply to `http.keepAliveIdle` and
+`http.keepAliveInterval` (seconds) and `http.keepAliveCount` (probes).
+The HTTP and TLS workers enable TCP keepalive on direct and proxy TCP
+connections. Negative settings select defaults of 60 seconds idle, 60
+seconds between probes and 9 probes. The OS may reject individual values;
+probe settings are best effort and do not replace low-speed timeouts.
+
+`GIT_TCP_KEEPIDLE`, `GIT_TCP_KEEPINTVL` and `GIT_TCP_KEEPCNT` override
+these settings. Like the numeric `GIT_HTTP_LOW_SPEED_*` and retry
+overrides, they take decimal integers, not scaled config values. Invalid
+overrides produce a warning and leave the configured value in effect.
+
 ### HTTPS settings
 
 `clone`, `fetch`, `ls-remote`, `push` and `remote-http` downloads verify the

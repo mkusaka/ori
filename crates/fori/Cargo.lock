@@ -445,6 +445,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "memchr",
+ "rustix",
  "rustls",
  "rustls-platform-verifier",
  "smol",

@@ -21,6 +21,7 @@ required-features = ["plain-http"]
 
 [dependencies]
 fori-core.workspace = true
+rustix = { workspace = true, features = ["net"] }
 memchr.workspace = true
 smol.workspace = true
 hyper = { workspace = true, optional = true }

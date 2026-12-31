@@ -1282,5 +1282,6 @@ pub async fn plain(url: Uri) -> io::Result<(smol::net::TcpStream, Version)> {
     let host = url.host().ok_or_else(|| invalid("missing host"))?.trim_matches(['[', ']']);
     let stream = smol::net::TcpStream::connect((host, url.port_u16().unwrap_or(80))).await?;
     stream.set_nodelay(true)?;
+    super::http_settings::keepalive::configure(&stream);
     Ok((stream, Version::HTTP_11))
 }

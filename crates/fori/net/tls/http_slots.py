@@ -1,5 +1,6 @@
 """Check smart HTTP session settings and numeric validation before discovery."""
 from pathlib import Path
+import os
 import shutil
 import subprocess as sp
 import sys
@@ -9,7 +10,57 @@ from home_paths import backend, prepare, server
 
 
 LIMITS = ('maxRequests', 'minSessions', 'lowSpeedLimit', 'lowSpeedTime',
-          'maxRetries', 'retryAfter', 'maxRetryTime')
+          'maxRetries', 'retryAfter', 'maxRetryTime', 'keepAliveIdle', 'keepAliveInterval', 'keepAliveCount')
+
+
+def worker_settings(root, client, tls, plain, env, tip):
+    # Observe the three numeric values passed to each worker without modifying the installed binaries.
+    parent, worker = root/'parent', root/'worker'
+    parent.mkdir()
+    worker.mkdir()
+    for original, dest in ((client, parent/'fori'), (client.with_name('fori-http'), worker/'fori-http')):
+        try:
+            os.link(original, dest)
+        except OSError:
+            shutil.copy2(original, dest)
+    (parent/'fori-tls').symlink_to(worker/'fori-tls')
+    log = root/'values'
+    for path in (parent/'fori-http', worker/'fori-tls'):
+        path.write_text('''#!/bin/sh
+name=${0##*/}
+printf '%s %s %s %s\\n' "$name" "${GIT_TCP_KEEPIDLE:-default}" "${GIT_TCP_KEEPINTVL:-default}" "${GIT_TCP_KEEPCNT:-default}" >> "$VALUES"
+if test "$name" = fori-http; then exec "$REAL_HTTP" "$@"; fi
+exec "$REAL_TLS" "$@"
+''')
+        path.chmod(0o755)
+    base = dict(env, VALUES=str(log), REAL_HTTP=str(worker/'fori-http'), REAL_TLS=str(client.with_name('fori-tls')))
+
+    def run(label, origin, settings, expected, **overrides):
+        log.unlink(missing_ok=True)
+        args = [parent/'fori']
+        for setting in settings:
+            args.extend(['-c', 'http.'+setting])
+        args.extend(['ls-remote', origin.url+'/peer.git', 'HEAD'])
+        backend.events, backend.responses, backend.mode = [], [], 'normal'
+        result = sp.run(args, cwd=root, env=dict(base, **overrides), capture_output=True, timeout=15)
+        assert result.returncode == 0 and result.stdout == tip+b'\tHEAD\n', (label, result.stderr)
+        assert [event[0] for event in backend.events] == ['get', 'post']
+        workers = ['fori-http', 'fori-tls'] if origin == tls else ['fori-http']
+        assert log.read_text().splitlines() == [name+' '+expected for name in workers], label
+        return result.stderr
+
+    settings = ['keepAliveIdle=71', 'keepAliveInterval=12', 'keepAliveCount=4']
+    run('defaults', tls, [], 'default default default')
+    run('plain', plain, settings, '71 12 4')
+    run('tls', tls, settings, '71 12 4')
+    scoped = [tls.url+'/peer.git.keepAliveIdle=1k', plain.url+'.keepAliveCount=3']
+    run('scope', tls, scoped+settings, '1024 12 4')
+    run('reverse', tls, settings+scoped, '1024 12 4')
+    run('override', tls, settings, '10 7 2', GIT_TCP_KEEPIDLE='010', GIT_TCP_KEEPINTVL='+7', GIT_TCP_KEEPCNT='2')
+    run('reset', tls, settings, 'default 12 4', GIT_TCP_KEEPIDLE='-1')
+    error = run('invalid', tls, settings, '71 12 4', GIT_TCP_KEEPINTVL='invalid-private-value')
+    assert b'failed to parse GIT_TCP_KEEPINTVL' in error and b'invalid-private-value' not in error
+    print('eight worker policies verified across HTTP and TLS', flush=True)
 
 
 def check(root, client):
@@ -111,6 +162,41 @@ def check(root, client):
         pair('redirect', tls, 'list', ['maxRequests=1', 'minSessions=3'], mode='redirect')
         pair('retry', tls, 'list', ['maxRequests=1', 'maxRetries=1', 'retryAfter=0', 'retryStatusCodes=503'], mode='503')
         pair('speed', tls, 'fetch', ['lowSpeedTime=10', 'lowSpeedLimit=1', 'minSessions=1'])
+        probes = ['keepAliveIdle=71', 'keepAliveInterval=12', 'keepAliveCount=4']
+        for op in ('list', 'clone', 'fetch'):
+            pair('probes', tls, op, probes)
+            pair('plain-probes', plain, op, probes)
+        with server(keys, cert=None, target=tls.server_port) as proxy:
+            pair('probe-connect', tls, 'fetch', probes+['proxy='+proxy.url])
+            assert len(proxy.seen) == 2
+            assert all(name == '127.0.0.1:'+str(tls.server_port) for name, _ in proxy.seen)
+        pair('probe-redirect', plain, 'list', probes, mode='redirect')
+        pair('probe-global', tls, 'clone', probes, global_config=True)
+        pair('probe-scoped', tls, 'fetch', [scope+'keepAliveIdle=1k', 'keepAliveIdle=bad'])
+        pair('probe-default', tls, 'list', ['keepAliveCount=-1', 'keepAliveIdle=0'])
+        pair('probe-env', tls, 'list', probes, overrides={'GIT_TCP_KEEPIDLE': '30', 'GIT_TCP_KEEPCNT': '5'})
+        pair('probe-retry', tls, 'list', probes+['maxRetries=1', 'retryAfter=0', 'retryStatusCodes=503'], mode='503')
+        # Config numbers accept scaled units; environment values are decimal only.
+        retry = ['retryAfter=0', 'retryStatusCodes=503']
+        pair('decimal-env', tls, 'list', retry, mode='503', overrides={'GIT_HTTP_MAX_RETRIES': '08'})
+        for name in ('GIT_HTTP_MAX_RETRIES', 'GIT_HTTP_RETRY_AFTER', 'GIT_HTTP_MAX_RETRY_TIME',
+                     'GIT_HTTP_LOW_SPEED_TIME', 'GIT_HTTP_LOW_SPEED_LIMIT',
+                     'GIT_TCP_KEEPIDLE', 'GIT_TCP_KEEPINTVL', 'GIT_TCP_KEEPCNT'):
+            for tool in (git, client):
+                p = invoke(tool, tls, 'list', retry+['maxRetries=1'], overrides={name: 'invalid-private-value'}, mode='503')
+                assert p.returncode == 0 and p.stdout == tip+b'\tHEAD\n', (name, p.stderr)
+                assert b'failed to parse '+name.encode() in p.stderr and b'invalid-private-value' not in p.stderr
+                assert [event[0] for event in backend.events] == ['get', 'get', 'post']
+            print(name, 'warning and fallback paired', flush=True)
+        for value in ('1k', '0x1', '1 ', '9223372036854775808'):
+            for tool in (git, client):
+                p = invoke(tool, tls, 'list', retry, overrides={'GIT_HTTP_MAX_RETRIES': value}, mode='503')
+                assert p.returncode == 128 and not p.stdout, (tool.name, value, p.stderr)
+                assert b'failed to parse GIT_HTTP_MAX_RETRIES' in p.stderr and b'503' in p.stderr
+                assert [event[0] for event in backend.events] == ['get']
+            print(repr(value), 'invalid retry override stopped after 503 paired', flush=True)
+        reject(tls, 'clone', 'keepAliveCount', 'bad', b'invalid unit', overrides={'GIT_TCP_KEEPCNT': '5'})
+        reject(plain, 'fetch', 'keepAliveInterval', '-2147483649', b'out of range')
         for name in LIMITS:
             reject(tls, 'list', name, '2g', b'out of range')
         reject(tls, 'clone', 'maxRequests', '-2147483649', b'out of range')
@@ -119,6 +205,7 @@ def check(root, client):
         reject(tls, 'list', 'minSessions', '', b'invalid unit')
         reject(tls, 'list', 'maxRequests', 'bad', b'invalid unit', overrides={'GIT_HTTP_MAX_REQUESTS': '1'})
         if client != git:
+            worker_settings(root, client, tls, plain, env, tip)
             for value in ('0', '-1'):
                 result = invoke(client, tls, 'list', ['minSessions='+value])
                 assert result.returncode == 128 and not backend.events and b'minSessions' in result.stderr
@@ -135,12 +222,14 @@ def check(root, client):
             # Preserve any earlier fetch receipt when rejecting an oversized request setting.
             receipt = root/'seed/.git/FETCH_HEAD'
             receipt.write_bytes(first+b'\t\tprevious fetch\n')
-            result = invoke(client, tls, 'fetch', ['maxRequests=1', 'lowSpeedLimit=2g'])
-            assert result.returncode == 128 and not backend.events
-            assert (copy/'.git/FETCH_HEAD').read_bytes() == receipt.read_bytes()
-            assert setup('-C', 'copy', 'rev-parse', 'origin/main') == first
-            setup('-C', 'copy', 'fsck', '--strict')
-            shutil.rmtree(copy)
+            for invalid in ('lowSpeedLimit=2g', scope+'keepAliveIdle=invalid-private-value'):
+                result = invoke(client, tls, 'fetch', ['maxRequests=1', invalid])
+                assert result.returncode == 128 and not backend.events
+                assert b'invalid-private-value' not in result.stderr and tls.url.encode() not in result.stderr
+                assert (copy/'.git/FETCH_HEAD').read_bytes() == receipt.read_bytes()
+                assert setup('-C', 'copy', 'rev-parse', 'origin/main') == first
+                setup('-C', 'copy', 'fsck', '--strict')
+                shutil.rmtree(copy)
             receipt.unlink()
             print('earlier fetch receipt retained before retry', flush=True)
         pair('clean', tls, 'fetch', ['maxRequests=1', 'minSessions=1'])

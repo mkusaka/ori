@@ -31,6 +31,8 @@ pub use policy::Tls;
 #[path = "../../tls/src/family.rs"]
 mod family;
 pub use family::IpFamily;
+#[path = "../../tls/src/keepalive.rs"]
+pub mod keepalive;
 #[path = "target.rs"]
 mod target;
 pub use target::Target;
@@ -86,6 +88,8 @@ pub struct Settings {
     pub cookie_file: Vec<u8>,
     pub save_cookies: bool,
     pub proactive: Option<bool>,
+    /// Parent-only settings passed to both workers through the TCP environment.
+    pub keep_alive: [i64; 3],
     pub speed: u64,
     pub seconds: u64,
 }
@@ -109,6 +113,7 @@ impl Default for Settings {
             cookie_file: Vec::new(),
             save_cookies: false,
             proactive: None,
+            keep_alive: [-1; 3],
             speed: 0,
             seconds: 0,
         }
@@ -272,6 +277,7 @@ impl Settings {
                 2 => Some(false),
                 _ => return Err(invalid("invalid proactive auth")),
             },
+            keep_alive: [-1; 3],
             speed: u64::from_be_bytes(speed),
             seconds: u64::from_be_bytes(seconds),
         })

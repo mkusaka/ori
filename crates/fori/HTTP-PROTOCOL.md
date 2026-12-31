@@ -35,6 +35,12 @@ If a cached HTTP/1 connection closes before a POST is dispatched, open one fresh
 
 Bit 6 of follow announces a block after any numeric address and before any retry block. Old readers reject the unknown mode. Without the block only plain HTTP is permitted. The block is `u8 TLS flags` (bit 0 verification, bit 1 offer HTTP/2 over ALPN, other bits forbidden), `u8 minimum` (12 or 13), then four fields: CA file, CA directory, client certificate chain, private key. Paths are native bytes relative to caller cwd if not absolute; empty means absent. Default is verification with system trust and TLS 1.2 or newer. Explicit PEM roots replace system trust. A missing key defaults to the certificate file. No encrypted keys. HTTP to HTTPS discovery is permitted; no downgrade. Only the original HTTPS origin receives the client identity or a verification exception. Never forward proxy authorization through a tunnel.
 
+The parent passes the selected TCP keepalive values to `fori-http` in
+`GIT_TCP_KEEPIDLE`, `GIT_TCP_KEEPINTVL` and `GIT_TCP_KEEPCNT` as unsigned
+decimal strings, removing unset or negative overrides. `fori-tls` inherits
+these values. Both workers apply them to each new TCP socket, not the Unix
+socket of a local SOCKS proxy. This adds no fields to either binary frame.
+
 ### Standalone TLS transport
 
 Once the TLS worker's response pipe reaches EOF, its HTTP/1 connection cannot carry a new request, even if the worker's exit status is still pending. A complete length-framed response can stand on its own. A close-delimited body must wait for a successful worker exit; a short length-framed body or unfinished chunk stream remains an error even after a clean exit. None of these rules allows replay of a submitted POST.
