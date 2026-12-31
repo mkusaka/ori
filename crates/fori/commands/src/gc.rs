@@ -913,12 +913,13 @@ fn finish_collection<H: HashKind>(
     } else if retain {
         Some((repack::retain_loose::<H>(ctx)?, prune::Horizon::empty(), Vec::new()))
     } else {
+        // Horizon capture can block in a recent-object hook while a peer starts staging.
+        let temporary = stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?;
         let horizon = prune::Horizon::<H>::capture(ctx, opts.expiry, opts.archive)?;
         if !expire_logs && let Some(task) = invocation {
             plan_expiry = task.plans_expiry::<H>(ctx)?;
         }
         let prepared = prepare(ctx, plan_expiry)?;
-        let temporary = stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?;
         Some((prepared, horizon, temporary))
     };
     let permit = if let Some(task) = invocation {

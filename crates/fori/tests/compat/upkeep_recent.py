@@ -7,8 +7,9 @@ from tempfile import TemporaryDirectory
 import time
 
 from overlap import FORI, GIT, Repo, argv, check
-from upkeep_faults import receipts, verify
+from upkeep_faults import private_stamp, receipts, verify
 from upkeep_prune_report import loose
+from upkeep_staging import COMMANDS as TIMED, DATA, finish, stage
 from upkeep_worktrees import inventory
 
 
@@ -46,10 +47,7 @@ def admission(r, tool, case):
     return p.stderr
 
 
-def gate(r, cmd, case):
-    victim = r.git('hash-object -w --stdin', b'unrelated').decode()
-    old = r.git('hash-object -w --stdin', b'old dependency').decode()
-    listed = r.git('hash-object -w --stdin', b'listed').decode()
+def blocked(r, cmd, listed, peer):
     calls = r.root / 'calls'
     go = r.root / 'go'
     r.git(['config', '--add', 'gc.recentObjectsHook',
@@ -63,28 +61,41 @@ def gate(r, cmd, case):
                 check(child.poll() is None and time.monotonic() < deadline, ('hook did not start', cmd))
                 time.sleep(0.01)
             check(calls.read_bytes() == b'first\n', 'hook order')
-            if case == 'blob':
-                pending = r.git('hash-object -w --stdin', b'pending').decode()
-            elif case in ('tree', 'packed-tree'):
-                pending = r.git('mktree', f'100644 blob {old}\tpeer\n'.encode()).decode()
-                if case == 'packed-tree':
-                    r.git('pack-objects -q .git/objects/pack/pack', (pending + '\n').encode())
-                    r.git('prune-packed')
-                    check(not loose(r, pending).exists(), 'tree is not pack-only')
-            elif case == 'replace':
-                path = loose(r, old)
-                stamp = path.stat()
-                path.rename(r.root / 'prior')
-                pending = r.git('hash-object -w --stdin', b'old dependency').decode()
-                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-            else:
-                check(case == 'stable', case)
-                pending = listed
+            pending = peer()
         finally:
             go.touch()
         out, err = child.communicate(timeout=30)
-    check(not child.returncode and not err, (cmd, case, child.returncode, err))
-    check(calls.read_bytes() == b'first\nsecond\n', (cmd, case, 'replayed hooks'))
+    check(not child.returncode and not err, (cmd, child.returncode, err))
+    check(calls.read_bytes() == b'first\nsecond\n', (cmd, 'replayed hooks'))
+    return pending, out
+
+
+def gate(r, cmd, case):
+    victim = r.git('hash-object -w --stdin', b'unrelated').decode()
+    old = r.git('hash-object -w --stdin', b'old dependency').decode()
+    listed = r.git('hash-object -w --stdin', b'listed').decode()
+
+    def peer():
+        if case == 'blob':
+            return r.git('hash-object -w --stdin', b'pending').decode()
+        if case in ('tree', 'packed-tree'):
+            pending = r.git('mktree', f'100644 blob {old}\tpeer\n'.encode()).decode()
+            if case == 'packed-tree':
+                r.git('pack-objects -q .git/objects/pack/pack', (pending + '\n').encode())
+                r.git('prune-packed')
+                check(not loose(r, pending).exists(), 'tree is not pack-only')
+            return pending
+        if case == 'replace':
+            path = loose(r, old)
+            stamp = path.stat()
+            path.rename(r.root / 'prior')
+            pending = r.git('hash-object -w --stdin', b'old dependency').decode()
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            return pending
+        check(case == 'stable', case)
+        return listed
+
+    pending, out = blocked(r, cmd, listed, peer)
     removed = [victim] if case in ('tree', 'packed-tree', 'replace') else [victim, old]
     expected = sorted((oid + ' blob').encode() for oid in removed) if '-v' in cmd else []
     check(sorted(out.splitlines()) == expected, (cmd, case, out))
@@ -99,6 +110,53 @@ def gate(r, cmd, case):
     verify(r, names, receipts(r, GIT, names))
     check(not list(r.dot.rglob('*.lock')), 'leaked lock')
     r.git('fsck --full --strict --no-dangling')
+
+
+def temporary(r, cmd, case):
+    objects = r.dot / 'objects'
+    stale = objects / 'tmp_stale'
+    stale.write_bytes(b'old')
+    os.utime(stale, (100, 100))
+    directory, oid = stage(r)
+    file = objects / 'tmp_pending'
+    listed = r.git('hash-object -w --stdin', b'listed').decode()
+    os.utime(loose(r, listed), (100, 100))
+    if case == 'new':
+        directory.rename(r.base / 'prior')
+    else:
+        file.write_bytes(b'prior')
+        os.utime(file, (100, 100))
+
+    def peer():
+        if case == 'replace':
+            directory.rename(r.base / 'prior')
+            file.rename(r.base / 'prior-file')
+        directory.mkdir(exist_ok=True)
+        r.env['GIT_OBJECT_DIRECTORY'] = str(directory)
+        try:
+            check(r.git('hash-object -w --stdin', DATA).decode() == oid, 'peer object')
+        finally:
+            del r.env['GIT_OBJECT_DIRECTORY']
+        # Reusing a fanout need not change the staging root's timestamp.
+        if case != 'reuse':
+            os.utime(directory, (100, 100))
+        file.write_bytes(b'later')
+        os.utime(file, (100, 100))
+        return inventory(directory), private_stamp(file)
+
+    saved, out = blocked(r, cmd, listed, peer)
+    check(not out and not stale.exists(), (cmd, case, 'stable temporary not removed', out))
+    check(directory.is_dir() and file.exists() and (inventory(directory), private_stamp(file)) == saved,
+          (cmd, case, 'temporary changed'))
+    destination = loose(r, oid)
+    check(not destination.exists() and r.run('cat-file -e ' + oid, exe=GIT).returncode == 1, 'other copy')
+    destination.parent.mkdir(exist_ok=True)
+    (directory / oid[:2] / oid[2:]).rename(destination)
+    r.git('update-ref refs/tags/published ' + oid)
+    check(r.git('cat-file blob refs/tags/published') == DATA, 'peer payload')
+    names = (oid + '\n' + listed + '\n').encode()
+    verify(r, names, receipts(r, GIT, names))
+    finish(r)
 
 
 def compare(base, kind, native):
@@ -119,6 +177,10 @@ def compare(base, kind, native):
             for case in cases:
                 gate(repo(case + str(i)), cmd, case)
             print('PASS recent hook staging', cmd, len(cases), 'gates', flush=True)
+        for i, cmd in enumerate([*TIMED.values(), *COMMANDS[2:]]):
+            for case in ('new', 'replace', 'reuse'):
+                temporary(repo(case + '-temp-' + str(i)), cmd, case)
+            print('PASS recent hook temporaries', cmd, '3 gates', flush=True)
 
 
 if __name__ == '__main__':
