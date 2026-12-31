@@ -33,11 +33,12 @@ def check(root, client, fmt):
             (root/'exact-missing').write_bytes(stream(*ROWS))
             (root/'exact-only').write_bytes(stream(SOURCE))
             (root/'exact-extra').write_bytes(stream(SOURCE, MAIN, ALIAS))
-            # A correct private HEAD alone cannot prove a branch matches it.
+            # A detached private HEAD still cannot authorize a substituted branch.
             for ref in (MAIN, ALIAS):
                 setup('-C', 'source', 'update-ref', ref, old, new)
             (root/'exact-wrong-branch').write_bytes(stream(SOURCE, MAIN))
-            (root/'exact-no-match').write_bytes(stream(SOURCE, *ROWS))
+            detached = stream(SOURCE, *ROWS)
+            (root/'exact-no-match').write_bytes(detached.replace(DEST[MAIN], PRIVATE+b'other'))
             for ref in (MAIN, ALIAS):
                 setup('-C', 'source', 'update-ref', ref, new, old)
         setup('-C', 'source', 'update-ref', SOURCE, old, new)
@@ -59,7 +60,7 @@ def check(root, client, fmt):
         return
 
     setup('config', '--global', 'init.defaultBranch', 'main')
-    for case, flags in [('absent', []), ('unknown', ['--single-branch'])]:
+    for case, flags in [('unknown-head', []), ('unknown-head', ['--single-branch'])]:
         result, names = invoke(client, 'exact-'+case, flags)
         assert result.returncode == 128 and not names and not copy.exists(), (case, names, result.stderr[:180])
     for case in ('wrong', 'deferred-wrong', 'wrong-branch', 'no-match', 'missing', 'foreign', 'only', 'extra',

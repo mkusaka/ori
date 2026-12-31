@@ -328,8 +328,10 @@ impl Batch {
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
         // Single-branch requests need a name now. A full import can resolve '?' before choosing.
         let mut deferred = None;
+        let mut mapped_head = advertised.filter(|_| head_only);
         let inferred = match (&selection, direct) {
             (Some(Snapshot::All { config, .. } | Snapshot::Single { name: None, config, .. }), Some(tip)) if mapped => {
+                mapped_head = direct.filter(|_| maps_head);
                 if !single && refs.iter().any(|r| r.name.starts_with(b"refs/heads/") && r.hex.is_empty()) {
                     deferred = Some((*config, tip));
                     None
@@ -344,7 +346,7 @@ impl Batch {
         };
         let head = head.or(inferred);
         let checkout = selected.as_deref().or(head).filter(|name| head_only || *name != b"HEAD");
-        if checkout.is_none() && deferred.is_none() {
+        if checkout.is_none() && deferred.is_none() && mapped_head.is_none() {
             return Err(Error::unsupported("remote import HEAD"));
         }
         let mut remaining = 64 * 1024;
@@ -356,7 +358,6 @@ impl Batch {
             request.extend_from_slice(b"import HEAD\n");
         }
         // A mapped direct HEAD needs its own verified result, even when a branch shares its ID.
-        let mapped_head = advertised.filter(|_| head_only || (guessing && maps_head));
         let branches = refs.iter().filter(|r| !head_only && r.name != b"HEAD");
         for branch in mapped_head.into_iter().chain(branches) {
             let skip = single && Some(branch.name.as_slice()) != checkout;
@@ -485,40 +486,40 @@ impl Batch {
         } else {
             head
         };
-        let checkout = checkout.or(head).ok_or_else(mismatch)?;
-        let target = target.ok_or_else(mismatch)?;
-        if !mapped && current.as_ref() != Some(&target) {
-            return Err(mismatch());
-        }
-        if head_only {
-            // The verified private result already became HEAD. Do not synthesize another row.
+        if mapped_head.is_some() && head.is_none() {
+            // A verified direct HEAD without a matching branch stays detached.
             source.helper_refspecs = private;
-            return Ok(source);
-        }
-        // Let clone infer the tracking HEAD from the selected branch only, never a same-tip tag.
-        let matching_head =
-            checkout.starts_with(b"refs/heads/") && direct.is_some_and(|r| r.hex.eq_ignore_ascii_case(&target));
-        if mapped {
-            if mapped_head.is_none() {
-                source.header.refs.push((b"HEAD".to_vec(), target));
-            } else if single {
-                // Clone narrows the listing to this branch. Both results verified the same tip.
-                for spec in &mut private {
-                    if let Some(dst) = spec.strip_prefix(b"HEAD:") {
-                        *spec = [checkout, b":", dst].concat();
+        } else {
+            let checkout = checkout.or(head).ok_or_else(mismatch)?;
+            let target = target.ok_or_else(mismatch)?;
+            if !mapped && current.as_ref() != Some(&target) {
+                return Err(mismatch());
+            }
+            // Let clone infer the tracking HEAD from the selected branch only, never a same-tip tag.
+            let matching_head =
+                checkout.starts_with(b"refs/heads/") && direct.is_some_and(|r| r.hex.eq_ignore_ascii_case(&target));
+            if mapped {
+                if mapped_head.is_none() {
+                    source.header.refs.push((b"HEAD".to_vec(), target));
+                } else if single {
+                    // Clone narrows the listing to this branch. Both results verified the same tip.
+                    for spec in &mut private {
+                        if let Some(dst) = spec.strip_prefix(b"HEAD:") {
+                            *spec = [checkout, b":", dst].concat();
+                        }
                     }
                 }
+                source.helper_refspecs = private;
+            } else if matches!(selection, Some(Snapshot::Revision { .. })) && selected.is_some() {
+                // Without a helper refspec Git's importer writes the requested branch itself.
+                source.helper_refspecs.push(b"refs/heads/*:refs/heads/*".to_vec());
             }
-            source.helper_refspecs = private;
-        } else if matches!(selection, Some(Snapshot::Revision { .. })) && selected.is_some() {
-            // Without a helper refspec Git's importer writes the requested branch itself.
-            source.helper_refspecs.push(b"refs/heads/*:refs/heads/*".to_vec());
-        }
-        if Some(checkout) == head {
-            source.helper_head = Some(checkout.to_vec());
-        } else if !matching_head {
-            // A symbolic HEAD naming another branch wins even when both branches share a tip.
-            source.header.refs.retain(|(name, _)| name != b"HEAD");
+            if Some(checkout) == head {
+                source.helper_head = Some(checkout.to_vec());
+            } else if !matching_head {
+                // A symbolic HEAD naming another branch wins even when both branches share a tip.
+                source.header.refs.retain(|(name, _)| name != b"HEAD");
+            }
         }
         if follow {
             // Only known extra tags can be probed. Never infer a '?' sibling from a shared tip.

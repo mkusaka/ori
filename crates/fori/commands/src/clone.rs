@@ -1065,7 +1065,12 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
         listing.head = None;
     }
     // The initial selection can be narrower than the persistent mirror refspec.
-    let single = opts.single.then(|| listing.only(branch.as_deref().or(tag.as_deref())));
+    let single = opts.single.then(|| {
+        let name = branch.as_deref().or(tag.as_deref());
+        // A detached helper clone can still have a private destination for HEAD itself.
+        let private = matches!(&session, Some(transfer::source::Download::Bundle(s)) if !s.helper_refspecs.is_empty());
+        listing.only(name.or_else(|| private.then_some(b"HEAD".as_slice())))
+    });
     Ok(Selection { listing, single, session, branch, revision: None, head, prefix, mapping })
 }
 
@@ -1201,7 +1206,7 @@ fn download<'a, H: HashKind>(
     let helper_specs;
     if let Some(transfer::source::Download::Bundle(source)) = &session {
         if !source.helper_refspecs.is_empty() {
-            if selections.len() != usize::from(revision.is_none()) {
+            if selections.len() != usize::from(mapping.is_some()) {
                 return Err(Error::unsupported("private helper clone with additional mappings"));
             }
             helper_specs = source.helper_refspecs.clone();
