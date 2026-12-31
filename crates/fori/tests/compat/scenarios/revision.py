@@ -1488,6 +1488,103 @@ def signature_reflog_mail(r):
     yield step('hash-object', 'calls')
 
 
+def grouped_logs(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('branch', 'd/topic')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    for name in ('tags/lite', 'tags/d/mark', 'remotes/origin/main', 'remotes/up/test', 'custom/one'):
+        r.setup('update-ref', '--create-reflog', '-m', 'start', 'refs/' + name, 'HEAD^')
+        r.setup('update-ref', '-m', 'change', 'refs/' + name, 'HEAD')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+    r.setup('tag', '--create-reflog', '-m', 'body', 'annotated')
+    r.setup('tag', 'empty')
+
+
+def walk_groups(*groups):
+    for args in groups:
+        yield step('log', '-g', '--format=%gD|%gd|%gs|%s', *args)
+        yield step('reflog', 'show', '--format=%gD:%H', *args)
+        yield step('rev-list', '-g', '--count', *args)
+
+
+def reflog_namespaces(r):
+    grouped_logs(r)
+    yield from walk_groups(('--tags',), ('--tags=d',), ('--remotes',), ('--remotes=origin',),
+                           ('--glob=custom',), ('--glob=refs/tags/*',))
+
+
+def reflog_mixed_tips(r):
+    grouped_logs(r)
+    yield from walk_groups(('HEAD', '--branches'), ('--branches', 'HEAD'), ('main@{1}', '--all'),
+                           ('--tags', 'main', '--remotes'), ('--branches=d', 'HEAD@{1}', '--branches'))
+
+
+def reflog_repeated_groups(r):
+    grouped_logs(r)
+    yield from walk_groups(('--branches', '--branches'), ('--tags', '--glob=tags', '--skip=1', '-4'),
+                           ('--glob=heads', '--branches'), ('--branches', '--all'))
+
+
+def reflog_exclusions(r):
+    grouped_logs(r)
+    yield from walk_groups(('--exclude=main', '--branches', '--branches'), ('--exclude=origin/HEAD', '--remotes'),
+                           ('--exclude=d/*', '--tags'), ('--exclude=refs/tags/*', '--all'), ('--exclude=HEAD', '--all'))
+
+
+def reflog_hidden(r):
+    grouped_logs(r)
+    r.setup('config', 'uploadpack.hideRefs', 'refs/tags')
+    r.setup('config', '--add', 'uploadpack.hideRefs', '!refs/tags/d')
+    yield from walk_groups(('--exclude-hidden=uploadpack', '--glob=tags'), ('--exclude-hidden=uploadpack', '--all'),
+                           ('--exclude-hidden=fetch', '--branches'), ('--exclude-hidden=receive', '--tags=d'))
+
+
+def reflog_single_worktree(r):
+    seed(r)
+    r.setup('worktree', 'add', '--detach', '-q', '../linked')
+    r.setup('-C', '../linked', 'commit', '--allow-empty', '-qm', 'other')
+    yield from walk_groups(('--single-worktree', '--all'), ('--all', '--single-worktree', '--all'),
+                           ('--exclude=worktrees/linked/HEAD', '--all'))
+    yield step('-C', '../linked', 'log', '-g', '--single-worktree', '--all', '--format=%gD:%s')
+
+
+def reflog_group_aliases(r):
+    grouped_logs(r)
+    r.setup('branch', 'lite', 'HEAD^')
+    r.setup('branch', 'origin/main', 'HEAD^')
+    yield from walk_groups(('--tags', '--branches'), ('--remotes', '--tags'), ('--glob=tags', '--tags'))
+
+
+def reflog_empty_groups(r):
+    grouped_logs(r)
+    yield from walk_groups(('--tags=absent',), ('--tags=empty*',), ('--tags=annotated*',),
+                           ('--glob=none',), ('--exclude=*', '--all'))
+
+
+def reflog_negative(r):
+    grouped_logs(r)
+    yield from walk_groups(('--not', 'HEAD'), ('^main',), ('--not', '^main'), ('--not', '--tags'),
+                           ('--not', '--tags=annotated*'), ('--not', '--not', '--remotes'))
+
+
+def reflog_glob_operand(r):
+    grouped_logs(r)
+    yield from walk_groups(('--glob', 'tags'), ('--glob', '--graph'), ('--glob', '--all'), ('--glob',))
+    yield step('log', '-g', '--graph', '--no-graph', '--format=%gd', 'HEAD')
+    yield step('log', '-g', '--graph', 'HEAD')
+    yield step('rev-list', '-g', '--graph', 'HEAD')
+    yield step('reflog', 'show', '--graph', '--no-graph', 'HEAD')
+
+
+def reflog_alias_selectors(r):
+    grouped_logs(r)
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/main')
+    r.setup('reflog', 'expire', '--expire=all', 'refs/heads/alias')
+    for ref in ('alias', 'alias@{0}', 'alias@{1}', 'main@{10}', '@{10}', 'origin@{10}'):
+        yield step('log', '-g', '--format=%gd|%gD|%s', ref)
+
+
 def reflog_short_names(r):
     seed(r)
     r.setup('update-ref', '--create-reflog', 'refs/tags/main', 'HEAD')
@@ -3985,6 +4082,17 @@ cases = {
     'revision.signature-separator': signature_separator,
     'revision.signature-reflog-headers': signature_reflog_headers,
     'revision.signature-reflog-mail': signature_reflog_mail,
+    'revision.reflog-namespaces': reflog_namespaces,
+    'revision.reflog-mixed-tips': reflog_mixed_tips,
+    'revision.reflog-repeated-groups': reflog_repeated_groups,
+    'revision.reflog-exclusions': reflog_exclusions,
+    'revision.reflog-hidden': reflog_hidden,
+    'revision.reflog-single-worktree': reflog_single_worktree,
+    'revision.reflog-group-aliases': reflog_group_aliases,
+    'revision.reflog-empty-groups': reflog_empty_groups,
+    'revision.reflog-negative': reflog_negative,
+    'revision.reflog-glob-operand': reflog_glob_operand,
+    'revision.reflog-alias-selectors': reflog_alias_selectors,
     'revision.reflog-short-names': reflog_short_names,
     'revision.reflog-remote-names': reflog_remote_names,
     'revision.reflog-mapped': reflog_mapped,

@@ -299,46 +299,16 @@ impl<H: HashKind> Range<H> {
         arg: &[u8],
         mut visit: impl FnMut(&mut Self, Id<H>, Option<(&[u8], &[u8], Id<H>)>) -> Result<()>,
     ) -> Result<bool> {
-        let mut parts = arg.splitn(2, |&b| b == b'=');
-        let key = parts.next().unwrap_or_default();
-        let glob = parts.next();
-        let prefix: &[u8] = match key {
-            b"--glob" if glob.is_some() => b"refs/",
-            b"--all" if glob.is_none() => b"refs/",
-            b"--branches" => b"refs/heads/",
-            b"--tags" => b"refs/tags/",
-            b"--remotes" => b"refs/remotes/",
-            _ => return Ok(false),
-        };
+        let Some(group) = groups::Group::parse(arg) else { return Ok(false) };
         let exclusions = std::mem::take(&mut self.exclusions);
-        let pattern = glob.map(|g| groups::pattern(prefix, g));
         let refs = self.access.refs::<H>(ctx)?;
-        ref_pages(refs.as_ref(), prefix, |page| {
-            for row in page.rows() {
-                let name = groups::ref_name(row.name, prefix);
-                if pattern.as_ref().is_some_and(|p| !p.matches(row.name)) || exclusions.excludes(name) {
-                    continue;
-                }
-                let id = if let fori_refs::Peel::Peeled(id) = row.peel { id } else { row.id };
-                visit(self, row.id, Some((row.name, prefix, id)))?;
-            }
-            Ok(())
+        group.visit(ctx, &*refs, exclusions, matches!(self.access, Access::Display), |name, id, row| {
+            let info = row.map(|row| {
+                let peeled = if let fori_refs::Peel::Peeled(peeled) = row.peel { peeled } else { id };
+                (name, group.prefix, peeled)
+            });
+            visit(self, id, info)
         })?;
-        if prefix == b"refs/"
-            && glob.is_none()
-            && !exclusions.excludes(b"HEAD")
-            && let Some(id) = refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id
-        {
-            visit(self, id, None)?;
-        }
-        if prefix == b"refs/" && glob.is_none() && matches!(self.access, Access::Display) {
-            other_heads(ctx, &*refs, |name, id| {
-                if !exclusions.excludes(name) {
-                    visit(self, id, None)?;
-                }
-                Ok(())
-            })?;
-        }
         Ok(true)
     }
 }

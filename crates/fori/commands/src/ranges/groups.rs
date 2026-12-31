@@ -1,10 +1,74 @@
 //! A sequence of exclusions applies only to the next reference group.
 use crate::Context;
-use fori_core::{Error, Result};
+use fori_core::{Error, HashKind, Id, Result};
+use fori_refs::{RefName, RefRow, RefStore};
 use fori_repo::Pattern;
 
 pub(crate) fn ref_name<'a>(name: &'a [u8], prefix: &[u8]) -> &'a [u8] {
     if prefix == b"refs/" { name } else { name.strip_prefix(prefix).unwrap_or(name) }
+}
+
+pub(crate) struct Group {
+    pub(crate) prefix: &'static [u8],
+    pattern: Option<Pattern>,
+}
+
+impl Group {
+    pub(crate) fn glob(value: &[u8]) -> Self {
+        Self { prefix: b"refs/", pattern: Some(pattern(b"refs/", value)) }
+    }
+
+    pub(crate) fn parse(arg: &[u8]) -> Option<Self> {
+        let mut parts = arg.splitn(2, |&b| b == b'=');
+        let key = parts.next()?;
+        let glob = parts.next();
+        let prefix: &[u8] = match key {
+            b"--glob" => return glob.map(Self::glob),
+            b"--all" if glob.is_none() => b"refs/",
+            b"--branches" => b"refs/heads/",
+            b"--tags" => b"refs/tags/",
+            b"--remotes" => b"refs/remotes/",
+            _ => return None,
+        };
+        Some(Self { prefix, pattern: glob.map(|g| pattern(prefix, g)) })
+    }
+
+    pub(crate) fn visit<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        refs: &dyn RefStore<H>,
+        exclusions: Exclusions,
+        linked: bool,
+        mut visit: impl FnMut(&[u8], Id<H>, Option<RefRow<'_, H>>) -> Result<()>,
+    ) -> Result<()> {
+        super::ref_pages(refs, self.prefix, |page| {
+            for row in page.rows() {
+                if self.pattern.as_ref().is_some_and(|p| !p.matches(row.name))
+                    || exclusions.excludes(ref_name(row.name, self.prefix))
+                {
+                    continue;
+                }
+                visit(row.name, row.id, Some(row))?;
+            }
+            Ok(())
+        })?;
+        if self.prefix == b"refs/" && self.pattern.is_none() {
+            if !exclusions.excludes(b"HEAD")
+                && let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id
+            {
+                visit(b"HEAD", id, None)?;
+            }
+            if linked {
+                super::other_heads(ctx, refs, |name, id| {
+                    if !exclusions.excludes(name) {
+                        visit(name, id, None)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]

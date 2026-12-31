@@ -77,34 +77,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 | b"--grep"
                 | b"--author"
                 | b"--committer"
+                | b"--glob"
+                | b"--grep-reflog"
                 | b"--encoding"
         );
         matches!(arg.as_bytes(), b"-g" | b"--walk-reflogs")
     }) {
-        let mut options = args.to_vec();
-        if options
-            .iter()
-            .take_while(|a| *a != "--")
-            .filter(|a| *a == "--graph" || *a == "--no-graph")
-            .last()
-            .is_some_and(|a| a == "--graph")
-        {
-            return Err(Error::invalid("options '--walk-reflogs' and '--graph' cannot be used together"));
-        }
-        let mut paths = false;
-        options.retain(|s| {
-            paths |= s == "--";
-            paths || !matches!(s.as_bytes(), b"--graph" | b"--no-graph")
-        });
-        if !ctx.repo.config.boolean("log.abbrevcommit", false)? {
-            options.insert(0, "--no-abbrev-commit".into());
-        }
         return match ctx.repo.layout.format {
-            fori_core::Format::Sha1 => {
-                reflog::show_log(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, &options)
-            }
+            fori_core::Format::Sha1 => reflog::show_log(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, args),
             fori_core::Format::Sha256 => {
-                reflog::show_log(ctx, &*revision::display_refs::<Sha256>(&ctx.repo.layout)?, &options)
+                reflog::show_log(ctx, &*revision::display_refs::<Sha256>(&ctx.repo.layout)?, args)
             }
         };
     }

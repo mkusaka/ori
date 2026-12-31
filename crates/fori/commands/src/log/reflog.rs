@@ -1,6 +1,6 @@
 //! Render the whole record in one pretty-format pass. Reflog values are data, not format strings.
 use super::MergeDiff;
-use crate::{Context, ExitStatus, for_each_ref::object::date_value, pretty, revision};
+use crate::{Context, ExitStatus, for_each_ref::object::date_value, pretty, ranges::groups, revision};
 use fori_core::{Error, HashKind, ObjectKind, Result};
 use fori_refs::{RefName, RefStore};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
@@ -63,12 +63,18 @@ fn display<H: HashKind>(
     } else {
         None
     };
+    enum Target<'a> {
+        Named(&'a [u8]),
+        Group(groups::Group, groups::Exclusions, bool),
+    }
     let mut targets = Vec::new();
+    let mut exclusions = groups::Exclusions::default();
+    let mut linked = true;
+    let mut inverted = false;
+    let mut graph = false;
     let mut abbrev = None;
     let mut diff_abbrev = None;
     let mut grep = super::search::Query::default();
-    let mut all = false;
-    let mut branches = Vec::new();
     let mut limits = fori_history::Options::default();
     let mut parents = false;
     let mut count = false;
@@ -91,7 +97,7 @@ fn display<H: HashKind>(
     let mut first_parent = stash_list;
     let mut non_dense = false;
     let mut full_index = false;
-    let mut abbreviate = !rev_list;
+    let mut abbreviate = !rev_list && (walk != Walk::Log || ctx.repo.config.boolean("log.abbrevcommit", false)?);
     let mut explicit_abbrev = false;
     let mut rev_style = None;
     let mut header = true;
@@ -198,12 +204,27 @@ fn display<H: HashKind>(
                 diff_abbrev = Some(std::ffi::OsStr::from_bytes(value).to_owned());
             }
             b"--no-abbrev" | b"--no-abbrev-commit" => abbreviate = false,
-            b"--all" => all = true,
-            b"--branches" => branches.push(fori_repo::Pattern::new(b"*", false, false)),
-            _ if let Some(spec) = value.strip_prefix(b"--branches=") => {
-                let pattern =
-                    if spec.iter().any(|b| b"*?[".contains(b)) { spec.to_vec() } else { [spec, b"/*"].concat() };
-                branches.push(fori_repo::Pattern::new(&pattern, false, false));
+            b"--graph" | b"--no-graph" => graph = value == b"--graph",
+            b"--single-worktree" => linked = false,
+            b"--glob" => {
+                let glob = args.next().ok_or_else(|| Error::invalid("Option '--glob' requires a value"))?;
+                targets.push((
+                    Target::Group(groups::Group::glob(glob), std::mem::take(&mut exclusions), linked),
+                    inverted,
+                ));
+            }
+            b"--not" => inverted = !inverted,
+            _ if value.starts_with(b"--exclude=") || value.starts_with(b"--exclude-hidden=") => {
+                exclusions.push(ctx, value)?
+            }
+            _ if let Some(group) = groups::Group::parse(value) => {
+                if exclusions.incompatible(value) {
+                    if rev_list {
+                        return crate::rev_list::usage_error();
+                    }
+                    return Err(Error::invalid(format!("unrecognized argument: {}", String::from_utf8_lossy(value))));
+                }
+                targets.push((Target::Group(group, std::mem::take(&mut exclusions), linked), inverted));
             }
             b"--abbrev-commit" => {
                 explicit_abbrev = true;
@@ -224,11 +245,18 @@ fn display<H: HashKind>(
                 Err(err) => return crate::diff_tree::option_error(err),
             },
             _ if value.starts_with(b"-") => return Err(Error::unsupported("reflog show option")),
-            _ => targets.push(value),
+            _ if let Some(name) = value.strip_prefix(b"^") => targets.push((Target::Named(name), !inverted)),
+            _ => targets.push((Target::Named(value), inverted)),
         }
     }
-    if rev_list && targets.is_empty() && !all && branches.is_empty() {
-        return crate::rev_list::usage_error();
+    if graph {
+        return Err(Error::invalid("cannot combine --walk-reflogs with history-limiting options"));
+    }
+    if targets.is_empty() {
+        if rev_list {
+            return crate::rev_list::usage_error();
+        }
+        targets.push((Target::Named(b"HEAD"), false));
     }
     // Only an implicit format enables notes by default, including for message grep.
     let notes = if rev_list { super::notes::Selection::default() } else { notes.finish(&mut style) };
@@ -345,151 +373,164 @@ fn display<H: HashKind>(
         },
         Err(e) => Err(e),
     };
-    let read = |reference: RefName<'_>| refs.reflog_exists(reference)?.then(|| refs.reflog(reference)).transpose();
-    let walk_log = |reference: RefName<'_>, follow: bool| -> Result<_> {
-        let log = read(reference)?;
-        if follow && log.as_ref().is_none_or(|log| log.entries().next().is_none()) {
-            let target = refs.resolve(reference)?;
-            if target.id.is_some() && target.name != reference.as_bytes() {
-                return read(RefName::new(&target.name)?);
-            }
+    // Repeated selectors have independent cursors over one physical log.
+    let mut cache = std::collections::HashMap::<Vec<u8>, std::rc::Rc<fori_refs::Reflog<H>>>::new();
+    let mut read = |reference: RefName<'_>| -> Result<_> {
+        if let Some(log) = cache.get(reference.as_bytes()) {
+            return Ok(Some(log.clone()));
         }
-        Ok(log)
+        if !refs.reflog_exists(reference)? {
+            return Ok(None);
+        }
+        let log = std::rc::Rc::new(refs.reflog(reference)?);
+        cache.insert(reference.as_bytes().to_vec(), log.clone());
+        Ok(Some(log))
     };
     let mut logs = Vec::new();
-    if all || !branches.is_empty() {
-        let mut add = |full: &[u8], symbolic: bool, tip| -> Result<()> {
-            let reference = RefName::new(full)?;
-            let label = if all { full } else { full.strip_prefix(b"refs/heads/").unwrap_or(full) };
-            if let Some(id) = tip
-                && !is_commit(id, Some(label))?
-            {
-                return Ok(());
+    for (target, negative) in targets {
+        let check = |name: &[u8], id| {
+            let commit = is_commit(id, Some(name))?;
+            if negative && commit {
+                return Err(Error::invalid(format!("cannot walk reflogs for {}", String::from_utf8_lossy(name))));
             }
-            if let Some(log) = walk_log(reference, symbolic)? {
-                logs.push((full.to_vec(), log, label.to_vec(), None, None));
-            }
-            Ok(())
+            Ok(commit)
         };
-        if !targets.is_empty() {
-            return Err(Error::unsupported("combined reflog walk"));
-        }
-        crate::ranges::ref_pages(refs, b"refs/", |page| {
-            for row in page.rows() {
-                if all
-                    || row
-                        .name
-                        .strip_prefix(b"refs/heads/")
-                        .is_some_and(|short| branches.iter().any(|pattern| pattern.matches(short)))
-                {
-                    add(row.name, row.symbolic.is_some(), Some(row.id))?;
+        match target {
+            Target::Group(group, excluded, linked) => {
+                group.visit(ctx, refs, excluded, linked, |full, id, row| {
+                    let short = groups::ref_name(full, group.prefix);
+                    if !check(short, id)? {
+                        return Ok(());
+                    }
+                    // read_complete_reflog tries refs/<name> and refs/heads/<name> before DWIM.
+                    if short != full {
+                        for prefix in [b"refs/".as_slice(), b"refs/heads/"] {
+                            let name = [prefix, short].concat();
+                            if let Some(log) = read(RefName::new(&name)?)?
+                                && log.entries().next().is_some()
+                            {
+                                logs.push((name, log, short.to_vec(), None, None));
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let reference = RefName::new(full)?;
+                    let mut log = read(reference)?;
+                    if row.is_none_or(|r| r.symbolic.is_some())
+                        && log.as_ref().is_none_or(|l| l.entries().next().is_none())
+                    {
+                        log = read(RefName::new(&refs.resolve(reference)?.name)?)?;
+                    }
+                    if let Some(log) = log {
+                        logs.push((full.to_vec(), log, full.to_vec(), None, None));
+                    }
+                    Ok(())
+                })?;
+            }
+            Target::Named(input) => {
+                if matches!(walk, Walk::Stash { tag_tip: true }) && input == b"refs/stash" {
+                    continue;
                 }
-            }
-            Ok(())
-        })?;
-        if all {
-            add(b"HEAD", true, refs.resolve(RefName::new(b"HEAD")?)?.id)?;
-            crate::ranges::other_heads(ctx, refs, |name, id| add(name, true, Some(id)))?;
-        }
-    } else {
-        if targets.is_empty() {
-            targets.push(b"HEAD");
-        }
-        for input in targets {
-            if matches!(walk, Walk::Stash { tag_tip: true }) && input == b"refs/stash" {
-                continue;
-            }
-            let previous;
-            let input = if input.starts_with(b"@{-") {
-                previous = crate::refs::branch_name(ctx, input)?;
-                previous.strip_prefix(b"refs/heads/").unwrap_or(&previous)
-            } else {
-                input
-            };
-            let expanded;
-            let input = if let Some(end) = input.iter().position(|&c| c == b'}').map(|i| i + 1)
-                && revision::upstream_selector(&input[..end])
-            {
-                let name = revision::resolve::<H>(ctx, &input[..end])?
-                    .name
-                    .ok_or_else(|| Error::invalid("missing upstream"))?;
-                let short =
-                    name.strip_prefix(b"refs/heads/").or_else(|| name.strip_prefix(b"refs/remotes/")).unwrap_or(&name);
-                expanded = [short, &input[end..]].concat();
-                &expanded
-            } else {
-                input
-            };
-            let (label, start, cutoff) = crate::reflog::selector(input, |date| {
-                crate::rev_list::time(date).or_else(|_| crate::reflog::absolute_date(date))
-            })?;
-            let current;
-            let label = if label.is_empty() {
-                current = refs.resolve(RefName::new(b"HEAD")?)?.name;
-                &current
-            } else if label == b"@" {
-                b"HEAD".as_slice()
-            } else {
-                label
-            };
-            let full = if stash_list {
-                crate::reflog::find(refs, label)?
-                    .ok_or_else(|| Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input))))?
-            } else {
-                crate::reflog::resolve(refs, label)?
-            };
-            let reference = RefName::new(&full)?;
-            let target = refs.resolve(reference)?;
-            let own = refs.reflog_exists(reference)?;
-            // read_complete_reflog tries the literal label, refs/<label> and
-            // refs/heads/<label>. Only the DWIM fallback changes the label.
-            let dwim = !stash_list
-                && label != full
-                && (!own
-                    || (full.strip_prefix(b"refs/") != Some(label)
-                        && full.strip_prefix(b"refs/heads/") != Some(label)));
-            let full = if dwim && !own { target.name } else { full };
-            let label = if dwim { full.as_slice() } else { label };
-            // refs.c:read_ref_at validates historical selectors before the walk can
-            // follow an empty symbolic log. A missing log and @{0} still fall back.
-            let historical = start.is_some_and(|n| n != 0) || cutoff.is_some();
-            let log = if own && historical && !stash_list {
-                let log = refs.reflog(RefName::new(&full)?)?;
-                if log.entries().next().is_none() {
+                let previous;
+                let input = if input.starts_with(b"@{-") {
+                    previous = crate::refs::branch_name(ctx, input)?;
+                    previous.strip_prefix(b"refs/heads/").unwrap_or(&previous)
+                } else {
+                    input
+                };
+                let expanded;
+                let input = if let Some(end) = input.iter().position(|&c| c == b'}').map(|i| i + 1)
+                    && revision::upstream_selector(&input[..end])
+                {
+                    let name = revision::resolve::<H>(ctx, &input[..end])?
+                        .name
+                        .ok_or_else(|| Error::invalid("missing upstream"))?;
+                    let short = name
+                        .strip_prefix(b"refs/heads/")
+                        .or_else(|| name.strip_prefix(b"refs/remotes/"))
+                        .unwrap_or(&name);
+                    expanded = [short, &input[end..]].concat();
+                    &expanded
+                } else {
+                    input
+                };
+                let (requested, start, cutoff) = crate::reflog::selector(input, |date| {
+                    crate::rev_list::time(date).or_else(|_| crate::reflog::absolute_date(date))
+                })?;
+                let current;
+                let label = if requested.is_empty() {
+                    current = refs.resolve(RefName::new(b"HEAD")?)?.name;
+                    &current
+                } else if requested == b"@" {
+                    b"HEAD".as_slice()
+                } else {
+                    requested
+                };
+                let full = if stash_list {
+                    crate::reflog::find(refs, label)?
+                        .ok_or_else(|| Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input))))?
+                } else {
+                    crate::reflog::resolve(refs, label)?
+                };
+                let reference = RefName::new(&full)?;
+                let target = refs.resolve(reference)?;
+                let mut log = read(reference)?;
+                let own = log.is_some();
+                let empty = log.as_ref().is_none_or(|log| log.entries().next().is_none());
+                // read_complete_reflog tries the literal label, refs/<label> and
+                // refs/heads/<label>. Only the DWIM fallback changes the label.
+                let dwim = !stash_list
+                    && label != full
+                    && (empty
+                        || (full.strip_prefix(b"refs/") != Some(label)
+                            && full.strip_prefix(b"refs/heads/") != Some(label)));
+                // refs.c:read_ref_at validates historical selectors before the walk can
+                // follow an empty symbolic log. A missing log and @{0} still fall back.
+                let historical = start.is_some_and(|n| n != 0) || cutoff.is_some();
+                if own && empty && historical && !stash_list {
                     return Err(Error::invalid(format!("log for {} is empty", String::from_utf8_lossy(&full))));
                 }
-                Some(log)
-            } else {
-                walk_log(RefName::new(&full)?, !stash_list || start.unwrap_or(0) == 0)?
-            };
-            if let Some(n) = start.filter(|&n| n != 0)
-                && log.as_ref().is_none_or(|log| log.at_index(n).is_none())
-            {
-                let count = log.as_ref().map_or(0, |log| log.entries().count());
-                let name = String::from_utf8_lossy(&full);
-                return Err(Error::invalid(if count == 0 {
-                    format!("log for {name} is empty")
-                } else {
-                    format!("log for '{name}' only has {count} entries")
-                }));
-            }
-            let tip = match (start, cutoff) {
-                (Some(n), _) if n != 0 => log.as_ref().and_then(|log| log.at_index(n)),
-                (_, Some(time)) => log.as_ref().and_then(|log| log.at_time(time)),
-                _ => target.id,
-            };
-            if !stash_list
-                && let Some(id) = tip
-                && !is_commit(id, Some(input))?
-            {
-                continue;
-            }
-            if let Some(log) = log {
-                let label = label.to_vec();
-                logs.push((full, log, label, start, cutoff));
+                if empty && (!stash_list || start.unwrap_or(0) == 0) && target.id.is_some() && target.name != full {
+                    log = read(RefName::new(&target.name)?)?;
+                }
+                let full = if dwim && !own { target.name } else { full };
+                let label = if dwim { full.as_slice() } else { label };
+                if let Some(n) = start.filter(|&n| n != 0)
+                    && log.as_ref().is_none_or(|log| log.at_index(n).is_none())
+                {
+                    let count = log.as_ref().map_or(0, |log| log.entries().count());
+                    let name = String::from_utf8_lossy(if count == 0 || stash_list {
+                        &full
+                    } else if requested.is_empty() {
+                        full.strip_prefix(b"refs/heads/").unwrap_or(&full)
+                    } else {
+                        requested
+                    });
+                    return Err(Error::invalid(if count == 0 {
+                        format!("log for {name} is empty")
+                    } else {
+                        format!("log for '{name}' only has {count} entries")
+                    }));
+                }
+                let tip = match (start, cutoff) {
+                    (Some(n), _) if n != 0 => log.as_ref().and_then(|log| log.at_index(n)),
+                    (_, Some(time)) => log.as_ref().and_then(|log| log.at_time(time)),
+                    _ => target.id,
+                };
+                if !stash_list
+                    && let Some(id) = tip
+                    && !check(input, id)?
+                {
+                    continue;
+                }
+                if let Some(log) = log {
+                    let label = label.to_vec();
+                    logs.push((full, log, label, start, cutoff));
+                }
             }
         }
     }
+    drop(cache);
     if logs.is_empty() && !count {
         return Ok(ExitStatus::Success);
     }
