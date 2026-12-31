@@ -100,6 +100,33 @@ def launch(r, case):
     assert not (r.root / 'invoked').exists()
 
 
+def reader_lookup(r, case):
+    setup(r)
+    r.setup('config', 'web.browser', 'lynx')
+    r.setup('config', 'help.browser', 'lynx')
+    denied = 'denied-test-reader'
+    r.write('readers/' + denied, b'#!/bin/sh\n: >invoked\n').chmod(0o644)
+    r.write('readers/broken', b'#!./missing-interpreter\n: >invoked\n').chmod(0o755)
+    body = b'#!/bin/sh\nprintf "<%s>\\n" "$@"\nexit 17\n'
+    path = "reader '$(touch invoked);*"
+    r.write('readers/' + path, body).chmod(0o755)
+    r.write('next/' + denied, body).chmod(0o755)
+    if case == 'lookup':
+        paths = ('./readers/missing', './readers/' + denied, './readers', './readers/' + denied + '/child',
+                 './readers/broken', './readers/' + path)
+    elif case == 'search':
+        r.env['PATH'] = 'readers:' + r.env['PATH']
+        paths = (denied, path)
+    else:
+        r.env['PATH'] = 'readers:next:' + r.env['PATH']
+        paths = (denied,)
+    for name in paths:
+        args = ('-c', 'browser.lynx.path=' + name)
+        yield step(*args, 'web--browse', '--', 'a b', '; touch invoked', '$(touch invoked)', '*', '')
+        yield step(*args, 'help', '--web', 'status')
+        assert not (r.root / 'invoked').exists()
+
+
 def outside(r):
     r.cwd = r.base
     try:
@@ -123,6 +150,9 @@ cases = {
     'tools.web-arguments': lambda r: launch(r, 'arguments'),
     'tools.web-paths': lambda r: launch(r, 'paths'),
     'tools.web-unavailable': lambda r: launch(r, 'unavailable'),
+    'tools.web-reader-lookup': lambda r: reader_lookup(r, 'lookup'),
+    'tools.web-reader-search': lambda r: reader_lookup(r, 'search'),
+    'tools.web-reader-later': lambda r: reader_lookup(r, 'later'),
     'tools.web-status': lambda r: launch(r, 'status'),
     'tools.web-environment': lambda r: launch(r, 'environment'),
     'tools.web-html': lambda r: launch(r, 'html'),

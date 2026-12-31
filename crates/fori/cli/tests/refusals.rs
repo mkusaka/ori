@@ -3,6 +3,26 @@
 use std::{fs, io, process::Command};
 
 #[test]
+fn browser_path_does_not_feed_operands_to_shell_builtins() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("fori-browser-path-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    for (name, operands) in [("eval", &[": >marker"][..]), ("exec", &["/bin/sh", "-c", ": >marker"])] {
+        let result = Command::new(env!("CARGO_BIN_EXE_fori"))
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", &format!("browser.lynx.path={name}"), "web--browse", "-t", "lynx"])
+            .args(operands)
+            .output()?;
+        assert!(!result.status.success());
+        assert!(!root.join("marker").exists());
+    }
+    fs::remove_dir(root)
+}
+
+#[test]
 fn preflight_names_the_setting_without_printing_values_or_starting_tools() -> io::Result<()> {
     let root = std::env::temp_dir().join(format!("fori-refusals-{}", std::process::id()));
     fs::create_dir(&root)?;

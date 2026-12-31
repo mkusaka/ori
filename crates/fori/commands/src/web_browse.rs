@@ -108,6 +108,20 @@ fn browse(config: &Config, cwd: &Path, overrides: &[OsString], mut args: &[OsStr
     })
 }
 
+// Git asks the host shell's `type` before launching. Some shells find a non-executable
+// file, then fail at invocation (126); others reject it during lookup (1).
+// Keep paths and URLs out of the script. Bare names must not turn URLs into builtin input.
+const READER: &str = r#"browser=$1
+shift
+if ! type "$1" >/dev/null 2>&1; then
+    printf "The browser %s is not available as '%s'.\n" "$browser" "$1" >&2
+    exit 1
+fi
+case "$1" in
+    */*|-*) "$@" ;;
+    *) exec "$@" ;;
+esac"#;
+
 pub(super) fn launch(
     config: &Config,
     cwd: &Path,
@@ -117,12 +131,14 @@ pub(super) fn launch(
     prepare: impl FnOnce(&mut Command) -> Result<()>,
 ) -> Result<ExitStatus> {
     let lookup = |suffix: &[u8]| setting(config, &[b"browser.".as_slice(), browser, suffix].concat());
-    let mut command = match browser {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c");
+    match browser {
         b"w3m" | b"elinks" | b"links" | b"lynx" | b"open" | b"cygstart" | b"xdg-open" => {
             let path = lookup(b".path").ok_or_else(|| {
                 Error::refused(format_args!("browser.{}.path is not configured", browser.escape_ascii()))
             })?;
-            Command::new(OsStr::from_bytes(path))
+            command.arg(READER).arg("git-web--browse").arg(OsStr::from_bytes(browser)).arg(OsStr::from_bytes(path));
         }
         b"firefox" | b"iceweasel" | b"seamonkey" | b"iceape" | b"chrome" | b"google-chrome" | b"chromium"
         | b"chromium-browser" | b"konqueror" | b"opera" | b"dillo" | b"start" => {
@@ -146,28 +162,11 @@ pub(super) fn launch(
             // A trailing LF here would put the first URL in command position.
             let mut body = OsStr::from_bytes(script).to_owned();
             body.push(" \"$@\"");
-            let mut sh = Command::new("/bin/sh");
-            sh.arg("-c").arg(body).arg("git-web--browse");
-            sh
+            command.arg(body).arg("git-web--browse");
         }
-    };
+    }
     prepare(&mut command)?;
-    let status = match child::status(command.current_dir(cwd).args(urls), "browser") {
-        Ok(status) => status,
-        Err(e)
-            if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
-                && command.get_program() != "/bin/sh" =>
-        {
-            diagnostic(&[
-                b"The browser ",
-                browser,
-                b" is not available as '",
-                command.get_program().as_bytes(),
-                b"'.",
-            ])?;
-            return Ok(ExitStatus::Failure);
-        }
-        Err(e) => return Err(Error::io("run browser", cwd, e)),
-    };
+    let status =
+        child::status(command.current_dir(cwd).args(urls), "browser").map_err(|e| Error::io("run browser", cwd, e))?;
     Ok(ExitStatus::Code(u8::try_from(child::exit_code(status)).unwrap_or(128)))
 }
