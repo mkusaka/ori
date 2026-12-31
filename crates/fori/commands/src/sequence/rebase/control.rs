@@ -806,8 +806,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     // The real HEAD can also name the fork point. Keep the pending
     // resolution distinct so that reparenting doesn't rewrite that label.
-    let placeholder =
-        if !skip && tree != base && ids.iter().any(|s| s.mode == super::fold::Mode::Merge) { Id::null() } else { tip };
+    let placeholder = if !skip && tree != base && journal.has_labels() { Id::null() } else { tip };
     // An amendment replaces HEAD rather than descending from it. Use the same
     // parent as Resolution::prepare when finding bases for subsequent joins.
     let ancestor = if placeholder.is_null() && amend.is_some() {

@@ -298,6 +298,7 @@ def check_retry(base, trace, kind):
         check_direct_rebase_draft(base/'direct-draft', trace, kind)
         check_private_joins(base/'private-joins', kind)
         check_branch_resets(base/'branch-resets', kind)
+        check_reset_targets(base/'reset-targets', kind)
         check_generated_labels(base/'generated-labels', kind)
         check_instruction_format(base/'instructions', kind)
         check_graph_exec(base/'graph-exec', kind)
@@ -1543,6 +1544,64 @@ def check_generated_labels(base, kind):
         assert code == 128 and not out and b'rebase label already exists' in err, err
         assert r.state(raw=True) == before and not (r.root/'.git/editor').exists()
         assert not (r.root/'.git/rebase-merge').exists()
+        r.setup('fsck', '--strict')
+
+
+def check_reset_targets(base, kind):
+    from scenarios.sequence import reset_program
+    for event, change in {
+        'move': 'update-ref refs/heads/topic extra', 'delete': 'update-ref -d refs/heads/topic',
+        'shadow': 'update-ref refs/rewritten/topic extra', 'tag': 'update-ref refs/tags/v1 extra',
+    }.items():
+        for tail in ('', '\npick extra'):
+            r = Repo(base/event/('pick' if tail else 'end'), TOOLS[0], kind)
+            key = 'v1' if event == 'tag' else 'topic'
+            todo = 'reset '+key+tail
+            reset_program(r, 'exec "$TEST_GIT" '+change+'\n'+todo)
+            r.env['TEST_GIT'] = str(r.git)
+            before = r.setup('rev-parse', 'HEAD')
+            original = r.setup('rev-parse', key).strip().decode()
+            code, out, err = r.call(TOOLS[1], ['rebase', '-ir', 'HEAD'])
+            assert code == 128 and not out, (event, code, err)
+            if event == 'shadow':
+                assert b'rebase label changed before reset' in err, err
+            elif event != 'delete':
+                assert b'rebase reset target changed' in err, err
+            directory = r.root/'.git/rebase-merge'
+            assert (directory/'done').read_bytes().splitlines() == [('exec "$TEST_GIT" '+change).encode()]
+            pending = (directory/'git-rebase-todo').read_bytes().splitlines()
+            assert pending[0] == ('reset '+key).encode() and len(pending) == 1+bool(tail), pending
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'main') == before
+            assert not r.setup('diff', '--cached', '--name-status') and not r.setup('diff', '--name-status')
+            if event == 'delete':
+                assert not r.setup('for-each-ref', 'refs/heads/topic')
+            elif event == 'shadow':
+                assert r.setup('rev-parse', 'refs/rewritten/topic') == r.setup('rev-parse', 'extra')
+                r.setup('update-ref', '-d', 'refs/rewritten/topic')
+            else:
+                assert r.setup('rev-parse', key) == r.setup('rev-parse', 'extra')
+            r.setup('update-ref', 'refs/tags/v1' if event == 'tag' else 'refs/heads/topic', original)
+            code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+            assert code == 0 and not directory.exists(), err
+            assert r.setup('rev-parse', 'HEAD^' if tail else 'HEAD') == r.setup('rev-parse', 'topic')
+            r.setup('fsck', '--strict')
+
+    # A label made directly at an external reset must not be adopted as slot zero.
+    for event in ('label', 'fork'):
+        r = Repo(base/event, TOOLS[0], kind)
+        reset_program(r, 'label onto\nreset topic\nlabel side\nreset onto\nbreak\nreset side\npick extra')
+        r.setup('rebase', '-ir', 'HEAD')
+        name = 'refs/rewritten/side' if event == 'label' else 'refs/heads/topic'
+        original = r.setup('rev-parse', name).strip().decode()
+        r.setup('update-ref', name, 'extra')
+        before = r.state(raw=True)
+        code, out, err = r.call(TOOLS[1], ['rebase', '--continue'])
+        assert code == 128 and not out and b'rebase label no longer matches its external fork' in err, err
+        assert r.state(raw=True) == before
+        r.setup('update-ref', name, original)
+        code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+        assert code == 0 and r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic'), err
+        assert not r.setup('for-each-ref', 'refs/rewritten')
         r.setup('fsck', '--strict')
 
 

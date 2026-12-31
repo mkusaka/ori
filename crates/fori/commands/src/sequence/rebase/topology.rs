@@ -58,6 +58,12 @@ fn direct_joins(journal: &Journal) -> Result<Vec<Link<'_>>> {
     Ok(links)
 }
 
+pub(super) struct Graph<'a, H: HashKind> {
+    pub links: Vec<Link<'a>>,
+    pub resets: BTreeMap<Vec<u8>, Id<H>>,
+    pub end: Option<Link<'a>>,
+}
+
 pub(super) fn links<'a, H: HashKind>(
     ctx: &Context<'_>,
     journal: &'a Journal,
@@ -65,23 +71,25 @@ pub(super) fn links<'a, H: HashKind>(
     objects: &ObjectStore<H>,
     start: &Ready<H>,
     slots: &mut Vec<Option<Ready<H>>>,
-) -> Result<Vec<Link<'a>>> {
+) -> Result<Graph<'a, H>> {
+    let mut graph = Graph { links: Vec::new(), resets: BTreeMap::new(), end: None };
     if !journal.has_labels() {
-        return Ok(Vec::new());
+        return Ok(graph);
     }
     let (done, _) = journal.split(journal.completed)?;
     if !done.split(|&b| b == b'\n').any(|s| s.starts_with(b"label ") || s.starts_with(b"l ")) {
         let direct = direct_joins(journal)?;
         if !direct.is_empty() {
             slots.push(Some(Ready { tip: start.tip, tree: start.tree }));
-            return Ok(direct);
+            graph.links = direct;
+            return Ok(graph);
         }
     }
     // A graph command after an edit belongs to a later invocation. Its
     // labels may not exist yet and its parents can change during the stop.
     for i in journal.completed..journal.count() {
         match journal.line(i)?.split(u8::is_ascii_whitespace).next() {
-            Some(b"edit" | b"e") => return Ok(Vec::new()),
+            Some(b"edit" | b"e") => return Ok(graph),
             Some(b"label" | b"l" | b"reset" | b"t" | b"merge" | b"m") => break,
             _ => (),
         }
@@ -123,12 +131,21 @@ pub(super) fn links<'a, H: HashKind>(
             b"label" | b"l" => {
                 let key = arg()?;
                 let full = name(key)?;
-                if labels.insert(key, point).is_some() || (fold_case && !folded.insert(key.to_ascii_lowercase())) {
+                if labels.insert(key, (point, external)).is_some()
+                    || (fold_case && !folded.insert(key.to_ascii_lowercase()))
+                {
                     return Err(Error::invalid("rebase label already exists"));
                 }
                 match (i < journal.completed, store.read(RefName::new(&full)?)?) {
                     (true, Some(fori_refs::Target::Direct(tip, _))) => {
-                        published.insert(point, tip);
+                        if let Some(fork) = external {
+                            if crate::ranges::commit(ctx, objects, fork)? != tip {
+                                return Err(Error::invalid("rebase label no longer matches its external fork"));
+                            }
+                            graph.resets.insert(fork.to_vec(), tip);
+                        } else if published.insert(point, tip).is_some_and(|old| old != tip) {
+                            return Err(Error::invalid("rebase labels disagree about the same commit"));
+                        }
                     }
                     (true, _) => return Err(Error::invalid("missing rebase label")),
                     (false, Some(_)) => return Err(Error::invalid("rebase label already exists")),
@@ -138,8 +155,9 @@ pub(super) fn links<'a, H: HashKind>(
             }
             b"reset" | b"t" => {
                 let key = arg()?;
-                external = None;
-                let Some(&slot) = labels.get(key) else {
+                if let Some(&location) = labels.get(key) {
+                    (point, external) = location;
+                } else if !matches!(key, b"HEAD" | b"@") {
                     // A reset to a stored fork starts a new side, not a child of
                     // the previous side. Retain its fork through done as well.
                     point = 0;
@@ -147,15 +165,26 @@ pub(super) fn links<'a, H: HashKind>(
                     if i < journal.completed {
                         continue;
                     }
-                    if let Ok(rev) = crate::revision::resolve::<H>(ctx, key) {
-                        if objects.header(&rev.id)?.0 == fori_core::ObjectKind::Tree {
-                            return Err(Error::invalid(format!("object {} is a tree, not a commit", rev.id)));
+                    if !graph.resets.contains_key(key) {
+                        let rev = crate::revision::resolve::<H>(ctx, key).map_err(|_| {
+                            Error::invalid(format!("could not resolve '{}'", String::from_utf8_lossy(key)))
+                        })?;
+                        let (id, kind) =
+                            fori_history::peel(objects, rev.id, fori_history::Peel::Tags, &mut Vec::new())?;
+                        if kind == fori_core::ObjectKind::Tree {
+                            return Err(Error::invalid(format!("object {id} is a tree, not a commit")));
                         }
-                        continue;
+                        if kind != fori_core::ObjectKind::Commit {
+                            return Err(Error::invalid("expected commit"));
+                        }
+                        if let Ok(full) = name(key)
+                            && store.read(RefName::new(&full)?)?.is_some()
+                        {
+                            return Err(Error::invalid("external reset shadowed by an existing rebase label"));
+                        }
+                        graph.resets.insert(key.to_vec(), id);
                     }
-                    return Err(Error::invalid(format!("could not resolve '{}'", String::from_utf8_lossy(key))));
-                };
-                point = slot;
+                }
                 continue;
             }
             b"merge" | b"m" => {
@@ -165,7 +194,10 @@ pub(super) fn links<'a, H: HashKind>(
                     _ => return Err(Error::unsupported("merge without original message")),
                 }
                 arg()?;
-                let other = *labels.get(arg()?).ok_or_else(|| Error::invalid("unknown merge label"))?;
+                let (other, fork) = *labels.get(arg()?).ok_or_else(|| Error::invalid("unknown merge label"))?;
+                if fork.is_some() {
+                    return Err(Error::unsupported("merge of an external reset label"));
+                }
                 if words.next().is_some_and(|s| s != b"#") {
                     return Err(Error::unsupported("octopus rebase"));
                 }
@@ -203,7 +235,7 @@ pub(super) fn links<'a, H: HashKind>(
         }
     }
     if point != links.len() || external.is_some() {
-        return Err(Error::unsupported("final rebase reset"));
+        graph.end = Some(Link { parent: point, external, merge: None });
     }
     let completed = slots.len();
     if resumed_reset {
@@ -219,7 +251,8 @@ pub(super) fn links<'a, H: HashKind>(
     if !resumed_reset {
         slots.push(Some(Ready { tip: start.tip, tree: start.tree }));
     }
-    Ok(links.into_iter().skip(completed).collect())
+    graph.links = links.into_iter().skip(completed).collect();
+    Ok(graph)
 }
 
 pub(super) struct Labels<H: HashKind> {
@@ -261,9 +294,15 @@ impl<H: HashKind> Labels<H> {
         }
         Ok(())
     }
-    pub(super) fn reset(&self, key: &[u8]) -> Result<Option<Id<H>>> {
-        let full = name(key)?;
-        Ok(self.list.iter().find_map(|(label, id)| (label == &full).then_some(*id)))
+    pub(super) fn reset(&self, store: &dyn RefStore<H>, key: &[u8]) -> Result<Option<Id<H>>> {
+        // Revision expressions such as topic^ need not be valid label names.
+        let Ok(full) = name(key) else { return Ok(None) };
+        let expected = self.list.iter().find_map(|(label, id)| (label == &full).then_some(*id));
+        match (expected, store.read(RefName::new(&full)?)?) {
+            (None, None) => Ok(None),
+            (Some(id), Some(fori_refs::Target::Direct(actual, _))) if id == actual => Ok(Some(id)),
+            _ => Err(Error::invalid("rebase label changed before reset")),
+        }
     }
     pub(super) fn finish(self, ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
         for (full, id) in self.list {

@@ -5454,6 +5454,105 @@ def replay_unborn(r):
     assert not r.setup('ls-files') and not (r.root / 'file').exists()
 
 
+RESET_ROWS = {
+    'external': 'reset topic', 'full': 'reset refs/heads/topic # external', 'tag': 'reset v1',
+    'parent': 'reset topic^', 'double': 'reset topic\nreset extra', 'same': 'reset main',
+    'head': 'pick extra\nreset HEAD', 'after-pick': 'pick extra\nreset topic',
+    'onto': 'label onto\npick extra\nreset onto', 'saved': 'pick topic\nlabel saved\npick extra\nreset saved',
+    'abbrev': 'l onto\np extra\nt onto', 'before': 'break\nreset topic', 'after': 'reset topic\nbreak',
+    'stop': 'label onto\npick extra\nreset onto\nbreak', 'resume': 'label onto\npick extra\nbreak\nreset onto',
+    'abort': 'pick extra\nbreak\nreset topic', 'exec': 'reset topic\nexec echo yes >calls',
+    'stash': 'reset topic', 'stash-clean': 'pick topic\nlabel saved\npick extra\nreset saved',
+    'obstruction': 'reset topic', 'late': 'exec echo peer >topic\nreset topic',
+    'alias': 'label onto\nreset topic\nlabel side\nreset onto\nreset side',
+    'alias-pick': 'label onto\nreset topic\nlabel side\nreset onto\nreset side\npick extra',
+    'alias-resume': 'label onto\nreset topic\nlabel side\nreset onto\nbreak\nreset side\npick extra',
+    'alias-double': 'reset topic\nlabel one\nreset one\nlabel two\nreset extra\nreset two\npick extra',
+    'alias-base': 'label onto\nreset topic\nlabel side\nbreak\nreset onto\npick extra',
+    'alias-shadow': 'label topic\nreset extra\nreset topic',
+}
+
+
+def reset_program(r, program):
+    divergence(r, False)
+    r.setup('tag', '-a', 'v1', '-m', 'v', 'topic')
+    r.setup('switch', '-qc', 'extra', 'topic^')
+    r.write('extra', b'added\n')
+    r.setup('add', 'extra')
+    r.setup('commit', '-qm', 'extra')
+    r.setup('switch', '-q', 'main')
+    r.env.update(GIT_SEQUENCE_EDITOR='printf "%s\\n" "$PROGRAM" >"$1"; :', PROGRAM=program,
+                 GIT_COMMITTER_DATE='1700001000 +0000')
+
+
+def final_reset(mode):
+    def run(r):
+        program = RESET_ROWS[mode]
+        reset_program(r, program)
+        args = ['rebase', '-ir', 'HEAD']
+        if mode in ('stash', 'stash-clean'):
+            r.write('file', b'dirty\n')
+            args.insert(1, '--autostash')
+        if mode == 'obstruction':
+            r.write('topic', b'peer\n')
+        before = r.setup('rev-parse', 'HEAD')
+        yield step(*args)
+        directory = r.root/'.git/rebase-merge'
+        if mode in ('obstruction', 'late'):
+            assert (r.root/'topic').read_bytes() == b'peer\n'
+            assert (directory/'git-rebase-todo').read_bytes().startswith(b'reset topic\n')
+            yield step('rebase', '--abort')
+            assert (r.root/'topic').read_bytes() == b'peer\n'
+        elif 'break' in program:
+            assert directory.is_dir()
+            yield step('rebase', '--abort' if mode == 'abort' else '--continue')
+        assert not directory.exists() and not r.setup('for-each-ref', 'refs/rewritten')
+        if mode in ('alias-pick', 'alias-resume', 'alias-double'):
+            assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
+            assert r.setup('ls-tree', '--name-only', 'HEAD').splitlines() == [b'extra', b'file', b'topic']
+        elif mode in ('alias-base', 'head', 'saved', 'stash-clean'):
+            assert r.setup('rev-parse', 'HEAD^') == before
+        elif mode in ('onto', 'abbrev', 'same', 'stop', 'resume', 'abort', 'obstruction', 'late', 'alias-shadow'):
+            assert r.setup('rev-parse', 'HEAD') == before
+        else:
+            target = {'parent': 'topic^', 'double': 'extra'}.get(mode, 'topic')
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', target)
+        if mode == 'stash-clean':
+            assert (r.root/'file').read_bytes() == b'dirty\n'
+    return run
+
+
+def resolution_reset(mode):
+    def run(r):
+        rows = {
+            'onto': 'reset onto', 'external': 'reset topic', 'original': 'reset main',
+            'alias': 'reset topic\nlabel side\nreset onto\nreset side',
+            'second': 'pick extra\nreset onto', 'linear': 'label resolved\nreset resolved',
+        }[mode]
+        reset_program(r, 'label onto\npick conflict\n'+rows+'\npick extra')
+        r.setup('switch', '-qc', 'conflict', 'topic^')
+        r.write('file', b'conflict\n')
+        r.setup('commit', '-qam', 'conflict')
+        r.setup('switch', '-q', 'main')
+        r.env['GIT_EDITOR'] = ':'
+        before = r.setup('rev-parse', 'main')
+        yield step('rebase', '-ir', 'HEAD')
+        assert r.setup('ls-files', '-u')
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        yield step('rebase', '--continue')
+        assert not (r.root/'.git/rebase-merge').exists()
+        assert not r.setup('for-each-ref', 'refs/rewritten')
+        if mode == 'linear':
+            assert r.setup('show', 'HEAD^:file') == b'resolved\n'
+        elif mode in ('external', 'alias'):
+            assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
+        else:
+            assert r.setup('rev-parse', 'HEAD^') == before
+        assert r.setup('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD') == b'extra\n'
+    return run
+
+
 def rebase_external_reset(r):
     divergence(r, False)
     r.env['GIT_SEQUENCE_EDITOR'] = 'echo reset refs/heads/topic >"$1"; echo pick $(git rev-parse main) >>"$1"; :'
@@ -7272,6 +7371,9 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-saved-forward': rebase_saved_forward,
          'sequence.replay-unborn': replay_unborn,
          'sequence.rebase-external-reset': rebase_external_reset,
+         **{'sequence.rebase-final-reset-'+k: final_reset(k) for k in RESET_ROWS},
+         **{'sequence.rebase-resolution-reset-'+k: resolution_reset(k)
+            for k in ('onto', 'external', 'original', 'alias', 'second', 'linear')},
          'sequence.rebase-merge-spine': rebase_merge_spine,
          **{'sequence.rebase-generated-'+k: generated_labels(k) for k in (
              'point', 'point-limit', 'path', 'dash', 'reserved', 'hash', 'punct', 'limit', 'long', 'invalid',

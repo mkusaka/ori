@@ -448,6 +448,7 @@ struct Original<'a, H: HashKind> {
     notes: crate::notes::rewrite::Rewrite,
 }
 struct Chain<H: HashKind> {
+    resets: std::collections::BTreeMap<Vec<u8>, Id<H>>,
     pending: fori_diff::merge::Plan<H>,
     picks: Vec<Pick<H>>,
     start: Ready<H>,
@@ -511,7 +512,12 @@ fn prepare<H: HashKind>(
         continue_pick::check_todo(ctx)?;
     }
     let mut slots = Vec::new();
-    let links = topology::links(ctx, journal, machine.refs, machine.objects, &start, &mut slots)?;
+    let topology::Graph { links, resets, end } =
+        topology::links(ctx, journal, machine.refs, machine.objects, &start, &mut slots)?;
+    let fork = |key: &[u8]| match resets.get(key) {
+        Some(&id) => Ok(id),
+        None => ranges::commit(ctx, machine.objects, key),
+    };
     let slot = |slots: &[Option<Ready<H>>], pos: usize| {
         slots
             .get(pos)
@@ -556,7 +562,7 @@ fn prepare<H: HashKind>(
                 slots.push(Some(Ready { tip, tree }));
             }
             if let Some(key) = link.external {
-                tip = ranges::commit(ctx, machine.objects, key)?;
+                tip = fork(key)?;
                 tree = revision::tree(machine.objects, tip, &mut scratch)?;
             } else {
                 (tip, tree) = slot(&slots, link.parent)?;
@@ -597,8 +603,8 @@ fn prepare<H: HashKind>(
                     let tree = |id| revision::tree(machine.objects, id, &mut Vec::new());
                     (tree(*base)?, parent, tree(parent)?)
                 }
-                topology::Join::Cousin { fork, other } => {
-                    let base = ranges::commit(ctx, machine.objects, fork)?;
+                topology::Join::Cousin { fork: key, other } => {
+                    let base = fork(key)?;
                     // Later joins can have a private first parent. The stored
                     // root of the replay is the ancestry witness for each fork.
                     let (root, _) = slot(&slots, 0)?;
@@ -710,7 +716,18 @@ fn prepare<H: HashKind>(
         picks.push(Pick { source, mode, plan: step, commit });
     }
     fold::combine(machine.objects, &mut picks, crate::config::editor::comment(ctx)?)?;
-    Ok(Chain { pending, picks, start, end: Ready { tip, tree } })
+    // A trailing reset has no following pick to select the final checkout.
+    if let Some(link) = end
+        && picks.len() == ids.len()
+    {
+        if let Some(key) = link.external {
+            tip = fork(key)?;
+            tree = revision::tree(machine.objects, tip, &mut scratch)?;
+        } else {
+            (tip, tree) = slot(&slots, link.parent)?;
+        }
+    }
+    Ok(Chain { resets, pending, picks, start, end: Ready { tip, tree } })
 }
 
 pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<bool> {
@@ -1902,7 +1919,7 @@ impl<H: HashKind> Chain<H> {
     /// A resolution editor can change the first parent after preflight.
     /// Descendant trees are unchanged; re-encode only their parent links.
     fn reparent(&mut self, tip: Id<H>) -> Result<()> {
-        if self.picks.iter().any(|p| p.mode == fold::Mode::Merge) {
+        if self.start.tip.is_null() || self.picks.iter().any(|p| p.mode == fold::Mode::Merge) {
             // The resolution replaced a placeholder in a private DAG. A reset
             // can return to an earlier parent, and a join must be rewritten
             // on both sides before the old private objects are discarded.
@@ -2203,6 +2220,7 @@ impl<H: HashKind> Chain<H> {
                 updates.save(ctx)?;
                 visible = replacement.chain.start.tree;
                 self.pending = replacement.chain.pending;
+                self.resets = replacement.chain.resets;
                 self.end = replacement.chain.end;
                 picks = replacement.chain.picks.into_iter();
             }
@@ -2230,6 +2248,27 @@ impl<H: HashKind> Chain<H> {
                 }
                 state::state(ctx, "rebase-merge/rewritten-pending", &pending)?;
             }
+            // Keep a displaced reset pending. Never check out a newer revision and
+            // then publish children that were prepared on the previous one.
+            let (verb, args) = edit::word(journal.line(pos)?);
+            let reset = if matches!(verb, b"reset" | b"t") {
+                let (key, _) = edit::word(args);
+                let target = match labels.reset(refs, key)? {
+                    Some(id) => id,
+                    None if matches!(key, b"HEAD" | b"@") => head,
+                    None => {
+                        let id = ranges::commit(ctx, objects, key)?;
+                        if self.resets.get(key) != Some(&id) {
+                            return Err(Error::invalid("rebase reset target changed; inspect the remaining todo"));
+                        }
+                        id
+                    }
+                };
+                check_checkout(refs, b"HEAD", head)?;
+                Some((key, target))
+            } else {
+                None
+            };
             let state::Publication::Running(line) = journal.advance(ctx, number)? else {
                 return Ok(ExitStatus::Failure);
             };
@@ -2246,14 +2285,7 @@ impl<H: HashKind> Chain<H> {
                     continue;
                 }
                 Some(b"reset" | b"t") => {
-                    let key = fields
-                        .next()
-                        .and_then(|s| s.split(u8::is_ascii_whitespace).next())
-                        .ok_or_else(|| Error::invalid("missing reset label"))?;
-                    let target = match labels.reset(key)? {
-                        Some(id) => id,
-                        None => ranges::commit(ctx, objects, key)?,
-                    };
+                    let (key, target) = reset.ok_or_else(|| Error::corrupt("missing planned reset"))?;
                     let tree = revision::tree(objects, target, &mut Vec::new())?;
                     if tree != visible {
                         if !switch::transition(
