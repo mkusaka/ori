@@ -113,7 +113,7 @@ impl<'a> Padding<'a> {
         let n = columns(out.get(start..).unwrap_or_default());
         let mut width = self.width;
         if let Some(margin) = self.column {
-            let line = out.get(..start).unwrap_or_default().rsplit(|&c| c == b'\n').next().unwrap_or_default();
+            let line = out.get(entry..start).unwrap_or_default().rsplit(|&c| c == b'\n').next().unwrap_or_default();
             width = width.saturating_sub(columns(line)).saturating_sub(margin);
         }
         let mut start = start;

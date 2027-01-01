@@ -50,6 +50,26 @@ fn blob<H: HashKind>(trees: &Trees<'_, '_, H>, id: Id<H>) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// The patch names the original blobs but shows what replaces them.
+fn remember_replaced<H: HashKind>(trees: &Trees<'_, '_, H>, queue: &mut Queue<H>) -> Result<()> {
+    if !trees.1.has_replacements() {
+        return Ok(());
+    }
+    let ids: Vec<_> = queue
+        .pairs
+        .iter()
+        .flat_map(|p| [p.old, p.new])
+        .filter(|item| matches!(item.mode & 0o170000, 0o100000 | 0o120000))
+        .map(|item| item.id)
+        .collect();
+    for id in ids {
+        if trees.1.resolve(id)? != id {
+            queue.remember(id, &blob(trees, id)?);
+        }
+    }
+    Ok(())
+}
+
 impl<'s, H: HashKind> Trace<'s, H> {
     pub(super) fn start(
         ctx: &Context<'_>,
@@ -310,7 +330,10 @@ impl<'s, H: HashKind> Trace<'s, H> {
             })?;
             let paths = &queue.paths;
             queue.pairs.sort_by(|a, b| paths.get(a.path.clone()).cmp(&paths.get(b.path.clone())));
+            remember_replaced(&trees, &mut queue)?;
             self.diff.detect(store, &mut queue)?;
+        } else {
+            remember_replaced(&trees, &mut queue)?;
         }
         let mut prior = Files::new();
         let mut lines = HashMap::new();
