@@ -3666,6 +3666,21 @@ class Measurement(unittest.TestCase):
                 new["limits"] = "changed"
                 count.report(new, old, limits)
 
+    def test_git_ceiling_needs_no_baseline(self):
+        limits = {
+            "max_growth_percent": 5,
+            "metrics": ["instructions"],
+            "git_instructions_percent": {"default": 105, "slow": 150},
+        }
+        row = lambda n: dict(instructions=n, allocations=1, bytes_read=1, syscalls={})
+        for name, ours, fails in (("x", 105, 0), ("x", 106, 1), ("slow", 150, 0), ("slow", 151, 1)):
+            new = dict(limits="new", platform="test", rows={name: dict(fori=row(ours), git=row(100))})
+            with self.subTest(name=name, ours=ours), contextlib.redirect_stdout(io.StringIO()):
+                if fails:
+                    self.assertRaisesRegex(SystemExit, f"{ours}% of Git", count.report, new, {}, limits)
+                else:
+                    count.report(new, {}, limits)
+
 
 def repeat(first, second):
     a, b = [json.loads(Path(path).read_text())["rows"] for path in (first, second)]

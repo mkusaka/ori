@@ -1,4 +1,29 @@
 {
   "max_growth_percent": 5,
-  "metrics": ["instructions", "allocations", "bytes_read", "syscalls"]
+  "metrics": [
+    "instructions",
+    "allocations",
+    "bytes_read",
+    "syscalls"
+  ],
+  "git_instructions_percent": {
+    "default": 105,
+    "middle/cherry-pick-packed": 170,
+    "middle/fetch-local-little": 137,
+    "middle/fetch-local-much": 113,
+    "middle/fetch-ssh-little": 138,
+    "middle/fetch-ssh-much": 114,
+    "middle/push-local-200": 120,
+    "middle/push-local-new": 134,
+    "middle/push-local-one": 134,
+    "middle/push-ssh-200": 120,
+    "middle/push-ssh-new": 136,
+    "middle/push-ssh-one": 136,
+    "middle/revert": 137,
+    "middle/staged": 112,
+    "small/cherry-pick-packed": 170,
+    "small/push-local-200": 109,
+    "small/push-ssh-200": 110,
+    "small/revert": 137
+  }
 }

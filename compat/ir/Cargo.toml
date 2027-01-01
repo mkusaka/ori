@@ -1,0 +1,17 @@
+# A workspace of its own: the generated test code needs inline assembly, which every
+# product crate forbids, and its dependencies stay out of the product's lock file.
+[workspace]
+
+[package]
+name = "fori-ir-check"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+fori-core = { path = "../../crates/fori/core" }
+
+[dev-dependencies]
+ir-assert = "=0.1.2"

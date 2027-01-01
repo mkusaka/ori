@@ -70,6 +70,10 @@ jobs:
       - if: ${{ !cancelled() }}
         working-directory: crates/fori
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check the optimized code of object names
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        working-directory: compat/ir
+        run: cargo test --locked
       # Match the mixed I/O feature graph without linking a second set of clients.
       - name: Check the CLI and plain HTTP helper together
         if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.source.outcome == 'success' }}

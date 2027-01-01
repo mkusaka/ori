@@ -371,6 +371,16 @@ def report(current, previous, limits):
                 )
                 + "|"
             )
+    # The same run counts Git too, so this bound needs no earlier artifact.
+    ceilings = limits["git_instructions_percent"]
+    for name, arms in current["rows"].items():
+        ours, git = (arms.get(s, {}).get("instructions") for s in ("fori", "git"))
+        if ours and git:
+            limit = ceilings.get(name, ceilings["default"])
+            if 100 * ours > limit * git:
+                failures.append(
+                    f"{name} instructions: {100 * ours / git:.0f}% of Git, limit {limit}%"
+                )
     if failures:
         raise SystemExit("Growth above limit:\n" + "\n".join(failures))
 
