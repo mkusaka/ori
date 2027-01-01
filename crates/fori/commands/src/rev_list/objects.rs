@@ -141,7 +141,20 @@ impl<'p, H: HashKind> Objects<'p, H> {
         // Aggressive hints include even positive tips hidden by another
         // argument. Git appends these in command-line order after real edges.
         let mut explicit = Vec::new();
+        let mut ignore_missing = false;
         for (index, &arg) in list.revs.iter().enumerate() {
+            if list.ignore_missing_input && arg == b"--ignore-missing" {
+                ignore_missing = true;
+                continue;
+            }
+            if ignore_missing && list.input_revs.contains(&index) && !arg.starts_with(b"-") {
+                // Skip only absent literal tips, never dangling links or corrupt objects.
+                let id = Id::<H>::from_hex(arg.strip_prefix(b"^").unwrap_or(arg))
+                    .ok_or_else(|| Error::refused("rev-list --ignore-missing with non-ID stdin revisions"))?;
+                if !store.stored(&id)? {
+                    continue;
+                }
+            }
             let inverted = range.inverted();
             if arg == b"--indexed-objects" {
                 let index = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index;

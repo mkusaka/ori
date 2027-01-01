@@ -810,7 +810,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 (run, repo)
             }
             Err(error)
-                if matches!(name, b"config" | b"shortlog")
+                if matches!(name, b"config" | b"shortlog" | b"ls-remote")
                     && worktree.is_none()
                     && matches!(error.reason(), fori_core::Reason::Invalid(message) if message == "invalid GIT_DIR") =>
             {

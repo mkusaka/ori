@@ -70,6 +70,7 @@
 -I --ignore-matching-lines=<regex>|skip matching changes
 -a --text --binary --no-binary --full-index|control binary patches and object IDs
 --textconv --no-textconv|control text conversion
+--no-ext-diff|disable external diff drivers
 --ita-invisible-in-index --ita-visible-in-index|accepted, without effect between commits
 --word-diff[=<mode>] --word-diff-regex=<regex> --color-words|highlight word changes
 --color[=<when>] --no-color --ws-error-highlight=<kind>|configure output colors

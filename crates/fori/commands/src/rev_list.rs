@@ -33,6 +33,7 @@ pub(crate) struct Listing<'a> {
     pub(crate) no_walk: Option<bool>,
     pub(crate) revs: Vec<&'a [u8]>,
     input_revs: std::ops::Range<usize>,
+    ignore_missing_input: bool,
     explicit_paths: bool,
     pub(crate) path_args: &'a [OsString],
     pub(crate) count: bool,
@@ -842,7 +843,7 @@ pub(super) fn run_with_boundary(
                     if stdin {
                         return Err(Error::invalid("duplicate --stdin"));
                     }
-                    if flags.ignore_missing {
+                    if flags.ignore_missing && (!flags.objects || checking || exclude_promisor) {
                         return Err(Error::refused("rev-list --ignore-missing with stdin traversal"));
                     }
                     stdin = true;
@@ -1001,7 +1002,8 @@ pub(super) fn run_with_boundary(
     if empty_objects {
         list.revs.clear();
     } else if list.revs.contains(&b"--ignore-missing".as_slice()) {
-        if list.objects && !exclude_promisor || incremental || checking || stdin {
+        list.ignore_missing_input = list.objects && stdin && !exclude_promisor;
+        if incremental || checking || !list.ignore_missing_input && (list.objects && !exclude_promisor || stdin) {
             return Err(Error::refused("rev-list --ignore-missing with object, connectivity or stdin traversal"));
         }
         if list.revs.iter().all(|&arg| arg == b"--ignore-missing") {
@@ -1095,7 +1097,8 @@ fn show<H: HashKind>(
     single: Option<&[u8]>,
     shallow: Option<&Path>,
 ) -> Result<ExitStatus> {
-    let mut store = if checking { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
+    let mut store =
+        if checking || list.ignore_missing_input { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
     // Explicit --missing=error fetches tree contents later, after parsing.
     // Physical connectivity walks must never install a pack.
     if let Some(id) = single.and_then(fori_core::Id::<H>::from_hex)

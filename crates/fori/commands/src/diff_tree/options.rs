@@ -804,6 +804,11 @@ impl Options {
                 _ if let Some(value) = arg.strip_prefix(b"--dst-prefix=") => options.destination = Some(value.to_vec()),
                 // A single raw tree comparison has no history lanes to draw.
                 b"--graph" | b"--no-graph" if command == Command::Tree => (),
+                // Plumbing diffs accept revision display encoding, but never print commit messages.
+                b"--encoding" if matches!(command, Command::Index | Command::Files) => {
+                    iter.next().ok_or_else(|| Error::invalid("Option '--encoding' requires a value"))?;
+                }
+                _ if matches!(command, Command::Index | Command::Files) && arg.starts_with(b"--encoding=") => (),
                 b"-m" if command == Command::Index => options.match_missing = true,
                 b"-m" if command == Command::Tree => {
                     options.separate = true;

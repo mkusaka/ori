@@ -4061,7 +4061,41 @@ def script_diagnostics(r):
     yield step('diff', '--name-only', '--', 'a')
 
 
+def external_object_listing(r):
+    seed(r)
+    r.write('a', b'oid sha256:sample\n')
+    r.setup('commit', '-qam', 'Object pointer')
+    tip = r.setup('rev-parse', 'HEAD')
+    yield step('rev-list', '--objects', '--ignore-missing', '--not', '--remotes=origin', '--stdin', '--',
+               data=b'1' * (len(tip)-1) + b'\n' + tip)
+    yield step('log', '--branches', '--tags', '--not', '--remotes=origin', '--no-ext-diff', '--no-textconv',
+               '--color=never', '-G', 'oid sha256:', '-p', '-U12', '--format=object: %H %P')
+
+
+def encoded_index_diff(r):
+    seed(r)
+    r.write('a', b'staged\n')
+    r.setup('add', 'a')
+    yield step('diff-index', '--encoding=UTF-8', '--textconv', '--patch-with-stat', '--stat=100', '-C',
+               '--cached', '--diff-filter=ACDMRTXB', '--word-diff=none', 'HEAD', '--')
+
+
+def external_clone_options(r):
+    r.write('dir/a', b'first\n')
+    r.setup('add', 'dir/a')
+    r.setup('commit', '-qm', 'first')
+    (r.base/'existing').mkdir()
+    (r.base/'not-initialized').mkdir()
+    (r.base/'empty-template').mkdir()
+    yield step('--git-dir=../not-initialized', 'ls-remote', '-q', '--end-of-options', r.root.as_uri(), 'HEAD')
+    yield step('clone', '-q', '--template=../empty-template', r.root.as_uri(), '../existing', '--recurse-submodules')
+    yield step('-C', '../existing', 'ls-files', '--stage')
+
+
 cases = {'options.end-of-options': end_of_options,
+         'options.external-clone-options': external_clone_options,
+         'options.external-object-listing': external_object_listing,
+         'options.encoded-index-diff': encoded_index_diff,
          'options.script-diagnostics': script_diagnostics,
          'options.detached-pack-filter': detached_pack_filter,
          'options.receive-verbose': receive_verbose,

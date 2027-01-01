@@ -8,6 +8,7 @@ commands/src/bugreport.rs File::create_new file.write_all fs::create_dir_all
 commands/src/bundle/create.rs Lock::take lock.commit lock.write_all
 commands/src/cat_file/compat/tests.rs fs::create_dir fs::remove_dir_all fs::write
 commands/src/clean/dirs.rs fs::create_dir*2 fs::rename fs::unlinkat
+commands/src/clone/recursive.rs fs::create_dir*2 fs::remove_file fs::write*2
 commands/src/config/edit.rs fs::remove_file fs::set_permissions fs::write*5 import:symlink symlink
 commands/src/credential/cache.rs DirBuilder::new
 commands/src/credential/cache/daemon.rs .write fs::remove_file

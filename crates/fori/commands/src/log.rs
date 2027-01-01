@@ -622,6 +622,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             {
                 diff.push(a.clone())
             }
+            b"--no-ext-diff" => diff.push(a.clone()),
             b"--textconv" | b"--no-textconv" => {
                 blob_textconv = arg == b"--textconv";
                 diff.push(a.clone());

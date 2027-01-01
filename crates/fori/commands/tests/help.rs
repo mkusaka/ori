@@ -19,7 +19,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
         (
             "diff",
             "diff_tree/options diff_tree/words diff_tree/dirstat diff_tree/no_index diff_tree/colour/moved",
-            "--graph --no-graph --no-rename --combined-all-paths --remerge-diff --regexp-ignore-case --no-pickaxe-regex -m -t -i",
+            "--graph --no-graph --no-rename --combined-all-paths --remerge-diff --regexp-ignore-case --no-pickaxe-regex --encoding -m -t -i",
         ),
         ("push", "push", "--no-ipv4 --no-ipv6"),
         ("send-pack", "push/plumbing", ""),
@@ -30,7 +30,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
         (
             "stash",
             "stash stash/show stash/store stash/apply stash/exchange add/path_file add/patch diff_tree/options diff_tree/words diff_tree/dirstat diff_tree/colour/moved",
-            "--no-auto-advance --no-rename --graph --no-graph --combined-all-paths --remerge-diff --no-pickaxe-regex --find-object --merge-base --cached --staged -t",
+            "--no-auto-advance --no-rename --graph --no-graph --combined-all-paths --remerge-diff --no-pickaxe-regex --find-object --merge-base --cached --staged --encoding -t",
         ),
         ("branch", "branch branch/change", "--html --man --info --no-all --no-remotes --set-upstream"),
         ("tag", "tag tag/options", ""),
