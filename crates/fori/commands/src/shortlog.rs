@@ -105,10 +105,10 @@ impl Report {
     }
     fn collect<H: HashKind>(&mut self, ctx: &Context<'_>, mut list: Listing<'_>) -> Result<()> {
         let store = ctx.objects::<H>()?;
+        let attribute_index = list.attribute_index(ctx)?;
         let mut history = ranges::history(ctx, &store)?;
         let mut range = ranges::Range::default();
-        // Glob and magic pathspecs are applied by a tree filter, not by `walk`.
-        list.filter(&mut history, &store);
+        list.filter_log(&mut history, &store, &ctx.repo, attribute_index.as_ref())?;
         let mut cherry = false;
         let mut mark = false;
         let mut side = None;
@@ -399,11 +399,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         parsing &= arg != "--";
         if parsing && arg == "--cherry" {
             options.extend(["--right-only".into(), "--cherry-mark".into(), "--no-merges".into()]);
+        } else if parsing && arg == "--bisect" {
+            match ctx.repo.layout.format {
+                Format::Sha1 => crate::log::bisect_refs::<Sha1>(ctx, &mut options)?,
+                Format::Sha256 => crate::log::bisect_refs::<Sha256>(ctx, &mut options)?,
+            }
         } else if !parsing || !query.option(arg.as_bytes()) {
             options.push(arg.clone());
         }
     }
-    let mut list = Listing::parse(ctx, &options)?;
+    let mut list = Listing::parse_log(ctx, &options, true)?;
     list.search = query.compile(ctx, false)?;
     // Listing consumes walk options and leaves ref selectors for Range.
     for &arg in &list.revs {

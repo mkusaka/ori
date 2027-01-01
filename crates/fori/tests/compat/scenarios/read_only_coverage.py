@@ -27,6 +27,8 @@ def history_tree_entries(r):
     r.setup('commit', '-qm', 'shallow markdown')
     yield step('log', '-n2', '--graph', '--oneline', '--', ':(top,glob)*/*.md')
     yield step('log', '-n2', '--graph', '--oneline', '--', ':(top,glob)**/*.md')
+    yield step('rev-list', '--objects', 'HEAD', '--', 'dir/sub', 'dir/shallow.md')
+    yield step('rev-list', '--objects', '--filter=blob:none', 'HEAD', '--', 'dir')
 
 
 def history_sides(r):
@@ -52,6 +54,8 @@ def revision_dates(r):
     yield step('rev-list', '--bisect', '-n1', '--timestamp', 'HEAD')
     yield step('rev-list', '--bisect', '-n3', '--count', 'HEAD')
     yield step('rev-list', '--bisect', '-n0', '--count', 'HEAD')
+    yield step('rev-list', '-2', '--pretty=email', 'HEAD')
+    yield step('rev-list', '-2', '--pretty=mboxrd', 'HEAD')
     yield step('rev-list', '--max-count=1', '--use-bitmap-index', '--grep=first', 'HEAD')
     yield step('rev-list', '-F', '--all-match', '--invert-grep', 'HEAD')
 
@@ -130,6 +134,7 @@ def modified_boundaries(r):
     yield step('last-modified', '--max-depth=1', '.')
     yield step('last-modified', '-t', 'dir/sub/')
     yield step('last-modified', '-rt', '--', '*.test')
+    yield step('last-modified', '-r', '--', ':(exclude)a')
     yield step('last-modified', '--max-depth=0', '--', ':(icase)DIR/SUB/FILE.TEST')
 
 
@@ -193,6 +198,7 @@ def log_sizes(r):
     yield step('log', '-1', '--color-words', '--format=%<(12,trunc) %h %<(20) %C(auto) %GG')
     yield step('log', '-1', '--pretty=format:%ai %<(12,trunc) %w(40,2,4)')
     yield step('log', '-1', '--pretty=format:%>(15,ltrunc) %w(40,2,4) %S')
+    yield step('log', '--walk-reflogs', '-1', '--diff-algorithm=histogram', '--compact-summary', 'HEAD')
 
 
 def log_diff_status(r):
@@ -247,6 +253,10 @@ def shortlog_query(r):
     yield step('shortlog', '--cherry-pick', '--max-count=1', 'HEAD')
     for flag in ('--cherry', '--cherry-mark', '--left-only', '--right-only', '--left-right', '--simplify-by-decoration'):
         yield step('shortlog', flag, 'HEAD')
+    r.write('.gitattributes', b'a visible\n')
+    yield step('shortlog', '--summary', 'HEAD', '--', ':(attr:visible)')
+    yield step('shortlog', '--bisect', '--summary', 'HEAD', '--', ':(attr:visible)')
+    yield step('log', '-p', 'HEAD', '--', ':(attr:visible)')
 
 
 def files_deduplicate(r):

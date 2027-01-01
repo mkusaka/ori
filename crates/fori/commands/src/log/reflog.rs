@@ -141,7 +141,8 @@ fn display<H: HashKind>(
         .unwrap_or(b"UTF-8");
     let mut verify = !rev_list && ctx.repo.config.boolean("log.showsignature", false)?;
     let mut diff_args = Vec::new();
-    let mut renames = Vec::new();
+    let mut diff_tuning = Vec::new();
+    let mut full_diff = false;
     let mut merge_diff = None;
     let mut implicit_patch = false;
     let mut first_parent = stash_list;
@@ -236,13 +237,21 @@ fn display<H: HashKind>(
                 merge_diff = Some(MergeDiff::Off);
             }
             b"--full-index" if !rev_list => full_index = true,
+            b"--full-diff" if !rev_list => full_diff = true,
+            b"--expand-tabs" if !rev_list => style.tabs = Some(8),
+            b"--no-expand-tabs" if !rev_list => style.tabs = Some(0),
+            _ if !rev_list && let Some(width) = value.strip_prefix(b"--expand-tabs=") => {
+                style.tabs = Some(revision::number(width)?);
+            }
+            b"--no-decorate" if !rev_list => (),
+            b"--topo-order" | b"--date-order" | b"--author-date-order" if !stash_list => (),
             b"-u" | b"--patch-with-stat" | b"--patch-with-raw" | b"--compact-summary" | b"--stat" | b"--shortstat"
-            | b"--numstat" | b"--summary" | b"--name-only" | b"--name-status" | b"--raw"
+            | b"--numstat" | b"--summary" | b"--name-only" | b"--name-status" | b"--raw" | b"--dirstat"
                 if !rev_list =>
             {
                 diff_args.push(std::ffi::OsStr::from_bytes(value).to_owned());
             }
-            _ if !rev_list && value.starts_with(b"--stat=") => {
+            _ if !rev_list && (value.starts_with(b"--stat=") || value.starts_with(b"--dirstat=")) => {
                 diff_args.push(std::ffi::OsStr::from_bytes(value).to_owned());
             }
             _ if !rev_list
@@ -315,9 +324,28 @@ fn display<H: HashKind>(
             }
             _ if value.starts_with(b"--date=") => date = value.strip_prefix(b"--date=").unwrap_or_default(),
             _ if let Some(option) = super::rename_option(value, || args.next()) => match option {
-                Ok(flag) => renames.push(flag),
+                Ok(flag) => diff_tuning.push(flag),
                 Err(err) => return crate::diff_tree::option_error(err),
             },
+            _ if !rev_list
+                && (matches!(
+                    value,
+                    b"-R" | b"-w" | b"-b" | b"--ignore-space-at-eol" | b"--patience" | b"--histogram"
+                ) || matches!(
+                    value.strip_prefix(b"--diff-algorithm="),
+                    Some(b"default" | b"myers" | b"minimal" | b"patience" | b"histogram")
+                ) || value == b"--ws-error-highlight=all"
+                    || value.starts_with(b"--anchored=")
+                    || matches!(
+                        value.split_last(),
+                        Some((
+                            _,
+                            b"--output-indicator-old=" | b"--output-indicator-new=" | b"--output-indicator-context="
+                        ))
+                    )) =>
+            {
+                diff_tuning.push(std::ffi::OsStr::from_bytes(value).to_owned());
+            }
             _ if value.starts_with(b"-") => return Err(Error::unsupported("reflog show option")),
             _ if let Some(name) = value.strip_prefix(b"^") => targets.push((Target::Named(name), !inverted)),
             _ => targets.push((Target::Named(value), inverted)),
@@ -376,9 +404,11 @@ fn display<H: HashKind>(
             diff_args.push("--full-index".into());
         }
         // Tuning rename detection alone does not request a diff or undo -s.
-        diff_args.extend(renames);
+        diff_args.extend(diff_tuning);
         diff_args.extend(diff_abbrev);
-        diff_args.extend_from_slice(path_args);
+        if !full_diff {
+            diff_args.extend_from_slice(path_args);
+        }
         let diff = super::LogDiff::parse(ctx, &diff_args)?
             .with_blob_replacements(ctx)?
             .non_dense(matches!(merge_diff, MergeDiff::Combined { dense: false, .. }))

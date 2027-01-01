@@ -794,7 +794,15 @@ pub(super) fn run_with_boundary(
                         format.notes_disabled = true;
                     } else if !matches!(
                         format.style.as_slice(),
-                        b"oneline" | b"short" | b"raw" | b"medium" | b"full" | b"fuller" | b"reference"
+                        b"oneline"
+                            | b"short"
+                            | b"raw"
+                            | b"medium"
+                            | b"full"
+                            | b"fuller"
+                            | b"reference"
+                            | b"email"
+                            | b"mboxrd"
                     ) {
                         return Err(Error::unsupported("rev-list pretty style"));
                     }

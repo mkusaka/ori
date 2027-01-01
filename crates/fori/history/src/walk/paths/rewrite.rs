@@ -58,7 +58,7 @@ fn postorder<H: HashKind>(
     history: &mut History<'_, H>,
     tips: &[Id<H>],
     excluded: &HashSet<Position>,
-    first: bool,
+    mut push_parents: impl FnMut(&mut History<'_, H>, Position, &mut Vec<(Position, bool)>) -> Result<()>,
 ) -> Result<Vec<Position>> {
     let mut stack = Vec::new();
     // Mark both sets on entry: exit order can start at the far end of a
@@ -82,9 +82,7 @@ fn postorder<H: HashKind>(
         } else {
             active.insert(pos);
             stack.push((pos, true));
-            let row = history.get(pos)?;
-            let limit = if first { 1 } else { row.parents.len() };
-            stack.extend(row.parents.iter().take(limit).map(|&p| (p, false)));
+            push_parents(history, pos, &mut stack)?;
         }
     }
     Ok(order)
@@ -199,7 +197,29 @@ impl<H: HashKind> Paths<H> {
         if options.ancestry_path && negative.is_empty() && options.ancestry_anchors.is_empty() {
             return Err(Error::invalid("ancestry path requires a bottom commit"));
         }
-        let order = postorder(history, tips, excluded, options.first_parent)?;
+        // Dense positive path history follows only the first TREESAME
+        // parent of a merge. Project that subgraph before rewriting it.
+        let projected = history.display_only
+            && excluded.is_empty()
+            && negative.is_empty()
+            && options.order != crate::Order::Default
+            && !options.first_parent
+            && !options.full_history
+            && !options.sparse;
+        let order = postorder(history, tips, excluded, |history, pos, stack| {
+            if projected {
+                let row = history.walk_row(pos)?;
+                let choice = self.choose(history, options, row)?;
+                let parents =
+                    row.parents(history)?.get(choice.follow).ok_or_else(|| Error::corrupt("invalid parent range"))?;
+                stack.extend(parents.iter().map(|&p| (p, false)));
+            } else {
+                let row = history.get(pos)?;
+                let limit = if options.first_parent { 1 } else { row.parents.len() };
+                stack.extend(row.parents.iter().take(limit).map(|&p| (p, false)));
+            }
+            Ok(())
+        })?;
         if options.ancestry_path {
             let mut connected: HashSet<_> = options.ancestry_anchors.iter().copied().collect();
             let mut ancestors = connected.clone();

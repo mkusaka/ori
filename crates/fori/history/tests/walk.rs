@@ -537,6 +537,32 @@ fn literal_route_cache_distinguishes_the_same_tree_at_different_depths() -> Test
 }
 
 #[test]
+fn dense_topo_rewrite_does_not_compare_the_pruned_side_of_a_merge() -> Test {
+    let repo = Repo::init::<Sha1>()?;
+    repo.git(
+        &["fast-import", "--quiet"],
+        "commit refs/heads/main\nmark :1\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\nM 100644 inline file\ndata 1\na\n\
+         commit refs/heads/side\nmark :2\ncommitter A <a@b> 1700000001 +0000\ndata 1\nx\nfrom :1\nM 100644 inline file\ndata 1\nb\n\
+         commit refs/heads/main\ncommitter A <a@b> 1700000002 +0000\ndata 1\nx\nfrom :1\nmerge :2\n",
+    )?;
+    let ids = repo.list::<Sha1>(&["rev-parse", "HEAD", "HEAD^", "HEAD^2^{tree}"])?;
+    let store = repo.store()?;
+    let mut compared = Vec::new();
+    {
+        let mut history = History::new(&store, Overrides::default()).for_display();
+        history.filter_trees(|_, tree| {
+            compared.push(tree);
+            Ok(true)
+        });
+        let opts = Options { order: Order::Topo, rewrite_parents: true, ..Options::default() };
+        let rows = history.walk(&ids[..1], opts)?.collect::<fori_core::Result<Vec<_>>>()?;
+        assert_eq!(rows, ids[1..2]);
+    }
+    assert!(!compared.contains(&ids[2]));
+    Ok(())
+}
+
+#[test]
 fn literal_match_never_hides_a_malformed_tree_tail() -> Test {
     use fori_core::ObjectKind;
     fn check<H: HashKind>() -> Test {

@@ -616,10 +616,12 @@ impl<H: HashKind> Entry<'_, H> {
             let (title, body) = message(msg);
             let charset = fmt.mail_charset.as_deref().unwrap_or(b"UTF-8");
             let encode = !fmt.raw_mail_headers;
-            let start = out.len();
-            out.extend_from_slice(b"From ");
-            self.oid(self.id, false, out)?;
-            out.extend_from_slice(b" Mon Sep 17 00:00:00 2001\n");
+            let start = if fmt.body_only && out.last() == Some(&b'\n') { out.len() - 1 } else { out.len() };
+            if !fmt.body_only {
+                out.extend_from_slice(b"From ");
+                self.oid(self.id, false, out)?;
+                out.extend_from_slice(b" Mon Sep 17 00:00:00 2001\n");
+            }
             let body_start = out.len();
             out.extend_from_slice(b"From: ");
             mail::field(out, author.name, true, encode, charset)?;
@@ -628,7 +630,7 @@ impl<H: HashKind> Entry<'_, H> {
             out.extend_from_slice(b">\nDate: ");
             mail::fold_from(out, start, encode)?;
             date_value(author.date, b"rfc", out)?;
-            out.extend_from_slice(b"\nSubject: [PATCH] ");
+            out.extend_from_slice(if fmt.body_only { b"\nSubject: " } else { b"\nSubject: [PATCH] " });
             let mut text = Vec::new();
             subject(title, &mut text);
             mail::subject(out, &text, encode, charset)?;

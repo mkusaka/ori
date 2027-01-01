@@ -106,14 +106,7 @@ impl<H: HashKind> Trie<H> {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
                     let name = literal.get(start..end).ok_or_else(|| Error::invalid("missing path route"))?;
-                    let mut found = None;
-                    for item in history.tree_entries(tree)? {
-                        let item = item?;
-                        if item.name == name {
-                            found = Some(item.item);
-                        }
-                    }
-                    *entry.insert(found)
+                    *entry.insert(history.tree_entries(tree)?.member(name)?)
                 }
             };
             if end == literal.len() {

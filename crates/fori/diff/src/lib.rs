@@ -174,7 +174,19 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
     pub fn remaining(&self) -> usize {
         self.data.len()
     }
-    fn parse(&mut self) -> Result<TreeEntry<'a, H>> {
+    /// Look up a member while still validating the entire tree. Unrelated
+    /// rows need their order and bounds checked, but not an owned object ID.
+    pub fn member(mut self, wanted: &[u8]) -> Result<Option<Item<H>>> {
+        let mut found = None;
+        while !self.data.is_empty() {
+            let (name, mode, oid) = self.parse_parts()?;
+            if name == wanted {
+                found = Some(Item { mode, id: Id::from_bytes(oid).ok_or_else(bad)? });
+            }
+        }
+        Ok(found)
+    }
+    fn parse_parts(&mut self) -> Result<(&'a [u8], u32, &'a [u8])> {
         // Even the shortest mode, space and NUL must precede the raw ID.
         if self.data.len().saturating_sub(H::LEN) < 3 {
             return Err(Error::corrupt("too-short tree object"));
@@ -195,10 +207,9 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
             return Err(bad());
         }
         let (oid, next) = tail.split_at_checked(H::LEN).ok_or_else(bad)?;
-        let id = Id::from_bytes(oid).ok_or_else(bad)?;
         self.data = next;
         self.previous = Some((name, mode));
-        Ok(TreeEntry { name, item: Item { mode, id } })
+        Ok((name, mode, oid))
     }
 }
 impl<'a, H: HashKind> Iterator for TreeIter<'a, H> {
@@ -207,7 +218,10 @@ impl<'a, H: HashKind> Iterator for TreeIter<'a, H> {
         if self.data.is_empty() {
             return None;
         }
-        let e = self.parse();
+        let e = self.parse_parts().and_then(|(name, mode, oid)| {
+            let id = Id::from_bytes(oid).ok_or_else(bad)?;
+            Ok(TreeEntry { name, item: Item { mode, id } })
+        });
         if e.is_err() {
             self.data = &[];
         }

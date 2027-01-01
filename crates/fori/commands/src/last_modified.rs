@@ -119,8 +119,8 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     }
     if !path_args.is_empty() {
         let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &path_args)?;
-        if spec.needs_attributes() || spec.exclusions().contains(&true) {
-            return Err(Error::unsupported("last-modified attribute or exclude pathspec"));
+        if spec.needs_attributes() || opts.depth != usize::MAX && spec.has_exclusions() {
+            return Err(Error::unsupported("last-modified attribute or finite-depth exclude pathspec"));
         }
         if opts.depth != usize::MAX && spec.has_wildcards() {
             return Err(Error::invalid("max-depth cannot be used with wildcard pathspecs"));

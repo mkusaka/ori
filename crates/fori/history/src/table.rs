@@ -358,7 +358,7 @@ pub struct History<'a, H: HashKind> {
     pub(crate) decorated: Option<std::collections::HashSet<Id<H>>>,
     pub(crate) stops: Option<Box<Stop<'a, H>>>,
     reader: fori_odb::Reader<'a, H>,
-    display_only: bool,
+    pub(crate) display_only: bool,
     pub(crate) collect_author: bool,
     pub(crate) overrides: Overrides<H>,
     graph: Option<Graph<H>>,

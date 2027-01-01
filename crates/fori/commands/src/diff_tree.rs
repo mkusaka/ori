@@ -1828,6 +1828,9 @@ impl LogDiff {
         let (opts, _, paths) = Options::parse(ctx, args, Command::Log)?;
         Ok(Self { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)?, status: Default::default() })
     }
+    pub(crate) fn set_paths(&mut self, paths: Pathspec) {
+        self.paths = paths;
+    }
     pub(crate) fn with_blob_replacements(mut self, ctx: &Context<'_>) -> Result<Self> {
         self.opts.replace_blobs(ctx)?;
         Ok(self)
@@ -2281,22 +2284,28 @@ impl LogDiff {
         output.batches.display_only = trees.display_only;
         let promisor = ctx.filter(|ctx| trees.display_only && crate::submodule::children::partial(&ctx.repo));
         output.batches.defer = promisor.is_some();
+        let snapshot;
+        let mut attributes = if self.paths.needs_attributes() {
+            let ctx = ctx.ok_or_else(|| Error::unsupported("history diff attributes without a worktree"))?;
+            snapshot = crate::ls_files::snapshot::<H>(&ctx.repo)?;
+            Some(crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &snapshot.index, |id, buf| {
+                store.read(id, buf).map(drop)
+            })?)
+        } else {
+            None
+        };
         if let Some(path) = follow {
             if !self.follow_pair(trees, store, (before, tree), path, &mut output.queue)? {
                 return Ok(Receipt::default());
             }
         } else {
-            self.opts.walk(trees, before, Some(tree), |c| output.push(c))?;
+            self.opts
+                .walk(trees, before, Some(tree), |c| output.tree_entry(c, AttrWalk::TwoTrees, attributes.as_mut()))?;
         }
         if trees.single && !output.changed && self.opts.bodies() && !output.queue.pairs.is_empty() {
             output.batches.reader = trees.take_reader()?;
         }
-        output.queue.unchanged(
-            &stage::Store(output.store),
-            if self.opts.reverse { Some(tree) } else { before },
-            |path| self.paths.matches(path, None),
-            &self.opts,
-        )?;
+        output.unchanged(before, Some(tree), AttrWalk::TwoTrees, attributes.as_mut())?;
         output.finish(promisor)
     }
 

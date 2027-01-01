@@ -744,7 +744,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         diff.insert(0, "-p".into());
         output = true;
     }
-    let mut list = Listing::parse_log(ctx, &walk, !show && (!output || full_diff))?;
+    let mut list = Listing::parse_log(ctx, &walk, !show)?;
     if graph.enabled && (graph.linear.is_some() || list.walk.reverse) {
         return Err(Error::invalid("incompatible log options cannot be used together"));
     }
@@ -961,7 +961,16 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             diff.insert(0, "-t".into());
         }
         diff.splice(..0, renames);
-        if !full_diff && !list.path_args.is_empty() {
+        let attribute_diff = !full_diff && list.patterns.as_ref().is_some_and(|spec| spec.needs_attributes());
+        if attribute_diff
+            && (show_trees
+                || object_search
+                || matches!(merge_diff, Some(MergeDiff::Combined { .. } | MergeDiff::Remerge))
+                || list.patterns.as_ref().is_some_and(|spec| spec.has_object_mode()))
+        {
+            return Err(Error::unsupported("attribute pathspec with this history comparison"));
+        }
+        if !full_diff && !attribute_diff && !list.path_args.is_empty() {
             diff.push("--".into());
             diff.extend_from_slice(list.path_args);
         }
@@ -969,12 +978,15 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             Ok(args) => args,
             Err(err) => return crate::diff_tree::option_error(err),
         };
-        let parsed = match LogDiff::parse(ctx, &bound) {
+        let mut parsed = match LogDiff::parse(ctx, &bound) {
             Ok(diff) => diff
                 .non_dense(matches!(merge_diff, Some(MergeDiff::Combined { dense: false, .. })))
                 .collect_rename_limit(),
             Err(err) => return crate::diff_tree::option_error(err),
         };
+        if attribute_diff {
+            parsed.set_paths(ctx.repo.config.pathspec(&ctx.repo.layout.prefix, list.path_args)?);
+        }
         parsed
             .validate_log_status(matches!(merge_diff, Some(MergeDiff::Remerge)) || !line_specs.is_empty(), exit_code)?;
         if !line_specs.is_empty() && (full_diff || parsed.has_stats() && !no_patch) {

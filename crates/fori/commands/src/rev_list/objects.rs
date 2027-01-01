@@ -606,12 +606,34 @@ impl<'p, H: HashKind> Objects<'p, H> {
         // reusable object buffer even when core.maxTreeDepth is very high.
         let first = self.pending.len();
         let base = self.path.len();
+        let selected = |name: &[u8], kind| {
+            self.paths.is_empty()
+                || self.paths.iter().any(|path| {
+                    let path = path.as_slice();
+                    let dir = self.path.as_slice();
+                    if path.is_empty() || dir == path || dir.strip_prefix(path).is_some_and(|s| s.starts_with(b"/")) {
+                        return true;
+                    }
+                    let remaining = if dir.is_empty() {
+                        Some(path)
+                    } else {
+                        path.strip_prefix(dir).and_then(|s| s.strip_prefix(b"/"))
+                    };
+                    remaining.is_some_and(|path| {
+                        path == name
+                            || kind == ObjectKind::Tree && path.strip_prefix(name).is_some_and(|s| s.starts_with(b"/"))
+                    })
+                })
+        };
         for row in TreeIter::<H>::new(buf) {
             let e = row?;
             // Most entries repeat an earlier tree. Without filters a repeat does
             // nothing, so do not queue it or copy its name.
             let kind = if e.item.mode == 0o040000 { ObjectKind::Tree } else { ObjectKind::Blob };
-            if e.item.mode == 0o160000 || self.selection.is_none() && self.seen.get(&e.item.id) == Some(&kind) {
+            if e.item.mode == 0o160000
+                || self.selection.is_none() && self.seen.get(&e.item.id) == Some(&kind)
+                || !selected(e.name, kind)
+            {
                 continue;
             }
             let start = self.names_buf.len();
@@ -654,18 +676,6 @@ impl<'p, H: HashKind> Objects<'p, H> {
             }
             if let Some(patterns) = &self.patterns
                 && !patterns.matches(&self.path, None)?
-            {
-                self.path.truncate(base);
-                continue;
-            }
-            if !self.paths.is_empty()
-                && !self.paths.iter().any(|p| {
-                    p.is_empty()
-                        || p == &self.path
-                        || self.path.strip_prefix(p.as_slice()).is_some_and(|tail| tail.starts_with(b"/"))
-                        || e.item.mode == 0o040000
-                            && p.strip_prefix(self.path.as_slice()).is_some_and(|tail| tail.starts_with(b"/"))
-                })
             {
                 self.path.truncate(base);
                 continue;
