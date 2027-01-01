@@ -24,7 +24,8 @@ pub(super) enum Pass {
 pub(super) struct Render {
     pub conflicts: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     pub(super) remerge_order: bool,
-    pub clipped: Option<Vec<u8>>,
+    /// Line history's ranges, by the start of each pair's path.
+    pub lines: std::collections::HashMap<usize, Vec<std::ops::Range<usize>>>,
     pub external_failed: bool,
     pub check_failed: bool,
     pub(super) pass: Pass,
@@ -473,19 +474,9 @@ impl Render {
         let size_only = large && (opts.binary_level.is_none() || opts.stat || opts.shortstat || opts.numstat);
         let binary = !unified.force_text && driver_binary.unwrap_or(size_only);
         let ignore = |line: &[u8]| opts.ignored.iter().any(|re| re.is_match(line.strip_suffix(b"\n").unwrap_or(line)));
-        let stat = if let Some(body) = self.clipped.take() {
-            self.hunks = body;
-            let mut added = 0;
-            let mut deleted = 0;
-            for line in self.hunks.split(|&c| c == b'\n') {
-                match line.first() {
-                    Some(b'+') => added += 1,
-                    Some(b'-') => deleted += 1,
-                    _ => (),
-                }
-            }
-            Stat::Text { added, deleted }
-        } else if binary
+        let lines = self.lines.get(&p.path.start).cloned().unwrap_or_default();
+        let unified = fori_diff::text::Unified { lines: &lines, ..unified };
+        let stat = if binary
             || unchanged_blob && driver_binary.is_none() && fori_diff::text::is_binary(file.old)
             || rewrite
                 && !unified.force_text

@@ -32,7 +32,7 @@ use fori_history::{Commit, Peel, peel};
 use fori_odb::ObjectStore;
 use fori_repo::Pathspec;
 use options::{Detection, Names, Options};
-use queue::Queue;
+pub(crate) use queue::Queue;
 use render::Render;
 use std::{cmp::Ordering, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
@@ -1621,37 +1621,39 @@ impl LogDiff {
         self.opts.stat || self.opts.numstat || self.opts.shortstat || self.opts.dirstat.is_some()
     }
 
-    pub(crate) fn line_options(&self) -> (fori_diff::text::Options<'_>, bool) {
-        (self.opts.unified.diff, self.opts.reverse)
+    pub(crate) fn reverse(&self) -> bool {
+        self.opts.reverse
     }
 
-    pub(crate) fn clipped<H: HashKind>(
+    /// Whether these options can leave a commit with nothing to show.
+    pub(crate) fn selects(&self) -> bool {
+        self.opts.pickaxe.is_some() || !self.opts.find_objects.is_empty() || self.opts.statuses.active()
+    }
+
+    pub(crate) fn detects_renames(&self) -> bool {
+        self.opts.detection != options::Detection::Off
+    }
+
+    pub(crate) fn detect<H: HashKind>(&self, store: &ObjectStore<H>, queue: &mut Queue<H>) -> Result<()> {
+        queue.detect_configured(store, self.opts.detection, &self.opts)?;
+        Ok(())
+    }
+
+    /// Render line history's pairs, each clipped to its ranges.
+    pub(crate) fn ranges<H: HashKind>(
         &self,
         store: &ObjectStore<H>,
         minimum: usize,
-        change: Change<'_, H>,
-        from: &[u8],
-        body: Vec<u8>,
+        queue: Queue<H>,
+        lines: std::collections::HashMap<usize, Vec<std::ops::Range<usize>>>,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        let mut queue = Queue::default();
-        queue.add(change, self.opts.reverse);
-        if from != change.path
-            && let Some(pair) = queue.pairs.first_mut()
-        {
-            let start = queue.paths.len();
-            queue.paths.extend_from_slice(from);
-            let mut source = start..queue.paths.len();
-            if self.opts.reverse {
-                std::mem::swap(&mut pair.path, &mut source);
-            }
-            pair.from = Some(source);
-        }
         let mut render = Render::default();
-        render.clipped = Some(body);
+        render.lines = lines;
         let mut output = Output { queue, render, ..self.output(store, minimum, out) };
         output.flush()?;
-        Ok(output.changed)
+        // Whether Git's queue kept a pair, though it may print nothing.
+        Ok(output.render.selected || output.changed)
     }
 
     pub(crate) fn converted<'a>(&self, path: &[u8], bytes: &'a [u8], mode: u32) -> Result<std::borrow::Cow<'a, [u8]>> {

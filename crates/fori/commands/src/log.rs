@@ -912,8 +912,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         if list.has_paths() || follow {
             return Err(Error::invalid("-L cannot be used with pathspec or --follow"));
         }
-        if list.walk.reverse || graph.boundary || list.no_walk.is_some() {
-            return Err(Error::unsupported("line history with modified traversal"));
+        // Tracing needs the walk to load parents.
+        if list.no_walk.is_some() {
+            return Err(Error::unsupported("line history without a walk"));
         }
     }
     if follow {
@@ -932,7 +933,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 .collect_rename_limit(),
             Err(err) => return crate::diff_tree::option_error(err),
         };
-        if !line_specs.is_empty() && (full_diff || parsed.has_stats()) {
+        if !line_specs.is_empty() && (full_diff || parsed.has_stats() && !no_patch) {
             return Err(Error::invalid("-L does not yet support the requested diff format"));
         }
         Some(parsed)
@@ -1506,6 +1507,10 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     }
     let mut line_until = None;
     let mut line_parents = HashMap::new();
+    // The shown commits in walk order, for the graph's lookahead.
+    let mut line_order = Vec::new();
+    let mut line_seen = 0;
+    let mut line_diff = false;
     let mut lines = if opts.line_specs.is_empty() {
         None
     } else {
@@ -1529,8 +1534,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             let mut full = list.walk.clone();
             full.max_count = None;
             full.skip = 0;
+            full.reverse = false;
             let walk = history.excluding(&range.tips, &range.negative, full)?;
-            line_parents = trace.parents(&store, walk, list.walk.first_parent)?;
+            (line_order, line_parents) = trace.parents(&store, walk, list.walk.first_parent)?;
         }
         Some(trace)
     };
@@ -1545,7 +1551,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     {
         skip = std::mem::take(&mut list.walk.skip);
         remaining = list.walk.max_count.take().unwrap_or(usize::MAX);
-        if skip != 0 || remaining != usize::MAX {
+        // Line history is traced from the tip, so --reverse turns the output.
+        if skip != 0 || remaining != usize::MAX || lines.is_some() {
             reverse_selected = std::mem::take(&mut list.walk.reverse);
         }
     }
@@ -1829,14 +1836,14 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             if same && opts.cherry_pick {
                 continue;
             }
-            if let Some(lines) = &mut lines {
+            if !boundary && let Some(lines) = &mut lines {
                 patch.clear();
                 let map = overrides.ok_or_else(|| Error::invalid("missing line history"))?;
-                if !lines.step(&store, id, &commit, map, first_parent, &mut patch)?
-                    || line_until.is_some_and(|max| commit.time > max)
-                {
+                let Some(diff) = lines.step(&store, id, &commit, map, first_parent, &mut patch)? else { continue };
+                if line_until.is_some_and(|max| commit.time > max) {
                     continue;
                 }
+                line_diff = diff;
             }
             if let Some(filter) = &opts.filter {
                 let message = note_buf.render(&store, &mut notes, id, &opts.encoding, true, commit.message())?;
@@ -2105,7 +2112,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 g.end_header(width);
             }
             if lines.is_some() {
-                if !opts.no_patch && !patch.is_empty() {
+                if !opts.no_patch && line_diff {
                     if heading && opts.fmt.style != b"oneline" {
                         out.push(b'\n');
                     }
@@ -2246,7 +2253,19 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 decorated.clear();
                 let body = out.get(start..).unwrap_or_default();
                 if let Some(g) = &mut graph {
-                    if previous.is_empty() && !boundary && !opts.graph.no_indent && remaining > 1 {
+                    let lookahead = previous.is_empty() && !boundary && !opts.graph.no_indent && remaining > 1;
+                    if lookahead && lines.is_some() {
+                        // Hidden commits are between the shown ones, so a page would not do.
+                        line_seen += line_order.iter().skip(line_seen).take_while(|&&c| c != id).count();
+                        let mut later = line_order.iter().skip(line_seen + 1);
+                        if let Some(&next) = later.next() {
+                            g.peek(next, false);
+                            if later.next().is_some() {
+                                let root = line_parents.get(&next).is_some_and(Vec::is_empty);
+                                g.peek(next, root && remaining > 2);
+                            }
+                        }
+                    } else if lookahead {
                         // Only roots need the two-commit lookahead. The usual
                         // streaming path still flushes after its first commit.
                         if (ordinal + 2 >= page.ids().len() || opts.filter.is_some())

@@ -12,6 +12,8 @@ pub struct Unified<'a> {
     pub force_text: bool,
     /// Empty for a plain xdiff header without a function label (rerere).
     pub driver: &'a str,
+    /// Sorted, disjoint ranges of new lines to keep (line history); empty for all.
+    pub lines: &'a [Range<usize>],
 }
 impl Default for Unified<'_> {
     fn default() -> Self {
@@ -22,6 +24,7 @@ impl Default for Unified<'_> {
             suppress_blank_empty: false,
             force_text: false,
             driver: "default",
+            lines: &[],
         }
     }
 }
@@ -102,6 +105,107 @@ fn records(out: &mut Vec<u8>, side: &Side, bytes: &[u8], range: Range<usize>, pr
         }
     }
 }
+/// The range hunk being collected, and removals not yet known to belong to it.
+#[derive(Default)]
+struct RangeHunk<'a> {
+    body: Vec<&'a [u8]>,
+    removed: Vec<&'a [u8]>,
+    removed_from: usize,
+    old: (usize, usize),
+    new: (usize, usize),
+    function: &'a [u8],
+    changed: bool,
+}
+impl<'a> RangeHunk<'a> {
+    fn take_removed(&mut self) {
+        let count = self.removed.iter().filter(|line| line.starts_with(b"-")).count();
+        self.old.1 += count;
+        self.changed |= count != 0;
+        self.body.append(&mut self.removed);
+    }
+    fn flush(&mut self, suppress_empty: bool, stat: &mut (usize, usize), out: &mut Vec<u8>) {
+        if self.body.is_empty() {
+            return;
+        }
+        self.take_removed();
+        if self.changed {
+            let _ = write!(out, "@@ -{},{} +{},{} @@", self.old.0, self.old.1, self.new.0, self.new.1);
+            out.extend_from_slice(self.function);
+            for &line in &self.body {
+                stat.0 += usize::from(line.starts_with(b"+"));
+                stat.1 += usize::from(line.starts_with(b"-"));
+                out.extend_from_slice(if suppress_empty && line == b" \n" { b"\n" } else { line });
+            }
+        }
+        self.body.clear();
+    }
+}
+// Port of line_range_hunk_fn and line_range_line_fn in Git's diff.c.
+fn clip(patch: &[u8], ranges: &[Range<usize>], suppress_empty: bool, out: &mut Vec<u8>) -> Stat {
+    let mut hunk = RangeHunk::default();
+    let mut stat = (0, 0);
+    let mut ranges = ranges.iter().peekable();
+    let (mut old, mut new, mut function) = (0usize, 0usize, &b"\n"[..]);
+    for line in patch.split_inclusive(|&b| b == b'\n') {
+        match line.first() {
+            Some(b'@') => {
+                let start = |sign: u8| {
+                    let at = line.iter().position(|&b| b == sign).map_or(line.len(), |i| i + 1);
+                    let digits = line.get(at..).unwrap_or_default().iter().take_while(|b| b.is_ascii_digit());
+                    digits.fold(0, |n: usize, &b| n.saturating_mul(10).saturating_add(usize::from(b - b'0')))
+                };
+                (old, new) = (start(b'-'), start(b'+'));
+                let end = line.windows(3).skip(1).position(|w| w == b" @@").map_or(line.len(), |i| i + 4);
+                function = line.get(end..).unwrap_or_default();
+            }
+            Some(b'-') => {
+                if hunk.removed.is_empty() {
+                    hunk.removed_from = old;
+                }
+                old += 1;
+                hunk.removed.push(line);
+            }
+            Some(b'\\') => {
+                if !hunk.removed.is_empty() {
+                    hunk.removed.push(line);
+                } else if !hunk.body.is_empty() {
+                    hunk.body.push(line);
+                }
+            }
+            Some(_) => {
+                let (at, before) = (new.saturating_sub(1), old);
+                new += 1;
+                let added = line.starts_with(b"+");
+                old += usize::from(!added);
+                while ranges.next_if(|range| at >= range.end).is_some() {
+                    hunk.flush(suppress_empty, &mut stat, out);
+                    hunk.removed.clear();
+                }
+                if ranges.peek().is_none_or(|range| at < range.start) {
+                    hunk.removed.clear();
+                    continue;
+                }
+                if hunk.body.is_empty() {
+                    hunk.new = (at + 1, 0);
+                    hunk.old = (if hunk.removed.is_empty() { before } else { hunk.removed_from }, 0);
+                    hunk.changed = false;
+                }
+                hunk.function = function;
+                hunk.take_removed();
+                hunk.body.push(line);
+                hunk.new.1 += 1;
+                if added {
+                    hunk.changed = true;
+                } else {
+                    hunk.old.1 += 1;
+                }
+            }
+            None => (),
+        }
+    }
+    hunk.flush(suppress_empty, &mut stat, out);
+    Stat::Text { added: stat.0, deleted: stat.1 }
+}
 type IgnoreLine<'a> = &'a dyn Fn(&[u8]) -> bool;
 
 impl Workspace {
@@ -127,6 +231,19 @@ impl Workspace {
     ) -> Result<Stat> {
         if old == new {
             return Ok(Stat::Text { added: 0, deleted: 0 });
+        }
+        if !options.lines.is_empty()
+            && let Some(out) = output.as_deref_mut()
+        {
+            // As Git's diff.c: a context covering the longest range, then clip.
+            let context = options.lines.iter().map(Range::len).max().unwrap_or(0).max(options.context);
+            let whole = Unified { lines: &[], context, suppress_blank_empty: false, ..options };
+            let mut all = Vec::new();
+            let stat = self.filtered(old, new, whole, Some(&mut all), functions, ignore)?;
+            return Ok(match stat {
+                Stat::Binary { .. } => stat,
+                Stat::Text { .. } => clip(&all, options.lines, options.suppress_blank_empty, out),
+            });
         }
         if !options.force_text && (is_binary(old) || is_binary(new)) {
             return Ok(Stat::Binary { old: old.len(), new: new.len() });

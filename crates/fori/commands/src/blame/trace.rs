@@ -59,7 +59,7 @@ pub(super) struct Credit<H: HashKind> {
 }
 
 // Resolve at read time: rename and copy detection still compare logical IDs.
-pub(super) struct Trees<'a, H: HashKind>(pub &'a ObjectStore<H>, pub &'a Overrides<H>);
+pub(crate) struct Trees<'a, H: HashKind>(pub &'a ObjectStore<H>, pub &'a Overrides<H>);
 
 impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {

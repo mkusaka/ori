@@ -23,12 +23,15 @@ enum Mode {
 #[derive(Default)]
 pub(super) struct Request<'a> {
     mode: Mode,
+    // As Git's use_color, this stays when a later option changes the mode.
+    colour: bool,
     expression: Option<&'a [u8]>,
 }
 impl<'a> Request<'a> {
     pub(super) fn option(&mut self, arg: &'a [u8]) -> Result<bool> {
         if arg == b"--color-words" || arg.starts_with(b"--color-words=") {
             self.mode = Mode::Colour;
+            self.colour = true;
             if let Some(expr) = arg.strip_prefix(b"--color-words=") {
                 self.expression = Some(expr);
             }
@@ -39,6 +42,8 @@ impl<'a> Request<'a> {
             }
         } else {
             self.mode = match arg {
+                // Bare --word-diff keeps an earlier mode.
+                b"--word-diff" if self.mode != Mode::Off => self.mode,
                 b"--word-diff" | b"--word-diff=plain" => Mode::Plain,
                 b"--word-diff=color" => Mode::Colour,
                 b"--word-diff=porcelain" => Mode::Porcelain,
@@ -48,6 +53,7 @@ impl<'a> Request<'a> {
                 }
                 _ => return Ok(false),
             };
+            self.colour |= self.mode == Mode::Colour;
         }
         Ok(true)
     }
@@ -60,7 +66,7 @@ impl<'a> Request<'a> {
         if self.mode == Mode::Off {
             return Ok(());
         }
-        if self.mode == Mode::Colour {
+        if self.colour {
             options.colour = options.colour.clone().force(true);
         }
         let attrs = if let Some(ctx) = ctx {

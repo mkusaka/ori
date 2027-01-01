@@ -3220,6 +3220,27 @@ def clipped_log(r):
     for flag in ('--word-diff', '--no-prefix', '--full-index', '-w', '--raw', '--name-status',
                  '--diff-filter=M', '--diff-filter=A', '-Snew', '-Gold', '--color=always', '--stat', '--stat=20'):
         yield step('log', '--format=', '-L2,2:file', flag)
+    # Edits inside and between two ranges, a rename with a change, and --reverse.
+    body = [b'line %d\n' % n for n in range(1, 21)]
+    r.write('ranged', b''.join(body))
+    r.setup('add', 'ranged')
+    r.setup('commit', '-qm', 'ranged')
+    body[2:4] = [b'three\n']
+    body[8] += b'\n'
+    body[14] = b'fifteen\n'
+    r.write('ranged', b''.join(body))
+    r.setup('commit', '-qam', 'edits')
+    r.setup('mv', 'ranged', 'moved')
+    body[15] = b'sixteen\n'
+    r.write('moved', b''.join(body))
+    r.setup('commit', '-qam', 'renamed')
+    ranges = ('-L2,5:moved', '-L14,17:moved')
+    yield step('log', *ranges)
+    for flags in (('--reverse', '--parents'), ('--graph',), ('--summary',), ('--raw',), ('-U0',),
+                  ('--word-diff=color', '--word-diff'), ('--ignore-blank-lines',), ('--no-renames',)):
+        yield step('log', '--format=%h %p', *ranges, *flags)
+    yield step('log', '--format=%h', *ranges, '--stat', '-s')
+    yield step('log', '--format=%h', *ranges, '--color-words', '--word-diff=porcelain')
 
 
 def mail_details(r):

@@ -4,7 +4,7 @@ mod ignore;
 mod render;
 mod spans;
 mod trace;
-pub(crate) use trace::{lookup, renamed};
+pub(crate) use trace::{Trees, lookup};
 pub(crate) mod usage;
 
 use crate::{Context, ExitStatus, output_error, ranges, revision::number, stage::Snapshot};
