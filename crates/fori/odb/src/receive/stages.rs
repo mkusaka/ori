@@ -350,14 +350,25 @@ impl<H: HashKind> Verified<'_, H> {
             return Err(Error::invalid("a pack marker requires packed installation"));
         }
         let stage = fori_core::trace::region("odb", "stage_loose");
-        let resolver = self.resolver()?;
+        // Only an uncached delta needs the ID and offset tables again.
+        let mut resolver = None;
+        let mut whole = Vec::new();
         let mut loose = store.transaction();
         for (key, item) in batch.items.iter().enumerate() {
             let (id, kind) = item.resolved.ok_or_else(super::invalid)?;
             let decoded;
             let data = match batch.loose.as_ref().and_then(|slots| slots.get(key)).and_then(|slot| slot.get()) {
                 Some(body) => body.as_slice(),
+                None if matches!(item.entry, Entry::Whole(_)) => {
+                    let region = super::Region { file: self.0.source.file(), pos: item.start, end: item.end };
+                    crate::pack::inflate(region, item.size, &mut whole)?;
+                    whole.as_slice()
+                }
                 None => {
+                    let resolver = match &resolver {
+                        Some(resolver) => resolver,
+                        None => resolver.insert(self.resolver()?),
+                    };
                     decoded = resolver.reconstruct(&batch.items, key)?;
                     decoded.as_slice()
                 }

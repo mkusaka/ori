@@ -5,7 +5,7 @@ use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
 use std::{
     ffi::OsStr,
     fs::{File, Metadata, Permissions},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Write},
     os::{
         fd::OwnedFd,
         unix::{
@@ -62,7 +62,7 @@ impl<'a> Prepared<'a> {
     }
 
     fn publish(mut self, leaf: &OsStr, original: &Metadata, expected: &[u8]) -> io::Result<()> {
-        let mut current = File::from(openat(self.dir, leaf, FLAGS | OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())?);
+        let current = File::from(openat(self.dir, leaf, FLAGS | OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())?);
         let meta = current.metadata()?;
         if meta.dev() != original.dev()
             || meta.ino() != original.ino()
@@ -71,15 +71,7 @@ impl<'a> Prepared<'a> {
         {
             return Err(ErrorKind::InvalidData.into());
         }
-        let mut buf = [0u8; 8192];
-        for chunk in expected.chunks(buf.len()) {
-            let part = buf.get_mut(..chunk.len()).ok_or(ErrorKind::InvalidData)?;
-            current.read_exact(part)?;
-            if part != chunk {
-                return Err(ErrorKind::InvalidData.into());
-            }
-        }
-        if current.read(&mut buf)? != 0 || !self.unchanged()? {
+        if !fori_core::matches_bytes(&current, expected)? || !self.unchanged()? {
             return Err(ErrorKind::InvalidData.into());
         }
         fori_core::check_interrupt();

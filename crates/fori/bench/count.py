@@ -309,6 +309,9 @@ def report(current, previous, limits):
     enforce = previous.get("limits") == current["limits"]
     failures = []
     print("### Work counts — " + current["platform"])
+    linux = current["platform"].startswith("Linux ")
+    if not linux:
+        print("Darwin retired instructions exclude child processes; hosted Linux Git-relative ceilings do not apply.\n")
     print(
         "Baseline: "
         + (
@@ -371,9 +374,10 @@ def report(current, previous, limits):
                 )
                 + "|"
             )
-    # The same run counts Git too, so this bound needs no earlier artifact.
+    # Cachegrind follows child processes on Linux; Darwin time -l does not.
+    # The same Linux run counts Git too, so no earlier artifact is needed.
     ceilings = limits["git_instructions_percent"]
-    for name, arms in current["rows"].items():
+    for name, arms in (current["rows"].items() if linux else ()):
         ours, git = (arms.get(s, {}).get("instructions") for s in ("fori", "git"))
         if ours and git:
             limit = ceilings.get(name, ceilings["default"])

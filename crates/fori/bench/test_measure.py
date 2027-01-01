@@ -194,6 +194,18 @@ class LoopbackHTTP(unittest.TestCase):
 
 
 class Measurement(unittest.TestCase):
+    def test_git_instruction_limits_use_child_inclusive_counts(self):
+        arm = dict(instructions=100, allocations=0, bytes_read=0, syscalls={})
+        current = dict(platform='Darwin arm64', limits='fixture',
+                       rows={'fetch': {'git': arm, 'fori': dict(arm, instructions=150)}})
+        limits = {'git_instructions_percent': {'default': 103}}
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            count.report(current, {}, limits)
+            current['platform'] = 'Linux aarch64'
+            with self.assertRaisesRegex(SystemExit, '150% of Git'):
+                count.report(current, {}, limits)
+        self.assertIn('exclude child processes', output.getvalue())
+
     def test_count_template(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -3674,7 +3686,7 @@ class Measurement(unittest.TestCase):
         }
         row = lambda n: dict(instructions=n, allocations=1, bytes_read=1, syscalls={})
         for name, ours, fails in (("x", 105, 0), ("x", 106, 1), ("slow", 150, 0), ("slow", 151, 1)):
-            new = dict(limits="new", platform="test", rows={name: dict(fori=row(ours), git=row(100))})
+            new = dict(limits="new", platform="Linux x86_64", rows={name: dict(fori=row(ours), git=row(100))})
             with self.subTest(name=name, ours=ours), contextlib.redirect_stdout(io.StringIO()):
                 if fails:
                     self.assertRaisesRegex(SystemExit, f"{ours}% of Git", count.report, new, {}, limits)

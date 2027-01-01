@@ -1060,6 +1060,8 @@ and a separate DYLD probe for malloc/calloc/realloc, read/pread bytes, Unix and
 Mach totals and selected libc file calls; named calls are not additive with
 kernel totals. Use non-protected binaries. Neither backend counts mmap as reads.
 Darwin counters include system work and can vary across individual invocations.
+Darwin's retired-instruction counter does not include child processes. The
+Git-relative instruction ceilings apply only to Linux's child-inclusive counts.
 Hosted macOS runners can omit `instructions retired` entirely. Use Linux
 Cachegrind in that case, as the search workflow does; an absent hardware
 counter is not a zero or a measurement of just the main thread.

@@ -503,6 +503,13 @@ impl<H: HashKind> ObjectStore<H> {
             let (file, meta) =
                 crate::open_pack_file(&index.path).map_err(|e| Error::io("open pack", &index.path, e))?;
             let (end, stamp) = pack_end(&file, meta, index, None, &Frames::Required)?;
+            // The walk can only warm a single open pack. With multiple packs,
+            // wait until the boundary chooses its index before warming it.
+            if rest.len() >= index.count() / 2
+                && let Ok(Some(bytes)) = index.prepare_lookups(rest.iter().map(|id| id.as_bytes().first().copied()))
+            {
+                fori_core::trace::number("odb", "boundary_lookup_index_bytes", bytes);
+            }
             let mut offsets = Vec::with_capacity(ids.len());
             offsets.push(first_offset);
             let Some((rows, hits)) = index.boundary_offsets(rest, &mut offsets)? else { return Ok(None) };

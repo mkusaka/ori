@@ -235,19 +235,23 @@ def packed_boundary(root, cli, batch=8193):
     data = magic + batch.to_bytes(4, 'big') + wide_payload
     git(source, 'index-pack', '--strict', '--stdin', data=data + hashlib.new(algo, data).digest())
     def check_preparation(client, events, kept=False):
-        # The three incoming objects normally unpack loose. Keeping them
-        # instead leaves two packs, so no single index predicts the walk.
+        # With two packs the walk cannot predict an index. The lookup can
+        # warm just the pack it actually selects.
         indexes = list((client / '.git/objects/pack').glob('*.idx'))
         assert len(indexes) == (2 if kept else 1), indexes
-        size = indexes[0].stat().st_size
-        expected = [size] if not kept and 65536 < size <= 1048576 else []
-        hits = [i for i, e in enumerate(events) if e.get('key') == 'boundary_index_bytes']
+        size = max(index.stat().st_size for index in indexes)
+        expected = [size] if 65536 < size <= 1048576 else []
+        early = [i for i, e in enumerate(events) if e.get('key') == 'boundary_index_bytes']
+        late = [i for i, e in enumerate(events) if e.get('key') == 'boundary_lookup_index_bytes']
+        assert (not early if kept else not late), (client.name, early, late)
+        hits = late if kept else early
         assert [int(events[i]['value']) for i in hits] == expected, (client.name, expected, hits)
         assert not any(e.get('key') == 'boundary_index_retry' for e in events)
         if hits:
             start = next(i for i, e in enumerate(events) if e.get('label') == 'walk_objects')
             lookup = next(i for i, e in enumerate(events) if e.get('label') == 'boundary_lookup')
-            assert start < hits[0] < lookup, (start, hits, lookup)
+            end = next(i for i, e in enumerate(events) if e.get('event') == 'region_leave' and e.get('label') == 'boundary_lookup')
+            assert (lookup < hits[0] < end if kept else start < hits[0] < lookup), (start, hits, lookup, end)
         print(client.name, 'prepared index bytes', expected)
 
     wide = obj('tree', entries + entry(b'100644', b'z', wrong))

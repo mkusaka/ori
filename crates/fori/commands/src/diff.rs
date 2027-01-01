@@ -105,9 +105,13 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         }
         Ok(())
     })?;
-    // A rename refusal retries through the full diff; only open once we know we own this comparison.
-    if let Some(map) = replacements {
-        crate::ranges::history_with(ctx, &store, map)?;
+    // Preserve ancestry diagnostics, but a tree comparison never walks commit history.
+    // A rename refusal reaches the full diff before this point.
+    if let Some(mut map) = replacements {
+        crate::ranges::read_ancestry(ctx, &mut map)?;
+        if crate::ranges::commit_graph(ctx, &map)?.is_some() {
+            crate::ranges::changed_paths_version(ctx)?;
+        }
     }
     let mut widths = vec![0; ids.len()];
     store.abbreviations(&ids, abbrev, &mut widths)?;

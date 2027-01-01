@@ -125,16 +125,20 @@ fn loose_thin_repair_checks_the_local_base_and_publishes_the_wire_object() -> Re
     pack.extend_from_slice(base.as_bytes());
     pack.extend(compressed(b"\x04\x03\x03new")?);
     checksum::<Sha256>(&mut pack);
-    let options = ReceiveOptions { fix_thin: true, retain_loose: true, ..Default::default() };
     let result = (|| {
-        let verify = || store.receive(pack.as_slice(), &options)?.verify(&mut &store);
-        assert!(verify().is_err());
+        let verify = |retain_loose| {
+            let options = ReceiveOptions { fix_thin: true, retain_loose, ..Default::default() };
+            store.receive(pack.as_slice(), &options)?.verify(&mut &store)
+        };
+        assert!(verify(true).is_err());
         assert!(!store.stored(&new)?);
         store.write(ObjectKind::Blob, b"base")?;
-        verify()?.install_loose()?;
-        let mut body = Vec::new();
-        assert_eq!(store.read(&new, &mut body)?, ObjectKind::Blob);
-        assert_eq!(body, b"new");
+        for retain in [true, false] {
+            verify(retain)?.install_loose()?;
+            let mut body = Vec::new();
+            assert_eq!(store.read(&new, &mut body)?, ObjectKind::Blob);
+            assert_eq!(body, b"new");
+        }
         Ok(())
     })();
     std::fs::remove_dir_all(&root).map_err(|e| fori_core::Error::io("remove", &root, e))?;

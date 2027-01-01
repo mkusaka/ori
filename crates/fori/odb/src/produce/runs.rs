@@ -75,14 +75,14 @@ impl<'a, H: HashKind> Source<'a, H> {
             // The sort below restores physical order before any emission.
             #[allow(clippy::iter_over_hash_type)]
             for &id in wanted.iter() {
-                if let Some(pos) = index.find(id)? {
-                    selected.push(pos);
+                if let Some((row, pos)) = index.find_row(id)? {
+                    selected.push((pos, row, id));
                 }
             }
             if selected.is_empty() {
                 return Ok(None);
             }
-            selected.sort_unstable();
+            selected.sort_unstable_by_key(|&(pos, _, _)| pos);
         }
         let Some((file, end)) = Self::open(index)? else { return Ok(None) };
         let order = index.reverse()?;
@@ -106,21 +106,23 @@ impl<'a, H: HashKind> Source<'a, H> {
         }
         let mut records = Vec::with_capacity(count);
         let mut take = |rank: usize, start: u64, row: usize| -> Result<()> {
-            if row >= prefix && !wanted.remove(&index.id(row)?) {
-                return if sparse { Err(invalid()) } else { Ok(()) };
-            }
             records.push(Record::new(index, start, row, order.get(rank + 1).map_or(end, |r| r.0), end)?);
             Ok(())
         };
         if sparse {
-            for start in selected {
+            for (start, row, id) in selected {
                 let rank = order.binary_search_by_key(&start, |r| r.0).map_err(|_| invalid())?;
-                let &(_, row) = order.get(rank).ok_or_else(invalid)?;
+                // Prove the reverse slot agrees with the original exact name lookup.
+                if order.get(rank) != Some(&(start, row)) || !wanted.remove(id) {
+                    return Err(invalid());
+                }
                 take(rank, start, row)?;
             }
         } else {
             for (rank, &(start, row)) in order.iter().enumerate() {
-                take(rank, start, row)?;
+                if row < prefix || wanted.remove(&index.id(row)?) {
+                    take(rank, start, row)?;
+                }
             }
         }
         Ok((!records.is_empty()).then_some(Self { index, file, records, complete: None }))

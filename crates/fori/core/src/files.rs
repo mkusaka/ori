@@ -27,6 +27,25 @@ pub fn open_regular(path: &Path) -> io::Result<(File, fs::Metadata)> {
     Ok((file, meta))
 }
 
+/// Compare a receipt without copying it to the heap; also require exact EOF.
+pub fn matches_bytes(mut source: impl io::Read, expected: &[u8]) -> io::Result<bool> {
+    let mut buf = [0; 8192];
+    for chunk in expected.chunks(buf.len()) {
+        let part = &mut buf[..chunk.len()];
+        match source.read_exact(part) {
+            Ok(()) if part == chunk => (),
+            Ok(()) => return Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    match source.read_exact(&mut [0]) {
+        Ok(()) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
 /// Compare a closed draft with its encoded bytes, without following a replacement or reading past the expected size.
 pub fn verify_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> Result<()> {
     pin_verified_file(path, expected, bytes).map(drop)

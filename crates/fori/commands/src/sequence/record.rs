@@ -161,8 +161,11 @@ impl<H: HashKind> Pending<'_, H> {
             }
         }
         let path = ctx.repo.layout.git_dir.join("MERGE_MSG");
-        let (bytes, meta) = crate::bounded::Budget::new(self.text.len()).regular_file(&path)?;
-        if Stamp::from_metadata(&meta) != self.stamp || bytes != self.text || Stamp::get(&path)? != Some(self.stamp) {
+        let (file, meta) = fori_core::open_regular(&path).map_err(|e| Error::io("open", &path, e))?;
+        if Stamp::from_metadata(&meta) != self.stamp
+            || !fori_core::matches_bytes(&file, &self.text).map_err(|e| Error::io("read", &path, e))?
+            || Stamp::get(&path)? != Some(self.stamp)
+        {
             return Err(Error::invalid("MERGE_MSG changed during replay"));
         }
         Ok(())

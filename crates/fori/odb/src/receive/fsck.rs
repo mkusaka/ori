@@ -366,7 +366,9 @@ fn tree<H: HashKind>(
     mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
 ) -> Result<()> {
     let mut previous: Option<(&[u8], bool)> = None;
-    let mut names = HashSet::new();
+    // Connectivity-only reads still parse and check every link, but this
+    // table diagnoses duplicate names only when fsck messages are enabled.
+    let mut names = (!policy.policy.suppress).then(HashSet::new);
     while !data.is_empty() {
         let end = memchr::memchr(0, data).ok_or_else(invalid)?;
         let (entry, rest) = data.split_at(end);
@@ -407,21 +409,50 @@ fn tree<H: HashKind>(
             special(id, file);
         }
         let dir = mode & 0o170000 == 0o40000;
-        if !names.insert(name) {
-            policy.issue("duplicateentries")?;
-        }
-        if let Some((old, old_dir)) = previous {
-            let before = old.iter().copied().chain(old_dir.then_some(b'/'));
-            let after = name.iter().copied().chain(dir.then_some(b'/'));
-            if before.cmp(after) == Ordering::Greater {
-                policy.issue("treenotsorted")?;
+        if let Some(names) = &mut names {
+            if !names.insert(name) {
+                policy.issue("duplicateentries")?;
             }
+            if let Some((old, old_dir)) = previous {
+                let before = old.iter().copied().chain(old_dir.then_some(b'/'));
+                let after = name.iter().copied().chain(dir.then_some(b'/'));
+                if before.cmp(after) == Ordering::Greater {
+                    policy.issue("treenotsorted")?;
+                }
+            }
+            previous = Some((name, dir));
         }
-        previous = Some((name, dir));
         if mode & 0o170000 != 0o160000 {
             link(id, if dir { ObjectKind::Tree } else { ObjectKind::Blob })?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn connectivity_only_tree_keeps_link_and_frame_checks() -> Result<()> {
+    use fori_core::Sha1;
+    let mut entry = b"100644 name\0".to_vec();
+    entry.extend_from_slice(&[1; 20]);
+    let mut data = entry.repeat(2);
+    let disabled = Fsck { suppress: true, ..Default::default() };
+    let report = |policy| Report::<Sha1> { policy, object: None, received: true };
+    let mut count = 0;
+    tree(
+        &data,
+        &report(&disabled),
+        |_, _| {},
+        |_, kind| {
+            assert_eq!(kind, ObjectKind::Blob);
+            count += 1;
+            Ok(())
+        },
+    )?;
+    assert_eq!(count, 2);
+    let strict = Fsck::default();
+    assert!(tree(&data, &report(&strict), |_, _| {}, |_, _| Ok(())).is_err());
+    data.pop();
+    assert!(tree(&data, &report(&disabled), |_, _| {}, |_, _| Ok(())).is_err());
     Ok(())
 }
 

@@ -257,11 +257,15 @@ pub(super) fn history_with_overrides<'a, H: HashKind>(
     let graph = commit_graph(ctx, &overrides)?;
     let mut history = History::with_graph(store, overrides, graph);
     if history.graph().is_some() {
-        let config = &ctx.repo.config;
-        let read = config.boolean("commitgraph.readchangedpaths", true)?;
-        history.set_changed_paths(config.integer("commitgraph.changedpathsversion", if read { -1 } else { 0 })?);
+        history.set_changed_paths(changed_paths_version(ctx)?);
     }
     Ok(history)
+}
+
+pub(super) fn changed_paths_version(ctx: &Context<'_>) -> Result<i64> {
+    let config = &ctx.repo.config;
+    let read = config.boolean("commitgraph.readchangedpaths", true)?;
+    config.integer("commitgraph.changedpathsversion", if read { -1 } else { 0 })
 }
 
 pub(super) fn peel<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
