@@ -304,17 +304,21 @@ class ProfileClients(unittest.TestCase):
         for workflow in (bench, upkeep, self.workflow):
             self.assertEqual(workflow.count('digest: ${{ steps.package.outputs.digest }}'), 1)
             self.assertEqual(workflow.count('id: package'), 1)
-            self.assertEqual(workflow.count('FORI_CLIENT_DIGEST:'), 1)
             self.assertLess(workflow.index('id: package'), workflow.index('path: bench-client.tar'))
-            restore = workflow.split('FORI_CLIENT_DIGEST:', 1)[1].split('\n      - ', 1)[0]
-            self.assertIn('compat_clients.sh ', restore)
-            self.assertIn('restore-', restore)
+            _, *uses = workflow.split('FORI_CLIENT_DIGEST:')
+            self.assertEqual(len(uses), 2 if workflow is bench else 1)
+            for use in uses:
+                restore = use.split('\n      - ', 1)[0]
+                self.assertIn('compat_clients.sh ', restore)
+                self.assertIn('restore-', restore)
         self.assertIn('needs.bench-tools.outputs.digest', upkeep)
         self.assertIn('needs.profile-tools.outputs.digest', self.workflow)
         self.assertIn('outputs: &client-outputs', bench)
         self.assertIn('outputs: *client-outputs', bench)
         self.assertIn('needs: [plan, linux-tools]', bench)
         self.assertIn('needs: [plan, macos-tools]', bench)
+        for name in ('X64', 'ARM64'):
+            self.assertIn('needs.sweep-' + name.lower() + '-tools.outputs.digest', bench)
         self.assertIn("join(needs.*.outputs.digest, '')", bench)
         self.assertNotIn('digest:', bench.split('\n  plan:\n')[1].split('\n  linux-tools:\n')[0])
 
