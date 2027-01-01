@@ -90,6 +90,17 @@ fn wide_boundary_prepares_tree_lookups_but_never_supplies_a_kind() -> Test {
         reader.stored_header(&trees[0].0)?;
         assert_eq!(reader.prepare_boundary(batch)?, None);
         assert!(catalog.iter().any(|index| index.opened.get().is_some() && !index.resident()));
+
+        // A batch answers in request order, each request with its own error,
+        // whatever the places of its objects in the packs.
+        let loose = store.write(ObjectKind::Blob, b"loose")?;
+        let missing = fori_core::hash_object::<H>(ObjectKind::Blob, b"missing")?;
+        let read = store.read_all(&[blobs[1], loose, missing, blobs[0], blobs[1]])?;
+        let bodies: Vec<_> = read.iter().map(|(kind, data)| kind.is_ok().then_some(data.as_slice())).collect();
+        let first = [0, 0, 0, 0];
+        let second = [0, 0, 0, 1];
+        let want: [Option<&[u8]>; 5] = [Some(&second), Some(b"loose"), None, Some(&first), Some(&second)];
+        assert_eq!(bodies, want);
         fs::remove_dir_all(root)?;
         Ok(())
     }

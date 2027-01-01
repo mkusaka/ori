@@ -41,7 +41,51 @@ pub(super) struct Cached<H: HashKind> {
     bytes: Vec<u8>,
 }
 
+/// The result of one request of `ObjectStore::read_all`.
+pub type Read = (Result<ObjectKind>, Vec<u8>);
+
 impl<H: HashKind> crate::ObjectStore<H> {
+    /// Reads a known list of small objects for a caller that keeps every body.
+    /// Packs are decoded front to back, on a few threads, and the results are
+    /// in the order of `ids`, each with its own error.
+    pub fn read_all(&self, ids: &[Id<H>]) -> Result<Vec<Read>> {
+        let mut order = Vec::new();
+        pack_order(self.indexes(false).ok().as_ref(), ids, &mut order);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut reader = self.reader();
+            let mut read = Vec::new();
+            loop {
+                let start = next.fetch_add(32, std::sync::atomic::Ordering::Relaxed);
+                let Some(run) = order.get(start..).filter(|rest| !rest.is_empty()) else { return read };
+                for &(_, _, at) in run.iter().take(32) {
+                    if let Some(id) = ids.get(at) {
+                        let mut data = Vec::new();
+                        let kind = reader.read(id, &mut data);
+                        read.push((at, (kind, data)));
+                    }
+                }
+            }
+        };
+        let mut read = std::thread::scope(|scope| -> Result<_> {
+            let mut workers = Vec::new();
+            for _ in 1..fori_core::threads(ids.len() / 128).min(4) {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, work);
+                workers.push(worker.map_err(|e| Error::io("start object reader", "odb", e))?);
+            }
+            let mut read = work();
+            for worker in workers {
+                read.extend(worker.join().map_err(|_| Error::invalid("object reader failed"))?);
+            }
+            Ok(read)
+        })?;
+        read.sort_unstable_by_key(|(at, _)| *at);
+        if read.len() != ids.len() {
+            return Err(Error::corrupt("object batch lost a request"));
+        }
+        Ok(read.into_iter().map(|(_, result)| result).collect())
+    }
+
     /// Share small display bodies between a patch walk and its tree and blob readers.
     /// Strict reads never consult this command-local cache.
     pub fn reuse_display_bodies(&mut self) {
@@ -68,7 +112,7 @@ impl<H: HashKind> Reader<'_, H> {
         }
         let start = out.len();
         let (kind, size) = self.get::<false, _>(id, Some(out), prefix)?;
-        if size <= 4096
+        if size <= 16384
             && let Some(slot) = slot
             && let Ok(mut entry) = slot.lock()
             && let Some(bytes) = out.get(start..)
@@ -142,30 +186,8 @@ impl<H: HashKind> Reader<'_, H> {
             // Placement is a hint. The actual reads below report failures.
             let _ = packs.bulk();
         }
-        let mut run = 0;
-        for (ordinal, id) in ids.iter().enumerate() {
-            batch.slots.push(Ok(Slot::Stream(*id)));
-            let location = catalog.as_ref().and_then(|packs| {
-                packs.preferred(id).ok().flatten().or_else(|| {
-                    packs
-                        .iter()
-                        .enumerate()
-                        .find_map(|(pack, index)| index.find(id).ok().flatten().map(|off| (pack, off)))
-                })
-            });
-            if let Some((pack, offset)) = location {
-                batch.order.push((pack, offset, ordinal));
-            } else {
-                if let Some(packed) = batch.order.get_mut(run..) {
-                    packed.sort_unstable();
-                }
-                batch.order.push((usize::MAX, 0, ordinal));
-                run = batch.order.len();
-            }
-        }
-        if let Some(packed) = batch.order.get_mut(run..) {
-            packed.sort_unstable();
-        }
+        batch.slots.extend(ids.iter().map(|id| Ok(Slot::Stream(*id))));
+        pack_order(catalog.as_ref(), ids, &mut batch.order);
         // Pack order groups repeated blobs. A single show needs only one page span per run.
         let mut previous = None;
         for &(_, _, ordinal) in &batch.order {
@@ -219,5 +241,34 @@ impl<H: HashKind> Reader<'_, H> {
                 Ok(Body::Bytes(kind, bytes.get(span).ok_or_else(|| Error::corrupt("invalid object span"))?))
             }
         })
+    }
+}
+
+// Sorts by pack and offset. An ID found in no pack keeps its place, and no
+// other request moves across it.
+fn pack_order<H: HashKind>(
+    catalog: Option<&crate::pack::Catalog<H>>,
+    ids: &[Id<H>],
+    order: &mut Vec<(usize, u64, usize)>,
+) {
+    let mut run = 0;
+    for (ordinal, id) in ids.iter().enumerate() {
+        let location = catalog.and_then(|packs| {
+            packs.preferred(id).ok().flatten().or_else(|| {
+                packs.iter().enumerate().find_map(|(pack, index)| index.find(id).ok().flatten().map(|off| (pack, off)))
+            })
+        });
+        if let Some((pack, offset)) = location {
+            order.push((pack, offset, ordinal));
+        } else {
+            if let Some(packed) = order.get_mut(run..) {
+                packed.sort_unstable();
+            }
+            order.push((usize::MAX, 0, ordinal));
+            run = order.len();
+        }
+    }
+    if let Some(packed) = order.get_mut(run..) {
+        packed.sort_unstable();
     }
 }

@@ -642,7 +642,7 @@ impl Options {
             return files(0, paths, out);
         }
         // Sizes differ widely. Let each worker take the next small run, not a fixed share.
-        let size = paths.len().div_ceil(n * 8).max(8);
+        let size = paths.len().div_ceil(n * 16).max(8);
         let runs: Vec<_> = paths.chunks(size).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let work = || {

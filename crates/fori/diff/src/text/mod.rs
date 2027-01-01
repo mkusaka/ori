@@ -78,6 +78,22 @@ pub struct Workspace {
     drivers: driver::Drivers,
 }
 impl Workspace {
+    /// A line of one side of the last `diff`, whose text the caller passes again.
+    pub fn line<'a>(&self, old: bool, bytes: &'a [u8], index: usize) -> &'a [u8] {
+        if old { &self.old } else { &self.new }.line(bytes, index)
+    }
+
+    /// The result of the last `diff`.
+    pub fn edits(&self) -> &[Edit] {
+        &self.edits
+    }
+
+    /// As Git compares for blame, line history and combined diffs, which need no context.
+    pub fn diff_without_context(&mut self, old: &[u8], new: &[u8], options: Options<'_>) -> &[Edit] {
+        let (old, new) = emit::trim_tail(old, new);
+        self.diff(old, new, options)
+    }
+
     pub fn diff(&mut self, old: &[u8], new: &[u8], options: Options<'_>) -> &[Edit] {
         let (a, b) = (&mut self.old, &mut self.new);
         let classes = self.table.load(a, b, old, new, options.whitespace);

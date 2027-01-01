@@ -128,18 +128,14 @@ impl Search {
             return Err(Error::unsupported("large pickaxe text"));
         }
         // Git searches a plain textual diff, independently of output whitespace and -I rules.
-        let edits = workspace.diff(old, new, Default::default());
+        workspace.diff(old, new, Default::default());
         for (data, before) in [(old, true), (new, false)] {
-            let mut changes = edits
-                .iter()
-                .filter(|edit| !edit.ignorable)
-                .map(|edit| if before { &edit.old } else { &edit.new })
-                .peekable();
-            for (index, line) in data.split_inclusive(|&b| b == b'\n').enumerate() {
-                while changes.next_if(|span| span.end <= index).is_some() {}
-                let Some(span) = changes.peek() else { break };
-                if span.contains(&index) && pattern.is_match(line.strip_suffix(b"\n").unwrap_or(line)) {
-                    return Ok(true);
+            for edit in workspace.edits().iter().filter(|edit| !edit.ignorable) {
+                for index in if before { edit.old.clone() } else { edit.new.clone() } {
+                    let line = workspace.line(before, data, index);
+                    if pattern.is_match(line.strip_suffix(b"\n").unwrap_or(line)) {
+                        return Ok(true);
+                    }
                 }
             }
         }

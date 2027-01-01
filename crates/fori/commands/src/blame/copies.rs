@@ -120,7 +120,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
                             }
                         }
                     };
-                    let edits = workspace.diff(bytes, fragment, self.opts.diff());
+                    let edits = workspace.diff_without_context(bytes, fragment, self.opts.diff());
                     let local = Span { source: 0..span.source.len(), ..span };
                     spans::project(
                         [local],

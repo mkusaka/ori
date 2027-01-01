@@ -428,6 +428,9 @@ fn collect<H: HashKind>(
     let limit = usize::try_from(config.integer("core.maxtreedepth", 2048)?)
         .map_err(|_| Error::invalid("invalid maximum tree depth"))?;
     let mut directories = Vec::new();
+    // Blobs are only listed by the walk, then read in one batch.
+    let mut blobs = Vec::new();
+    let mut recipes = Vec::new();
     while let Some(event) = todo.pop() {
         let Some((path, item)) = event else {
             attrs.pop();
@@ -516,7 +519,7 @@ fn collect<H: HashKind>(
                 recipe = fori_work::checkout::Smudge::select(&a, conversion)?;
             }
         }
-        let mut data = Vec::new();
+        let data = Vec::new();
         let mut stream_size = None;
         if item.mode == 0o040000 {
             if directories.len() > limit {
@@ -562,28 +565,9 @@ fn collect<H: HashKind>(
         {
             stream_size = Some(size);
         } else if !dir {
-            match reader.read(&item.id, &mut data) {
-                Ok(ObjectKind::Blob) => (),
-                Ok(_) => return Err(Error::corrupt("expected archive blob")),
-                Err(err)
-                    if matches!(err.reason(), fori_core::Reason::Missing(_))
-                        && crate::submodule::children::partial(&ctx.repo) =>
-                {
-                    wants.push(item.id);
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-            if let Some((recipe, eol)) = recipe {
-                let crlf = eol.convert(&data);
-                recipe.apply(item.id, &mut data, &mut scratch, crlf)?;
-            }
-            if substitute
-                && item.mode != 0o120000
-                && let Some(entry) = origin
-            {
-                data = expand(ctx, &data, entry, &mut described)?;
-            }
+            // As below, a blob whose name is not archived is read too.
+            blobs.push(item.id);
+            recipes.push((out.len(), recipe, substitute && item.mode != 0o120000));
         }
         let Some(path) = relative else { continue };
         if path.is_empty() && !opts.prefix.ends_with(b"/") {
@@ -600,6 +584,32 @@ fn collect<H: HashKind>(
             name.push(b'/');
         }
         out.push(Entry { id: item.id, mode: item.mode, binary, stream_size, name, data });
+    }
+    // Results, conversion and errors keep the order of the tree.
+    let bodies = objects.read_all(&blobs)?;
+    for ((id, (position, recipe, substitute)), (kind, mut data)) in blobs.into_iter().zip(recipes).zip(bodies) {
+        match kind {
+            Ok(ObjectKind::Blob) => (),
+            Ok(_) => return Err(Error::corrupt("expected archive blob")),
+            Err(err)
+                if matches!(err.reason(), fori_core::Reason::Missing(_))
+                    && crate::submodule::children::partial(&ctx.repo) =>
+            {
+                wants.push(id);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+        if let Some((recipe, eol)) = recipe {
+            let crlf = eol.convert(&data);
+            recipe.apply(id, &mut data, &mut scratch, crlf)?;
+        }
+        if substitute && let Some(entry) = origin {
+            data = expand(ctx, &data, entry, &mut described)?;
+        }
+        if let Some(entry) = out.get_mut(position).filter(|entry| entry.id == id) {
+            entry.data = data;
+        }
     }
     if let Some((_, path)) = found.iter().zip(&opts.paths).find(|(hit, _)| !**hit) {
         return Err(Error::invalid(format!("pathspec '{}' did not match any files", path.to_string_lossy())));

@@ -152,7 +152,7 @@ impl<H: HashKind> Trace<H> {
                 }
                 let old = before.map(|f| blob(store, overrides, f.id)).transpose()?.unwrap_or_default();
                 let (options, reverse) = self.diff.line_options();
-                let edits = self.workspace.diff(&old, &new, options);
+                let edits = self.workspace.diff_without_context(&old, &new, options);
                 let mut body = Vec::new();
                 let old_lines: Vec<_> = old.split_inclusive(|&b| b == b'\n').collect();
                 let new_lines: Vec<_> = new.split_inclusive(|&b| b == b'\n').collect();

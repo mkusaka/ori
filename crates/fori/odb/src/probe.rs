@@ -15,10 +15,13 @@ pub struct Abbreviations<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     loose: Loose<H>,
 }
-type Loose<H> = std::collections::HashMap<u8, Vec<Id<H>>>;
+pub(super) type Loose<H> = std::collections::HashMap<u8, Vec<Id<H>>>;
 
 impl<H: HashKind> Abbreviations<'_, H> {
     pub fn widths(&mut self, ids: &[Id<H>], minimum: usize, widths: &mut [usize]) -> Result<()> {
+        if self.store.shows() {
+            return self.store.abbreviations(ids, minimum, widths);
+        }
         self.store.measure_widths(ids, minimum, widths, &mut self.loose)
     }
 }
@@ -80,6 +83,13 @@ impl<H: HashKind> ObjectStore<H> {
 
     /// Hex widths in request order. The caller supplies the configured or automatic minimum.
     pub fn abbreviations(&self, ids: &[Id<H>], minimum: usize, widths: &mut [usize]) -> Result<()> {
+        // As in Git, a command that only shows lists each directory once, however
+        // many commits it prints.
+        if self.shows()
+            && let Ok(mut listed) = self.packs.listed.lock()
+        {
+            return self.measure_widths(ids, minimum, widths, &mut listed);
+        }
         self.measure_widths(ids, minimum, widths, &mut Loose::new())
     }
 

@@ -252,6 +252,7 @@ pub(super) fn run<H: HashKind>(
         Some(_) => Vec::new(),
         None => pack_objects::closure(&store, &mut history, &selection.exclude, &mut seen)?,
     };
+    let walked = selected.is_none();
     let included: Option<HashSet<_>> = selected.as_ref().map(|ids| ids.iter().copied().collect());
     let mut names = HashSet::new();
     let mut refs = Vec::new();
@@ -330,6 +331,8 @@ pub(super) fn run<H: HashKind>(
     header.push(b'\n');
     let storage = ctx.storage()?;
     let opts = PackOptions {
+        // A walk found Git's order. A bitmap has none.
+        preserve_order: walked,
         thin: true,
         delta_base_offset: true,
         compression: storage.pack_compression,

@@ -78,7 +78,7 @@ fn next_hunk(edits: &[Edit], mut first: usize, context: usize, inter: usize) -> 
 }
 // xdiff-interface.c drops a common suffix only for zero-context output.
 // Recover one full record boundary even when the block starts after LF.
-fn trim_tail<'a>(a: &'a [u8], b: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+pub(super) fn trim_tail<'a>(a: &'a [u8], b: &'a [u8]) -> (&'a [u8], &'a [u8]) {
     let amount = a.rchunks_exact(1024).zip(b.rchunks_exact(1024)).take_while(|(x, y)| x == y).count() * 1024;
     let tail = &a[a.len() - amount..];
     let drop = memchr::memchr(b'\n', tail).map_or(0, |pos| amount - pos - 1);

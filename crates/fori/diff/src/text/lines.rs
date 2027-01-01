@@ -141,7 +141,7 @@ impl Table {
     fn intern(&mut self, side: &mut Side, old: &[u8], new: &[u8], second: bool, range: Range<usize>, mode: Whitespace) {
         let mut start = range.start;
         let data = if second { new } else { old };
-        for line in data[range].split_inclusive(|&c| c == b'\n') {
+        for line in split_lines(&data[range]) {
             let key = mode.trim(line);
             let hash = mode.hash(key);
             let head = self.heads.get(&hash).copied();
@@ -165,6 +165,17 @@ impl Table {
             side.offsets.push(start);
         }
     }
+}
+
+/// `data.split_inclusive(|&c| c == b'\n')`, without a call for every byte.
+fn split_lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let last = data.last().is_some_and(|&c| c != b'\n').then_some(data.len());
+    let mut from = 0;
+    memchr::memchr_iter(b'\n', data).map(|i| i + 1).chain(last).map(move |end| {
+        let line = &data[from..end];
+        from = end;
+        line
+    })
 }
 
 /// Lengths of the whole lines that both texts have at their start and end.

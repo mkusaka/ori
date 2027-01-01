@@ -707,6 +707,28 @@ def batch_ahead(r):
     yield step('cat-file', '--batch-all-objects', '--batch-check', '--unordered')
 
 
+def blame_repeats(r):
+    # Lines which repeat, before a long common end: Git cuts most of that end
+    # off first, so its lines do not count when unique ones are looked for.
+    import random
+    seed(r)
+    for number in range(30, 42):
+        rng = random.Random(number)
+        line = lambda: rng.choice(['}', '    }', '', '        }', f'x{rng.randrange(40)}'])
+        old = [line() for _ in range(rng.randrange(20, 60))]
+        new = list(old)
+        for _ in range(rng.randrange(1, 5)):
+            at = rng.randrange(len(new))
+            new[at:at + rng.randrange(0, 6)] = [line() for _ in range(rng.randrange(0, 12))]
+        end = ['}' if i % 3 else '    }' for i in range(rng.choice([0, 900, 2500]))]
+        for text in (old, new):
+            r.write('f', ('\n'.join(text + end) + '\n').encode())
+            r.setup('add', 'f')
+            r.setup('commit', '-qm', str(number), '--allow-empty')
+    for args in (['-w'], ['-w', '-M1'], ['-C']):
+        yield step('blame', '-s', *args, 'f')
+
+
 def mapped_objects(r):
     seed(r)
     r.setup('tag', '-am', 'author Test <test@example.org>', 'example')
@@ -1037,7 +1059,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.gitlink-paths': gitlink_paths, 'look.mapped-objects': mapped_objects, 'look.batch-ahead': batch_ahead, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.full-diff': full_diff, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.gitlink-paths': gitlink_paths, 'look.mapped-objects': mapped_objects, 'look.blame-repeats': blame_repeats, 'look.batch-ahead': batch_ahead, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.full-diff': full_diff, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'look.rename-matrix': rename_matrix,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,

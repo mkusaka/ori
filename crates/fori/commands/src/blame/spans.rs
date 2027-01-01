@@ -90,8 +90,15 @@ pub(super) fn project(
 ) -> Result<()> {
     let mut hunks = edits.iter().peekable();
     let (mut old, mut new) = (0usize, 0usize);
+    let mut reached = 0;
     for span in suspects {
         let mut start = span.source.start;
+        // Copied lines can make two runs of one source overlap.
+        if start < reached {
+            hunks = edits.iter().peekable();
+            (old, new) = (0, 0);
+        }
+        reached = reached.max(span.source.end);
         while start < span.source.end {
             while let Some(edit) = hunks.next_if(|edit| edit.new.end <= start) {
                 (old, new) = (edit.old.end, edit.new.end);
@@ -110,6 +117,24 @@ pub(super) fn project(
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn overlapping_runs_pass_like_separate_ones() -> Result<()> {
+    // Lines copied twice from one source meet again in one list.
+    let span = |final_line, source| Span { final_line, source, ..Span::default() };
+    let edits = [Edit { old: 0..0, new: 0..2, ignorable: false }];
+    let mut spans = vec![span(0, 1..5), span(4, 3..6)];
+    let parent = pass(&mut spans, &edits)?;
+    assert_eq!(spans, [span(0, 1..2)]);
+    assert_eq!(parent, [span(1, 0..3), span(4, 1..4)]);
+    // A short run inside a long one does not hide how far the long one read.
+    let edits = [Edit { old: 3..3, new: 3..4, ignorable: false }];
+    let mut spans = vec![span(0, 0..8), span(8, 1..2), span(9, 2..3)];
+    let parent = pass(&mut spans, &edits)?;
+    assert_eq!(spans, [span(3, 3..4)]);
+    assert_eq!(parent, [span(0, 0..3), span(4, 3..7), span(8, 1..2), span(9, 2..3)]);
     Ok(())
 }
 

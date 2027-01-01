@@ -474,6 +474,8 @@ pub(super) struct Packs<H: HashKind> {
     cache: Mutex<Cache<H>>,
     pub(super) display: Vec<Mutex<Option<super::page::Cached<H>>>>,
     scratch: Mutex<Option<Scratch<H>>>,
+    /// Loose directory names already listed by a command that only shows.
+    pub(super) listed: Mutex<super::probe::Loose<H>>,
 }
 impl<H: HashKind> ObjectStore<H> {
     /// Configure a read-only command's MIDX diagnostics before its first

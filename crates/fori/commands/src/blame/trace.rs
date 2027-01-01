@@ -36,22 +36,16 @@ struct Job<H: HashKind> {
 fn enqueue<H: HashKind>(queue: &mut Vec<Job<H>>, job: Job<H>) {
     let mut at = queue.partition_point(|j| j.time < job.time);
     if let Some(last) = queue.iter().rposition(|j| j.origin.position == job.origin.position) {
-        at = last.saturating_add(1);
-        if let Some(first) =
-            queue.iter().position(|j| j.origin.position == job.origin.position && j.origin.path == job.origin.path)
+        // As in Git, a file of a commit is visited once, with all of its
+        // lines in source order, however many ways led to it.
+        if let Some(prior) =
+            queue.iter_mut().find(|j| j.origin.position == job.origin.position && j.origin.path == job.origin.path)
         {
-            // A fuzzy pass may add earlier source lines to an origin that
-            // already received unchanged lines. Incremental output follows
-            // source order, not the order of the two passes.
-            if job.lines.iter().any(|s| s.marks.ignored)
-                && let Some(prior) = queue.get_mut(first)
-            {
-                prior.lines.extend(job.lines);
-                prior.lines.sort_by_key(|s| s.source.start);
-                return;
-            }
-            at = first;
+            prior.lines.extend(job.lines);
+            prior.lines.sort_by_key(|s| s.source.start);
+            return;
         }
+        at = last.saturating_add(1);
     }
     queue.insert(at, job);
 }
@@ -370,7 +364,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
             }
             let (passed, body) = match base.data {
                 Some(body) if exact.is_none() => {
-                    let edits = workspace.diff(&body, data, diff);
+                    let edits = workspace.diff_without_context(&body, data, diff);
                     (spans::pass(&mut lines, edits)?, Some(body))
                 }
                 _ => (std::mem::take(&mut lines), None),
@@ -428,7 +422,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
                         };
                     let edits = match &appended {
                         Some(edit) => std::slice::from_ref(edit),
-                        None => workspace.diff(&body, current, diff),
+                        None => workspace.diff_without_context(&body, current, diff),
                     };
                     let passed = if ignored {
                         super::ignore::pass(&mut job.lines, &body, current, edits)?

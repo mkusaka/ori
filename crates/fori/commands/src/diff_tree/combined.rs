@@ -256,7 +256,7 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
     for (i, base) in old.iter().enumerate() {
         let bit = 1u64 << i;
         let original = lines(base);
-        for edit in workspace.diff(base, result, opts.unified.diff) {
+        for edit in workspace.diff_without_context(base, result, opts.unified.diff) {
             if edit.ignorable {
                 continue;
             }
