@@ -704,12 +704,19 @@ def play(base, trace, spec, subject, stats=None):
 
 
 def shared(ours, gits):
-    """Whether Git showed every problem. Object IDs depend on the time of the run."""
-    return {HEX.sub('ID', p) for p in ours} <= {HEX.sub('ID', p) for p in gits or ()}
+    """Whether Git showed every problem. Object IDs and what fsck meets first vary between runs."""
+    kind = lambda p: 'fsck' if p.startswith('fsck ') else HEX.sub('ID', p)
+    return {kind(p) for p in ours} <= {kind(p) for p in gits or ()}
 
 
 def like_git(case, args, item, clean, finding):
     """Where Git, as the writer from the same state, shows the same problems; None if nowhere."""
+    # Git leaves the deletions to a second program, which does not stop. Ask that one.
+    if args[:2] == ['cherry-pick', '--skip']:
+        args = ['reset', '--merge']
+    elif args[:2] == ['submodule', 'deinit']:
+        args = ['submodule--helper', *args[1:]]
+
     def has(sites, first=False):
         return shared(finding['problems'], attempt(case, overlap.GIT, args, item, sites, clean, first)[0])
 
