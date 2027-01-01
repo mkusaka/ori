@@ -211,13 +211,31 @@ pub(super) fn standard_hash(stem: &[u8]) -> Option<&[u8]> {
     stem.strip_prefix(b"pack-").or_else(|| stem.strip_prefix(b"loose-"))
 }
 
-fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Names) -> Result<Vec<Pack<H>>> {
+pub(super) fn index_names(dir: &Path) -> Result<impl Iterator<Item = Result<PathBuf>>> {
+    let entries = directory(dir).then(|| fs::read_dir(dir)).transpose().map_err(|e| Error::io("read", dir, e))?;
+    Ok(entries.into_iter().flatten().filter_map(move |entry| match entry {
+        Ok(entry) if entry.file_name().as_bytes().ends_with(b".idx") => Some(Ok(entry.path())),
+        Ok(_) => None,
+        Err(err) => Some(Err(Error::io("read", dir, err))),
+    }))
+}
+
+pub(super) fn listed_catalogs<H: HashKind>(indexes: Vec<PathBuf>) -> Result<Vec<Pack<H>>> {
+    inventory_from(indexes.into_iter().map(Ok), Vec::new(), Names::Standard)
+}
+
+fn inventory<H: HashKind>(dir: &Path, replacements: Vec<Pack<H>>, names: Names) -> Result<Vec<Pack<H>>> {
+    inventory_from(index_names(dir)?, replacements, names)
+}
+
+fn inventory_from<H: HashKind>(
+    indexes: impl IntoIterator<Item = Result<PathBuf>>,
+    mut replacements: Vec<Pack<H>>,
+    names: Names,
+) -> Result<Vec<Pack<H>>> {
     let mut packs = Vec::new();
-    if !directory(dir) {
-        return Ok(packs);
-    }
-    for entry in fs::read_dir(dir).map_err(|e| Error::io("read", dir, e))? {
-        let idx = entry.map_err(|e| Error::io("read", dir, e))?.path();
+    for idx in indexes {
+        let idx = idx?;
         if idx.extension().is_none_or(|ext| ext != "idx") {
             continue;
         }

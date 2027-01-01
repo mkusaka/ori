@@ -1,7 +1,7 @@
 use crate::prune_packed::Stamp;
 use crate::{Context, ExitStatus};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_history::{BloomWrite, Graph, Peel, peel};
+use fori_history::{BloomWrite, Graph, Peel, peel, peel_with_reader};
 use fori_odb::{ObjectStore, PackIndex};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -237,34 +237,51 @@ fn pack_tips<H: HashKind>(store: &ObjectStore<H>, path: &Path, tips: &mut Vec<Id
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Tips {
+    Explicit,
+    Automatic,
+    Condition,
+}
+
 pub(super) fn referenced<H: HashKind>(
     store: &ObjectStore<H>,
     refs: &dyn fori_refs::RefStore<H>,
     tips: &mut Vec<Id<H>>,
-    automatic: bool,
+    mode: Tips,
 ) -> Result<()> {
     let mut scratch = Vec::new();
-    // Header reads can share the pack window; tag bodies still use the
-    // ordinary verified reader.
+    // Share pack windows even across tags; peeling still verifies tag bodies.
     let mut reader = store.reader();
-    crate::ranges::ref_pages(refs, b"refs/", |page| {
+    let mut consume = |page: &mut fori_refs::RefPage<H>| {
         for row in page.rows() {
             // Automatic selection may skip an absent ref tip, not a broken tag chain or ancestor.
             let kind = match reader.header(&row.id) {
-                Err(err) if automatic && matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
+                Err(err)
+                    if !matches!(mode, Tips::Explicit) && matches!(err.reason(), fori_core::Reason::Missing(_)) =>
+                {
+                    continue;
+                }
                 other => other?.0,
             };
             if kind == ObjectKind::Commit {
                 tips.push(row.id);
             } else if kind == ObjectKind::Tag {
-                let (id, kind) = peel(store, row.id, Peel::Tags, &mut scratch)?;
+                let (id, kind) = peel_with_reader(&mut reader, row.id, Peel::Tags, &mut scratch)?;
                 if kind == ObjectKind::Commit {
                     tips.push(id);
                 }
             }
         }
         Ok(())
-    })
+    };
+    if matches!(mode, Tips::Condition) {
+        // The advisory condition needs one view of the refs. Use the strict
+        // stores above; writers still scan fresh pages and recheck their plan.
+        refs.display_pages(b"refs/", &mut consume)
+    } else {
+        crate::ranges::ref_pages(refs, b"refs/", consume)
+    }
 }
 
 pub(super) fn needed<H: HashKind>(ctx: &Context<'_>, limit: usize) -> Result<bool> {
@@ -274,7 +291,7 @@ pub(super) fn needed<H: HashKind>(ctx: &Context<'_>, limit: usize) -> Result<boo
     let store = ctx.objects::<H>()?;
     let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
     let mut tips = Vec::new();
-    referenced(&store, refs.as_ref(), &mut tips, true)?;
+    referenced(&store, refs.as_ref(), &mut tips, Tips::Condition)?;
     let graph = if ctx.repo.config.boolean("core.commitgraph", true)? {
         Graph::<H>::open_for_walk(&ctx.repo.layout.objects_dir)
     } else {
@@ -384,7 +401,8 @@ fn generate<H: HashKind>(
         // A missing parent can also be named by a tag. Defer that failure
         // until the split layout and configuration have been validated.
         let automatic = opts.maintenance.as_ref().is_some_and(|task| task.auto);
-        if let Err(err) = referenced(&store, refs.as_ref(), &mut tips, automatic) {
+        let mode = if automatic { Tips::Automatic } else { Tips::Explicit };
+        if let Err(err) = referenced(&store, refs.as_ref(), &mut tips, mode) {
             if !matches!(err.reason(), fori_core::Reason::Missing(_)) {
                 return Err(err);
             }

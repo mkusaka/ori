@@ -1365,7 +1365,7 @@ fn storage_roots<H: HashKind>(
             {
                 pending.record(Source::Kept, id);
             }
-            Ok(())
+            Ok(false)
         })?;
     }
     Ok(true)

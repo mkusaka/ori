@@ -182,13 +182,14 @@ pub(super) fn loose_files<H: HashKind>(
     root: &Path,
     mut visit: impl FnMut(&Path, Option<Id<H>>) -> Result<()>,
 ) -> Result<()> {
-    loose_entries::<H>(root, |path, id, _| visit(path, id))
+    loose_entries::<H>(root, |path, id, _| visit(path, id).map(|()| false)).map(|_| ())
 }
 
+/// Visit loose files with their directory-entry inode until one visit returns true.
 pub(super) fn loose_entries<H: HashKind>(
     root: &Path,
-    mut visit: impl FnMut(&Path, Option<Id<H>>, u64) -> Result<()>,
-) -> Result<()> {
+    mut visit: impl FnMut(&Path, Option<Id<H>>, u64) -> Result<bool>,
+) -> Result<bool> {
     use std::os::unix::fs::DirEntryExt;
     let mut path = PathBuf::from(root);
     let mut hex = Vec::with_capacity(H::LEN * 2);
@@ -209,13 +210,15 @@ pub(super) fn loose_entries<H: HashKind>(
                     None
                 };
                 path.push(name);
-                visit(&path, id, entry.ino())?;
+                if visit(&path, id, entry.ino())? {
+                    return Ok(true);
+                }
                 path.pop();
             }
         }
         path.pop();
     }
-    Ok(())
+    Ok(false)
 }
 
 fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {

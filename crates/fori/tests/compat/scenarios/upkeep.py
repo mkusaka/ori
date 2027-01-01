@@ -842,6 +842,19 @@ def maintain_auto(r):
         assert len(entries) == int(code == 0), (count, code, entries)
 
 
+def commit_auto_fallback(r):
+    seed(r)
+    r.setup('config', '--unset', 'maintenance.auto')
+    r.setup('config', 'maintenance.autoDetach', 'false')
+    r.setup('config', 'maintenance.commit-graph.auto', '1')
+    graph = r.root / '.git/objects/info/commit-graphs/commit-graph-chain'
+    yield step('commit', '--allow-empty', '-qm', 'legacy disable')
+    assert not graph.exists()
+    yield step('-c', 'maintenance.auto=true', 'commit', '--allow-empty', '-qm', 'explicit enable')
+    assert graph.is_file()
+    r.setup('commit-graph', 'verify')
+
+
 def maintain_graph(r):
     seed(r)
     task = ('maintenance', 'run', '--task=commit-graph', '--no-detach')
@@ -1024,7 +1037,7 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify, 'upkeep.reverse-reader'
          'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,
          'upkeep.maintain-refs': maintain_refs, 'upkeep.maintain-register': register,
-         'upkeep.maintain-auto': maintain_auto,
+         'upkeep.maintain-auto': maintain_auto, 'upkeep.commit-auto-fallback': commit_auto_fallback,
          'upkeep.modules-tree': special_file(b'.gitmodules', 'gitmodulesBlob'),
          'upkeep.attributes-tree': special_file(b'.gitattributes', 'gitattributesBlob'),
          'upkeep.modules-parse': special_file(b'.gitmodules', 'gitmodulesParse', b'[broken\n'),

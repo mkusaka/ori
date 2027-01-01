@@ -267,28 +267,20 @@ pub(super) fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> 
     }
     let loose = too_many_loose::<H>(root, threshold);
     let dir = root.join("pack");
-    if !loose {
-        if limit == 0 || !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    let mut packs = if loose {
+        catalogs::<H>(&dir)?
+    } else {
+        if limit == 0 {
             return Ok(None);
         }
         // Even counting orphan and kept indexes, can we exceed the limit?
         // This bound can only skip work, never authorize a collection.
-        let entries = fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))?;
-        let mut count = 0;
-        for entry in entries {
-            let entry = entry.map_err(|e| Error::io("read", &dir, e))?;
-            if entry.file_name().as_bytes().ends_with(b".idx") {
-                count += 1;
-                if count > limit {
-                    break;
-                }
-            }
-        }
-        if count <= limit {
+        let indexes = crate::prune_packed::index_names(&dir)?.collect::<Result<Vec<_>>>()?;
+        if indexes.len() <= limit {
             return Ok(None);
         }
-    }
-    let mut packs = catalogs::<H>(&dir)?;
+        crate::prune_packed::listed_catalogs::<H>(indexes)?
+    };
     if limit > 0 && packs.iter().filter(|p| !p.path.with_extension("keep").exists()).nth(limit).is_some() {
         return Ok(Some(true));
     }

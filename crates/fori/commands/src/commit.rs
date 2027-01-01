@@ -868,7 +868,11 @@ fn record<H: HashKind>(
     if rerere {
         crate::rerere::record::<H>(ctx)?;
     }
-    if let Some(auto) = upkeep {
+    let after_output = minimum.is_some()
+        && retired.is_ok()
+        && rewrite.is_none()
+        && upkeep.as_ref().is_some_and(|auto| auto.after_output(ctx));
+    if !after_output && let Some(auto) = &upkeep {
         auto.notify::<H>(ctx, opts.quiet);
     }
     let _ = ctx.commit_hook(Hook::PostCommit, opts.edit);
@@ -876,31 +880,40 @@ fn record<H: HashKind>(
         rewrite.amended_as(ctx, &*refs, &objects, format!("{old} {id}\n").as_bytes(), Some(&author));
     }
     retired?;
-    if let Some(minimum) = minimum {
-        let hex = id.hex();
-        let short = revision::abbreviated(&objects, id, &hex, minimum)?;
-        let mut subject = Vec::new();
-        crate::pretty::commit_subject(&message, &mut subject);
-        subject.extend_from_slice(&identity);
-        let title = subject.as_slice();
-        if parents.len() > 1 {
-            let name = head.name.strip_prefix(b"refs/heads/").unwrap_or(b"detached HEAD");
-            return ctx
-                .line(&[b"[".as_slice(), name, b" ", short, b"] ", title].concat())
-                .map(|()| ExitStatus::Success);
+    let output = (|| {
+        if let Some(minimum) = minimum {
+            let hex = id.hex();
+            let short = revision::abbreviated(&objects, id, &hex, minimum)?;
+            let mut subject = Vec::new();
+            crate::pretty::commit_subject(&message, &mut subject);
+            subject.extend_from_slice(&identity);
+            let title = subject.as_slice();
+            if parents.len() > 1 {
+                let name = head.name.strip_prefix(b"refs/heads/").unwrap_or(b"detached HEAD");
+                ctx.line(&[b"[".as_slice(), name, b" ", short, b"] ", title].concat())?;
+            } else {
+                summary::print_configured(
+                    ctx.out,
+                    (&objects, &mut blobs),
+                    // Ordinary commit uses the default limit, unlike sequencer summaries.
+                    (&head.name, head.id.is_none(), quote, 1000),
+                    short,
+                    title,
+                    old_tree,
+                    candidate.tree,
+                )?;
+            }
         }
-        summary::print_configured(
-            ctx.out,
-            (&objects, &mut blobs),
-            // Ordinary commit uses the default limit, unlike sequencer summaries.
-            (&head.name, head.id.is_none(), quote, 1000),
-            short,
-            title,
-            old_tree,
-            candidate.tree,
-        )?;
+        Ok(ExitStatus::Success)
+    })();
+    if after_output && let Some(auto) = upkeep {
+        let flush = ctx.out.flush();
+        auto.notify::<H>(ctx, opts.quiet);
+        output?;
+        flush.map_err(crate::output_error)?;
+        return Ok(ExitStatus::Success);
     }
-    Ok(ExitStatus::Success)
+    output
 }
 
 pub(super) fn insert_signature(body: &mut Vec<u8>, signature: &[u8], format: Format) -> Result<()> {

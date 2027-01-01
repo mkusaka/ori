@@ -289,13 +289,12 @@ fn check_tasks<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task], probe:
             Task::Loose => {
                 let limit = i64::from(gc::number(ctx, "maintenance.loose-objects.auto", 100)?);
                 let mut count = 0i64;
-                if limit > 0 {
-                    crate::count_objects::loose_files::<H>(root, |_, id| {
-                        count = count.saturating_add(i64::from(id.is_some()));
-                        Ok(())
-                    })?;
-                }
-                limit != 0 && count >= limit
+                limit < 0
+                    || limit != 0
+                        && crate::count_objects::loose_entries::<H>(root, |_, id, _| {
+                            count += i64::from(id.is_some());
+                            Ok(count >= limit)
+                        })?
             }
             Task::Incremental => {
                 gc::check_settings(ctx)?;
@@ -567,6 +566,7 @@ fn graph(ctx: &Context<'_>, run: Invocation) -> Result<ExitStatus> {
 }
 
 fn graph_needed<H: fori_core::HashKind>(ctx: &Context<'_>, limit: usize) -> Result<bool> {
+    let _probe = fori_core::trace::region("maintenance check", "commit-graph");
     let shallow = ctx.repo.layout.common_dir.join("shallow");
     if limit == 0 || !shallow.try_exists().map_err(|e| Error::io("stat", &shallow, e))? {
         return commit_graph::needed::<H>(ctx, limit);
@@ -576,7 +576,7 @@ fn graph_needed<H: fori_core::HashKind>(ctx: &Context<'_>, limit: usize) -> Resu
     let store = ctx.objects::<H>()?;
     let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
     let mut tips = Vec::new();
-    commit_graph::referenced(&store, refs.as_ref(), &mut tips, true)?;
+    commit_graph::referenced(&store, refs.as_ref(), &mut tips, commit_graph::Tips::Condition)?;
     let mut history = crate::ranges::history(ctx, &store)?;
     let mut walk = history.walk(&tips, Default::default())?;
     for _ in 0..limit {
