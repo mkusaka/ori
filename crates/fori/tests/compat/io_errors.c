@@ -298,7 +298,17 @@ WRAP(fclose)(FILE *stream) {
         errno = saved;
         return EOF;
     }
-    return REAL(fclose)(stream);
+    int fd = -1;
+#ifdef DURABILITY
+    if (getenv("OV_POWER") && (fcntl(fileno(stream),F_GETFL) & O_ACCMODE) != O_RDONLY)
+        fd = dup(fileno(stream));
+#endif
+    int result = REAL(fclose)(stream);
+    if (fd >= 0) {
+        if (!result) power_fd("image",fd);
+        REAL(close)(fd);
+    }
+    return result;
 } RECORD(fclose)
 
 #ifdef __APPLE__
@@ -308,21 +318,27 @@ WRAP(fclose)(FILE *stream) {
 #endif
 BYTES(write)(int fd, const void *data, size_t n) {
     if (descriptor_size("write",fd,(off_t)n)) return -1;
-    return REAL(write)(fd,data,n);
+    ssize_t r = REAL(write)(fd,data,n);
+    if (r > 0) power_write(fd,r,-1);
+    return r;
 } RECORD(write)
 BYTES(writev)(int fd, const struct iovec *data, int n) {
     if (descriptor("write",fd)) return -1;
-    return REAL(writev)(fd,data,n);
+    ssize_t r = REAL(writev)(fd,data,n);
+    if (r > 0) power_write(fd,r,-1);
+    return r;
 } RECORD(writev)
 #define POSITIONED(f,type,size,offset) BYTES(f)(int fd, type data, size n, offset at) { \
-    if (descriptor("write",fd)) return -1; return REAL(f)(fd,data,n,at); } RECORD(f)
+    if (descriptor("write",fd)) return -1; ssize_t r = REAL(f)(fd,data,n,at); \
+    if (r > 0) power_write(fd,r,at); return r; } RECORD(f)
 POSITIONED(pwrite,const void *,size_t,off_t)
 POSITIONED(pwritev,const struct iovec *,int,off_t)
 #ifndef __APPLE__
 POSITIONED(pwrite64,const void *,size_t,off64_t)
 POSITIONED(pwritev64,const struct iovec *,int,off64_t)
 #endif
-#define SYNC(f) WRAP(f)(int fd) { if (descriptor("fsync",fd)) return -1; return REAL(f)(fd); } RECORD(f)
+#define SYNC(f) WRAP(f)(int fd) { if (descriptor("fsync",fd)) return -1; int r = REAL(f)(fd); \
+    if (!r) power_fd("sync",fd); return r; } RECORD(f)
 SYNC(fsync)
 #ifdef DURABILITY
 /* The packed-refs writer flushes stdio before syncing the draft. libc's
@@ -332,6 +348,7 @@ WRAP(fflush)(FILE *stream) {
     if (!result && stream) {
         int saved = errno;
         descriptor("flush",fileno(stream));
+        power_fd("image",fileno(stream));
         errno = saved;
     }
     return result;
@@ -342,7 +359,9 @@ WRAP(fflush)(FILE *stream) {
 WRAP(fcntl)(int fd, int cmd, ...) {
     if (cmd == F_FULLFSYNC) {
         if (descriptor("fullfsync",fd)) return -1;
-        return REAL(fcntl)(fd,cmd);
+        int r = REAL(fcntl)(fd,cmd);
+        if (!r) power_fd("sync",fd);
+        return r;
     }
     if (cmd == F_GETFD || cmd == F_GETFL || cmd == F_GETOWN) return REAL(fcntl)(fd,cmd);
     va_list args;
@@ -381,7 +400,9 @@ RECORD(close)
 #ifdef __APPLE__
 WRAP(renamex_np)(const char *a,const char *b,unsigned int flags) {
     if (event("rename",b)) return -1;
-    return REAL(renamex_np)(a,b,flags);
+    int r = REAL(renamex_np)(a,b,flags);
+    if (!r) power("rename",AT_FDCWD,b,AT_FDCWD,a);
+    return r;
 }
 RECORD(renamex_np)
 #endif

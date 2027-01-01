@@ -1567,6 +1567,7 @@ fn receive_options(ctx: &Context<'_>) -> Result<ReceiveOptions> {
         fsync_method: storage.fsync_method,
         fsync_pack: storage.fsync_pack,
         fsync_index: storage.fsync_pack_metadata,
+        fsync_adopted: true,
         no_reverse_index: !storage.write_reverse_index,
         ..Default::default()
     })

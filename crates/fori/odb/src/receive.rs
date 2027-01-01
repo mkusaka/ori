@@ -125,6 +125,8 @@ pub struct ReceiveOptions {
     pub fsync_method: fori_core::FsyncMethod,
     pub fsync_pack: bool,
     pub fsync_index: bool,
+    /// A repack may retire source copies after adopting an existing output.
+    pub fsync_adopted: bool,
     pub workers: Option<usize>,
     /// Optional observer of bytes parsed and deltas resolved; never publishes objects.
     pub progress: Option<ReceiveProgress>,

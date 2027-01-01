@@ -105,7 +105,7 @@ fn checked_draft(file: TempFile, stamp: PackStamp) -> Result<TempFile> {
     }
     Ok(file)
 }
-fn compare(file: &fs::File, path: &Path) -> Result<PackStamp> {
+fn compare(file: &fs::File, path: &Path, sync: Option<fori_core::FsyncMethod>) -> Result<PackStamp> {
     let (other, before) = fori_core::open_regular(path).map_err(io_error)?;
     let len = file.metadata().map_err(io_error)?.len();
     let conflict = || Error::invalid(format!("different file already exists: {}", path.display()));
@@ -124,7 +124,13 @@ fn compare(file: &fs::File, path: &Path) -> Result<PackStamp> {
         }
         pos += n as u64;
     }
-    Ok(PackStamp::from(before))
+    let stamp = PackStamp::from(before);
+    if let Some(method) = sync {
+        // The draft's barrier does not cover a different inode with the same bytes.
+        fori_core::fsync_with(&other, method).map_err(|e| Error::io("sync adopted pack file", path, e))?;
+        check_adopted(path, &stamp)?;
+    }
+    Ok(stamp)
 }
 /// A transport may release only a keep it created. A standalone index-pack
 /// transfers ownership to its caller instead.
@@ -203,10 +209,13 @@ fn try_link(temp: &TempFile, path: &Path) -> Result<bool> {
 }
 
 // Only an existing file needs a generation check after waiting for its publisher.
-fn link(temp: TempFile, path: &Path) -> Result<Option<PackStamp>> {
-    let adopted = if try_link(&temp, path)? { None } else { Some(compare(temp.file(), path)?) };
-    temp.release_private()?;
-    Ok(adopted)
+fn link(temp: TempFile, path: &Path, sync: Option<fori_core::FsyncMethod>) -> Result<Option<PackStamp>> {
+    let published = try_link(&temp, path)?;
+    order::after_replacement(
+        temp,
+        |temp| if published { Ok(None) } else { compare(temp.file(), path, sync).map(Some) },
+        |draft| draft.release_private(),
+    )
 }
 
 fn check_adopted(path: &Path, stamp: &PackStamp) -> Result<()> {
@@ -284,7 +293,7 @@ pub(crate) fn install_rows<H: HashKind>(
     mode: i32,
 ) -> Result<ReceivedPack<H>> {
     let count = u32::try_from(rows.len()).map_err(|_| invalid())?;
-    install_index_files(temp, count, checksum, dir, opts, mode, |idx, _| {
+    install_index_files(temp.map(|file| (file, false)), count, checksum, dir, opts, mode, |idx, _| {
         build_sidecars(rows, checksum, idx, opts, None)
     })
 }
@@ -305,7 +314,7 @@ pub(crate) fn build_sidecars<H: HashKind>(
 
 /// Both in-memory and spilled indexes enter the same publication protocol.
 pub(crate) fn install_index_files<H: HashKind>(
-    temp: Option<TempFile>,
+    temp: Option<(TempFile, bool)>,
     count: u32,
     checksum: Id<H>,
     dir: &Path,
@@ -329,7 +338,9 @@ pub(crate) fn install_index_files<H: HashKind>(
     if exclusive && pack.try_exists().map_err(io_error)? {
         return Err(Error::invalid("pack already exists"));
     }
-    if let Some(temp) = temp {
+    let mut pack_synced = false;
+    if let Some((temp, synced)) = temp {
+        pack_synced = synced;
         files.push((temp, pack.clone()));
     }
     let (index, reverse, mtimes) = build(&idx, &rev)?;
@@ -337,11 +348,14 @@ pub(crate) fn install_index_files<H: HashKind>(
         order::sidecars(&mut files, mtimes, || pack.with_extension("mtimes"), reverse, rev, index, || idx.clone());
     // Separate private index construction from the sync and publication boundary.
     let _publication = fori_core::trace::region("fori-odb", "index-publish");
+    let pack_sync = opts.fsync_pack.then_some(opts.fsync_method);
+    let metadata_sync = opts.fsync_index.then_some(opts.fsync_method);
     let mut stamps = Vec::with_capacity(files.len());
     for (i, (file, _)) in files.iter_mut().enumerate() {
         share_file(file.file(), file.path(), mode)?;
-        if if installing && i == 0 { opts.fsync_pack } else { opts.fsync_index } {
-            fori_core::fsync_with(file.file(), opts.fsync_method).map_err(|e| Error::io("sync", file.path(), e))?;
+        let sync = if installing && i == 0 { pack_sync.filter(|_| !pack_synced) } else { metadata_sync };
+        if let Some(method) = sync {
+            fori_core::fsync_with(file.file(), method).map_err(|e| Error::io("sync", file.path(), e))?;
         }
         stamps.push(close_writer(file)?);
     }
@@ -352,7 +366,7 @@ pub(crate) fn install_index_files<H: HashKind>(
             return Err(Error::invalid("pack destination is not a regular file"));
         }
         if installing && path.try_exists().map_err(io_error)? {
-            compare(file.file(), path)?;
+            compare(file.file(), path, None)?;
         }
     }
     let marker_mode = if opts.private_markers { 0 } else { mode };
@@ -400,6 +414,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     // repack: the parent may already have scheduled it for deletion while
     // its pack-objects child would skip a newly kept pack. Only the first
     // publisher may install a keep, before the index makes the pack visible.
+    let adoption_sync = |sync: Option<_>| sync.filter(|_| opts.fsync_adopted);
     let mut files = files.into_iter().zip(stamps);
     let mut guard = None;
     let mut publishing = None;
@@ -415,7 +430,7 @@ pub(crate) fn install_index_files<H: HashKind>(
             coordinate(fd.lock())?;
             publishing = Some(fd);
         }
-        adopted = link(checked_draft(file, stamp)?, &path)?;
+        adopted = link(checked_draft(file, stamp)?, &path, adoption_sync(pack_sync))?;
         published = adopted.is_none();
         if !published && exclusive {
             return Err(Error::invalid("pack already exists"));
@@ -458,7 +473,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     // before the cruft ages have been linked.
     if cruft {
         let ((file, path), stamp) = files.next().ok_or_else(invalid)?;
-        link(checked_draft(file, stamp)?, &path)?;
+        link(checked_draft(file, stamp)?, &path, adoption_sync(metadata_sync))?;
     }
     let mut promisor = None;
     if let Some((file, path, stamp)) = marker {
@@ -503,7 +518,7 @@ pub(crate) fn install_index_files<H: HashKind>(
         if !installing && path.try_exists().map_err(io_error)? {
             file.persist(&path)?;
         } else {
-            link(file, &path)?;
+            link(file, &path, adoption_sync(metadata_sync))?;
         }
     }
     // Only an exclusive replacement may certify protection for retirement.
@@ -555,8 +570,8 @@ mod tests {
         };
         let existing = make(b"pack")?;
         let path = existing.path();
-        assert!(link(make(b"peer")?, path).is_err());
-        let stamp = link(make(b"pack")?, path)?.ok_or_else(invalid)?;
+        assert!(link(make(b"peer")?, path, None).is_err());
+        let stamp = link(make(b"pack")?, path, Some(fori_core::FsyncMethod::default()))?.ok_or_else(invalid)?;
         check_adopted(path, &stamp)?;
         make(b"pack")?.persist(path)?;
         assert!(check_adopted(path, &stamp).is_err());
@@ -575,9 +590,9 @@ mod tests {
         let checksum = hash.finish();
         temp.write_all(header).map_err(io_error)?;
         temp.write_all(checksum.as_bytes()).map_err(io_error)?;
-        assert!(link(temp, &pack)?.is_none());
+        assert!(link(temp, &pack, None)?.is_none());
         let other = TempFile::new(&dir, FileMode::ReadOnly)?;
-        assert!(link(other, &dir).is_err());
+        assert!(link(other, &dir, None).is_err());
         assert!(pack.is_file());
         // Model the other process publishing the canonical index after our pack link.
         let mut empty = b"\xfftOc\0\0\0\x02".to_vec();

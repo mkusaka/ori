@@ -325,13 +325,12 @@ impl<H: HashKind> Tip<H> {
         }
         for (path, data) in [(layer.clone(), Some(bytes)), (layer.with_extension("bitmap"), maps)] {
             if let Some(data) = data {
-                if Stamp::get(&path)?.is_none() {
+                let adopted = Stamp::get(&path)?.is_some();
+                if !adopted {
                     Sidecar::stage(&path, None, &data, sync)?.publish()?;
                 }
-                self.proof.pin(path.clone())?.ok_or_else(changed)?;
-                if fs::read(&path).map_err(|e| Error::io("read", &path, e))? != data {
-                    return Err(changed());
-                }
+                let stamp = self.proof.pin(path.clone())?.ok_or_else(changed)?;
+                crate::multi_pack_index::verify_layer_file(&path, stamp, &data, sync.filter(|_| adopted))?;
             } else if self.proof.pin(path)?.is_some() {
                 return Err(changed());
             }

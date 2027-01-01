@@ -105,6 +105,8 @@ def publications(command, events, links, writes, lists, native):
         output = 'write' if native else 'flush'
         if (output, PACKED) not in events:
             raise RuntimeError(('missing packed reference ' + output, events))
+        if native and events.count(('write', PACKED)) != 1:
+            raise RuntimeError(('tiny packed ref draft should be written as one buffer', events))
     if command in ('commit', 'update-ref'):
         logs = ['.git/logs/'+targets[-1].removeprefix('.git/')]
         if command == 'commit':

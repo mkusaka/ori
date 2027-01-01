@@ -72,6 +72,31 @@ where
     Ok(explicit || published && !output()? && !canonical()?)
 }
 
+/// Installation cannot succeed unless the selected replacement passed its barrier.
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires
+        replacement.requires((&draft,)),
+        forall|r: Result<R, E>| #[trigger] replacement.ensures((&draft,), r) && r is Ok ==> discard.requires((draft,)),
+    ensures
+        exists|r: Result<R, E>| #[trigger] replacement.ensures((&draft,), r) && match r {
+            Err(e) => ret == Err(e),
+            Ok(selected) => exists|d: Result<(), E>| #[trigger] discard.ensures((draft,), d) && match d {
+                Err(e) => ret == Err(e),
+                Ok(()) => ret == Ok(selected),
+            },
+        },
+))]
+#[inline]
+pub(super) fn after_replacement<T, R, E>(
+    draft: T,
+    replacement: impl FnOnce(&T) -> Result<R, E>,
+    discard: impl FnOnce(T) -> Result<(), E>,
+) -> Result<R, E> {
+    let selected = replacement(&draft)?;
+    discard(draft)?;
+    Ok(selected)
+}
+
 #[test]
 fn consuming_pack_and_ages_leaves_the_index_last() {
     for installing in [false, true] {

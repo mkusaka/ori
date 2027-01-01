@@ -462,7 +462,7 @@ pub(super) fn layer_bitmap<H: HashKind>(
     }
     drop(single);
     let legacy = maps.encode_layer(sum, rows, Full, true)?;
-    verify_layer_file(&path, stamp, &legacy)?;
+    verify_layer_file(&path, stamp, &legacy, None)?;
     Ok(Some(legacy))
 }
 
@@ -516,7 +516,7 @@ fn publish_layer<H: HashKind>(
             (None, None) => files.push((path, None)),
             (Some(_), None) => return Err(Error::invalid("conflicting MIDX sidecar")),
             (Some(prior), Some(data)) => {
-                verify_layer_file(&path, prior, data)?;
+                verify_layer_file(&path, prior, data, sync)?;
                 files.push((path, Some(prior)));
             }
         }
@@ -529,15 +529,27 @@ fn publish_layer<H: HashKind>(
         #[cfg(test)]
         pause();
         let installed = Stamp::get(&path)?.ok_or_else(|| Error::invalid("missing published MIDX file"))?;
-        verify_layer_file(&path, installed, data)?;
+        verify_layer_file(&path, installed, data, None)?;
         files.push((path, Some(installed)));
     }
     Ok(files)
 }
 
-fn verify_layer_file(path: &Path, stamp: Stamp, data: &[u8]) -> Result<()> {
+pub(super) fn verify_layer_file(
+    path: &Path,
+    stamp: Stamp,
+    data: &[u8],
+    sync: Option<fori_core::FsyncMethod>,
+) -> Result<()> {
     if !matches_layer_file(path, stamp, data)? {
         return Err(Error::invalid("existing MIDX layer differs"));
+    }
+    if let Some(method) = sync {
+        let file = open_layer_file(path, stamp)?;
+        fori_core::fsync_with(&file, method).map_err(|e| Error::io("sync MIDX layer", path, e))?;
+        if !stamp.matches(path) {
+            return Err(Error::invalid("MIDX layer changed"));
+        }
     }
     Ok(())
 }

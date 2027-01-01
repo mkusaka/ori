@@ -9,7 +9,7 @@ use fori_history::{Graph, GraphImage};
 use fori_odb::ObjectStore;
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -229,9 +229,19 @@ fn install_layer<H: HashKind>(
     shared: i32,
 ) -> Result<()> {
     let path = layer_path(dir, id);
-    if Stamp::get(&path)?.is_some() {
-        if fs::read(&path).map_err(|e| Error::io("read graph", &path, e))? != data {
+    if let Some(prior) = Stamp::get(&path)? {
+        let io = |e| Error::io("read graph", &path, e);
+        let (mut file, info) = fori_core::open_regular(&path).map_err(io)?;
+        let mut existing = Vec::new();
+        file.read_to_end(&mut existing).map_err(io)?;
+        if existing != data {
             return Err(Error::corrupt("existing graph differs"));
+        }
+        if let Some(method) = sync {
+            fori_core::fsync_with(&file, method).map_err(|e| Error::io("sync graph", &path, e))?;
+        }
+        if Stamp::from_metadata(&info) != prior || !prior.matches(&path) {
+            return Err(changed_graph());
         }
         return Ok(());
     }

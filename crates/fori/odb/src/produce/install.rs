@@ -240,26 +240,29 @@ impl<H: HashKind> ObjectStore<H> {
             let fingerprint = RepackReceipt::fingerprint(&rows);
             Ok((fingerprint, build_sidecars(rows, checksum, temp.path(), options, ages)?))
         };
-        let (fingerprint, files) =
-            if options.fsync_pack && before.len() >= 8 << 20 && pack.threads != 1 && fori_core::threads(2) > 1 {
-                share_file(temp.file(), temp.path(), mode)?;
-                let ready = sync_and_build(
-                    || {
-                        fori_core::fsync_with(temp.file(), options.fsync_method)
-                            .map_err(|e| Error::io("sync", temp.path(), e))
-                    },
-                    build,
-                )?;
-                // Only a successful join discharges the pack sync obligation.
-                publication.fsync_pack = false;
-                ready
-            } else {
-                build()?
-            };
-        let installed =
-            install_index_files(Some(temp), count, checksum, &self.root.join("pack"), &publication, mode, |_, _| {
-                Ok(files)
-            })?;
+        let sync_draft =
+            options.fsync_pack && before.len() >= 8 << 20 && pack.threads != 1 && fori_core::threads(2) > 1;
+        let (fingerprint, files) = if sync_draft {
+            share_file(temp.file(), temp.path(), mode)?;
+            sync_and_build(
+                || {
+                    fori_core::fsync_with(temp.file(), options.fsync_method)
+                        .map_err(|e| Error::io("sync", temp.path(), e))
+                },
+                build,
+            )?
+        } else {
+            build()?
+        };
+        let installed = install_index_files(
+            Some((temp, sync_draft)),
+            count,
+            checksum,
+            &self.root.join("pack"),
+            &publication,
+            mode,
+            |_, _| Ok(files),
+        )?;
         let after = pinned.metadata().map_err(|e| Error::io("stat", self.root.join("pack"), e))?;
         let published = (before.dev() == after.dev()
             && before.ino() == after.ino()

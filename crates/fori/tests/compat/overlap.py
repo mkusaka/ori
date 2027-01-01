@@ -54,6 +54,13 @@ TRACE = r'''
 #define REAL(f) ((__typeof__(&f))dlsym(RTLD_NEXT,#f))
 #define RECORD(f)
 #endif
+#ifdef DURABILITY
+#include "power_trace.h"
+#else
+#define power(...) ((void)0)
+#define power_fd(...) ((void)0)
+#define power_write(...) ((void)0)
+#endif
 #ifdef IO_ERRORS
 #include "io_errors.c"
 #else
@@ -143,13 +150,13 @@ static void boundary(const char *op, const char *phase, const char *path) {
 #define TWO(f) WRAP(f)(const char *a, const char *b) { \
     if (event(#f,b)) return -1; \
     boundary(#f,"rename-before",b); gate(#f,b); int r = REAL(f)(a,b); \
-    if (!r) { gate("after-" #f,b); boundary(#f,"rename-after",b); } return r; } RECORD(f)
+    if (!r) { power(#f,AT_FDCWD,b,AT_FDCWD,a); gate("after-" #f,b); boundary(#f,"rename-after",b); } return r; } RECORD(f)
 TWO(rename)
 TWO(link)
 WRAP(linkat)(int x, const char *a, int y, const char *b, int flags) {
     if (event("link",b)) return -1;
     gate("link",b); int r = REAL(linkat)(x,a,y,b,flags);
-    if (!r) { gate("after-link",b); boundary("link","rename-after",b); } return r;
+    if (!r) { power("link",y,b,x,a); gate("after-link",b); boundary("link","rename-after",b); } return r;
 }
 RECORD(linkat)
 // The linked-worktree matrix also follows deletions in child processes.
@@ -174,7 +181,8 @@ WRAP(unlink)(const char *p) {
     if (dir && lstat(p,&st)) dir = NULL;
     if (dir) deletion(dir,"before",p);
     errno = saved;
-    gate("unlink",p); int r = REAL(unlink)(p); if (!r) gate("after-unlink",p);
+    gate("unlink",p); int r = REAL(unlink)(p);
+    if (!r) { power("unlink",AT_FDCWD,p,0,NULL); gate("after-unlink",p); }
     if (dir && !r) deletion(dir,"after",p);
     return r;
 }
@@ -196,7 +204,7 @@ WRAP(unlinkat)(int fd, const char *p, int flags) {
     errno = saved;
     gate("unlink",path);
     int r = REAL(unlinkat)(fd,p,flags);
-    if (!r) gate("after-unlink",path);
+    if (!r) { power("unlink",fd,p,0,NULL); gate("after-unlink",path); }
     if (dir && !r) deletion(dir,"after",p);
     return r;
 }
@@ -206,6 +214,7 @@ WRAP(rmdir)(const char *p) {
     const char *dir = getenv("OV_MOVE_DIR");
     if (dir) deletion(dir,"rmdir-before",p);
     int r = REAL(rmdir)(p);
+    if (!r) power("unlink",AT_FDCWD,p,0,NULL);
     if (dir && !r) deletion(dir,"rmdir-after",p);
     return r;
 }
@@ -214,7 +223,7 @@ WRAP(renameat)(int x,const char *a,int y,const char *b) {
     if (event("rename",b)) return -1;
     boundary("rename","rename-before",b);
     int r = REAL(renameat)(x,a,y,b);
-    if (!r) boundary("rename","rename-after",b);
+    if (!r) { power("rename",y,b,x,a); boundary("rename","rename-after",b); }
     return r;
 }
 RECORD(renameat)
@@ -226,7 +235,7 @@ RECORD(renameat)
 #define MOVE(f) WRAP(f)(int x,const char *a,int y,const char *b,unsigned int flags) { \
     if (event("rename",b)) return -1; \
     boundary("rename","rename-before",b); gate("before-exclusive",b); int r = REAL(f)(x,a,y,b,flags); \
-    if (!r) { if (!strncmp(b,".migrated-",10)) gate("after-legacy",a); \
+    if (!r) { power("rename",y,b,x,a); if (!strncmp(b,".migrated-",10)) gate("after-legacy",a); \
         gate("after-exclusive",b); \
         const char *slash = strrchr(b,'/'); \
         if (!strcmp(slash ? slash+1 : b,"gc.pid")) gate("after-rename",b); \
@@ -242,6 +251,7 @@ FOPEN(fopen)
         if (getenv("OV_IO_CREATE") && event("create",p)) return -1; \
         gate("create",p); r = REAL(f)(p,flags,mode); if (r >= 0) gate("after-create",p); \
     } else { gate("open",p); r = REAL(f)(p,flags); } \
+    if (r >= 0 && (flags & (O_CREAT|O_TRUNC))) power_fd("image",r); \
     if (r >= 0 && (flags & O_APPEND)) gate("append",p); return r; } RECORD(f)
 OPEN(open)
 // Descriptor-relative lock creation must reach the same gates as open().
@@ -264,12 +274,13 @@ static const char *at_path(int dir, const char *p, char *path) {
     return path;
 }
 #define OPENAT(f) WRAP(f)(int dir, const char *p, int flags, ...) { \
-    if (!(flags & O_CREAT)) return REAL(f)(dir,p,flags); \
+    if (!(flags & O_CREAT)) { int r = REAL(f)(dir,p,flags); \
+        if (r >= 0 && (flags & O_TRUNC)) power_fd("image",r); return r; } \
     va_list ap; va_start(ap,flags); int mode = va_arg(ap,int); va_end(ap); \
     char buf[4096]; const char *path = at_path(dir,p,buf); \
     if (getenv("OV_IO_CREATE") && event("create",path)) return -1; \
     gate("create",path); int r = REAL(f)(dir,p,flags,mode); \
-    if (r >= 0) gate("after-create",path); return r; } RECORD(f)
+    if (r >= 0) { power_fd("image",r); gate("after-create",path); } return r; } RECORD(f)
 OPENAT(openat)
 #ifndef __APPLE__
 OPENAT(openat64)

@@ -359,22 +359,25 @@ impl<H: HashKind> Files<H> {
         let mut tmp = TempFile::create(path.with_added_extension("new"), FileMode::Normal)?;
         crate::publish::adjust(tmp.file(), path, self.shared)?;
         let err = |e| Error::io("write packed references", path, e);
-        tmp.write_all(HEADER).map_err(err)?;
+        let mut file = io::BufWriter::new(&mut tmp);
+        file.write_all(HEADER).map_err(err)?;
         for (name, (id, state)) in records {
             let peeled = match state {
                 Peel::Unknown => peel(id)?,
                 Peel::NotTag => None,
                 Peel::Peeled(id) => Some(id),
             };
-            tmp.write_all(id.hex().as_bytes())
-                .and_then(|()| tmp.write_all(b" "))
-                .and_then(|()| tmp.write_all(name.as_bytes()))
-                .and_then(|()| tmp.write_all(b"\n"))
+            file.write_all(id.hex().as_bytes())
+                .and_then(|()| file.write_all(b" "))
+                .and_then(|()| file.write_all(name.as_bytes()))
+                .and_then(|()| file.write_all(b"\n"))
                 .map_err(err)?;
             if let Some(target) = peeled {
-                writeln!(&mut tmp, "^{}", target.hex().as_str()).map_err(err)?;
+                writeln!(&mut file, "^{}", target.hex().as_str()).map_err(err)?;
             }
         }
+        file.flush().map_err(err)?;
+        drop(file);
         if let Some(method) = self.sync {
             fori_core::fsync_with(tmp.file(), method).map_err(|e| Error::io("sync packed references", path, e))?;
         }

@@ -180,7 +180,7 @@ impl<H: HashKind> Catalog<H> {
         if run.count != self.count {
             return Err(invalid());
         }
-        install_index_files(Some(temp), self.count, checksum, dir, options, mode, |_, _| {
+        install_index_files(Some((temp, false)), self.count, checksum, dir, options, mode, |_, _| {
             let index = run.index(dir, checksum, options.index_v1, options.inline_limit())?;
             let reverse = if options.no_reverse_index { None } else { Some(run.reverse(dir, checksum)?) };
             crate::discard_pack_draft(run.file)?;
