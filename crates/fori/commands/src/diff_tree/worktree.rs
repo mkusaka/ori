@@ -129,6 +129,18 @@ pub(super) struct Refresh<H: HashKind> {
     pub updates: working::Updates<H>,
 }
 
+/// A tracked file whose index entry only needs new stat data, if its content is unchanged.
+fn stale<H: HashKind>(e: &fori_index::Entry<'_, H>, f: &FileStat, policy: StatOptions, empty: bool) -> Result<bool> {
+    Ok(e.stage == 0
+        && e.mode != fori_diff::DIRECTORY
+        && !e.flags.intent_to_add
+        && !e.flags.skip_worktree
+        && !e.flags.assume_valid
+        && f.mode & 0o170000 != 0o040000
+        && e.stat.compare(e.mode, &f.stat, f.mode, policy, empty, false) != Comparison::Clean
+        && working::mode(f, Some(e.mode), policy)? == e.mode)
+}
+
 // The tree/index walk omits unchanged paths. Merge its exceptions with the
 // ordered tracked slots, retaining tree-only deletions between slots.
 pub(super) fn compare<H: HashKind>(
@@ -186,7 +198,12 @@ pub(super) fn compare<H: HashKind>(
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let timestamp = base.timestamp();
     let prefixes =
-        if command == Command::Diff { output.paths.literal_prefixes().unwrap_or_default() } else { Vec::new() };
+        // Attributes of every path are looked up, even where that fails.
+        if command == Command::Diff && !output.paths.needs_attributes() {
+            output.paths.literal_prefixes().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     let scope = fori_work::ScanScope::new(repo, &base.index, &prefixes)?;
     let mut slots = Vec::new();
     let selection = if scope.active() {
@@ -258,14 +275,8 @@ pub(super) fn compare<H: HashKind>(
                 // also refreshes clean entries outside the pathspec.
                 if refresh
                     && auto
-                    && e.stage == 0
-                    && !e.flags.intent_to_add
-                    && !e.flags.skip_worktree
-                    && !e.flags.assume_valid
                     && let Observation::Present(f) = obs
-                    && comparison.is_some_and(|(cmp, _)| cmp != Comparison::Clean)
-                    && f.mode & 0o170000 != 0o040000
-                    && working::mode(&f, Some(e.mode), policy)? == e.mode
+                    && stale(&e, &f, policy, e.id == empty)?
                 {
                     outside.push((slot, f));
                 }
@@ -638,6 +649,25 @@ pub(super) fn compare<H: HashKind>(
     }
     if updates.is_empty() || base.index.extension(b"link").is_some() || base.index.extension(b"sdir").is_some() {
         return Ok(plans);
+    }
+    if scope.active() && refresh && auto {
+        slots.clear();
+        for slot in base.index.slots() {
+            if !scope.contains(base.index.path(slot)?) {
+                slots.push(slot);
+            }
+        }
+        scan_pages(repo, &base.index, Selection::Slots(&slots), |page| {
+            for (slot, obs) in page.tracked() {
+                let e = base.index.entry(slot)?;
+                if let Observation::Present(f) = obs
+                    && stale(&e, &f, policy, e.id == empty)?
+                {
+                    outside.push((slot, f));
+                }
+            }
+            Ok(())
+        })?;
     }
     for (slot, file) in outside {
         let entry = base.index.entry(slot)?;

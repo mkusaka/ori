@@ -187,10 +187,14 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
             rules.push(e.path.strip_suffix(b"/.gitignore").unwrap_or_default(), path.into(), &data);
         }
     }
-    let prefixes = opts.patterns.as_ref().map_or_else(
-        || opts.specs.iter().map(|(name, _)| name.clone()).collect(),
-        |spec| spec.literal_prefixes().unwrap_or_default(),
-    );
+    // A pattern without a fixed prefix can match anywhere.
+    let mut prefixes: Vec<_> = opts.specs.iter().map(|(name, _)| name.clone()).collect();
+    if let Some(spec) = &opts.patterns {
+        match spec.literal_prefixes().filter(|_| !spec.needs_attributes()) {
+            Some(more) => prefixes.extend(more),
+            None => prefixes.clear(),
+        }
+    }
     let scope = if opts.excludes.is_none() {
         fori_work::ScanScope::new(&ctx.repo, &base.index, &prefixes)?
     } else {

@@ -490,7 +490,8 @@ fn collect<H: HashKind>(
         if opts.paths.is_some() && opts.untracked == Untracked::Normal { Untracked::All } else { opts.untracked };
     let timed = opts.long && opts.untracked != Untracked::No && advice(&ctx.repo.config, "advice.statusuoption")?;
     let started = timed.then(std::time::Instant::now);
-    let prefixes = opts.paths.as_ref().and_then(fori_repo::Pathspec::literal_prefixes).unwrap_or_default();
+    let prefixes =
+        opts.paths.as_ref().filter(|p| !p.needs_attributes()).and_then(|p| p.literal_prefixes()).unwrap_or_default();
     let status_scan = |base: &Snapshot<H>| {
         if !opts.preview && !opts.stash_refresh && opts.ignored.is_none() && !opts.removing_worktree {
             let scope = fori_work::ScanScope::new(&ctx.repo, &base.index, &prefixes)?;

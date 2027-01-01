@@ -967,7 +967,11 @@ fn create_inner<H: HashKind>(
         })?;
     }
     let policy = index::policy(ctx)?;
-    let prefixes = if scoped && include.is_some() { spec.literal_prefixes().unwrap_or_default() } else { Vec::new() };
+    let prefixes = if scoped && include.is_some() && !spec.needs_attributes() {
+        spec.literal_prefixes().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let scope = fori_work::ScanScope::new(&ctx.repo, index, &prefixes)?;
     let (scan, empty_dirs) = if let Some(mode) = include.filter(|_| push && !scoped) {
         fori_work::scan_with_empty(&ctx.repo, index, mode)?
