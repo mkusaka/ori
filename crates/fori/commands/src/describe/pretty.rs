@@ -62,6 +62,8 @@ impl<'a, H: HashKind> Description<'a, H> {
             None => revision::minimum(&ctx.repo.config, store)?,
         };
         let names = names(ctx, &options, store)?;
+        // A commit without a description leaves the placeholder empty; only the command fails.
+        options.always = true;
         let history = ranges::history(ctx, store)?;
         Ok(Self { options, names, history, width })
     }

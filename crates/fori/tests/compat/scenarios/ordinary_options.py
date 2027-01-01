@@ -4018,6 +4018,9 @@ def dirty_rebase(r):
 
 def describe_no_match(r):
     seed(r)
+    for pattern in ('%(describe)', '%(describe:tags)'):
+        yield step('log', '--pretty=%h ' + pattern + '|')
+    yield step('describe')
     r.setup('tag', 'v1')
     r.write('a', b'second\n')
     r.setup('commit', '-qam', 'second')
