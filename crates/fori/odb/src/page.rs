@@ -214,6 +214,25 @@ impl<H: HashKind> Reader<'_, H> {
         self.display_bytes(id, into, |_, _, _| Ok(())).map(|(kind, _)| kind)
     }
 
+    /// Read a bounded page of headers in pack order, returning each result
+    /// at its input ordinal. No object body is decoded for the output.
+    pub fn headers_in_pack_order(
+        &mut self,
+        ids: &[Id<H>],
+    ) -> Result<impl Iterator<Item = Result<(ObjectKind, u64)>> + use<H>> {
+        let catalog = self.store.indexes(false)?;
+        let mut order = Vec::with_capacity(ids.len());
+        pack_order(Some(&catalog), ids, &mut order);
+        let mut results = Vec::with_capacity(ids.len());
+        results.resize_with(ids.len(), || None);
+        for (_, _, at) in order {
+            if let Some((id, result)) = ids.get(at).zip(results.get_mut(at)) {
+                *result = Some(self.header(id));
+            }
+        }
+        Ok(results.into_iter().map(|result| result.ok_or_else(|| Error::corrupt("object batch lost a header"))?))
+    }
+
     /// Performs all requests, including those following a failed read. The iterator
     /// has exactly one result per input ID; no errors are raised out of order.
     pub fn read_into<'a>(

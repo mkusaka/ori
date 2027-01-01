@@ -74,11 +74,11 @@ fn compare<H: HashKind>(
     let mut opts = Options { reverse: true, ..Default::default() };
     opts.parents.max = Some(1);
     let mut walk = history.excluding(&[head], &excluded, opts)?;
-    while walk.read_page(Need::Bodies, 256, &mut page)? {
-        for (id, raw) in page.bodies() {
-            let commit = Commit::<H>::parse(raw)?;
-            let base = crate::patch_id::parent_tree(store, walk.overrides(), id, &commit, &mut buf)?;
-            let sign = if patches.contains(store, base, commit.tree)? { b'-' } else { b'+' };
+    let need = if verbose { Need::Bodies } else { Need::Ids };
+    while walk.read_page(need, 256, &mut page)? {
+        let bodies = page.bodies().map(|(_, raw)| raw).map(Some).chain(std::iter::repeat(None));
+        for (&id, raw) in page.ids().iter().zip(bodies) {
+            let sign = if patches.contains_commit(store, &mut walk, id, &mut buf)? { b'-' } else { b'+' };
             out.extend_from_slice(&[sign, b' ']);
             let hex = id.hex();
             if minimum >= 2 * H::LEN {
@@ -86,7 +86,8 @@ fn compare<H: HashKind>(
             } else {
                 out.extend_from_slice(revision::abbreviated(store, id, &hex, minimum)?);
             }
-            if verbose {
+            if let Some(raw) = raw {
+                let commit = walk.display_commit(id, raw)?;
                 let raw = utf8.convert(commit.encoding(), raw, &mut converted)?;
                 let commit = Commit::<H>::parse(raw)?;
                 out.push(b' ');

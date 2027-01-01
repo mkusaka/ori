@@ -639,19 +639,16 @@ fn missing_batch_info(err: &Error) -> bool {
 impl Batch<'_> {
     fn check_all_headers<H: HashKind>(
         &self,
-        store: &ObjectStore<H>,
         reader: &mut fori_odb::Reader<'_, H>,
-        ids: &mut [Id<H>],
+        ids: &[Id<H>],
         out: &mut dyn Write,
     ) -> Result<()> {
         // A large pack exceeds the reader's block cache. Read bounded pages
         // in offset order, but keep the public listing in object ID order.
-        let mut headers = Vec::new();
-        for page in ids.chunks_mut(32_768) {
-            store.sort_by_place(page)?;
-            headers.extend(page.iter().map(|&id| (id, reader.header(&id))));
-            headers.sort_unstable_by_key(|&(id, _)| id);
-            for (id, info) in headers.drain(..) {
+        // A small page revisits most of a large pack in each pass. Keep
+        // metadata, not bodies, so a page can cover a typical full pack.
+        for page in ids.chunks(512 * 1024) {
+            for (&id, info) in page.iter().zip(reader.headers_in_pack_order(page)?) {
                 match info {
                     Ok((kind, size)) => write!(out, "{id} {} {size}", kind.name()),
                     Err(e) if missing_batch_info(&e) => write!(out, "{id} missing"),
@@ -697,7 +694,7 @@ impl Batch<'_> {
                     [Field::Name, Field::Text(b" "), Field::Type, Field::Text(b" "), Field::Size]
                 )
             {
-                return self.check_all_headers(store, &mut answers.reader, &mut ids, ctx.out);
+                return self.check_all_headers(&mut answers.reader, &ids, ctx.out);
             }
             if self.unordered {
                 store.sort_by_place(&mut ids)?;

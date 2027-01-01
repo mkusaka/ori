@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
 mod upstream;
 pub(crate) use trees::Fingerprints;
-pub(crate) use upstream::{Upstream, parent_tree};
+pub(crate) use upstream::{Upstream, parent_tree, patch_trees};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {

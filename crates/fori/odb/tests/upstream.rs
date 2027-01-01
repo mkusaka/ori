@@ -1678,6 +1678,14 @@ fn packed<H: HashKind>() -> Test {
         ids.reverse();
         let mut reader = store.reader();
         let mut page = fori_odb::Batch::new(usize::MAX);
+        let mut header_ids = ids.clone();
+        header_ids.push(Id::null());
+        let mut headers = reader.headers_in_pack_order(&header_ids)?;
+        for (_, expected) in objects.iter().rev() {
+            assert_eq!(headers.next().transpose()?, Some((ObjectKind::Blob, expected.len() as u64)));
+        }
+        assert!(matches!(headers.next(), Some(Err(e)) if matches!(e.reason(), fori_core::Reason::Missing(_))));
+        assert!(headers.next().is_none());
         for (result, (_, expected)) in reader.read_into(&ids, &mut page).zip(objects.iter().rev()) {
             let fori_odb::Body::Bytes(kind, data) = result? else { panic!("unbounded page") };
             assert_eq!(kind, ObjectKind::Blob);

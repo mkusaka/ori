@@ -3584,6 +3584,11 @@ def cherry_fork(r):
 
 def cherry(r):
     cherry_fork(r)
+    # Both local patches change the same path, but only one full patch matches.
+    for verbose in ((), ('-v',)):
+        yield step('cherry', *verbose, 'side', 'main')
+    for side in ('--left-only', '--right-only'):
+        yield step('rev-list', '--cherry-pick', side, 'main...side')
     for arg in ('--cherry-mark', '--cherry-pick', '--left-only', '--right-only'):
         yield step('rev-list', '--left-right', arg, 'main...side')
     yield step('rev-list', '--cherry-mark', '--left-right', '--count', 'main...side')

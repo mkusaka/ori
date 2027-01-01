@@ -1,6 +1,6 @@
-use crate::{Context, ExitStatus, output_error, ranges, revision, stage::Store};
+use crate::{Context, ExitStatus, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_diff::{ReadTrees, TreeIter, quote_path, tree_to_tree_bounded};
+use fori_diff::{Item, ReadTrees, TreeIter, quote_path, tree_to_tree_bounded};
 use fori_history::{History, Peel, Position, peel};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -24,7 +24,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let objects = ctx.display_objects::<H>()?;
+    let mut objects = ctx.display_objects::<H>()?;
+    objects.reuse_display_bodies();
     let mut history = ranges::history(ctx, &objects)?;
     let mut range = ranges::Range::default();
     let mut opts = Options::default();
@@ -139,9 +140,10 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     };
     let tip = history.position(tip)?;
     let excluded = history.ancestors(&range.negative, None)?;
-    let store = Store(&objects);
+    let store = Trees(std::cell::RefCell::new(objects.reader()));
     let mut names = Vec::new();
-    opts.collect(&store, history.get(tip)?.tree, &mut Vec::new(), &mut names, 0)?;
+    let initial_tree = history.get(tip)?.tree;
+    opts.collect(&store, initial_tree, &mut Vec::new(), &mut names, 0)?;
     let ids: HashMap<&[u8], usize> = names.iter().enumerate().map(|(i, name)| (name.as_slice(), i)).collect();
     let rank = ranks(&names)?;
     // An unlisted directory only matters as one changed entry.
@@ -151,10 +153,20 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             parents_of.insert(name.get(..end).ok_or_else(bad)?);
         }
     }
+    let mut tree_bytes = Vec::new();
+    let mut initial = vec![None; names.len()];
+    let mut previous = vec![None; names.len()];
+    // An active root entry still has its initial mode and ID. Testing it
+    // against the parent doesn't require decoding the child tree again.
+    let root_entries = !names.is_empty()
+        && parents_of.is_empty()
+        && ids.len() == names.len()
+        && read_root(&store, initial_tree, &ids, &mut tree_bytes, &mut initial)?;
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut line = Vec::new();
     let mut pending = Pending::default();
     let mut parents = Vec::new();
+    let mut changed = vec![false; names.len()];
     pending.add(&mut history, tip, (0..names.len()).collect())?;
     while let Some((_, _, _, pos)) = pending.queue.pop() {
         let mut active = pending.paths.remove(&pos).ok_or_else(bad)?;
@@ -167,21 +179,41 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             parents.clear();
             parents.extend_from_slice(commit.parents);
             for &parent in &parents {
-                let mut changed = HashSet::new();
-                let (old, listed) = (history.get(parent)?.tree, |dir: &[u8]| parents_of.contains(dir));
-                tree_to_tree_bounded(&store, Some(old), Some(tree), 2048, listed, |change| {
-                    let mut path = change.path;
-                    loop {
-                        if let Some(&i) = ids.get(path) {
-                            changed.insert(i);
-                        }
-                        let Some(end) = path.iter().rposition(|&b| b == b'/') else { break };
-                        path = path.get(..end).ok_or_else(bad)?;
-                    }
-                    Ok(())
-                })?;
+                let old = history.get(parent)?.tree;
+                let direct =
+                    old != tree && root_entries && read_root(&store, old, &ids, &mut tree_bytes, &mut previous)?;
+                if old != tree && !direct {
+                    changed.fill(false);
+                    tree_to_tree_bounded(
+                        &store,
+                        Some(old),
+                        Some(tree),
+                        2048,
+                        |dir| parents_of.contains(dir),
+                        |change| {
+                            let mut path = change.path;
+                            loop {
+                                if let Some(&i) = ids.get(path) {
+                                    *changed.get_mut(i).ok_or_else(bad)? = true;
+                                }
+                                let Some(end) = path.iter().rposition(|&b| b == b'/') else { break };
+                                path = path.get(..end).ok_or_else(bad)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
                 // Give a path to the first parent that already had this version.
-                let inherited = active.extract_if(.., |i| !changed.contains(i)).collect();
+                let inherited = active
+                    .extract_if(.., |i| {
+                        old == tree
+                            || if direct {
+                                initial.get(*i) == previous.get(*i)
+                            } else {
+                                changed.get(*i) == Some(&false)
+                            }
+                    })
+                    .collect();
                 pending.add(&mut history, parent, inherited)?;
                 if active.is_empty() {
                     break;
@@ -210,6 +242,38 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         }
     }
     Ok(ExitStatus::Success)
+}
+
+struct Trees<'a, H: HashKind>(std::cell::RefCell<fori_odb::Reader<'a, H>>);
+
+impl<H: HashKind> ReadTrees<H> for Trees<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        if self.0.borrow_mut().read_display(&id, out)? != ObjectKind::Tree {
+            return Err(Error::corrupt("expected tree"));
+        }
+        Ok(())
+    }
+}
+
+fn read_root<H: HashKind>(
+    store: &impl ReadTrees<H>,
+    tree: Id<H>,
+    paths: &HashMap<&[u8], usize>,
+    bytes: &mut Vec<u8>,
+    entries: &mut [Option<Item<H>>],
+) -> Result<bool> {
+    entries.fill(None);
+    store.read_tree(tree, bytes)?;
+    for row in TreeIter::<H>::new(bytes) {
+        let row = row?;
+        if let Some(&i) = paths.get(row.name)
+            && entries.get_mut(i).ok_or_else(bad)?.replace(row.item).is_some()
+        {
+            // A malformed tree can have a file and directory with the same name.
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn bad() -> Error {
@@ -250,7 +314,7 @@ impl Pending {
 impl Options {
     fn collect<H: HashKind>(
         &self,
-        store: &Store<'_, H>,
+        store: &impl ReadTrees<H>,
         tree: Id<H>,
         path: &mut Vec<u8>,
         names: &mut Vec<Vec<u8>>,

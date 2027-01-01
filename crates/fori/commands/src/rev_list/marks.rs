@@ -1,4 +1,4 @@
-use super::{Context, Listing, output_error, ranges, revision};
+use super::{Context, Listing, output_error, ranges};
 use crate::patch_id::Upstream;
 use crate::pretty::display_parents;
 use fori_core::{HashKind, Id, Result};
@@ -44,8 +44,12 @@ pub(super) fn select<'h, 's, H: HashKind>(
     let mut comparison = if (list.cherry_pick || list.cherry_mark) && !range.left.is_empty() {
         let [a, b] = range.tips.as_slice() else { return Err(fori_core::Error::unsupported("multiple cherry ranges")) };
         Some((
-            Upstream::filtered(store, history, *a, *b, &paths, Some(&include))?,
-            Upstream::filtered(store, history, *b, *a, &paths, Some(&include))?,
+            (list.only_left != Some(true))
+                .then(|| Upstream::filtered(store, history, *a, *b, &paths, Some(&include)))
+                .transpose()?,
+            (list.only_left != Some(false))
+                .then(|| Upstream::filtered(store, history, *b, *a, &paths, Some(&include)))
+                .transpose()?,
         ))
     } else {
         None
@@ -76,23 +80,17 @@ pub(super) fn select<'h, 's, H: HashKind>(
             continue;
         }
         let mut same = false;
-        if comparison.is_some() || search.is_some() {
+        if let Some((a, b)) = &mut comparison
+            && let Some(index) = if side { b } else { a }
+        {
+            same = index.contains_commit(store, &mut walk, id, &mut parents)?;
+        }
+        if !(same && list.cherry_pick)
+            && let Some(filter) = &search
+        {
             store.read(&walk.overrides().resolve(id)?, &mut raw)?;
-            let commit = Commit::<H>::parse(&raw)?;
-            if let Some((a, b)) = &mut comparison {
-                let mut effective = display_parents(&commit, walk.graft_parents(id));
-                let parent = effective.next();
-                if effective.next().is_none() {
-                    let base = parent
-                        .map(|p| revision::tree(store, walk.overrides().resolve(p)?, &mut scratch))
-                        .transpose()?;
-                    same = if side { b } else { a }.contains(store, base, commit.tree)?;
-                }
-            }
-            if !(same && list.cherry_pick)
-                && let Some(filter) = &search
-                && !filter.matches(&raw, commit.message(), &plain, &mut scratch)?
-            {
+            let commit = walk.display_commit(id, &raw)?;
+            if !filter.matches(&raw, commit.message(), &plain, &mut scratch)? {
                 continue;
             }
         }

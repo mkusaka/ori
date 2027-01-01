@@ -24,6 +24,15 @@ def modified(r):
     r.setup('merge', '-qm', 'merge', 'left')
     yield step('last-modified')
     yield step('last-modified', '-rt')
+    r.setup('update-index', '--chmod=+x', 'file')
+    r.setup('commit', '-qm', 'same blob, different mode')
+    yield step('last-modified')
+    r.setup('rm', '-f', 'file')
+    r.write('file/nested', b'base\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'file becomes directory')
+    yield step('last-modified')
+    yield step('last-modified', '-rt')
 
 
 def ingest(r):

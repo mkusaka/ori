@@ -1,9 +1,9 @@
 //! Compare two sides of a revision range. Only load the changed blobs when
 //! both sides contain a patch with the same paths and mode transitions.
 use super::Fingerprints;
-use crate::{revision, show::Trees};
+use crate::revision;
 use fori_core::{HashKind, Id, Result};
-use fori_history::{Commit, History, Need, Options, Page};
+use fori_history::{Commit, History, Options, Walk};
 use fori_odb::ObjectStore;
 use std::collections::HashMap;
 
@@ -17,6 +17,21 @@ pub(crate) fn parent_tree<H: HashKind>(
 ) -> Result<Option<Id<H>>> {
     let parent = crate::pretty::display_parents(commit, overrides.parents(id)).next();
     parent.map(|p| revision::tree(store, overrides.resolve(p)?, scratch)).transpose()
+}
+
+type PatchTrees<H> = (Option<Id<H>>, Id<H>);
+
+pub(crate) fn patch_trees<H: HashKind>(
+    walk: &mut Walk<'_, '_, H>,
+    id: Id<H>,
+    parents: &mut Vec<Id<H>>,
+) -> Result<Option<PatchTrees<H>>> {
+    let tree = walk.commit_edges(id, parents)?;
+    match parents.as_slice() {
+        [] => Ok(Some((None, tree))),
+        [parent] => Ok(Some((Some(walk.commit_tree(*parent)?), tree))),
+        _ => Ok(None),
+    }
 }
 
 struct Candidate<H: HashKind> {
@@ -53,18 +68,30 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         let mut opts = Options { paths: paths.to_vec(), ..Default::default() };
         opts.parents.max = Some(1);
         let mut walk = history.excluding(&[upstream], &[head], opts)?;
-        let mut page = Page::default();
-        let mut scratch = Vec::new();
-        let trees = Trees::new(store);
-        while walk.read_page(Need::Bodies, 256, &mut page)? {
-            for (id, raw) in page.bodies() {
-                let commit = Commit::<H>::parse(raw)?;
-                let base = parent_tree(store, walk.overrides(), id, &commit, &mut scratch)?;
-                let header = result.fingerprints.compute_in(store, &trees, base, commit.tree, true)?;
-                result.entries.entry(header).or_default().push(Candidate { base, tree: commit.tree, digest: None });
+        let mut parents = Vec::new();
+        while let Some(id) = walk.next().transpose()? {
+            if let Some((base, tree)) = patch_trees(&mut walk, id, &mut parents)? {
+                let header = result.fingerprints.compute(store, base, tree, true)?;
+                result.entries.entry(header).or_default().push(Candidate { base, tree, digest: None });
             }
         }
         Ok(result)
+    }
+
+    pub(crate) fn contains_commit(
+        &mut self,
+        store: &ObjectStore<H>,
+        walk: &mut Walk<'_, '_, H>,
+        id: Id<H>,
+        parents: &mut Vec<Id<H>>,
+    ) -> Result<bool> {
+        if self.entries.is_empty() {
+            return Ok(false);
+        }
+        match patch_trees(walk, id, parents)? {
+            Some((base, tree)) => self.contains(store, base, tree),
+            None => Ok(false),
+        }
     }
 
     // Only a matching header can force cherry to read the corresponding blobs.
@@ -78,17 +105,13 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         let mut opts = Options::default();
         opts.parents.max = Some(1);
         let mut walk = history.excluding(&[head], excluded, opts)?;
-        let mut page = Page::default();
-        let mut raw = Vec::new();
-        let reader = Trees::new(store);
+        let mut parents = Vec::new();
         let mut trees = std::collections::BTreeSet::new();
-        while walk.read_page(Need::Bodies, 256, &mut page)? {
-            for (id, bytes) in page.bodies() {
-                let commit = Commit::<H>::parse(bytes)?;
-                let base = parent_tree(store, walk.overrides(), id, &commit, &mut raw)?;
-                let header = self.fingerprints.compute_in(store, &reader, base, commit.tree, true)?;
+        while let Some(id) = walk.next().transpose()? {
+            if let Some((base, tree)) = patch_trees(&mut walk, id, &mut parents)? {
+                let header = self.fingerprints.compute(store, base, tree, true)?;
                 if let Some(matches) = self.entries.get(&header) {
-                    trees.insert((base, commit.tree));
+                    trees.insert((base, tree));
                     trees.extend(matches.iter().map(|c| (c.base, c.tree)));
                 }
             }
@@ -110,9 +133,9 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         if self.entries.is_empty() {
             return Ok(false);
         }
-        let header = self.fingerprints.compute(store, base, tree, true)?;
-        let Some(matches) = self.entries.get_mut(&header) else { return Ok(false) };
-        let digest = self.fingerprints.compute(store, base, tree, false)?;
+        let delta = self.fingerprints.prepare(store, base, tree)?;
+        let Some(matches) = self.entries.get_mut(&delta.header) else { return Ok(false) };
+        let digest = self.fingerprints.digest(store, delta)?;
         for item in matches {
             if item.digest.is_none() {
                 item.digest = Some(self.fingerprints.compute(store, item.base, item.tree, false)?);

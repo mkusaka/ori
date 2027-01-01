@@ -601,11 +601,17 @@ impl<H: HashKind> Inventory<H> {
         opts: &Options,
     ) -> Result<()> {
         let mut bytes = Vec::new();
-        for id in std::mem::take(&mut self.inspect_order) {
+        let mut order = std::mem::take(&mut self.inspect_order);
+        if checker.is_none() {
+            order.retain(|id| {
+                !self.nodes.get(id).is_some_and(|node| node.reachable || node.damaged == Some(Damage::Hash))
+            });
+            if order.len() >= 512 && !opts.verbose {
+                let _ = store.sort_by_place(&mut order);
+            }
+        }
+        for id in order {
             if checker.is_none() {
-                if self.nodes.get(&id).is_some_and(|node| node.reachable || node.damaged == Some(Damage::Hash)) {
-                    continue;
-                }
                 match reader.header(&id) {
                     Ok((ObjectKind::Blob, _)) => {
                         self.found(id, Some(ObjectKind::Blob));
