@@ -543,6 +543,41 @@ impl<H: HashKind> Graph<H> {
         Ok(self.find(id)?.is_some())
     }
 
+    /// Within one layer, parents already name graph rows. Avoid translating
+    /// each row into an object ID and binary-searching for it again.
+    pub(crate) fn is_ancestor(&self, ancestor: Id<H>, tip: Id<H>) -> Option<bool> {
+        let [layer] = self.layers.as_slice() else { return None };
+        let target = layer.locate(ancestor)?;
+        let floor = layer.entry(target, self.corrected)?.generation;
+        let start = layer.locate(tip)?;
+        if floor == 0 {
+            return None;
+        }
+        let mut stack = vec![start];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(pos) = stack.pop() {
+            if pos == target {
+                return Some(true);
+            }
+            if !seen.insert(pos) {
+                continue;
+            }
+            let row = layer.entry(pos, self.corrected)?;
+            if row.generation == 0 {
+                return None;
+            }
+            if row.generation >= floor {
+                let begin = stack.len();
+                for parent in row.parents() {
+                    layer.id(parent)?;
+                    stack.push(parent);
+                }
+                stack[begin..].reverse();
+            }
+        }
+        Some(false)
+    }
+
     pub(crate) fn find(&self, id: Id<H>) -> fori_core::Result<Option<Entry<'_, H>>> {
         for layer in self.layers.iter().rev() {
             let Some(local) = layer.locate(id) else { continue };

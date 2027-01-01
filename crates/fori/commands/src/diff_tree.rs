@@ -1273,15 +1273,18 @@ fn compare_with_ancestry<H: HashKind>(
     let mut work_blob = None;
     let (before, after) = match (command, revs, opts.cached) {
         (_, [first, rest @ ..], _) if opts.merge_base => {
-            let commit = |name: &[u8]| {
+            let mut scratch = Vec::new();
+            let mut commit = |name: &[u8]| {
                 let id = resolve(name)?;
-                if command == Command::Diff && peel(&store, id, Peel::Tags, &mut Vec::new())?.1 == ObjectKind::Blob {
-                    return Ok(None);
+                let (peeled, kind) = peel(&store, id, Peel::Tags, &mut scratch)?;
+                match kind {
+                    ObjectKind::Commit => Ok(Some(peeled)),
+                    ObjectKind::Blob if command == Command::Diff => Ok(None),
+                    ObjectKind::Tree if peeled == id => {
+                        Err(Error::invalid(format!("{} is a tree, not a commit", id.hex().as_str())))
+                    }
+                    _ => Err(Error::invalid("unexpected object type")),
                 }
-                if store.header(&id)?.0 == ObjectKind::Tree {
-                    return Err(Error::invalid(format!("{} is a tree, not a commit", id.hex().as_str())));
-                }
-                peel(&store, id, Peel::To(ObjectKind::Commit), &mut Vec::new()).map(|r| Some(r.0))
             };
             let left = commit(first)?;
             let right = commit(rest.first().copied().unwrap_or(b"HEAD"))?;

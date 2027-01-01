@@ -1473,6 +1473,9 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
     );
     assert!(history.is_ancestor(common, right)?);
     assert!(!history.is_ancestor(left, right)?);
+    for (ancestor, tip) in [(common, right), (left, right), (right, common), (right, right)] {
+        assert_eq!(history.is_ancestor_for_display(ancestor, tip)?, history.is_ancestor(ancestor, tip)?);
+    }
     let counts = history.ahead_behind(left, right)?;
     assert_eq!(
         format!("{}\t{}\n", counts.ahead, counts.behind),

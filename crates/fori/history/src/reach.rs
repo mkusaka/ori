@@ -234,7 +234,11 @@ impl<H: HashKind> History<'_, H> {
     }
 
     pub fn merge_base(&mut self, first: Id<H>, other: Id<H>) -> Result<Option<Id<H>>> {
-        Ok(self.bases(first, &[other], true)?.first().copied())
+        self.first_merge_base(first, &[other])
+    }
+
+    pub fn first_merge_base(&mut self, first: Id<H>, others: &[Id<H>]) -> Result<Option<Id<H>>> {
+        Ok(self.bases(first, others, true)?.first().copied())
     }
 
     /// The caller supplies the oldest old tip followed by the new tips from the reflog,

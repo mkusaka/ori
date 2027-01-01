@@ -296,8 +296,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 fn listed_head<H: HashKind>(store: &dyn RefStore<H>, name: &[u8]) -> Result<(Id<H>, Option<Target<H>>)> {
     let head = RefName::new(name)?;
     match store.read(head) {
-        Ok(Some(Target::Symbolic(_))) => {
-            let resolved = store.resolve(head)?;
+        Ok(target @ Some(Target::Symbolic(_))) => {
+            let resolved = fori_refs::Resolved::follow(head, target, |name| store.read(name))?;
             Ok((resolved.id.unwrap_or_else(Id::null), Some(Target::Symbolic(resolved.name))))
         }
         Ok(Some(Target::Direct(id, peel))) => Ok((id, Some(Target::Direct(id, peel)))),

@@ -208,7 +208,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) -> Result<ExitStatus> {
     // As in Git, an archive does not hash packed bodies again.
-    let objects = ctx.display_objects::<H>()?;
+    let mut objects = ctx.display_objects::<H>()?;
+    objects.reuse_display_bodies();
     let rev = revision::resolve::<H>(ctx, name)?;
     let mut raw = Vec::new();
     let (id, kind) = peel(&objects, rev.id, Peel::Tags, &mut raw)?;
@@ -431,6 +432,7 @@ fn collect<H: HashKind>(
     // Blobs are only listed by the walk, then read in one batch.
     let mut blobs = Vec::new();
     let mut recipes = Vec::new();
+    let mut blob_sizes = [None; 256];
     while let Some(event) = todo.pop() {
         let Some((path, item)) = event else {
             attrs.pop();
@@ -556,19 +558,24 @@ fn collect<H: HashKind>(
             if let Some(children) = todo.get_mut(start..) {
                 children.reverse();
             }
-        } else if stream
-            && matches!(item.mode, 0o100644 | 0o100755)
-            && recipe.is_none()
-            && !substitute
-            && !external
-            && let (ObjectKind::Blob, size) = reader.header(&item.id)?
-            && size > threshold
-        {
-            stream_size = Some(size);
         } else if !dir {
-            // As below, a blob whose name is not archived is read too.
-            blobs.push(item.id);
-            recipes.push((out.len(), recipe, substitute && item.mode != 0o120000));
+            if stream && matches!(item.mode, 0o100644 | 0o100755) && recipe.is_none() && !substitute && !external {
+                let cached = &mut blob_sizes[usize::from(item.id.as_bytes()[0])];
+                let size = if let Some((_, size)) = cached.filter(|(id, _)| *id == item.id) {
+                    Some(size)
+                } else if let (ObjectKind::Blob, size) = reader.header(&item.id)? {
+                    *cached = Some((item.id, size));
+                    Some(size)
+                } else {
+                    None
+                };
+                stream_size = size.filter(|&size| size > threshold);
+            }
+            if stream_size.is_none() {
+                // As below, a blob whose name is not archived is read too.
+                blobs.push(item.id);
+                recipes.push((out.len(), recipe, substitute && item.mode != 0o120000));
+            }
         }
         let Some(path) = relative else { continue };
         if path.is_empty() && !opts.prefix.ends_with(b"/") {

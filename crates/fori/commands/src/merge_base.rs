@@ -120,7 +120,16 @@ fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8
         }
         Mode::Ancestor => {
             let Some(&tip) = rest.first() else { return Ok(ExitStatus::Usage) };
-            return Ok(if history.is_ancestor(first, tip)? { ExitStatus::Success } else { ExitStatus::Failure });
+            return Ok(if history.is_ancestor_for_display(first, tip)? {
+                ExitStatus::Success
+            } else {
+                ExitStatus::Failure
+            });
+        }
+        _ if !all => {
+            let Some(id) = history.first_merge_base(first, rest)? else { return Ok(ExitStatus::Failure) };
+            ctx.line(id.hex().as_bytes())?;
+            return Ok(ExitStatus::Success);
         }
         _ => history.merge_bases(first, rest)?,
     };

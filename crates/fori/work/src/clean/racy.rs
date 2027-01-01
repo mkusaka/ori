@@ -35,6 +35,11 @@ pub fn compare_racy<H: HashKind, T: Sync>(
     if jobs < 2 {
         return None;
     }
+    // As for the scan, only one linked worktree at a time uses helpers.
+    #[cfg(target_os = "macos")]
+    let company = crate::tracked::scan_workers(repo, checks.len().saturating_mul(2));
+    #[cfg(target_os = "macos")]
+    let jobs = if observing && repo.layout.git_dir != repo.layout.common_dir { jobs.min(company.jobs) } else { jobs };
     let mut matches = vec![false; checks.len()];
     let run = |offset: usize, out: &mut [bool]| -> Result<bool> {
         let mut cleaner = Cleaner::new(repo, index)?;
@@ -48,12 +53,10 @@ pub fn compare_racy<H: HashKind, T: Sync>(
                 scanned.is_none_or(|scanned| scanned == *file)
                     && entry.stat.compare(entry.mode, &file.stat, file.mode, policy, true, false) == Comparison::Clean
             };
-            if cleaner.would_convert(entry.path)? {
-                return Ok(false);
-            }
             let leaf = cleaner.parent(entry.path)?;
-            let stat = stable_read(cleaner.fd()?, leaf, entry.path, entry.mode, clean, &mut data)?;
-            if observing && !cleaner.rooted(entry.path, stat)? {
+            if cleaner.converts(entry.path)
+                || !read_stable(&cleaner, leaf, entry.path, entry.mode, clean, &mut data, observing)?
+            {
                 return Ok(false);
             }
             *matched = hash_object::<H>(ObjectKind::Blob, &data)? == entry.id;
@@ -61,6 +64,31 @@ pub fn compare_racy<H: HashKind, T: Sync>(
         Ok(true)
     };
     split(&run, jobs, 0, &ends, &mut matches).ok()?.then_some(matches)
+}
+
+fn read_stable<H: HashKind>(
+    cleaner: &Cleaner<'_, H>,
+    leaf: &[u8],
+    name: &[u8],
+    mode: u32,
+    accept: impl Fn(&FileStat) -> bool,
+    out: &mut Vec<u8>,
+    observing: bool,
+) -> Result<bool> {
+    let fd = cleaner.fd()?;
+    #[cfg(target_os = "macos")]
+    if observing
+        && !cleaner.base.is_empty()
+        && let Some(flags) = crate::scan::nofollow_any()
+    {
+        let (_, root) = cleaner.dirs.first().ok_or_else(|| fori_core::Error::invalid("missing worktree directory"))?;
+        // This checks both the open file's full identity and its reachability
+        // through the current tree, without following any replaced parent.
+        super::stable_read_checked(fd, leaf, name, mode, accept, out, || rustix::fs::statat(root, name, flags))?;
+        return Ok(true);
+    }
+    let stat = stable_read(fd, leaf, name, mode, accept, out)?;
+    Ok(!observing || cleaner.rooted(name, stat)?)
 }
 
 fn split(

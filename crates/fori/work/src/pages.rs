@@ -114,7 +114,10 @@ pub fn scan_pages<H: HashKind>(
     let paths = Paths::default();
     let mut emit = |part: &[Slot]| {
         stats.resize(part.len(), None);
-        probe(image, &fd, part, &mut stats, scan_workers(repo, part.len()))?;
+        {
+            let workers = scan_workers(repo, part.len());
+            probe(image, &fd, part, &mut stats, workers.jobs)?;
+        }
         consume(FactsPage { slots: part, stats: &stats, paths: &paths, range: 0..0 })
     };
     match selection {

@@ -52,6 +52,7 @@ impl<H: HashKind> crate::ObjectStore<H> {
         let mut order = Vec::new();
         pack_order(self.indexes(false).ok().as_ref(), ids, &mut order);
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let reuse = self.shows() && !self.packs.display.is_empty();
         let work = || {
             let mut reader = self.reader();
             let mut read = Vec::new();
@@ -61,7 +62,7 @@ impl<H: HashKind> crate::ObjectStore<H> {
                 for &(_, _, at) in run.iter().take(32) {
                     if let Some(id) = ids.get(at) {
                         let mut data = Vec::new();
-                        let kind = reader.read(id, &mut data);
+                        let kind = if reuse { reader.read_display(id, &mut data) } else { reader.read(id, &mut data) };
                         read.push((at, (kind, data)));
                     }
                 }
@@ -344,12 +345,20 @@ fn pack_order<H: HashKind>(
     order: &mut Vec<(usize, u64, usize)>,
 ) {
     let mut run = 0;
+    let mut previous = None;
+    let mut location = None;
     for (ordinal, id) in ids.iter().enumerate() {
-        let location = catalog.and_then(|packs| {
-            packs.preferred(id).ok().flatten().or_else(|| {
-                packs.iter().enumerate().find_map(|(pack, index)| index.find(id).ok().flatten().map(|off| (pack, off)))
-            })
-        });
+        if previous != Some(id) {
+            previous = Some(id);
+            location = catalog.and_then(|packs| {
+                packs.preferred(id).ok().flatten().or_else(|| {
+                    packs
+                        .iter()
+                        .enumerate()
+                        .find_map(|(pack, index)| index.find(id).ok().flatten().map(|off| (pack, off)))
+                })
+            });
+        }
         if let Some((pack, offset)) = location {
             order.push((pack, offset, ordinal));
         } else {

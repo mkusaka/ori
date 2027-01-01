@@ -511,6 +511,18 @@ impl<'a, H: HashKind> History<'a, H> {
         self.graph.as_ref()
     }
 
+    /// A display walk can stay in graph positions until it needs an object.
+    pub fn is_ancestor_for_display(&mut self, ancestor: Id<H>, tip: Id<H>) -> Result<bool> {
+        if self.stops.is_none()
+            && self.missing_parent.is_none()
+            && let Some(graph) = self.graph().filter(|graph| graph.has_generations())
+            && let Some(found) = graph.is_ancestor(ancestor, tip)
+        {
+            return Ok(found);
+        }
+        self.is_ancestor(ancestor, tip)
+    }
+
     pub fn author_time(&mut self, pos: Position) -> Result<u64> {
         let (id, row) = self.row(pos)?;
         if let Some(time) = row.author {

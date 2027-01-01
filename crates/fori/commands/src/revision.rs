@@ -226,7 +226,7 @@ fn base<H: HashKind>(
     } else {
         name
     };
-    let store = if display { display_refs::<H>(&ctx.repo.layout)? } else { refs::<H>(&ctx.repo.layout)? };
+    let store = if display || listing { display_refs::<H>(&ctx.repo.layout)? } else { refs::<H>(&ctx.repo.layout)? };
     let mut shorthand = None;
     let (name, log) = if let Some((branch, suffix)) = name.strip_suffix(b"}").and_then(|s| {
         let mut parts = s.rsplitn(2, |c| *c == b'{');
@@ -332,7 +332,11 @@ fn base<H: HashKind>(
             &qualified
         };
         let Some(reference) = ref_candidate(candidate) else { continue };
-        let resolved = match store.resolve(reference) {
+        let resolved = match if listing && candidate == b"HEAD" && log.is_none() {
+            initial_head(ctx, &*store)
+        } else {
+            store.resolve(reference)
+        } {
             Ok(resolved) => resolved,
             Err(error) => {
                 // Like Git refs.c:expand_ref, ignore a dangling symbolic

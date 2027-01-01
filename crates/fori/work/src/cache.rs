@@ -352,9 +352,8 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         let pos = cache.child(parent, dir.name)?;
         let saved = cache.directories.get(pos)?;
         let stat = saved.stat?;
-        if self.sparse && dir.lookup()(b".gitignore").is_some()
+        if self.sparse && dir.tracked(b".gitignore").is_some()
             || saved.check_only
-            || saved.ignore.is_some()
             || saved.children != dir.children.len()
             || !saved.untracked.is_empty()
             || stat.is_racy(0o040000, self.time, self.nanos)
@@ -363,6 +362,46 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         }
         let CachedProbe { fd, flags, anchored } = probe;
         let base = scratch.len();
+        if let Some(ignore) = saved.ignore {
+            // An empty cached leaf needs to prove its rules still match, but
+            // does not need the rule stack or a directory stream.
+            if self.sparse || !dir.children.is_empty() {
+                return None;
+            }
+            scratch.extend_from_slice(dir.name);
+            let leaf = scan::open_beneath(fd, scratch)?.ok()?;
+            let initial = fs::fstat(&leaf).ok()?;
+            if FileStat::from(initial).stat != stat {
+                return None;
+            }
+            let bytes = scan::read_ignore(leaf.as_fd()).ok()??;
+            let indexed = if let Some(n) = dir.tracked(b".gitignore") {
+                let e = self.image.entry(self.image.slot(n)?).ok()?;
+                (e.stage == 0 && matches!(e.mode, 0o100644 | 0o100755) && !e.flags.intent_to_add).then_some(e.id)
+            } else {
+                None
+            };
+            let raw = hash_object(ObjectKind::Blob, &bytes).ok()?;
+            let actual = if indexed == Some(raw) { raw } else { ignore_id(&bytes).ok()? };
+            if actual != ignore || !dir.cached_files(leaf.as_fd(), slots, &mut Vec::new(), flags) {
+                return None;
+            }
+            let current = fs::statat(fd, scratch.as_slice(), flags).ok()?;
+            if (initial.st_dev, initial.st_ino) != (current.st_dev, current.st_ino)
+                || FileStat::from(current).stat != stat
+            {
+                return None;
+            }
+            scratch.truncate(base);
+            return Some(Row {
+                name: dir.name.into(),
+                stat,
+                ignore: Some(ignore),
+                check_only: false,
+                files: Vec::new(),
+                children: Vec::new(),
+            });
+        }
         // Many concurrent lookups contend on the starting vnode. Pin wide
         // subtrees once to avoid walking their common prefix for every file.
         let bound = anchored.and_then(|used| {
@@ -392,7 +431,7 @@ impl<'a, H: HashKind> Recorder<'a, H> {
             children.push(self.cached_subtree(pos, probe, child, &mut slots[range], scratch)?);
         }
         if let Some(bound) = bound
-            && FileStat::from(bound.recheck(fd, dir.name)?).stat != stat
+            && FileStat::from(bound.recheck(fd, dir.name, flags)?).stat != stat
         {
             return None;
         }

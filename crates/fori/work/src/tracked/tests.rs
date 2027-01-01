@@ -10,6 +10,13 @@ fn a_linked_parent_hides_its_files() -> std::result::Result<(), Box<dyn std::err
     symlink("nowhere", root.join("dir/dangling"))?;
     symlink("dir", root.join("alias"))?;
     let fd = rustix::fs::open(&root, crate::scan::flags(), rustix::fs::Mode::empty())?;
+    #[cfg(target_os = "macos")]
+    {
+        let leader = super::lead_scan(&root).ok_or("could not lead a scan in the fixture")?;
+        assert!(super::lead_scan(&root).is_none());
+        drop(leader);
+        assert!(super::lead_scan(&root).is_some());
+    }
     let mut parents = Parents::default();
     for (path, kind) in [
         ("alias", Some(0o120000)),

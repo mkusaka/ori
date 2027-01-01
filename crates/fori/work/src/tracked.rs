@@ -38,11 +38,42 @@ impl From<rustix::fs::Stat> for FileStat {
 }
 use fori_core::file_threads as workers;
 
-pub(crate) fn scan_workers(repo: &fori_repo::Repository, files: usize) -> usize {
-    // Linked checkouts commonly run in parallel. Leave small scans to the caller
-    // while keeping the normal worker budget for large scans.
-    let files = if repo.layout.git_dir == repo.layout.common_dir { files } else { files / 3 };
-    workers(files)
+pub(crate) struct ScanWorkers {
+    pub(crate) jobs: usize,
+    #[cfg(target_os = "macos")]
+    _leader: Option<OwnedFd>,
+}
+
+pub(crate) fn scan_workers(repo: &fori_repo::Repository, files: usize) -> ScanWorkers {
+    let linked = repo.layout.git_dir != repo.layout.common_dir;
+    #[cfg(not(target_os = "macos"))]
+    {
+        ScanWorkers { jobs: workers(if linked { files / 3 } else { files }) }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let jobs = workers(files);
+        let leader = if linked && jobs > 1 { lead_scan(&repo.layout.common_dir) } else { None };
+        let jobs = if leader.is_some() && jobs == 4 {
+            // The caller also scans; at most four helpers may join it.
+            jobs + 1
+        } else if !linked || leader.is_some() {
+            jobs
+        } else {
+            1
+        };
+        ScanWorkers { jobs, _leader: leader }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn lead_scan(common: &std::path::Path) -> Option<OwnedFd> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+    // Elect one linked scan to use helpers; never take a ref/index lock or
+    // wait for another scan. Closing this directory releases the hint.
+    let dir = open(common, crate::scan::flags() | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    flock(&dir, FlockOperation::NonBlockingLockExclusive).ok()?;
+    Some(dir)
 }
 pub(crate) fn measure(fd: &OwnedFd, name: &[u8]) -> Result<Option<FileStat>> {
     match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -148,10 +179,11 @@ impl ProbeGroup<'_> {
         root: &OwnedFd,
         out: &mut [Option<FileStat>],
         end: usize,
+        flags: AtFlags,
         path_at: &mut impl FnMut(usize) -> Result<Option<&'a [u8]>>,
     ) -> Result<()> {
         let Some((anchor, name)) = self.anchor.zip(self.head) else { return Ok(()) };
-        if !self.retry && anchor.recheck(root, name).is_some() {
+        if !self.retry && anchor.recheck(root, name, flags).is_some() {
             return Ok(());
         }
         // Do not expose any of the stale group's observations. One ordinary
@@ -180,9 +212,9 @@ pub(crate) fn probe_anchored<'a>(
     let len = out.len();
     for i in 0..len {
         let path = path_at(i)?;
-        let head = path.and_then(|p| memchr::memchr(b'/', p).map(|slash| &p[..slash]));
+        let head = path.and_then(|p| memchr::memrchr(b'/', p).map(|slash| &p[..slash]));
         if head != group.head {
-            group.finish(root, out, i, &mut path_at)?;
+            group.finish(root, out, i, flags, &mut path_at)?;
             group = ProbeGroup { head, start: i, ..ProbeGroup::default() };
             if let Some((head, path)) = head.zip(path) {
                 RepoPath::new(path)?;
@@ -199,7 +231,8 @@ pub(crate) fn probe_anchored<'a>(
             && i - group.start == 31
         {
             RepoPath::new(path)?;
-            group.anchor = crate::scan::StatAnchor::open(root, head).ok();
+            group.anchor =
+                crate::scan::open_beneath(root, head).and_then(|fd| crate::scan::StatAnchor::from_fd(fd.ok()?).ok());
             // The direct observations before promotion must belong to the same parent.
             if let Some(anchor) = &group.anchor {
                 group.retry = !group.initial.is_some_and(|initial| {
@@ -213,7 +246,7 @@ pub(crate) fn probe_anchored<'a>(
             }
             RepoPath::new(path)?;
             let name = path.get(head.len() + 1..).ok_or_else(bad)?;
-            match statat(&anchor.fd, name, flags) {
+            match statat(&anchor.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(s) => out[i] = Some(s.into()),
                 Err(Errno::NOENT | Errno::NOTDIR) => out[i] = None,
                 Err(Errno::LOOP) => match direct.stat(root, path) {
@@ -226,7 +259,7 @@ pub(crate) fn probe_anchored<'a>(
             out[i] = direct.stat(root, path)?;
         }
     }
-    group.finish(root, out, len, &mut path_at)
+    group.finish(root, out, len, flags, &mut path_at)
 }
 
 #[derive(Default)]
@@ -383,10 +416,16 @@ impl<'a> Directory<'a> {
         flags: AtFlags,
     ) -> bool {
         let base = scratch.len();
+        let flags = if base == 0 { AtFlags::SYMLINK_NOFOLLOW } else { flags };
         for file in &self.files {
-            scratch.truncate(base);
-            scratch.extend_from_slice(file.name);
-            out[file.position - self.start] = match statat(parent, scratch.as_slice(), flags) {
+            let name = if base == 0 {
+                file.name
+            } else {
+                scratch.truncate(base);
+                scratch.extend_from_slice(file.name);
+                scratch.as_slice()
+            };
+            out[file.position - self.start] = match statat(parent, name, flags) {
                 Ok(st) => Some(st.into()),
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
                 Err(_) => return false,
@@ -395,7 +434,7 @@ impl<'a> Directory<'a> {
         scratch.truncate(base);
         true
     }
-    fn tracked(&self, name: &[u8]) -> Option<usize> {
+    pub(crate) fn tracked(&self, name: &[u8]) -> Option<usize> {
         self.files
             .binary_search_by(|f| {
                 if self.folded {
@@ -419,8 +458,10 @@ impl<'a> Directory<'a> {
         }
     }
     pub(crate) fn stat(&mut self, fd: &OwnedFd, out: &mut [Option<FileStat>], fold: bool, budget: usize) -> Result<()> {
-        let jobs = budget.min(workers(self.files.len()));
-        measure_files(fd, &self.files, self.start, out, jobs)?;
+        if !out.is_empty() {
+            let jobs = budget.min(workers(self.files.len()));
+            measure_files(fd, &self.files, self.start, out, jobs)?;
+        }
         if fold && self.files.iter().any(|f| f.name.iter().any(u8::is_ascii_uppercase)) {
             self.folded = true;
             self.files.sort_unstable_by(|a, b| {

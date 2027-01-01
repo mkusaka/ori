@@ -105,12 +105,16 @@ fn wide_boundary_prepares_tree_lookups_but_never_supplies_a_kind() -> Test {
         // whatever the places of its objects in the packs.
         let loose = store.write(ObjectKind::Blob, b"loose")?;
         let missing = fori_core::hash_object::<H>(ObjectKind::Blob, b"missing")?;
-        let read = store.read_all(&[blobs[1], loose, missing, blobs[0], blobs[1]])?;
-        let bodies: Vec<_> = read.iter().map(|(kind, data)| kind.is_ok().then_some(data.as_slice())).collect();
-        let first = [0, 0, 0, 0];
-        let second = [0, 0, 0, 1];
-        let want: [Option<&[u8]>; 5] = [Some(&second), Some(b"loose"), None, Some(&first), Some(&second)];
-        assert_eq!(bodies, want);
+        display.reuse_display_bodies();
+        for store in [&store, &display] {
+            let read = store.read_all(&[blobs[1], blobs[1], loose, missing, blobs[0], blobs[1]])?;
+            let bodies: Vec<_> = read.iter().map(|(kind, data)| kind.is_ok().then_some(data.as_slice())).collect();
+            let first = [0, 0, 0, 0];
+            let second = [0, 0, 0, 1];
+            let want: [Option<&[u8]>; 6] =
+                [Some(&second), Some(&second), Some(b"loose"), None, Some(&first), Some(&second)];
+            assert_eq!(bodies, want);
+        }
         fs::remove_dir_all(root)?;
         Ok(())
     }

@@ -64,6 +64,16 @@ fn ranges() {
                 assert_eq!(item.unwrap().stat, StatData::from(&stat))
             }
             if mode == Untracked::All {
+                let listing = fori_work::scan_listing(
+                    &repo,
+                    &image,
+                    fori_repo::Ignore::open(&repo).unwrap(),
+                    true,
+                    fori_work::Listing::default(),
+                )
+                .unwrap();
+                assert!(listing.tracked.is_empty());
+                assert!(listing.untracked.iter().eq(out.untracked.iter()));
                 assert_eq!(
                     out.untracked.iter().collect::<Vec<_>>(),
                     [b"root/m/d09/untracked".as_slice(), b"root/z/d02/untracked"]

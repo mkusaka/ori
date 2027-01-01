@@ -557,6 +557,18 @@ fn stable_read(
     accept: impl Fn(&FileStat) -> bool,
     out: &mut Vec<u8>,
 ) -> Result<FileStat, ReadError> {
+    stable_read_checked(fd, leaf, name, mode, accept, out, || fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW))
+}
+
+fn stable_read_checked(
+    fd: &OwnedFd,
+    leaf: &[u8],
+    name: &[u8],
+    mode: u32,
+    accept: impl Fn(&FileStat) -> bool,
+    out: &mut Vec<u8>,
+    after: impl Fn() -> rustix::io::Result<fs::Stat>,
+) -> Result<FileStat, ReadError> {
     let current = || fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| ReadError::lookup("stat", name, e));
     for _ in 0..3 {
         out.clear();
@@ -598,7 +610,7 @@ fn stable_read(
                 // Keep the descriptor open until the nofollow pathname stat.
                 // Matching full device and inode makes that same observation
                 // the post-read metadata check, without a second fstat.
-                if out.len() == size && unchanged(raw, current()?) {
+                if out.len() == size && unchanged(raw, after().map_err(|e| ReadError::lookup("stat", name, e))?) {
                     return Ok(before);
                 }
             }
@@ -633,6 +645,20 @@ fn shortening_after_fstat_retries_the_read() -> Result<()> {
     )?;
     assert_eq!(stat.stat.size, 3);
     assert_eq!(bytes, b"ori");
+    let read = stable_read_checked(
+        &root,
+        leaf,
+        leaf,
+        0o100000,
+        |_| true,
+        &mut bytes,
+        || {
+            let mut replaced = fs::statat(&root, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+            replaced.st_ino ^= 1;
+            Ok(replaced)
+        },
+    );
+    assert!(matches!(read, Err(ReadError::Raced(_))));
     Ok(())
 }
 

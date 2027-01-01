@@ -703,6 +703,31 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             (b"rev-parse" | b"symbolic-ref", [arg]) if arg == "HEAD" => {
                 Repository::discover_for_query(&cwd, &options, &|k| pager(k) || ref_config(k))
             }
+            (b"symbolic-ref", [quiet, head]) if (quiet == "-q" || quiet == "--quiet") && head == "HEAD" => {
+                Repository::discover_for_query(&cwd, &options, &|k| pager(k) || ref_config(k))
+            }
+            (b"rev-parse", [verify, quiet, end, head])
+                if verify == "--verify" && quiet == "--quiet" && end == "--end-of-options" && head == "HEAD" =>
+            {
+                Repository::discover_for_query(&cwd, &options, &|k| pager(k) || ref_config(k))
+            }
+            (b"rev-parse", words)
+                if !words.is_empty()
+                    && words.iter().all(|word| {
+                        matches!(
+                            word.as_bytes(),
+                            b"--show-toplevel" | b"--is-bare-repository" | b"--is-inside-work-tree" | b"--show-prefix"
+                        )
+                    }) =>
+            {
+                Repository::discover_for_query(&cwd, &options, &|k| {
+                    pager(k)
+                        || matches!(
+                            k,
+                            b"color.pager" | b"branch.autosetupmerge" | b"branch.autosetuprebase" | b"push.default"
+                        )
+                })
+            }
             (b"branch" | b"tag" | b"show-ref" | b"for-each-ref", []) => {
                 Repository::discover_for_query(&cwd, &options, &|k| pager(k) || ref_config(k))
             }
