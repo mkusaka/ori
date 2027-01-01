@@ -245,8 +245,11 @@ fn apply<H: HashKind>(
     updates.force_write = true;
     updates.discard_undo = true;
     updates.updated_workdir = true;
+    // Plain read-tree removes every old entry or stages its replacement
+    // with zero stat data. Git only checks raciness on the output entries.
+    updates.replace_stats = !opts.merge && !opts.reset;
     if !opts.dry_run {
-        if !base.index.racy().is_empty() && ctx.repo.layout.worktree.is_some() {
+        if !updates.replace_stats && !base.index.racy().is_empty() && ctx.repo.layout.worktree.is_some() {
             let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
             crate::effects::index::preflight_racy(base, &mut cleaner)?;
         }

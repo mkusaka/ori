@@ -39,12 +39,18 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
     let snapshot = Snapshot::<H>::read(path)?;
     verify(&snapshot.index)?;
     let id = if let Some(lock) = LockedIndex::optional(ctx, snapshot) {
-        let updates = Updates::for_image(lock.base());
-        let mut checked = lock.check(ctx, updates)?;
-        let root = checked.tree(ctx, &objects)?;
-        let id = subtree(&store, root, prefix)?;
-        checked.publish(ctx)?;
-        id
+        if let Some(root) = cached_root(&lock.base().index, &objects)? {
+            // Git leaves a valid cache tree alone. No stat data will be
+            // published, so checking racily clean worktree entries buys nothing.
+            subtree(&store, root, prefix)?
+        } else {
+            let updates = Updates::for_image(lock.base());
+            let mut checked = lock.check(ctx, updates)?;
+            let root = checked.tree(ctx, &objects)?;
+            let id = subtree(&store, root, prefix)?;
+            checked.publish(ctx)?;
+            id
+        }
     } else {
         let index = Snapshot::<H>::read(path)?;
         verify(&index.index)?;
@@ -52,6 +58,21 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
     };
     ctx.line(id.hex().as_bytes())?;
     Ok(ExitStatus::Success)
+}
+
+fn cached_root<H: HashKind>(index: &fori_index::Image<H>, objects: &fori_odb::ObjectStore<H>) -> Result<Option<Id<H>>> {
+    let Some(cache) = index.cache_tree()? else { return Ok(None) };
+    let Some((_, root)) = cache.valid else { return Ok(None) };
+    let mut pending = vec![&cache];
+    let mut ids = Vec::new();
+    while let Some(node) = pending.pop() {
+        let Some((_, id)) = node.valid else { return Ok(None) };
+        ids.push(id);
+        pending.extend(&node.children);
+    }
+    let mut present = Vec::new();
+    objects.probe(&ids, &mut present)?;
+    Ok(present.iter().all(|&p| p).then_some(root))
 }
 
 // As in cache-tree.c, validate the entire image before emitting even the

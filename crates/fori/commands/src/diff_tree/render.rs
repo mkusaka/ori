@@ -460,7 +460,7 @@ impl Render {
             return Ok(false);
         }
         if p.status == b'U' && !opts.quiet {
-            if opts.summary() && self.pass != Pass::Records {
+            if opts.stats() && self.pass != Pass::Records {
                 self.stats.record(opts, None, &file, false)?;
             }
             if patch {
@@ -546,7 +546,7 @@ impl Render {
             return Ok(external.unwrap_or(false));
         }
         if !opts.quiet {
-            if opts.summary() {
+            if opts.stats() {
                 // A dirty worktree changes the synthetic patch line, not the
                 // recorded gitlink. Diffstat counts only commit movement.
                 let counts = if p.old.id == p.new.id && p.dirty != *b".." {

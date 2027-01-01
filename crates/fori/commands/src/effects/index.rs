@@ -66,6 +66,8 @@ pub(crate) struct Updates<H: HashKind> {
     pub(crate) consume_undo: bool,
     pub(crate) version: Option<u32>,
     pub(crate) discard_tree: bool,
+    /// No stat data from the original image survives any edit or untouched path.
+    pub(crate) replace_stats: bool,
     pub(crate) cache: fori_work::CacheUpdate,
     pub(crate) monitor: Option<fori_index::changes::MonitorUpdate>,
     pub(crate) updated_workdir: bool,
@@ -106,7 +108,7 @@ impl<H: HashKind> Updates<H> {
         filters: Option<fori_work::SmudgeFilters>,
         observing: bool,
     ) -> Result<()> {
-        if base.index.racy().is_empty() || ctx.repo.layout.worktree.is_none() {
+        if self.replace_stats || base.index.racy().is_empty() || ctx.repo.layout.worktree.is_none() {
             return Ok(());
         }
         let opts = policy(ctx)?;

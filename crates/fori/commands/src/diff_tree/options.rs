@@ -455,6 +455,14 @@ pub(crate) fn write_prefixed(out: &mut dyn std::io::Write, bytes: &[u8], prefix:
     Ok(())
 }
 
+#[test]
+fn metadata_summary_does_not_need_blob_bodies() {
+    let mut opts = Options { merge_summary: Some(true), ..Options::default() };
+    assert!(opts.summary() && !opts.bodies());
+    opts.stat = true;
+    assert!(opts.bodies());
+}
+
 impl Options {
     pub(super) fn write_output(&self, out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
         write_prefixed(out, bytes, &self.line_prefix)
@@ -471,7 +479,10 @@ impl Options {
             && (self.detection != Detection::Off || self.statuses.active() || self.merge_summary.is_some())
     }
     pub(super) fn summary(&self) -> bool {
-        self.stat || self.numstat || self.shortstat || self.dirstat.is_some() || self.merge_summary.is_some()
+        self.stats() || self.merge_summary.is_some()
+    }
+    pub(super) fn stats(&self) -> bool {
+        self.stat || self.numstat || self.shortstat || self.dirstat.is_some()
     }
     pub(super) fn line_stats(&self) -> bool {
         self.stat || self.numstat || self.shortstat || self.dirstat.is_some_and(super::dirstat::Settings::by_line)
@@ -493,7 +504,7 @@ impl Options {
             || self.break_rewrites
             || !self.ignored.is_empty()
             || self.pickaxe.is_some()
-            || self.summary()
+            || self.stats()
             || self.unified.diff.whitespace != Whitespace::Exact
             || self.unified.diff.ignore_blank_lines
     }
