@@ -363,6 +363,34 @@ jobs:
           fi
           python3 -B bench/many_worktrees.py "$FORI_GIT" "$FORI" "$GITHUB_WORKSPACE" \
             --worktrees "$trees" --json "$RUNNER_TEMP/sweep-results/worktrees.json" "${waits[@]}"
+      - name: Profile slow commands with both clients
+        if: ${{ !cancelled() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        working-directory: crates/fori
+        run: |
+          case "$RUNNER_ARCH" in
+            X64) arch=x86_64 sum=61875daad67888798690dea3cb2748279df6ac299c5c6a857d67eed7642473d9 ;;
+            ARM64) arch=aarch64 sum=aa465162b62830168775b7ff4804bc35049436dcbc29bb3d1ea9f580380ea06a ;;
+          esac
+          name="samply-$arch-unknown-linux-gnu"
+          curl --fail --silent --show-error --location --retry 3 -o "$RUNNER_TEMP/samply.tar.xz" \
+            "https://github.com/mstange/samply/releases/download/samply-v0.13.1/$name.tar.xz"
+          echo "$sum  $RUNNER_TEMP/samply.tar.xz" | sha256sum -c
+          tar -xJf "$RUNNER_TEMP/samply.tar.xz" -C "$RUNNER_TEMP"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.perf_event_mlock_kb=8192
+          scripts=(
+            'git fsck --connectivity-only'
+            'git rev-list --objects --all'
+            'git log --name-status -200; git whatchanged --i-still-use-this -50'
+            'for i in {1..50}; do git rev-parse "HEAD~100^{tree}"; git read-tree HEAD; done'
+            'git cat-file --batch-all-objects --batch-check; git cherry HEAD HEAD~200'
+          )
+          folded="$RUNNER_TEMP/sweep-results/profile"
+          mkdir "$folded"
+          python3 -B bench/profile_compare.py "$FORI_GIT" "$FORI" "$GITHUB_WORKSPACE" --runs 10 --rate 1000 \
+            --samply "$RUNNER_TEMP/$name/samply" --folded "$folded" "${scripts[SHARD]}" | tee "$folded/summary.txt"
       - name: Compare 1,000 seeded calls
         if: ${{ !cancelled() }}
         env:

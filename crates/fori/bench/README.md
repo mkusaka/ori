@@ -1107,6 +1107,18 @@ records 600 starts per program (`--starts` overrides), without repository setup,
 resets or strace. The report excludes the repeat launcher by comm. To collect
 only syscall traces, combine `--strace` with `--collect`.
 
+### Where the time goes
+
+`profile_compare.py GIT FORI DIRECTORY 'shell script'` records the script with both
+clients under [samply](https://github.com/mstange/samply) and lists functions by CPU
+time, alone and with their callees. It follows child processes, so bursts of short
+commands add up; `--folded` also writes stacks for a flame graph. The first line
+says how much of the kernel's CPU total was seen: threads that live for a few
+milliseconds are partly lost, so compare details only when that share is high.
+End each subshell of the script with `true`: a shell replaces itself by the last
+command, and macOS then forgets the CPU time of the commands before it. The hosted
+sweep keeps the profiles of its slowest commands in `sweep-*/profile`.
+
 ### Short commands
 
 Dispatch **fori profile** with `startup` checked, or push `fori-ci/profile-start**`.
