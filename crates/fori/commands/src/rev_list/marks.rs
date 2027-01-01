@@ -103,7 +103,11 @@ pub(super) fn select<'h, 's, H: HashKind>(
             }
             continue;
         }
-        if list.quiet || remaining == 0 {
+        if list.quiet {
+            walk.discard_topo_parents(id);
+            continue;
+        }
+        if remaining == 0 {
             continue;
         }
         if skip != 0 {
@@ -140,6 +144,7 @@ pub(super) fn select<'h, 's, H: HashKind>(
                 edges.extend(display_parents(&Commit::<H>::parse(&raw)?, walk.graft_parents(id)));
             }
         }
+        walk.discard_topo_parents(id);
     }
     if list.boundary && deferred.is_none() {
         let sorted = crate::log::boundaries::sort_with(&mut edges, &shown, order, |id, out| {

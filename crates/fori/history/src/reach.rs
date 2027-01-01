@@ -154,6 +154,9 @@ impl<H: HashKind> History<'_, H> {
     }
 
     pub fn is_ancestor(&mut self, ancestor: Id<H>, tip: Id<H>) -> Result<bool> {
+        if self.stops.is_none() && !self.graph().is_some_and(crate::Graph::has_generations) {
+            return Ok(self.merge_base(ancestor, tip)? == Some(ancestor));
+        }
         let pos = self.position(ancestor)?;
         self.get(pos)?;
         Ok(self.ancestors(&[tip], Some(pos))?.contains(&pos))
@@ -258,6 +261,33 @@ impl<H: HashKind> History<'_, H> {
     }
 
     pub fn ahead_behind(&mut self, tip: Id<H>, upstream: Id<H>) -> Result<Counts> {
+        if tip == upstream {
+            let pos = self.position(tip)?;
+            self.get(pos)?;
+            return Ok(Counts::default());
+        }
+        if !self.graph().is_some_and(crate::Graph::has_generations) {
+            // Git counts the sides of a symmetric difference, not the
+            // ancestry behind its merge bases.
+            let before = self.object_reads();
+            let bases = self.merge_bases(tip, &[upstream])?;
+            let start_order =
+                bases.iter().copied().chain([tip, upstream]).map(|id| self.position(id)).collect::<Result<_>>()?;
+            let opts = crate::Options { start_order, ..Default::default() };
+            let selected = self.limit(&[tip, upstream], &bases, &[tip], &opts)?;
+            let mut counts = Counts::default();
+            for pos in selected.rows {
+                if !selected.excluded.contains(&pos) {
+                    if selected.left.contains(&pos) {
+                        counts.ahead += 1;
+                    } else {
+                        counts.behind += 1;
+                    }
+                }
+            }
+            fori_core::trace::number("ahead-behind", "commit_reads", self.object_reads() - before);
+            return Ok(counts);
+        }
         Ok(self.paint(tip, &[upstream], Goal::Counts)?.marks.counts())
     }
 }

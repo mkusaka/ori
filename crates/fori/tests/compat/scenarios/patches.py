@@ -8138,6 +8138,11 @@ def names(r):
     yield step('name-rev', '--tags', '--name-only', 'HEAD', 'HEAD~1', 'HEAD~2')
     yield step('name-rev', '--refs=refs/heads/*', 'HEAD~1', 'HEAD~2')
     yield step('name-rev', '--tags', '--exclude=light', '--no-undefined', '--always', 'HEAD')
+    for date, target in ((2000000000, None), (1999999900, 'HEAD~1'), (1999800000, 'HEAD~2')):
+        r.env['GIT_AUTHOR_DATE'] = r.env['GIT_COMMITTER_DATE'] = f'{date} +0000'
+        r.setup('commit', '--allow-empty', '-qm', f'clock {date}')
+        if target:
+            yield step('name-rev', '--refs=refs/heads/main', target)
 
 
 def attributes(r):

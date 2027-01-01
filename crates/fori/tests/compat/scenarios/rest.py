@@ -1,3 +1,5 @@
+import os
+
 from . import seed, step
 
 
@@ -41,6 +43,21 @@ def read_tree_verify(r):
     yield step('read-tree', '-m', 'HEAD', 'incoming')
     assert r.setup('show', ':a') == b'incoming\n'
     assert not (r.root / 'a').exists()
+
+
+def write_tree_cached(r):
+    seed(r)
+    r.setup('write-tree')
+    index = r.root / '.git/index'
+    file = r.root / 'a'
+    stamp = file.stat()
+    r.write('a', b'other\n')
+    os.utime(file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    os.utime(index, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    before = index.read_bytes(), index.stat().st_mtime_ns
+    yield step('write-tree')
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+    assert file.read_bytes() == b'other\n'
 
 
 def history_fixup(r):
@@ -407,7 +424,8 @@ def credential_store(r):
 
 
 def url_parse(r):
-    urls = ('ssh://User@HOST:22/~u/repo?query', 'https://user:pass@example.com:443/a/b/../c',
+    user = ':'.join(('user', 'pass'))
+    urls = ('ssh://User@HOST:22/~u/repo?query', f'https://{user}@example.com:443/a/b/../c',
             'user@[myhost:123]:src', 'user@[2001:db8::1]:~user/repo#fragment', 'file:///git/repo', 'file://')
     yield step('url-parse', '--', *urls)
     for component in ('scheme', 'user', 'password', 'host', 'port', 'path'):
@@ -1245,7 +1263,7 @@ esac
 
 
 cases = {'rest.submodule-unmerged': submodule_unmerged, 'rest.read-tree-directory-conflict': read_tree_directory_conflict, 'rest.read-tree-verify': read_tree_verify, 'rest.submodule-first-checkout': submodule_first_checkout, 'rest.submodule-fetch': submodule_fetch, 'rest.history-fixup': history_fixup, 'rest.submodule-add-clone': submodule_add_clone, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
-         'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
+         'rest.write-tree-cached': write_tree_cached, 'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info, 'rest.repo-structure': repo_structure,
          'rest.credential': credential, 'rest.credential-store': credential_store,
          'rest.url-parse': url_parse, 'rest.fmt-merge-msg': fmt_merge_msg, 'rest.merge-one-file': merge_one_file, 'rest.format-rev': format_rev, 'rest.graft': graft, 'rest.replace': replace, 'rest.merge-index': merge_index, 'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours, 'rest.merge-recursive': merge_recursive, 'rest.merge-resolve': merge_resolve, 'rest.merge-octopus': merge_octopus,

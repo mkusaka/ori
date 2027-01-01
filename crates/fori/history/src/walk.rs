@@ -6,6 +6,9 @@ use fori_core::{Error, HashKind, Id, Result};
 use crate::{History, Position, table::WalkRow};
 mod children;
 use children::{ChildEdges, ChildSlots};
+mod limit;
+mod topo;
+use topo::GraphTopo;
 mod page;
 pub use page::{Need, Page};
 mod paths;
@@ -62,6 +65,10 @@ pub struct Options {
     pub simplify_merges: bool,
     pub ancestry_path: bool,
     pub ancestry_anchors: Vec<Position>,
+    /// Input order of explicitly named revisions, including exclusions.
+    pub start_order: Vec<Position>,
+    /// Rev-list discards parent links of rows it emits during exploration.
+    pub discard_parents: bool,
 }
 
 #[derive(Default)]
@@ -143,6 +150,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     history: &'h mut History<'a, H>,
     options: Options,
     tips_only: bool,
+    limited: bool,
     paths: Paths<H>,
     seen: Visited,
     queue: BinaryHeap<(u64, Reverse<usize>, Position)>,
@@ -160,6 +168,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     child_edges: Option<ChildEdges>,
     sources: Option<HashMap<Position, Position>>,
     maximal: HashSet<Position>,
+    graph_topo: Option<GraphTopo>,
 }
 
 impl<'a, H: HashKind> History<'a, H> {
@@ -268,6 +277,37 @@ impl<'a, H: HashKind> History<'a, H> {
 
     /// `a..b` is `tips = [b]`, `negative = [a]`, as is `b ^a`.
     pub fn excluding(&mut self, tips: &[Id<H>], negative: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
+        if !negative.is_empty()
+            && self.stops.is_none()
+            && self.decorated.is_none()
+            && self.tree_filter.is_none()
+            && options.paths.is_empty()
+            && !options.simplify_merges
+            && !options.maximal_only
+        {
+            if options.order == Order::Default
+                || options.ancestry_path
+                || !self.graph().is_some_and(crate::Graph::has_generations)
+            {
+                let limited = self.limit(tips, negative, &[], &options)?;
+                let options = Options { ancestry_path: false, ..options };
+                let mut walk = self.start(&[], &[], options, limited.excluded, None)?;
+                walk.limited = true;
+                walk.queue = limited.rows.into_iter().enumerate().map(|(i, pos)| (0, Reverse(i), pos)).collect();
+                return Ok(walk);
+            }
+            if options.first_parent {
+                let topo = GraphTopo::new(self, tips, negative, &options)?;
+                let mut walk = self.start(&[], &[], options, HashSet::new(), None)?;
+                walk.graph_topo = Some(topo);
+                return Ok(walk);
+            }
+        }
+        self.excluding_full(tips, negative, options)
+    }
+
+    /// Walks that inspect physical missing edges need the full exclusion set.
+    pub fn excluding_full(&mut self, tips: &[Id<H>], negative: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
         let seen = self.exclusions(tips, negative, options.exclude_first_parent)?;
         self.start(tips, negative, options, seen, None)
     }
@@ -378,6 +418,7 @@ impl<'a, H: HashKind> History<'a, H> {
             paths,
             options,
             tips_only: false,
+            limited: false,
             seen: seen.into(),
             queue: BinaryHeap::new(),
             children: ChildSlots::default(),
@@ -394,6 +435,7 @@ impl<'a, H: HashKind> History<'a, H> {
             child_edges: None,
             sources: None,
             maximal: HashSet::new(),
+            graph_topo: None,
         };
         for &id in tips {
             let pos = walk.history.position(id)?;
@@ -462,10 +504,19 @@ impl<H: HashKind> Walk<'_, '_, H> {
         self.history.overrides.parents(id)
     }
 
+    pub fn discard_topo_parents(&mut self, id: Id<H>) {
+        if let (Some(topo), Some(pos)) = (&mut self.graph_topo, self.history.known_position(id)) {
+            topo.reported(pos);
+        }
+    }
+
     /// A first-parent walk can name an untouched side parent. Its prefix has
     /// no timestamp or parents, even when pretty fields later read its body.
     pub fn unparsed_boundary(&self, id: Id<H>) -> bool {
-        self.options.first_parent && self.history.known_position(id).is_none_or(|pos| !self.history.loaded(pos))
+        self.options.first_parent
+            && self.history.known_position(id).is_none_or(|pos| {
+                self.graph_topo.as_ref().map_or_else(|| !self.history.loaded(pos), |topo| !topo.parsed(pos))
+            })
     }
 
     /// Read a boundary's effective ancestry and sort key from the same walk.
@@ -812,9 +863,17 @@ impl<H: HashKind> Walk<'_, '_, H> {
     }
 
     fn advance_row(&mut self) -> Result<Option<(Position, std::ops::Range<usize>)>> {
-        while self.options.max_count != Some(0)
-            && let Some((key, _, pos)) = self.queue.pop()
-        {
+        while self.options.max_count != Some(0) {
+            let (key, pos) = if let Some(topo) = &mut self.graph_topo {
+                let Some(pos) = topo.next(self.history, &self.options)? else { break };
+                (0, pos)
+            } else {
+                let Some((key, _, pos)) = self.queue.pop() else { break };
+                (key, pos)
+            };
+            if self.limited && self.seen.contains(pos) {
+                continue;
+            }
             if self.gap(pos) {
                 if self.options.since.unwrap_or(0) == 0 && self.select(0, 0) {
                     return Ok(Some((pos, 0..0)));
@@ -838,7 +897,8 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 continue;
             }
             let count = row.parent_count();
-            if self.options.order != Order::Default
+            if !self.limited
+                && self.options.order != Order::Default
                 && self.children.is_empty()
                 && count > 1
                 && !self.options.first_parent
@@ -905,7 +965,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 choice.follow.clone()
             };
             for i in release {
-                if self.tips_only {
+                if self.tips_only || self.limited || self.graph_topo.is_some() {
                     break;
                 }
                 if let Some(&parent) = row.parents(self.history)?.get(i) {
@@ -926,8 +986,10 @@ impl<H: HashKind> Walk<'_, '_, H> {
                         let cutoff = self.history.get(parent)?.generation;
                         self.count_children(cutoff)?;
                     }
-                    if let Some(remaining) = self.children.get_mut(parent) {
-                        *remaining = remaining.saturating_sub(1);
+                    if let Some(remaining) = self.children.get_mut(parent)
+                        && *remaining != 0
+                    {
+                        *remaining -= 1;
                         if *remaining == 0 {
                             self.ready(parent)?;
                         }
@@ -943,6 +1005,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
             }
             let count = self.paths.rewritten.get(&pos).map_or(count, ExactSizeIterator::len);
             if self.select(time, count) {
+                if self.options.discard_parents
+                    && let Some(topo) = &mut self.graph_topo
+                {
+                    topo.reported(pos);
+                }
                 return Ok(Some((pos, choice.follow)));
             }
         }

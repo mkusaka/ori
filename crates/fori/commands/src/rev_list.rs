@@ -1265,7 +1265,7 @@ fn show<H: HashKind>(
     } else {
         None
     };
-    if list.unrestricted_count(index.is_some()) {
+    if range.negative.is_empty() && list.unrestricted_count(index.is_some()) {
         let total = history.count_reachable(&range.tips, &range.negative)?;
         ctx.line(total.to_string().as_bytes())?;
         return Ok(ExitStatus::Success);
@@ -1304,6 +1304,7 @@ fn render<'s, H: HashKind>(
     }
     let mut left = HashSet::new();
     let marked = list.marked();
+    list.walk.discard_parents = !marked;
     let custom_mark =
         !list.count && !list.quiet && list.pretty.as_ref().is_some_and(|fmt| fmt.requests(|s| s.starts_with(b"m")));
     if (marked || list.sides || custom_mark) && !range.left.is_empty() {
@@ -1331,6 +1332,9 @@ fn render<'s, H: HashKind>(
     let mut total = 0usize;
     let mut left_count = 0usize;
     list.bind_anchors(ctx, store, &mut history)?;
+    if !range.negative.is_empty() {
+        list.walk.start_order = range.pending.iter().map(|&id| history.position(id)).collect::<Result<_>>()?;
+    }
     if list.children && list.no_walk.is_some() && range.negative.is_empty() {
         // Git returns before path simplification in a limited no-walk. The
         // object visitor keeps its own pathspec for trees below these tips.
@@ -1375,6 +1379,8 @@ fn render<'s, H: HashKind>(
         history.ordered_with_gaps(&range.tips, &range.negative, list.walk, list.children)?
     } else if let Some(sorted) = tips_only {
         history.tip_walk(&range.tips, list.walk, sorted)?
+    } else if collect_gaps || list.objects {
+        history.excluding_full(&range.tips, &range.negative, list.walk)?
     } else {
         history.excluding(&range.tips, &range.negative, list.walk)?
     };

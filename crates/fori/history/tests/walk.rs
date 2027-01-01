@@ -130,6 +130,36 @@ fn graph_threshold_counts_new_names_without_losing_parent_validation() -> Test {
 }
 
 #[test]
+fn dated_limit_does_not_load_the_excluded_tail_of_a_merge_range() -> Test {
+    use fori_core::ObjectKind;
+    use fori_history::encode_commit;
+
+    let repo = Repo::init::<Sha1>()?;
+    let store = repo.store::<Sha1>()?;
+    let tree = store.write(ObjectKind::Tree, b"")?;
+    let commit = |parents: &[Id<Sha1>], time| {
+        let who = format!("A <a@b> {time} +0000");
+        store.write(ObjectKind::Commit, &encode_commit(tree, parents, who.as_bytes(), who.as_bytes(), b"message\n"))
+    };
+    let mut root = commit(&[], 1_699_999_000)?;
+    for i in 1..160 {
+        root = commit(&[root], 1_699_999_000 + i)?;
+    }
+    let base = commit(&[root], 1_700_000_200)?;
+    let left = commit(&[base], 1_700_000_060)?;
+    let right = commit(&[base], 1_700_000_050)?;
+    let tip = commit(&[left, right], 1_700_000_010)?;
+    let mut history = History::new(&store, Overrides::default());
+    let actual = history.excluding(&[tip], &[base], Options::default())?.collect::<Result<Vec<_>, _>>()?;
+    let expected = repo.list::<Sha1>(&["rev-list", &format!("{base}..{tip}")])?;
+    assert_eq!(actual, expected);
+    let counts = history.ahead_behind(tip, base)?;
+    assert_eq!((counts.ahead, counts.behind), (3, 0));
+    assert!(history.object_reads() < 20, "read {} commits", history.object_reads());
+    Ok(())
+}
+
+#[test]
 fn counts_follow_verified_parents_without_needing_dates() -> Test {
     use fori_core::ObjectKind;
     fn check<H: HashKind>() -> Test {

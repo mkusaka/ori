@@ -435,6 +435,7 @@ pub(crate) struct Range<H: HashKind> {
     pub tips: Vec<Id<H>>,
     pub negative: Vec<Id<H>>,
     pub left: Vec<Id<H>>,
+    pub(super) pending: Vec<Id<H>>,
     pub labels: Option<std::collections::HashMap<Id<H>, Vec<u8>>>,
     inverted: bool,
     pub(crate) exclusions: groups::Exclusions,
@@ -471,6 +472,7 @@ impl<H: HashKind> Range<H> {
 
     fn named(&mut self, negative: bool, id: Id<H>, name: &[u8]) {
         self.label(id, if name.is_empty() { b"HEAD" } else { name });
+        self.pending.push(id);
         self.side(negative).push(id);
     }
 
@@ -507,6 +509,7 @@ impl<H: HashKind> Range<H> {
         {
             return Err(Error::invalid(format!("bad object {}", String::from_utf8_lossy(arg))));
         }
+        self.pending.push(id);
         self.side(false).push(id);
         Ok(())
     }
@@ -566,6 +569,7 @@ impl<H: HashKind> Range<H> {
                             }
                             if let Some(commit) = peel(store, id, &mut bytes)? {
                                 self.label(commit, b"");
+                                self.pending.push(commit);
                                 self.side(false).push(commit);
                             }
                         }
@@ -598,6 +602,7 @@ impl<H: HashKind> Range<H> {
             })? {
                 return Err(Error::unsupported("revision option"));
             }
+            self.pending.extend_from_slice(&tips);
             self.side(false).extend(tips);
         } else if let Some((first, last, symmetric)) = dots(arg) {
             let pair = walk_with(ctx, store, history, first, self.access).and_then(|left| {
@@ -637,6 +642,7 @@ impl<H: HashKind> Range<H> {
                     if let Some(labels) = &mut self.labels {
                         labels.entry(base).or_insert_with(|| base.to_string().into_bytes());
                     }
+                    self.pending.push(base);
                     self.side(true).push(base);
                 }
                 self.left.push(a);
@@ -660,19 +666,19 @@ impl<H: HashKind> Range<H> {
             let pos = history.position(tip)?;
             let parent =
                 *history.get(pos)?.parents.get(index).ok_or_else(|| Error::invalid("invalid parent number"))?;
-            self.named(false, tip, name);
             self.named(true, history.id(parent)?, name);
+            self.named(false, tip, name);
         } else if let Some(name) = arg.strip_suffix(b"^!").or_else(|| arg.strip_suffix(b"^@")) {
             let tip = commit(ctx, store, name)?;
             let exclude = arg.ends_with(b"!");
-            if exclude {
-                self.named(false, tip, name);
-            }
             let pos = history.position(tip)?;
             for i in 0..history.get(pos)?.parents.len() {
                 if let Some(&parent) = history.get(pos)?.parents.get(i) {
                     self.named(exclude, history.id(parent)?, name);
                 }
+            }
+            if exclude {
+                self.named(false, tip, name);
             }
         } else {
             self.add_one(ctx, store, history, arg)?;

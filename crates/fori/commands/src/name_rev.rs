@@ -108,6 +108,7 @@ fn trace<H: HashKind>(
     history: &mut History<'_, H>,
     tips: &[Tip<H>],
     merges: &mut Vec<Hop>,
+    cutoff: (u64, u64),
 ) -> Result<HashMap<Position, Route>> {
     let mut names = HashMap::<Position, Route>::new();
     let mut stack = Vec::new();
@@ -121,8 +122,12 @@ fn trace<H: HashKind>(
                     continue;
                 }
             }
-            names.insert(pos, route);
             let parsed = history.get(pos)?;
+            let (date, generation) = cutoff;
+            if if generation == u64::MAX { parsed.time < date } else { parsed.generation < generation } {
+                continue;
+            }
+            names.insert(pos, route);
             for (index, &parent) in parsed.parents.iter().enumerate().rev() {
                 let next = if index == 0 {
                     Route { hops: route.hops.saturating_add(1), distance: route.distance.saturating_add(1), ..route }
@@ -311,7 +316,44 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSta
     })?;
     tips.sort_by_key(|t| (!t.tag, t.date));
     let mut merges = Vec::new();
-    let names = trace(&mut history, &tips, &mut merges)?;
+    let mut requested = Vec::new();
+    let mut cutoff = (0, u64::MAX);
+    if !o.all && !o.annotate {
+        cutoff.0 = u64::MAX;
+        for arg in o.args {
+            let rev = match revision::resolve::<H>(ctx, arg) {
+                Ok(rev) => rev,
+                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_)) => {
+                    eprintln!("Could not get sha1 for {}. Skipping.", String::from_utf8_lossy(arg));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let kind = match store.header(&rev.id) {
+                Ok((kind, _)) => kind,
+                Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                    eprintln!("Could not get object for {}. Skipping.", String::from_utf8_lossy(arg));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let peeled =
+                if kind == ObjectKind::Tag { peel(&store, rev.id, Peel::Tags, &mut buf)? } else { (rev.id, kind) };
+            if peeled.1 == ObjectKind::Commit {
+                let pos = history.position(peeled.0)?;
+                let row = history.get(pos)?;
+                cutoff.0 = cutoff.0.min(row.time);
+                cutoff.1 = cutoff.1.min(row.generation);
+            } else if o.peel {
+                continue;
+            }
+            let (id, kind) = if o.peel { peeled } else { (rev.id, kind) };
+            requested.push((arg, id, kind));
+        }
+        // Git tolerates one day of clock skew when generations are unavailable.
+        cutoff.0 = cutoff.0.saturating_sub(86_400);
+    }
+    let names = trace(&mut history, &tips, &mut merges, cutoff)?;
     if o.annotate {
         let mut exact = HashMap::new();
         for tip in &tips {
@@ -343,27 +385,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSta
         }
         return Ok(ExitStatus::Success);
     }
-    for arg in o.args {
-        let rev = match revision::resolve::<H>(ctx, arg) {
-            Ok(rev) => rev,
-            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_)) => {
-                eprintln!("Could not get sha1 for {}. Skipping.", String::from_utf8_lossy(arg));
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let kind = match store.header(&rev.id) {
-            Ok((kind, _)) => kind,
-            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
-                eprintln!("Could not get object for {}. Skipping.", String::from_utf8_lossy(arg));
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let (id, kind) = if o.peel { peel(&store, rev.id, Peel::Tags, &mut buf)? } else { (rev.id, kind) };
-        if o.peel && kind != ObjectKind::Commit {
-            continue;
-        }
+    for (arg, id, kind) in requested {
         line.clear();
         if !o.name_only {
             line.extend_from_slice(arg);

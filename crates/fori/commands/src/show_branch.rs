@@ -1,5 +1,4 @@
-//! Paint each parent with the union of its children's columns. Topological
-//! order lets us retire each row as soon as it is printed.
+//! Paint the interesting frontier before sorting and rendering its columns.
 use crate::{Context, ExitStatus, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_history::{Commit, Options, Order};
@@ -7,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::rc::Rc;
 
 #[derive(Default)]
 struct Display {
@@ -132,12 +132,63 @@ fn natural(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-#[derive(Clone, Copy)]
-struct Paint {
-    bits: u32,
-    source: usize,
-    priority: usize,
-    depth: usize,
+type Name = (Rc<[u8]>, usize);
+
+fn suffix(line: &mut Vec<u8>, name: &Name) -> Result<()> {
+    line.extend_from_slice(&name.0);
+    match name.1 {
+        0 => (),
+        1 => line.push(b'^'),
+        n => write!(line, "~{n}").map_err(output_error)?,
+    }
+    Ok(())
+}
+
+fn first_chain<H: HashKind>(mut id: Id<H>, parents: &HashMap<Id<H>, Vec<Id<H>>>, names: &mut HashMap<Id<H>, Name>) {
+    let Some((head, mut depth)) = names.get(&id).cloned() else { return };
+    while let Some(&parent) = parents.get(&id).and_then(|p| p.first()) {
+        let std::collections::hash_map::Entry::Vacant(slot) = names.entry(parent) else { break };
+        depth += 1;
+        slot.insert((head.clone(), depth));
+        id = parent;
+    }
+}
+
+fn names<H: HashKind>(
+    history: &mut fori_history::History<'_, H>,
+    rows: &[(Id<H>, u32)],
+    tips: &[Id<H>],
+    labels: &[Vec<u8>],
+) -> Result<HashMap<Id<H>, Name>> {
+    let mut parents = HashMap::new();
+    for &(id, _) in rows {
+        let pos = history.position(id)?;
+        let edges = history.get(pos)?.parents.to_vec();
+        parents.insert(id, edges.into_iter().map(|p| history.id(p)).collect::<Result<Vec<_>>>()?);
+    }
+    let mut names = HashMap::new();
+    for (&id, label) in tips.iter().zip(labels) {
+        names.entry(id).or_insert_with(|| (Rc::from(label.as_slice()), 0));
+    }
+    for &(id, _) in rows {
+        first_chain(id, &parents, &mut names);
+    }
+    for &(id, _) in rows {
+        let Some(name) = names.get(&id).cloned() else { continue };
+        for (i, &parent) in parents[&id].iter().enumerate() {
+            if let std::collections::hash_map::Entry::Vacant(slot) = names.entry(parent) {
+                let mut label = Vec::new();
+                suffix(&mut label, &name)?;
+                label.push(b'^');
+                if i != 0 {
+                    write!(label, "{}", i + 1).map_err(output_error)?;
+                }
+                slot.insert((label.into(), 0));
+                first_chain(parent, &parents, &mut names);
+            }
+        }
+    }
+    Ok(names)
 }
 
 impl Display {
@@ -250,7 +301,6 @@ impl Display {
             }
             return Ok(ExitStatus::Success);
         }
-        let mut active = HashMap::<Id<H>, Paint>::new();
         let mut line = Vec::new();
         let mut raw = Vec::new();
         let mut current = None;
@@ -260,7 +310,6 @@ impl Display {
             if selected {
                 current = Some(i);
             }
-            active.entry(id).or_insert(Paint { bits: 0, source: i, priority: 0, depth: 0 }).bits |= 1 << i;
             if columns || self.list {
                 line.clear();
                 if !self.list {
@@ -297,47 +346,24 @@ impl Display {
         }
         let order = if self.date { Order::Date } else { Order::Topo };
         let mut common = false;
-        // The seen list prepends tips, so equal timestamps prefer the last argument.
-        let mut walk_tips = tips;
-        walk_tips.reverse();
-        for (position, next) in history.walk(&walk_tips, Options { order, ..Default::default() })?.enumerate() {
-            let id = next?;
-            let paint = active.remove(&id).ok_or_else(|| Error::corrupt("unpainted show-branch row"))?;
+        let rows = history.branch_frontier(&tips, order, self.more)?;
+        let names = if self.no_name { HashMap::new() } else { names(&mut history, &rows, &tips, &self.names)? };
+        for (id, bits) in rows {
             store.read(&id, &mut raw)?;
             let commit = Commit::<H>::parse(&raw)?;
-            let mut merge = false;
-            for (index, parent) in commit.parents().enumerate() {
-                merge |= index != 0;
-                let depth = paint.depth.saturating_add(1);
-                // The first tip encountered claims its entire first-parent
-                // chain, even where another tip has a shorter route.
-                let priority = if index != 0 {
-                    usize::MAX
-                } else if paint.depth == 0 {
-                    position
-                } else {
-                    paint.priority
-                };
-                let next = active.entry(parent).or_insert(Paint { bits: 0, source: paint.source, priority, depth });
-                next.bits |= paint.bits;
-                if next.depth != 0 && priority < next.priority {
-                    next.source = paint.source;
-                    next.priority = priority;
-                    next.depth = depth;
-                }
-            }
-            let count = paint.bits.count_ones() as usize;
-            common |= count == walk_tips.len();
+            let merge = commit.parents().nth(1).is_some();
+            let count = bits.count_ones() as usize;
+            common |= count == tips.len();
             if columns
-                && ((!self.sparse && merge && count == 1 && paint.depth != 0)
-                    || (self.topics && count != walk_tips.len() && paint.bits & 1 != 0))
+                && ((!self.sparse && merge && count == 1 && !tips.contains(&id))
+                    || (self.topics && count != tips.len() && bits & 1 != 0))
             {
                 continue;
             }
             line.clear();
             if columns {
-                for i in 0..walk_tips.len() {
-                    let ch = if paint.bits & (1 << i) == 0 {
+                for i in 0..tips.len() {
+                    let ch = if bits & (1 << i) == 0 {
                         b' '
                     } else if merge {
                         b'-'
@@ -350,14 +376,9 @@ impl Display {
                 }
                 line.push(b' ');
             }
-            if !self.no_name {
+            if let Some(name) = names.get(&id) {
                 line.push(b'[');
-                line.extend_from_slice(self.names.get(paint.source).ok_or_else(|| Error::corrupt("branch index"))?);
-                match paint.depth {
-                    0 => (),
-                    1 => line.push(b'^'),
-                    n => write!(line, "~{n}").map_err(output_error)?,
-                }
+                suffix(&mut line, name)?;
                 line.extend_from_slice(b"] ");
             }
             subject(commit.message(), &mut line);
