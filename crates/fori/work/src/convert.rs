@@ -143,10 +143,11 @@ pub(crate) fn normalize(
     attrs: &Resolved<'_>,
     data: &mut Vec<u8>,
     writing: Option<&[u8]>,
+    keep_crlf: bool,
     indexed: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     let (mode, checkout) = line_endings(config, attrs);
-    if !matches!(mode, Text::Binary) {
+    if !keep_crlf && !matches!(mode, Text::Binary) {
         let s = stats(data);
         let detect = matches!(mode, Text::Auto);
         if !(detect && s.binary) {

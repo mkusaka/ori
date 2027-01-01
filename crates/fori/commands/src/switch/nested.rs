@@ -18,8 +18,8 @@ pub(crate) enum Phase<'a> {
     Root,
     // Submodule update plans descendants separately against the incoming gitlinks.
     CheckLocal,
-    Check(usize, Option<&'a Downloads>, &'a [u8]),
-    Apply(usize, Option<&'a Pull<'a>>),
+    Check(usize, Option<&'a Downloads>, &'a [u8], Option<&'a std::cell::Cell<bool>>),
+    Apply(usize, Option<&'a Pull<'a>>, bool),
     Pull(&'a Pull<'a>),
 }
 
@@ -62,19 +62,22 @@ pub(crate) struct Batch<'a, H: HashKind> {
 }
 struct Move<H: HashKind> {
     repo: Repository,
-    from: Id<H>,
+    from: Option<Id<H>>,
     to: Id<H>,
     commit: Option<Id<H>>,
+    head: Option<fori_refs::Target<H>>,
     path: Vec<u8>,
     reconnect: bool,
     migrate: Option<Absorb>,
     repair: Option<Vec<u8>>,
     pointer: Option<connect::Pointer>,
+    attached: Option<super::Scanned<H>>,
+    filtered: bool,
 }
 
 impl<'a, H: HashKind> Batch<'a, H> {
     pub(crate) fn new(ctx: &Context<'_>, snapshot: &Snapshot<H>, phase: Phase<'a>, force: bool) -> Result<Self> {
-        if matches!(phase, Phase::Check(32.., ..) | Phase::Apply(32.., _)) {
+        if matches!(phase, Phase::Check(32.., ..) | Phase::Apply(32.., ..)) {
             return Err(Error::unsupported("recursive checkout depth"));
         }
         Ok(Self { active: Children::active(ctx, snapshot)?, moves: Vec::new(), phase, force })
@@ -92,7 +95,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
         Ok(())
     }
 
-    pub(super) fn reconnects(&self, path: &[u8]) -> bool {
+    fn reconnects(&self, path: &[u8]) -> bool {
         self.moves.iter().any(|task| task.reconnect && task.path == path)
     }
 
@@ -173,10 +176,22 @@ impl<'a, H: HashKind> Batch<'a, H> {
         }
         let mut sink = std::io::sink();
         let repair = if self.force && old.is_some() && next.is_some() { connect::stale(ctx, path)? } else { None };
+        let attached = if old.is_none() && self.force && !replaces_link && matches!(self.phase, Phase::Root) {
+            let destination = connect::destination(ctx, path, false)?;
+            destination.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && destination.join(".git").symlink_metadata().is_ok_and(|m| m.is_file())
+        } else {
+            false
+        };
         let mut opened = std::io::sink();
-        let current = if old.is_some() && repair.is_none() { self.active.open(ctx, path, &mut opened)? } else { None };
+        let current = if (old.is_some() || attached) && repair.is_none() {
+            self.active.open(ctx, path, &mut opened)?
+        } else {
+            None
+        };
         let reconnect = repair.is_none() && current.is_none() && (old.is_none() || self.force && next.is_some());
         let empty;
+        let mut occupied = false;
         let mut child = if reconnect || repair.is_some() {
             let mut repo = self.active.reconnect(ctx, path)?;
             let cwd = if reconnect
@@ -210,14 +225,24 @@ impl<'a, H: HashKind> Batch<'a, H> {
                                 .get(leaf, 0)
                                 .is_ok_and(|entry| entry.is_some_and(|e| e.mode != 0o160000 && !e.flags.skip_worktree))
                         })? {
-                            return Err(Error::unsupported("reconnect occupied submodule destination"));
+                            check_empty_index::<H>(&repo)?;
+                            if !destination
+                                .join(".git")
+                                .symlink_metadata()
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                            {
+                                return Err(Error::unsupported("reconnect over existing submodule metadata"));
+                            }
+                            occupied = true;
                         }
                     }
-                    // The common planner requires an open root for attribute
-                    // and nested gitlink checks. The displaced file/directory
-                    // cannot stand in for the empty checkout root.
-                    empty = Claimed::scratch(Some(ctx.root()?))?;
-                    empty.path().to_owned()
+                    if occupied {
+                        destination
+                    } else {
+                        // The displaced path cannot stand in for an empty checkout root.
+                        empty = Claimed::scratch(Some(ctx.root()?))?;
+                        empty.path().to_owned()
+                    }
                 }
             } else {
                 use std::os::unix::ffi::OsStrExt;
@@ -245,7 +270,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
         } else {
             None
         };
-        if let Phase::Check(_, Some(downloads), _) = self.phase
+        if let Phase::Check(_, Some(downloads), ..) = self.phase
             && let Some(staged) = downloads.get(&child.repo.layout.git_dir)
         {
             child.repo.layout.alternates.insert(0, staged.clone());
@@ -257,9 +282,12 @@ impl<'a, H: HashKind> Batch<'a, H> {
         {
             return Err(Error::invalid(format!("Submodule '{label}' could not be updated to {}", target.id)));
         }
-        let head = revision::head::<H>(&child.repo.layout)?
-            .id
-            .ok_or_else(|| Error::invalid(format!("Submodule '{label}' has no HEAD")))?;
+        let store = refs::store::<H>(&child)?;
+        let head_name = RefName::new(b"HEAD")?;
+        let head_target = store.read(head_name)?;
+        let head =
+            store.resolve(head_name)?.id.ok_or_else(|| Error::invalid(format!("Submodule '{label}' has no HEAD")))?;
+        drop(store);
         if !self.force && next.is_some_and(|target| head == target.id) && old == next {
             return Ok(true);
         }
@@ -268,7 +296,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
                 || migrate.is_some()
                 || repair.is_some()
                 || next.is_none()
-                || !matches!(self.phase, Phase::Root | Phase::Check(_, None, _) | Phase::Apply(_, None)))
+                || !matches!(self.phase, Phase::Root | Phase::Check(_, None, ..) | Phase::Apply(_, None, _)))
         {
             return Err(Error::unsupported("recursive partial checkout"));
         }
@@ -276,6 +304,23 @@ impl<'a, H: HashKind> Batch<'a, H> {
         let to = match next {
             Some(target) => revision::tree(&objects, target.id, &mut Vec::new())?,
             None => fori_core::hash_object::<H>(ObjectKind::Tree, b"")?,
+        };
+        let attached = if attached && !reconnect {
+            let snapshot = Snapshot::<H>::read(&child.repo.layout.index_file)?;
+            fori_diff::staged(&Store(&objects), Some(from), &snapshot.index, fori_diff::Intent::Show, |_| {
+                Err(Error::unsupported("reattach with child staged changes"))
+            })?;
+            fori_diff::staged(&Store(&objects), Some(to), &snapshot.index, fori_diff::Intent::Show, |change| {
+                if change.after.is_none() || change.before.is_some_and(|item| !matches!(item.mode, 0o100644 | 0o100755))
+                {
+                    return Err(Error::unsupported("reattach with new or special child paths"));
+                }
+                Ok(())
+            })?;
+            let tracked = fori_work::scan(&child.repo, &snapshot.index, fori_work::Untracked::No)?.tracked;
+            Some(super::Scanned { snapshot, tracked })
+        } else {
+            None
         };
         if !self.force && !reconnect {
             let snapshot = Snapshot::<H>::read(&child.repo.layout.index_file)?;
@@ -297,21 +342,35 @@ impl<'a, H: HashKind> Batch<'a, H> {
         }
         refs::log_policy(&child)?;
         child.repo.config.reflog_ident()?;
+        let filtered = std::cell::Cell::new(false);
         if !matches!(self.phase, Phase::Apply(..)) {
+            // Only an attached, non-forced child can run its filter before any worktree is changed.
+            let filter = (matches!(self.phase, Phase::Root)
+                && !self.force
+                && !reconnect
+                && migrate.is_none()
+                && repair.is_none()
+                && !crate::submodule::children::partial(&child.repo)
+                && self.moves.is_empty())
+            .then_some(&filtered);
             let (depth, downloads) = match self.phase {
-                Phase::Check(n, downloads, _) => (n, downloads),
+                Phase::Check(n, downloads, ..) => (n, downloads),
                 _ => (0, None),
             };
             if !transition(
                 &child,
                 &objects,
-                from,
+                (!occupied).then_some(from),
                 to,
                 self.force || reconnect,
-                Phase::Check(depth + 1, downloads, path),
+                Phase::Check(depth + 1, downloads, path, filter),
+                attached.as_ref(),
             )? {
                 return Ok(false);
             }
+        }
+        if self.moves.first().is_some_and(|task| task.filtered) {
+            return Err(Error::unsupported("filtered child with sibling checkout"));
         }
         if reconnect {
             child.repo.layout.worktree = None;
@@ -321,13 +380,16 @@ impl<'a, H: HashKind> Batch<'a, H> {
         self.moves.push(Move {
             pointer,
             repo: child.repo,
-            from,
+            from: (!occupied).then_some(from),
             to,
             commit: next.map(|t| t.id),
+            head: head_target,
             path: path.to_vec(),
             reconnect,
             migrate,
             repair,
+            attached,
+            filtered: filtered.get(),
         });
         Ok(true)
     }
@@ -336,7 +398,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
         let (depth, pull) = match self.phase {
             Phase::Root => (0, None),
             Phase::Pull(report) => (0, Some(report)),
-            Phase::Apply(n, report) => (n, report),
+            Phase::Apply(n, report, _) => (n, report),
             Phase::CheckLocal | Phase::Check(..) => return Err(Error::invalid("unexpected submodule apply")),
         };
         for task in &self.moves {
@@ -360,7 +422,12 @@ impl<'a, H: HashKind> Batch<'a, H> {
                 connect::repair(ctx, &task.path, expected, &task.repo)?;
             }
             if task.reconnect {
-                task.repo.layout.worktree = Some(connect::link(ctx, &task.path, &task.repo)?);
+                task.repo.layout.worktree = Some(if task.from.is_some() {
+                    connect::link(ctx, &task.path, &task.repo)?
+                } else {
+                    check_empty_index::<H>(&task.repo)?;
+                    connect::link_preserving(ctx, &task.path, &task.repo)?
+                });
             }
             let cwd = task.repo.layout.worktree.clone().ok_or_else(|| Error::invalid("submodule has no worktree"))?;
             let mut sink = std::io::sink();
@@ -382,7 +449,8 @@ impl<'a, H: HashKind> Batch<'a, H> {
                 task.from,
                 task.to,
                 self.force || task.reconnect,
-                Phase::Apply(depth + 1, pull),
+                Phase::Apply(depth + 1, pull, task.filtered),
+                task.attached.as_ref(),
             )? {
                 return Err(Error::invalid("submodule changed during checkout"));
             }
@@ -394,7 +462,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
             let reason = refs::Replace::SwitchHead(fori_refs::Change::Set(commit));
             let message = pull.map_or(b"".as_slice(), |p| p.action);
             let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, message);
-            refs::publish(&child, &*store, &[edit], false)?;
+            refs::publish_observed(&child, &*store, edit, &child.repo.config.reflog_ident()?, task.head.as_ref())?;
             if let Some(report) = pull {
                 use std::os::unix::ffi::OsStrExt;
                 let path =
@@ -411,14 +479,86 @@ impl<'a, H: HashKind> Batch<'a, H> {
     }
 }
 
+pub(super) fn materialize<H: HashKind>(
+    ctx: &Context<'_>,
+    batch: &mut Option<Batch<'_, H>>,
+    plan: &fori_work::checkout::Plan<'_, H>,
+    write: impl FnOnce() -> Result<Vec<fori_index::StatData>>,
+) -> Result<Vec<fori_index::StatData>> {
+    if let Some(batch) = batch {
+        batch.apply(ctx, false)?;
+    }
+    let mut stats = write()?;
+    if let Some(batch) = batch {
+        // Reconnecting populates the directory after the parent measured it.
+        for ((path, item), stat) in plan.files.iter().zip(&mut stats) {
+            if item.mode == 0o160000 && batch.reconnects(path.as_bytes()) {
+                *stat = Default::default();
+            }
+        }
+        batch.apply(ctx, true)?;
+    }
+    Ok(stats)
+}
+
 fn transition<H: HashKind>(
     ctx: &Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
-    from: Id<H>,
+    from: Option<Id<H>>,
     to: Id<H>,
     force: bool,
     phase: Phase<'_>,
+    attached: Option<&super::Scanned<H>>,
 ) -> Result<bool> {
-    let op = if force { Operation::Discard } else { Operation::ReadTree };
-    install(ctx, objects, Some(from), to, op, true, Extras { recursion: Some(phase), ..Extras::EMPTY })
+    let occupied = from.is_none();
+    let op = if force && !occupied { Operation::Discard } else { Operation::ReadTree };
+    let verify = || {
+        if let Some(scanned) = attached {
+            if Repository::resolve_child_git_dir(ctx.root()?)?.as_ref() != Some(&ctx.repo.layout.git_dir)
+                || !scanned.snapshot.unchanged(&ctx.repo.layout.index_file)
+            {
+                return Err(Error::invalid("attached submodule changed during checkout"));
+            }
+            let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+            for (slot, &stat) in scanned.snapshot.index.slots().zip(&scanned.tracked) {
+                let entry = scanned.snapshot.index.entry(slot)?;
+                let path = fori_core::RepoPath::new(entry.path)?;
+                if entry.flags != Default::default()
+                    || !matches!(entry.mode, 0o100644 | 0o100755)
+                    || stat.is_some_and(|s| s.mode & 0o170000 != 0o100000)
+                    || work.blocker(path)?.is_some()
+                    || work.stat(path)? != stat
+                {
+                    return Err(Error::invalid("attached submodule preimage changed or is not a regular file"));
+                }
+            }
+            Ok(())
+        } else {
+            check_empty_index::<H>(&ctx.repo)
+        }
+    };
+    if attached.is_some() {
+        verify()?;
+    }
+    install(
+        ctx,
+        objects,
+        from,
+        to,
+        op,
+        true,
+        Extras {
+            recursion: Some(phase),
+            preserve_ignored: occupied,
+            verify: (occupied || attached.is_some()).then_some(&verify),
+            ..Extras::EMPTY
+        },
+    )
+}
+
+fn check_empty_index<H: HashKind>(repo: &Repository) -> Result<()> {
+    if !Snapshot::<H>::read(&repo.layout.index_file)?.index.is_empty() {
+        return Err(Error::unsupported("reconnect occupied destination with retained submodule index"));
+    }
+    Ok(())
 }

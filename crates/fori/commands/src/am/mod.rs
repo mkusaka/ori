@@ -76,6 +76,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         [arg] if arg == "--skip" => Action::Skip,
         _ => Action::Start,
     };
+    if recovery == Action::Skip && sequence::Apply::at(ctx).path().join("rebasing").symlink_metadata().is_ok() {
+        return crate::sequence::rebase::skip_mail(ctx);
+    }
     if matches!(recovery, Action::Quit | Action::Abort)
         && !State::has_counters(ctx)
         && sequence::Apply::remove_stray(ctx, recovery == Action::Quit)?

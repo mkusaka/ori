@@ -346,7 +346,18 @@ pub(crate) fn reconnect(ctx: &Context<'_>, path: &[u8], repo: &Repository) -> Re
 }
 
 pub(crate) fn link(ctx: &Context<'_>, path: &[u8], repo: &Repository) -> Result<PathBuf> {
-    let cwd = destination(ctx, path, true)?;
+    link_directory(destination(ctx, path, true)?, repo)
+}
+
+pub(crate) fn link_preserving(ctx: &Context<'_>, path: &[u8], repo: &Repository) -> Result<PathBuf> {
+    let cwd = destination(ctx, path, false)?;
+    if !cwd.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(Error::invalid("submodule destination changed"));
+    }
+    link_directory(cwd, repo)
+}
+
+fn link_directory(cwd: PathBuf, repo: &Repository) -> Result<PathBuf> {
     let admin = &repo.layout.git_dir;
     let dot = cwd.join(".git");
     let transition = Transition::prepare(repo, &cwd, true)?;

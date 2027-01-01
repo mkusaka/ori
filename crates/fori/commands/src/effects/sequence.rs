@@ -77,8 +77,9 @@ pub(crate) fn restore_backup<H: HashKind>(
         }
         Ok(())
     })?;
+    let prime = staged || base.index.extension(b"sdir").is_some();
     let mut checked = lock.check(ctx, updates)?;
-    if staged && checked.tree(ctx, objects)? != index {
+    if prime && checked.tree(ctx, objects)? != index {
         return Err(Error::invalid("stash index changed"));
     }
     auto_merge(ctx, objects, work, None)?;

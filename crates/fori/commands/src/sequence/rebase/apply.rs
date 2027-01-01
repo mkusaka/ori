@@ -25,6 +25,7 @@ pub(super) struct Session<'a, H: HashKind> {
     pub onto: Id<H>,
     pub before: Ready<H>,
     pub saved: Option<super::Receipt<H>>,
+    pub am_only: bool,
 }
 
 pub(super) fn envelope<H: HashKind>(mail: &[u8]) -> Result<Id<H>> {
@@ -138,7 +139,7 @@ impl<H: HashKind> Session<'_, H> {
         mut journal: Journal<'_>,
         skip: bool,
     ) -> Result<ExitStatus> {
-        let Self { dir, branch, original, onto, ref before, saved } = self;
+        let Self { dir, branch, original, onto, ref before, saved, am_only } = self;
         let required = |key: &str| read(dir, key)?.ok_or_else(|| Error::corrupt(format!("missing apply state {key}")));
         let (Some(next), Some(last)) = (read(dir, "next")?, read(dir, "last")?) else {
             eprintln!("error: incomplete rebase-apply counters; check 'git status' before restarting");
@@ -153,6 +154,7 @@ impl<H: HashKind> Session<'_, H> {
         // Before the first mail there is nothing to discard. Match the clean index
         // refresh on refusal without treating a partial draft as a completed pick.
         if skip
+            && !am_only
             && next == b"1\n"
             && before.tip == onto
             && saved.is_none()
@@ -180,7 +182,7 @@ impl<H: HashKind> Session<'_, H> {
         let next = revision::number(next.trim_ascii()).unwrap_or_default();
         let last = revision::number(last.trim_ascii()).unwrap_or_default();
         let refuse = |snapshot| {
-            if skip && saved.is_none() && (1..=9999).contains(&last) {
+            if skip && !am_only && saved.is_none() && (1..=9999).contains(&last) {
                 self.interrupted(ctx, objects, refs, snapshot, &journal, last)?;
             }
             Ok(ExitStatus::Failure)
@@ -342,7 +344,7 @@ impl<H: HashKind> Session<'_, H> {
                 }
             }
             // The outer reset and the am child each clear branch state.
-            for _ in 0..2 {
+            for _ in 0..if am_only { 1 } else { 2 } {
                 switch::clear_state(ctx, refs, &ctx.repo.config.reflog_ident()?)?;
             }
             // AUTO_MERGE cleanup can run reference hooks before we retire the draft.
@@ -361,7 +363,7 @@ impl<H: HashKind> Session<'_, H> {
                 crate::rerere::record::<H>(ctx)?;
             }
             journal.current(next)?;
-            let Some(id) = publish(ctx, &machine, &action, tip, base, author, &text)? else {
+            let Some(id) = publish(ctx, &machine, &pick_log(&action, &text), tip, base, author, &text)? else {
                 return Ok(ExitStatus::Failure);
             };
             tip = id;
@@ -395,7 +397,15 @@ impl<H: HashKind> Session<'_, H> {
             conflict::clean(ctx, &machine, &step, quiet)?;
             visible = step.merged.root;
             journal.current(number)?;
-            let Some(next) = publish(ctx, &machine, &action, tip, visible, &active.author, &step.text)? else {
+            let log = if am_only {
+                use std::os::unix::ffi::OsStrExt;
+                let env = std::env::var_os("GIT_REFLOG_ACTION");
+                let action = env.as_deref().map_or(b"am".as_slice(), std::ffi::OsStr::as_bytes);
+                [action, b": ", message::subject(&step.text)].concat()
+            } else {
+                pick_log(&action, &step.text)
+            };
+            let Some(next) = publish(ctx, &machine, &log, tip, visible, &active.author, &step.text)? else {
                 return Ok(ExitStatus::Failure);
             };
             tip = next;
@@ -403,6 +413,10 @@ impl<H: HashKind> Session<'_, H> {
         }
         journal.verify()?;
         self.post_rewrite(ctx, &rewritten, &journal)?;
+        if am_only {
+            // The am child leaves the detached HEAD and the journal for its caller.
+            return Ok(ExitStatus::Success);
+        }
         super::finish_branch(ctx, refs, &action, branch, original, onto, tip)?;
         update(ctx, refs, b"REBASE_HEAD", Expected::Missing, Change::Delete, b"")?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
@@ -442,14 +456,13 @@ impl<H: HashKind> Session<'_, H> {
 fn publish<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
-    action: &[u8],
+    log: &[u8],
     parent: Id<H>,
     tree: Id<H>,
     author: &[u8],
     text: &[u8],
 ) -> Result<Option<Id<H>>> {
     let Some(id) = super::write_commit(ctx, machine, tree, &[parent], author, text, None)? else { return Ok(None) };
-    let log = pick_log(action, text);
-    super::advance_head(ctx, machine.refs, parent, id, &log)?;
+    super::advance_head(ctx, machine.refs, parent, id, log)?;
     Ok(Some(id))
 }

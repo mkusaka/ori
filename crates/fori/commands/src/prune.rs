@@ -962,14 +962,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(super) fn check_layout(ctx: &Context<'_>, use_recent: bool) -> Result<()> {
+    check_repack_layout(ctx, use_recent)?;
+    if sequencing(ctx)? {
+        return Err(Error::unsupported("prune with special reachability"));
+    }
+    Ok(())
+}
+
+pub(super) fn check_repack_layout(ctx: &Context<'_>, use_recent: bool) -> Result<()> {
     let layout = &ctx.repo.layout;
     if layout.precious_objects {
         return Err(Error::invalid("cannot prune in a precious-objects repo"));
     }
-    if (!use_recent && ctx.repo.config.raw("gc.recentobjectshook").is_some())
-        || incomplete_history(ctx)?
-        || sequencing(ctx)?
-    {
+    if (!use_recent && ctx.repo.config.raw("gc.recentobjectshook").is_some()) || incomplete_history(ctx)? {
         return Err(Error::unsupported("prune with special reachability"));
     }
     Ok(())

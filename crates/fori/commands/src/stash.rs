@@ -713,7 +713,9 @@ fn create_inner<H: HashKind>(
         return Err(Error::unsupported("stash temporary-index hooks"));
     }
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
-    if sparse && (capture.is_some() || push && (keep || patch || !paths.is_empty() && include.is_some()))
+    // A private merge backup can stay in place; an autostash must support restoring it.
+    if sparse
+        && (capture.is_some() && !args.is_empty() || push && (keep || patch || !paths.is_empty() && include.is_some()))
         || ctx.repo.config.boolean("submodule.recurse", false)?
     {
         return Err(Error::unsupported("sparse or recursive stash"));
@@ -859,18 +861,37 @@ fn create_inner<H: HashKind>(
             }
         }
     }
+    let mut sparse_deletions = Vec::new();
     if sparse && push && !exact {
+        let plain = !ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"filter."));
+        let rules =
+            (!scoped && !staged && plain).then(|| crate::sparse_checkout::Rules::open(ctx)).transpose()?.flatten();
+        let work =
+            rules.as_ref().map(|_| fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
         // The --staged reverse plan operates on the entire staged delta: do not
         // remove unrelated edits. No form may expand a hidden path after publication.
         if staged && (!scoped || spec.literal_prefixes().is_none()) {
             return Err(Error::unsupported("sparse stash with staged changes"));
         }
         fori_diff::staged(&trees, Some(base.tree), index, fori_diff::Intent::Show, |change| {
-            if !spec.matches(change.path, None)?
-                || !snapshot.materialized(change.path)?
-                || staged && change.before.is_none()
-            {
-                return Err(Error::unsupported("unselected or structural sparse staged change"));
+            if !spec.matches(change.path, None)? {
+                // A path-limited restore does not touch the rest of the index.
+                if staged {
+                    return Err(Error::unsupported("unselected sparse --staged change"));
+                }
+            } else if !snapshot.materialized(change.path)? || staged && change.before.is_none() {
+                let path = fori_core::RepoPath::new(change.path)?;
+                if change.after.is_none()
+                    && change.before.is_some_and(|item| matches!(item.mode, 0o100644 | 0o100755))
+                    && rules.as_ref().is_some_and(|rules| rules.includes(change.path))
+                    && let Some(work) = &work
+                    && work.blocker(path)?.is_none()
+                    && work.stat(path)?.is_none()
+                {
+                    sparse_deletions.push(change.path.to_vec());
+                } else {
+                    return Err(Error::unsupported("structural sparse staged change"));
+                }
             }
             Ok(())
         })?;
@@ -1224,6 +1245,28 @@ fn create_inner<H: HashKind>(
         return Err(Error::invalid("index changed while stashing"));
     }
     let index = &snapshot.index;
+    let verify_sparse_deletions = |ctx: &Context<'_>| -> Result<()> {
+        if !sparse_deletions.is_empty() {
+            if !snapshot.unchanged(&ctx.repo.layout.index_file) {
+                return Err(Error::invalid("index changed during sparse stash"));
+            }
+            let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+            for (slot, &expected) in index.slots().zip(&scan.tracked) {
+                let entry = index.entry(slot)?;
+                if !entry.flags.skip_worktree && work.stat(fori_core::RepoPath::new(entry.path)?)? != expected {
+                    return Err(Error::invalid("worktree changed during sparse stash"));
+                }
+            }
+            for name in &sparse_deletions {
+                let path = fori_core::RepoPath::new(name)?;
+                if work.blocker(path)?.is_some() || work.stat(path)?.is_some() {
+                    return Err(Error::invalid("sparse staged deletion was recreated during stash"));
+                }
+            }
+        }
+        Ok(())
+    };
+    verify_sparse_deletions(ctx)?;
     store::publish(ctx, store, previous, stash, &summary)?;
     *recovery = Some((stash, Recovery::new("stash@{0}", stash)));
     if !quiet {
@@ -1319,7 +1362,10 @@ fn create_inner<H: HashKind>(
         return crate::restore::reverse_stash(ctx, paths);
     }
     let status = if paths.is_empty() {
-        reset::after_stash::<H>(ctx, None, &|ctx| verify_saved(ctx, stash))?
+        reset::after_stash::<H>(ctx, None, &|ctx| {
+            verify_saved(ctx, stash)?;
+            verify_sparse_deletions(ctx)
+        })?
     } else {
         crate::restore::clear_stashed(ctx, &paths)?
     };

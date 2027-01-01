@@ -483,9 +483,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     }
     let config = &ctx.repo.config;
     opts.recurse = recurse;
-    if (config.boolean("core.sparsecheckout", false)? && (opts.merge || opts.orphan || recurse))
-        || (recurse && (opts.merge || opts.orphan))
-    {
+    if (opts.merge || opts.orphan) && (recurse || config.boolean("core.sparsecheckout", false)?) {
         return Err(Error::unsupported("sparse or recursive branch checkout"));
     }
     checked_switch(ctx, opts)
@@ -942,12 +940,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     {
         return Err(crate::stash::Recovery::pending("CHECKOUT_AUTOSTASH_HEAD", id));
     }
-    let saved = check_operation(
-        ctx,
-        &*store,
-        opts.checkout && opts.bisect.is_none(),
-        matches!(opts.bisect, Some(Bisect::Reset | Bisect::QuietReset)),
-    )?;
+    let saved = check_operation(ctx, &*store, opts.checkout && opts.bisect.is_none(), opts.bisect.is_some())?;
     let before = store.read(RefName::new(b"HEAD")?)?;
     let mut old = store.resolve(RefName::new(b"HEAD")?)?;
     if old.name == b"HEAD" && opts.name.is_some() {
@@ -1125,6 +1118,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         },
         retry: opts.merge.then_some(&mut retry),
         preserve_ignored: opts.preserve_ignored && !opts.force,
+        recover_inputs: opts.reconnected.is_some(),
     };
     if do_merge && !install(ctx, &objects, from, to, operation, true, extra)? {
         if let Some(index) = unresolved {
@@ -1459,7 +1453,7 @@ pub(crate) fn check_pull<H: HashKind>(
     to: Id<H>,
     downloads: &nested::Downloads,
 ) -> Result<()> {
-    let extras = Extras { recursion: Some(nested::Phase::Check(0, Some(downloads), b"")), ..Extras::EMPTY };
+    let extras = Extras { recursion: Some(nested::Phase::Check(0, Some(downloads), b"", None)), ..Extras::EMPTY };
     if !install(ctx, objects, Some(from), to, Operation::Integrate, false, extras)? {
         return Err(Error::invalid("recursive pull would overwrite local changes"));
     }
@@ -1600,6 +1594,7 @@ struct Extras<'a, H: HashKind> {
     verify: Option<&'a dyn Fn() -> Result<()>>,
     retry: Option<&'a mut Retry>,
     preserve_ignored: bool,
+    recover_inputs: bool,
 }
 
 impl<H: HashKind> Extras<'_, H> {
@@ -1613,6 +1608,7 @@ impl<H: HashKind> Extras<'_, H> {
         verify: None,
         retry: None,
         preserve_ignored: false,
+        recover_inputs: false,
     };
 }
 
@@ -1683,6 +1679,7 @@ fn install_checked<H: HashKind>(
         verify,
         retry,
         preserve_ignored,
+        recover_inputs,
         stash,
     }: Extras<'_, H>,
     forward: Option<Forward<'_>>,
@@ -1731,8 +1728,7 @@ fn install_checked<H: HashKind>(
     let sparse_checkout = ctx.repo.config.boolean("core.sparsecheckout", false)?;
     if sparse_checkout
         && forward.is_none()
-        && (recursion.is_some()
-            || observed.is_some()
+        && (observed.is_some()
             || match operation {
                 Operation::Integrate => from.is_none() || overlay.as_ref().is_some_and(|o| !o.installed()),
                 Operation::Clone
@@ -1741,6 +1737,7 @@ fn install_checked<H: HashKind>(
                 | Operation::DiscardTracked
                 | Operation::Merge
                 | Operation::Keep => overlay.is_some(),
+                Operation::ReadTree => recursion.is_none() || overlay.is_some(),
                 _ => true,
             })
     {
@@ -1754,8 +1751,8 @@ fn install_checked<H: HashKind>(
     // download after another child has already changed its index or HEAD.
     let local_child = if recursion.is_some() && crate::submodule::children::partial(&ctx.repo) {
         match recursion {
-            Some(nested::Phase::Check(1.., None, _)) => false,
-            Some(nested::Phase::Apply(1.., None)) => true,
+            Some(nested::Phase::Check(1.., None, ..)) => false,
+            Some(nested::Phase::Apply(1.., None, _)) => true,
             _ => return Err(Error::unsupported("recursive partial checkout")),
         }
     } else {
@@ -1885,10 +1882,11 @@ fn install_checked<H: HashKind>(
             physical_target = Some((sparse::reapply(ctx, &work, base, &rules)?, Updates::for_image(base)));
         }
         (Some(rules), Some(patterns))
+    } else if reapply && base.index.extension(b"sdir").is_some() {
+        return Err(Error::unsupported("read-tree update with collapsed sparse directories"));
+    } else if recursion.is_some() {
+        crate::sparse_checkout::Rules::snapshot(&ctx.repo)?.unzip()
     } else {
-        if reapply && base.index.extension(b"sdir").is_some() {
-            return Err(Error::unsupported("read-tree update with collapsed sparse directories"));
-        }
         (crate::sparse_checkout::Rules::open(ctx)?, None)
     };
     if unmerged && !discard && operation != Operation::Merge {
@@ -2773,7 +2771,7 @@ fn install_checked<H: HashKind>(
                 report_untracked(name, directories.contains(name));
             } else if unrefreshed && let Some((path, Refusal::Modified)) = reasons.first() {
                 let prefix = match recursion {
-                    Some(nested::Phase::Check(_, _, name)) if !name.is_empty() => {
+                    Some(nested::Phase::Check(_, _, name, _)) if !name.is_empty() => {
                         format!("{}/", String::from_utf8_lossy(name))
                     }
                     _ => String::new(),
@@ -2877,7 +2875,16 @@ fn install_checked<H: HashKind>(
     }
     if recursion.is_some() {
         if prepared.has_filters() {
-            return Err(Error::unsupported("recursive filtered checkout"));
+            match recursion {
+                Some(nested::Phase::Root | nested::Phase::Apply(1, None, true)) => {
+                    prepared.prefilter(ctx, base, &plan, |id, data| crate::merge::read_blob(objects, id, data))?;
+                }
+                Some(nested::Phase::Check(1, None, _, Some(filtered))) => {
+                    prepared.check_prefilter(ctx, &plan)?;
+                    filtered.set(true);
+                }
+                _ => return Err(Error::unsupported("filtered child or pull checkout")),
+            }
         }
         prepared.check_blobs(objects, &plan)?;
         if matches!(recursion, Some(nested::Phase::CheckLocal | nested::Phase::Check(..))) {
@@ -2890,7 +2897,14 @@ fn install_checked<H: HashKind>(
     } else {
         work
     };
+    let verify_recursive_patterns = || -> Result<()> {
+        if recursion.is_some() {
+            crate::sparse_checkout::verify_patterns(ctx, patterns.as_deref(), "recursive checkout")?;
+        }
+        Ok(())
+    };
     let before_checkout = |work: &Worktree| -> Result<()> {
+        verify_recursive_patterns()?;
         if restore_saved {
             crate::sparse_checkout::verify_patterns(ctx, patterns.as_deref(), "am restore")?;
         } else if unpack {
@@ -2944,7 +2958,7 @@ fn install_checked<H: HashKind>(
     let standalone = standalone && (stash_check.is_none() || prepared.has_filters());
     let local = standalone
         && !plan.removals.is_empty()
-        && (unpack || discard || !exclusions.is_empty() || !directory_aliases.is_empty());
+        && (recover_inputs || unpack || discard || !exclusions.is_empty() || !directory_aliases.is_empty());
     // A populated gitlink can remain, and a folded rename covers the old name with the new output.
     let guarded = local || standalone && discard && plan.removals.is_empty();
     let check_outputs = guarded.then(|| {
@@ -2959,6 +2973,7 @@ fn install_checked<H: HashKind>(
     let cleanup = prepared.checkout_cleanup(base, &plan, retain_restored, preimages.as_deref(), guarded || unpack);
     let check_index = unpack.then(|| checkout_index::index_guard(base));
     let after_unpack = || -> Result<()> {
+        verify_recursive_patterns()?;
         if let Some(check) = &check_index {
             crate::read_tree::verify_rules(ctx, patterns.as_deref())?;
             if let Some(verify) = verify {
@@ -3026,7 +3041,10 @@ fn install_checked<H: HashKind>(
                     if advise {
                         crate::sparse_checkout::expansion_advice(ctx);
                     }
-                    written = checkout_index::materialize(ctx, objects, prepared, &work, &retained)?;
+                    written = nested::materialize(ctx, &mut nested, &retained, || {
+                        verify_recursive_patterns()?;
+                        checkout_index::materialize(ctx, objects, prepared, &work, &retained)
+                    })?;
                     after_unpack()?;
                     if let Some(check) = check_outputs {
                         check(&work, &written)?;
@@ -3061,22 +3079,14 @@ fn install_checked<H: HashKind>(
         dir.retain();
     }
     let result = (|| {
-        if let Some(batch) = &mut nested {
-            batch.apply(ctx, false)?;
-        }
-        let mut stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
-        for path in retained_gitlinks {
-            eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
-        }
-        if let Some(batch) = &mut nested {
-            // Reconnecting populates the directory after the parent measured it.
-            for ((path, item), stat) in plan.files.iter().zip(&mut stats) {
-                if item.mode == 0o160000 && batch.reconnects(path.as_bytes()) {
-                    *stat = Default::default();
-                }
+        let stats = nested::materialize(ctx, &mut nested, &plan, || {
+            verify_recursive_patterns()?;
+            let stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+            for path in retained_gitlinks {
+                eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
             }
-            batch.apply(ctx, true)?;
-        }
+            Ok(stats)
+        })?;
         // Switching to an existing branch writes even an unchanged index. A
         // branch created from HEAD can instead keep the old image untouched.
         updates.force_write = force_write;

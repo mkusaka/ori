@@ -831,12 +831,7 @@ fn check_settings(ctx: &Context<'_>, opts: &Options) -> Result<()> {
 struct Attributes {
     styles: Vec<(space::Style, Favor, Driver, u16)>,
     text: HashMap<Vec<u8>, (fori_work::checkout::Smudge, fori_work::CheckoutEol)>,
-}
-fn check_filter(attrs: &fori_repo::Resolved<'_>) -> Result<()> {
-    if !matches!(attrs.get(b"filter"), Attribute::Unspecified) {
-        return Err(Error::unsupported("apply filter"));
-    }
-    Ok(())
+    filters: HashMap<Vec<u8>, Vec<u8>>,
 }
 fn path_rules(
     ctx: &Context<'_>,
@@ -857,7 +852,6 @@ fn path_rules(
     } else {
         (opts.favor, Driver::Auto, 7)
     };
-    check_filter(attrs)?;
     Ok((style, favor, driver, marker_size))
 }
 fn preflight<H: HashKind>(
@@ -921,10 +915,16 @@ fn preflight<H: HashKind>(
                 }
             };
             (style, favor, driver, marker_size) = path_rules(ctx, opts, &attrs)?;
-            if opts.target != Target::Cached
-                && let Some(recipe) = fori_work::checkout::Smudge::select(&attrs, &ctx.repo.policies()?.conversion)?
-            {
-                result.text.insert(name.clone(), recipe);
+            if opts.target != Target::Cached && !patch.gitlink() {
+                let conversion = &ctx.repo.policies()?.conversion;
+                if let Some(recipe) = fori_work::checkout::Smudge::select(&attrs, conversion)? {
+                    result.text.insert(name.clone(), recipe);
+                }
+                if let Attribute::Value(driver) = attrs.get(b"filter")
+                    && conversion.driver(driver).is_some()
+                {
+                    result.filters.insert(name.clone(), driver.to_vec());
+                }
             }
         }
         if patch.after.or(patch.before) == Some(0o120000) {
@@ -1062,37 +1062,50 @@ fn execute<H: HashKind>(
         .transpose()?;
     let mut plan =
         prepare(root, Some(&store), Some(&index), &mut options, patches, attrs.styles, |patch, vacated, opts| {
-            Source::load(ctx, &index, &store, patch, opts, vacated, |name, source| {
+            Source::load(ctx, &index, &store, patch, opts, vacated, |name, source, keep_crlf| {
                 if source.identity.is_some()
                     && source.mode != Some(0o120000)
                     && let Some(cleaner) = &mut cleaner
                 {
-                    check_filter(&cleaner.attributes(name, false)?)?;
-                    cleaner.convert_input(name, &mut source.bytes)?;
+                    if opts.target == Target::Worktree {
+                        cleaner.convert_patch_input(name, &mut source.bytes, keep_crlf)?;
+                    } else {
+                        cleaner.convert_input(name, &mut source.bytes)?;
+                    }
                 }
                 Ok(())
             })
         })?;
-    drop(cleaner);
+    let mut filters = cleaner.map_or_else(fori_work::SmudgeFilters::default, Cleaner::into_smudge_filters);
     let mut scratch = Vec::new();
     let mut checkout = |name: &[u8], bytes: &mut Vec<u8>| -> Result<()> {
         if let Some((smudge, eol)) = attrs.text.get(name) {
             let id = fori_core::hash_object::<H>(ObjectKind::Blob, bytes)?;
             smudge.apply(id, bytes, &mut scratch, eol.convert(bytes))?;
         }
+        if let Some(driver) = attrs.filters.get(name) {
+            filters.apply(&ctx.repo, driver, name, Default::default(), bytes)?;
+        }
         Ok(())
     };
+    let write = (!options.check || options.apply) && (!plan.failed || options.reject || plan.completed > 0);
+    let fatal = plan.errors != 0 && options.rules.whitespace == Whitespace::Error;
     // Stage canonical bytes, including all conflict sides, never the checkout image.
-    for change in &mut plan.changes {
-        if let Some((bytes, 0o100644 | 0o100755)) = &change.result
-            && attrs.text.contains_key(&change.name)
-        {
-            checkout(&change.name, change.work.insert(bytes.clone()))?;
+    if write && !fatal {
+        for change in &mut plan.changes {
+            if !change.gitlink
+                && !change.reject_file
+                && let Some((bytes, 0o100644 | 0o100755)) = &change.result
+                && (attrs.text.contains_key(&change.name) || attrs.filters.contains_key(&change.name))
+            {
+                checkout(&change.name, change.work.insert(bytes.clone()))?;
+            }
         }
-    }
-    for (name, bytes, mode) in &mut plan.missing {
-        if *mode != 0o120000 {
-            checkout(name, bytes)?;
+    } else {
+        for (name, bytes, mode) in &mut plan.missing {
+            if *mode != 0o120000 {
+                checkout(name, bytes)?;
+            }
         }
     }
     // A failed reconstruction leaves the original ancestor available to am --retry.

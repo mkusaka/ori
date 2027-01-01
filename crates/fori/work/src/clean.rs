@@ -358,6 +358,11 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         self.find_parent(name)?;
         self.convert(name, out)
     }
+    /// A worktree-only patch never consults the index for line-ending conversion.
+    pub fn convert_patch_input(&mut self, name: &[u8], out: &mut Vec<u8>, keep_crlf: bool) -> Result<bool> {
+        self.find_parent(name)?;
+        self.convert_with_eol(name, out, Some(keep_crlf))
+    }
     /// Check the rules for a prospective checkout, including indexed rules below missing
     /// directories. Do not reopen parents between approving the rules and converting.
     pub fn convert_indexed_if(
@@ -374,16 +379,29 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         Ok(true)
     }
     fn convert(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        self.convert_with_eol(name, out, None)
+    }
+    fn convert_with_eol(&mut self, name: &[u8], out: &mut Vec<u8>, patch_eol: Option<bool>) -> Result<bool> {
         let attrs = self.attrs.query(name, false);
         let encoding = crate::encoding::Encoding::select(&attrs)?;
         let ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
         encoding.encode(out, name, self.writing.then_some(self.conversion))?;
-        crate::convert::normalize(self.conversion, &attrs, out, self.writing.then_some(name), || {
-            let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
-            self.scratch.clear();
-            (self.blobs)(&entry.id, &mut self.scratch)?;
-            Ok(crate::convert::contains_crlf(&self.scratch))
-        })?;
+        crate::convert::normalize(
+            self.conversion,
+            &attrs,
+            out,
+            self.writing.then_some(name),
+            patch_eol == Some(true),
+            || {
+                if patch_eol.is_some() {
+                    return Ok(false);
+                }
+                let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
+                self.scratch.clear();
+                (self.blobs)(&entry.id, &mut self.scratch)?;
+                Ok(crate::convert::contains_crlf(&self.scratch))
+            },
+        )?;
         Ok(ran)
     }
     pub fn read(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<Cleaned> {

@@ -1094,6 +1094,14 @@ fn reflog_action() -> std::borrow::Cow<'static, [u8]> {
     std::env::var_os("GIT_REFLOG_ACTION").map_or(Cow::Borrowed(b"rebase"), |s| Cow::Owned(s.into_encoded_bytes()))
 }
 
+pub(crate) fn skip_mail(ctx: &mut Context<'_>) -> Result<ExitStatus> {
+    let status = match ctx.repo.layout.format {
+        fori_core::Format::Sha1 => control::run::<fori_core::Sha1>(ctx, b"--skip", true)?,
+        fori_core::Format::Sha256 => control::run::<fori_core::Sha256>(ctx, b"--skip", true)?,
+    };
+    Ok(if status == ExitStatus::Failure { ExitStatus::Fatal } else { status })
+}
+
 pub(crate) fn execute<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
@@ -1123,12 +1131,12 @@ pub(crate) fn execute<H: HashKind>(
             _ => "show_current_patch",
         });
         if !matches!(arg.as_bytes(), b"--abort" | b"--continue" | b"--skip") {
-            return control::run::<H>(ctx, arg.as_bytes());
+            return control::run::<H>(ctx, arg.as_bytes(), false);
         }
         let dir = &ctx.repo.layout.git_dir;
         let quiet = dir.join("rebase-merge/quiet").is_file()
             || super::resume::read(&dir.join("rebase-apply"), "quiet")?.is_some_and(|s| s.trim_ascii() == b"t");
-        (control::run::<H>(ctx, arg.as_bytes())?, quiet)
+        (control::run::<H>(ctx, arg.as_bytes(), false)?, quiet)
     } else {
         let Some(mut request) = parse(ctx, args, true)? else { return Ok(ExitStatus::Usage) };
         if !action.is_empty() && request.apply != deferred.is_some() {
@@ -1731,6 +1739,7 @@ fn start<H: HashKind>(
                 onto,
                 before: Ready { tip: onto, tree },
                 saved: captured,
+                am_only: false,
             };
             return session.start(ctx, &machine, request.action, mails, chain, notes);
         }

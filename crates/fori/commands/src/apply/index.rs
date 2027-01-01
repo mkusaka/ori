@@ -280,22 +280,20 @@ impl Source {
         patch: &Patch<'_>,
         opts: &Options,
         vacated: bool,
-        mut clean: impl FnMut(&[u8], &mut Self) -> Result<()>,
+        mut clean: impl FnMut(&[u8], &mut Self, bool) -> Result<()>,
     ) -> Result<Preimage> {
         let target = opts.target;
         let three = opts.mail_subject.is_some() || (opts.three && patch.old.is_none());
         let root = if target == Target::Cached { &ctx.cwd } else { ctx.root()? };
         if target == Target::Worktree {
             let mut source = Self::local(root, patch)?;
-            // A patch with CRLF context describes the raw worktree preimage.
-            if let (Some(name), Preimage::Ready(data)) = (&patch.old, &mut source)
-                && !patch
+            if let (Some(name), Preimage::Ready(data)) = (&patch.old, &mut source) {
+                let keep_crlf = patch
                     .hunks
                     .iter()
                     .flat_map(|h| &h.lines)
-                    .any(|l| l.kind != super::hunk::Kind::Add && l.bytes.ends_with(b"\r\n"))
-            {
-                clean(name, data)?;
+                    .any(|l| l.kind != super::hunk::Kind::Add && l.bytes.ends_with(b"\r\n"));
+                clean(name, data, keep_crlf)?;
             }
             return Ok(source);
         }
@@ -364,7 +362,7 @@ impl Source {
                 // A regular placeholder contains the raw target, not text to convert.
                 source.mode = Some(entry.mode);
             }
-            clean(name, &mut source)?;
+            clean(name, &mut source, false)?;
             let policy = working::policy(ctx)?;
             let Some(id) = source.identity else { return Ok(Preimage::Mismatch) };
             // am refreshes clean stat-only changes before applying a letter.

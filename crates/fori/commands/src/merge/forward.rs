@@ -447,7 +447,6 @@ fn execute<H: HashKind>(
             None => false,
         };
     let sparse_merge = !sparse_forward
-        && action.is_none()
         && group.is_none()
         && !autostash
         && !recursive
@@ -612,24 +611,16 @@ fn execute<H: HashKind>(
             }
             output.extend_from_slice(b"Trying really trivial in-index merge...\nWonderful.\n");
         }
-        if sparse_merge && !staged.is_empty() {
-            return Err(Error::unsupported("sparse merge with staged changes"));
-        }
-        if sparse_merge && !opts.ours {
+        let sparse_dirty = if sparse_merge && !opts.ours && staged.is_empty() {
             snapshot.sparse_rules(ctx, true)?;
-            // Check the exact plan that will be installed, including clean edits.
             let dirty = super::preflight::sparse_conflicts(ctx, &objects, &snapshot.index, old, &merged)?;
-            if !dirty.is_empty() {
-                verify(ctx, &source.parents)?;
-                original(ctx, &*store, before)?;
-                eprintln!("error: Your local changes to the following files would be overwritten by merge:");
-                for path in dirty {
-                    eprintln!("\t{}", String::from_utf8_lossy(&path));
-                }
-                eprintln!("Please commit your changes or stash them before you merge.\nAborting");
-                return failed_strategy(ctx, &objects, None, &opts, false);
+            if action.is_some() && dirty.is_empty() {
+                return Err(Error::unsupported("non-fast-forward sparse pull"));
             }
-        }
+            dirty
+        } else {
+            Vec::new()
+        };
         let clean = merged.plan.clean();
         if !opts.squash && (!clean || !opts.commit) {
             message.push(b'\n');
@@ -689,13 +680,21 @@ fn execute<H: HashKind>(
             }
             Some(refresh)
         };
-        if !staged.is_empty() {
+        if !staged.is_empty() || !sparse_dirty.is_empty() {
             original(ctx, &*store, before)?;
             if let Some(refresh) = refresh {
                 refresh.publish(ctx, &objects)?;
             }
             eprintln!("error: Your local changes to the following files would be overwritten by merge:");
-            eprintln!("  {}", String::from_utf8_lossy(&staged.join(&b' ')));
+            if sparse_dirty.is_empty() {
+                eprintln!("  {}", String::from_utf8_lossy(&staged.join(&b' ')));
+            } else {
+                super::install(&objects, &merged.plan)?;
+                for path in sparse_dirty {
+                    eprintln!("\t{}", String::from_utf8_lossy(&path));
+                }
+                eprintln!("Please commit your changes or stash them before you merge.\nAborting");
+            }
             return failed_strategy(ctx, &objects, backup, &opts, octopus);
         }
         if automatic.failed {

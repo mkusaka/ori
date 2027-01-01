@@ -22,6 +22,9 @@ Read the name after the colon. It can be an option, a configuration key or a con
 | HTTP or TLS transport helper | Install [both siblings](BUILD.md#http-and-tls-siblings) beside the real executable for HTTPS. There is no fallback to cleartext. |
 | `http.sslVersion` | Use the default (TLS 1.2 or newer), `tlsv1.2` or `tlsv1.3`. Legacy versions are refused. |
 | Other unsupported `http.ssl*`, `http.proxySSL*`, `http.schannel*`, `http.pinnedPubkey`, `GIT_SSL_*` or `GIT_PROXY_SSL_*` | Check [supported TLS settings](BUILD.md#https-settings). Only PEM client certificate and key types are supported. Backend and cipher selection, password prompts, pinning and TLS proxies are not implemented. Do not remove a required security policy to bypass a refusal. |
+| `filtered child or pull checkout`, `filtered child with sibling checkout` | A non-forced branch checkout can prepare shell-filter output for a single attached child before writing. Other filtered layouts still need all child outputs verified before publication. |
+| `reconnect occupied destination with retained submodule index` | An occupied but disconnected child can be reconnected only when its retained index is empty. An already attached child is checked in place during hard reset. Inspect the directory and index; do not delete either to bypass the refusal. |
+| `repack expiration with special reachability` | Finish or abort the operation before dropping packed objects. A repack with complete replacement coverage does not need to expire loose copies. |
 
 ## Other failures
 

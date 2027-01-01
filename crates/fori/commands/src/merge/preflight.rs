@@ -20,7 +20,17 @@ pub(super) fn sparse_conflicts<H: HashKind>(
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, image)?;
     let mut bytes = Vec::new();
     let mut dirty = Vec::new();
-    for path in merged.plan.conflicts.keys() {
+    let source = Proposed { trees: &stage::Store(objects).materialize(ctx)?, plan: Some(&merged.plan) };
+    let mut paths: std::collections::BTreeSet<&[u8]> = merged.plan.conflicts.keys().map(Vec::as_slice).collect();
+    let mut modified = Vec::new();
+    fori_diff::tree_to_tree(&source, Some(old), Some(merged.root), |change| {
+        if change.before.is_some() {
+            modified.push(change.path.to_vec());
+        }
+        Ok(())
+    })?;
+    paths.extend(modified.iter().map(Vec::as_slice));
+    for path in paths {
         let Some(entry) = image.cursor().get(path, 0)? else { continue };
         // A missing skipped directory is normal. Attribute conversion
         // requires an existing parent and only matters for present files.
@@ -28,10 +38,16 @@ pub(super) fn sparse_conflicts<H: HashKind>(
             continue;
         }
         if entry.flags.assume_valid || entry.mode & 0o170000 != 0o100000 || cleaner.would_convert(path)? {
-            return Err(Error::unsupported("special sparse merge entry"));
+            if merged.plan.conflicts.contains_key(path) {
+                return Err(Error::unsupported("special sparse merge entry"));
+            }
+            continue;
+        }
+        if entry.flags.skip_worktree && !merged.plan.conflicts.contains_key(path) {
+            continue;
         }
         if cleaner.read_raw(path, &mut bytes)? && fori_core::hash_object(ObjectKind::Blob, &bytes)? != entry.id {
-            dirty.push(path.clone());
+            dirty.push(path.to_vec());
         }
     }
     if dirty.is_empty() {
@@ -44,7 +60,6 @@ pub(super) fn sparse_conflicts<H: HashKind>(
                 return Err(Error::unsupported("structural conflict outside sparse patterns"));
             }
         }
-        let source = Proposed { trees: &stage::Store(objects).materialize(ctx)?, plan: Some(&merged.plan) };
         fori_diff::tree_to_tree(&source, Some(old), Some(merged.root), |change| {
             let gitlink = [change.before, change.after].into_iter().flatten().any(|item| item.mode == 0o160000);
             if !rules.includes_entry(change.path, gitlink)
@@ -211,6 +226,32 @@ pub(crate) fn sparse_pull<H: HashKind>(
         }
         Err(Error::unsupported("structural sparse pull"))
     })
+}
+
+// A divergent sparse pull may fetch when its merge will refuse without a checkout.
+pub(crate) fn sparse_pull_refusal<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    head: Id<H>,
+    incoming: Id<H>,
+) -> Result<()> {
+    let old = crate::revision::tree(objects, head, &mut Vec::new())?;
+    let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    sparse_merge(ctx, &snapshot.index)?;
+    if !fori_diff::merge::staged_paths(&stage::Store(objects).materialize(ctx)?, old, &snapshot.index)?.is_empty() {
+        return Ok(());
+    }
+    let bases = crate::ranges::history(ctx, objects)?.merge_bases(head, &[incoming])?;
+    let [base] = bases.as_slice() else { return Err(Error::unsupported("non-fast-forward sparse pull")) };
+    let mut scratch = Vec::new();
+    let base = crate::revision::tree(objects, *base, &mut scratch)?;
+    let incoming = crate::revision::tree(objects, incoming, &mut scratch)?;
+    let options = super::settings(&ctx.repo.config)?;
+    let (merged, _) = super::integrate(ctx, objects, super::Input::Trees([base, old, incoming]), &options)?;
+    if sparse_conflicts(ctx, objects, &snapshot.index, old, &merged)?.is_empty() {
+        return Err(Error::unsupported("non-fast-forward sparse pull"));
+    }
+    Ok(())
 }
 
 pub(crate) fn sparse_merge<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {

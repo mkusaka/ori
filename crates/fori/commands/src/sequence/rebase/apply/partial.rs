@@ -102,7 +102,8 @@ pub(in crate::sequence::rebase) fn skip_partial<H: HashKind>(
         return Ok(());
     };
     let tree = revision::tree(&objects, tip, &mut raw)?;
-    let session = Session { dir, branch: &branch, original, onto, before: Ready { tip, tree }, saved: None };
+    let session =
+        Session { dir, branch: &branch, original, onto, before: Ready { tip, tree }, saved: None, am_only: false };
     // A full reset could discard an unrelated resolution or a user's edits. Only
     // replace the one marker file, and require all other entries to match HEAD.
     let store = stage::Store(&objects);

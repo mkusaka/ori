@@ -416,7 +416,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if !cruft {
             return Err(Error::unsupported("cruft expiration without --cruft"));
         }
-        prune::check_layout(ctx, true)?;
+        prune::check_repack_layout(ctx, true)?;
         opts.recent_hook = ctx.repo.config.raw("gc.recentobjectshook").is_some();
         // Cruft uses a timestamp cutoff, not prune's unconditional expiry sentinel.
         if opts.expiry == u64::MAX {
@@ -470,7 +470,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             prune::standalone_layout(ctx)?;
             opts.shallow = Some(stamp);
         } else {
-            prune::check_layout(ctx, false)?;
+            prune::check_repack_layout(ctx, false)?;
         }
         opts.expiry = u64::MAX;
     }
@@ -633,6 +633,11 @@ impl<H: HashKind> Prepared<H> {
         // objects. Only consider copies created by this repack itself.
         let expiry = self.options.expiry;
         if horizon.is_none() && expiry != 0 && !self.plan.loose.is_empty() {
+            // Operation-only objects may be named with abbreviated IDs.
+            // Only repack through this state when nothing needs expiration.
+            if prune::sequencing(ctx)? {
+                return Err(Error::unsupported("repack expiration with special reachability"));
+            }
             let mut created = prune::Horizon::empty();
             created.shallow = self.options.shallow;
             let status = apply(ctx, &self.store, self.options, self.plan, Some(&mut created))?;

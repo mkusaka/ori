@@ -190,17 +190,21 @@ pub(super) fn refresh_clean<H: HashKind>(
     Ok(refresh.clean && refresh.blocked.is_none())
 }
 
-pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<ExitStatus> {
+pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8], am_only: bool) -> Result<ExitStatus> {
     let mut dir = ctx.repo.layout.git_dir.join("rebase-merge");
     let apply = !dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if am_only && !apply {
+        return Err(Error::invalid("ambiguous rebase state"));
+    }
     if apply {
         dir = ctx.repo.layout.git_dir.join("rebase-apply");
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) || read(&dir, "applying")?.is_some() {
             return Err(Error::invalid("no rebase in progress"));
         }
         if read(&dir, "rebasing")?.is_none()
-            && read(&dir, "head-name")?.is_none()
-            && std::fs::read_dir(&dir).map_err(|e| Error::io("inspect rebase", &dir, e))?.next().is_some()
+            && (am_only
+                || read(&dir, "head-name")?.is_none()
+                    && std::fs::read_dir(&dir).map_err(|e| Error::io("inspect rebase", &dir, e))?.next().is_some())
         {
             return Err(Error::invalid("unrecognized apply journal"));
         }
@@ -315,6 +319,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let branch = name.trim_ascii_end();
     let partial = || -> Result<()> {
         if command == b"--skip"
+            && !am_only
             && saved.is_none()
             && let Some(journal) = &mail
         {
@@ -486,7 +491,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         return Ok(ExitStatus::Failure);
     }
     if let Some(journal) = mail {
-        let session = super::apply::Session { dir: &dir, branch, original, onto, before: Ready { tip, tree }, saved };
+        let session =
+            super::apply::Session { dir: &dir, branch, original, onto, before: Ready { tip, tree }, saved, am_only };
         return match session.resume(ctx, &objects, &*refs, snapshot, journal, command == b"--skip") {
             Err(e)
                 if command == b"--continue"

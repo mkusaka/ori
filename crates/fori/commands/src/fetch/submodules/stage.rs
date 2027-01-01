@@ -591,14 +591,16 @@ pub(super) fn prepare<H: HashKind>(
                     .next()
                     .filter(|_| single)
                     .ok_or_else(|| Error::unsupported("sparse pull needs one head"))?;
-                if !crate::ranges::history(ctx, &store)?.is_ancestor(before, row.new)? {
-                    if !sparse_rebase {
-                        return Err(Error::unsupported("non-fast-forward sparse pull"));
+                let mut graph = crate::ranges::history(ctx, &store)?;
+                if graph.is_ancestor(before, row.new)? || sparse_rebase {
+                    if sparse_rebase && !graph.is_ancestor(before, row.new)? {
+                        crate::merge::preflight::sparse_rebase(ctx, &store, before, row.new, &rules)?;
                     }
-                    crate::merge::preflight::sparse_rebase(ctx, &store, before, row.new, &rules)?;
+                    let to = revision::tree(&store, row.new, &mut scratch)?;
+                    crate::merge::preflight::sparse_pull(ctx, &store, from, to, &rules)?;
+                } else if !graph.is_ancestor(row.new, before)? {
+                    crate::merge::preflight::sparse_pull_refusal(ctx, &store, before, row.new)?;
                 }
-                let to = revision::tree(&store, row.new, &mut scratch)?;
-                crate::merge::preflight::sparse_pull(ctx, &store, from, to, &rules)?;
             }
             for row in candidates {
                 let to = revision::tree(&store, row.new, &mut scratch)?;

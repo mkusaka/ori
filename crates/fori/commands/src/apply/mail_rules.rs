@@ -190,6 +190,10 @@ impl<H: HashKind> Preview<'_, H> {
             let attrs = stack.query(name, false);
             super::path_rules(ctx, opts, &attrs)?;
             let recipe = Smudge::select(&attrs, &ctx.repo.policies()?.conversion)?;
+            if matches!(attrs.get(b"filter"), fori_repo::Attribute::Value(_)) || self.current.filters.contains_key(name)
+            {
+                return Err(unknown());
+            }
             if recipe.is_some() && is_rule(name) {
                 return Err(unknown());
             }

@@ -984,13 +984,7 @@ impl<H: HashKind> Prepared<H> {
         &self.recipes
     }
 
-    pub(super) fn preconvert(
-        &self,
-        ctx: &Context<'_>,
-        base: &Snapshot<H>,
-        plan: &Plan<'_, H>,
-        mut load: impl FnMut(Id<H>, &mut Vec<u8>) -> Result<()>,
-    ) -> Result<Vec<Box<[u8]>>> {
+    pub(super) fn check_prefilter(&self, ctx: &Context<'_>, plan: &Plan<'_, H>) -> Result<()> {
         let config = &ctx.repo.policies()?.conversion;
         if plan.files.len() > FILTER_FILES
             || self
@@ -1000,13 +994,26 @@ impl<H: HashKind> Prepared<H> {
         {
             return Err(Error::unsupported("large or process-filtered checkout batch"));
         }
+        Ok(())
+    }
+
+    pub(super) fn preconvert(
+        &self,
+        ctx: &Context<'_>,
+        base: &Snapshot<H>,
+        plan: &Plan<'_, H>,
+        mut load: impl FnMut(Id<H>, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<Vec<Box<[u8]>>> {
+        self.check_prefilter(ctx, plan)?;
         let mut bodies = Vec::with_capacity(plan.files.len());
         let mut scratch = Vec::new();
         let mut filters = fori_work::SmudgeFilters::default();
         let mut remaining = FILTER_BYTES;
         for ((path, item), (recipe, driver)) in plan.files.iter().zip(&self.recipes) {
             let mut data = Vec::new();
-            load(item.id, &mut data)?;
+            if item.mode != 0o160000 {
+                load(item.id, &mut data)?;
+            }
             if let Some((recipe, eol)) = recipe {
                 let crlf = eol.convert(&data);
                 recipe.apply(item.id, &mut data, &mut scratch, crlf)?;

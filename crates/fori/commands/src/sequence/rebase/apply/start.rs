@@ -1,6 +1,6 @@
 //! Preflight every mail before detaching. Only clean patches with no
 //! three-way output can use the ordinary checkout path.
-use super::{Journal, Session, publish};
+use super::{Journal, Session, pick_log, publish};
 use crate::{
     Context, ExitStatus,
     effects::sequence as state,
@@ -251,7 +251,8 @@ impl<H: HashKind> Session<'_, H> {
             super::conflict::clean(ctx, machine, &step, series.quiet)?;
             tree = step.merged.root;
             journal.current(number)?;
-            let Some(next) = publish(ctx, machine, action, tip, tree, &mail.author, &step.text)? else {
+            let Some(next) = publish(ctx, machine, &pick_log(action, &step.text), tip, tree, &mail.author, &step.text)?
+            else {
                 header(&mut journal, ctx)?;
                 return Ok(ExitStatus::Failure);
             };
