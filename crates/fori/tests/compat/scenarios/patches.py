@@ -473,11 +473,12 @@ def bundle_create(r):
     r.setup('add', 'file')
     r.setup('commit', '-qm', 'root')
     yield step('bundle', 'create', '--version=3', '-', 'HEAD')
-    r.setup('repack', '-ad')
-    # The packed fixture reuses identical compressed records. The file is
-    # compared byte for byte by the normal state check, without a decoder.
+    # Without a pack the file is compared byte for byte by the normal state check.
     yield step('bundle', 'create', 'out.bundle', '--all')
     patch_payload.verify_bundle(r, (r.cwd / 'out.bundle').read_bytes())
+    r.setup('repack', '-ad')
+    # Stored records are copied in the order of their pack, not of the walk: compare the contents.
+    yield step('bundle', 'create', '-', '--all')
     yield step('bundle', 'create', '--version=3', '-', 'HEAD')
 
 
