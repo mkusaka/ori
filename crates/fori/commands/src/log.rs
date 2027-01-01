@@ -1810,6 +1810,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let line_rows = lines.is_some() && comparison.is_none() && opts.only_left.is_none() && walk.is_some();
     let follow_rows = follow.is_some()
         && skip == 0
+        && opts.graph.linear.is_none()
         && !opts.follow_merges
         && matches!(opts.merge_diff, MergeDiff::Off | MergeDiff::First)
         && graph.is_none()

@@ -657,7 +657,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
     pub fn tips_only(&mut self, sorted: bool) -> Result<()> {
         // Paths still decide whether each explicit tip is shown. Only
         // following its parents is disabled; ordered walks seed a different queue.
-        if self.options.order != Order::Default {
+        if self.options.order != Order::Default || self.limited || self.graph_topo.is_some() {
             return Err(Error::refused("--no-walk with explicit commit ordering"));
         }
         self.tips_only = true;

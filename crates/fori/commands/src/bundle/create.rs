@@ -252,6 +252,7 @@ pub(super) fn run<H: HashKind>(
         Some(_) => Vec::new(),
         None => pack_objects::closure(&store, &mut history, &selection.exclude, &mut seen)?,
     };
+    let walked = selected.is_none();
     let included: Option<HashSet<_>> = selected.as_ref().map(|ids| ids.iter().copied().collect());
     let mut names = HashSet::new();
     let mut refs = Vec::new();
@@ -329,9 +330,18 @@ pub(super) fn run<H: HashKind>(
     header.extend_from_slice(&refs);
     header.push(b'\n');
     let storage = ctx.storage()?;
+    let packed = store.pack_membership()?;
+    let mut reuse = false;
+    for id in &ids {
+        reuse = packed(id)?;
+        if reuse {
+            break;
+        }
+    }
     let opts = PackOptions {
-        // Bundle refs and prerequisites are ordered separately. Let the
-        // pack writer copy verified runs, just as for pack-objects --stdout.
+        // A walk found Git's order. Keeping it gives up copying verified runs
+        // and stored deltas, so do that only when there are none.
+        preserve_order: walked && !reuse,
         thin: true,
         delta_base_offset: true,
         compression: storage.pack_compression,

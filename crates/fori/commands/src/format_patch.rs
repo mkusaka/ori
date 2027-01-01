@@ -915,10 +915,14 @@ fn series<H: HashKind>(
     let encoding = crate::log::Encoding::parse(charset)?;
     let mut search = search::Search::new(ctx, opts, &store, recode.then_some(&encoding))?;
     let mut converted = Vec::new();
-    let mut walk = history.excluding(&range.tips, &range.negative, walk_opts)?;
-    if no_walk {
+    let mut walk = if no_walk {
+        // A limited walk has already followed the parents.
+        let mut walk = history.excluding_full(&range.tips, &range.negative, walk_opts)?;
         walk.tips_only(!opts.unsorted)?;
-    }
+        walk
+    } else {
+        history.excluding(&range.tips, &range.negative, walk_opts)?
+    };
     if let Some(count) = tail_count {
         let ids = oldest(walk, count, &mut search, &encoding)?;
         search.filter = None;
