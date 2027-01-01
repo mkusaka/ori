@@ -453,12 +453,52 @@ fn unexpected(word: &[u8]) -> Error {
     ))
 }
 
+pub(super) type VerifyCleanup<'a> = &'a dyn Fn(&Context<'_>) -> Result<()>;
+
+pub(crate) struct Capture<H: HashKind> {
+    pub id: Id<H>,
+    snapshot: Snapshot<H>,
+    tracked: Vec<Option<fori_work::FileStat>>,
+    outside: Vec<(Vec<u8>, Option<fori_work::FileStat>)>,
+}
+
+impl<H: HashKind> Capture<H> {
+    pub(crate) fn discard(&self, ctx: &Context<'_>, objects: &ObjectStore<H>, tree: Id<H>) -> Result<bool> {
+        crate::switch::discard_captured(ctx, objects, tree, &|| {
+            if !self.snapshot.unchanged(&ctx.repo.layout.index_file) {
+                return Err(Error::invalid("index changed after saving autostash"));
+            }
+            let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+            let check = |name: &[u8], expected| {
+                let path = fori_core::RepoPath::new(name)?;
+                if work.blocker(path)?.is_some() || work.stat(path)? != expected {
+                    return Err(Error::invalid(format!(
+                        "path '{}' changed after saving autostash",
+                        String::from_utf8_lossy(name)
+                    )));
+                }
+                Ok(())
+            };
+            for (slot, &observed) in self.snapshot.index.slots().zip(&self.tracked) {
+                let entry = self.snapshot.index.entry(slot)?;
+                if entry.mode != 0o160000 && !entry.flags.skip_worktree {
+                    check(entry.path, observed)?;
+                }
+            }
+            for (name, observed) in &self.outside {
+                check(name, *observed)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 pub(crate) fn create<H: HashKind>(
     ctx: &mut Context<'_>,
     store: &dyn RefStore<H>,
     push: bool,
     args: &[OsString],
-    capture: Option<&mut Option<Id<H>>>,
+    capture: Option<&mut Option<Capture<H>>>,
 ) -> Result<ExitStatus> {
     create_with(ctx, store, if push { b"push" } else { b"create" }, args, capture)
 }
@@ -468,7 +508,7 @@ fn create_with<H: HashKind>(
     store: &dyn RefStore<H>,
     op: &[u8],
     args: &[OsString],
-    capture: Option<&mut Option<Id<H>>>,
+    capture: Option<&mut Option<Capture<H>>>,
 ) -> Result<ExitStatus> {
     let mut recovery = None;
     let result = create_inner(ctx, store, op, args, capture, &mut recovery);
@@ -502,7 +542,7 @@ fn create_inner<H: HashKind>(
     store: &dyn RefStore<H>,
     op: &[u8],
     args: &[OsString],
-    capture: Option<&mut Option<Id<H>>>,
+    capture: Option<&mut Option<Capture<H>>>,
     recovery: &mut Option<(Id<H>, Recovery)>,
 ) -> Result<ExitStatus> {
     let push = op != b"create";
@@ -1002,7 +1042,7 @@ fn create_inner<H: HashKind>(
                     cleaner.preflight(change.path)?;
                     let mode = index::mode(&file, None, policy)?;
                     recreated.push((change.path.to_vec(), file, mode));
-                } else if push {
+                } else if push || capture.is_some() {
                     // A peer can recreate a staged deletion during the ref hook.
                     deleted.push((change.path.to_vec(), actual));
                 }
@@ -1204,7 +1244,8 @@ fn create_inner<H: HashKind>(
     };
     let stash = commit(&objects, work_tree, &parents, &ident, &summary)?;
     if let Some(out) = capture {
-        *out = Some(stash);
+        deleted.extend(recreated.into_iter().map(|(name, stat, _)| (name, Some(stat))));
+        *out = Some(Capture { id: stash, snapshot, tracked: scan.tracked, outside: deleted });
         return Ok(ExitStatus::Success);
     }
     if !push {
@@ -1353,29 +1394,65 @@ fn create_inner<H: HashKind>(
         guard.release_submodule()?;
     }
     if reuse {
-        return reset::after_stash(ctx, Some(crate::switch::Scanned { snapshot, tracked: scan.tracked }), &|ctx| {
-            verify_saved(ctx, stash)
-        });
+        return reset::after_stash(
+            ctx,
+            Some(crate::switch::Scanned { snapshot, tracked: scan.tracked }),
+            &|ctx| verify_saved(ctx, stash),
+            None,
+        );
     }
+    let removed: std::collections::HashSet<_> = extras.selected().map(|(name, _)| name).collect();
+    let verify_inputs = |ctx: &Context<'_>| -> Result<()> {
+        if !snapshot.unchanged(&ctx.repo.layout.index_file) {
+            return Err(Error::invalid("index changed after saving stash"));
+        }
+        let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+        let check = |name: &[u8], mut expected| {
+            if removed.contains(name) {
+                expected = None;
+            }
+            let path = fori_core::RepoPath::new(name)?;
+            if work.blocker(path)?.is_some() || work.stat(path)? != expected {
+                return Err(Error::invalid(format!(
+                    "path '{}' changed after saving stash",
+                    String::from_utf8_lossy(name)
+                )));
+            }
+            Ok(())
+        };
+        for (slot, &actual) in index.slots().zip(&scan.tracked) {
+            let entry = index.entry(slot)?;
+            if !entry.flags.skip_worktree && entry.mode != 0o160000 && (!scoped || spec.matches(entry.path, None)?) {
+                check(entry.path, actual)?;
+            }
+        }
+        for (name, actual) in &deleted {
+            check(name, *actual)?;
+        }
+        for (name, actual, _) in &recreated {
+            check(name, Some(*actual))?;
+        }
+        Ok(())
+    };
     paths = selected;
+    let verify = |ctx: &Context<'_>| {
+        verify_saved(ctx, stash)?;
+        verify_inputs(ctx)
+    };
     if sparse && !paths.is_empty() {
-        return crate::restore::reverse_stash(ctx, paths);
+        return crate::restore::reverse_stash(ctx, paths, &verify);
     }
     let status = if paths.is_empty() {
-        reset::after_stash::<H>(ctx, None, &|ctx| {
-            verify_saved(ctx, stash)?;
-            verify_sparse_deletions(ctx)
-        })?
+        reset::after_stash::<H>(ctx, None, &|ctx| verify_saved(ctx, stash), Some(&verify_inputs))?
     } else {
-        crate::restore::clear_stashed(ctx, &paths)?
+        crate::restore::clear_stashed(ctx, &paths, &verify)?
     };
     if keep && !index.is_empty() && status == ExitStatus::Success {
-        let before = ["--no-overlay".into(), index_tree.hex().as_str().into()];
         if paths.is_empty() {
             paths.push(":/".into());
         }
         // Git's stash dies when this checkout, its hook included, fails.
-        let status = crate::restore::checkout_paths(ctx, &before, &paths)?;
+        let status = crate::restore::keep_index(ctx, index_tree.hex().as_str().as_bytes(), paths)?;
         return Ok(if status == ExitStatus::Success { status } else { ExitStatus::Fatal });
     }
     Ok(status)

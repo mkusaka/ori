@@ -29,6 +29,9 @@ struct Options<'a> {
     reverse_stash: bool,
     /// Stash cleans up with `apply`, which runs no checkout hook.
     unhooked: bool,
+    verify_stash: Option<crate::stash::VerifyCleanup<'a>>,
+    /// Leave paths alone whose index entry already equals the source.
+    changed_only: bool,
     count: bool,
     merge: bool,
     ignore_unmerged: bool,
@@ -200,14 +203,35 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     parse(ctx, args, None, false)
 }
 
-pub(super) fn reverse_stash(ctx: &Context<'_>, paths: Vec<OsString>) -> Result<ExitStatus> {
-    let opts = Options { reverse_stash: true, ..stashed(paths) };
+pub(super) fn reverse_stash(
+    ctx: &Context<'_>,
+    paths: Vec<OsString>,
+    verify: crate::stash::VerifyCleanup<'_>,
+) -> Result<ExitStatus> {
+    let opts = Options { reverse_stash: true, verify_stash: Some(verify), ..stashed(paths) };
     dispatch(ctx, opts)
 }
 
 /// Put the paths a stash has saved back to HEAD.
-pub(super) fn clear_stashed(ctx: &Context<'_>, paths: &[OsString]) -> Result<ExitStatus> {
-    let opts = Options { source_kind: Source::Checkout, ..stashed(paths.to_vec()) };
+pub(super) fn clear_stashed(
+    ctx: &Context<'_>,
+    paths: &[OsString],
+    verify: crate::stash::VerifyCleanup<'_>,
+) -> Result<ExitStatus> {
+    let opts = Options { source_kind: Source::Checkout, verify_stash: Some(verify), ..stashed(paths.to_vec()) };
+    dispatch(ctx, opts)
+}
+
+/// `stash --keep-index` after the cleanup: only staged changes have to come
+/// back. A difference elsewhere is an edit made since then.
+pub(super) fn keep_index(ctx: &Context<'_>, tree: &[u8], paths: Vec<OsString>) -> Result<ExitStatus> {
+    let opts = Options {
+        source: Some(tree),
+        source_kind: Source::Checkout,
+        unhooked: false,
+        changed_only: true,
+        ..stashed(paths)
+    };
     dispatch(ctx, opts)
 }
 
@@ -1157,6 +1181,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             filters = cleaner.into_smudge_filters();
         }
     }
+    if opts.changed_only {
+        paths.retain(|state| state.index != state.target);
+    }
     let mode = if opts.work { Mode::Discard } else { Mode::IndexOnly };
     let Decision::Ready(mut plan) = plan(paths, mode)? else { return Err(Error::invalid("restore refused")) };
     plan.expect_removals(observed_files)?;
@@ -1224,6 +1251,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             checkout_index::preflight_index(ctx, &objects, base, &plan)?;
         }
         let lock = LockedIndex::reserve(ctx, base)?;
+        if let Some(verify) = opts.verify_stash {
+            verify(ctx)?;
+        }
         if !plan.removals.is_empty() {
             tree.verify_absent(&missing)?;
         }

@@ -680,6 +680,7 @@ fn execute<H: HashKind>(
             }
             Some(refresh)
         };
+        let backup = backup.map(|captured| captured.id);
         if !staged.is_empty() || !sparse_dirty.is_empty() {
             original(ctx, &*store, before)?;
             if let Some(refresh) = refresh {

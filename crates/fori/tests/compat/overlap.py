@@ -663,6 +663,67 @@ def stash_pop(r):
     check(r.git('-C ../restore rev-parse :one') == r.git('rev-parse HEAD:one'), 'wrong popped index')
 
 
+@case('autostash-peer-edit')
+def autostash_peer_edit(r):
+    r.git('switch -qc upstream')
+    r.commit('upstream')
+    r.git('switch -q main')
+    head = r.commit('local')
+    path = r.root / 'one'
+    path.write_bytes(b'captured edit\n')
+    control = r.exe == r.upstream
+    before = r.snapshot()
+    action = 'create' if control else 'rename'
+    r.overlap('rebase --autostash upstream', action + ' rebase-merge/autostash', 'rev-parse HEAD',
+              pause_candidate=True, success=(control, True),
+              before_peer=lambda: path.write_bytes(b'peer edit\n'))
+    receipt = r.dot / 'rebase-merge/autostash'
+    if control:
+        r.expect(path.read_bytes() == b'captured edit\n' and not receipt.exists(), 'reference interleaving changed')
+    else:
+        r.expect(path.read_bytes() == b'peer edit\n', 'autostash replaced a peer edit')
+        r.expect(r.git('show ' + receipt.read_text().strip() + ':one') == b'captured edit', 'lost autostash input')
+        # The reference completes the rebase. Compare the refusal with its own preimage.
+        after = r.snapshot()
+        r.expect(not compare(dict(after, objects=before['objects']), before) and r.oid() == head,
+                 'autostash refusal changed repository state')
+        r.refusal = after
+
+
+@case('stash-cleanup-peer-edit')
+def stash_cleanup_peer_edit(r):
+    path = r.root / 'one'
+    path.write_bytes(b'captured edit\n')
+    (r.root / 'extra').write_bytes(b'untracked\n')
+    before = r.git('ls-files --stage')
+    control = r.exe == r.upstream
+    r.overlap('stash push -u -- one extra', 'unlink extra', 'rev-parse --verify refs/stash',
+              pause_candidate=True, success=(control, True),
+              before_peer=lambda: path.write_bytes(b'peer edit\n'))
+    r.expect(r.git('show refs/stash:one') == b'captured edit', 'lost captured stash input')
+    if control:
+        r.expect(path.read_bytes() == b'one\n', 'reference interleaving changed')
+    else:
+        r.expect(path.read_bytes() == b'peer edit\n', 'stash cleanup replaced a peer edit')
+        r.expect(r.git('ls-files --stage') == before, 'stash cleanup changed the index after refusal')
+        r.refusal = r.snapshot()
+
+
+@case('stash-keep-peer-edit')
+def stash_keep_peer_edit(r):
+    (r.root / 'one').write_bytes(b'staged\n')
+    r.git('add one')
+    path = r.root / 'two'
+    control = r.exe == r.upstream
+    # The cleaned index is installed, the staged files have not come back yet.
+    r.overlap('stash push --keep-index', 'create one', 'rev-parse HEAD', pause_candidate=True,
+              before_peer=lambda: path.write_bytes(b'peer edit\n'))
+    r.expect((r.root / 'one').read_bytes() == b'staged\n', 'staged change not kept')
+    if not control:
+        r.expect(path.read_bytes() == b'peer edit\n', 'keep-index replaced a peer edit')
+        r.refusal = r.snapshot()
+
+
 @case('stash-last')
 @case('stash-last-table', True)
 @case('stash')

@@ -45,7 +45,8 @@ pub(crate) fn switch_with_local<H: HashKind>(
     let message = [b"autostash while switching to '".as_slice(), labels[1], b"'"].concat();
     let mut captured = None;
     let status = create(ctx, store, false, &[OsString::from_vec(message.clone())], Some(&mut captured))?;
-    let Some(id) = captured.filter(|_| status == ExitStatus::Success) else { return Ok(None) };
+    let Some(captured) = captured.filter(|_| status == ExitStatus::Success) else { return Ok(None) };
+    let id = captured.id;
     let saved = revision::tree(objects, id, &mut Vec::new())?;
     let (result, _) = merge::integrate(ctx, objects, merge::Input::Trees([old, target, saved]), &options)?;
     merge::preflight::target(ctx, objects, target, result.root, Some(&result.plan))?;
@@ -62,7 +63,7 @@ pub(crate) fn switch_with_local<H: HashKind>(
         crate::switch::refresh_refused(ctx, objects, snapshot, Operation::DiscardTracked)?;
         return Err(Error::invalid("could not reset --hard"));
     };
-    if !crate::switch::restore_saved(ctx, objects, old, Operation::DiscardTracked)? {
+    if !captured.discard(ctx, objects, old)? {
         return Err(Error::invalid("checkout failed; changes saved in CHECKOUT_AUTOSTASH_HEAD"));
     }
     let switched = transition(ctx, objects, Some(old), target, (Operation::Switch, ignored), true)?;

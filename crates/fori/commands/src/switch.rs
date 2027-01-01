@@ -1561,7 +1561,31 @@ pub(super) struct Scanned<H: HashKind> {
 
 pub(super) struct StashReset<'a, H: HashKind> {
     pub(super) scanned: Option<Scanned<H>>,
-    pub(super) verify: &'a dyn Fn(&Context<'_>) -> Result<()>,
+    pub(super) verify: crate::stash::VerifyCleanup<'a>,
+    pub(super) verify_inputs: Option<crate::stash::VerifyCleanup<'a>>,
+}
+
+pub(super) fn discard_captured<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    tree: Id<H>,
+    verify: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
+    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let operation = Operation::DiscardTracked;
+    let installed = install(
+        ctx,
+        objects,
+        None,
+        tree,
+        operation,
+        true,
+        Extras { verify: Some(verify), recover_inputs: true, ..Extras::EMPTY },
+    )?;
+    if !installed {
+        refresh_refused(ctx, objects, image, operation)?;
+    }
+    Ok(installed)
 }
 
 pub(super) fn discard_stash<H: HashKind>(
@@ -1574,7 +1598,16 @@ pub(super) fn discard_stash<H: HashKind>(
     let scanned = stash.scanned.is_some();
     let operation = if scanned { Operation::Discard } else { Operation::StashReset };
     let destination = if scanned { None } else { destination };
-    install(ctx, objects, None, tree, operation, true, Extras { stash: Some(stash), destination, ..Extras::EMPTY })
+    let recover_inputs = stash.verify_inputs.is_some();
+    install(
+        ctx,
+        objects,
+        None,
+        tree,
+        operation,
+        true,
+        Extras { stash: Some(stash), destination, recover_inputs, ..Extras::EMPTY },
+    )
 }
 
 #[derive(PartialEq, Eq)]
@@ -1687,9 +1720,9 @@ fn install_checked<H: HashKind>(
     // Applying a clean mail updates only the affected entries. Unlike a
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
-    let (observed, stash_check) = match stash {
-        Some(stash) => (stash.scanned, Some(stash.verify)),
-        None => (None, None),
+    let (observed, stash_check, stash_inputs) = match stash {
+        Some(stash) => (stash.scanned, Some(stash.verify), stash.verify_inputs),
+        None => (None, None, None),
     };
     // Internal replay and nested checkouts have separate recovery receipts.
     let read_tree =
@@ -1698,10 +1731,11 @@ fn install_checked<H: HashKind>(
     let standalone = unpack
         || stash_check.is_some()
         || recursion.is_none()
-            && matches!(
-                operation,
-                Operation::HardReset | Operation::Checkout | Operation::ForceCheckout | Operation::DiscardChanges
-            );
+            && (recover_inputs
+                || matches!(
+                    operation,
+                    Operation::HardReset | Operation::Checkout | Operation::ForceCheckout | Operation::DiscardChanges
+                ));
     let hard_reset = matches!(operation, Operation::HardReset | Operation::StashReset);
     let restore_saved = operation == Operation::RestoreSaved;
     let read_patterns = operation == Operation::Reapply || restore_saved;
@@ -2927,6 +2961,9 @@ fn install_checked<H: HashKind>(
         if let Some(check) = stash_check {
             check(ctx)?;
         }
+        if let Some(check) = stash_inputs {
+            check(ctx)?;
+        }
         // A clean filter or peer may have withdrawn permission to overwrite an ignored path.
         if !exclusions.is_empty() {
             let fresh = crate::sparse_checkout::current_repo(ctx)?;
@@ -2966,7 +3003,7 @@ fn install_checked<H: HashKind>(
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
     // A smudge can invalidate the stash after earlier paths have been replaced.
     // Keep plain stash reset's completed-output retry behavior.
-    let standalone = standalone && (stash_check.is_none() || prepared.has_filters());
+    let standalone = standalone && (stash_check.is_none() || prepared.has_filters() || recover_inputs);
     let local = standalone
         && !plan.removals.is_empty()
         && (recover_inputs || unpack || discard || !exclusions.is_empty() || !directory_aliases.is_empty());

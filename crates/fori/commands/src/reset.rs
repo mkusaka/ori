@@ -272,9 +272,10 @@ pub(super) fn worktree<H: HashKind>(
 pub(super) fn after_stash<H: HashKind>(
     ctx: &mut Context<'_>,
     scanned: Option<switch::Scanned<H>>,
-    verify: &dyn Fn(&Context<'_>) -> Result<()>,
+    verify: crate::stash::VerifyCleanup<'_>,
+    verify_inputs: Option<crate::stash::VerifyCleanup<'_>>,
 ) -> Result<ExitStatus> {
-    let stash = switch::StashReset { scanned, verify };
+    let stash = switch::StashReset { scanned, verify, verify_inputs };
     checked(ctx, &["--hard".into(), "-q".into()], None, Some(stash), switch::Operation::StashReset, None)
 }
 

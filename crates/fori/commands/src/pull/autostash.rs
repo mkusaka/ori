@@ -5,7 +5,7 @@ use crate::{
     effects::{index, refs},
     merge, revision,
     stage::{Snapshot, Store},
-    stash, switch,
+    stash,
 };
 use fori_core::{Error, HashKind, Id, Result};
 use fori_odb::ObjectStore;
@@ -58,7 +58,8 @@ impl<H: HashKind> Saved<H> {
         if stash::create(ctx, &*store, false, &["autostash".into()], Some(&mut captured))? != ExitStatus::Success {
             return Err(Error::invalid("cannot create autostash"));
         }
-        let Some(id) = captured else { return Ok(None) };
+        let Some(captured) = captured else { return Ok(None) };
+        let id = captured.id;
         let mut saved = Self::from_commit(ctx, id, None)?;
         if saved.base != base {
             return Err(Error::invalid("autostash base changed"));
@@ -74,7 +75,7 @@ impl<H: HashKind> Saved<H> {
             .inspect_err(|_| stash::Recovery::published(&*store, name, id, "MERGE_AUTOSTASH"))?;
         saved.recovery = Some(stash::Recovery::new("MERGE_AUTOSTASH", id));
         ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
-        if !switch::restore_saved(ctx, objects, base, switch::Operation::DiscardTracked)? {
+        if !captured.discard(ctx, objects, base)? {
             return Err(Error::invalid("could not reset worktree; changes saved in MERGE_AUTOSTASH"));
         }
         Ok(Some(saved))

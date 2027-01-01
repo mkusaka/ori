@@ -948,7 +948,11 @@ fn tracking<H: HashKind>(
     Ok(None)
 }
 
-fn capture<H: HashKind>(ctx: &mut Context<'_>, machine: &Replay<'_, H>, enabled: bool) -> Result<Option<Id<H>>> {
+fn capture<H: HashKind>(
+    ctx: &mut Context<'_>,
+    machine: &Replay<'_, H>,
+    enabled: bool,
+) -> Result<Option<crate::stash::Capture<H>>> {
     let mut captured = None;
     if enabled
         && crate::stash::create(ctx, machine.refs, false, &["autostash".into()], Some(&mut captured))?
@@ -967,9 +971,10 @@ fn clean_saved<H: HashKind>(
     checkout: Ready<H>,
     checkout_name: &[u8],
     image: &stage::Snapshot<H>,
-    id: Id<H>,
+    captured: crate::stash::Capture<H>,
     apply: bool,
 ) -> Result<Receipt<H>> {
+    let id = captured.id;
     let receipt = format!("{id}\n");
     if apply {
         state::Apply::create(ctx)?;
@@ -988,7 +993,7 @@ fn clean_saved<H: HashKind>(
     if !image.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("repository changed while stashing"));
     }
-    if !switch::restore_saved(ctx, machine.objects, checkout.tree, switch::Operation::DiscardTracked)? {
+    if !captured.discard(ctx, machine.objects, checkout.tree)? {
         return Err(Error::invalid("could not reset --hard"));
     }
     check_saved(ctx, apply, Some(saved))?;
