@@ -56,6 +56,16 @@ fn wide_boundary_prepares_tree_lookups_but_never_supplies_a_kind() -> Test {
                 }
             }
             let counts = (probes(), reader.reused_lookups());
+            if prepare {
+                let ids = [blobs[1], trees[0].0, blobs[0]];
+                let headers = reader.headers_in_pack_order(&ids)?.collect::<Result<Vec<_>>>()?;
+                assert_eq!(
+                    headers,
+                    [(ObjectKind::Blob, 4), (ObjectKind::Tree, trees[0].1.len() as u64), (ObjectKind::Blob, 4)]
+                );
+                assert_eq!(reader.reused_lookups() - counts.1, ids.len());
+                assert_eq!(probes() - counts.0, ids.len());
+            }
             assert_eq!(store.packed_blob_headers(batch)?, Some(batch.len()));
             let mut wrong = batch.to_vec();
             wrong[80] = trees[12].0;

@@ -1386,6 +1386,23 @@ impl<H: HashKind> Reader<'_, H> {
         self.catalog.as_ref().is_none_or(|snapshot| snapshot.changed())
     }
 
+    pub(super) fn ordered_header_hints(&mut self, catalog: &Catalog<H>) -> bool {
+        // A resident image gives pack_order and header the same immutable
+        // offsets. Multiple packs could use another preferred copy.
+        if !self.pin || !matches!(self.frames, Frames::Required) || catalog.has_temporary || !catalog.multi.is_empty() {
+            return false;
+        }
+        let [slot] = catalog.indexes.as_slice() else { return false };
+        slot.loaded().is_some_and(Index::resident)
+            && Arc::ptr_eq(self.catalog.get_or_insert_with(|| catalog.clone()), catalog)
+    }
+
+    pub(super) fn hint_ordered_header(&mut self, catalog: &Catalog<H>, id: Id<H>, slot: usize, offset: u64) {
+        if slot == 0 && self.catalog.as_ref().is_some_and(|active| Arc::ptr_eq(active, catalog)) {
+            self.next_body = Some((id, slot, offset));
+        }
+    }
+
     pub(super) fn packed<const VERIFY: bool, W: Write>(
         &mut self,
         id: &Id<H>,
@@ -1423,7 +1440,7 @@ impl<H: HashKind> Reader<'_, H> {
             self.headers = Default::default();
             None
         } else {
-            location.filter(|(name, _, _)| VERIFY && name == id)
+            location.filter(|(name, _, _)| (VERIFY || output.is_none()) && name == id)
         };
         let catalog = self.catalog.as_ref().ok_or_else(invalid)?;
         let preferred = catalog.preferred_for(id, self.lookup)?;

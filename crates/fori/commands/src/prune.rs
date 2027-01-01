@@ -123,7 +123,11 @@ pub(super) fn mark_unpacked<H: HashKind>(
     expire_logs: bool,
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
-    let roots = plan_roots(ctx, store, expire_logs, &[])?.ordinary;
+    let roots = {
+        let _phase = fori_core::trace::region("fori-repack", "incremental-roots");
+        plan_roots(ctx, store, expire_logs, &[])?.ordinary
+    };
+    let _phase = fori_core::trace::region("fori-repack", "incremental-walk");
     let packed = store.pack_membership()?;
     expand(store, roots, seen, Bodies::Headers, None, Some(&packed))
 }

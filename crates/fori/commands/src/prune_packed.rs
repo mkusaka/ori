@@ -320,12 +320,13 @@ pub(super) fn duplicates<H: HashKind>(ctx: &mut Context<'_>, dry: bool) -> Resul
 pub(super) fn duplicates_with<H: HashKind>(
     ctx: &mut Context<'_>,
     dry: bool,
-    replacements: Vec<Pack<H>>,
+    mut replacements: Vec<Pack<H>>,
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     let pack_dir = root.join("pack");
-    let mut packs = inventory(&pack_dir, replacements, Names::Standard)?;
+    let mut packs =
+        (!dry).then(|| inventory(&pack_dir, std::mem::take(&mut replacements), Names::Standard)).transpose()?;
     let mut candidates = Vec::new();
     let mut reader = store.reader();
     count_objects::loose_files::<H>(root, |path, id| {
@@ -334,7 +335,11 @@ pub(super) fn duplicates_with<H: HashKind>(
         if path.file_name().is_none_or(|name| name.as_bytes().iter().any(u8::is_ascii_uppercase)) {
             return Ok(());
         }
-        for (slot, pack) in packs.iter_mut().enumerate() {
+        // A packed-only dry run has no duplicate to report.
+        if packs.is_none() {
+            packs = Some(inventory(&pack_dir, std::mem::take(&mut replacements), Names::Standard)?);
+        }
+        for (slot, pack) in packs.iter_mut().flatten().enumerate() {
             if pack.catalog.find(&id)?.is_none() {
                 continue;
             }
@@ -394,7 +399,7 @@ pub(super) fn duplicates_with<H: HashKind>(
         marker.clear();
         marker.push(&path);
         marker.set_extension("keep");
-        let Some(pack) = packs.get(slot) else { continue };
+        let Some(pack) = packs.as_ref().and_then(|packs| packs.get(slot)) else { continue };
         if directory(&pack_dir)
             && path.parent().is_some_and(directory)
             && Stamp::get(&marker).is_ok_and(|m| m.is_none())

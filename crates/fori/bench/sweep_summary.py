@@ -49,11 +49,13 @@ def joined(root):
                         continue
                     row = rows[label]
                     a, b = row['git'], row['fori']
-                    if any(len(arm) != 3 or arm[0] <= 0 or
-                           any(not math.isfinite(v) or v < 0 for v in arm) for arm in (a, b)):
+                    arms = (b,) if a is None and name == 'worktrees.json' else (a, b)
+                    if any(not isinstance(arm, list) or len(arm) != 3 or arm[0] <= 0 or
+                           any(not math.isfinite(v) or v < 0 for v in arm) for arm in arms):
                         errors.append(f'Invalid timings: {folder / name}: {label}')
                         continue
-                    timings.append((a[0] / b[0], arch, label, a, b, row.get('exits')))
+                    ratio = a[0] / b[0] if a is not None else math.inf
+                    timings.append((ratio, arch, label, a, b, row.get('exits')))
     return sorted(timings), comparisons, errors
 
 
@@ -63,11 +65,13 @@ def main(root):
     print('| Arch | Operation | Git wall / user / system | fori wall / user / system | Ratio | Exit codes (Git / fori) |')
     print('| --- | --- | ---: | ---: | ---: | --- |')
     for ratio, arch, label, a, b, exits in timings:
-        git, fori = (' / '.join(f'{v:.3f}' for v in arm) for arm in (a, b))
-        speed = f'{ratio:.3f}×'
+        git, fori = (' / '.join(f'{v:.3f}' for v in arm) if arm is not None else 'missing' for arm in (a, b))
+        speed = f'{ratio:.3f}×' if a is not None else '—'
         if ratio < 0.95:
             speed = f'**{speed}**'
         codes = ' / '.join(','.join(map(str, arm)) for arm in exits) if exits else '0 / 0'
+        if a is None:
+            codes = '— / 0'
         print(f'| {arch} | `{label}` | {git} | {fori} | {speed} | {codes} |')
     print('\n### Compatibility\n')
     print('| Arch | Seed | Calls | Different | Refused | Timed out |')

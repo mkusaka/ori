@@ -221,12 +221,16 @@ impl<H: HashKind> Reader<'_, H> {
         ids: &[Id<H>],
     ) -> Result<impl Iterator<Item = Result<(ObjectKind, u64)>> + use<H>> {
         let catalog = self.store.indexes(false)?;
+        let hinted = self.ordered_header_hints(&catalog);
         let mut order = Vec::with_capacity(ids.len());
         pack_order(Some(&catalog), ids, &mut order);
         let mut results = Vec::with_capacity(ids.len());
         results.resize_with(ids.len(), || None);
-        for (_, _, at) in order {
+        for (slot, offset, at) in order {
             if let Some((id, result)) = ids.get(at).zip(results.get_mut(at)) {
+                if hinted {
+                    self.hint_ordered_header(&catalog, *id, slot, offset);
+                }
                 *result = Some(self.header(id));
             }
         }

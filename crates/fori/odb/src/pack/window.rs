@@ -34,7 +34,7 @@ impl Blocks {
     // ponytail: first in, first out, 64 MiB for each pack and reader.
     const LIMIT: usize = 1024;
 
-    fn load(&mut self, region: &Region<'_>) -> bool {
+    fn load<H: HashKind>(&mut self, region: &Region<'_>, pack: Option<Id<H>>) -> bool {
         let block = region.pos / Self::SIZE;
         if self.kept.contains_key(&block) {
             return true;
@@ -50,6 +50,11 @@ impl Blocks {
         // A short or failed read is left to the ordinary window.
         if region.file.read_exact_at(&mut bytes, start).is_err() {
             return false;
+        }
+        if super::trace_ranges()
+            && let Some(pack) = pack
+        {
+            fori_core::trace::number("odb", "pack_block", format_args!("{pack} {start} {}", bytes.len()));
         }
         self.kept.insert(block, bytes);
         self.order.push_back(block);
@@ -292,7 +297,7 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         }
         let w = &mut self.window;
         w.blocks.misses += usize::from(pos.abs_diff(w.start) > 2 * Blocks::SIZE);
-        if w.blocks.misses > Blocks::PATIENCE && w.blocks.load(&self.region) {
+        if w.blocks.misses > Blocks::PATIENCE && w.blocks.load(&self.region, w.pack) {
             return Ok(w.blocks.span(&self.region));
         }
         // Consecutive reads are a scan or a large object. A jump is often

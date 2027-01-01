@@ -350,7 +350,8 @@ jobs:
           ulimit -n 1024
           mkdir "$RUNNER_TEMP/sweep-results"
           python3 -B bench/sweep.py "$FORI_GIT" "$FORI" "$GITHUB_WORKSPACE" \
-            --shard "$SHARD" --shards 5 --json "$RUNNER_TEMP/sweep-results/commands.json"
+            --shard "$SHARD" --shards 5 --json "$RUNNER_TEMP/sweep-results/commands.json" \
+            --trace-dir "$RUNNER_TEMP/sweep-results/read-traces"
           case "$SHARD" in
             0) trees=20 ;;
             1) trees=50 ;;
@@ -403,10 +404,10 @@ jobs:
             name=${client##*/}
             echo "System calls: $name rev-parse HEAD"
             strace -f -qq -c "$client" rev-parse HEAD 2>&1 | tee "$results/$name-startup-counts.txt"
-            strace -f -qq -o "$results/$name-startup.txt" "$client" rev-parse HEAD
+            strace -f -qq -tt -T -o "$results/$name-startup.txt" "$client" rev-parse HEAD
             head -n 200 "$results/$name-startup.txt"
             if command -v readelf >/dev/null; then
-              readelf -h -l -d -W "$client" > "$results/$name-startup-elf.txt"
+              readelf -h -l -S -d -W "$client" > "$results/$name-startup-elf.txt"
             fi
             if [[ -x /usr/bin/time ]]; then
               /usr/bin/time -f 'version: minor=%R major=%F voluntary=%w involuntary=%c' \

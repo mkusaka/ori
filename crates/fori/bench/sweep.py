@@ -128,6 +128,11 @@ fetch -q . HEAD
 
 
 GRAPHS = ('without', 'with')
+TRACE_ROWS = {
+    'log --name-status -200', 'whatchanged --i-still-use-this -50', 'diff-tree -r HEAD~100 HEAD',
+    'repack -d', 'prune -n', 'fsck --connectivity-only', 'rev-list --objects HEAD',
+    'cat-file --batch-all-objects --batch-check', 'read-tree HEAD',
+}
 
 
 def row_name(graph, row):
@@ -182,6 +187,24 @@ def measure_rows(args, selected, root, repo, graph):
         print(f'{a[0]/b[0]:6.2f}x  ' + '  '.join(f'{v:9.3f}' for v in (*a, *b)) +
               f'  {sorted(statuses[0])}/{sorted(statuses[1])}  {label}', flush=True)
         yield label, dict(git=a, fori=b, exits=list(map(sorted, statuses)))
+    if args.trace_dir:
+        # Trace separate invocations on the same fixture, never a timed arm.
+        for row in selected:
+            if row not in TRACE_ROWS:
+                continue
+            for client, binary in zip(('git', 'fori'), clients):
+                restore()
+                name = f'{graph}-{ROWS.index(row):03}-{client}'
+                trace = args.trace_dir / f'{name}.jsonl'
+                env = dict(os.environ, GIT_TRACE2_EVENT=str(trace), FORI_TRACE_PACK_RANGES='1')
+                with (args.trace_dir / f'{name}.txt').open('w') as meta:
+                    print(row, file=meta, flush=True)
+                    try:
+                        result = sp.run([binary, *shlex.split(row)], cwd=repo, env=env, stdin=sp.DEVNULL,
+                                        stdout=sp.DEVNULL, stderr=meta, timeout=120)
+                        print(f'exit={result.returncode}', file=meta)
+                    except sp.TimeoutExpired:
+                        print('timeout', file=meta)
     # Start the next graph mode from the fixture, not the final timed arm.
     restore()
 
@@ -196,7 +219,10 @@ def main():
     parser.add_argument('--shard', type=int, default=0, help='zero-based shard index')
     parser.add_argument('--shards', type=int, default=1)
     parser.add_argument('--json', type=lambda path: Path(path).resolve())
+    parser.add_argument('--trace-dir', type=lambda path: Path(path).resolve(), help='trace a separate run of slow rows')
     args = parser.parse_args()
+    if args.trace_dir:
+        args.trace_dir.mkdir(parents=True, exist_ok=True)
     if args.rounds < 1 or not 0 <= args.shard < args.shards:
         parser.error('expected positive rounds and 0 <= shard < shards')
     selected = [row for row in ROWS[args.shard::args.shards] if re.search(args.filter, row)]

@@ -65,6 +65,12 @@ def prune_dry_packed_only(r):
     yield step('prune', '-n')
     assert index.read_bytes() == b'not an index'
     r.write('.git/index', saved)
+    pack_index, = (r.root / '.git/objects/pack').glob('*.idx')
+    packed = pack_index.read_bytes()
+    pack_index.chmod(0o644)
+    pack_index.write_bytes(packed[:-1] + bytes([packed[-1] ^ 1]))
+    yield step('prune', '-n')
+    pack_index.write_bytes(packed)
 
 
 def prune_packed(r):
@@ -553,6 +559,28 @@ def repack(r):
     yield step('fsck', '--unreachable')
 
 
+def incremental_packed_tip(graph):
+    def scenario(r):
+        seed(r)
+        parent = r.setup('rev-parse', 'HEAD').strip()
+        r.write('a', b'only the packed tip uses this tree\n')
+        r.setup('commit', '-qam', 'tip')
+        tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+        directory = r.root / '.git/objects/pack'
+        r.setup('pack-objects', '.git/objects/pack/pack', data=r.setup('rev-parse', 'HEAD'))
+        r.setup('prune-packed')
+        r.setup('read-tree', '--empty')
+        if graph:
+            r.setup('commit-graph', 'write', '--reachable')
+        yield step('repack', '-dn')
+        ids = {row.split()[1] for idx in directory.glob('*.idx')
+               for row in r.setup('show-index', data=idx.read_bytes()).splitlines()}
+        assert parent in ids
+        assert tree.encode() not in ids
+        assert (r.root / '.git/objects' / tree[:2] / tree[2:]).is_file()
+    return scenario
+
+
 def local_repack(r):
     seed(r)
     r.setup('repack', '-adn')
@@ -990,6 +1018,8 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify, 'upkeep.reverse-reader'
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
          'upkeep.offset-tables': offset_tables, 'upkeep.midx': midx, 'upkeep.midx-reader': midx_reader, 'upkeep.bitmap-errors': bitmap_errors,
          'upkeep.repack': repack, 'upkeep.local-repack': local_repack, 'upkeep.prune': prune,
+         'upkeep.incremental-packed-tip': incremental_packed_tip(False),
+         'upkeep.incremental-packed-tip-graph': incremental_packed_tip(True),
          'upkeep.prune-dry-packed-only': prune_dry_packed_only,
          'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,

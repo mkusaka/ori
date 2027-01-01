@@ -1,15 +1,41 @@
 import json
 from pathlib import Path
+from subprocess import CalledProcessError
 import sys
 import tempfile
 import unittest
 
-from many_worktrees import ROUNDS, run
+from many_worktrees import ROUNDS, reference_sample, run
 from sweep import GRAPHS, ROWS, row_name
 from sweep_summary import ARCHES, CALLS, SHARDS, joined
 
 
 class SweepResults(unittest.TestCase):
+    def test_reference_retry_recovers_between_attempts_and_can_be_missing(self):
+        attempted, recovered = [], []
+
+        def attempt(trial):
+            attempted.append(trial)
+            if trial < 3:
+                raise CalledProcessError(1, 'git')
+            return (1, 2, 3)
+
+        def recover():
+            recovered.append(attempted[-1])
+
+        self.assertEqual(reference_sample(attempt, recover), (1, 2, 3))
+        self.assertEqual(attempted, [0, 1, 2, 3])
+        self.assertEqual(recovered, [0, 1, 2])
+        attempted.clear()
+        recovered.clear()
+
+        def fail(trial):
+            attempted.append(trial)
+            raise CalledProcessError(1, 'git')
+
+        self.assertIsNone(reference_sample(fail, recover))
+        self.assertEqual(recovered, [0, 1, 2, 3])
+
     def test_writer_wait_observations_include_chained_children(self):
         waits = []
         wall, _, _ = run(sys.executable, [(None, [['-c', 'pass'], ['-c', 'pass']])], waits)
@@ -40,11 +66,14 @@ class SweepResults(unittest.TestCase):
                         trees = (20, 50)[shard]
                         worktrees = dict.fromkeys((f'{trees} worktrees, cache={cache}: {label}'
                                                    for cache in ('false', 'true') for label in ROUNDS), normal)
+                        if arch == ARCHES[0] and shard == 1:
+                            worktrees['50 worktrees, cache=false: worktree-add'] = dict(normal, git=None)
                         (folder / 'worktrees.json').write_text(json.dumps(worktrees))
             timings, counts, errors = joined(root)
             self.assertFalse(errors)
             self.assertEqual(timings[0][:3], (0.5, ARCHES[0], row_name(GRAPHS[0], ROWS[0])))
             self.assertEqual(len(timings), len(ARCHES) * (len(GRAPHS) * 106 + 4 * len(ROUNDS)))
             self.assertEqual(sum(row[2] for row in counts), 10000)
+            self.assertEqual(timings[-1][2:5], ('50 worktrees, cache=false: worktree-add', None, normal['fori']))
             (folder / 'commands.json').unlink()
             self.assertTrue(joined(root)[2])

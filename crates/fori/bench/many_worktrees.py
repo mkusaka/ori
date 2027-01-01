@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import shutil
 from statistics import median
 import subprocess as sp
 import tempfile
@@ -33,7 +34,7 @@ ROUNDS = {
 }
 
 
-def run(binary, jobs, waits=None):
+def run(binary, jobs, waits=None, quiet=False):
     """Start all agents, then release each agent's next command on exit."""
     running = {}
 
@@ -43,7 +44,8 @@ def run(binary, jobs, waits=None):
             location = [] if cwd is None else ['-C', cwd]
             spawned = time.perf_counter_ns() if waits is not None else 0
             child = sp.Popen([binary, *location, *command], close_fds=False,
-                             stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+                             stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                             stderr=sp.DEVNULL if quiet else None)
             spawn_ms = (time.perf_counter_ns() - spawned) / 1e6 if waits is not None else 0
             running[child.pid] = child, cwd, commands, command[0], spawned, spawn_ms
 
@@ -75,11 +77,20 @@ def run(binary, jobs, waits=None):
     return bench.child_milliseconds(start, before)
 
 
+def reference_sample(attempt, recover):
+    for trial in range(4):
+        try:
+            return attempt(trial)
+        except sp.CalledProcessError:
+            recover()
+    return None
+
+
 def measure(args, root, waits=None):
     repo = bench.clone_checkout(args.git, args.source, root)
 
-    def git(cwd, *words):
-        return sp.check_output([args.git, *words], cwd=cwd)
+    def git(cwd, *words, quiet=False):
+        return sp.check_output([args.git, *words], cwd=cwd, stderr=sp.DEVNULL if quiet else None)
 
     head = git(repo, 'rev-parse', 'HEAD').strip().decode()
     if (repo / 'bench-input').exists() or (repo / 'bench-input').is_symlink():
@@ -89,6 +100,18 @@ def measure(args, root, waits=None):
 
     def worktrees(words, paths):
         return [(repo, [[*words, str(path)]]) for path in paths]
+
+    def clear_extra():
+        registered = {
+            os.fsdecode(field.removeprefix(b'worktree '))
+            for field in git(repo, 'worktree', 'list', '--porcelain', '-z').split(b'\0')
+            if field.startswith(b'worktree ')
+        }
+        for path in extra:
+            if str(path) in registered:
+                git(repo, 'worktree', 'remove', '--force', path)
+            elif path.exists():
+                shutil.rmtree(path)
 
     for tree in trees:
         git(repo, 'worktree', 'add', '--quiet', '--detach', '--no-checkout', tree)
@@ -115,36 +138,59 @@ def measure(args, root, waits=None):
                 start = i % len(clients)
                 for offset in range(len(clients)):
                     arm = (start + offset) % len(clients)
-                    if recording:
-                        # Reset restores the index, not the object store. Use fresh
-                        # content for every arm and agent so neither can reuse blobs.
-                        inputs = [f'{label}:{cache[0]}:{i}:{arm}:{slot}\n'.encode() for slot in range(len(trees))]
-                        for tree, data in zip(trees, inputs):
-                            (tree / 'bench-input').write_bytes(data)
-                        if label == 'commit':
-                            run(args.git, [(tree, [ADD.split()]) for tree in trees])
-                    if label == 'worktree-remove':
-                        run(args.git, worktrees(ROUNDS['worktree-add'][0].split(), extra))
-                    children = [] if waits is not None and recording else None
-                    sample = run(clients[arm], jobs, children)
-                    if children is not None:
-                        waits.append(dict(cache=cache, operation=label, round=i,
-                                          client=('git', 'fori', 'baseline')[arm], elapsed=sample,
-                                          children=children))
-                    if recording:
-                        for tree, data in zip(trees, inputs):
-                            if label != 'add':
-                                assert git(tree, 'rev-parse', 'HEAD^').strip().decode() == head
-                            prefix = 'HEAD' if label != 'add' else ''
-                            assert git(tree, 'show', prefix + ':bench-input') == data
-                        run(args.git, [(tree, [['reset', '--quiet', '--hard', head]]) for tree in trees])
-                    if label == 'worktree-add':
-                        run(args.git, worktrees(['worktree', 'remove', '--force'], extra))
-                    if label == 'worktree-remove':
-                        assert not any(path.exists() for path in extra)
-                    if i:
+                    if samples[arm] is None:
+                        continue
+
+                    def recover():
+                        if changing_trees:
+                            clear_extra()
+                        if recording:
+                            run(args.git, [(tree, [['reset', '--quiet', '--hard', head]]) for tree in trees])
+                            for tree in trees:
+                                (tree / 'bench-input').unlink(missing_ok=True)
+
+                    def attempt(trial):
+                        if recording:
+                            # A failed run can leave objects behind. Do not reuse
+                            # the same payload even when retrying one arm.
+                            inputs = [f'{label}:{cache[0]}:{i}:{arm}:{trial}:{slot}\n'.encode()
+                                      for slot in range(len(trees))]
+                            for tree, data in zip(trees, inputs):
+                                (tree / 'bench-input').write_bytes(data)
+                            if label == 'commit':
+                                run(args.git, [(tree, [ADD.split()]) for tree in trees], quiet=arm == 0)
+                        if label == 'worktree-remove':
+                            # Prepare the fixture serially; only removal is timed.
+                            for path in extra:
+                                git(repo, *ROUNDS['worktree-add'][0].split(), str(path), quiet=arm == 0)
+                        children = [] if waits is not None and recording else None
+                        sample = run(clients[arm], jobs, children, quiet=arm == 0)
+                        if recording:
+                            for tree, data in zip(trees, inputs):
+                                if label != 'add':
+                                    assert git(tree, 'rev-parse', 'HEAD^', quiet=arm == 0).strip().decode() == head
+                                prefix = 'HEAD' if label != 'add' else ''
+                                assert git(tree, 'show', prefix + ':bench-input', quiet=arm == 0) == data
+                        if label == 'worktree-remove':
+                            assert not any(path.exists() for path in extra)
+                        recover()
+                        if children is not None:
+                            waits.append(dict(cache=cache, operation=label, round=i,
+                                              client=('git', 'fori', 'baseline')[arm], elapsed=sample,
+                                              children=children))
+                        return sample
+
+                    sample = reference_sample(attempt, recover) if arm == 0 else attempt(0)
+                    if sample is None:
+                        samples[arm] = None
+                    elif i:
                         samples[arm].append(sample)
-            a, b, *baseline = [tuple(map(median, zip(*arm))) for arm in samples]
+            a, b, *baseline = [tuple(map(median, zip(*arm))) if arm else None for arm in samples]
+            rows[f'{args.worktrees} worktrees, cache={cache}: {label}'] = dict(git=a, fori=b)
+            if a is None:
+                print(f'{cache:<6} {label:<16} Git missing; fori {b[0]:.2f} wall '
+                      f'{median(user + system for _, user, system in samples[1]):.2f} CPU', flush=True)
+                continue
             gw, fw = a[0], b[0]
             gc, fc = [median(user + system for _, user, system in arm) for arm in samples[:2]]
             prior = ''
@@ -154,7 +200,6 @@ def measure(args, root, waits=None):
                 prior = f'  before: {bw:.2f} wall {bc:.2f} CPU'
             print(f'{cache:<6} {label:<16} {gw:10.2f} {fw:10.2f} {gw/fw:7.2f} '
                   f'{gc:10.2f} {fc:10.2f} {gc/fc:7.2f}{prior}', flush=True)
-            rows[f'{args.worktrees} worktrees, cache={cache}: {label}'] = dict(git=a, fori=b)
     return rows
 
 
