@@ -6,7 +6,7 @@ use fori_core::{Error, FileMode, Lock, Result, TempFile};
 use std::{
     ffi::OsStr,
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
@@ -896,6 +896,26 @@ impl Repair {
             .map_err(|e| Error::invalid(format!("gitfile published; check backlink {}: {e}", pointer.path.display())))
     }
 }
+pub(crate) fn sibling_checkout_busy(dir: &Path) -> bool {
+    let Some((parent, own)) = dir.parent().zip(dir.file_name()) else { return true };
+    // Pending additions have already written `locked`. A permanent lock is
+    // also a conservative reason to keep the default serial.
+    // shortcut: inspect at most 64 registrations; larger sets stay serial.
+    !fs::read_dir(parent).is_ok_and(|entries| {
+        entries.enumerate().all(|(n, entry)| {
+            n < 64
+                && entry.is_ok_and(|entry| {
+                    entry.file_name() == own
+                        || entry
+                            .path()
+                            .join("locked")
+                            .symlink_metadata()
+                            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                })
+        })
+    })
+}
+
 fn needs_lf(reason: &[u8]) -> bool {
     !reason.is_empty() && !reason.ends_with(b"\n")
 }
@@ -914,7 +934,9 @@ fn pending_lock_completes_only_unterminated_lines() -> std::result::Result<(), B
 fn a_foreign_lock_pin_stops_both_finish_and_cleanup() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let stage = super::claim::Claimed::scratch(None)?;
     let mut first = Pending::begin(stage.path(), OsStr::new("first"), b"same reason")?;
+    assert!(!sibling_checkout_busy(&first.dir));
     let mut second = Pending::begin(stage.path(), OsStr::new("second"), b"same reason")?;
+    assert!(sibling_checkout_busy(&first.dir));
     let locks = [first.dir.join("locked"), second.dir.join("locked")];
     assert!(first.owned() && second.owned());
     // Simulate stale handles without depending on inode reuse or timestamp resolution.

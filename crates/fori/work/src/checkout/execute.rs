@@ -141,14 +141,15 @@ fn pages_and_workers_prefer_sibling_runs() -> Result<()> {
     assert_eq!(cut(&plan.files, 2), 7);
     let unset = Config::default();
     assert_eq!(Worktree::open(Path::new("."), &unset)?.writers(512), 1);
-    assert_eq!(Worktree::open(Path::new("."), &unset)?.initial_population(&unset, false).writers(512), 4);
-    assert_eq!(Worktree::open(Path::new("."), &unset)?.initial_population(&unset, true).writers(512), 1);
+    assert_eq!(Worktree::open(Path::new("."), &unset)?.initial_population(&unset, 4).writers(512), 4);
+    assert_eq!(Worktree::open(Path::new("."), &unset)?.initial_population(&unset, 2).writers(512), 2);
+    assert_eq!(Worktree::open(Path::new("."), &unset)?.initial_population(&unset, 1).writers(512), 1);
     let mut config = Config::default();
     config.parse(
         fori_repo::Source { scope: fori_repo::Scope::Local, file: None },
         b"[checkout]\nworkers = 2\nthresholdForParallelism = 12\n",
     )?;
-    let parallel = Worktree::open(Path::new("."), &config)?.initial_population(&config, true);
+    let parallel = Worktree::open(Path::new("."), &config)?.initial_population(&config, 1);
     assert_eq!(parallel.writers(11), 1);
     assert_eq!(parallel.writers(12), 2);
     let threads = std::sync::Mutex::new(std::collections::HashSet::new());
@@ -271,11 +272,10 @@ impl Worktree {
 
     /// Initial population has no removals or already-installed files. Amortize
     /// worker startup across larger contiguous runs, respecting explicit limits.
-    pub fn initial_population(mut self, config: &Config, linked: bool) -> Self {
+    pub fn initial_population(mut self, config: &Config, workers: usize) -> Self {
         self.bulk = true;
-        // Other linked checkouts may already be populating the same volume.
-        if !linked && config.get("checkout.workers").is_none() {
-            self.workers = 4;
+        if config.get("checkout.workers").is_none() {
+            self.workers = workers.max(1);
         }
         self
     }

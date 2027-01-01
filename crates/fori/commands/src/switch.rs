@@ -2893,7 +2893,18 @@ fn install_checked<H: HashKind>(
         }
     }
     let mut work = if fresh && !prepared.has_filters() {
-        work.initial_population(&ctx.repo.config, ctx.repo.layout.git_dir != ctx.repo.layout.common_dir)
+        let layout = &ctx.repo.layout;
+        let workers = if layout.git_dir == layout.common_dir {
+            4
+        } else if ctx.repo.config.get("checkout.workers").is_none()
+            && layout.git_dir.parent() == Some(layout.common_dir.join("worktrees").as_path())
+            && !crate::effects::registration::sibling_checkout_busy(&layout.git_dir)
+        {
+            2
+        } else {
+            1
+        };
+        work.initial_population(&ctx.repo.config, workers)
     } else {
         work
     };
