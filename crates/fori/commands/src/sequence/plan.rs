@@ -192,6 +192,10 @@ pub(super) fn for_commit<H: HashKind>(
     pending: &mut Plan<H>,
     integrate: &mut impl merge::ReplayMerge<H>,
 ) -> Result<Prepared<H>> {
+    if machine.opts.mainline.is_none() && commit.parents().nth(1).is_some() {
+        eprintln!("error: commit {id} is a merge but no -m option was given.");
+        return Err(Error::invalid(format!("{} failed", machine.action.command())));
+    }
     let parent = parent(machine.opts.mainline, commit)?;
     let mut synthetic = false;
     let base = if let Some(p) = parent {

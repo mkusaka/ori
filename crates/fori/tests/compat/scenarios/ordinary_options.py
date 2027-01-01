@@ -4236,7 +4236,7 @@ def rm_missing_leaf(r):
     assert (b.parent/'untracked').read_bytes() == b'keep\n'
 
 
-def switch_after_squash_conflict(r):
+def switch_after_squash_conflict(r, foreign=False):
     seed(r)
     main = r.setup('symbolic-ref', '--short', 'HEAD').strip().decode()
     r.setup('switch', '-qc', 'topic')
@@ -4246,7 +4246,113 @@ def switch_after_squash_conflict(r):
     r.write('a', b'main\n')
     r.setup('commit', '-qam', 'main')
     yield step('merge', '--squash', 'topic')
+    if foreign:
+        r.setup('update-ref', 'CHERRY_PICK_HEAD', 'topic')
     yield step('switch', '-f', 'topic')
+    if foreign:
+        assert r.setup('rev-parse', 'CHERRY_PICK_HEAD') == r.setup('rev-parse', 'topic')
+
+
+def rebase_ignores_attribute_symlink(r):
+    seed(r)
+    r.setup('tag', 'base')
+    r.setup('switch', '-qc', 'topic')
+    r.write('a', b'topic\n')
+    r.setup('commit', '-qam', 'topic')
+    r.setup('switch', '-qc', 'destination', 'base')
+    r.write('a', b'destination\n')
+    r.setup('commit', '-qam', 'destination')
+    r.setup('switch', '-q', 'topic')
+    (r.root/'.gitattributes').symlink_to('a')
+    yield step('rebase', '--onto', 'destination', 'base')
+    yield step('rebase', '--skip')
+
+
+def reword_then_fast_forward(r):
+    seed(r)
+    r.setup('tag', 'base')
+    for contents in (b'next\n', b'last\n'):
+        r.write('a', contents)
+        r.setup('commit', '-qam', contents.strip().decode())
+    editor = r.write('../todo', b'#!/bin/sh\nsed "1s/^pick /reword /" "$1" > "$1.tmp" && mv "$1.tmp" "$1"\n')
+    editor.chmod(0o700)
+    r.env['GIT_SEQUENCE_EDITOR'] = str(editor)
+    yield step('rebase', '-i', 'base')
+
+
+def submodule_from_relative_bare(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
+    r.setup('init', '-qb', 'main', '--bare', '--object-format='+r.algo, '--ref-format='+refs, '../remote.git')
+    r.setup('remote', 'add', 'origin', '../remote.git')
+    r.setup('push', '-q', 'origin', 'HEAD:refs/heads/main')
+    (r.base/'template').mkdir()
+    r.env['GIT_TEMPLATE_DIR'] = str(r.base/'template')
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', '../remote.git', 'sub')
+    assert (r.root/'sub/a').read_bytes() == b'first\n'
+
+
+def detached_checkout_merge_labels(r):
+    seed(r)
+    start = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('switch', '-qc', 'topic')
+    r.write('a', b'topic\n')
+    r.setup('commit', '-qam', 'topic')
+    r.setup('checkout', '-q', '--detach', start)
+    r.write('b', b'detached\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'detached')
+    r.write('a', b'local\n')
+    yield step('checkout', '-m', 'topic')
+
+
+def replay_merge_without_mainline(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('commit', '-qm', 'main', '--allow-empty')
+    main = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('switch', '-q', 'side')
+    r.setup('commit', '-qm', 'side', '--allow-empty')
+    r.setup('merge', '-q', '--no-edit', '-s', 'ours', main)
+    yield step('revert', '--no-edit', 'HEAD')
+
+
+def commit_removes_attributes_before_conversion(r):
+    seed(r)
+    attrs = r.write('.gitattributes', b'a filter=casing\n')
+    r.setup('config', 'filter.casing.clean', 'tr A-Z a-z')
+    r.setup('add', '.gitattributes')
+    r.setup('commit', '-qm', 'attributes')
+    attrs.unlink()
+    r.write('a', b'UPPERCASE\n')
+    yield step('commit', '-qam', 'remove attributes')
+    assert r.setup('show', 'HEAD:a') == b'UPPERCASE\n'
+
+
+def restore_attributes_keeps_smudged_edit(r):
+    seed(r)
+    base = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('switch', '-qc', 'topic')
+    r.write('a', b'topic\n')
+    r.setup('commit', '-qam', 'topic')
+    r.setup('checkout', '-q', '--detach', base)
+    r.setup('config', 'filter.casing.clean', 'tr A-Z a-z')
+    r.setup('config', 'filter.casing.smudge', 'tr a-z A-Z')
+    r.write('.gitattributes', b'a filter=casing\n')
+    r.setup('add', '.gitattributes')
+    r.setup('commit', '-qm', 'attributes')
+    a = r.root/'a'
+    a.unlink()
+    yield step('restore', 'a')
+    # Put the previous index at the first tick of the checkout's second.
+    # Wait for a new tick so the next index cannot accidentally remain racy.
+    tick = a.stat().st_mtime_ns // 1_000_000_000
+    index = r.root/'.git/index'
+    os.utime(index, ns=(index.stat().st_atime_ns, tick * 1_000_000_000))
+    time.sleep(max(0, tick + 1.01 - time.time()))
+    yield step('restore', '--source', base, '--staged', '--worktree', '.gitattributes')
+    yield step('switch', '-m', 'topic')
+    assert r.setup('show', 'stash:a') == b'FIRST\n'
 
 
 def path_reset_keeps_intent(r):
@@ -4292,6 +4398,14 @@ cases = {'options.end-of-options': end_of_options,
          'options.magic-operands': magic_operands,
          'options.path-reset-keeps-intent': path_reset_keeps_intent,
          'options.switch-after-squash-conflict': switch_after_squash_conflict,
+         'options.switch-with-foreign-marker': lambda r: switch_after_squash_conflict(r, True),
+         'options.rebase-attribute-symlink': rebase_ignores_attribute_symlink,
+         'options.reword-then-fast-forward': reword_then_fast_forward,
+         'options.submodule-from-relative-bare': submodule_from_relative_bare,
+         'options.detached-checkout-merge-labels': detached_checkout_merge_labels,
+         'options.replay-merge-without-mainline': replay_merge_without_mainline,
+         'options.commit-removes-attributes': commit_removes_attributes_before_conversion,
+         'options.restore-attributes-keeps-edit': restore_attributes_keeps_smudged_edit,
          'options.rm-missing-leaf': rm_missing_leaf,
          'options.sparse-reapply-after-invalid-cone': sparse_reapply_after_invalid_cone,
          'options.replay-without-operation': replay_without_operation,

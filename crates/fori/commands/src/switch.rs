@@ -494,6 +494,7 @@ fn check_operation<H: HashKind>(
     store: &dyn RefStore<H>,
     checkout: bool,
     resetting: bool,
+    squash: bool,
 ) -> Result<Option<crate::pull::autostash::Saved<H>>> {
     let saved = match store.read(RefName::new(b"MERGE_AUTOSTASH")?)? {
         None => None,
@@ -514,7 +515,10 @@ fn check_operation<H: HashKind>(
     }
     // Checkout and bisect reset leave rebase journals alone, but not a sequencer.
     for file in ["MERGE_HEAD", "rebase-apply", "rebase-merge", "sequencer", "MERGE_MSG", "SQUASH_MSG"] {
-        if checkout && file != "sequencer" || resetting && matches!(file, "rebase-apply" | "rebase-merge") {
+        if checkout && file != "sequencer"
+            || resetting && matches!(file, "rebase-apply" | "rebase-merge")
+            || squash && matches!(file, "MERGE_MSG" | "SQUASH_MSG")
+        {
             continue;
         }
         if ctx.repo.layout.git_dir.join(file).try_exists().map_err(|e| Error::io("inspect operation", file, e))? {
@@ -940,7 +944,13 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     {
         return Err(crate::stash::Recovery::pending("CHECKOUT_AUTOSTASH_HEAD", id));
     }
-    let saved = check_operation(ctx, &*store, opts.checkout && opts.bisect.is_none(), opts.bisect.is_some())?;
+    let squash = if !opts.checkout && !opts.merge && opts.bisect.is_none() {
+        crate::effects::sequence::SquashSwitch::observe(ctx, &*store)?
+    } else {
+        None
+    };
+    let saved =
+        check_operation(ctx, &*store, opts.checkout && opts.bisect.is_none(), opts.bisect.is_some(), squash.is_some())?;
     let before = store.read(RefName::new(b"HEAD")?)?;
     let mut old = store.resolve(RefName::new(b"HEAD")?)?;
     if old.name == b"HEAD" && opts.name.is_some() {
@@ -1031,7 +1041,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     };
     let committer = ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
-    let messages = if stay {
+    let mut messages = if stay {
         detached::Messages::default()
     } else {
         detached::prepare(ctx, &objects, &*store, &old, &target, &opts, &scratch)?
@@ -1088,6 +1098,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
     };
     let check = || {
+        if let Some(squash) = &squash {
+            squash.check(ctx, &*store)?;
+        }
         if opts.create.is_none()
             && let Some(edit) = &verify
         {
@@ -1111,7 +1124,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         overlay: None,
         changes: report.then_some(&mut changes),
         destination: Some((target.id, target.branch.as_deref())),
-        verify: if (opts.create.is_none() && verify.is_some()) || opts.reconnected.is_some() {
+        verify: if (opts.create.is_none() && verify.is_some()) || opts.reconnected.is_some() || squash.is_some() {
             Some(&check)
         } else {
             None
@@ -1133,7 +1146,16 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         let Some(base) = from.filter(|_| retry != Retry::None) else {
             return Ok(if opts.discard { ExitStatus::Fatal } else { ExitStatus::Failure });
         };
-        let label = old.name.strip_prefix(b"refs/heads/").unwrap_or(&old.name);
+        let short;
+        let label = if old.name == b"HEAD"
+            && let Some(id) = old.id
+        {
+            let hex = id.hex();
+            short = revision::abbreviated(&objects, id, &hex, revision::minimum(&ctx.repo.config, &objects)?)?.to_vec();
+            &short
+        } else {
+            old.name.strip_prefix(b"refs/heads/").unwrap_or(&old.name)
+        };
         let mut options = crate::merge::settings(&ctx.repo.config)?;
         options.labels = [label, target.label.as_slice(), b"local".as_slice()];
         if let Some(style) = opts.style {
@@ -1145,6 +1167,10 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             return Ok(ExitStatus::Failure);
         };
         conflict = unmerged;
+        if unmerged && old.name == b"HEAD" {
+            // The recovery stash can now reach the old detached commit.
+            messages = detached::prepare(ctx, &objects, &*store, &old, &target, &opts, &scratch)?;
+        }
     } else if opts.bisect == Some(Bisect::Preview) {
         return Ok(ExitStatus::Success);
     } else {
@@ -1163,7 +1189,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             }
             eprintln!("error: {error}");
         }
-        clear_after_switch(ctx, &*store, &committer, conflict, || Ok(()))?;
+        if let Some(squash) = &squash {
+            squash.finish(ctx, &*store, &committer)?;
+        } else {
+            clear_after_switch(ctx, &*store, &committer, conflict, || Ok(()))?;
+        }
         if let Some(saved) = saved {
             saved.save(ctx)?;
         }
@@ -1186,6 +1216,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     } else {
         old.name.strip_prefix(b"refs/heads/").unwrap_or(old_hex.as_bytes())
     };
+    if let Some(squash) = &squash {
+        squash.check(ctx, &*store)?;
+    }
     if opts.create.is_some() && !opts.orphan {
         let name = RefName::new(target.branch.as_deref().ok_or_else(|| Error::invalid("missing branch name"))?)?;
         let reason = if target.existing.is_some() { b"branch: Reset to ".as_slice() } else { b"branch: Created from " };
@@ -1484,7 +1517,7 @@ pub(crate) fn probe_submodule_update<H: HashKind>(
     to: Id<H>,
     force: bool,
 ) -> Result<bool> {
-    check_operation(ctx, &*refs::store::<H>(ctx)?, false, false)?;
+    check_operation(ctx, &*refs::store::<H>(ctx)?, false, false, false)?;
     ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
     let mut buf = Vec::new();

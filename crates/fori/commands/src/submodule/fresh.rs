@@ -231,7 +231,10 @@ fn local_source(src: &Path, overrides: &[OsString]) -> Result<Repository> {
             &fori_repo::DiscoverOptions { git_dir: Some(git), overrides, ..Default::default() },
         )?
     };
-    if repo.layout.git_dir != git || (dot.is_none() && repo.layout.worktree.is_some()) {
+    if (dot.is_none() && repo.layout.worktree.is_some())
+        || (repo.layout.git_dir != git
+            && repo.layout.git_dir != git.canonicalize().map_err(|e| Error::io("resolve submodule source", git, e))?)
+    {
         return Err(Error::unsupported("submodule source layout"));
     }
     Ok(repo)

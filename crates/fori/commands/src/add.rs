@@ -1099,7 +1099,30 @@ fn plan<H: HashKind>(
     let mut tracked_links = Vec::new();
     let mut modules = None;
     let store = ctx.objects::<H>()?;
-    let cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
+    let mut rules = base.index.cursor();
+    let projected = if !opts.refresh
+        && !opts.renormalize
+        && !opts.resolved
+        && !opts.intent
+        && !opts.update_index
+        && (!opts.ignore_removal || opts.update)
+        && let Some(entry) = rules.get(b".gitattributes", 0)?
+        && !entry.flags.assume_valid
+        && !entry.flags.skip_worktree
+        && rules.position() == 1
+        && start == 0
+        && scan.tracked.first().is_some_and(Option::is_none)
+        && selected(entry.path, 0, false)?
+    {
+        // Git applies the selected removal before staging subsequent paths.
+        // Do not let a deleted root rule reappear via the old index fallback.
+        let mut update = Updates::for_image(base);
+        update.push(entry.path, Action::Remove);
+        Some(update.project(ctx, base)?)
+    } else {
+        None
+    };
+    let cleaner = Cleaner::with_blobs(&ctx.repo, projected.as_ref().unwrap_or(&base.index), |id, buf| {
         // Renormalization deliberately ignores the previous blob's CRLFs.
         if opts.renormalize {
             return Ok(());

@@ -9,8 +9,10 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
 import shutil
 import stat
+import sys
 import subprocess
 import tempfile
 
@@ -26,6 +28,7 @@ STATE = ('MERGE_HEAD', 'MERGE_MODE', 'MERGE_MSG', 'MERGE_LABELS', 'MERGE_RR', 'M
          'AUTO_MERGE', 'ORIG_HEAD', 'FETCH_HEAD',
          'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'SQUASH_MSG', 'COMMIT_EDITMSG',
          'sequencer', 'rebase-merge', 'rebase-apply', 'BISECT_START', 'info/sparse-checkout', 'config.worktree')
+WIDE_STATE = (*STATE, 'shallow', 'rr-cache')
 REFUSED = re.compile(rb'(?:not supported by fori|not implemented by fori|fori refuses)', re.I)
 
 
@@ -89,12 +92,53 @@ def random_step(rng, i):
     ])
 
 
-def generate(seed):
+def wide_recipes():
+    return [
+        [git('submodule', 'add', '-q', '../remote.git', 'sub'), git('commit', '-qam', 'submodule'),
+         git('submodule', 'update', '--init', '--recursive'), git('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child'),
+         git('add', 'sub'), git('commit', '-qm', 'child tip')],
+        [git('worktree', 'add', '-qb', 'linked-one', '../linked'), git('worktree', 'add', '-qb', 'linked-two', '../linked2'),
+         ('at', 'linked', put('a', 'one\n')), git('-C', '../linked', 'commit', '-qam', 'one'),
+         ('at', 'linked2', put('b', 'two\n')), git('-C', '../linked2', 'commit', '-qam', 'two'),
+         git('-C', '../linked', 'merge', '--no-edit', 'linked-two'), git('-C', '../linked2', 'reset', '--hard', 'linked-one')],
+        [git('config', 'filter.casing.clean', 'tr A-Z a-z'), git('config', 'filter.casing.smudge', 'tr a-z A-Z'),
+         put('.gitattributes', 'a filter=casing\n'), put('a', 'Clean Me\n'), git('add', '.gitattributes', 'a'),
+         git('commit', '-qm', 'filtered'), ('remove', 'a'), git('restore', 'a')],
+        [git('config', 'filter.casing.process', '{FILTER}'), git('config', 'filter.casing.required', 'true'),
+         put('.gitattributes', 'a filter=casing\nb filter=casing\n'), put('a', 'Clean\n'), put('b', 'Also\n'),
+         git('add', '-A'), git('commit', '-qm', 'process'), ('remove', 'a'), ('remove', 'b'), git('restore', 'a', 'b')],
+        [git('config', 'core.autocrlf', 'true'), put('a', 'first\r\nnext\r\n'), git('add', 'a'),
+         git('commit', '-qm', 'lines'), ('remove', 'a'), git('restore', 'a')],
+        [git('switch', '-qc', 'rename-one', 'root'), git('mv', 'b', 'b-one'), git('commit', '-qm', 'rename one'),
+         git('switch', '-qc', 'rename-two', 'root'), git('mv', 'b', 'b-two'), git('commit', '-qm', 'rename two'),
+         git('merge', '--no-edit', 'rename-one'), git('merge', '--abort')],
+        [git('switch', '-qc', 'deleted', 'root'), git('rm', 'a'), git('commit', '-qm', 'delete'),
+         git('merge', '--no-edit', 'topic'), git('rm', '-f', 'a'), git('merge', '--continue')],
+        [git('switch', '-q', 'topic'), git('branch', 'also-rebase'),
+         git('rebase', '--update-refs', '--exec', 'git rev-parse --verify HEAD', '--onto', 'fast', 'root'),
+         git('rebase', '--skip')],
+        [git('config', 'core.hooksPath', '{HOOKS}'), put('b', 'rejected\n'), git('add', 'b'),
+         git('commit', '-qm', 'rejected'), git('commit', '--no-verify', '-qm', 'accepted')],
+        [git('config', 'rerere.enabled', 'true'), git('branch', 'rerere-base'), git('merge', '--no-edit', 'topic'),
+         put('a', 'resolution\n'), git('add', 'a'), git('commit', '-qm', 'resolved'),
+         git('reset', '--hard', 'rerere-base'), git('merge', '--no-edit', 'topic'), git('rerere', 'status')],
+        [git('clone', '-q', '--depth=1', '{REMOTE}', '../shallow'), git('-C', '../shallow', 'fetch', '-q', '--unshallow'),
+         git('-C', '../shallow', 'commit', '--allow-empty', '-qm', 'unshallowed')],
+        [git('--git-dir=../remote.git', 'config', 'uploadpack.allowFilter', 'true'),
+         git('clone', '-q', '--filter=blob:none', '--no-checkout', '{REMOTE}', '../partial'),
+         git('-C', '../partial', 'cat-file', '-p', 'HEAD:a'), git('-C', '../partial', 'checkout', '-q', 'main')],
+    ]
+
+
+def generate(seed, wide=False):
     rng = random.Random(seed)
     length = rng.randint(15, 40)
     blocks = recipes(rng)
     # Always try a stateful family while the starting refs are still available.
-    plan = blocks.pop(seed % len(blocks))
+    primary = wide_recipes() if wide else blocks
+    plan = primary.pop(seed % len(primary))
+    if wide:
+        blocks.extend(primary)
     while len(plan) < length:
         if rng.random() < .26 and blocks:
             block = blocks.pop(rng.randrange(len(blocks)))
@@ -123,7 +167,7 @@ def env_for(base, oracle):
     return env
 
 
-def fixture(base, oracle, kind):
+def fixture(base, oracle, kind, wide=False):
     repo = Repo.__new__(Repo)
     repo.base, repo.git = base, oracle
     repo.root = repo.cwd = base/'repo'
@@ -133,6 +177,12 @@ def fixture(base, oracle, kind):
     editor = base/'todo'
     editor.write_text('#!/bin/sh\nsed "1s/^pick /reword /" "$1" > "$1.tmp" && mv "$1.tmp" "$1"\n')
     editor.chmod(0o700)
+    if wide:
+        (base/'hooks').mkdir()
+        hook = base/'hooks/pre-commit'
+        hook.write_text('#!/bin/sh\nprintf "fixture rejects commit\\n" >&2\nexit 1\n')
+        hook.chmod(0o700)
+        shutil.copyfile(Path(__file__).with_name('sequence_filter.py'), base/'process-filter.py')
     repo.env = env_for(base, oracle)
 
     def setup(*args):
@@ -209,15 +259,25 @@ def dir_state(gitdir, base, names):
     return result
 
 
-def snapshot(repo):
+def snapshot(repo, wide=False):
     main, linked, remote = repo.root, repo.base/'linked', repo.base/'remote.git'
     gitdir = main/'.git'
-    sites = {'main': gitdir, 'remote': remote}
+    sites = {'main': (main, gitdir), 'remote': (remote, remote)}
     if (linked/'.git').is_file():
-        sites['linked'] = gitdir/'worktrees/linked'
+        sites['linked'] = linked, gitdir/'worktrees/linked'
+    if wide:
+        for name in ('linked2', 'shallow', 'partial', 'sub'):
+            root = main/'sub' if name == 'sub' else repo.base/name
+            dot = root/'.git'
+            if dot.is_dir():
+                sites[name] = root, dot
+            elif dot.is_file():
+                raw = dot.read_bytes().strip().removeprefix(b'gitdir: ')
+                admin = (root/os.fsdecode(raw)).resolve()
+                if admin.is_relative_to(repo.base):
+                    sites[name] = root, admin
     indices, refs, logs, states, fsck = {}, {}, {}, {}, {}
-    for name, location in sites.items():
-        root = {'main': main, 'linked': linked, 'remote': remote}[name]
+    for name, (root, location) in sites.items():
         filename = location/'index'
         if filename.is_file():
             parsed = index(filename.read_bytes(), root, repo.algo)
@@ -226,24 +286,34 @@ def snapshot(repo):
                                                       for k, v in parsed.items() if isinstance(k, int)))
         refs[name] = references(repo.git, root, repo.env)
         logs[name] = reflogs(location, repo.base)
-        states[name] = dir_state(location, repo.base, STATE)
+        states[name] = dir_state(location, repo.base, WIDE_STATE if wide else STATE)
         # Common objects of linked worktrees are checked by the main repository.
-        if name != 'linked':
+        if not name.startswith('linked'):
             code, out, err = repo.call(repo.git, ['-C', str(root), 'fsck', '--full', '--strict', '--no-dangling'])
             fsck[name] = code, sorted(normalize(out, repo.base).splitlines()), sorted(normalize(err, repo.base).splitlines())
-    return dict(content={'main': worktree(main), 'linked': worktree(linked)}, index=indices, refs=refs,
-                reflogs=logs, operation=states, fsck=fsck)
+    contents = {'main': worktree(main), 'linked': worktree(linked)}
+    if wide:
+        contents.update({name: worktree(repo.base/name) for name in ('linked2', 'shallow', 'partial')})
+    return dict(content=contents, index=indices, refs=refs, reflogs=logs, operation=states, fsck=fsck)
 
 
-def execute(repo, tool, step):
+def execute(repo, tool, step, root=None):
     op, *args = step
     if op == 'git':
         argv, data = args
-        code, out, err = repo.call(tool, argv, data.encode())
+        substitutions = {'{REMOTE}': (repo.base/'remote.git').as_uri(), '{HOOKS}': str(repo.base/'hooks'),
+                         '{FILTER}': shlex.join([sys.executable, str(repo.base/'process-filter.py')])}
+        code, out, err = repo.call(tool, [substitutions.get(arg, arg) for arg in argv], data.encode())
         return code, normalize(out, repo.base), normalize(err, repo.base)
+    if op == 'at':
+        linked = repo.base/args[0]
+        if (linked/'.git').is_file() and not linked.is_symlink():
+            return execute(repo, tool, args[1], linked)
+        return None
+    root = root or repo.root
     # Never follow a generated symlink, including in intermediate components.
-    path = repo.root/args[0]
-    if any(p.is_symlink() for p in path.parents if p != repo.root and repo.root in p.parents):
+    path = root/args[0]
+    if any(p.is_symlink() for p in path.parents if p != root and root in p.parents):
         return None
     try:
         if op == 'put':
@@ -253,8 +323,8 @@ def execute(repo, tool, step):
         elif op == 'remove':
             path.unlink()
         elif op == 'rename':
-            dest = repo.root/args[1]
-            if not any(p.is_symlink() for p in dest.parents if p != repo.root and repo.root in p.parents):
+            dest = root/args[1]
+            if not any(p.is_symlink() for p in dest.parents if p != root and root in p.parents):
                 path.rename(dest)
         elif op == 'chmod' and path.is_file() and not path.is_symlink():
             path.chmod(0o644 if path.stat().st_mode & 0o111 else 0o755)
@@ -293,18 +363,18 @@ def signature(key, detail):
     return re.sub(r'\b[0-9a-f]{7,64}\b', '<oid>', snippet)
 
 
-def trial(oracle, candidate, kind, plan, *, stop=None):
+def trial(oracle, candidate, kind, plan, *, stop=None, wide=False):
     with tempfile.TemporaryDirectory(prefix='compat-seq-') as directory:
         base = Path(directory).resolve()
-        sides = [fixture(base/name, oracle, kind) for name in ('client-a', 'client-b')]
+        sides = [fixture(base/name, oracle, kind, wide) for name in ('client-a', 'client-b')]
         # Detect a bad fixture separately from a client mismatch.
-        before = [snapshot(side) for side in sides]
+        before = [snapshot(side, wide) for side in sides]
         if result := compare(*before, (None, None)):
             raise RuntimeError(f'fixtures differ: {result}')
         seen = []
         for i, step in enumerate(plan):
             outputs = [execute(repo, tool, step) for repo, tool in zip(sides, (oracle, candidate))]
-            after = [snapshot(side) for side in sides]
+            after = [snapshot(side, wide) for side in sides]
             result = compare(*after, outputs)
             if 'refusal' in result and before[1] != after[1]:
                 result['refusal-mutated'] = difference(before[1], after[1], 'candidate')
@@ -352,6 +422,7 @@ def main(argv=None):
     p.add_argument('--fori', default=os.environ.get('FORI', 'fori'))
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--count', type=int, default=1)
+    p.add_argument('--wide', action='store_true', help='also generate filters, linked checkouts, submodules and clones')
     p.add_argument('--kinds', default=','.join(KINDS))
     p.add_argument('--shrink', type=int, help='maximum distinct failures to shrink per backend (default: all)')
     p.add_argument('--exact-attempts', type=int, default=40, help='extra shortest-subsequence probes per shrink')
@@ -367,9 +438,9 @@ def main(argv=None):
         for kind in kinds:
             stats, shrunk = Counter(), set()
             for seed in range(args.seed, args.seed+args.count):
-                plan = generate(seed)
-                issues = trial(oracle, candidate, kind, plan)
-                row = dict(kind=kind, seed=seed, plan=plan, differences=issues)
+                plan = generate(seed, args.wide)
+                issues = trial(oracle, candidate, kind, plan, wide=args.wide)
+                row = dict(kind=kind, seed=seed, wide=args.wide, plan=plan, differences=issues)
                 stats.update(sequences=1, steps=len(plan))
                 if issues:
                     mismatches = True
@@ -383,7 +454,7 @@ def main(argv=None):
                         seen = repr(plan[target]), key, match
                         if seen not in shrunk:
                             reduced, proof = minimize(plan[:target+1],
-                                                      lambda steps: trial(oracle, candidate, kind, steps, stop=(key, match)),
+                                                      lambda steps: trial(oracle, candidate, kind, steps, stop=(key, match), wide=args.wide),
                                                       args.exact_attempts)
                             row.update(shrunk=reduced, shrink_kind=key, shrink_proof=proof)
                             shrunk.add(seen)

@@ -386,7 +386,15 @@ fn checked<H: HashKind>(
         (old, Some(resolved.name))
     } else {
         let hint = if opts.paths.is_empty() { Hint::Committish } else { Hint::Treeish };
-        let rev = revision::resolve_as::<H>(ctx, opts.rev, hint, false)?;
+        let rev = revision::resolve_as::<H>(ctx, opts.rev, hint, false).map_err(|error| {
+            if !opts.paths.is_empty()
+                && matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision")
+            {
+                Error::invalid(format!("Failed to resolve '{}' as a valid tree.", String::from_utf8_lossy(opts.rev)))
+            } else {
+                error
+            }
+        })?;
         (Some(rev.id), rev.name)
     };
     let paths = !opts.paths.is_empty();

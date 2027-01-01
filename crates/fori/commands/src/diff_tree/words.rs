@@ -119,10 +119,30 @@ pub(super) fn attributes(ctx: &Context<'_>) -> Result<Attributes> {
                 attrs.push(b"", &bytes);
             }
             Err(rustix::io::Errno::NOENT) => attrs.push(b"", b""),
+            Err(rustix::io::Errno::LOOP) => {
+                eprintln!("warning: unable to access '.gitattributes': Too many levels of symbolic links");
+                let bytes = match ctx.repo.layout.format {
+                    fori_core::Format::Sha1 => indexed_attributes::<fori_core::Sha1>(ctx)?,
+                    fori_core::Format::Sha256 => indexed_attributes::<fori_core::Sha256>(ctx)?,
+                };
+                attrs.push(b"", &bytes);
+            }
             Err(e) => return Err(Error::io("open", &path, e.into())),
         }
     }
     Ok(attrs)
+}
+
+fn indexed_attributes<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<Vec<u8>> {
+    let base = crate::ls_files::snapshot::<H>(&ctx.repo)?;
+    let mut bytes = Vec::new();
+    if let Some(entry) = base.index.cursor().get(b".gitattributes", 0)? {
+        let store = ctx.objects::<H>()?;
+        if store.read(&entry.id, &mut bytes)? != fori_core::ObjectKind::Blob {
+            bytes.clear();
+        }
+    }
+    Ok(bytes)
 }
 
 pub(super) struct Words {

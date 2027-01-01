@@ -1,0 +1,94 @@
+name: fori write sequences
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fori-ci/sequences**']
+permissions:
+  contents: read
+concurrency:
+  group: fori-sequences-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+  CARGO_BUILD_JOBS: '3'
+  FORI_FUNCTIONAL_ONLY: 'true'
+jobs:
+  clients:
+    runs-on: &runner ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 35
+    outputs:
+      transfer: ${{ steps.package.outputs.transfer }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - id: package
+        shell: bash
+        run: |
+          cp -L crates/fori/target/release/fori "$HOME/fori-work/fori"
+          bash crates/fori/ci/transfer.sh pack clients.tar fori
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: write-sequence-clients
+          path: clients.tar
+          if-no-files-found: error
+  replay:
+    name: ${{ matrix.kind }} write sequences shard ${{ matrix.part }}
+    needs: clients
+    runs-on: *runner
+    timeout-minutes: 105
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        kind: [sha1-files, sha1-reftable, sha256-files, sha256-reftable]
+        part: [0, 1]
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: write-sequence-clients
+      - name: Verify and restore the same-run client archive
+        env:
+          FORI_TRANSFER_SHA256: ${{ needs.clients.outputs.transfer }}
+        run: bash crates/fori/ci/transfer.sh restore-sequence clients.tar
+      - name: Run 150 local-only sequences and reduce distinct failures
+        env:
+          KIND: ${{ matrix.kind }}
+          PART: ${{ matrix.part }}
+        shell: bash
+        run: |
+          ulimit -n 1024
+          seed=$(( GITHUB_RUN_NUMBER * 300 + PART * 150 ))
+          python3 -B crates/fori/tests/compat/sequences.py --writes --wide \
+            --upstream "$HOME/fori-work/upstream-install/bin/git" --fori "$HOME/fori-work/fori" \
+            --kinds "$KIND" --seed "$seed" --count 150 --shrink 4 --exact-attempts 40 \
+            --jsonl sequences.jsonl --fail-on-difference
+      - name: Collect reduced sequences
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          source = Path('sequences.jsonl')
+          with Path('reduced.jsonl').open('w') as out:
+              if source.is_file():
+                  for line in source.open():
+                      try:
+                          row = json.loads(line)
+                      except ValueError:
+                          continue  # A cancelled writer may leave a short last record.
+                      if 'shrunk' in row:
+                          print(json.dumps(row), file=out)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: sequence-${{ matrix.kind }}-${{ matrix.part }}-${{ github.run_attempt }}
+          path: |
+            sequences.jsonl
+            reduced.jsonl
+          retention-days: 7
+          if-no-files-found: error

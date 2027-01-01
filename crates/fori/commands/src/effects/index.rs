@@ -172,7 +172,14 @@ impl<H: HashKind> Updates<H> {
         if pending.is_empty() && self.filter_inputs.is_empty() {
             return Ok(());
         }
-        if !self.filter_ran {
+        // Path checkout already changed the worktree. Check survivors with
+        // the new index fallback, not a rule file the checkout just removed.
+        let removed_rules = filters.is_some()
+            && self.items.iter().any(|(name, action)| {
+                matches!(action, Action::Remove)
+                    && self.names[name.clone()].rsplit(|&b| b == b'/').next() == Some(b".gitattributes")
+            });
+        if !self.filter_ran && !removed_rules {
             // Paths just written no longer match their old entries, and one such
             // file would send all the others through the serial comparison.
             let edited: std::collections::HashSet<_> =
@@ -194,8 +201,11 @@ impl<H: HashKind> Updates<H> {
             }
         }
         let store = ctx.objects::<H>()?;
+        let projected = removed_rules.then(|| self.project(ctx, base)).transpose()?;
         let mut cleaner =
-            fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
+            fori_work::Cleaner::with_blobs(&ctx.repo, projected.as_ref().unwrap_or(&base.index), |id, buf| {
+                store.read(id, buf).map(|_| ())
+            })?;
         let mut written = std::collections::BTreeMap::new();
         if let Some(filters) = filters {
             cleaner.resume_filters(filters);

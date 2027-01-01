@@ -933,7 +933,9 @@ python3 "$d/sequences.py" --writes --upstream .work/upstream-install --fori "$FO
   --seed 0 --count 20 --jsonl "$TMPDIR/write-sequences.jsonl" --fail-on-difference
 ```
 
-This runs 15–40 steps per seed per backend (override with `--kinds`). Each pair has separate worktrees and local bare remotes. The observer compares worktree bytes/modes, logical index entries, refs and ordered reflogs, stopped-operation files, strict fsck, and command output with fixture paths normalized. Re-run the reported seed to reproduce a workload. `--shrink` caps reduction work; `--exact-attempts` caps the exhaustive search after chunk reduction. A witness is marked `shortest` only if shorter subsequences retaining the triggering step were ruled out; otherwise it is `1-minimal`.
+This runs 15–40 steps per seed per backend (override with `--kinds`). Add `--wide` for submodules, alternating linked worktrees, clean/smudge and process filters, CRLF, rerere, hooks, rename/delete conflicts, rebase exec/update-refs, and local shallow and promisor clones. Each pair has separate worktrees and local bare remotes. The observer compares worktree bytes/modes, logical index entries, refs and ordered reflogs, stopped-operation files, strict fsck, and command output with fixture paths normalized. Re-run the reported seed to reproduce a workload. `--shrink` caps reduction work; `--exact-attempts` caps the exhaustive search after chunk reduction. A witness is marked `shortest` only if shorter subsequences retaining the triggering step were ruled out; otherwise it is `1-minimal`.
+
+The proposed `fori-sequences.yml` uses eight shards on the configured ARM runner (or `ubuntu-24.04-arm`). Two disjoint ranges of 150 seeds cover each backend, starting at 300 times the run number. It builds the clients once, verifies the same-run archive on each shard, and retains raw results and reduced cases even when replay reports differences.
 
 ### Replaying a difference
 

@@ -165,7 +165,7 @@ pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template:
 mod apply;
 pub(crate) use apply::Apply;
 mod session;
-pub(crate) use session::{RebaseDir, after_switch, bisect_checked, reset_bisect};
+pub(crate) use session::{RebaseDir, SquashSwitch, after_switch, bisect_checked, reset_bisect};
 mod cleanup;
 pub(super) use cleanup::remove_checked;
 pub(crate) use cleanup::{GraftFile, check_journal, retire_rebase_checked, retire_rebase_with};

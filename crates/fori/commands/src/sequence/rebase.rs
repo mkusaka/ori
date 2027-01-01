@@ -2663,6 +2663,16 @@ impl<H: HashKind> Chain<H> {
                 _ => {}
             }
             let mut pick = picks.next().ok_or_else(|| Error::corrupt("missing rebase pick"))?;
+            if !request.force
+                && !request.apply
+                && machine.opts.signing.is_none()
+                && pick.mode == fold::Mode::Pick
+                && matches!(&pick.commit, Outcome::Commit(id, _) if *id == pick.source)
+            {
+                // A no-op reword can leave the next planned pick identical
+                // to its original commit. Do not publish a synthetic merge.
+                pick.commit = Outcome::FastForward;
+            }
             let mut unsigned = None;
             if machine.opts.signing.is_some()
                 && let Outcome::Commit(id, body) = &mut pick.commit
@@ -2686,6 +2696,7 @@ impl<H: HashKind> Chain<H> {
             let mut planned = None;
             let mut prepared = transaction;
             let mut wrote_draft = false;
+            let mut installed_auto = None;
             if observed {
                 if !matches!(pick.commit, Outcome::FastForward) {
                     pick.plan.install(objects, &self.pending)?;
@@ -2697,8 +2708,9 @@ impl<H: HashKind> Chain<H> {
                     state::state(ctx, "rebase-merge/author-script", &Pause::author(&raw))?;
                 }
                 if pick.plan.merged.plan.clean() && (tree != visible || early) {
-                    let applied = if transaction {
+                    let applied = if transaction && !matches!(pick.commit, Outcome::FastForward) {
                         // Publish AUTO_MERGE while the index lock still protects the old index.
+                        installed_auto = Some(tree);
                         merge::checkout::installed(
                             ctx,
                             objects,
@@ -2755,7 +2767,7 @@ impl<H: HashKind> Chain<H> {
                     }
                     visible = tree;
                 }
-                if transaction {
+                if transaction && !matches!(pick.commit, Outcome::FastForward) {
                     state::state(ctx, "MERGE_MSG", &pick.plan.text)?;
                     state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
                 }
@@ -2773,6 +2785,7 @@ impl<H: HashKind> Chain<H> {
                             start_strategy(ctx)?;
                         }
                         state::auto_merge(ctx, objects, tree, None)?;
+                        installed_auto = Some(tree);
                         state::state(ctx, "MERGE_MSG", &pick.plan.text)?;
                         if matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
                             state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
@@ -3194,6 +3207,10 @@ impl<H: HashKind> Chain<H> {
                 let previous = head;
                 advance_head(ctx, refs, head, id, &log)?;
                 head = id;
+                if let Some(tree) = installed_auto {
+                    // Only delete the merge tree published by this pick.
+                    update(ctx, refs, b"AUTO_MERGE", Expected::Direct(tree), Change::Delete, b"")?;
+                }
                 if request.commit_hook {
                     ctx.hook(Hook::PostCommit)?;
                     let actual = refs
