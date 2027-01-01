@@ -665,14 +665,18 @@ fn unchanged<H: HashKind>(
     {
         return Ok(false);
     }
-    if entry.mode & 0o170000 == 0o100000 && cleaner.would_convert(dest)? {
-        return Err(Error::unsupported("move with destination conversion"));
-    }
     let mut data = Vec::new();
     if entry.mode == 0o120000 {
         cleaner.read(entry.path, &original, &mut data)?;
     } else if !cleaner.read_raw(entry.path, &mut data)? {
         return Err(Error::invalid("move source changed"));
+    } else if cleaner.would_convert(dest)? {
+        // As Git's refresh of the renamed entry: a changed size is already a
+        // change, and only then does the destination's conversion decide.
+        if original.stat.size != entry.stat.size {
+            return Ok(false);
+        }
+        cleaner.convert_input(dest, &mut data)?;
     }
     Ok(fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? == entry.id)
 }

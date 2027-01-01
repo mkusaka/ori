@@ -47,6 +47,13 @@ impl<'a, H: HashKind> Reverse<'a, H> {
                 continue;
             }
             let path = RepoPath::new(path)?;
+            // `git apply -R` leaves a submodule's directory as it is; only its entry goes back.
+            if target.is_some_and(|item| item.mode == 0o160000)
+                && index.is_none_or(|item| item.mode == 0o160000)
+                && work.stat(path)?.is_some_and(|file| file.mode & 0o170000 == 0o040000)
+            {
+                continue;
+            }
             let disk = match (index, work.stat(path)?) {
                 (None, None) => {
                     absent.push(path);

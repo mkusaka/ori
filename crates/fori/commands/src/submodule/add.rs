@@ -415,7 +415,15 @@ impl Add<'_> {
         let mut reconfigure = false;
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
-            if entry.stage != 0 || entry.flags.skip_worktree || entry.flags.intent_to_add || entry.flags.assume_valid {
+            // Git's `add` leaves unrelated conflicts and flagged entries alone.
+            let special = entry.stage != 0 || entry.flags.intent_to_add || entry.flags.assume_valid;
+            if entry.flags.skip_worktree
+                || special
+                    && (entry.path == b".gitmodules"
+                        || entry.path == self.path
+                        || entry.path.strip_prefix(self.path).is_some_and(|s| s.starts_with(b"/"))
+                        || self.path.strip_prefix(entry.path).is_some_and(|s| s.starts_with(b"/")))
+            {
                 return Err(Error::unsupported("submodule add with special index entries"));
             }
             if entry.path == b".gitmodules" {

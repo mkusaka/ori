@@ -339,8 +339,13 @@ impl<H: HashKind> Move<H> {
                 }
                 let image = crate::stage::Snapshot::<H>::read(&child.repo.layout.index_file)?;
                 checkout.inspect_target(&child, &objects, id, &image.index, true, opts)?;
-                switch::check_submodule_update(&child, &objects, before, id, force)?;
+                let clear = switch::probe_submodule_update(&child, &objects, before, id, force)?;
                 child.repo.layout.alternates.pop();
+                // Git reports this checkout and exits 1 after fetching; nothing is published here.
+                if !clear {
+                    super::checkout_failure(id, &display)?;
+                    return Ok(Move { repo: child.repo, dir, head, checkout, target: Prepared::Blocked, display });
+                }
             } else if !switch::probe_submodule_update(&child, &objects, before, id, force)? {
                 super::checkout_failure(id, &display)?;
                 target = Prepared::Blocked;

@@ -314,6 +314,10 @@ impl State {
             && !self.dirty_index()?
             && load(self.journal.path(), "abort-safety")? == tip(id).as_bytes())
     }
+    /// `--skip` rewinds to whatever HEAD is now, as Git's does.
+    pub(super) fn skippable(&self) -> Result<bool> {
+        Ok(!self.empty_dirty && !self.dirty_index()?)
+    }
     pub(super) fn unborn(&self) -> bool {
         load(self.journal.path(), "fori-unborn").is_ok_and(|marker| marker == b"t\n")
     }

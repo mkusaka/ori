@@ -27,6 +27,8 @@ struct Options<'a> {
     stage: u8,
     overlay: bool,
     reverse_stash: bool,
+    /// Stash cleans up with `apply`, which runs no checkout hook.
+    unhooked: bool,
     count: bool,
     merge: bool,
     ignore_unmerged: bool,
@@ -199,10 +201,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(super) fn reverse_stash(ctx: &Context<'_>, paths: Vec<OsString>) -> Result<ExitStatus> {
-    dispatch(
-        ctx,
-        Options { source: Some(b"HEAD"), staged: true, work: true, reverse_stash: true, paths, ..Options::default() },
-    )
+    let opts = Options { reverse_stash: true, ..stashed(paths) };
+    dispatch(ctx, opts)
+}
+
+/// Put the paths a stash has saved back to HEAD.
+pub(super) fn clear_stashed(ctx: &Context<'_>, paths: &[OsString]) -> Result<ExitStatus> {
+    let opts = Options { source_kind: Source::Checkout, ..stashed(paths.to_vec()) };
+    dispatch(ctx, opts)
+}
+
+fn stashed(paths: Vec<OsString>) -> Options<'static> {
+    Options { source: Some(b"HEAD"), staged: true, work: true, unhooked: true, paths, ..Options::default() }
 }
 
 pub(super) fn checkout_paths(ctx: &Context<'_>, before: &[OsString], paths: &[OsString]) -> Result<ExitStatus> {
@@ -1398,6 +1408,10 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     }
     // A failed index publication can roll back every output.
     report(updated)?;
-    let hook = crate::switch::post_checkout(ctx, head, head.unwrap_or_else(Id::null), false)?;
+    let hook = if opts.unhooked {
+        ExitStatus::Success
+    } else {
+        crate::switch::post_checkout(ctx, head, head.unwrap_or_else(Id::null), false)?
+    };
     Ok(if status == ExitStatus::Success { hook } else { status })
 }

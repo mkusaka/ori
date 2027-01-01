@@ -709,11 +709,6 @@ fn create_inner<H: HashKind>(
         }
     }
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
-    if !paths.is_empty()
-        && (hooks.find("post-checkout").is_some() || hooks.configured("post-checkout")?.next().is_some())
-    {
-        return Err(Error::unsupported("stash path checkout hook"));
-    }
     if hooks.find("post-index-change").is_some() || hooks.configured("post-index-change")?.next().is_some() {
         return Err(Error::unsupported("stash temporary-index hooks"));
     }
@@ -865,13 +860,16 @@ fn create_inner<H: HashKind>(
         }
     }
     if sparse && push && !exact {
-        // The reverse plan operates on the entire staged delta. Do not
-        // remove unrelated edits or expand a hidden path after publication.
-        if !staged || !scoped || spec.literal_prefixes().is_none() {
+        // The --staged reverse plan operates on the entire staged delta: do not
+        // remove unrelated edits. No form may expand a hidden path after publication.
+        if staged && (!scoped || spec.literal_prefixes().is_none()) {
             return Err(Error::unsupported("sparse stash with staged changes"));
         }
         fori_diff::staged(&trees, Some(base.tree), index, fori_diff::Intent::Show, |change| {
-            if !spec.matches(change.path, None)? || !snapshot.materialized(change.path)? || change.before.is_none() {
+            if !spec.matches(change.path, None)?
+                || !snapshot.materialized(change.path)?
+                || staged && change.before.is_none()
+            {
                 return Err(Error::unsupported("unselected or structural sparse staged change"));
             }
             Ok(())
@@ -897,10 +895,9 @@ fn create_inner<H: HashKind>(
     })?;
     for (slot, actual) in index.slots().zip(scan.tracked.iter().copied()) {
         let e = index.entry(slot)?;
-        // Non-recursive stash records the indexed gitlink, not the child HEAD or dirty files.
-        if (capture.is_some() || !scoped && !staged && !keep && include.is_none())
-            && e.mode == 0o160000
-            && exact
+        // Non-recursive stash records the indexed gitlink, not the child HEAD or
+        // dirty files: Git's diff drops directories before update-index sees them.
+        if e.mode == 0o160000
             && e.flags == Default::default()
             && actual.map_or(capture.is_some(), |file| file.mode & 0o170000 == 0o040000)
         {
@@ -1121,27 +1118,15 @@ fn create_inner<H: HashKind>(
         });
     }
     transaction.commit()?;
-    let tree_store = Store(&objects);
-    // Explicit create, staged --keep-index and a failed update-index leave
-    // the saved index in place. Retain TREE from the same traversal.
-    let (index_tree, saved_cache) = if (!push || staged && keep || blocked.is_some()) && capture.is_none() && !exact {
-        let (tree, payload) = crate::stage::build_trees(&objects, &index.splice(&[], &Default::default())?)?;
-        (tree, Some(payload))
-    } else {
-        (crate::stage::index_tree(&objects, index)?, None)
-    };
-    let staged_match = if paths.is_empty() {
-        index_tree != base.tree
-    } else {
-        let mut changed = false;
-        for path in fori_diff::merge::staged_paths(&trees, base.tree, index)? {
-            if spec.matches(&path, None)? {
-                changed = true;
-                break;
-            }
+    // Git's test for local changes passes over submodules, staged or not.
+    let mut staged_match = false;
+    fori_diff::staged(&trees, Some(base.tree), index, fori_diff::Intent::Show, |change| {
+        let link = |side: Option<fori_diff::Item<H>>| side.is_none_or(|item| item.mode == 0o160000);
+        if !(link(change.before) && link(change.after)) && (paths.is_empty() || spec.matches(change.path, None)?) {
+            staged_match = true;
         }
-        changed
-    };
+        Ok(())
+    })?;
     if edits.is_empty() && !unstaged_match && !staged_match && extras.is_empty() {
         // Git refreshes the entire index before checking for changes, even
         // for a path-limited stash. Reuse the verified reads above.
@@ -1154,6 +1139,15 @@ fn create_inner<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
+    let tree_store = Store(&objects);
+    // Explicit create, staged --keep-index and a failed update-index leave
+    // the saved index in place. Retain TREE from the same traversal.
+    let (index_tree, saved_cache) = if (!push || staged && keep || blocked.is_some()) && capture.is_none() && !exact {
+        let (tree, payload) = crate::stage::build_trees(&objects, &index.splice(&[], &Default::default())?)?;
+        (tree, Some(payload))
+    } else {
+        (crate::stage::index_tree(&objects, index)?, None)
+    };
     let index_commit = save_index(index_tree)?;
     if staged && index_tree == base.tree {
         if !quiet {
@@ -1327,14 +1321,16 @@ fn create_inner<H: HashKind>(
     let status = if paths.is_empty() {
         reset::after_stash::<H>(ctx, None, &|ctx| verify_saved(ctx, stash))?
     } else {
-        crate::restore::checkout_paths(ctx, &["--no-overlay".into(), "HEAD".into()], &paths)?
+        crate::restore::clear_stashed(ctx, &paths)?
     };
     if keep && !index.is_empty() && status == ExitStatus::Success {
         let before = ["--no-overlay".into(), index_tree.hex().as_str().into()];
         if paths.is_empty() {
             paths.push(":/".into());
         }
-        return crate::restore::checkout_paths(ctx, &before, &paths);
+        // Git's stash dies when this checkout, its hook included, fails.
+        let status = crate::restore::checkout_paths(ctx, &before, &paths)?;
+        return Ok(if status == ExitStatus::Success { status } else { ExitStatus::Fatal });
     }
     Ok(status)
 }

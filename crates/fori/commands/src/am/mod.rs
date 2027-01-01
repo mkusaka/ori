@@ -461,7 +461,7 @@ fn execute<'a, H: HashKind>(
         if !matches!(opts.action, Action::Start | Action::Show(_)) {
             state.bind()?;
         }
-        if matches!(opts.action, Action::Abort | Action::Skip) && state.safe(head)? {
+        if opts.action == Action::Skip && state.skippable()? || opts.action == Action::Abort && state.safe(head)? {
             check_rewind_locks(ctx)?;
         }
         if state.interrupted() {
@@ -539,7 +539,7 @@ fn execute<'a, H: HashKind>(
             }
             Action::Continue | Action::AllowEmpty | Action::Skip | Action::Retry => config(ctx)?,
         }
-        if !state.safe(head)? {
+        if !state.safe(head)? && !(opts.action == Action::Skip && state.skippable()?) {
             return Err(Error::unsupported("am after moving HEAD"));
         }
         let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
