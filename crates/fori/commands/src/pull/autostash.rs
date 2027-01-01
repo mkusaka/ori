@@ -75,7 +75,7 @@ impl<H: HashKind> Saved<H> {
             .inspect_err(|_| stash::Recovery::published(&*store, name, id, "MERGE_AUTOSTASH"))?;
         saved.recovery = Some(stash::Recovery::new("MERGE_AUTOSTASH", id));
         ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
-        if !captured.discard(ctx, objects, base)? {
+        if !captured.discard(ctx, objects, base, &|ctx| stash::check_marker(ctx, name, id))? {
             return Err(Error::invalid("could not reset worktree; changes saved in MERGE_AUTOSTASH"));
         }
         Ok(Some(saved))

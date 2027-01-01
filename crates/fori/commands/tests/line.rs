@@ -54,6 +54,7 @@ fn main() -> Test {
         Fixture::new(hash)?.partial_commit(true)?;
         Fixture::new(hash)?.worktree_edits()?;
         Fixture::new(hash)?.nested_clean()?;
+        Fixture::new(hash)?.prune_rechecks_late_candidate_changes()?;
         Fixture::new(hash)?.prune_blob_mode_tree()?;
         Fixture::new(hash)?.prune_validates_links_but_not_reachable_blob_bodies()?;
         Fixture::new(hash)?.bitmap_bundle()?;
@@ -65,6 +66,13 @@ fn main() -> Test {
         Fixture::new(hash)?.commit_noncharacters()?;
         Fixture::new(hash)?.refusal_diagnostics()?;
         Fixture::new(hash)?.select_patch()?;
+        let refs = if hash == "sha1" { "files" } else { "reftable" };
+        Fixture::new_format(hash, refs)?.reset_does_not_store_displaced_bytes()?;
+        for autostash in [false, true] {
+            for missing in [false, true] {
+                Fixture::new_format(hash, refs)?.stash_cleanup_gate(autostash, missing)?;
+            }
+        }
         Fixture::new(hash)?.menu()?;
         Fixture::new(hash)?.racy_cache_tree()?;
         Fixture::new(hash)?.sparse_overlay()?;
@@ -103,6 +111,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new(hash: &str) -> Test<Self> {
+        Self::new_format(hash, "files")
+    }
+
+    fn new_format(hash: &str, refs: &str) -> Test<Self> {
         let git = env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
         });
@@ -110,7 +122,7 @@ impl Fixture {
         let dir = env::temp_dir().join(format!("fori-line-{hash}-{}", std::process::id()));
         fs::create_dir(&dir)?;
         let repo = Self { dir, git };
-        repo.setup(&["init", "-q", "-b", "main", &format!("--object-format={hash}"), "--ref-format=files"])?;
+        repo.setup(&["init", "-q", "-b", "main", &format!("--object-format={hash}"), &format!("--ref-format={refs}")])?;
         repo.setup(&["config", "maintenance.auto", "false"])?;
         repo.write("a", b"one\n")?;
         repo.setup(&["add", "a"])?;
@@ -166,6 +178,58 @@ impl Fixture {
         let out = self.command(true)?.args(args).output()?;
         assert!(out.status.success(), "{args:?}: {out:?}");
         Ok(out)
+    }
+
+    fn reset_does_not_store_displaced_bytes(&self) -> Test {
+        let original = b"not in the index or the object store yet\n";
+        self.write("a", original)?;
+        let id = self.setup(&["hash-object", "a"])?;
+        let id = std::str::from_utf8(&id.stdout)?.trim();
+        assert!(!self.command(false)?.args(["cat-file", "-e", id]).output()?.status.success());
+        self.driver(&["reset", "--hard"])?;
+        assert_eq!(fs::read(self.dir.join("a"))?, b"one\n");
+        assert!(!self.command(false)?.args(["cat-file", "-e", id]).output()?.status.success());
+        Ok(())
+    }
+
+    fn stash_cleanup_gate(&self, autostash: bool, missing: bool) -> Test {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = if autostash {
+            self.setup(&["checkout", "-qb", "target"])?;
+            self.write("a", b"from target\n")?;
+            self.setup(&["commit", "-qam", "target"])?;
+            self.setup(&["checkout", "-q", "main"])?;
+            "MERGE_AUTOSTASH"
+        } else {
+            "refs/stash"
+        };
+        self.write("a", b"to save\n")?;
+        let body = if missing {
+            "prefix=$(printf '%s' \"$new\" | cut -c1-2); rm -- \".git/objects/$prefix/${new#??}\""
+        } else {
+            "printf 'peer edit\\n' > a"
+        };
+        let hook = format!(
+            "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nwhile read -r old new ref; do\n  [ \"$ref\" = {marker} ] || continue\n  {body}\ndone\n"
+        );
+        let name = ".git/hooks/reference-transaction";
+        self.write(name, hook.as_bytes())?;
+        fs::set_permissions(self.dir.join(name), fs::Permissions::from_mode(0o755))?;
+        let mut command = self.command(true)?;
+        if autostash {
+            command.args(["merge", "--autostash", "target"]);
+        } else {
+            command.args(["stash", "push"]);
+        }
+        let result = command.output()?;
+        assert!(!result.status.success(), "{result:?}");
+        let expected = if missing { b"to save\n".as_slice() } else { b"peer edit\n".as_slice() };
+        assert_eq!(fs::read(self.dir.join("a"))?, expected);
+        let saved = self.setup(&["rev-parse", marker])?;
+        let id = std::str::from_utf8(&saved.stdout)?.trim();
+        let stored = self.command(false)?.args(["cat-file", "-e", id]).output()?;
+        assert_eq!(stored.status.success(), !missing, "{stored:?}");
+        Ok(())
     }
 
     /// A bundle whose objects partly come from a reachability bitmap states

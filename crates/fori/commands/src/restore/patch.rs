@@ -78,6 +78,7 @@ fn install<H: HashKind>(
     choices: Vec<Replacement<H>>,
     mut work: Option<Worktree>,
     destination: Destination,
+    verify_stash: Option<crate::stash::VerifyCleanup<'_>>,
 ) -> Result<()> {
     if choices.is_empty() {
         return Ok(());
@@ -311,6 +312,9 @@ fn install<H: HashKind>(
                 return Err(Error::invalid("patch removal order changed"));
             }
             super::save_inputs(ctx, work, &plan)?;
+        }
+        if let Some(verify) = verify_stash {
+            verify(ctx)?;
         }
         let stats = checkout_index::write_bodies(work, &plan, &bodies).inspect_err(|_| work.restore_unopened())?;
         let stats = written.insert(stats);
@@ -790,7 +794,7 @@ fn select<H: HashKind>(
         trees.publish(ctx, snapshot, updates, rules, || Ok(Vec::new())).map_err(after_input)?;
         return Ok(ExitStatus::Success);
     }
-    install(ctx, &objects, snapshot, choices, work, destination).map_err(after_input)?;
+    install(ctx, &objects, snapshot, choices, work, destination, None).map_err(after_input)?;
     Ok(ExitStatus::Success)
 }
 
@@ -798,20 +802,23 @@ fn after_input(err: Error) -> Error {
     if matches!(err.reason(), fori_core::Reason::Unsupported(_)) { Error::invalid(err.to_string()) } else { err }
 }
 
-pub(crate) struct StashOptions<'a> {
+pub(crate) struct StashOptions<'a, H: HashKind> {
     pub unified: Unified<'a>,
     pub manual: bool,
     pub quiet: bool,
+    pub verify: &'a dyn Fn(&Context<'_>, Id<H>) -> Result<()>,
 }
+
+type SavedPatch<H> = Option<(Id<H>, Option<Vec<OsString>>)>;
 
 pub(crate) fn stash<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
     snapshot: Snapshot<H>,
     spec: Pathspec,
-    StashOptions { unified, manual, quiet }: StashOptions<'_>,
+    StashOptions { unified, manual, quiet, verify }: StashOptions<'_, H>,
     base: Id<H>,
-    publish: impl FnOnce(&mut Context<'_>, Option<Id<H>>, Id<H>) -> Result<Option<Vec<OsString>>>,
+    publish: impl FnOnce(&mut Context<'_>, Option<Id<H>>, Id<H>) -> Result<SavedPatch<H>>,
 ) -> Result<ExitStatus> {
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     // The selectable patch is HEAD -> disk, not index -> disk. Build the
@@ -896,14 +903,16 @@ pub(crate) fn stash<H: HashKind>(
         }
         updated
     };
-    let reset = publish(ctx, (!choices.is_empty()).then_some(tree), index_tree).map_err(after_input)?;
+    let saved = publish(ctx, (!choices.is_empty()).then_some(tree), index_tree).map_err(after_input)?;
     if choices.is_empty() {
         if !quiet {
             eprintln!("No changes selected");
         }
         return Ok(ExitStatus::Failure);
     }
-    install(ctx, objects, snapshot, choices, Some(work), Destination::Stash).map_err(after_input)?;
+    let (id, reset) = saved.ok_or_else(|| Error::invalid("missing interactive stash receipt"))?;
+    install(ctx, objects, snapshot, choices, Some(work), Destination::Stash, Some(&|ctx| verify(ctx, id)))
+        .map_err(after_input)?;
     if let Some(args) = reset {
         return crate::reset::run(ctx, &args).map_err(after_input);
     }

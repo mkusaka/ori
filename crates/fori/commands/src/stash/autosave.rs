@@ -63,7 +63,7 @@ pub(crate) fn switch_with_local<H: HashKind>(
         crate::switch::refresh_refused(ctx, objects, snapshot, Operation::DiscardTracked)?;
         return Err(Error::invalid("could not reset --hard"));
     };
-    if !captured.discard(ctx, objects, old)? {
+    if !captured.discard(ctx, objects, old, &|ctx| super::check_marker(ctx, name, id))? {
         return Err(Error::invalid("checkout failed; changes saved in CHECKOUT_AUTOSTASH_HEAD"));
     }
     let switched = transition(ctx, objects, Some(old), target, (Operation::Switch, ignored), true)?;

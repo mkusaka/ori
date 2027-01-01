@@ -1,3 +1,4 @@
+pub(crate) mod order;
 mod publication;
 mod split;
 use crate::{
@@ -924,8 +925,8 @@ impl Private {
 pub(crate) struct Held(fori_core::ClosedLock, Option<split::Retired>, IndexBase);
 
 fn install(ctx: &Context<'_>, held: fori_core::ClosedLock, original: &IndexBase) -> Result<()> {
-    original.check(held.index_target(&ctx.repo.layout.index_file)?)?;
-    if original.absent() { held.commit_new() } else { held.commit() }
+    let checked = held.index_target(&ctx.repo.layout.index_file).and_then(|target| original.check(target));
+    order::install(checked, original.absent(), |absent| if absent { held.commit_new() } else { held.commit() })
 }
 
 impl Held {

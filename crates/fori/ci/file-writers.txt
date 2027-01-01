@@ -119,7 +119,7 @@ odb/src/receive/thin.rs .write_all_at*3
 odb/src/table/tests.rs TempFile::new*9 fs::rename*2 fs::write*16
 odb/src/write.rs .set_modified .set_permissions DirBuilder::new TempFile::new*3 fs::create_dir fs::remove_dir import:utimensat linkat utimensat
 odb/src/write/private.rs import:unlinkat unlinkat
-odb/src/write/tests.rs .set_modified*2 TempFile::new*6 fs::create_dir*8 fs::remove_dir*12 fs::remove_dir_all*5 fs::remove_file*9 fs::rename*3 fs::set_permissions fs::symlink fs::write*4
+odb/src/write/tests.rs .set_modified*2 TempFile::new*7 fs::create_dir*9 fs::remove_dir*12 fs::remove_dir_all*6 fs::remove_file*10 fs::rename*3 fs::set_permissions fs::symlink fs::write*4
 refs/src/files/batch.rs fs::create_dir fs::create_dir_all fs::remove_dir_all fs::remove_file fs::write*2
 refs/src/log.rs .commit_or_rollback Lock::take*3 fs::remove_file
 refs/src/pack.rs .persist TempFile::create fs::remove_file tmp.write_all*5
@@ -135,6 +135,6 @@ watch/src/roots.rs OFlags::CREATE OFlags::WRONLY fs::unlinkat
 watch/src/tests.rs fs::create_dir*2 fs::create_dir_all*4 fs::hard_link fs::remove_dir_all fs::rename fs::write*6
 work/src/checkout/execute.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::create_dir_all fs::mkdirat*2 fs::remove_dir_all fs::symlinkat fs::unlinkat*4 fs::write*3
 work/src/checkout/preimages.rs fs::linkat fs::mkdirat fs::renameat_with*3 fs::unlinkat*3
-work/src/checkout/tests.rs fs::create_dir*3 fs::create_dir_all fs::remove_dir fs::remove_dir_all fs::remove_file*3 fs::write*6 import:symlink symlink*2
+work/src/checkout/tests.rs fs::create_dir*3 fs::create_dir_all*2 fs::remove_dir fs::remove_dir_all fs::remove_file*3 fs::write*9 import:symlink symlink*2
 work/src/clean.rs .set_len TempFile::new temp.write_all
 work/src/tracked/tests.rs fs::create_dir_all*2 fs::remove_dir_all fs::rename fs::symlink fs::write*2 symlink*3

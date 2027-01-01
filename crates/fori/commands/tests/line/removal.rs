@@ -2,6 +2,32 @@ use super::{Fixture, Test, fs};
 use std::os::unix::fs::symlink;
 
 impl Fixture {
+    pub(super) fn prune_rechecks_late_candidate_changes(&self) -> Test {
+        self.write("unreachable", b"kept after candidate inventory\n")?;
+        let id = String::from_utf8(self.setup(&["hash-object", "-w", "unreachable"])?.stdout)?;
+        let id = id.trim();
+        let object = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+        let marker = format!("{object}.keep");
+        self.setup(&["config", "gc.recentObjectsHook", &format!(": > {marker}")])?;
+        self.driver(&["prune", "--expire=now"])?;
+        assert!(self.dir.join(&object).is_file());
+        fs::remove_file(self.dir.join(marker))?;
+        self.setup(&["update-index", "--add", "--cacheinfo", &format!("100644,{id},orphan")])?;
+        let tree = String::from_utf8(self.setup(&["write-tree"])?.stdout)?;
+        let tree = tree.trim();
+        self.setup(&["update-index", "--force-remove", "orphan"])?;
+        let parent = format!(".git/objects/{}/{}", &tree[..2], &tree[2..]);
+        self.setup(&["config", "gc.recentObjectsHook", &format!("touch -t 200001020000 {parent}")])?;
+        self.driver(&["prune", "--expire=now"])?;
+        assert!(self.dir.join(&parent).is_file());
+        assert!(self.dir.join(&object).is_file());
+        self.setup(&["config", "--unset", "gc.recentObjectsHook"])?;
+        self.driver(&["prune", "--expire=now"])?;
+        assert!(!self.dir.join(object).exists());
+        assert!(!self.dir.join(parent).exists());
+        Ok(())
+    }
+
     /// A tree with conflicting edge types must not authorize deletion.
     pub(super) fn prune_blob_mode_tree(&self) -> Test {
         let id = |args: &[&str]| -> Test<String> { Ok(String::from_utf8(self.setup(args)?.stdout)?.trim().into()) };

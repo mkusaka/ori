@@ -149,7 +149,7 @@ fn read_open_index(path: &Path, mut file: File, before: &Metadata) -> Result<Opt
     // Unlinking the old index can change ctime without changing its bytes.
     // Only readers accept the detached image; IndexBase still checks ctime and the name.
     let detached = before.nlink() != 0 && after.nlink() == 0 && same_bytes(before, &after);
-    Ok((bytes.len() == len && (detached || same(before, &after))).then_some(bytes))
+    Ok(crate::effects::index::order::readable(bytes.len() == len, same(before, &after), detached).then_some(bytes))
 }
 
 impl<H: HashKind> Snapshot<H> {
@@ -290,8 +290,13 @@ fn opened_index_survives_atomic_replacement() -> std::result::Result<(), Box<dyn
     fs::write(&peer, b"replacement")?;
     let open = open_index(&index)?;
     let before = open.metadata()?;
+    let writer = IndexBase::verify(&index, &before, b"old")?;
     fs::rename(&peer, &index)?;
     assert_eq!(read_open_index(&index, open, &before)?.as_deref(), Some(b"old".as_slice()));
+    let current = open_index(&index)?;
+    let stat = current.metadata()?;
+    assert_eq!(read_open_index(&index, current, &stat)?.as_deref(), Some(b"replacement".as_slice()));
+    assert!(writer.check(&index).is_err());
     assert!(IndexBase::verify(&index, &before, b"old").is_err());
     fs::remove_dir_all(dir)?;
     Ok(())

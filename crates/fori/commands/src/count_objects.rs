@@ -182,6 +182,14 @@ pub(super) fn loose_files<H: HashKind>(
     root: &Path,
     mut visit: impl FnMut(&Path, Option<Id<H>>) -> Result<()>,
 ) -> Result<()> {
+    loose_entries::<H>(root, |path, id, _| visit(path, id))
+}
+
+pub(super) fn loose_entries<H: HashKind>(
+    root: &Path,
+    mut visit: impl FnMut(&Path, Option<Id<H>>, u64) -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::DirEntryExt;
     let mut path = PathBuf::from(root);
     let mut hex = Vec::with_capacity(H::LEN * 2);
     for byte in 0u8..=255 {
@@ -201,7 +209,7 @@ pub(super) fn loose_files<H: HashKind>(
                     None
                 };
                 path.push(name);
-                visit(&path, id)?;
+                visit(&path, id, entry.ino())?;
                 path.pop();
             }
         }

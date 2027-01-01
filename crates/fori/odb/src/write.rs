@@ -1,3 +1,4 @@
+mod freshen;
 mod private;
 #[cfg(test)]
 mod tests;
@@ -81,7 +82,17 @@ fn loose_file(parent: &fs::File, leaf: &std::ffi::OsStr) -> io::Result<fs::File>
 fn touch_loose(path: &Path) -> bool {
     let (Some(dir), Some(leaf)) = (path.parent(), path.file_name()) else { return false };
     let Ok(file) = fanout_dir(dir).and_then(|parent| loose_file(&parent, leaf)) else { return false };
-    file.metadata().is_ok_and(|m| m.is_file() && m.len() != 0) && renew(&file).is_ok()
+    touch_open_loose(path, &file)
+}
+
+fn touch_open_loose(path: &Path, file: &fs::File) -> bool {
+    let Ok(before) = file.metadata() else { return false };
+    if !before.is_file() || before.len() == 0 {
+        return false;
+    }
+    freshen::reused(renew(file).is_ok(), || {
+        path.symlink_metadata().is_ok_and(|named| named.dev() == before.dev() && named.ino() == before.ino())
+    })
 }
 
 fn renew(file: &fs::File) -> io::Result<()> {

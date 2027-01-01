@@ -993,7 +993,7 @@ fn clean_saved<H: HashKind>(
     if !image.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("repository changed while stashing"));
     }
-    if !captured.discard(ctx, machine.objects, checkout.tree)? {
+    if !captured.discard(ctx, machine.objects, checkout.tree, &|ctx| check_saved(ctx, apply, Some(saved)))? {
         return Err(Error::invalid("could not reset --hard"));
     }
     check_saved(ctx, apply, Some(saved))?;

@@ -129,6 +129,53 @@ fn checkout_rechecks_planned_removals_before_deleting_any() -> TestResult {
 }
 
 #[test]
+fn checkout_discards_only_the_observed_preimage() -> TestResult {
+    let scratch = Scratch::new("discard-preimage")?;
+    let path = RepoPath::new(b"file")?;
+    for (case, blocked, edit) in [("discard", false, false), ("blocked", true, false), ("peer", false, true)] {
+        let root = scratch.0.join(case);
+        let dir = root.join("kept");
+        fs::create_dir_all(&dir)?;
+        let mut tree = Worktree::open(&root, &Config::default())?;
+        let leaf = root.join("file");
+        fs::write(&leaf, b"original")?;
+        let item = Item { mode: 0o100644, id: Id::<Sha256>::null() };
+        let plan = Plan {
+            removals: vec![path],
+            expected: vec![tree.stat(path)?],
+            prune_only: Vec::new(),
+            directories: Vec::new(),
+            files: vec![(path, item)],
+            edits: vec![(path, super::Change::Replace(Some(item)))],
+        };
+        let kept = dir.join("0");
+        tree.save_local_inputs(fs::File::open(&dir)?, &dir, &plan, &[true]);
+        let result = tree.execute(&plan, |_| {
+            if blocked {
+                fs::write(&leaf, b"peer replacement")
+                    .map_err(|e| fori_core::Error::io("test replacement", &leaf, e))?;
+            }
+            Ok(vec![b"new".to_vec()])
+        });
+        assert_eq!(result.is_err(), blocked);
+        if edit {
+            fs::write(&kept, b"peer bytes")?;
+        }
+        assert_eq!(tree.release_inputs(result.is_ok()).is_err(), blocked || edit);
+        let expected = if blocked { b"peer replacement".as_slice() } else { b"new".as_slice() };
+        assert_eq!(fs::read(leaf)?, expected);
+        if blocked {
+            assert_eq!(fs::read(kept)?, b"original");
+        } else if edit {
+            assert_eq!(fs::read(kept)?, b"peer bytes");
+        } else {
+            assert!(!dir.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn modes_and_stats_follow_the_written_file() -> TestResult {
     let scratch = Scratch::new("stats")?;
     let tree = Worktree::open(&scratch.0, &Config::default())?;

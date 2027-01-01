@@ -4406,8 +4406,13 @@ Object reads that differ from Git's normal reachability walk:
   retained pack so a loose dependency of a packed object cannot be lost.
   It also verifies loose candidates, reads their links for deletion order,
   and rereads roots and generations before unlink. The ordered header scan
-  reads through nearby compressed bytes to avoid per-entry I/O; it does
-  not inflate blob payloads or delta prefixes.
+  reads through nearby compressed bytes to avoid per-entry I/O; a packed
+  blob already classified by this scan needs no second lookup. Loose
+  inventory shares a preliminary fanout lookup between siblings. A second
+  enumeration uses a matching directory-entry inode only to defer the full
+  file stamp to candidate verification, not to authorize removal. That
+  pass marks changed files and walks their dependencies before building the
+  unlink order. The final name, keep marker and generation checks remain.
 * Repack checks source digests and CRCs and verifies replacement bytes and
   index rows before retiring a pack. An already checked identical inode
   does not need a second digest. Where an omitted member needs a loose
@@ -4456,6 +4461,103 @@ in-flight deletion can become visible before the command returns, and a
 reader of loose and packed refs across separate reads has no global
 snapshot guarantee. Raw I/O, lock recovery, paired stacks, and full
 refinement of the production backends are not proved.
+
+### F229 — worktree file replacement with a peer
+
+Status: `partial` (V). `fori_worktree_replacement.rs` models one regular file,
+its private saved name, one peer and a process stop at any step. It tracks
+one original and one peer payload. Moving the file transfers custody; an
+exclusive create or restore cannot replace a peer at the destination.
+Rollback removes only a verified checkout output. Release is authorized
+only for the original generation the user asked to discard or a clean
+input whose raw bytes match what the index names. A peer generation is
+never authorized. The invariant holds at every step, including a stop
+with only the kept name. A detected conflict is reported on return; a
+killed process need not report. The model cannot undo deletions or
+overwrites done by the peer itself.
+
+Production `checkout/preimages.rs` compares the moved input to the
+observed identity, size and times (accounting for rename-induced ctime).
+It uses `order::release` for eligibility and `order::after` for the final
+check before release or restore. `checkout/execute.rs` uses the same
+check barrier for rollback and exclusive create for installation.
+`checkout_index::merge_preimages` hashes the file against its index ID;
+it does not read the corresponding blob to authorize release. Checkout
+neither archives nor rereads a local discarded file as a Git object.
+Controls bypass the barriers, generation or publication checks, exclusive
+installation/restoration, or output identity.
+
+The model covers the retained-input path, not every checkout mode,
+hard-link group, alias or directory move. It assumes no peer substitution
+or edit in the last-check-to-unlink window, and no peer write into our
+new inode while our own writes could overwrite it. It assumes the
+existing timestamp representation and filesystem observations distinguish
+the changes in question, and trusts atomic no-replace operations. This is process-stop recovery, not
+power-loss durability or an atomic multi-path rollback.
+
+### F230 — stash and autostash cleanup admission
+
+Status: `partial` (V). `fori_stash_cleanup.rs` proves the production
+`stash::cleanup::ready` decision: it admits cleanup only if the saved commit
+is readable, the matching receipt is present, and the live path still
+matches the captured path. Dropping any one of those inputs fails a
+control. Push rechecks `refs/stash` and its reflog; checkout and pull
+recheck their direct marker; rebase checks its journal receipt. The
+capture verifier runs under the index reservation before worktree writes.
+Normal, staged, and interactive cleanup use original path observations
+and the checkout executor rechecks removals; untracked cleanup rechecks
+its selected paths. Stash and merge-autostash tests remove the saved commit
+or edit a path in the committed hook. Object readers, reference/journal publication and file
+identity observations are trusted; an outside mutation after the final
+check is not excluded by the proof. It does not prove stash application
+or the completeness of a captured tree.
+
+### F231 — one index generation per reader
+
+Status: `partial` (V). `fori_index_publication.rs` models one reader pinned
+to a descriptor, one planned writer and a peer publication. Draft bytes
+never enter the live name before seal and atomic installation. A reader's
+head and tail are from the same old or new image; a writer cannot publish
+against a different base generation. Production `stage::read_open_index`
+uses `order::readable` to reject short or changed reads and accepts a
+detached, otherwise unchanged descriptor. `effects/index::install` uses
+`order::install` to require the final base check before rename (exclusive
+for an absent base). Controls open the tail at the live name, admit an
+unsealed image, or bypass base, read-length or absent-target checks.
+The proof assumes a sealed draft, immutable published file generations,
+a correct generation comparison and atomic rename under cooperative lock
+ownership. It does not cover an uncooperative in-place write or rename
+between comparison and publication, split-base reclamation, or disk loss.
+
+### F232 — concurrent loose-object reuse and prune
+
+Status: `partial` (V). `fori_prune_freshen.rs` allows arbitrary interleavings
+of one loose-object writer and one sweep with a fixed cutoff. If the sweep
+sees the published reference in its root scan, it marks the object. If the
+writer refreshes the named object to a time strictly beyond the cutoff,
+the sweep cannot plan it at that later time, nor can an earlier old plan
+pass the final stamp check. A successful freshen on a detached descriptor
+is not evidence for reuse. With grace, reuse is safe in the model unless
+freshening falls between the last successful comparison and unlink.
+
+Production `write::touch_open_loose` checks that the name still identifies
+the inode after `futimens`, via `freshen::reused`. A successful loose hit
+returns through `ObjectStore::freshen` before a caller such as stash
+publishes its reference. `Stamp::older_than_or_equal` uses `decision::old`
+for planning; `prune::execute` passes its final exact stamp comparison to
+`race::after_stamp` immediately before unlink. Controls remove freshening,
+the named-inode check, age, root marking, or the last comparison barrier.
+
+The cutoff is fixed for the sweep, the clock is nondecreasing, and ordinary
+loose objects are immutable except for their stamps. Grace helps only when
+the renewed timestamp is strictly above the cutoff, not when a writer has
+waited past the grace period. The model exhibits a late freshen/reference
+followed by unlink in the last-check window; Git has that same separation
+between `lstat` and `unlink_or_warn` in `prune_object`. It also exhibits a
+same-second immediate expiry even without a late stamp change. Immediate
+expiry and stopped-operation roots are unchanged. Pack retirement,
+multiple objects, filesystem refinement and durable reference publication
+are outside this model.
 
 ## Properties
 
@@ -4678,6 +4780,8 @@ Until then these are covered by what phase 1 has: the comparison with upstream, 
   worktree registration eligibility and one-file replacement with two writers.
 * F225–F228: added root admission, object-read acceptance, files publication
   ordering and reftable compaction preservation.
+* F229–F232: added retained worktree preimages, stash cleanup admission,
+  single-generation index publication, and concurrent loose-object pruning.
 
 * E05, E06: the offset was encoded and decoded within larger functions, and decoded
   in four places. The arithmetic is now in `encode_ofs_delta` and

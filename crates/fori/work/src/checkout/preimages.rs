@@ -1,5 +1,5 @@
 //! Retain clean merge inputs and local edits during path checkout.
-use super::{Change, Plan};
+use super::{Change, Plan, order};
 use crate::FileStat;
 use crate::scan::flags;
 use fori_core::{Error, HashKind, Result};
@@ -376,10 +376,8 @@ impl Preimages {
         change: impl FnOnce(Input) -> rustix::io::Result<()>,
     ) -> rustix::io::Result<()> {
         if held.metadata.nlink == 1 {
-            if self.stat(slot)? != held {
-                return Err(Errno::AGAIN);
-            }
-            return change(held);
+            let checked = if self.stat(slot)? == held { Ok(()) } else { Err(Errno::AGAIN) };
+            return order::after(checked, || change(held));
         }
         let mut links = self.links.lock().map_err(|_| Errno::AGAIN)?;
         let prior = links.get_mut(&held.identity).ok_or(Errno::AGAIN)?;
@@ -444,8 +442,7 @@ impl Preimages {
                 (Some(Err(e)), _) => Err(*e),
                 (_, Err(Errno::NOENT)) => continue,
                 (None, Ok(_))
-                    if (!self.local || published)
-                        && (slot.opened.get().is_some() || (published && slot.deletion))
+                    if order::release(self.local, published, slot.opened.get().is_some(), slot.deletion)
                         && let Some(&held) = slot.moved.get() =>
                 {
                     self.change_link(slot, held, true, |_| {

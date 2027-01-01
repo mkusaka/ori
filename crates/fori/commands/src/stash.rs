@@ -15,6 +15,7 @@ use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 pub(crate) mod apply;
 mod autosave;
+pub(super) mod cleanup;
 pub(super) use autosave::switch_with_local;
 
 pub(crate) fn autostash_conflict() {
@@ -455,6 +456,14 @@ fn unexpected(word: &[u8]) -> Error {
 
 pub(super) type VerifyCleanup<'a> = &'a dyn Fn(&Context<'_>) -> Result<()>;
 
+pub(super) fn check_marker<H: HashKind>(ctx: &Context<'_>, name: RefName<'_>, id: Id<H>) -> Result<()> {
+    let live = revision::refs::<H>(&ctx.repo.layout)?;
+    if store::direct(&*live, name)? != Some(id) {
+        return Err(Error::invalid(format!("{} changed after saving", String::from_utf8_lossy(name.as_bytes()))));
+    }
+    Ok(())
+}
+
 pub(crate) struct Capture<H: HashKind> {
     pub id: Id<H>,
     snapshot: Snapshot<H>,
@@ -463,32 +472,44 @@ pub(crate) struct Capture<H: HashKind> {
 }
 
 impl<H: HashKind> Capture<H> {
-    pub(crate) fn discard(&self, ctx: &Context<'_>, objects: &ObjectStore<H>, tree: Id<H>) -> Result<bool> {
+    pub(crate) fn discard(
+        &self,
+        ctx: &Context<'_>,
+        objects: &ObjectStore<H>,
+        tree: Id<H>,
+        rooted: VerifyCleanup<'_>,
+    ) -> Result<bool> {
         crate::switch::discard_captured(ctx, objects, tree, &|| {
-            if !self.snapshot.unchanged(&ctx.repo.layout.index_file) {
-                return Err(Error::invalid("index changed after saving autostash"));
-            }
-            let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
-            let check = |name: &[u8], expected| {
-                let path = fori_core::RepoPath::new(name)?;
-                if work.blocker(path)?.is_some() || work.stat(path)? != expected {
-                    return Err(Error::invalid(format!(
-                        "path '{}' changed after saving autostash",
-                        String::from_utf8_lossy(name)
-                    )));
-                }
-                Ok(())
-            };
-            for (slot, &observed) in self.snapshot.index.slots().zip(&self.tracked) {
-                let entry = self.snapshot.index.entry(slot)?;
-                if entry.mode != 0o160000 && !entry.flags.skip_worktree {
-                    check(entry.path, observed)?;
-                }
-            }
-            for (name, observed) in &self.outside {
-                check(name, *observed)?;
-            }
-            Ok(())
+            cleanup::ready(
+                exchange::read(objects, self.id, &mut Vec::new()).map(|_| ()),
+                rooted(ctx),
+                (|| {
+                    if !self.snapshot.unchanged(&ctx.repo.layout.index_file) {
+                        return Err(Error::invalid("index changed after saving autostash"));
+                    }
+                    let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+                    let check = |name: &[u8], expected| {
+                        let path = fori_core::RepoPath::new(name)?;
+                        if work.blocker(path)?.is_some() || work.stat(path)? != expected {
+                            return Err(Error::invalid(format!(
+                                "path '{}' changed after saving autostash",
+                                String::from_utf8_lossy(name)
+                            )));
+                        }
+                        Ok(())
+                    };
+                    for (slot, &observed) in self.snapshot.index.slots().zip(&self.tracked) {
+                        let entry = self.snapshot.index.entry(slot)?;
+                        if entry.mode != 0o160000 && !entry.flags.skip_worktree {
+                            check(entry.path, observed)?;
+                        }
+                    }
+                    for (name, observed) in &self.outside {
+                        check(name, *observed)?;
+                    }
+                    Ok(())
+                })(),
+            )
         })
     }
 }
@@ -819,11 +840,17 @@ fn create_inner<H: HashKind>(
     }
     // A committed hook can redirect the slot to a branch with the same ID.
     let verify_saved = |ctx: &Context<'_>, stash| {
-        let live = revision::refs::<H>(&ctx.repo.layout)?;
-        if live.resolve(RefName::new(b"HEAD")?)? != head {
-            return Err(Error::invalid("reference changed after saving stash"));
-        }
-        store::verify(&*live, stash, &[stash])
+        cleanup::ready(
+            exchange::read(&objects, stash, &mut Vec::new()).map(|_| ()),
+            (|| {
+                let live = revision::refs::<H>(&ctx.repo.layout)?;
+                if live.resolve(RefName::new(b"HEAD")?)? != head {
+                    return Err(Error::invalid("reference changed after saving stash"));
+                }
+                store::verify(&*live, stash, &[stash])
+            })(),
+            Ok(()),
+        )
     };
     let save_index = |tree| commit(&objects, tree, &[id], &ident, &[b"index on ".as_slice(), &label, b"\n"].concat());
     if patch {
@@ -839,7 +866,7 @@ fn create_inner<H: HashKind>(
             &objects,
             snapshot,
             spec,
-            crate::restore::patch::StashOptions { unified, manual, quiet },
+            crate::restore::patch::StashOptions { unified, manual, quiet, verify: &verify_saved },
             base.tree,
             |ctx, work_tree, index_tree| {
                 let saved = save_index(index_tree)?;
@@ -851,11 +878,14 @@ fn create_inner<H: HashKind>(
                 if !quiet {
                     ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
                 }
-                Ok(unstage.then(|| {
-                    let mut args = vec!["-q".into(), "--refresh".into(), "--".into()];
-                    args.extend(paths);
-                    args
-                }))
+                Ok(Some((
+                    stash,
+                    unstage.then(|| {
+                        let mut args = vec!["-q".into(), "--refresh".into(), "--".into()];
+                        args.extend(paths);
+                        args
+                    }),
+                )))
             },
         )
         .map(|status| match status {
@@ -1349,6 +1379,7 @@ fn create_inner<H: HashKind>(
         updates.force_write = true;
         let lock = index::LockedIndex::after_preflight(ctx, snapshot)?;
         let checked = lock.check(ctx, updates)?;
+        verify_saved(ctx, stash)?;
         extras.remove::<H>(ctx)?;
         checked.publish(ctx)?;
         return Ok(ExitStatus::Success);
@@ -1400,6 +1431,7 @@ fn create_inner<H: HashKind>(
     if include.is_some() {
         // An untracked input can become tracked while refs/stash is saved.
         let guard = index::LockedIndex::reserve(ctx, &snapshot)?;
+        verify_saved(ctx, stash)?;
         extras.remove::<H>(ctx)?;
         guard.release_submodule()?;
     }
@@ -1445,10 +1477,7 @@ fn create_inner<H: HashKind>(
         Ok(())
     };
     paths = selected;
-    let verify = |ctx: &Context<'_>| {
-        verify_saved(ctx, stash)?;
-        verify_inputs(ctx)
-    };
+    let verify = |ctx: &Context<'_>| cleanup::ready(verify_saved(ctx, stash), Ok(()), verify_inputs(ctx));
     if sparse && !paths.is_empty() {
         return crate::restore::reverse_stash(ctx, paths, &verify);
     }
@@ -1462,6 +1491,7 @@ fn create_inner<H: HashKind>(
             paths.push(":/".into());
         }
         // Git's stash dies when this checkout, its hook included, fails.
+        verify_saved(ctx, stash)?;
         let status = crate::restore::keep_index(ctx, index_tree.hex().as_str().as_bytes(), paths)?;
         return Ok(if status == ExitStatus::Success { status } else { ExitStatus::Fatal });
     }

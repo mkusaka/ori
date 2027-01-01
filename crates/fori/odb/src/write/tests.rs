@@ -46,6 +46,26 @@ fn blob_pages_keep_order_and_publish_only_on_commit() -> std::result::Result<(),
 }
 
 #[test]
+fn freshening_a_detached_loose_inode_does_not_authorize_reuse() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    fs::create_dir(&root)?;
+    let store = ObjectStore::<Sha256>::open(&root, &Default::default())?;
+    let id = store.write(ObjectKind::Blob, b"existing loose bytes")?;
+    let path = loose_path(&root, &id);
+    let held = fs::File::open(&path)?;
+    assert!(touch_open_loose(&path, &held));
+    fs::remove_file(&path)?;
+    assert!(renew(&held).is_ok());
+    assert!(!touch_open_loose(&path, &held));
+    assert_eq!(store.write(ObjectKind::Blob, b"existing loose bytes")?, id);
+    assert!(!touch_open_loose(&path, &held));
+    assert!(path.is_file());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn private_directory_cleanup_warns_only_for_a_leftover() -> Result<()> {
     let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
     let path = file.path().to_owned();

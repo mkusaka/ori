@@ -1,4 +1,4 @@
-use super::Plan;
+use super::{Plan, order};
 use crate::scan::{flags, path};
 use fori_core::{Error, HashKind, RepoPath, Result};
 use fori_diff::Item;
@@ -757,19 +757,19 @@ impl Worktree {
                 0o120000 if fs::readlinkat(dir, leaf, Vec::new())?.as_bytes() == data => (),
                 _ => return Ok(false),
             }
-            if let Some(saved) = &self.preimages {
-                saved.check(name.as_bytes())?;
-            }
-            #[cfg(test)]
-            pause();
-            if current()? != before {
-                return Ok(false);
-            }
-            fs::unlinkat(dir, leaf, AtFlags::empty())?;
-            if let Some(saved) = &self.preimages {
-                saved.restore(name.as_bytes(), dir, leaf);
-            }
-            Ok(true)
+            let saved = self.preimages.as_ref();
+            order::after(saved.map_or(Ok(()), |s| s.check(name.as_bytes())), || {
+                #[cfg(test)]
+                pause();
+                if current()? != before {
+                    return Ok(false);
+                }
+                fs::unlinkat(dir, leaf, AtFlags::empty())?;
+                if let Some(saved) = saved {
+                    saved.restore(name.as_bytes(), dir, leaf);
+                }
+                Ok(true)
+            })
         })
         .unwrap_or(false)
     }

@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod race;
 pub(super) mod root_set;
 mod walk;
 use root_set::{Roots, Source};
@@ -355,12 +356,18 @@ fn expand_with_receipt<H: HashKind>(
     }
     let mut bytes = Vec::new();
     let strict = !matches!(bodies, Bodies::Headers);
+    let track_reads = receipt.is_some();
     // Before a visit this is a claim; after a visit it is the checked stored kind.
     let mut kinds = HashMap::new();
     let mismatch = || Error::corrupt("object type disagrees with traversal input");
     let links = |id, visited: &HashSet<Id<H>>, queued: &mut Option<HashSet<Id<H>>>, pending: &mut Vec<Id<H>>| {
         let kind = if strict {
             let packed = reader.packed_link_kind(&id);
+            // The checked header scan already classified this leaf. A GC
+            // receipt still counts each completed read explicitly.
+            if !track_reads && packed.is_some_and(|kind| !walk::has_links(kind == ObjectKind::Blob)) {
+                return Ok(());
+            }
             let kind = reader.read_links(&id, &mut bytes)?;
             if let Some(expected) = packed.or_else(|| kinds.insert(id, kind)) {
                 walk::checked_kind(expected as u8, Ok(kind as u8), mismatch)?;
@@ -1233,11 +1240,12 @@ impl<H: HashKind> Horizon<H> {
         let mut result = Self { archive, ..Self::empty() };
         if expiry != 0 {
             index_generations(ctx)?;
+            let mut available = Availability::default();
             count_objects::loose_files::<H>(&ctx.repo.layout.objects_dir, |path, id| {
                 if let Some(id) = id
                     && let Some(stamp) = Stamp::get(path)?
                     && stamp.older_than_or_equal(expiry)
-                    && available(path)
+                    && available.inventory(path)
                 {
                     result.files.insert(id, stamp);
                 }
@@ -1265,13 +1273,37 @@ impl<H: HashKind> Horizon<H> {
     }
 }
 
-fn available_dir(path: &Path) -> Option<fs::Metadata> {
-    let dir = path.parent()?.symlink_metadata().ok()?;
-    (dir.is_dir() && Stamp::get(&path.with_extension("keep")).is_ok_and(|stamp| stamp.is_none())).then_some(dir)
+#[derive(Default)]
+struct Availability {
+    parent: PathBuf,
+    real_dir: bool,
+    marker: PathBuf,
 }
 
-fn available(path: &Path) -> bool {
-    available_dir(path).is_some()
+impl Availability {
+    fn unkept(&mut self, path: &Path) -> bool {
+        self.marker.clear();
+        self.marker.push(path);
+        self.marker.set_extension("keep");
+        Stamp::get(&self.marker).is_ok_and(|stamp| stamp.is_none())
+    }
+
+    fn inventory(&mut self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else { return false };
+        // Siblings share this planning observation, not permission to delete.
+        // Candidate verification and the final unlink still check each name.
+        if self.parent != parent {
+            self.parent.clear();
+            self.parent.push(parent);
+            self.real_dir = parent.symlink_metadata().is_ok_and(|m| m.is_dir());
+        }
+        self.real_dir && self.unkept(path)
+    }
+
+    fn current(&mut self, path: &Path) -> Option<fs::Metadata> {
+        let dir = path.parent()?.symlink_metadata().ok()?;
+        (dir.is_dir() && self.unkept(path)).then_some(dir)
+    }
 }
 
 // A pack is not retired by prune, so a loose dependency must survive too.
@@ -1280,6 +1312,7 @@ fn storage_roots<H: HashKind>(
     store: &ObjectStore<H>,
     possible: &HashMap<Id<H>, Stamp>,
     partial: bool,
+    defer_stamp: bool,
     boundaries: &mut Boundaries<H>,
     pending: &mut Roots<Id<H>>,
 ) -> Result<bool> {
@@ -1321,9 +1354,14 @@ fn storage_roots<H: HashKind>(
                 }
             }
         }
-        count_objects::loose_files::<H>(dir, |path, id| {
+        count_objects::loose_entries::<H>(dir, |path, id, inode| {
             if let Some(id) = id
-                && (dir != root || !possible.get(&id).is_some_and(|stamp| stamp.matches(path)))
+                && (dir != root
+                    || !possible.get(&id).is_some_and(|stamp| {
+                        // The candidate pass checks the full stamp, marking an
+                        // in-place change before it can reach the removal plan.
+                        if defer_stamp && inode != 0 { inode == stamp.inode } else { stamp.matches(path) }
+                    }))
             {
                 pending.record(Source::Kept, id);
             }
@@ -1434,13 +1472,14 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     let mut loose = 0;
     let mut possible = HashMap::new();
     let mut ordered = Vec::new();
+    let mut available = Availability::default();
     count_objects::loose_files::<H>(root, |path, id| {
         let Some(id) = id else { return Ok(()) };
         let Some(stamp) = Stamp::get(path)? else { return Ok(()) };
         loose += 1;
         if stamp.older_than_or_equal(opts.expiry)
             && horizon.as_ref().is_none_or(|h| h.files.get(&id) == Some(&stamp))
-            && available(path)
+            && available.inventory(path)
             && path.file_name().is_some_and(|n| !n.as_bytes().iter().any(u8::is_ascii_uppercase))
         {
             if possible.insert(id, stamp).is_none() {
@@ -1480,7 +1519,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
-    if !storage_roots(&store, &possible, partial, &mut boundaries, &mut pending)? {
+    if !storage_roots(&store, &possible, partial, !opts.dry, &mut boundaries, &mut pending)? {
         // Repack already published replacements and pruned verified duplicates.
         // Keep every loose copy if an unindexed pack could depend on it.
         if horizon.is_some() {
@@ -1518,7 +1557,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         }
         let Some(&stamp) = possible.get(&id) else { continue };
         loose_path(root, id, &mut path)?;
-        if !stamp.matches(&path) || !available(&path) {
+        if !stamp.matches(&path) || available.current(&path).is_none() {
             live.mark(&store, vec![id], &boundaries)?;
             continue;
         }
@@ -1566,7 +1605,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     // Keep Git's enumeration order for reporting, independent of unlink order.
     for &(id, stamp, kind) in &victims {
         loose_path(root, id, &mut path)?;
-        if !available(&path) || !stamp.matches(&path) {
+        if available.current(&path).is_none() || !stamp.matches(&path) {
             return Err(Error::invalid("prune candidate changed"));
         }
         if opts.verbose || opts.dry {
@@ -1584,7 +1623,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         standalone_layout(ctx).map_err(|_| changed())?;
         let fresh = ctx.objects::<H>()?;
         let mut pending = Roots::empty();
-        if !fresh.dirs().eq(store.dirs()) || !storage_roots(&fresh, &possible, partial, &mut boundaries, &mut pending)?
+        if !fresh.dirs().eq(store.dirs())
+            || !storage_roots(&fresh, &possible, partial, false, &mut boundaries, &mut pending)?
         {
             return Err(changed());
         }
@@ -1595,7 +1635,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         }
         for &(id, stamp, _) in &victims {
             loose_path(root, id, &mut path)?;
-            if live.contains(&id) || !available(&path) || !stamp.matches(&path) {
+            if live.contains(&id) || available.current(&path).is_none() || !stamp.matches(&path) {
                 return Err(changed());
             }
         }
@@ -1627,9 +1667,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     for slot in order {
         let &(id, stamp, _) = victims.get(slot).ok_or_else(bad_plan)?;
         loose_path(root, id, &mut path)?;
-        if !stamp.matches(&path) {
-            return Err(Error::invalid("prune candidate changed"));
-        }
         if let Some((_, pack, ages)) = &archive
             && (!pack.verified_unchanged() || !ages.matches(&pack.path.with_extension("mtimes")))
         {
@@ -1641,8 +1678,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         if reused.is_some_and(|pack| !pack.current()) {
             return Err(Error::invalid("verified pack changed during expiration"));
         }
-        let dir = available_dir(&path).ok_or_else(|| Error::invalid("prune candidate changed"))?;
-        touched.unlink(&path, Some(&dir)).map_err(|e| Error::io("prune loose object", &path, e))?;
+        let changed = || Error::invalid("prune candidate changed");
+        let dir = available.current(&path).ok_or_else(changed)?;
+        let checked = if stamp.matches(&path) { Ok(()) } else { Err(changed()) };
+        race::after_stamp(checked, || {
+            touched.unlink(&path, Some(&dir)).map_err(|e| Error::io("prune loose object", &path, e))
+        })?;
     }
     touched.finish();
     // Only retire boundaries actually unlinked here and still absent under lock.
@@ -1680,6 +1721,9 @@ fn removal_order<H: HashKind>(
     victims: &[(Id<H>, Stamp, ObjectKind)],
     links: &HashMap<Id<H>, Vec<Id<H>>>,
 ) -> Result<Vec<usize>> {
+    if links.is_empty() {
+        return Ok((0..victims.len()).collect());
+    }
     let slots: HashMap<_, _> = victims.iter().enumerate().map(|(i, v)| (v.0, i)).collect();
     let mut users = vec![0usize; victims.len()];
     let mut edges = Vec::new();

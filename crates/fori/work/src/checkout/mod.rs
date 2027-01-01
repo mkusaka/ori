@@ -1,6 +1,7 @@
 //! Checkout decisions consume facts gathered by the driver under the index lock.
 mod delay;
 mod execute;
+mod order;
 mod plan;
 mod preimages;
 mod smudge;

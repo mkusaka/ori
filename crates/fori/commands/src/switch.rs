@@ -2958,12 +2958,11 @@ fn install_checked<H: HashKind>(
         if let Some(verify) = verify {
             verify()?;
         }
-        if let Some(check) = stash_check {
-            check(ctx)?;
-        }
-        if let Some(check) = stash_inputs {
-            check(ctx)?;
-        }
+        crate::stash::cleanup::ready(
+            stash_check.map_or(Ok(()), |check| check(ctx)),
+            Ok(()),
+            stash_inputs.map_or(Ok(()), |check| check(ctx)),
+        )?;
         // A clean filter or peer may have withdrawn permission to overwrite an ignored path.
         if !exclusions.is_empty() {
             let fresh = crate::sparse_checkout::current_repo(ctx)?;
