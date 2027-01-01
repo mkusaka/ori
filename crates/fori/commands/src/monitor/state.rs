@@ -10,7 +10,10 @@ use fori_work::Scan;
 use std::{
     fs::File,
     io::{Read, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt},
+    },
     path::PathBuf,
 };
 
@@ -18,6 +21,12 @@ type Digest = <Sha256 as HashKind>::File;
 fn field(d: &mut Digest, bytes: &[u8]) {
     d.update(&(bytes.len() as u64).to_be_bytes());
     d.update(bytes);
+}
+
+pub(super) struct Witness {
+    pub(super) cursor: Cursor,
+    pub(super) dirty: Vec<Vec<u8>>,
+    pub(super) previous: Option<Vec<u8>>,
 }
 
 pub(super) struct State {
@@ -33,9 +42,10 @@ impl State {
         let meta = base.metadata.as_ref()?;
         // The witness binds one physical index, not a shared base and delta.
         if base.index.shared_base().is_some()
-            || !base.index.racy().is_empty()
+            || git && !base.index.racy().is_empty()
             || base.index.conflicts().len() != 0
             || base.index.extension(b"sdir").is_some()
+            || !git && repo.config.boolean("core.sparsecheckout", false).ok()?
         {
             return None;
         }
@@ -67,10 +77,12 @@ impl State {
             d.update(&m.dev().to_be_bytes());
             d.update(&m.ino().to_be_bytes());
         }
-        d.update(&meta.dev().to_be_bytes());
-        d.update(&meta.ino().to_be_bytes());
-        for t in [meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()] {
-            d.update(&t.to_be_bytes());
+        if git {
+            d.update(&meta.dev().to_be_bytes());
+            d.update(&meta.ino().to_be_bytes());
+            for t in [meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()] {
+                d.update(&t.to_be_bytes());
+            }
         }
         for (_, key, value) in repo.config.entries() {
             if key.starts_with(b"filter.") {
@@ -92,17 +104,19 @@ impl State {
         })
         .ok()?;
         d.update(&[0]);
-        field(&mut d, base.index.as_bytes());
+        if git {
+            field(&mut d, base.index.as_bytes());
+        }
         Some(Self { file, key: d.finish(), rules: Some(rules) })
     }
 
-    fn check(&self, cursor: Cursor) -> Option<Id<Sha256>> {
-        let mut buf = Vec::with_capacity(24);
-        cursor.write(&mut buf).ok()?;
+    fn check(&self, parts: &[&[u8]]) -> Id<Sha256> {
         let mut d = Digest::default();
         d.update(self.key.as_bytes());
-        d.update(&buf);
-        Some(d.finish())
+        for bytes in parts {
+            d.update(bytes);
+        }
+        d.finish()
     }
 
     pub(super) fn read(&self) -> Option<Cursor> {
@@ -112,24 +126,75 @@ impl State {
         }
         let mut buf = [0; 56];
         file.read_exact(&mut buf).ok()?;
-        let mut input = buf.as_slice();
-        let cursor = Cursor::read(&mut input).ok()?;
-        (self.check(cursor)?.as_bytes() == input).then_some(cursor)
+        (self.check(&[&buf[..24]]).as_bytes() == &buf[24..]).then_some(())?;
+        Cursor::read(&mut &buf[..24]).ok()
     }
 
-    // A partial or dirty scan cannot renew this witness. Removing another
-    // reader's newer witness in a race merely costs one more full scan.
+    // Removing another reader's newer witness in a race only costs a scan.
     pub(super) fn retire(&self) {
         let _ = std::fs::remove_file(&self.file);
     }
 
     pub(super) fn save(&self, cursor: Cursor) -> Option<()> {
+        self.publish(cursor, &[], &[])
+    }
+
+    pub(super) fn read_private(&self, image: &[u8]) -> Option<Witness> {
+        let mut file = File::open(&self.file).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len > MAX_WITNESS {
+            return None;
+        }
+        let mut header = [0; 28];
+        file.read_exact(&mut header).ok()?;
+        let cursor = Cursor::read(&mut &header[..24]).ok()?;
+        let n = u32::from_be_bytes(header[24..].try_into().ok()?) as usize;
+        let start = header.len() as u64 + n as u64;
+        let bytes = len.checked_sub(start + 32)?;
+        let mut roots = vec![0; n];
+        file.read_exact(&mut roots).ok()?;
+        let dirty = roots.split(|&b| b == 0).filter(|r| !r.is_empty()).map(<[u8]>::to_vec).collect();
+        // Match the current image to the old seal before reading the archive.
+        if bytes == image.len() as u64 {
+            let mut seal = [0; 32];
+            file.read_exact_at(&mut seal, len - 32).ok()?;
+            if self.check(&[&header, &roots, image]).as_bytes() == seal {
+                return Some(Witness { cursor, dirty, previous: None });
+            }
+        }
+        let mut old = Vec::with_capacity(bytes as usize + 32);
+        file.take(bytes + 33).read_to_end(&mut old).ok()?;
+        let (index, seal) = old.split_at_checked(bytes as usize)?;
+        if self.check(&[&header, &roots, index]).as_bytes() != seal {
+            return None;
+        }
+        old.truncate(bytes as usize);
+        Some(Witness { cursor, dirty, previous: Some(old) })
+    }
+
+    pub(super) fn save_private(&self, cursor: Cursor, dirty: &[u8], index: &[u8]) -> Option<()> {
+        if (dirty.len() + index.len()) as u64 > MAX_WITNESS - 60 {
+            return None;
+        }
+        let mut header = Vec::with_capacity(4 + dirty.len());
+        header.extend_from_slice(&(dirty.len() as u32).to_be_bytes());
+        header.extend_from_slice(dirty);
+        self.publish(cursor, &header, index)
+    }
+
+    fn publish(&self, cursor: Cursor, header: &[u8], index: &[u8]) -> Option<()> {
         let mut tmp = TempFile::new(self.file.parent()?, FileMode::Private).ok()?;
-        cursor.write(&mut tmp).ok()?;
-        tmp.write_all(self.check(cursor)?.as_bytes()).ok()?;
+        let mut token = Vec::with_capacity(24);
+        cursor.write(&mut token).ok()?;
+        let payload = [&token[..], header, index];
+        for bytes in payload.into_iter().chain([self.check(&payload).as_bytes()]) {
+            tmp.write_all(bytes).ok()?;
+        }
         tmp.persist(&self.file).ok()
     }
 }
+
+const MAX_WITNESS: u64 = 64 * 1024 * 1024;
 
 /// Only a whole, ordinary clean scan can seed reuse. In particular neither
 /// an assumed-clean flag nor a content conversion is evidence for a slot.

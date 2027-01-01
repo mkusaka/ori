@@ -125,6 +125,8 @@ BITMAP_SLOT = "crates/fori/index/src/bitmap/slot.rs"
 BITMAP_DIRTY = "crates/fori/index/src/bitmap/dirty.rs"
 BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
+WATCH_SCOPE = "crates/fori/work/src/watch_scope.rs"
+WATCH_SUFFIX = "crates/fori/watch/src/suffix.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
 INDEX_LOOKUP = "crates/fori/index/src/layout/lookup.rs"
@@ -766,6 +768,9 @@ PROOFS = [
         ("update", BITMAP_EVIDENCE, "Some(())\n}", "None\n}", "postcondition not satisfied"),
     ]),
     ("F23", "verus", "compat/verify/fori_event.rs", set(), [
+        ("watch_reports", WATCH_SCOPE, "if contains(", "if !contains(", "assertion failed"),
+        ("suffix", WATCH_SUFFIX, "before[before.len() - 1] != 0", "before[before.len() - 1] == 0",
+         "postcondition not satisfied"),
         ("charge", MONITOR_EVENT, "if exact <= *remaining", "if exact < *remaining", "postcondition not satisfied"),
         ("charge", MONITOR_EVENT, "below <= *remaining - exact", "below < *remaining - exact", "postcondition not satisfied"),
         ("charge", MONITOR_EVENT, "below <= *remaining - exact", "below <= *remaining", "possible arithmetic underflow/overflow"),

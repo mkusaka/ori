@@ -7,9 +7,34 @@ mod marker;
 mod event;
 #[path = "../../crates/fori/index/src/bitmap/slot.rs"]
 mod slot;
+#[path = "../../crates/fori/work/src/watch_scope.rs"]
+mod watch_scope;
+#[path = "../../crates/fori/watch/src/suffix.rs"]
+mod suffix;
 use vstd::prelude::*;
 
 verus! {
+// Bridge the journal's delivered suffix to the client. The caller must
+// include the root of every event, prior exception, and index difference.
+fn watch_skip(plan: &[Vec<u8>], root: &[u8],
+    covered: bool, journal_changed: bool, prior_dirty: bool, changed_entry: bool) -> (ret: bool)
+    requires
+        covered && (journal_changed || prior_dirty || changed_entry)
+            ==> watch_scope::reports(plan@, root@),
+    ensures
+        !covered || journal_changed || prior_dirty || changed_entry ==> ret,
+{
+    !covered || watch_scope::watch_reports(plan, root)
+}
+
+fn add_candidate(plan: &mut Vec<Vec<u8>>, candidate: &[u8], path: &[u8]) -> (scan: bool)
+    requires candidate@ == path@,
+    ensures scan,
+{
+    // Capacity exhaustion discards the plan; it cannot omit just one path.
+    !watch_scope::watch_include(plan, candidate, 64) || watch_scope::watch_reports(plan.as_slice(), path)
+}
+
 fn fallback(words: &[u64], count: usize, pos: usize)
     requires event::all_dirty(words@, count),
 {

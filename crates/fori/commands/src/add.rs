@@ -879,7 +879,7 @@ fn plan<H: HashKind>(
     opts: &Options<'_>,
     specs: &[Vec<u8>],
     preview: Option<fori_work::Scan>,
-    watch: crate::monitor::Observation,
+    mut watch: crate::monitor::Observation,
     mut blobs: Option<&mut crate::commit::summary::Blobs<H>>,
     held: Option<working::Reservation>,
 ) -> Result<(working::Reservation, Updates<H>, ExitStatus)> {
@@ -926,6 +926,20 @@ fn plan<H: HashKind>(
         .then(|| directories::Directories::new(&base.index));
     use fori_work::{Literal, Scan};
     let listing = opts.listing();
+    let incremental = watch.scope().active()
+        && specs.is_empty()
+        && preview.is_none()
+        && (opts.all || opts.update)
+        && opts.patterns.is_none()
+        && !opts.update_index
+        && !opts.picked
+        && !opts.resolved
+        && !opts.refresh
+        && !opts.renormalize
+        && !opts.intent
+        && !opts.force
+        && opts.chmod.is_none()
+        && opts.removed.is_empty();
     let observation = match specs {
         [name] if preview.is_none() && !name.ends_with(b"/") => {
             fori_work::literal(&ctx.repo, &base.index, name, listing)?
@@ -936,6 +950,7 @@ fn plan<H: HashKind>(
         Literal::Walk => (
             match preview {
                 Some(scan) => scan,
+                None if incremental => watch.scan_incremental(&ctx.repo, base, listing, true)?,
                 None => {
                     let scope = fori_work::ScanScope::new(&ctx.repo, &base.index, specs)?;
                     let scope = if opts.update_index {
@@ -1103,8 +1118,12 @@ fn plan<H: HashKind>(
     let mut unresolved = String::new();
     let mut proofs = Vec::new();
     let mut data = Vec::new();
+    let scope = if incremental { watch.scope() } else { Default::default() };
     for (offset, file) in scan.tracked.iter().enumerate() {
         let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
+        if !scope.tracked(entry.path) {
+            continue;
+        }
         if opts.resolved && (entry.stage == 0 || previous == entry.path) {
             continue;
         }

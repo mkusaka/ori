@@ -78,9 +78,7 @@ impl Journal {
             if c.epoch != floor.epoch {
                 return None;
             }
-            let offset = usize::try_from(c.position.checked_sub(floor.position)?).ok()?;
-            let (prefix, suffix) = self.events.split_at_checked(offset)?;
-            (prefix.is_empty() || prefix.ends_with(&[0])).then_some(suffix)
+            crate::suffix::suffix(&self.events, floor.position, c.position)
         });
         Some(Answer { through, suffix })
     }

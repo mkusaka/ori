@@ -486,6 +486,11 @@ fn collect<H: HashKind>(
     let had_monitor = base.index.monitor().is_some();
     let mut temporary = false;
     watch.reuse &= opts.ignored.is_none() && opts.paths.is_none();
+    let partial_watch = !opts.preview
+        && !opts.stash_refresh
+        && !opts.removing_worktree
+        && opts.ignored.is_none()
+        && opts.paths.is_none();
     let requested =
         if opts.paths.is_some() && opts.untracked == Untracked::Normal { Untracked::All } else { opts.untracked };
     let timed = opts.long && opts.untracked != Untracked::No && advice(&ctx.repo.config, "advice.statusuoption")?;
@@ -519,7 +524,9 @@ fn collect<H: HashKind>(
             None
         } else {
             let scan = if watch.active {
-                watch.scan(&ctx.repo, &base, requested).map(|s| (s, fori_work::CacheUpdate::Keep))
+                watch
+                    .scan_incremental(&ctx.repo, &base, requested, partial_watch)
+                    .map(|s| (s, fori_work::CacheUpdate::Keep))
             } else {
                 status_scan(&base)
             };
@@ -569,13 +576,19 @@ fn collect<H: HashKind>(
                 ignore: opts.ignore,
                 paths: if opts.preview { None } else { opts.paths.as_ref() },
                 observing: !opts.removing_worktree,
+                scope: watch.scope(),
             }),
             |slot, y, disk, sub| dirty.push((slot, y, disk, sub)),
             || Ok(()),
         )?;
         updates.cache = cache;
-        if dirty.is_empty() && !updates.filter_ran && opts.paths.is_none() {
-            watch.remember(&base, &observed, opts.untracked);
+        if !updates.filter_ran
+            && opts.paths.is_none()
+            && !opts.preview
+            && !opts.stash_refresh
+            && !opts.removing_worktree
+        {
+            watch.remember(&ctx.repo, &base, &observed, opts.untracked, dirty.is_empty())?;
         }
         watch.apply(&ctx.repo, &base, &observed, crate::monitor::Pass::Refresh, &mut updates)?;
         (observed, updates)
@@ -914,17 +927,26 @@ pub(super) fn refresh<H: HashKind>(
     observing: bool,
     changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
 ) -> Result<Updates<H>> {
-    let refresh = Refresh::Status { untracked, ignore: None, paths: None, observing };
+    let refresh = Refresh::Status { untracked, ignore: None, paths: None, observing, scope: Default::default() };
     refresh_after(ctx, base, store, scan, Some(refresh), changed, || Ok(())).map(|(_, updates)| updates)
 }
 
 // Plain commit refreshes stat data only. It must not run a nested status
 // (or a submodule's filters) while holding the superproject index lock.
 pub(super) enum Refresh<'a> {
-    Status { untracked: Untracked, ignore: Option<Ignore>, paths: Option<&'a fori_repo::Pathspec>, observing: bool },
+    Status {
+        untracked: Untracked,
+        ignore: Option<Ignore>,
+        paths: Option<&'a fori_repo::Pathspec>,
+        observing: bool,
+        scope: fori_work::ScanScope<'a>,
+    },
     Commit,
     Checkout,
-    UpdateIndex { really: bool, ignore_submodules: bool },
+    UpdateIndex {
+        really: bool,
+        ignore_submodules: bool,
+    },
 }
 
 pub(super) fn refresh_after<H: HashKind, T>(
@@ -966,7 +988,14 @@ pub(super) fn refresh_after<H: HashKind, T>(
         Some(Refresh::Status { paths: Some(paths), .. }) => Some(path_filter(ctx, base, store, Some(paths))?),
         _ => None,
     };
+    let scope = match refresh {
+        Some(Refresh::Status { scope, .. }) => scope,
+        _ => Default::default(),
+    };
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
+        if scope.active() && !scope.tracked(base.index.path(slot)?) {
+            continue;
+        }
         let entry = base.index.entry(slot)?;
         if let Some(matches) = &mut selected
             && !matches(entry.path, false, entry.mode == 0o160000)?

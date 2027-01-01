@@ -325,6 +325,14 @@ impl<'a> Directory<'a> {
     /// An index is ordered by complete path. Finish a subtree on the first
     /// nonmatching prefix rather than looking up every component for every file.
     pub(crate) fn build(paths: impl ExactSizeIterator<Item = Result<&'a [u8]>>, sparse: bool) -> Result<Self> {
+        Self::build_selected(paths, sparse, |_| true)
+    }
+
+    pub(crate) fn build_selected(
+        paths: impl ExactSizeIterator<Item = Result<&'a [u8]>>,
+        sparse: bool,
+        selected: impl Fn(&[u8]) -> bool,
+    ) -> Result<Self> {
         let count = paths.len();
         let mut prefix = Vec::new();
         let mut stack = Vec::new();
@@ -336,6 +344,9 @@ impl<'a> Directory<'a> {
             }
             while !path.starts_with(&prefix) {
                 dir = dir.finish(&mut stack, &mut prefix, position)?
+            }
+            if !selected(path) {
+                continue;
             }
             let mut rest = path.strip_prefix(prefix.as_slice()).ok_or_else(bad)?;
             while let Some(i) = memchr::memchr(b'/', rest) {
@@ -452,11 +463,12 @@ impl<'a> Directory<'a> {
         }
     }
     pub(crate) fn stat_selected(
-        &self,
+        &mut self,
         fd: &OwnedFd,
         out: &mut [Option<FileStat>],
         prefix: &mut Vec<u8>,
         scope: crate::ScanScope<'_>,
+        fold: bool,
     ) -> Result<()> {
         let len = prefix.len();
         for file in &self.files {
@@ -464,12 +476,13 @@ impl<'a> Directory<'a> {
                 prefix.push(b'/');
             }
             prefix.extend_from_slice(file.name);
-            let selected = scope.contains(prefix);
+            let selected = scope.tracked(prefix);
             prefix.truncate(len);
             if selected {
                 out[file.position - self.start] = measure(fd, file.name)?;
             }
         }
+        self.fold(fold);
         Ok(())
     }
 
@@ -478,13 +491,17 @@ impl<'a> Directory<'a> {
             let jobs = budget.min(workers(self.files.len()));
             measure_files(fd, &self.files, self.start, out, jobs)?;
         }
+        self.fold(fold);
+        Ok(())
+    }
+
+    fn fold(&mut self, fold: bool) {
         if fold && self.files.iter().any(|f| f.name.iter().any(u8::is_ascii_uppercase)) {
             self.folded = true;
             self.files.sort_unstable_by(|a, b| {
                 a.name.iter().map(u8::to_ascii_lowercase).cmp(b.name.iter().map(u8::to_ascii_lowercase))
             })
         }
-        Ok(())
     }
 }
 #[test]

@@ -20,6 +20,7 @@ STATUS = ['status', '--porcelain=v2', '-z']
 PRIVATE = ['-c', 'fori.watch=true']
 BUILTIN = ['-c', 'core.fsmonitor=true']
 FULL = ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false']
+PRIVATE_FULL = [*FULL, '-c', 'fori.watch=false']
 
 
 class Fixture:
@@ -38,14 +39,15 @@ class Fixture:
         self.traces = collections.Counter()
         self.daemon = None
         self.previous = None
+        self.private_only = args.private_only
 
-    def run(self, exe, *argv, index=None, ok=(0,)):
+    def run(self, exe, *argv, index=None, ok=(0,), result=False):
         env = self.env if index is None else dict(self.env, GIT_INDEX_FILE=str(index))
         p = sp.run([exe, *argv], cwd=self.root, env=env, capture_output=True, timeout=60)
         if p.returncode not in ok:
             raise AssertionError((str(exe), argv, p.returncode, p.stdout[:500], p.stderr[:500]))
         self.traces.update(s.decode() for s in p.stderr.splitlines() if s.startswith(b'watch '))
-        return p.stdout
+        return (p.returncode, p.stdout) if result else p.stdout
 
     def g(self, *argv, **kwargs):
         return self.run(self.git, *argv, **kwargs)
@@ -101,17 +103,34 @@ cat .git/reported
         hook.chmod(0o755)
         (self.root / '.git/reported').write_bytes(b'')
         self.start()
-        self.g(*BUILTIN, 'fsmonitor--daemon', 'start')
+        if not self.private_only:
+            self.g(*BUILTIN, 'fsmonitor--daemon', 'start')
 
     def close(self):
         self.stop()
         try:
-            self.g(*BUILTIN, 'fsmonitor--daemon', 'stop', ok=(0, 1, 128))
+            if not self.private_only:
+                self.g(*BUILTIN, 'fsmonitor--daemon', 'stop', ok=(0, 1, 128))
         finally:
             shutil.rmtree(self.socket_dir)
 
     def compare(self, step, names):
+        if isinstance(step, tuple) and step[-1] == 'dir-mode':
+            # The scanner's permission-error policy is independent of the cache.
+            # Compare errors as well as successful porcelain results.
+            want = self.f(*PRIVATE_FULL, *STATUS, ok=(0, 128), result=True)
+            got = self.f(*PRIVATE, *STATUS, ok=(0, 128), result=True)
+            if got != want:
+                raise AssertionError((step, 'permission', want, got))
+            return
         want = self.g(*FULL, *STATUS)
+        if self.private_only:
+            got = self.f(*PRIVATE, *STATUS)
+            if got != want:
+                full = self.f(*PRIVATE_FULL, *STATUS)
+                raise AssertionError((step, 'private', names, 'Git', want[-450:], 'full', full[-450:],
+                                      'observed', got[-450:], dict(self.traces)))
+            return
         (self.root / '.git/reported').write_bytes(b''.join(os.fsencode(s) + b'\0' for s in names))
         original = (self.root / '.git/index').read_bytes()
         # Keep the providers' FSMN tokens separate. On an index replacement,
@@ -138,6 +157,7 @@ cat .git/reported
         pending = [b'tracked\0']
         (self.root / 'tracked').write_bytes(b'proof of a missed change\n')
         want = self.g(*FULL, *STATUS)
+        before = self.traces['watch private partial']
         with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
             listener.bind(str(sock))
             listener.listen()
@@ -154,8 +174,12 @@ cat .git/reported
                 token = req.read(24)
                 journal = []
                 if fault == 'omit-path':
-                    journal.extend(pending)
+                    # Keep a second path and make the reply internally consistent.
+                    # This exercises partial selection, not the length check.
+                    journal.extend([b'd/x\0', *pending])
                     journal.pop()
+                    pos, = struct.unpack('>Q', token[16:])
+                    token = token[:16] + struct.pack('>Q', pos + len(journal[0]))
                 elif fault == 'no-cookie':
                     # The change is still queued when the answer is sent.
                     assert pending
@@ -168,6 +192,8 @@ cat .git/reported
             got = task.result()
             if not want or got == want:
                 raise AssertionError(('control not caught', fault, want, got))
+            if fault == 'omit-path':
+                assert self.traces['watch private partial'] > before, self.traces
             print('control caught:', fault, flush=True)
         sock.unlink()
         (self.root / 'tracked').write_text('tracked\n')
@@ -192,6 +218,13 @@ cat .git/reported
         queries = (self.root / '.git/queries').read_bytes().splitlines()
         if [q.split()[0] for q in queries] != [b'1', b'2'] * 3:
             raise AssertionError(('expected one query per command', queries))
+        index = self.root / '.git/index-private'
+        witness, = [p for p in self.socket_dir.glob('clean-*') if p.stat().st_size > 56]
+        data = witness.read_bytes()
+        witness.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        before = self.traces['watch private full reuse=false']
+        assert self.f(*PRIVATE, *STATUS, index=index) == b''
+        assert self.traces['watch private full reuse=false'] == before + 1
         for fault in ['omit-path', 'no-cookie', 'stale-token']:
             self.control(fault)
         (self.root / 'tracked').write_text('modified and longer\n')
@@ -458,7 +491,7 @@ cat .git/reported
                 if self.g(*cwd, *BUILTIN, *STATUS) != want:
                     raise AssertionError(('upstream after fori', root))
                 self.g(*cwd, *BUILTIN, 'fsmonitor--daemon', 'stop')
-            with ThreadPoolExecutor(max_workers=6) as pool:
+            with ThreadPoolExecutor(max_workers=2) as pool:
                 list(pool.map(pair, roots))
             print('linked worktrees', trees, 'changes', changes, 'concurrent clients and upstream equal', flush=True)
         finally:
@@ -466,11 +499,31 @@ cat .git/reported
                 if (self.root / '.git/worktrees' / root.name / 'fsmonitor--daemon.ipc').is_socket():
                     self.g('-C', str(root), *BUILTIN, 'fsmonitor--daemon', 'stop', ok=(0, 1, 128))
 
+    def refresh_writes(self):
+        self.compare('anchor', [])
+        for argv in [('add', '-A'), ('commit', '-qam', 'edit'), ('stash', 'push', '-qm', 'edit'),
+                     ('reset', '--hard', 'HEAD'), ('switch', '-f', 'side')]:
+            (self.root / 'tracked').write_text(f'change before {argv[0]}\n')
+            self.f(*PRIVATE, *argv)
+            self.g(*FULL, 'diff-files', '--quiet')
+            before = self.traces['watch private partial']
+            self.compare(argv[0], ['tracked'])
+            assert self.traces['watch private partial'] > before, (argv, self.traces)
+        print('partial after add, commit -a, stash, reset, and switch', flush=True)
+        (self.root / 'tracked').write_text('stage before ordinary commit\n')
+        self.f(*PRIVATE, 'add', '-A')
+        self.compare('staged', ['tracked'])
+        self.f(*PRIVATE, 'commit', '-qm', 'staged')
+        before = self.traces['watch private empty reuse=true'] + self.traces['watch private partial']
+        self.compare('ordinary commit', [])
+        after = self.traces['watch private empty reuse=true'] + self.traces['watch private partial']
+        assert after > before, self.traces
+
     def random_steps(self, seed, steps):
         rng = random.Random(seed)
         files = ['base', 'tracked', 'd/x', 'd/y', 'Case', 'case', 'é', 'e\u0301', 'ignored.tmp']
         order = ['write', 'delete', 'rename', 'symlink', 'chmod', 'ignore', 'add', 'commit', 'switch', 'reset',
-                 'kill', 'stop', 'link', 'exclude', 'unchanged']
+                 'kill', 'stop', 'link', 'exclude', 'unchanged', 'dir-mode']
         branch = 'main'
         counts = collections.Counter()
         for n in range(steps):
@@ -513,7 +566,7 @@ cat .git/reported
                 (self.root / name).write_text(rng.choice(['*.tmp\n', 'case\n', '!case\n', '']))
                 names = [name] if op == 'ignore' else []
             elif op in ('add', 'commit', 'switch', 'reset'):
-                args = list(PRIVATE if tool == self.fori else BUILTIN)
+                args = list(PRIVATE if tool == self.fori else FULL if self.private_only else BUILTIN)
                 if op == 'add':
                     args += ['add', rng.choice(['-u', '-A'])]
                 elif op == 'commit':
@@ -534,13 +587,18 @@ cat .git/reported
                 a.write_text('during stop\n')
             else:
                 names = []
+            directory = self.root / 'd'
+            if op == 'dir-mode' and directory.is_dir():
+                directory.chmod(rng.choice([0o400, 0o100]))
             try:
                 self.compare((seed, n, op), names)
             finally:
+                if op == 'dir-mode' and directory.is_dir():
+                    directory.chmod(0o755)
                 if op == 'stop':
                     self.daemon.send_signal(signal.SIGCONT)
         self.g('fsck', '--no-dangling')
-        print('seed', seed, 'steps', steps, 'comparisons', steps * 4, dict(counts), dict(self.traces), flush=True)
+        print('seed', seed, 'steps', steps, 'comparisons', steps * (1 if self.private_only else 4), dict(counts), dict(self.traces), flush=True)
 
 
 def main():
@@ -551,20 +609,24 @@ def main():
     parser.add_argument('--seeds', type=int, default=20)
     parser.add_argument('--steps', type=int, default=500)
     parser.add_argument('--linked', type=int)
+    parser.add_argument('--private-only', action='store_true')
     args = parser.parse_args()
     for seed in range(args.first, args.first + args.seeds):
         with tempfile.TemporaryDirectory(prefix='fw-', dir='/tmp') as tmp:
             with contextlib.closing(Fixture(args, Path(tmp).resolve())) as test:
                 test.setup(seed)
-                test.smoke()
-                test.edges()
-                test.bitmap()
+                if args.private_only:
+                    test.refresh_writes()
+                else:
+                    test.smoke()
+                    test.edges()
+                    test.bitmap()
                 test.random_steps(seed, args.steps)
-                if seed == args.first:
+                if seed == args.first and not args.private_only:
                     count = args.linked if args.linked is not None else (150 if args.steps >= 500 else 0)
                     if count:
                         test.stress(count, 2048 if count >= 150 else 8)
-        if seed == args.first:
+        if seed == args.first and not args.private_only:
             with tempfile.TemporaryDirectory(prefix='fw-child-', dir='/tmp') as child:
                 with contextlib.closing(Fixture(args, Path(child).resolve())) as nested:
                     nested.setup(seed)

@@ -3,6 +3,7 @@
 
 mod journal;
 mod roots;
+mod suffix;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod system;

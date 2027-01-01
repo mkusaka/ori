@@ -1,7 +1,7 @@
 use fori_core::watch::{self, Cursor, Query};
 use fori_index::changes::{Changes, Coverage};
 use std::{
-    io,
+    io::{self, BufWriter, Write},
     os::unix::{net::UnixStream, process::CommandExt},
     path::Path,
     process::{Command, Stdio},
@@ -43,9 +43,11 @@ fn connect() -> io::Result<UnixStream> {
 
 impl Client<'_> {
     fn query(&self, root: &Path, since: Option<Cursor>) -> io::Result<Coverage<Cursor>> {
-        let mut stream = connect()?;
+        let stream = connect()?;
         let q = Query { root: root.canonicalize()?, git_dir: self.0.canonicalize()?, since };
-        q.write(&mut stream)?;
+        let mut request = BufWriter::new(&stream);
+        q.write(&mut request)?;
+        request.flush()?;
         let (through, events) = watch::response(&mut watch::reader(&stream))?;
         Ok(match (since, events) {
             (Some(old), Some(paths))

@@ -22,8 +22,11 @@ pub use clean::{Cleaned, Cleaner, ObservedRead, compare_racy};
 pub use snapshot::SnapshotAttributes;
 mod tracked;
 pub use paths::Paths;
+mod watch_scope;
+pub use watch_scope::{watch_include, watch_reports};
+
 pub use scan::{
     Ignored, Listing, Scan, ScanScope, Untracked, open_beneath, scan, scan_excluding, scan_listing, scan_scoped,
-    scan_scoped_with_ignore, scan_with_empty, scan_with_ignore,
+    scan_scoped_with_ignore, scan_with_empty, scan_with_ignore, watch_root,
 };
 pub use tracked::{FileStat, MATERIALIZED_SPARSE_DIRECTORY};

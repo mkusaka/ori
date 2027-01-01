@@ -228,6 +228,7 @@ pub struct ScanScope<'a> {
     prefixes: &'a [Vec<u8>],
     leading: &'a [u8],
     all_tracked: bool,
+    watch_paths: Option<&'a [Vec<u8>]>,
 }
 
 impl<'a> ScanScope<'a> {
@@ -279,21 +280,43 @@ impl<'a> ScanScope<'a> {
         Self { all_tracked: true, ..self }
     }
 
+    /// Whole components for untracked listings; narrower prefixes for stat.
+    pub fn watch_roots(prefixes: &'a [Vec<u8>], paths: &'a [Vec<u8>]) -> Self {
+        Self { prefixes, watch_paths: Some(paths), ..Self::default() }
+    }
+
     pub fn active(self) -> bool {
         !self.prefixes.is_empty()
     }
 
     pub fn contains(self, path: &[u8]) -> bool {
+        if self.watch_paths.is_some() && self.active() {
+            let root = watch_root(path);
+            return !root.is_ascii() || crate::watch_reports(self.prefixes, root);
+        }
         !self.active() || self.prefixes.iter().any(|p| Self::beneath(path, p))
     }
 
+    pub fn tracked(self, path: &[u8]) -> bool {
+        self.contains(path)
+            && self
+                .watch_paths
+                .is_none_or(|paths| paths.is_empty() || !path.is_ascii() || crate::watch_reports(paths, path))
+    }
+
     pub fn touches(self, path: &[u8]) -> bool {
-        self.contains(path) || path.is_empty() || self.prefixes.iter().any(|p| Self::beneath(p, path))
+        self.contains(path)
+            || path.is_empty()
+            || self.watch_paths.is_none() && self.prefixes.iter().any(|p| Self::beneath(p, path))
     }
 
     fn beneath(path: &[u8], prefix: &[u8]) -> bool {
         fori_repo::matches_literal(prefix.strip_suffix(b"/").unwrap_or(prefix), path)
     }
+}
+
+pub fn watch_root(path: &[u8]) -> &[u8] {
+    &path[..memchr::memchr(b'/', path).unwrap_or(path.len())]
 }
 
 struct Walk<'r, 'a, H: HashKind> {
@@ -460,10 +483,10 @@ impl<H: HashKind> Walk<'_, '_, H> {
         if depth > 256 {
             return Err(Error::unsupported("deep worktree"));
         }
-        if self.scope.all_tracked || self.scope.contains(&self.prefix) {
+        if self.scope.all_tracked || self.scope.watch_paths.is_none() && self.scope.contains(&self.prefix) {
             tracked.stat(&fd, slots, self.fold, budget)?;
         } else {
-            tracked.stat_selected(&fd, slots, &mut self.prefix, self.scope)?;
+            tracked.stat_selected(&fd, slots, &mut self.prefix, self.scope, self.fold)?;
         }
         let len = self.prefix.len();
         if !self.scope.touches(&self.prefix) {
@@ -855,7 +878,7 @@ fn scan_inner<H: HashKind>(
             let mut cursor = index.cursor();
             for stat in &mut tracked {
                 let name = cursor.advance()?.ok_or_else(|| Error::corrupt("short index"))?.path;
-                if scope.contains(name) {
+                if scope.tracked(name) {
                     *stat = parents.stat(&fd, name)?;
                 }
             }
@@ -981,7 +1004,12 @@ fn image_walk<'a, H: HashKind>(
     let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open worktree", root, e.into()))?;
     let sparse = crate::tracked::sparse(image, &fd)?;
-    let mut dirs = Directory::build(image.slots().map(|s| image.path(s)), sparse)?;
+    let paths = image.slots().map(|s| image.path(s));
+    let mut dirs = if scope.watch_paths.is_some() && scope.active() {
+        Directory::build_selected(paths, sparse, |p| scope.contains(p))?
+    } else {
+        Directory::build(paths, sparse)?
+    };
     // Pure listings only need the index names and directory entry types.
     let mut tracked = if listing.is_some() { Vec::new() } else { vec![None; image.len()] };
     let mut walk = Walk::new(repo, image, mode, rules)?;

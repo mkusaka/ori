@@ -5,7 +5,7 @@ use nix::sys::{
     event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue},
     statfs::statfs,
 };
-use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
     fs, io,
     os::unix::fs::MetadataExt,
@@ -15,7 +15,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 // There may be no dropped-event flag when the system service itself dies.
@@ -95,7 +95,7 @@ impl Stream {
                     lost.store(true, Ordering::Release);
                 }
             },
-            Config::default().with_fsevent_latency(Duration::from_millis(1)),
+            Config::default(),
         )
         .map_err(io::Error::other)?;
         Ok(Self { service, watcher, events, overflow })
@@ -119,8 +119,21 @@ impl Stream {
             if e.need_rescan() || matches!(e.info(), Some("root changed" | "mount")) || e.paths.is_empty() {
                 return Err(gap());
             }
+            // The backend may report just one name of a multiply linked inode.
+            let hardlink = e.info() == Some("is: hardlink");
             for path in e.paths {
-                delivery.event(&path)?;
+                if delivery.event(&path)?
+                    && (hardlink
+                        || matches!(
+                            e.kind,
+                            EventKind::Create(_)
+                                | EventKind::Modify(
+                                    ModifyKind::Name(_) | ModifyKind::Metadata(_) | ModifyKind::Data(_)
+                                )
+                        ) && path.symlink_metadata().is_ok_and(|m| m.is_file() && m.nlink() > 1))
+                {
+                    return Err(gap());
+                }
             }
         }
         if self.overflow.load(Ordering::Acquire) {
@@ -134,7 +147,7 @@ impl Stream {
 fn changed_device_is_a_gap() -> io::Result<()> {
     let root = std::env::temp_dir().canonicalize()?;
     let other_device = root.symlink_metadata()?.dev() ^ 1;
-    let result = check_directories(&root, other_device, 0, Instant::now() + Duration::from_secs(60));
+    let result = check_directories(&root, other_device, 0, Instant::now() + std::time::Duration::from_secs(60));
     assert!(result.is_err_and(|e| e.get_ref().is_some_and(|e| e.is::<crate::roots::Gap>())));
     Ok(())
 }

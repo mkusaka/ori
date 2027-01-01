@@ -26,9 +26,9 @@ FORI_TRACE_WATCH=1 fori -c fori.watch=true status --porcelain=v2
 ```
 
 The diagnostic goes to stderr. `empty reuse=true` means an empty interval
-and a matching previous full scan let the client skip worktree probes.
-`reuse=false` is normal after changes, index replacement, policy changes,
-or when a scan cannot establish reusable evidence. For a reference scan,
+and previous evidence let the client skip worktree probes. The diagnostic
+`watch private partial` means the command limits tracked probes and untracked
+listings. `reuse=false` can still take the partial path. For a reference scan,
 disable both providers and the untracked cache:
 
 ```sh
@@ -48,7 +48,16 @@ macOS uses one FSEvents stream on APFS and watches for `fseventsd` exit.
 Linux uses inotify on recognized local mounts; directory topology changes
 require a fresh subscription. Unsupported mounts, lost coverage, overflow,
 root replacement, service restarts and missed deadlines cause a full scan.
-A nonempty answer also causes a scan rather than a partial refresh. Reuse
-requires a matching index image and stat data, settings and ignore rules.
-Racy entries, conflicts, sparse indexes and hard-linked tracked files are
-among the reasons to keep scanning.
+The private provider saves a cursor, an index image, and the top-level paths
+that were not established as clean. Status and ordinary whole-tree staging
+check those paths, reported changes, and paths added, removed or changed in
+the index. This also handles a new index written by another client. Tracked
+probes use component prefixes; untracked listings cover entire affected
+top-level paths so directory collapsing and file/directory replacements
+are handled the same way as in a full scan.
+
+A rule or policy change, a non-ASCII event name, a broad interval, or any
+missing evidence falls back to a full scan. Racy entries are rechecked;
+conflicts, sparse checkouts and known hard-linked tracked files are not
+eligible for reuse. The macOS event service still has to deliver all changes
+before the cookie. Keep monitoring opt-in.

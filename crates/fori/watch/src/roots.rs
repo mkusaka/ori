@@ -5,7 +5,7 @@ use fori_core::watch::{Query, reply};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::{self, BufWriter, Read, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -102,8 +102,9 @@ impl Delivery<'_> {
     pub(crate) fn delivered(&self) -> bool {
         self.roots.get(self.target).is_some_and(|r| r.log.delivered())
     }
-    pub(crate) fn event(&mut self, path: &Path) -> io::Result<()> {
+    pub(crate) fn event(&mut self, path: &Path) -> io::Result<bool> {
         let mut known = false;
+        let mut worktree = false;
         for (n, root) in self.roots.iter_mut().enumerate() {
             if path == self.cookie.path && n == self.target {
                 root.log.observe(self.cookie.key);
@@ -121,13 +122,14 @@ impl Delivery<'_> {
                 // affect status just like any other worktree paths.
                 if !bytes.starts_with(b".git/") {
                     root.log.record(bytes);
+                    worktree = true;
                 }
             }
         }
         if !known {
             return Err(gap());
         }
-        Ok(())
+        Ok(worktree)
     }
 }
 
@@ -171,7 +173,9 @@ impl Roots {
             return Err(gap());
         }
         let answer = root.log.finish(q.since).ok_or_else(gap)?;
-        reply(out, answer.through, answer.suffix)
+        let mut response = BufWriter::new(out);
+        reply(&mut response, answer.through, answer.suffix)?;
+        response.flush()
     }
 }
 

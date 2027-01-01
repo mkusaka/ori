@@ -2,6 +2,7 @@
 //! interval with evidence from a previous whole-worktree scan.
 mod git;
 mod private;
+mod refresh;
 mod state;
 
 use crate::{stage::Snapshot, working::Updates};
@@ -27,6 +28,8 @@ pub(crate) struct Observation {
     baseline: Option<(State, Cursor)>,
     update: Option<MonitorUpdate>,
     force: bool,
+    private: bool,
+    partial: Option<refresh::Refresh>,
 }
 
 pub(crate) fn query<H: HashKind>(repo: &Repository, base: &Snapshot<H>) -> Result<Observation> {
@@ -78,22 +81,29 @@ pub(crate) fn query<H: HashKind>(repo: &Repository, base: &Snapshot<H>) -> Resul
             Some(base.index.after_monitor(&coverage, repo.config.boolean("core.ignorecase", false)?)?)
         };
         let sparse_event = base.index.has_sparse_directories() && below_sparse_directory(base, &coverage)?;
-        Ok(Observation { reuse, active: true, baseline, update, force, sparse_event })
+        Ok(Observation { reuse, active: true, baseline, update, force, sparse_event, ..Observation::default() })
     } else {
         let state = State::bind(repo, base, false);
-        let saved = state.as_ref().and_then(State::read);
-        let coverage = private::Client(&repo.layout.git_dir).since(root, saved.as_ref());
-        let reuse = saved.is_some() && matches!(&coverage, Coverage::Delta { events, .. } if events.is_empty());
-        if !reuse
-            && saved.is_some()
-            && let Some(state) = &state
-        {
-            state.retire();
-        }
+        let saved = state.as_ref().and_then(|s| s.read_private(base.index.as_bytes()));
+        let coverage = private::Client(&repo.layout.git_dir).since(root, saved.as_ref().map(|saved| &saved.cursor));
+        let partial = match (&coverage, saved) {
+            (Coverage::Delta { events, .. }, Some(saved)) => refresh::Refresh::plan(repo, base, saved, events),
+            _ => None,
+        };
+        let reuse = old.is_none() && partial.as_ref().is_some_and(refresh::Refresh::reuse);
         trace("private", &coverage, reuse);
         let baseline = state.zip(coverage.through().copied());
         let update = if old.is_some() { Some(base.index.monitor_update(None)?) } else { None };
-        Ok(Observation { reuse, active: true, baseline, update, force: old.is_some(), sparse_event: false })
+        Ok(Observation {
+            reuse,
+            active: true,
+            baseline,
+            update,
+            force: old.is_some(),
+            private: true,
+            partial,
+            ..Observation::default()
+        })
     }
 }
 
@@ -138,8 +148,11 @@ impl Observation {
         match self.baseline.as_mut().and_then(|(state, _)| state.rules.take()) {
             Some(rules) => {
                 let (scan, local_rules) = fori_work::scan_with_ignore(repo, &base.index, mode, rules)?;
-                if !local_rules {
-                    self.baseline = None;
+                if !local_rules
+                    && let Some((state, _)) = self.baseline.take()
+                    && matches!(mode, Untracked::Normal | Untracked::All | Untracked::BelowPrefix)
+                {
+                    state.retire();
                 }
                 Ok(scan)
             }
@@ -147,13 +160,57 @@ impl Observation {
         }
     }
 
-    pub(crate) fn remember<H: HashKind>(&self, base: &Snapshot<H>, scan: &Scan, mode: Untracked) {
-        if mode != Untracked::No
-            && let Some((state, cursor)) = &self.baseline
-            && state::ordinary(base, scan)
+    pub(crate) fn scope(&self) -> fori_work::ScanScope<'_> {
+        self.partial.as_ref().map_or_else(fori_work::ScanScope::default, refresh::Refresh::scope)
+    }
+
+    pub(crate) fn scan_incremental<H: HashKind>(
+        &mut self,
+        repo: &Repository,
+        base: &Snapshot<H>,
+        mode: Untracked,
+        partial: bool,
+    ) -> Result<Scan> {
+        if partial
+            && self.scope().active()
+            && let Some((state, _)) = &self.baseline
+            && let Some(rules) = state.rules.clone()
+            && let Ok((scan, true)) = match mode {
+                Untracked::No => fori_work::scan_scoped(repo, &base.index, mode, self.scope()).map(|scan| (scan, true)),
+                Untracked::Normal | Untracked::All => {
+                    fori_work::scan_scoped_with_ignore(repo, &base.index, mode, rules, self.scope())
+                }
+                _ => Ok((Scan::default(), false)),
+            }
+            && !scan.tracked.iter().flatten().any(|f| f.nlink > 1)
         {
-            let _ = state.save(*cursor);
+            if std::env::var_os("FORI_TRACE_WATCH").is_some() {
+                eprintln!("watch private partial");
+            }
+            return Ok(scan);
         }
+        self.partial = None;
+        self.scan(repo, base, mode)
+    }
+
+    pub(crate) fn remember<H: HashKind>(
+        &self,
+        repo: &Repository,
+        base: &Snapshot<H>,
+        scan: &Scan,
+        mode: Untracked,
+        clean: bool,
+    ) -> Result<()> {
+        if let Some((state, cursor)) = &self.baseline {
+            if self.private {
+                if matches!(mode, Untracked::Normal | Untracked::All) {
+                    refresh::Refresh::remember(self.partial.as_ref(), state, *cursor, repo, base, scan)?;
+                }
+            } else if clean && mode != Untracked::No && state::ordinary(base, scan) {
+                let _ = state.save(*cursor);
+            }
+        }
+        Ok(())
     }
 
     /// A failed optional lock leaves both the token and its bits untouched.
