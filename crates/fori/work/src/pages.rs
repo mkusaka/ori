@@ -1,6 +1,6 @@
 use crate::{
     FileStat, Paths, Untracked, scan,
-    tracked::{Parents, split, workers},
+    tracked::{Parents, scan_workers, split},
 };
 use fori_core::{Error, HashKind, Result};
 use fori_index::{Image, Slot};
@@ -106,7 +106,7 @@ pub fn scan_pages<H: HashKind>(
     let paths = Paths::default();
     let mut emit = |part: &[Slot]| {
         stats.resize(part.len(), None);
-        probe(image, &fd, part, &mut stats, workers(part.len()))?;
+        probe(image, &fd, part, &mut stats, scan_workers(repo, part.len()))?;
         consume(FactsPage { slots: part, stats: &stats, paths: &paths, range: 0..0 })
     };
     match selection {

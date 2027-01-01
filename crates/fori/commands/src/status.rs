@@ -28,6 +28,7 @@ struct Options {
     preview: bool,
     draft: bool,
     stash_refresh: bool,
+    removing_worktree: bool,
     amend: bool,
     paths: Option<fori_repo::Pathspec>,
     stage_all: bool,
@@ -66,15 +67,18 @@ enum Layout {
 
 enum Report {
     Status,
+    WorktreeRemoval,
     Preview,
     Stash,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if ctx.repo.layout.common_dir.join("info/grafts").is_file() {
-        crate::ranges::graft_advice(ctx)?;
-    }
     report(ctx, args, Report::Status, false, false, None, None)
+}
+
+pub(crate) fn for_removal(ctx: &mut Context<'_>) -> Result<ExitStatus> {
+    let args = ["--porcelain".into(), "--ignore-submodules=none".into()];
+    report(ctx, &args, Report::WorktreeRemoval, false, false, None, None)
 }
 
 /// `stash apply` writes the current tree even if the merge is refused.
@@ -124,6 +128,11 @@ fn report(
     capture: Option<(&mut dyn std::io::Write, bool)>,
     partial: Option<(&[OsString], bool)>,
 ) -> Result<ExitStatus> {
+    if matches!(mode, Report::Status | Report::WorktreeRemoval)
+        && ctx.repo.layout.common_dir.join("info/grafts").is_file()
+    {
+        crate::ranges::graft_advice(ctx)?;
+    }
     let hints = capture.as_ref().is_none_or(|(_, hints)| *hints);
     let draft = capture.map(|(output, _)| output);
     let preview = matches!(mode, Report::Preview);
@@ -144,6 +153,7 @@ fn report(
         preview,
         draft: draft.is_some() && !hints,
         stash_refresh: matches!(mode, Report::Stash),
+        removing_worktree: matches!(mode, Report::WorktreeRemoval),
         amend,
         paths: None,
         stage_all,
@@ -412,6 +422,9 @@ fn collect<H: HashKind>(
     ctx.root()?;
     let layout = &ctx.repo.layout;
     let mut base = Snapshot::<H>::read_for_scan(&layout.index_file)?;
+    if opts.removing_worktree {
+        crate::worktree::check_gitlinks(ctx.root()?, &base.index, false)?;
+    }
     let mut expanded = false;
     let mut sparse_rules = None;
     let mut collapsed = false;

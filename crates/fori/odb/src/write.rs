@@ -200,11 +200,12 @@ impl<H: HashKind> Transaction<'_, H> {
                 }
             }
         }
-        if self.fanout.is_none() {
+        // For a small transaction, probe the name rather than list every bucket.
+        if self.fanout.is_none() && self.pending.len() + self.reused_loose.len() >= 32 {
             self.fanout = Some(self.store.fanout()?);
         }
         let first = id.as_bytes().first().ok_or_else(|| Error::invalid("empty object ID"))?;
-        let found = self.fanout.as_ref().is_some_and(|dirs| dirs[usize::from(*first)])
+        let found = self.fanout.as_ref().is_none_or(|dirs| dirs[usize::from(*first)])
             && self.store.dirs().any(|root| touch_loose(&loose_path(root, id)));
         if found {
             self.reused_loose.push(*id);

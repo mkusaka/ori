@@ -268,7 +268,7 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         Self::checked_in(ctx, edits, committer, logs, None)
     }
 
-    fn checked_in(
+    pub(super) fn checked_in(
         ctx: &'a Context<'b>,
         edits: &'a [Edit<'a, H>],
         committer: &'a [u8],

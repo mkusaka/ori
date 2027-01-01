@@ -16,7 +16,7 @@ mod expiry;
 mod manage;
 mod selection;
 
-pub(crate) use manage::writable;
+pub(crate) use manage::{check_gitlinks, writable};
 
 // Hooks may stage files, but must leave a usable checkout index.
 pub(crate) fn read_result_index<H: HashKind>(path: &Path) -> Result<Snapshot<H>> {

@@ -301,7 +301,7 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         self.rows.extend(other.rows)
     }
     #[cfg(target_os = "macos")]
-    pub(crate) fn clean_leaf(
+    pub(crate) fn clean_subtree(
         &mut self,
         fd: rustix::fd::BorrowedFd<'_>,
         dir: &crate::tracked::Directory<'_>,
@@ -309,35 +309,58 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         scratch: &mut Vec<u8>,
         flags: fs::AtFlags,
     ) -> bool {
-        let Some((cache, parent)) = self.old.zip(self.parent) else { return false };
-        let Some(saved) = cache.child(parent, dir.name).and_then(|i| cache.directories.get(i)) else { return false };
-        let Some(stat) = saved.stat else { return false };
-        if self.invalid
-            || self.sparse && dir.lookup()(b".gitignore").is_some()
+        let Some(parent) = self.parent.filter(|_| self.old.is_some() && !self.invalid) else { return false };
+        scratch.clear();
+        if let Some(row) = self.cached_subtree(parent, fd, dir, slots, scratch, flags) {
+            self.rows.push(row);
+            true
+        } else {
+            // The ordinary walk may find a directory gone after an earlier probe.
+            slots.fill(None);
+            false
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cached_subtree(
+        &self,
+        parent: usize,
+        fd: rustix::fd::BorrowedFd<'_>,
+        dir: &crate::tracked::Directory<'_>,
+        slots: &mut [Option<FileStat>],
+        scratch: &mut Vec<u8>,
+        flags: fs::AtFlags,
+    ) -> Option<Row<H>> {
+        let cache = self.old?;
+        let pos = cache.child(parent, dir.name)?;
+        let saved = cache.directories.get(pos)?;
+        let stat = saved.stat?;
+        if self.sparse && dir.lookup()(b".gitignore").is_some()
             || saved.check_only
             || saved.ignore.is_some()
-            || saved.children != 0
+            || saved.children != dir.children.len()
             || !saved.untracked.is_empty()
             || stat.is_racy(0o040000, self.time, self.nanos)
         {
-            return false;
+            return None;
         }
-        let Ok(s) = fs::statat(fd, dir.name, fs::AtFlags::SYMLINK_NOFOLLOW) else { return false };
-        if fs::FileType::from_raw_mode(s.st_mode) != fs::FileType::Directory
-            || FileStat::from(s).stat != stat
-            || !dir.cached_files(fd, slots, scratch, flags)
-        {
-            return false;
+        let base = scratch.len();
+        scratch.extend_from_slice(dir.name);
+        let s = fs::statat(fd, scratch.as_slice(), flags).ok()?;
+        if fs::FileType::from_raw_mode(s.st_mode) != fs::FileType::Directory || FileStat::from(s).stat != stat {
+            return None;
         }
-        self.rows.push(Row {
-            name: dir.name.into(),
-            stat,
-            ignore: None,
-            check_only: false,
-            files: Vec::new(),
-            children: Vec::new(),
-        });
-        true
+        scratch.push(b'/');
+        if !dir.cached_files(fd, slots, scratch, flags) {
+            return None;
+        }
+        let mut children = Vec::with_capacity(dir.children.len());
+        for child in &dir.children {
+            let range = child.start - dir.start..child.end - dir.start;
+            children.push(self.cached_subtree(pos, fd, child, &mut slots[range], scratch, flags)?);
+        }
+        scratch.truncate(base);
+        Some(Row { name: dir.name.into(), stat, ignore: None, check_only: false, files: Vec::new(), children })
     }
     pub(crate) fn enter(&mut self, fd: &OwnedFd, path: &[u8], check_only: bool) -> Result<Visit<H>> {
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();

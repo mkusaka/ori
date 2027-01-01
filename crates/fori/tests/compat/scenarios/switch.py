@@ -6289,6 +6289,16 @@ def worktree_remove_tree(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_remove_gitlink(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    r.setup('-C', '../linked', 'init', '-q', 'nested')
+    head = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('-C', '../linked', 'update-index', '--add', '--cacheinfo', f'160000,{head},nested')
+    yield step('worktree', 'remove', '../linked')
+    assert (r.base / 'linked/nested/.git/HEAD').is_file()
+
+
 def worktree_remove_refresh(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '-b', 'topic', '../linked')
@@ -10646,14 +10656,18 @@ def worktree_ranges(r):
     r.setup('config', 'core.ignorecase', 'false')
     r.setup('config', 'checkout.workers', '3')
     names = [f'bucket/{i // 79:02}/{i:04}' for i in range(547)]
+    # Overflow a checkout page inside one worker's range.
+    def body(i):
+        return bytes([i]) * (3 << 20) if i < 3 else f'{i}\n'.encode()
+
     for i, name in enumerate(names):
-        r.write(name, f'{i}\n'.encode())
+        r.write(name, body(i))
     r.setup('add', 'bucket')
     r.setup('commit', '-qm', 'ranges')
     r.setup('repack', '-ad')
     yield step('worktree', 'add', '-q', '--detach', '../side')
     for i, name in enumerate(names):
-        assert (r.base / 'side' / name).read_bytes() == f'{i}\n'.encode()
+        assert (r.base / 'side' / name).read_bytes() == body(i)
     yield step('-C', '../side', 'status', '--porcelain')
 
 
@@ -11373,6 +11387,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.destination-reuse': worktree_destination_reuse,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.remove-access': worktree_remove_access, 'worktree.remove-tree': worktree_remove_tree,
+         'worktree.remove-gitlink': worktree_remove_gitlink,
          'worktree.literal-suffix': worktree_literal_suffix,
          'worktree.folded-suffix': worktree_folded_suffix,
          'worktree.selection-options': worktree_selection_options,

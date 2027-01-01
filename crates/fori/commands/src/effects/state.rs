@@ -192,6 +192,7 @@ impl<'a, H: HashKind> CommitState<'a, H> {
 pub(crate) fn commit<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
+    objects: &fori_odb::ObjectStore<H>,
     edit: Edit<'_, H>,
     committer: &[u8],
     candidate: Option<Held>,
@@ -208,7 +209,7 @@ pub(crate) fn commit<H: HashKind>(
     };
     check_index()?;
     let edits = [edit];
-    let proposal = refs::Move::checked(ctx, &edits, committer, refs::log_policy(ctx)?)?;
+    let proposal = refs::Move::checked_in(ctx, &edits, committer, refs::log_policy(ctx)?, Some(objects))?;
     proposal.apply(
         store,
         || {

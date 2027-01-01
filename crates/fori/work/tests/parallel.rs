@@ -7,12 +7,18 @@ use std::{env, fs, os::unix::ffi::OsStrExt, path::Path, process::Command};
 #[test]
 fn ranges() {
     if env::var_os("FORI_RANGES_CHILD").is_some() {
-        let repo = Repository::discover(Path::new("."), &[]).unwrap();
+        let mut repo = Repository::discover(Path::new("."), &[]).unwrap();
         let index = Index::<Sha1>::parse(fs::read(".git/index").unwrap()).unwrap();
         let mode = if env::var_os("FORI_RANGES_TRACKED").is_some() { Untracked::No } else { Untracked::All };
         let out = scan(&repo, &index, mode).unwrap();
         assert_eq!(out.tracked.len(), index.len());
         assert!(out.tracked.iter().all(Option::is_some));
+        let main = repo.layout.git_dir.clone();
+        repo.layout.git_dir = main.join("worktrees/linked");
+        let linked = scan(&repo, &index, mode).unwrap();
+        assert_eq!(out.tracked, linked.tracked);
+        assert!(out.untracked.iter().eq(linked.untracked.iter()));
+        repo.layout.git_dir = main;
         if env::var_os("FORI_RANGES_VERIFY").is_some() {
             use fori_work::{Observation, Selection, scan_pages};
             let image =

@@ -857,7 +857,7 @@ fn record<H: HashKind>(
     {
         return Err(Error::invalid("MERGE_HEAD changed during commit"));
     }
-    state::commit(ctx, &*refs, edit, &committer, candidate.lock, commit_state)?;
+    state::commit(ctx, &*refs, &objects, edit, &committer, candidate.lock, commit_state)?;
     // The temporary partial-commit index is only for pre-publication hooks.
     let retired = temporary.map(Private::discard).transpose().inspect_err(|_| refs::warn_head(&edit));
     if rerere {

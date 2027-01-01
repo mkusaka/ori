@@ -1260,7 +1260,7 @@ fn populate_range<H: HashKind>(
     mut writer: fori_work::checkout::BatchWriter<'_, H>,
 ) -> Result<fori_work::checkout::Written> {
     let mut reader = store.reader();
-    let mut page = Batch::new(4 * 1024 * 1024);
+    let mut page = Batch::filling(4 * 1024 * 1024);
     let mut ids = Vec::new();
     let mut large = Vec::new();
     for chunk in files.chunks(512) {
@@ -1362,7 +1362,7 @@ pub(super) fn materialize_paths<H: HashKind>(
         fori_work::checkout::Delayed::with_filters(session.as_deref_mut().map(std::mem::take).unwrap_or_default());
     let mut slot = 0;
     let treeish = source.map(|id| id.hex());
-    let mut page = Batch::new(8 * 1024 * 1024);
+    let mut page = Batch::filling(8 * 1024 * 1024);
     let mut ids = Vec::new();
     let mut scratch = Vec::new();
     let mut stats = tree.execute_pages(plan, failed_write, |files, mut writer| {

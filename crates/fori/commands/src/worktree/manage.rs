@@ -314,8 +314,29 @@ fn checkout<'a>(ctx: &Context<'_>, wt: &Registration, refresh: bool, out: &'a mu
 fn dirty(ctx: &Context<'_>, wt: &Registration, refresh: bool) -> Result<bool> {
     let mut output = Porcelain::default();
     let mut child = checkout(ctx, wt, refresh, &mut output)?;
-    let status = crate::status::run(&mut child, &["--porcelain".into(), "--ignore-submodules=none".into()])?;
+    let status = crate::status::for_removal(&mut child)?;
     Ok(status != ExitStatus::Success || output.0)
+}
+
+fn populated(forced: bool) -> Error {
+    if forced {
+        Error::unsupported("forced removal without proof of submodule ownership")
+    } else {
+        Error::invalid("working trees containing submodules cannot be moved or removed")
+    }
+}
+
+pub(crate) fn check_gitlinks<H: HashKind>(root: &Path, index: &fori_index::Image<H>, forced: bool) -> Result<()> {
+    for slot in index.slots() {
+        let entry = index.diff_entry(slot)?;
+        if entry.mode == 0o160000 {
+            let dot = root.join(OsStr::from_bytes(entry.path)).join(".git");
+            if !dot.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                return Err(populated(forced));
+            }
+        }
+    }
+    Ok(())
 }
 
 // A hook or filter must run before the registration is reserved, since it can
@@ -622,25 +643,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         return Err(Error::invalid("invalid linked worktree"));
     }
     let pins = LinkedRoot::pin(wt)?;
-    let populated = || {
-        if dest.is_none() && force > 0 {
-            Error::unsupported("forced removal without proof of submodule ownership")
-        } else {
-            Error::invalid("working trees containing submodules cannot be moved or removed")
-        }
-    };
+    let forced_removal = dest.is_none() && force > 0;
     if !wt.dir.join("modules").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Err(populated());
+        return Err(populated(forced_removal));
     }
-    let base = Snapshot::<H>::read(&wt.dir.join("index"))?;
-    for slot in base.index.slots() {
-        let entry = base.index.entry(slot)?;
-        if entry.mode == 0o160000 {
-            let dot = wt.root.join(OsStr::from_bytes(entry.path)).join(".git");
-            if !dot.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                return Err(populated());
-            }
-        }
+    // An ordinary removal checks the same index image that status will scan.
+    if dest.is_some() || forced_removal {
+        let base = Snapshot::<H>::read_for_lookup(&wt.dir.join("index"))?;
+        check_gitlinks(&wt.root, &base.index, forced_removal)?;
     }
     if let Some(dest) = dest {
         let (target, label) = move_target(ctx, &wt.root, dest)?;

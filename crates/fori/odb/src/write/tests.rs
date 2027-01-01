@@ -14,6 +14,7 @@ fn blob_pages_keep_order_and_publish_only_on_commit() -> std::result::Result<(),
         let mut batch = store.transaction();
         assert_eq!(batch.write_blobs(&input)?, ids);
         assert_eq!(batch.pending.len(), 46);
+        assert!(batch.fanout.is_some());
         assert!(ids.iter().all(|id| !loose_path(&root, id).exists()));
         if publish {
             batch.commit()?;
@@ -58,6 +59,7 @@ fn staged_replacement_is_not_published_or_removed() -> std::result::Result<(), B
     for replace_dir in [false, true] {
         let mut batch = store.transaction();
         let id = batch.write(ObjectKind::Blob, b"ours")?;
+        assert!(batch.fanout.is_none());
         let dir = batch.private_dir()?.to_owned();
         let source = fs::read_dir(&dir)?.next().ok_or("empty staging directory")??.path();
         let peer = vec![b'x'; source.metadata()?.len() as usize];

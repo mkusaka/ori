@@ -36,7 +36,14 @@ impl From<rustix::fs::Stat> for FileStat {
         }
     }
 }
-pub(crate) use fori_core::file_threads as workers;
+use fori_core::file_threads as workers;
+
+pub(crate) fn scan_workers(repo: &fori_repo::Repository, files: usize) -> usize {
+    // Linked checkouts commonly run in parallel. Leave small scans to the caller
+    // while keeping the normal worker budget for large scans.
+    let files = if repo.layout.git_dir == repo.layout.common_dir { files } else { files / 3 };
+    workers(files)
+}
 pub(crate) fn measure(fd: &OwnedFd, name: &[u8]) -> Result<Option<FileStat>> {
     match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(s) => Ok(Some(s.into())),
@@ -265,9 +272,6 @@ impl<'a> Directory<'a> {
         scratch: &mut Vec<u8>,
         flags: AtFlags,
     ) -> bool {
-        scratch.clear();
-        scratch.extend_from_slice(self.name);
-        scratch.push(b'/');
         let base = scratch.len();
         for file in &self.files {
             scratch.truncate(base);
@@ -278,6 +282,7 @@ impl<'a> Directory<'a> {
                 Err(_) => return false,
             };
         }
+        scratch.truncate(base);
         true
     }
     fn tracked(&self, name: &[u8]) -> Option<usize> {

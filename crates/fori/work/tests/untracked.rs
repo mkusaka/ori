@@ -81,12 +81,13 @@ fn check<H: HashKind>(mode: Untracked, setting: &str, expected_action: &str) {
 fn alternate<H: HashKind>(format: &str, mode: Untracked) {
     run(&["init", "-q", &format!("--object-format={format}")]);
     run(&["config", "status.showuntrackedfiles", if mode == Untracked::All { "all" } else { "normal" }]);
-    for dir in ["a/b", "new/deep", "empty"] {
+    for dir in ["a/b", "a/c", "new/deep", "empty"] {
         fs::create_dir_all(dir).expect("mkdir");
     }
     fs::write("a/b/file", []).expect("tracked");
     std::os::unix::fs::symlink("file", "a/b/link").expect("symlink");
-    run(&["add", "a/b/file", "a/b/link"]);
+    fs::write("a/c/file", []).expect("tracked sibling subtree");
+    run(&["add", "a/b/file", "a/b/link", "a/c/file"]);
     run(&["config", "core.untrackedCache", "true"]);
     run(&["status"]);
     run(&["status"]);
@@ -94,6 +95,9 @@ fn alternate<H: HashKind>(format: &str, mode: Untracked) {
     // symlink and a size change that doesn't touch the directory mtime.
     fs::write("a/b/file", b"changed").expect("edit");
     check::<H>(mode, "true", "keep");
+    fs::write("a/c/new", []).expect("invalidate one cached child");
+    check::<H>(mode, "true", "replace");
+    fs::remove_file("a/c/new").expect("remove untracked file");
     check::<H>(mode, "false", "remove");
     run(&["config", "--unset", "core.untrackedCache"]);
     fs::write("new/deep/file", []).expect("nested");

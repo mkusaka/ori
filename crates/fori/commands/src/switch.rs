@@ -2885,7 +2885,11 @@ fn install_checked<H: HashKind>(
             return Ok(true);
         }
     }
-    let mut work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
+    let mut work = if fresh && !prepared.has_filters() {
+        work.initial_population(&ctx.repo.config, ctx.repo.layout.git_dir != ctx.repo.layout.common_dir)
+    } else {
+        work
+    };
     let before_checkout = |work: &Worktree| -> Result<()> {
         if restore_saved {
             crate::sparse_checkout::verify_patterns(ctx, patterns.as_deref(), "am restore")?;

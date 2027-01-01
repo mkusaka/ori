@@ -3,7 +3,7 @@
 use fori_core::{Error, Result};
 use fori_repo::Layout;
 use rustix::{
-    fd::OwnedFd,
+    fd::{AsFd, OwnedFd},
     fs::{self, AtFlags, Dir, Mode, OFlags},
 };
 use std::{ffi::OsStr, io::Read, ops::Range, os::unix::ffi::OsStrExt};
@@ -20,7 +20,7 @@ impl Identity {
     fn of(s: fs::Stat) -> Self {
         Self { device: i128::from(s.st_dev), inode: s.st_ino, file: s.into() }
     }
-    fn at(fd: &OwnedFd, name: &OsStr) -> Result<Self> {
+    fn at(fd: impl AsFd, name: &OsStr) -> Result<Self> {
         fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW).map(Self::of).map_err(|e| Error::io("inspect", name, e.into()))
     }
     fn check(self, fd: &OwnedFd) -> Result<()> {
@@ -30,7 +30,7 @@ impl Identity {
         }
         Ok(())
     }
-    fn open(self, fd: &OwnedFd, name: &OsStr, flags: OFlags) -> Result<OwnedFd> {
+    fn open(self, fd: impl AsFd, name: &OsStr, flags: OFlags) -> Result<OwnedFd> {
         let child = fs::openat(fd, name, OPEN | flags, Mode::empty()).map_err(|e| Error::io("open", name, e.into()))?;
         self.check(&child)?;
         Ok(child)
@@ -93,7 +93,8 @@ impl Contents {
         let mut plan = Self { root, names: Vec::new(), entries: Vec::new() };
         let cwd = fs::stat(".").map_err(|e| Error::io("stat", ".", e.into()))?;
         let protected = [(i128::from(cwd.st_dev), cwd.st_ino), (i128::from(git.st_dev), git.st_ino)];
-        if !plan.collect(dir, root, scope, &protected, 0, &mut Vec::new())?
+        let entries = Dir::read_from(dir).map_err(|e| Error::io("read directory", ".", e.into()))?;
+        if !plan.collect(entries, root, scope, &protected, 0, &mut Vec::new())?
             || plan.entries.len() <= 1 && !matches!(scope, Scope::Submodule(_) | Scope::Linked)
         {
             return Ok(None);
@@ -104,7 +105,7 @@ impl Contents {
 
     fn collect(
         &mut self,
-        dir: &OwnedFd,
+        mut entries: Dir,
         id: Identity,
         scope: Scope<'_>,
         protected: &[(i128, u64)],
@@ -114,12 +115,12 @@ impl Contents {
         if depth > 128 || protected.contains(&(id.device, id.inode)) || id.device != self.root.device {
             return Ok(false);
         }
-        let entries = Dir::read_from(dir).map_err(|e| Error::io("read directory", ".", e.into()))?;
         let mut marker = depth != 0;
         let git = prefix.split(|&b| b == b'/').any(|part| part.eq_ignore_ascii_case(b".git"));
         let mut check_access = matches!(scope, Scope::Linked);
-        for entry in entries {
+        while let Some(entry) = entries.read() {
             let entry = entry.map_err(|e| Error::io("read directory", ".", e.into()))?;
+            let dir = entries.fd().map_err(|e| Error::io("inspect directory", ".", e.into()))?;
             let bytes = entry.file_name().to_bytes();
             if matches!(bytes, b"." | b"..") {
                 continue;
@@ -204,7 +205,9 @@ impl Contents {
                 let len = prefix.len();
                 prefix.extend_from_slice(bytes);
                 prefix.push(b'/');
-                if !self.collect(&sub, child, scope, protected, depth + 1, prefix)? {
+                // The checked child is a fresh descriptor with its own cursor.
+                let children = Dir::new(sub).map_err(|e| Error::io("read directory", name, e.into()))?;
+                if !self.collect(children, child, scope, protected, depth + 1, prefix)? {
                     return Ok(false);
                 }
                 prefix.truncate(len);

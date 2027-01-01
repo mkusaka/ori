@@ -444,7 +444,7 @@ pub(super) fn finish<H: HashKind>(
         follow: Follow::Dereference,
         message: &log,
     };
-    state::commit(ctx, store, edit, &committer, None, state)?;
+    state::commit(ctx, store, objects, edit, &committer, None, state)?;
     if rerere {
         crate::rerere::record::<H>(ctx)?;
     }
