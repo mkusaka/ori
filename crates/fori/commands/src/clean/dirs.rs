@@ -152,8 +152,11 @@ impl<H: HashKind> Walk<'_, H> {
                 empty = false;
                 continue;
             }
-            let selected =
-                if self.opts.implicit() { self.path.starts_with(prefix) } else { self.opts.selected(&self.path)? };
+            let selected = if self.opts.implicit() {
+                self.path.starts_with(prefix)
+            } else {
+                self.opts.selected(&self.path, true)?
+            };
             let ignored = self.opts.excluded(&self.path)
                 || !self.opts.all
                     && (self.rules.check(&self.path, true).is_some_and(|m| m.ignored)

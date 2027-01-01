@@ -2585,6 +2585,18 @@ def interactive_clean(r):
     assert not (r.root/'dir/drop').exists()
 
 
+def clean_directory_name(r):
+    seed(r)
+    r.write('dir', b'a file, not a directory\n')
+    r.write('tree/drop', b'untracked\n')
+    yield step('clean', '-fd', 'dir/')
+    yield step('clean', '-fdx', '--', str(r.root/'dir') + '/')
+    assert (r.root/'dir').exists()
+    yield step('clean', '-f', 'dir/', 'tree/')
+    assert (r.root/'dir').exists() and not (r.root/'tree').exists()
+    yield step('clean', '-f', 'dir/', 'dir')
+
+
 def listed_stashes(r):
     seed(r)
     for n, message in enumerate(('first', 'other', 'last')):
@@ -4302,6 +4314,7 @@ cases = {'options.end-of-options': end_of_options,
          'ordinary.stash-show-widths': stash_show_widths,
          'ordinary.reflog-numeric-widths': reflog_numeric_widths,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
+         'ordinary.clean-directory-name': clean_directory_name,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,
          'ordinary.reset-pick': operation('cherry-pick', False),
          'ordinary.reset-revert': operation('revert', False),

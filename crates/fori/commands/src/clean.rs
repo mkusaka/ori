@@ -16,7 +16,8 @@ struct Options {
     all: bool,
     ignored: bool,
     force: u8,
-    specs: Vec<Vec<u8>>,
+    /// Literal names, and whether each was given as "name/" and so never means a file.
+    specs: Vec<(Vec<u8>, bool)>,
     excludes: Option<fori_repo::Ignore>,
     interactive: bool,
     patterns: Option<fori_repo::Pathspec>,
@@ -26,8 +27,8 @@ impl Options {
     fn implicit(&self) -> bool {
         self.patterns.is_none() && self.specs.is_empty()
     }
-    fn selected(&self, name: &[u8]) -> Result<bool> {
-        if self.specs.iter().any(|spec| add::matches(spec, name)) {
+    fn selected(&self, name: &[u8], directory: bool) -> Result<bool> {
+        if self.specs.iter().any(|(spec, tree)| add::matches(spec, name) && (directory || !tree || spec != name)) {
             return Ok(true);
         }
         self.patterns.as_ref().map_or(Ok(false), |set| set.matches(name, None))
@@ -76,21 +77,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     protected = true;
                     continue;
                 }
+                let directory = word.ends_with(b"/");
                 if word.starts_with(b"/") {
                     let tail = std::path::Path::new(arg)
                         .strip_prefix(ctx.root()?)
                         .map_err(|_| Error::invalid("path outside repository"))?;
-                    opts.specs.push(add::normalize(
+                    let name = add::normalize(
                         b"",
                         if tail.as_os_str().is_empty() { b"." } else { tail.as_os_str().as_bytes() },
-                    )?);
+                    )?;
+                    opts.specs.push((name, directory));
                 } else if ctx.repo.config.pathspec_defaults.icase()?
                     || word == b":/"
                     || !word.starts_with(b":") && word.iter().any(|b| b"*?[\\".contains(b))
                 {
                     patterns.push(arg.clone());
                 } else {
-                    opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
+                    opts.specs.push((add::normalize(&ctx.repo.layout.prefix, word)?, directory));
                 }
             }
         }
@@ -131,7 +134,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         && opts.excludes.is_none()
         && opts.patterns.is_none()
         && !opts.dry
-        && let [name] = opts.specs.as_slice()
+        && let [(name, _)] = opts.specs.as_slice()
         && !name.is_empty()
         && !name.contains(&b'/')
         && ctx.repo.layout.prefix.is_empty()
@@ -184,8 +187,10 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
             rules.push(e.path.strip_suffix(b"/.gitignore").unwrap_or_default(), path.into(), &data);
         }
     }
-    let prefixes =
-        opts.patterns.as_ref().map_or_else(|| opts.specs.clone(), |spec| spec.literal_prefixes().unwrap_or_default());
+    let prefixes = opts.patterns.as_ref().map_or_else(
+        || opts.specs.iter().map(|(name, _)| name.clone()).collect(),
+        |spec| spec.literal_prefixes().unwrap_or_default(),
+    );
     let scope = if opts.excludes.is_none() {
         fori_work::ScanScope::new(&ctx.repo, &base.index, &prefixes)?
     } else {
@@ -217,7 +222,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
             if opts.force > 1
                 && opts.excludes.is_some()
                 && !opts.excluded(repo)
-                && (opts.implicit() || opts.selected(name)? || opts.selected(repo)?)
+                && (opts.implicit() || opts.selected(name, true)? || opts.selected(repo, true)?)
             {
                 return Err(Error::unsupported("exclusions inside nested repository"));
             }
@@ -228,7 +233,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         {
             continue;
         }
-        if !opts.implicit() && !opts.selected(name)? {
+        if !opts.implicit() && !opts.selected(name, false)? {
             continue;
         }
         if !opts.dirs
