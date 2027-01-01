@@ -775,7 +775,10 @@ fn reopened_pack_does_not_inherit_bytes_from_the_same_trailer() -> Test {
         let path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
         let mut pinned = store.reader();
+        let mut sequential = store.sequential_reader();
         let mut out = Vec::new();
+        assert_eq!(sequential.read(&tip, &mut out)?, ObjectKind::Blob);
+        assert_eq!(out, b"ab");
         assert_eq!(pinned.read(&tip, &mut out)?, ObjectKind::Blob);
         assert_eq!(out, b"ab");
         assert_eq!(store.read(&base, &mut out)?, ObjectKind::Blob);
@@ -801,6 +804,8 @@ fn reopened_pack_does_not_inherit_bytes_from_the_same_trailer() -> Test {
         };
         refused(store.read(&base, &mut out), &out);
         refused(store.read(&tip, &mut out), &out);
+        refused(sequential.read(&base, &mut out), &out);
+        refused(sequential.read(&tip, &mut out), &out);
         // A missing name causes the pinned reader to replace its catalog.
         assert!(pinned.header(&Id::null()).is_err());
         refused(pinned.read(&tip, &mut out), &out);

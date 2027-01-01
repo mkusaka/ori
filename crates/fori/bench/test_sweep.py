@@ -1,14 +1,25 @@
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-from many_worktrees import ROUNDS
+from many_worktrees import ROUNDS, run
 from sweep import GRAPHS, ROWS, row_name
 from sweep_summary import ARCHES, CALLS, SHARDS, joined
 
 
 class SweepResults(unittest.TestCase):
+    def test_writer_wait_observations_include_chained_children(self):
+        waits = []
+        wall, _, _ = run(sys.executable, [(None, [['-c', 'pass'], ['-c', 'pass']])], waits)
+        self.assertEqual([row['command'] for row in waits], ['-c', '-c'])
+        for row in waits:
+            self.assertLessEqual(0, row['spawn_ms'])
+            self.assertLessEqual(row['spawn_ms'], row['observed_ms'])
+            self.assertLessEqual(row['observed_ms'], wall)
+            self.assertGreater(row['minor_faults'], 0)
+
     def test_slow_rows_sort_first_and_missing_shard_fails(self):
         self.assertEqual(len(ROWS), 106)
         self.assertEqual(len(set(ROWS)), 106)

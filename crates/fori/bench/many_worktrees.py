@@ -33,7 +33,7 @@ ROUNDS = {
 }
 
 
-def run(binary, jobs):
+def run(binary, jobs, waits=None):
     """Start all agents, then release each agent's next command on exit."""
     running = {}
 
@@ -41,9 +41,11 @@ def run(binary, jobs):
         if command := next(commands, None):
             # Let the launcher use posix_spawn; a fork per agent distorts the startup floor.
             location = [] if cwd is None else ['-C', cwd]
+            spawned = time.perf_counter_ns() if waits is not None else 0
             child = sp.Popen([binary, *location, *command], close_fds=False,
                              stdin=sp.DEVNULL, stdout=sp.DEVNULL)
-            running[child.pid] = child, cwd, commands
+            spawn_ms = (time.perf_counter_ns() - spawned) / 1e6 if waits is not None else 0
+            running[child.pid] = child, cwd, commands, command[0], spawned, spawn_ms
 
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter_ns()
@@ -51,19 +53,29 @@ def run(binary, jobs):
         for cwd, commands in jobs:
             launch(cwd, iter(commands))
         while running:
-            pid, status = os.wait()
-            child, cwd, commands = running.pop(pid)
+            if waits is None:
+                pid, status = os.wait()
+            else:
+                pid, status, usage = os.wait4(-1, 0)
+            child, cwd, commands, command, spawned, spawn_ms = running.pop(pid)
+            if waits is not None:
+                waits.append(dict(command=command, spawn_ms=spawn_ms,
+                                  observed_ms=(time.perf_counter_ns() - spawned) / 1e6,
+                                  user_ms=usage.ru_utime * 1000, system_ms=usage.ru_stime * 1000,
+                                  minor_faults=usage.ru_minflt, major_faults=usage.ru_majflt,
+                                  input_blocks=usage.ru_inblock, output_blocks=usage.ru_oublock,
+                                  voluntary_switches=usage.ru_nvcsw, involuntary_switches=usage.ru_nivcsw))
             child.returncode = os.waitstatus_to_exitcode(status)
             if child.returncode:
                 raise sp.CalledProcessError(child.returncode, child.args)
             launch(cwd, commands)
     finally:
-        for child, _, _ in running.values():
+        for child, *_ in running.values():
             child.wait()
     return bench.child_milliseconds(start, before)
 
 
-def measure(args, root):
+def measure(args, root, waits=None):
     repo = bench.clone_checkout(args.git, args.source, root)
 
     def git(cwd, *words):
@@ -113,7 +125,12 @@ def measure(args, root):
                             run(args.git, [(tree, [ADD.split()]) for tree in trees])
                     if label == 'worktree-remove':
                         run(args.git, worktrees(ROUNDS['worktree-add'][0].split(), extra))
-                    sample = run(clients[arm], jobs)
+                    children = [] if waits is not None and recording else None
+                    sample = run(clients[arm], jobs, children)
+                    if children is not None:
+                        waits.append(dict(cache=cache, operation=label, round=i,
+                                          client=('git', 'fori', 'baseline')[arm], elapsed=sample,
+                                          children=children))
                     if recording:
                         for tree, data in zip(trees, inputs):
                             if label != 'add':
@@ -153,11 +170,15 @@ def main():
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--only', choices=ROUNDS, nargs='+')
     parser.add_argument('--json', type=Path, help='also save wall, user and system medians')
+    parser.add_argument('--wait-json', type=Path, help='save writer burst spawn and wait4 observations')
     args = parser.parse_args()
     if args.worktrees < 1 or args.rounds < 1:
         parser.error('worktree and round counts must be positive')
+    waits = [] if args.wait_json else None
     with tempfile.TemporaryDirectory(prefix='many-worktrees-') as scratch:
-        rows = measure(args, Path(scratch).resolve())
+        rows = measure(args, Path(scratch).resolve(), waits)
+    if args.wait_json:
+        args.wait_json.write_text(json.dumps(waits) + '\n')
     if args.json:
         args.json.write_text(json.dumps(rows) + '\n')
 

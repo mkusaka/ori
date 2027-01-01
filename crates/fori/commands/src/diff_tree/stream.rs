@@ -371,7 +371,8 @@ fn render<H: HashKind>(
     if !stdin && pending.is_empty() {
         return crate::help::usage_error(b"diff-tree");
     }
-    let trees = DisplayTrees::<_, false> { store: &store, visit_equal: paths.has_object_mode() };
+    let reader = std::cell::RefCell::new(store.sequential_reader());
+    let trees = DisplayTrees::<_, false> { reader: &reader, visit_equal: paths.has_object_mode() };
     let snapshot;
     let mut source = if paths.needs_attributes() {
         snapshot = crate::ls_files::snapshot::<H>(&ctx.repo)?;

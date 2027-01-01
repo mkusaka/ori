@@ -523,7 +523,14 @@ impl<'p, H: HashKind> Objects<'p, H> {
         ));
     }
 
-    fn descend(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize, buf: &mut Vec<u8>) -> Result<()> {
+    fn descend(
+        &mut self,
+        store: &ObjectStore<H>,
+        reader: Option<&mut fori_odb::Reader<'_, H>>,
+        id: Id<H>,
+        depth: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
         if self.boundary.is_some_and(|b| b.contains(&id)) {
             return Ok(());
         }
@@ -584,7 +591,11 @@ impl<'p, H: HashKind> Objects<'p, H> {
         if emit {
             self.record(id, ObjectKind::Tree)?;
         }
-        if store.read(&id, buf)? != ObjectKind::Tree {
+        let kind = match reader {
+            Some(reader) => reader.read(&id, buf)?,
+            None => store.read(&id, buf)?,
+        };
+        if kind != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
         }
         if prune {
@@ -614,11 +625,12 @@ impl<'p, H: HashKind> Objects<'p, H> {
     }
     fn tree(&mut self, store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
         self.path.clear();
-        self.tree_at_path(store, id, buf, None)
+        self.tree_at_path(store, &mut store.sequential_reader(), id, buf, None)
     }
     fn tree_at_path(
         &mut self,
         store: &ObjectStore<H>,
+        reader: &mut fori_odb::Reader<'_, H>,
         id: Id<H>,
         buf: &mut Vec<u8>,
         lazy: Option<&Context<'_>>,
@@ -629,7 +641,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
         }
         let mut refreshed = None;
         self.fetch(lazy, store, id, &mut refreshed)?;
-        self.descend(refreshed.as_ref().unwrap_or(store), id, 0, buf)?;
+        self.descend(refreshed.as_ref().unwrap_or(store), refreshed.is_none().then_some(&mut *reader), id, 0, buf)?;
         while let Some(e) = self.pending.pop() {
             let base = e.base;
             self.path.truncate(base);
@@ -666,7 +678,13 @@ impl<'p, H: HashKind> Objects<'p, H> {
             self.fetch(lazy, store, e.item.id, &mut refreshed)?;
             let store = refreshed.as_ref().unwrap_or(store);
             if e.item.mode == 0o040000 {
-                self.descend(store, e.item.id, e.depth.saturating_add(1), buf)?;
+                self.descend(
+                    store,
+                    refreshed.is_none().then_some(&mut *reader),
+                    e.item.id,
+                    e.depth.saturating_add(1),
+                    buf,
+                )?;
                 continue;
             }
             self.blob(store, e.item.id, e.depth.saturating_add(1))?;
@@ -749,6 +767,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
         display_count: bool,
     ) -> Result<usize> {
         let mut buf = Vec::new();
+        let mut reader = store.sequential_reader();
         if self.selection.is_some() {
             // Commit trees lose their explicit-root exemption before the
             // pending list is drained, even if also named by a tag.
@@ -770,7 +789,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 match kind {
                     ObjectKind::Commit => break,
                     ObjectKind::Tree => {
-                        self.tree_at_path(store, id, &mut buf, self.fetch_missing.then_some(ctx))?;
+                        self.tree_at_path(store, &mut reader, id, &mut buf, self.fetch_missing.then_some(ctx))?;
                         break;
                     }
                     ObjectKind::Blob => {
@@ -849,7 +868,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
         }
         for root in std::mem::take(&mut self.roots) {
             self.path.clear();
-            let result = self.tree_at_path(store, root, &mut buf, self.fetch_missing.then_some(ctx));
+            let result = self.tree_at_path(store, &mut reader, root, &mut buf, self.fetch_missing.then_some(ctx));
             ctx.out.write_all(&self.bytes).map_err(output_error)?;
             result?;
             self.bytes.clear();

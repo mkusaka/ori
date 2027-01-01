@@ -776,6 +776,12 @@ impl<H: HashKind> ObjectStore<H> {
             link_pack: None,
         }
     }
+    /// Reuse the catalog and inflater over a sequential walk. Strict reads
+    /// still check that the open pack is the file currently named on disk.
+    pub fn sequential_reader(&self) -> Reader<'_, H> {
+        Reader { pin: self.shows(), ..self.reader() }
+    }
+
     pub(super) fn with_reader<T>(&self, f: impl FnOnce(&mut Reader<'_, H>) -> Result<T>) -> Result<T> {
         let scratch = self.packs.scratch.lock().map_err(|_| invalid())?.take().unwrap_or_default();
         let mut reader = Reader { scratch, pin: false, ..self.reader() };

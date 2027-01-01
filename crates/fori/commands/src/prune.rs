@@ -1393,7 +1393,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     let mut store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     crate::refs::verify_stores::<H>(ctx, false)?;
-    let mut pending = plan_roots(ctx, &store, false, &[])?;
+    // Git's dry run does not load reachability roots until seeing a loose
+    // object. Keep write-side planning unchanged.
+    let defer_roots = opts.dry && opts.expiry != 0 && opts.tips.is_empty();
+    let mut pending = if defer_roots { Roots::empty() } else { plan_roots(ctx, &store, false, &[])? };
     let shallow = ctx.repo.layout.common_dir.join("shallow");
     let prior = Stamp::get(&shallow)?;
     if horizon.as_ref().is_some_and(|h| h.shallow != prior) {
@@ -1444,6 +1447,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         }
         Ok(())
     })?;
+    if defer_roots && (loose != 0 || prior.is_some() || partial) {
+        let mut normal = plan_roots(ctx, &store, false, &[])?;
+        normal.ordinary.append(&mut pending.ordinary);
+        normal.operations.append(&mut pending.operations);
+        pending = normal;
+    }
     // Bound the removal plan before calling out. storage_roots treats later
     // arrivals and replacements as roots, including their older dependencies.
     if let Some(limit) = &horizon {

@@ -55,6 +55,18 @@ def prune(r):
     yield step('fsck', '--full')
 
 
+def prune_dry_packed_only(r):
+    seed(r)
+    r.setup('repack', '-adq')
+    assert r.setup('count-objects').startswith(b'0 objects')
+    index = r.root / '.git/index'
+    saved = index.read_bytes()
+    r.write('.git/index', b'not an index')
+    yield step('prune', '-n')
+    assert index.read_bytes() == b'not an index'
+    r.write('.git/index', saved)
+
+
 def prune_packed(r):
     seed(r)
     yield step('prune-packed', '-n')
@@ -978,6 +990,7 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify, 'upkeep.reverse-reader'
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
          'upkeep.offset-tables': offset_tables, 'upkeep.midx': midx, 'upkeep.midx-reader': midx_reader, 'upkeep.bitmap-errors': bitmap_errors,
          'upkeep.repack': repack, 'upkeep.local-repack': local_repack, 'upkeep.prune': prune,
+         'upkeep.prune-dry-packed-only': prune_dry_packed_only,
          'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,
          'upkeep.maintain-refs': maintain_refs, 'upkeep.maintain-register': register,

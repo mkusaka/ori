@@ -512,6 +512,11 @@ impl<H: HashKind> ObjectStore<H> {
     fn destination(&self, id: &Id<H>) -> Result<PathBuf> {
         let path = loose_path(&self.root, id);
         let dir = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
+        // Even an EEXIST mkdir takes the shared objects directory's write
+        // lock on Linux. Publication still opens the bucket with NOFOLLOW.
+        if dir.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
+            return Ok(path);
+        }
         match fs::create_dir(dir) {
             Ok(()) if self.options.shared_repository != 0 => match fanout_dir(dir) {
                 Ok(file) => share_file(&file, dir, self.options.shared_repository)?,

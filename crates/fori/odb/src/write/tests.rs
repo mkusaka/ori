@@ -144,6 +144,9 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let source = batch.pending.get(&id).ok_or("not staged")?;
     let dest = store.destination(&id)?;
     let dir = dest.parent().ok_or("missing fanout")?;
+    let inode = dir.symlink_metadata()?.ino();
+    assert_eq!(store.destination(&id)?, dest);
+    assert_eq!(dir.symlink_metadata()?.ino(), inode);
     let mut cached = None;
     store.publish_in(&id, source, &dest, true, Some(&mut cached))?;
     fs::remove_file(&dest)?;

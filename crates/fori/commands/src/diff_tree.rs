@@ -1146,11 +1146,11 @@ pub(crate) fn status_patch<H: HashKind>(
 
 // A tree-to-tree display can represent duplicate records. Never enable
 // this on the shared staging reader used to construct an index.
-struct DisplayTrees<'a, H: HashKind, const DUPLICATES: bool> {
-    store: &'a fori_odb::ObjectStore<H>,
+struct DisplayTrees<'r, 'a, H: HashKind, const DUPLICATES: bool> {
+    reader: &'r std::cell::RefCell<fori_odb::Reader<'a, H>>,
     visit_equal: bool,
 }
-impl<H: HashKind, const DUPLICATES: bool> fori_diff::ReadTrees<H> for DisplayTrees<'_, H, DUPLICATES> {
+impl<H: HashKind, const DUPLICATES: bool> fori_diff::ReadTrees<H> for DisplayTrees<'_, '_, H, DUPLICATES> {
     const DISPLAY_DUPLICATES: bool = DUPLICATES;
 
     fn visit_equal_leaves(&self) -> bool {
@@ -1158,7 +1158,11 @@ impl<H: HashKind, const DUPLICATES: bool> fori_diff::ReadTrees<H> for DisplayTre
     }
 
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
-        stage::Store(self.store).read_tree(id, out)
+        let mut reader = self.reader.try_borrow_mut().map_err(|_| Error::invalid("recursive tree read"))?;
+        if reader.read(&id, out)? != ObjectKind::Tree {
+            return Err(Error::corrupt("expected tree"));
+        }
+        Ok(())
     }
 }
 
@@ -1528,7 +1532,8 @@ fn compare_with_ancestry<H: HashKind>(
         } else {
             AttrWalk::TwoTrees
         };
-        let trees = DisplayTrees::<_, true> { store: &store, visit_equal: paths.has_object_mode() };
+        let reader = std::cell::RefCell::new(store.sequential_reader());
+        let trees = DisplayTrees::<_, true> { reader: &reader, visit_equal: paths.has_object_mode() };
         let snapshot;
         let mut source = if paths.needs_attributes() {
             let base = if let Some((base, _)) = &index {
@@ -1556,7 +1561,7 @@ fn compare_with_ancestry<H: HashKind>(
         };
         if let Some((base, _)) = &index {
             let intent = if opts.hide_intent { Intent::Hide } else { Intent::Show };
-            let strict = DisplayTrees::<_, false> { store: &store, visit_equal: trees.visit_equal };
+            let strict = DisplayTrees::<_, false> { reader: &reader, visit_equal: trees.visit_equal };
             staged(&strict, before, &base.index, intent, emit)?;
         } else if let Some(levels) = opts.tree_levels {
             fori_diff::tree_to_tree_bounded(
