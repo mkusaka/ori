@@ -469,15 +469,18 @@ def bundle(r):
 
 
 def bundle_create(r):
+    r.setup('commit', '--allow-empty', '-qm', 'empty')
+    r.setup('repack', '-ad')
+    # A commit and its tree are stored in the order of the walk, and both clients copy the
+    # stored records: the normal state check compares the file byte for byte.
+    yield step('bundle', 'create', 'out.bundle', '--all')
+    patch_payload.verify_bundle(r, (r.cwd / 'out.bundle').read_bytes())
     r.write('file', b'one\n')
     r.setup('add', 'file')
     r.setup('commit', '-qm', 'root')
     yield step('bundle', 'create', '--version=3', '-', 'HEAD')
-    # Without a pack the file is compared byte for byte by the normal state check.
-    yield step('bundle', 'create', 'out.bundle', '--all')
-    patch_payload.verify_bundle(r, (r.cwd / 'out.bundle').read_bytes())
     r.setup('repack', '-ad')
-    # Stored records are copied in the order of their pack, not of the walk: compare the contents.
+    # Now the order of the pack differs from that of the walk: compare the contents.
     yield step('bundle', 'create', '-', '--all')
     yield step('bundle', 'create', '--version=3', '-', 'HEAD')
 
