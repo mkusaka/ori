@@ -111,11 +111,12 @@ impl Contents {
         depth: usize,
         prefix: &mut Vec<u8>,
     ) -> Result<bool> {
-        if depth > 32 || protected.contains(&(id.device, id.inode)) || id.device != self.root.device {
+        if depth > 128 || protected.contains(&(id.device, id.inode)) || id.device != self.root.device {
             return Ok(false);
         }
         let entries = Dir::read_from(dir).map_err(|e| Error::io("read directory", ".", e.into()))?;
         let mut marker = depth != 0;
+        let git = prefix.split(|&b| b == b'/').any(|part| part.eq_ignore_ascii_case(b".git"));
         let mut check_access = matches!(scope, Scope::Linked);
         for entry in entries {
             let entry = entry.map_err(|e| Error::io("read directory", ".", e.into()))?;
@@ -123,7 +124,9 @@ impl Contents {
             if matches!(bytes, b"." | b"..") {
                 continue;
             }
-            if self.entries.len() >= 100_000 || self.names.len() > 8 * 1024 * 1024 || bytes.ends_with(b".lock") {
+            // A lock of a repository means that Git is at work there. Elsewhere
+            // it is an ordinary file, such as Cargo.lock.
+            if self.entries.len() >= 10_000_000 || git && bytes.ends_with(b".lock") {
                 return Ok(false);
             }
             // Only a nonempty directory needs write access to unlink its children.
@@ -137,7 +140,13 @@ impl Contents {
                     marker = true;
                     continue;
                 }
-                if bytes.eq_ignore_ascii_case(b".git") || bytes.eq_ignore_ascii_case(b"HEAD") {
+                // As in Git, a linked worktree goes with every repository in it.
+                // One inside a submodule, even a bare one, is not absorbed: refuse.
+                if matches!(scope, Scope::Submodule(_))
+                    && (bytes.eq_ignore_ascii_case(b".git")
+                        || bytes.eq_ignore_ascii_case(b"HEAD")
+                            && fs::statat(dir, "objects", AtFlags::SYMLINK_NOFOLLOW).is_ok())
+                {
                     return Ok(false);
                 }
             }

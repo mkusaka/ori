@@ -1288,15 +1288,19 @@ echo post >>.git/seen"#,
             .output()?;
         assert_eq!(outside.status.code(), Some(1));
         assert!(outside.stdout.is_empty());
-        self.write("linked/busy.lock", b"peer")?;
+        // Only the lock of a repository is a sign of work, not a lock file of another tool.
+        self.setup(&["init", "-q", "linked/nested"])?;
+        self.write("linked/HEAD", b"plain file")?;
+        self.write("linked/Cargo.lock", b"plain file")?;
+        self.write("linked/nested/.git/index.lock", b"peer")?;
         let remove = ["worktree", "remove", "--force", "linked"];
         assert!(!self.command(true)?.args(remove).output()?.status.success());
-        assert_eq!(fs::read(self.dir.join("linked/busy.lock"))?, b"peer");
+        assert_eq!(fs::read(self.dir.join("linked/nested/.git/index.lock"))?, b"peer");
         assert_eq!(
             self.setup(&["-C", "linked", "rev-parse", "HEAD"])?.stdout,
             self.setup(&["rev-parse", "HEAD"])?.stdout
         );
-        fs::remove_file(self.dir.join("linked/busy.lock"))?;
+        fs::remove_file(self.dir.join("linked/nested/.git/index.lock"))?;
         self.driver(&remove)?;
         assert!(!self.dir.join("linked").exists());
         Ok(())
