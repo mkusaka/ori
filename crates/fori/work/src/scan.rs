@@ -939,10 +939,15 @@ pub(crate) fn image_listing<'a, H: HashKind>(
     image_walk(repo, image, mode, rules, cache, None, (None, ScanScope::default())).map(|(scan, _)| scan)
 }
 
-/// `clean -x -e` must prune explicit exclusions before opening untracked
-/// directories, without consulting any per-directory ignore files.
-pub fn scan_excluding<H: HashKind>(repo: &Repository, image: &fori_index::Image<H>, rules: Ignore) -> Result<Scan> {
-    image_listing(repo, image, Untracked::Unfiltered, rules, None)
+/// Clean needs index names to exclude tracked paths, not their current stats.
+pub fn list_untracked<H: HashKind>(
+    repo: &Repository,
+    image: &fori_index::Image<H>,
+    mode: Untracked,
+    rules: Ignore,
+    scope: ScanScope<'_>,
+) -> Result<crate::Paths> {
+    image_walk(repo, image, mode, rules, None, None, (Some(Listing::default()), scope)).map(|(scan, _)| scan.untracked)
 }
 
 /// Scan with the exact external rules the caller observed, without UNTR.

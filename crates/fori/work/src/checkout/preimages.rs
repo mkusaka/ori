@@ -15,7 +15,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-type Identity = (u64, u64);
+pub(super) type Identity = (u64, u64);
 
 #[allow(clippy::unnecessary_cast)]
 pub(super) fn identity(stat: &fs::Stat) -> Identity {
@@ -144,10 +144,16 @@ impl Preimages {
         dir: BorrowedFd<'_>,
         leaf: &[u8],
         mut expected: Input,
+        parent: &mut Option<Identity>,
     ) -> rustix::io::Result<bool> {
         let Some(slot) = self.slots.get(name) else {
             // Only a merge may deliberately omit unproven paths from its backup set.
             return if self.local { Err(Errno::INVAL) } else { Ok(false) };
+        };
+        // Siblings share the pinned descriptor, whose device and inode cannot change.
+        let parent = match *parent {
+            Some(id) => id,
+            None => *parent.insert(identity(&fs::fstat(dir)?)),
         };
         match fs::renameat_with(dir, leaf, &self.directory, slot.leaf.as_str(), RenameFlags::NOREPLACE) {
             Ok(()) => (),
@@ -171,7 +177,7 @@ impl Preimages {
             fs::renameat_with(&self.directory, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE)?;
             return Err(Errno::AGAIN);
         }
-        slot.parent.set(identity(&fs::fstat(dir)?)).map_err(|_| Errno::EXIST)?;
+        slot.parent.set(parent).map_err(|_| Errno::EXIST)?;
         slot.moved.set(held).map_err(|_| Errno::EXIST)?;
         if held.metadata.nlink > 1 {
             self.links.lock().map_err(|_| Errno::AGAIN)?.insert(held.identity, held);

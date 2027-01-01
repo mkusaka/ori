@@ -471,7 +471,9 @@ impl<'a> Directory<'a> {
         fold: bool,
     ) -> Result<()> {
         let len = prefix.len();
-        for file in &self.files {
+        // A listing has no slots: it needs names only.
+        let files = if out.is_empty() { &[][..] } else { &self.files };
+        for file in files {
             if len != 0 {
                 prefix.push(b'/');
             }

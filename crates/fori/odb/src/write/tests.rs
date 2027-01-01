@@ -39,6 +39,7 @@ fn blob_pages_keep_order_and_publish_only_on_commit() -> std::result::Result<(),
     let mut retry = store.transaction();
     assert_eq!(retry.write_blobs(&input)?, ids);
     assert!(retry.pending.is_empty());
+    assert_eq!(retry.reused_loose.len(), 46);
     fs::remove_file(loose_path(&root, &ids[1]))?;
     assert!(retry.commit().is_err());
     fs::remove_dir_all(root)?;
@@ -54,6 +55,13 @@ fn freshening_a_detached_loose_inode_does_not_authorize_reuse() -> std::result::
     let id = store.write(ObjectKind::Blob, b"existing loose bytes")?;
     let path = loose_path(&root, &id);
     let held = fs::File::open(&path)?;
+    let mut batch = store.transaction();
+    assert_eq!(batch.write(ObjectKind::Blob, b"existing loose bytes")?, id);
+    held.set_modified(std::time::UNIX_EPOCH)?;
+    assert_eq!(batch.write(ObjectKind::Blob, b"existing loose bytes")?, id);
+    assert_eq!(held.metadata()?.modified()?, std::time::UNIX_EPOCH);
+    batch.commit()?;
+    assert!(held.metadata()?.modified()? > std::time::UNIX_EPOCH);
     assert!(touch_open_loose(&path, &held));
     fs::remove_file(&path)?;
     assert!(renew(&held).is_ok());

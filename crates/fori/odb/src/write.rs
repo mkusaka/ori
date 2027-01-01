@@ -124,7 +124,7 @@ pub struct Transaction<'a, H: HashKind> {
     pending: std::collections::BTreeMap<Id<H>, Staged>,
     catalog: Option<std::sync::Arc<super::pack::Snapshot<H>>>,
     touched: Vec<PackUse<H>>,
-    reused_loose: Vec<Id<H>>,
+    reused_loose: std::collections::BTreeSet<Id<H>>,
     fanout: Option<[bool; 256]>,
     compressor: Option<Deflate>,
 }
@@ -187,6 +187,11 @@ impl<H: HashKind> Transaction<'_, H> {
         })
     }
     fn existing(&mut self, id: &Id<H>, batch: usize) -> Result<bool> {
+        // Several paths can reuse the same loose object. Refresh it once
+        // here and once at commit, which also checks that it is still named.
+        if self.reused_loose.contains(id) {
+            return Ok(true);
+        }
         if self.catalog.is_none() {
             let snapshot = self.store.indexes(false)?;
             let snapshot = if snapshot.changed() { self.store.indexes(true)? } else { snapshot };
@@ -220,7 +225,7 @@ impl<H: HashKind> Transaction<'_, H> {
         let found = self.fanout.as_ref().is_none_or(|dirs| dirs[usize::from(*first)])
             && self.store.dirs().any(|root| touch_loose(&loose_path(root, id)));
         if found {
-            self.reused_loose.push(*id);
+            self.reused_loose.insert(*id);
         }
         Ok(found)
     }
@@ -433,7 +438,7 @@ impl<H: HashKind> ObjectStore<H> {
             pending: Default::default(),
             catalog: None,
             touched: Vec::new(),
-            reused_loose: Vec::new(),
+            reused_loose: Default::default(),
             fanout: None,
             compressor: None,
         }

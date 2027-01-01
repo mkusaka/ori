@@ -791,6 +791,7 @@ impl Worktree {
         &self,
         name: &'a [u8],
         parent: &mut Option<(&'a [u8], OwnedFd)>,
+        parent_id: &mut Option<super::preimages::Identity>,
         expected: Option<crate::FileStat>,
         removed_links: u64,
     ) -> Result<bool> {
@@ -824,7 +825,7 @@ impl Worktree {
                         return Ok(false);
                     }
                     if let Some(saved) = &self.preimages
-                        && saved.save(name, dir, leaf, input)?
+                        && saved.save(name, dir, leaf, input, parent_id)?
                     {
                         return Ok(true);
                     }
@@ -1000,34 +1001,33 @@ impl Worktree {
 
     /// Prove that a planned removal can be reconstructed from the raw index
     /// blob without invoking a clean or smudge driver during recovery.
-    pub fn matches_blob<H: HashKind>(
+    pub fn match_blobs<'a, H: HashKind>(
         &self,
-        name: RepoPath<'_>,
-        expected: crate::FileStat,
-        id: fori_core::Id<H>,
-    ) -> Result<bool> {
+    ) -> impl FnMut(RepoPath<'a>, crate::FileStat, fori_core::Id<H>) -> Result<bool> {
         use std::io::Read;
-        let fail = |e| Error::io("read merge preimage", path(name.as_bytes()), e);
-        let fd = self
-            .at(name.as_bytes(), |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::NONBLOCK, Mode::empty()))
-            .map_err(|e| fail(e.into()))?;
-        let mut file = File::from(fd);
-        let stat = fs::fstat(&file).map_err(|e| fail(e.into()))?;
-        if crate::FileStat::from(stat) != expected || expected.mode & 0o170000 != 0o100000 {
-            return Ok(false);
+        let mut parent = None;
+        move |name, expected, id| {
+            let fail = |e| Error::io("read merge preimage", path(name.as_bytes()), e);
+            let (dir, leaf) = self.sibling(name.as_bytes(), &mut parent).map_err(|e| fail(e.into()))?;
+            let fd = fs::openat(dir, leaf, flags() | OFlags::NONBLOCK, Mode::empty()).map_err(|e| fail(e.into()))?;
+            let mut file = File::from(fd);
+            let stat = fs::fstat(&file).map_err(|e| fail(e.into()))?;
+            if crate::FileStat::from(stat) != expected || expected.mode & 0o170000 != 0o100000 {
+                return Ok(false);
+            }
+            let mut left = stat.st_size as u64;
+            let mut hash = fori_core::ObjectHasher::<H>::new(fori_core::ObjectKind::Blob, left);
+            let mut data = [0; 8192];
+            while left > 0 {
+                let size = left.min(data.len() as u64) as usize;
+                file.read_exact(&mut data[..size]).map_err(fail)?;
+                hash.update(&data[..size]);
+                left -= size as u64;
+            }
+            Ok(file.read(&mut data).map_err(fail)? == 0
+                && hash.finish()? == id
+                && crate::FileStat::from(fs::fstat(&file).map_err(|e| fail(e.into()))?) == expected)
         }
-        let mut left = stat.st_size as u64;
-        let mut hash = fori_core::ObjectHasher::<H>::new(fori_core::ObjectKind::Blob, left);
-        let mut data = [0; 8192];
-        while left > 0 {
-            let size = left.min(data.len() as u64) as usize;
-            file.read_exact(&mut data[..size]).map_err(fail)?;
-            hash.update(&data[..size]);
-            left -= size as u64;
-        }
-        Ok(file.read(&mut data).map_err(fail)? == 0
-            && hash.finish()? == id
-            && crate::FileStat::from(fs::fstat(&file).map_err(|e| fail(e.into()))?) == expected)
     }
 
     /// Recovery must never replace a peer that filled the gap after discard.
@@ -1326,13 +1326,20 @@ impl Worktree {
         // Keep depth order, opening and pruning each sibling run just once.
         for siblings in plan.removals.chunk_by(|a, b| directory(a.as_bytes()) == directory(b.as_bytes())) {
             let mut parent = None;
+            let mut parent_id = None;
             let mut last_removed = None;
             for name in siblings {
                 let observed = expected.next().flatten();
                 let links = observed
                     .filter(|f| f.nlink > 1 && f.mode & 0o170000 != 0o040000)
                     .map(|f| removed_links.entry((f.stat.dev, f.stat.ino)).or_insert(0u64));
-                if self.remove_cached(name.as_bytes(), &mut parent, observed, links.as_deref().copied().unwrap_or(0))? {
+                if self.remove_cached(
+                    name.as_bytes(),
+                    &mut parent,
+                    &mut parent_id,
+                    observed,
+                    links.as_deref().copied().unwrap_or(0),
+                )? {
                     if let Some(n) = links {
                         *n += 1;
                     }
@@ -1494,7 +1501,7 @@ fn removals_keep_the_startup_directory_and_changed_files() -> std::result::Resul
     std::fs::write(root.join("file"), b"planned")?;
     let planned = tree.stat(RepoPath::new(b"file")?)?.ok_or_else(missing)?;
     std::fs::write(root.join("file"), b"editor change")?;
-    assert!(!tree.remove_cached(b"file", &mut None, Some(planned), 0)?);
+    assert!(!tree.remove_cached(b"file", &mut None, &mut None, Some(planned), 0)?);
     assert_eq!(std::fs::read(root.join("file"))?, b"editor change");
     let file = root.join("file");
     let written = fori_index::StatData::from(&std::fs::metadata(&file)?);

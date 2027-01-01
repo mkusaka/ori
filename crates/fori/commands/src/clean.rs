@@ -190,21 +190,16 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     .with_leading_directory(
         opts.patterns.as_ref().map_or(&ctx.repo.layout.prefix, fori_repo::Pathspec::leading_directory),
     );
-    let filtered = || {
-        fori_work::scan_scoped_with_ignore(&ctx.repo, &base.index, Untracked::All, rules.clone(), scope)
-            .map(|(scan, _)| scan)
-    };
-    let list = if opts.all
-        && let Some(excludes) = &opts.excludes
-    {
-        fori_work::scan_excluding(&ctx.repo, &base.index, excludes.clone())?
-    } else if opts.all || opts.ignored {
-        fori_work::scan_scoped(&ctx.repo, &base.index, Untracked::Unfiltered, scope)?
+    let filtered = || fori_work::list_untracked(&ctx.repo, &base.index, Untracked::All, rules.clone(), scope);
+    let list = if opts.all || opts.ignored {
+        // -x -e prunes explicit exclusions without reading .gitignore.
+        let excludes = opts.all.then(|| opts.excludes.clone()).flatten().unwrap_or_default();
+        fori_work::list_untracked(&ctx.repo, &base.index, Untracked::Unfiltered, excludes, scope)?
     } else {
         filtered()?
     };
     let ordinary = opts.ignored.then(filtered).transpose()?;
-    let visible: Vec<_> = ordinary.iter().flat_map(|s| s.untracked.iter()).collect();
+    let visible: Vec<_> = ordinary.iter().flat_map(|paths| paths.iter()).collect();
     let prefix = ctx.repo.layout.prefix.as_slice();
     let mut attrs = if opts.patterns.as_ref().is_some_and(fori_repo::Pathspec::needs_attributes) {
         if std::env::var_os("GIT_ATTR_SOURCE").is_some() || ctx.repo.config.raw("attr.tree").is_some() {
@@ -241,7 +236,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     let mut linked = std::collections::BTreeSet::new();
     let mut nested = std::collections::BTreeSet::new();
     let mut found = work_path::Siblings::default();
-    for name in list.untracked.iter() {
+    for name in list.iter() {
         if let Some(repo) = name.strip_suffix(b"/") {
             nested.insert(repo);
             if opts.force > 1 && opts.excludes.is_some() && !opts.excluded(repo) && selected(name, true)? {

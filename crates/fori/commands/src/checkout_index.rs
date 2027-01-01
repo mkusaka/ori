@@ -767,6 +767,7 @@ pub(super) fn merge_preimages<H: HashKind>(
         .filter_map(|(path, file)| file.map(|f| (path.as_bytes(), f)))
         .collect();
     let mut cursor = base.index.cursor();
+    let mut matches_blob = work.match_blobs();
     let mut proven = Vec::with_capacity(plan.edits.len());
     for (path, _) in &plan.edits {
         let name = path.as_bytes();
@@ -778,7 +779,7 @@ pub(super) fn merge_preimages<H: HashKind>(
             && !entry.flags.intent_to_add
             && entry.mode == if file.mode & 0o100 != 0 { 0o100755 } else { 0o100644 }
         {
-            work.matches_blob(*path, *file, entry.id)?.then_some(entry.id)
+            matches_blob(*path, *file, entry.id)?.then_some(entry.id)
         } else {
             None
         };
