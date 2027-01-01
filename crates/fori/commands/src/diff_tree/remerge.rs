@@ -41,6 +41,27 @@ impl LogDiff {
         self.remerge_from(ctx, store, minimum, (commit.tree, commit.parents()), overrides, out)
     }
 
+    pub(crate) fn remerge_follow<H: HashKind>(
+        &mut self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        source: (Id<H>, impl Iterator<Item = Id<H>>),
+        overrides: Option<&fori_history::Overrides<H>>,
+        (path, out): (&[u8], &mut Vec<u8>),
+    ) -> Result<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = fori_repo::Pathspec::parse_with(
+            b"",
+            &[std::ffi::OsStr::from_bytes(path).into()],
+            fori_repo::PathspecDefaults { literal: Some(true), ..Default::default() },
+        )?;
+        let saved = std::mem::replace(&mut self.paths, path);
+        let result = self.remerge_from(ctx, store, minimum, source, overrides, out);
+        self.paths = saved;
+        result
+    }
+
     pub(super) fn remerge_from<H: HashKind>(
         &self,
         ctx: &Context<'_>,
@@ -55,7 +76,7 @@ impl LogDiff {
         };
         let plan = self.reconstruct(ctx, store, [a, b], overrides)?;
         let mut output = self.output(store, minimum, out);
-        output.queue_remerge(plan, tree)?;
+        output.queue_remerge((&ctx.repo, &ctx.overrides), plan, tree)?;
         output.flush()?;
         Ok(output.render.selected)
     }
@@ -96,16 +117,38 @@ impl LogDiff {
 impl<H: HashKind> Output<'_, '_, H> {
     pub(super) fn queue_remerge(
         &mut self,
+        (repo, config): super::WorktreeAttrs<'_>,
         Reconstruction { merged, left, right }: Reconstruction<H>,
         tree: Id<H>,
     ) -> Result<()> {
+        let snapshot;
+        let store = self.store;
+        let mut attributes = if self.paths.needs_attributes() {
+            if self.paths.has_object_mode() {
+                return Err(Error::unsupported("remerge diff attributes with object modes"));
+            }
+            snapshot = crate::ls_files::snapshot::<H>(repo)?;
+            Some(crate::check_attr::PathAttributes::new(repo, config, &snapshot.index, |id, buf| {
+                store.read(id, buf).map(drop)
+            })?)
+        } else {
+            None
+        };
         let mut plan = merged.plan;
         // Even when quick mode skips the tree walk, conflict notifications can select a heading.
         if self.begin_comparison() {
             let trees = Trees(&plan, self.store);
             let opts = self.opts;
             let emit = |c: Change<'_, H>| {
-                if !self.accept_tree_pair() || !self.matches_entry(&c, None)? {
+                if !self.accept_tree_pair() {
+                    return Ok(());
+                }
+                let resolved = attributes
+                    .as_mut()
+                    .map(|attrs| super::AttrWalk::TwoTrees.resolve(attrs, self.paths, c.path))
+                    .transpose()?
+                    .flatten();
+                if !self.matches_entry(&c, resolved.as_ref())? {
                     return Ok(());
                 }
                 if c.before == c.after {
@@ -120,7 +163,19 @@ impl<H: HashKind> Output<'_, '_, H> {
             if opts.recursive {
                 opts.walk(&trees, Some(merged.root), Some(tree), emit)?;
                 let source = if opts.reverse { tree } else { merged.root };
-                self.queue.unchanged(&trees, Some(source), |path| self.paths.matches(path, None), opts)?;
+                self.queue.unchanged(
+                    &trees,
+                    Some(source),
+                    |path| {
+                        let resolved = attributes
+                            .as_mut()
+                            .map(|attrs| super::AttrWalk::TwoTrees.resolve(attrs, self.paths, path))
+                            .transpose()?
+                            .flatten();
+                        self.paths.matches(path, resolved.as_ref())
+                    },
+                    opts,
+                )?;
             } else {
                 super::top_level(&trees, Some(merged.root), Some(tree), opts.top_sources(), emit)?;
             }
@@ -133,7 +188,12 @@ impl<H: HashKind> Output<'_, '_, H> {
         }
         for message in std::mem::take(&mut plan.messages) {
             let Some(path) = message.paths.first() else { return Err(Error::corrupt("empty merge message")) };
-            if !self.paths.matches(path, None)? || message.kind == fori_diff::merge::Kind::AutoMerging {
+            let resolved = attributes
+                .as_mut()
+                .map(|attrs| super::AttrWalk::TwoTrees.resolve(attrs, self.paths, path))
+                .transpose()?
+                .flatten();
+            if !self.paths.matches(path, resolved.as_ref())? || message.kind == fori_diff::merge::Kind::AutoMerging {
                 continue;
             }
             let path = path.clone();

@@ -321,6 +321,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSta
     if !o.all && !o.annotate {
         cutoff.0 = u64::MAX;
         for arg in o.args {
+            let (spec, path) = revision::split_path(arg);
+            if path.is_none()
+                && (spec.ends_with(b"^!")
+                    || spec.ends_with(b"^@")
+                    || spec.ends_with(b"^-")
+                    || spec.iter().rposition(|b| !b.is_ascii_digit()).is_some_and(|end| spec[..=end].ends_with(b"^-")))
+            {
+                eprintln!("Could not get sha1 for {}. Skipping.", String::from_utf8_lossy(arg));
+                continue;
+            }
             let rev = match revision::resolve::<H>(ctx, arg) {
                 Ok(rev) => rev,
                 Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_)) => {

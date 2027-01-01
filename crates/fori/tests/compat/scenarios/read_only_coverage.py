@@ -15,6 +15,11 @@ def history_tree_entries(r):
     yield step('log', '-1', '-p', 'HEAD', 'a')
     yield step('log', '-1', '-p', '--full-diff', 'HEAD', 'a')
     yield step('show', 'HEAD', 'dir/file')
+    yield step('log', '--name-only', '-s', '--format=%h', 'HEAD')
+    yield step('log', '--follow', '--boundary', '-1', '-p', '--oneline', '--', 'dir/file')
+    yield step('log', '-g', '--expand-tabs=4', '-m', '-1', 'HEAD')
+    yield step('diff-index', '--check', '--patch-with-stat', '--summary', 'HEAD^')
+    yield step('merge-tree', '--write-tree', '--quiet', 'HEAD^', 'HEAD')
     for name in ('HEAD', 'HEAD^{tree}', 'HEAD:dir/file'):
         yield step('show', '--children', name)
         yield step('show', '--walk-reflogs', name)
@@ -23,9 +28,17 @@ def history_tree_entries(r):
     r.setup('add', 'dir/sub')
     r.setup('commit', '-qm', 'nested markdown')
     r.write('dir/shallow.md', b'match\n')
-    r.setup('add', 'dir/shallow.md')
+    r.write('context.txt', b'Start\n match\n\x0c\nNext\n')
+    r.setup('add', 'dir/shallow.md', 'context.txt')
     r.setup('commit', '-qm', 'shallow markdown')
+    yield step('grep', '-W', '-F', 'match', '--', 'context.txt')
+    r.setup('rm', 'context.txt')
+    yield step('ls-files', '--with-tree=HEAD', '--', 'context.txt')
+    yield step('ls-files', '--with-tree=HEAD', '-d', '--', 'context.txt')
     yield step('log', '-n2', '--graph', '--oneline', '--', ':(top,glob)*/*.md')
+    yield step('log', '-n2', '--graph', '--log-size', '--oneline')
+    yield step('rev-list', '-2', '--graph', '--header', 'HEAD', '--', 'dir/file')
+    yield step('rev-list', '-2', '--graph', '--format=%h', 'HEAD')
     yield step('log', '-n2', '--graph', '--oneline', '--', ':(top,glob)**/*.md')
     yield step('rev-list', '--objects', 'HEAD', '--', 'dir/sub', 'dir/shallow.md')
     yield step('rev-list', '--objects', '--filter=blob:none', 'HEAD', '--', 'dir')
@@ -51,9 +64,12 @@ def revision_dates(r):
     r.write('a', b'third\n')
     r.setup('commit', '-qam', 'third')
     yield step('rev-list', '--simplify-by-decoration', 'HEAD')
+    yield step('rev-list', '-2', '--format=%(describe:tags,abbrev=4)', 'HEAD')
+    yield step('name-rev', 'HEAD^!', 'HEAD')
     yield step('rev-list', '--bisect', '-n1', '--timestamp', 'HEAD')
     yield step('rev-list', '--bisect', '-n3', '--count', 'HEAD')
     yield step('rev-list', '--bisect', '-n0', '--count', 'HEAD')
+    yield step('rev-list', '--bisect', '--format=%s', 'HEAD^..HEAD')
     yield step('rev-list', '-2', '--pretty=email', 'HEAD')
     yield step('rev-list', '-2', '--pretty=mboxrd', 'HEAD')
     yield step('rev-list', '--max-count=1', '--use-bitmap-index', '--grep=first', 'HEAD')
@@ -68,6 +84,8 @@ def blame_source_number(r):
     yield step('blame', '--show-number', '-s', '--', 'a')
     yield step('blame', '--score-debug', '--', 'a')
     yield step('blame', '--incremental', '--show-stats', '--', 'a')
+    yield step('blame', '--show-stats', 'HEAD', '--', 'a')
+    yield step('blame', '--show-stats', 'HEAD..HEAD', '--', 'a')
 
 
 def patch_diff_options(r):
@@ -77,7 +95,8 @@ def patch_diff_options(r):
     r.setup('add', 'a', 'dir/two')
     r.setup('commit', '-qm', 'second')
     for flag in ('-I^#', '--patch-with-stat', '--dirstat=files,cumulative', '--word-diff=plain', '--color-moved',
-                 '--color=always', '--color-words=.', '--word-diff-regex=[a-z]+'):
+                 '--color=always', '--color-words=.', '--word-diff-regex=[a-z]+',
+                 '--ws-error-highlight=all', '--submodule=log'):
         yield step('format-patch', '--stdout', flag, '-1', 'HEAD')
     yield step('format-patch', '--stdout', '--word-diff=plain', '-1', 'HEAD^1^@')
     yield step('format-patch', '--stdout', 'HEAD^..HEAD', '--', 'dir/missing*')
@@ -257,6 +276,12 @@ def shortlog_query(r):
     yield step('shortlog', '--summary', 'HEAD', '--', ':(attr:visible)')
     yield step('shortlog', '--bisect', '--summary', 'HEAD', '--', ':(attr:visible)')
     yield step('log', '-p', 'HEAD', '--', ':(attr:visible)')
+    yield step('show', '-p', 'HEAD', '--', ':(attr:visible)')
+    yield step('format-patch', '--stdout', '-1', 'HEAD', '--', ':(attr:visible)')
+    yield step('last-modified', '-rt', 'HEAD', '--', ':(attr:visible)')
+    yield step('shortlog', '--summary', '--boundary', 'HEAD^..HEAD')
+    yield step('rev-list', '--missing=print', 'HEAD', '--', ':(attr:visible)')
+    yield step('diff-tree', '-r', 'HEAD', '--', ':(attr:visible)')
 
 
 def files_deduplicate(r):

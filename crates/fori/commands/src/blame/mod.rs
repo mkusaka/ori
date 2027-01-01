@@ -39,6 +39,7 @@ struct Options {
     filename: bool,
     source_number: bool,
     score_debug: bool,
+    show_stats: bool,
     silent: bool,
     progress: Option<bool>,
     long: bool,
@@ -90,7 +91,6 @@ impl Options {
         let mut words = Vec::new();
         let mut selection = colour::Selection::default();
         let mut textconv = true;
-        let mut show_stats = false;
         let mut separator = false;
         while let Some(arg) = args.next() {
             match arg.as_bytes() {
@@ -169,7 +169,7 @@ impl Options {
                 b"--no-show-email" => opts.email = false,
                 b"--show-number" | b"--no-show-number" => opts.source_number = arg == "--show-number",
                 b"--score-debug" | b"--no-score-debug" => opts.score_debug = arg == "--score-debug",
-                b"--show-stats" | b"--no-show-stats" => show_stats = arg == "--show-stats",
+                b"--show-stats" | b"--no-show-stats" => opts.show_stats = arg == "--show-stats",
                 bytes if bytes.starts_with(b"-M") || bytes.starts_with(b"-C") => {
                     let mut rest = bytes.strip_prefix(b"-").unwrap_or_default();
                     while let Some((&key, tail)) = rest.split_first() {
@@ -217,8 +217,9 @@ impl Options {
                 bytes => words.push(bytes),
             }
         }
-        if show_stats && opts.mode != Mode::Incremental {
-            return Err(Error::unsupported("blame work statistics"));
+        opts.show_stats &= opts.mode != Mode::Incremental;
+        if opts.show_stats && (opts.move_score.is_some() || opts.copy_score.is_some()) {
+            return Err(Error::unsupported("blame work statistics with copy or move detection"));
         }
         opts.score_debug &= opts.mode == Mode::Normal && !opts.annotate;
         if opts.progress == Some(true) && opts.mode != Mode::Normal {
@@ -597,6 +598,9 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let tree = history.get(position)?.tree;
     let mut reader = store.reader();
     let ignored = ignore::resolve(ctx, &store, history.overrides(), &opts)?;
+    if opts.show_stats && !ignored.is_empty() {
+        return Err(Error::unsupported("blame work statistics with ignored commits"));
+    }
     // Pattern ranges, copy sources and worktree filters can still refuse.
     // Do not publish a promisor pack before those checks.
     let lazy = (explicit && opts.contents.is_none() && opts.ranges.is_empty() && opts.move_score.is_none())
@@ -655,6 +659,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         ignored,
         opts: &opts,
         origins: Default::default(),
+        stats: opts.show_stats.then_some(trace::Stats { blobs: 1, unloaded_tip: !synthetic, ..Default::default() }),
     };
     let sources = match staged_index {
         Some(index) => trace.staged_sources(position, &index, final_data, &mut bases)?,
@@ -682,6 +687,14 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         drivers.publish(ctx);
     }
     ctx.out.write_all(&output).map_err(output_error)?;
+    if let Some(stats) = trace.stats {
+        writeln!(
+            ctx.out,
+            "num read blob: {}\nnum get patch: {}\nnum commits: {}",
+            stats.blobs, stats.patches, stats.commits
+        )
+        .map_err(output_error)?;
+    }
     Ok(ExitStatus::Success)
 }
 

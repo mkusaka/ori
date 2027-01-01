@@ -1,6 +1,6 @@
 pub(crate) mod boundaries;
 mod encoding;
-mod graph;
+pub(crate) mod graph;
 mod lines;
 pub(crate) mod notes;
 mod reflog;
@@ -745,7 +745,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         diff.insert(0, "-p".into());
         output = true;
     }
-    let mut list = Listing::parse_log(ctx, &walk, !show)?;
+    let mut list = Listing::parse_log(ctx, &walk, true)?;
     if graph.enabled && (graph.linear.is_some() || list.walk.reverse) {
         return Err(Error::invalid("incompatible log options cannot be used together"));
     }
@@ -799,6 +799,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         None => ctx.repo.config.boolean("log.follow", false)?,
     };
     let follow = follow.unwrap_or(!show && list.walk.paths.len() == 1 && !list.walk.reverse && default_follow);
+    fmt.source_header = source_header;
     if source_header
         || fmt.custom().is_some_and(|s| {
             s.windows(2).any(|w| w == b"%S") || s.windows(3).any(|w| matches!(w, [b'%', b'+' | b'-' | b' ', b'S']))
@@ -858,7 +859,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         return Err(Error::unsupported("follow requires forward order"));
     }
     let pickaxe = pickaxe || status_filter;
-    if follow && (filter.is_some() || pickaxe && follow_merges) {
+    if follow && follow_merges && (filter.is_some() || pickaxe) {
         return Err(Error::unsupported("log search with follow"));
     }
     // `show` defaults to no walk, but an explicit count or a range
@@ -943,12 +944,17 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     if exit_code && (merge_only || follow_merges || !line_specs.is_empty() || merge_diff == Some(MergeDiff::Remerge)) {
         return Err(Error::unsupported("exit status with this history comparison"));
     }
+    let silent_parents = full_diff && per_parent && list.has_paths() && (!output || no_patch);
     let diff = if exit_code
         || !line_specs.is_empty()
         || pickaxe
         || require_change
+        || silent_parents
         || !no_patch && (output || show || merge_patch)
     {
+        if silent_parents {
+            diff.insert(0, "-s".into());
+        }
         if exit_code {
             diff.insert(0, "--exit-code".into());
             if status_only && !pickaxe {
@@ -956,7 +962,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             }
         }
         if show_trees && !object_search {
-            if show && list.has_paths() || follow || merge_patch || per_parent || pickaxe || !line_specs.is_empty() {
+            if show && list.has_paths() || follow || merge_patch || per_parent || !line_specs.is_empty() {
                 return Err(Error::unsupported("tree entries in this history comparison"));
             }
             diff.insert(0, "-t".into());
@@ -964,10 +970,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         diff.splice(..0, renames);
         let attribute_diff = !full_diff && list.patterns.as_ref().is_some_and(|spec| spec.needs_attributes());
         if attribute_diff
-            && (show_trees
-                || object_search
-                || matches!(merge_diff, Some(MergeDiff::Combined { .. } | MergeDiff::Remerge))
-                || list.patterns.as_ref().is_some_and(|spec| spec.has_object_mode()))
+            && (show_trees || object_search || list.patterns.as_ref().is_some_and(|spec| spec.has_object_mode()))
         {
             return Err(Error::unsupported("attribute pathspec with this history comparison"));
         }
@@ -1006,8 +1009,8 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     if log_size && show && children && list.has_paths() {
         return Err(Error::unsupported("log size with path-limited show children"));
     }
-    if log_size && (graph.enabled || verify || filter.is_some() && fmt.colour.enabled()) {
-        return Err(Error::unsupported("log size with graph, signatures or highlighting"));
+    if log_size && filter.is_some() && fmt.colour.enabled() {
+        return Err(Error::unsupported("log size with highlighting"));
     }
     let notes = notes.finish(&mut fmt);
     let opts = Options {
@@ -1615,11 +1618,12 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     }
     if (opts.cherry_pick || opts.cherry_mark || opts.only_left.is_some())
         && !range.left.is_empty()
-        && (list.has_paths()
-            || list.walk.first_parent
-            || opts.graph.enabled
+        && (opts.graph.enabled
             || opts.graph.boundary
-            || list.revs.len() != 1)
+            || (opts.cherry_pick || opts.cherry_mark)
+                && (list.walk.first_parent
+                    || list.patterns.as_ref().is_some_and(|spec| spec.needs_attributes())
+                    || list.revs.len() != 1))
     {
         return Err(Error::unsupported("log side filter outside one range"));
     }
@@ -1630,6 +1634,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         // Decoration simplification still compares the original path. Only
         // the displayed diff's path changes as it follows a rename.
         let path = if opts.simplify { list.walk.paths.last().cloned() } else { list.walk.paths.pop() };
+        if opts.filter.is_some() {
+            skip = std::mem::take(&mut list.walk.skip);
+        }
         (path, list.walk.max_count.take().unwrap_or(usize::MAX))
     } else {
         (None, usize::MAX)
@@ -1768,13 +1775,24 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         && opts.graph.prefix.is_empty();
     let need = if ids_only { Need::Ids } else { Need::Bodies };
     let custom_mark = opts.fmt.custom().is_some_and(|fmt| fmt.windows(2).any(|w| w == b"%m"));
+    let cherry_paths = if opts.cherry_pick || opts.cherry_mark { list.walk.paths.clone() } else { Vec::new() };
+    let include = |path: &[u8]| {
+        if let Some(spec) = &list.patterns {
+            spec.matches(path, None)
+        } else {
+            Ok(cherry_paths.is_empty()
+                || cherry_paths
+                    .iter()
+                    .any(|p| path == p || path.strip_prefix(p.as_slice()).is_some_and(|s| s.starts_with(b"/"))))
+        }
+    };
     let mut comparison = None;
     let mut walk = if let Some(history) = &mut history {
         if (opts.cherry_pick || opts.cherry_mark) && !range.left.is_empty() {
             let [a, b] = range.tips.as_slice() else { return Err(Error::unsupported("multiple cherry ranges")) };
             comparison = Some((
-                crate::patch_id::Upstream::collect(&store, history, *a, *b)?,
-                crate::patch_id::Upstream::collect(&store, history, *b, *a)?,
+                crate::patch_id::Upstream::filtered(&store, history, *a, *b, &cherry_paths, Some(&include))?,
+                crate::patch_id::Upstream::filtered(&store, history, *b, *a, &cherry_paths, Some(&include))?,
             ));
         }
         if (list.sides || custom_mark || opts.only_left.is_some() || comparison.is_some()) && !range.left.is_empty() {
@@ -1895,8 +1913,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         diff.record_prefix(&opts.graph.prefix);
     }
     let mut walk_edges = Vec::new();
-    while remaining != 0 {
+    while remaining != 0 || opts.graph.boundary {
         if let Some(objects) = &mut mixed {
+            if remaining == 0 {
+                break;
+            }
             let Some((index, id)) = objects.next() else { break };
             let arg = headings.get(&index).map_or(&[][..], Vec::as_slice);
             let Some((commit, bytes)) =
@@ -1915,6 +1936,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             page = std::mem::take(&mut ahead);
         } else if let Some(walk) = &mut walk
             && (boundary
+                || remaining == 0
                 || !if line_rows || follow_rows {
                     // Ranges and rename targets evolve in walk order. Keep just
                     // the patch that belongs to the body selected for this page.
@@ -2016,8 +2038,25 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 && let Some(spec) = &list.patterns
                 && let Some(ancestry) = overrides
             {
-                let mut view =
-                    reflog::paths::View { store: &store, spec, first_parent, full_history, ancestry, parsed: None };
+                let mut attributes = attribute_index
+                    .as_ref()
+                    .map(|base| {
+                        fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(drop))
+                    })
+                    .transpose()?;
+                let mut matches = |path: &[u8]| {
+                    let resolved = attributes.as_mut().map(|source| source.checkout_attributes(path)).transpose()?;
+                    spec.matches(path, resolved.as_ref())
+                };
+                let mut view = reflog::paths::View {
+                    store: &store,
+                    spec,
+                    first_parent,
+                    full_history,
+                    ancestry,
+                    parsed: None,
+                    attributes: spec.needs_attributes().then_some(&mut matches),
+                };
                 if !projection.select(&mut view, &original, original_parents, opts.fmt.show_parents)? {
                     continue;
                 }
@@ -2182,8 +2221,13 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     }
                 }
             }
+            if opts.graph.boundary && !boundary && follow.is_some() {
+                // Revision boundaries precede diff-based filtering under --follow.
+                emitted.insert(id);
+                edges.extend(previous.iter().copied());
+            }
             let follow_each = merge && opts.merge_diff == MergeDiff::Separate && follow.is_some();
-            let preselect = opts.pickaxe && follow.is_none()
+            let mut preselect = opts.pickaxe && follow.is_none()
                 || opts.require_change && !merge && projected_parents.is_none()
                 || follow_each;
             let mut first_match = None;
@@ -2226,20 +2270,34 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 && !follow_each
                 && !combined
                 && let Some(path) = &mut follow
-                && let Some(diff) = &opts.diff
+                && let Some(diff) = &mut opts.diff
             {
-                if merge && opts.merge_diff != MergeDiff::First {
-                    if let Some(g) = &mut graph {
-                        g.skip(id, &previous)?;
-                    }
-                    continue;
-                }
                 patch.clear();
-                let mut compare = |path: &mut Vec<u8>| {
-                    diff.render_follow(Some(ctx), &trees, minimum, (diff_parent, commit.tree), &mut patch, Some(path))
+                let changed = if merge && opts.merge_diff == MergeDiff::Remerge {
+                    preselect = true;
+                    diff.remerge_follow(
+                        ctx,
+                        &store,
+                        minimum,
+                        (commit.tree, parents(&commit, graft)),
+                        overrides,
+                        (path, &mut patch),
+                    )?
+                } else if merge && opts.merge_diff != MergeDiff::First {
+                    false
+                } else {
+                    let mut compare = |path: &mut Vec<u8>| {
+                        diff.render_follow(
+                            Some(ctx),
+                            &trees,
+                            minimum,
+                            (diff_parent, commit.tree),
+                            &mut patch,
+                            Some(path),
+                        )
+                    };
+                    if let Some(walk) = &mut walk { walk.follow_change(id, path, compare)? } else { compare(path)? }
                 };
-                let changed =
-                    if let Some(walk) = &mut walk { walk.follow_change(id, path, compare)? } else { compare(path)? };
                 if opts.follow_merges
                     && let Some(base) = parent
                 {
@@ -2255,7 +2313,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             if !boundary && !line_selection.show {
                 continue;
             }
-            if opts.graph.boundary && !boundary {
+            if opts.graph.boundary && !boundary && follow.is_none() {
                 emitted.insert(id);
                 edges.extend(previous.iter().copied());
             }
@@ -2507,9 +2565,16 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 if combined {
                     patch.clear();
                     if let Some(ids) = diff_bases {
-                        diff.merge_parents(&store, minimum, entry.commit.tree, ids, follow.as_deref(), &mut patch)?;
+                        diff.merge_parents(
+                            ctx,
+                            &store,
+                            minimum,
+                            (entry.commit.tree, ids),
+                            follow.as_deref(),
+                            &mut patch,
+                        )?;
                     } else {
-                        diff.merge(&store, minimum, &entry.commit, follow.as_deref(), &mut patch)?;
+                        diff.merge(ctx, &store, minimum, &entry.commit, follow.as_deref(), &mut patch)?;
                     }
                 } else if merge && opts.merge_diff == MergeDiff::Remerge && !preselect {
                     patch.clear();

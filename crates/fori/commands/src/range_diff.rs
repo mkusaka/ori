@@ -19,6 +19,7 @@ struct Settings {
     stat: bool,
     short: bool,
     patch: bool,
+    words: bool,
     color: crate::colour::Palette,
     dual: bool,
     merges: bool,
@@ -72,6 +73,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         stat: false,
         short: false,
         patch: false,
+        words: false,
         color: ctx.colour("diff")?,
         dual: true,
         merges: false,
@@ -93,6 +95,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--stat" => opts.stat = true,
             b"--shortstat" => opts.short = true,
             b"-p" | b"--patch" => opts.patch = true,
+            b"--word-diff" => opts.words = true,
+            b"--word-diff=none" => opts.words = false,
             b"--diff-merges=1" | b"--diff-merges=first-parent" => opts.merges = true,
             b"--diff-merges=off" => opts.merges = false,
             b"-s" | b"--no-patch" => opts.summary = true,
@@ -186,6 +190,7 @@ pub(crate) fn commentary<H: HashKind>(
         stat: false,
         short: false,
         patch: false,
+        words: false,
         color: Default::default(),
         dual: false,
         merges: false,
@@ -335,6 +340,9 @@ impl Output {
             && sign == b'!'
             && let (Some(old), Some(new)) = (left, right)
         {
+            if self.settings.words && (!self.settings.stat && !self.settings.short || self.settings.patch) {
+                return Err(Error::unsupported("range-diff word rendering for a changed patch"));
+            }
             let mut patch = Vec::new();
             let stat = self.workspace.unified(
                 &old.full,

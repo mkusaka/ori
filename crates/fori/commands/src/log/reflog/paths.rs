@@ -6,6 +6,8 @@ use fori_odb::ObjectStore;
 use fori_repo::Pathspec;
 use std::collections::{HashMap, HashSet};
 
+type MatchPath<'a> = &'a mut dyn FnMut(&[u8]) -> Result<bool>;
+
 pub(in crate::log) struct View<'a, H: HashKind> {
     pub(in crate::log) store: &'a ObjectStore<H>,
     pub(in crate::log) spec: &'a Pathspec,
@@ -13,6 +15,7 @@ pub(in crate::log) struct View<'a, H: HashKind> {
     pub(in crate::log) full_history: bool,
     pub(in crate::log) ancestry: &'a Overrides<H>,
     pub(in crate::log) parsed: Option<&'a mut HashSet<Id<H>>>,
+    pub(in crate::log) attributes: Option<MatchPath<'a>>,
 }
 
 #[derive(Default)]
@@ -35,10 +38,15 @@ impl<H: HashKind> View<'_, H> {
         tree: &mut Vec<u8>,
         rewrite: bool,
     ) -> Result<Option<Id<H>>> {
-        let changed = |old| {
+        let mut changed = |old| {
             let mut hit = false;
             fori_diff::tree_to_tree(&crate::stage::Store(self.store), old, Some(commit.tree), |change| {
-                hit = hit || self.spec.matches(change.path, None)?;
+                if !hit {
+                    hit = match &mut self.attributes {
+                        Some(matches) => matches(change.path)?,
+                        None => self.spec.matches(change.path, None)?,
+                    };
+                }
                 Ok(())
             })?;
             Ok::<_, Error>(hit)

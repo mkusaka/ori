@@ -40,6 +40,7 @@ struct Options {
     format: Option<Result<Vec<format::Field>>>,
     abbrev: Option<Option<usize>>,
     paths: Vec<OsString>,
+    with_tree: Option<OsString>,
 }
 
 impl Options {
@@ -88,6 +89,12 @@ impl Options {
                 }
                 b"--error-unmatch" => opts.error_unmatch = true,
                 b"--full-name" => opts.full = true,
+                b"--with-tree" => {
+                    opts.with_tree = Some(args.next().ok_or_else(|| Error::invalid("missing tree-ish"))?.clone());
+                }
+                _ if let Some(tree) = bytes.strip_prefix(b"--with-tree=") => {
+                    opts.with_tree = Some(std::ffi::OsStr::from_bytes(tree).into());
+                }
                 b"--sparse" => opts.sparse = true,
                 b"--abbrev" => opts.abbrev = Some(None),
                 b"--no-abbrev" => opts.abbrev = None,
@@ -152,9 +159,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if !opts.exclude && !opts.per_directory && opts.exclude_files.is_empty() && opts.excludes.is_empty() {
             return Err(Error::invalid("ls-files --ignored needs some exclude pattern"));
         }
-    }
-    if opts.killed && opts.directory {
-        return Err(Error::unsupported("ls-files killed paths with collapsed directories"));
     }
     opts.stage |= opts.unmerged;
     opts.deduplicate &= !opts.stage && !opts.tags;
@@ -514,8 +518,79 @@ pub(super) fn gitlink_paths<'a, H: HashKind>(
     Ok(result)
 }
 
+fn overlay<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    base: &Snapshot<H>,
+    revision: &[u8],
+) -> Result<Snapshot<H>> {
+    if base.index.conflicts().len() != 0 || base.index.monitor().is_some() {
+        return Err(Error::unsupported("ls-files tree overlay with conflicts or fsmonitor"));
+    }
+    let resolved = revision::resolve::<H>(ctx, revision).map_err(|e| {
+        if revision::is_missing(&e) {
+            Error::invalid(format!("tree-ish {} not found.", String::from_utf8_lossy(revision)))
+        } else {
+            e
+        }
+    })?;
+    let mut buf = Vec::new();
+    let tree = revision::tree(store, resolved.id, &mut buf)?;
+    let prefix = ctx.repo.layout.prefix.as_slice();
+    let mut extra = Vec::new();
+    let mut index = base.index.cursor();
+    fori_diff::tree_to_tree_bounded(
+        &crate::stage::Store(store),
+        None,
+        Some(tree),
+        2048,
+        |name| name.starts_with(prefix) || prefix.strip_prefix(name).is_some_and(|tail| tail.starts_with(b"/")),
+        |change| {
+            if change.path.starts_with(prefix) && index.get(change.path, 0)?.is_none() {
+                let item = change.after.ok_or_else(|| Error::corrupt("expected a tree overlay entry"))?;
+                extra.push((change.path.to_vec(), item));
+            }
+            Ok(())
+        },
+    )?;
+    let mut entries = base.index.slots().map(|slot| base.index.entry(slot)).collect::<Result<Vec<_>>>()?;
+    entries.extend(extra.iter().map(|(path, item)| Entry {
+        path,
+        id: item.id,
+        mode: item.mode,
+        stage: 0,
+        stat: Default::default(),
+        flags: Default::default(),
+    }));
+    entries.sort_unstable_by_key(|entry| entry.path);
+    let mut writer = base.index.sparse_writer(false)?;
+    for entry in &entries {
+        if memchr::memchr_iter(b'/', entry.path)
+            .any(|end| entries.binary_search_by_key(&&entry.path[..end], |r| r.path).is_ok())
+        {
+            return Err(Error::unsupported("ls-files tree overlay with a file/directory collision"));
+        }
+        writer.push(*entry)?;
+    }
+    let index = fori_index::Image::open(writer.finish(None, false)?, base.timestamp(), false)?;
+    Ok(base.projected(index))
+}
+
 fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
     let mut base = snapshot::<H>(&ctx.repo)?;
+    let store = ctx.objects::<H>()?;
+    if let Some(tree) = &opts.with_tree {
+        if opts.stage || opts.unmerged {
+            return Err(Error::invalid("options 'ls-files --with-tree' and '-s/-u' cannot be used together"));
+        }
+        if opts.recurse {
+            return Err(Error::unsupported("recursive ls-files tree overlay"));
+        }
+        if base.index.extension(b"sdir").is_some() {
+            base = crate::sparse_checkout::read_expanded(ctx)?.0;
+        }
+        base = overlay(ctx, &store, &base, tree.as_bytes())?;
+    }
     let collapsed = base.index.extension(b"sdir").is_some();
     let mut materialized = false;
     if collapsed
@@ -544,7 +619,6 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     if materialized && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
         crate::sparse_checkout::expansion_advice(ctx);
     }
-    let store = ctx.objects::<H>()?;
     let prefix = &ctx.repo.layout.prefix;
     let mut normalized = Vec::new();
     let path_args = if opts.paths.iter().any(|arg| arg.as_bytes().starts_with(b"/")) {

@@ -111,11 +111,13 @@ impl Report {
         list.filter_log(&mut history, &store, &ctx.repo, attribute_index.as_ref())?;
         let mut cherry = false;
         let mut mark = false;
+        let mut boundary = false;
         let mut side = None;
         for arg in list.revs {
             match arg {
                 b"--cherry-pick" => cherry = true,
                 b"--cherry-mark" => mark = true,
+                b"--boundary" => boundary = true,
                 b"--left-only" | b"--right-only" => {
                     let left = arg == b"--left-only";
                     if side.replace(left).is_some_and(|previous| previous != left) {
@@ -157,6 +159,13 @@ impl Report {
         } else {
             (0, usize::MAX)
         };
+        if boundary && (list.walk.reverse || list.no_walk.is_some()) {
+            return Err(Error::unsupported("shortlog boundary with reverse or no-walk"));
+        }
+        let order = list.walk.order;
+        let mut shown = std::collections::HashSet::new();
+        let mut edges = Vec::new();
+        let mut parents = Vec::new();
         let mut walk = if let Some(sorted) = list.no_walk.filter(|_| range.negative.is_empty()) {
             history.tip_walk(&range.tips, list.walk, sorted)?
         } else {
@@ -166,7 +175,18 @@ impl Report {
         let mut title = Vec::new();
         let mut keys = Vec::new();
         let mut values = Vec::new();
-        while remaining != 0 && walk.read_page(Need::Bodies, remaining.min(256), &mut page)? {
+        loop {
+            if remaining == 0 || !walk.read_page(Need::Bodies, remaining.min(256), &mut page)? {
+                if !boundary {
+                    break;
+                }
+                boundary = false;
+                remaining = usize::MAX;
+                list.search = None;
+                crate::log::boundaries::sort_with(&mut edges, &shown, order, |id, out| walk.boundary_row(id, out))?;
+                walk.output_selected(std::mem::take(&mut edges));
+                continue;
+            }
             for (id, raw) in page.bodies() {
                 title.clear();
                 // Group identities and render subjects in the same output encoding.
@@ -183,6 +203,14 @@ impl Report {
                         continue;
                     }
                     remaining -= 1;
+                }
+                if boundary {
+                    shown.insert(id);
+                    if walk.boundary_parents(id, &mut parents)? {
+                        edges.extend_from_slice(&parents);
+                    } else {
+                        edges.extend(pretty::display_parents(&commit, walk.graft_parents(id)));
+                    }
                 }
                 let entry = pretty::Entry {
                     id,
@@ -432,14 +460,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     | b"--alternate-refs"
                     | b"--cherry-pick"
                     | b"--cherry-mark"
+                    | b"--boundary"
                     | b"--simplify-by-decoration"
                     | b"--left-only"
                     | b"--right-only"
             )
         {
-            if arg == b"--boundary" {
-                return Err(Error::unsupported("shortlog revision option"));
-            }
             eprintln!("error: unknown option `{}'", String::from_utf8_lossy(arg));
             return Ok(ExitStatus::Usage);
         }

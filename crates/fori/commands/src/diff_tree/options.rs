@@ -1205,6 +1205,12 @@ impl Options {
             options.quiet = true;
         } else if options.check {
             options.patch = false;
+            options.names = Names::None;
+            options.stat = false;
+            options.numstat = false;
+            options.shortstat = false;
+            options.dirstat = None;
+            options.merge_summary = None;
             options.recursive = true;
             options.whitespace = Some(Box::new(super::colour::Rules::configured(ctx, config)?));
         } else if options.binary_level.is_some() && !matches!(options.names, Names::Only | Names::Status) {
@@ -1317,15 +1323,12 @@ impl Options {
         }
         if paths.needs_attributes()
             && (command == Command::Log
-                || !options.recursive
                 || options.show_trees
                 || options.separate
-                || options.remerge
-                || options.combined_tree
                 || ctx.is_none_or(|ctx| ctx.repo.layout.worktree.is_none()))
         {
             return Err(Error::unsupported(
-                "diff attribute pathspec requires a recursive, non-combined comparison with a worktree",
+                "diff attribute pathspec requires a non-combined comparison with a worktree",
             ));
         }
         if options.patch

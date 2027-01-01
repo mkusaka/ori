@@ -131,6 +131,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut listing = false;
     let mut fmt = None;
     let mut tree = None;
+    let mut time = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -172,9 +173,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             s if let Some(p) = s.strip_prefix(b"--prefix=") => opts.prefix = p,
             s if let Some(p) = s.strip_prefix(b"--output=") => opts.output = Some(OsStr::from_bytes(p)),
             b"--mtime" => {
-                opts.time = Some(mtime(args.next().ok_or_else(|| Error::invalid("missing archive time"))?.as_bytes())?)
+                time = Some(mtime(args.next().ok_or_else(|| Error::invalid("missing archive time"))?.as_bytes())?);
             }
-            s if let Some(t) = s.strip_prefix(b"--mtime=") => opts.time = Some(mtime(t)?),
+            s if let Some(t) = s.strip_prefix(b"--mtime=") => time = Some(mtime(t)?),
             [b'-', ..] => return Err(Error::unsupported("archive option")),
             name if tree.is_none() => tree = Some(name),
             _ => opts.paths.push(arg.clone()),
@@ -198,6 +199,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     };
     formats.select(fmt, &mut opts)?;
+    if let Some((timestamp, date_only)) = time {
+        if date_only && (!matches!(opts.kind, Kind::Tar) || opts.filter.is_some()) {
+            return Err(Error::unsupported("archive date-only timestamp outside tar"));
+        }
+        opts.time = Some(timestamp);
+    }
     if !opts.prefix.is_empty() {
         RepoPath::new(opts.prefix.strip_suffix(b"/").unwrap_or(opts.prefix))?;
     }
@@ -372,7 +379,7 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     }
     Ok(ExitStatus::Success)
 }
-fn mtime(raw: &[u8]) -> Result<u64> {
+fn mtime(raw: &[u8]) -> Result<(u64, bool)> {
     let unsupported = || Error::unsupported("archive date expression");
     if let Some(seconds) = raw.strip_prefix(b"@")
         && seconds.iter().all(u8::is_ascii_digit)
@@ -382,13 +389,24 @@ fn mtime(raw: &[u8]) -> Result<u64> {
         let value = revision::number(seconds)? as u64;
         return match value {
             0..=99_999_999 => Err(unsupported()),
-            100_000_000..=4_102_444_799 => Ok(value),
-            _ => Ok(0),
+            100_000_000..=4_102_444_799 => Ok((value, false)),
+            _ => Ok((0, false)),
         };
     }
-    let date =
-        fori_repo::parse_date(std::str::from_utf8(raw).map_err(|_| unsupported())?).map_err(|_| unsupported())?;
-    date.split_once(' ').and_then(|(s, _)| s.parse().ok()).ok_or_else(unsupported)
+    let raw = std::str::from_utf8(raw).map_err(|_| unsupported())?;
+    if matches!(raw.as_bytes(), [_, _, _, _, b'-', _, _, b'-', _, _])
+        && let Ok(day) = raw.parse::<jiff::civil::Date>()
+    {
+        // A date without a clock inherits the current UTC time of day.
+        let now = std::env::var("GIT_TEST_DATE_NOW")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or_else(|| jiff::Timestamp::now().as_second());
+        let midnight = day.at(0, 0, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::UTC).map_err(|_| unsupported())?;
+        return Ok((u64::try_from(midnight.timestamp().as_second() + now.rem_euclid(86_400)).unwrap_or(0), true));
+    }
+    let date = fori_repo::parse_date(raw).map_err(|_| unsupported())?;
+    date.split_once(' ').and_then(|(s, _)| s.parse().ok()).map(|time| (time, false)).ok_or_else(unsupported)
 }
 fn collect<H: HashKind>(
     ctx: &Context<'_>,
@@ -672,9 +690,11 @@ mod tests {
 
     #[test]
     fn archive_times() -> Result<()> {
-        assert_eq!(mtime(b"2002-02-02T02:02:02-0200")?, 1_012_622_522);
-        assert_eq!(mtime(b"@1700000000")?, 1_700_000_000);
-        assert_eq!(mtime(b"@4294967296 +0000")?, 4_294_967_296);
+        assert_eq!(mtime(b"2002-02-02T02:02:02-0200")?, (1_012_622_522, false));
+        assert_eq!(mtime(b"@1700000000")?, (1_700_000_000, false));
+        assert_eq!(mtime(b"@4294967296 +0000")?, (4_294_967_296, false));
+        let (date, date_only) = mtime(b"2001-01-01")?;
+        assert!(date_only && (978_307_200..978_393_600).contains(&date));
         Ok(())
     }
 

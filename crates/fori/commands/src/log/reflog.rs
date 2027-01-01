@@ -112,6 +112,7 @@ fn display<H: HashKind>(
         Group(groups::Group, groups::Exclusions, bool),
     }
     let mut targets = Vec::new();
+    let mut walking_logs = !matches!(walk, Walk::Log | Walk::RevList);
     let mut exclusions = groups::Exclusions::default();
     let mut linked = true;
     let mut inverted = false;
@@ -143,6 +144,9 @@ fn display<H: HashKind>(
     let mut diff_args = Vec::new();
     let mut diff_tuning = Vec::new();
     let mut full_diff = false;
+    let mut full_history = false;
+    let mut root_diff = None;
+    let mut decoration = super::DecorationRefs { all: rev_list, ..Default::default() };
     let mut merge_diff = None;
     let mut implicit_patch = false;
     let mut first_parent = stash_list;
@@ -169,7 +173,7 @@ fn display<H: HashKind>(
                 encoding = args.next().ok_or_else(|| Error::invalid("Option '--encoding' requires a value"))?;
             }
             _ if !rev_list && let Some(label) = value.strip_prefix(b"--encoding=") => encoding = label,
-            b"-g" | b"--walk-reflogs" if rev_list || walk == Walk::Log => (),
+            b"-g" | b"--walk-reflogs" if rev_list || walk == Walk::Log => walking_logs = true,
             b"--parents" => parents = true,
             b"--boundary" if !stash_list => boundary = true,
             b"--left-right" if !stash_list => sides = true,
@@ -186,7 +190,7 @@ fn display<H: HashKind>(
                         || value.starts_with(b"-n")
                         || matches!(value, [b'-', b'0'..=b'9', ..]))
                 {
-                    targets.push((Target::NoWalk(false), false));
+                    targets.push((Target::NoWalk(false), false, walking_logs));
                 }
             }
             b"--commit-header" | b"--no-commit-header" if rev_list => header = value == b"--commit-header",
@@ -205,7 +209,7 @@ fn display<H: HashKind>(
             b"--first-parent" => first_parent = true,
             b"--exclude-first-parent-only" if !stash_list => limits.exclude_first_parent = true,
             b"--no-walk" | b"--no-walk=sorted" | b"--no-walk=unsorted" | b"--do-walk" if !stash_list => {
-                targets.push((Target::NoWalk(value != b"--do-walk"), false));
+                targets.push((Target::NoWalk(value != b"--do-walk"), false, walking_logs));
             }
             _ if !stash_list && value.starts_with(b"--no-walk=") => {
                 eprintln!("error: invalid argument to --no-walk");
@@ -236,14 +240,39 @@ fn display<H: HashKind>(
             b"--no-diff-merges" | b"--diff-merges=off" | b"--diff-merges=none" if !rev_list => {
                 merge_diff = Some(MergeDiff::Off);
             }
+            b"-m" if !rev_list => merge_diff = Some(MergeDiff::Separate),
+            b"--remerge-diff" | b"--diff-merges=remerge" | b"--diff-merges=r" if !rev_list => {
+                implicit_patch = value == b"--remerge-diff";
+                merge_diff = Some(MergeDiff::Remerge);
+            }
             b"--full-index" if !rev_list => full_index = true,
             b"--full-diff" if !rev_list => full_diff = true,
+            b"--full-history" if !stash_list => full_history = true,
+            b"--sparse" | b"--dense" if !stash_list && paths.is_none() => (),
+            b"--root" | b"--no-root" if !rev_list => root_diff = Some(value == b"--root"),
+            b"--source" | b"--no-source" if !rev_list => (),
+            b"--relative-date" => date = b"relative",
             b"--expand-tabs" if !rev_list => style.tabs = Some(8),
             b"--no-expand-tabs" if !rev_list => style.tabs = Some(0),
             _ if !rev_list && let Some(width) = value.strip_prefix(b"--expand-tabs=") => {
                 style.tabs = Some(revision::number(width)?);
             }
-            b"--no-decorate" if !rev_list => (),
+            b"--decorate" | b"--decorate=short" | b"--decorate=full" | b"--decorate=auto" | b"--no-decorate"
+                if !rev_list =>
+            {
+                style.decorate = match value {
+                    b"--no-decorate" => false,
+                    b"--decorate=auto" => ctx.colour("diff")?.interactive(),
+                    _ => true,
+                };
+                style.full = value == b"--decorate=full";
+            }
+            _ if !rev_list && let Some(pattern) = value.strip_prefix(b"--decorate-refs=") => {
+                decoration.include.push(super::ref_pattern(pattern));
+            }
+            _ if !rev_list && let Some(pattern) = value.strip_prefix(b"--decorate-refs-exclude=") => {
+                decoration.exclude.push(super::ref_pattern(pattern));
+            }
             b"--topo-order" | b"--date-order" | b"--author-date-order" if !stash_list => (),
             b"-u" | b"--patch-with-stat" | b"--patch-with-raw" | b"--compact-summary" | b"--stat" | b"--shortstat"
             | b"--numstat" | b"--summary" | b"--name-only" | b"--name-status" | b"--raw" | b"--dirstat"
@@ -294,6 +323,7 @@ fn display<H: HashKind>(
                 targets.push((
                     Target::Group(groups::Group::glob(glob), std::mem::take(&mut exclusions), linked),
                     inverted,
+                    walking_logs,
                 ));
             }
             b"--not" => inverted = !inverted,
@@ -307,7 +337,7 @@ fn display<H: HashKind>(
                     }
                     return Err(Error::invalid(format!("unrecognized argument: {}", String::from_utf8_lossy(value))));
                 }
-                targets.push((Target::Group(group, std::mem::take(&mut exclusions), linked), inverted));
+                targets.push((Target::Group(group, std::mem::take(&mut exclusions), linked), inverted, walking_logs));
             }
             b"--abbrev-commit" => {
                 explicit_abbrev = true;
@@ -323,6 +353,15 @@ fn display<H: HashKind>(
                 style.select(&ctx.repo.config, spec)?;
             }
             _ if value.starts_with(b"--date=") => date = value.strip_prefix(b"--date=").unwrap_or_default(),
+            b"-I" | b"--ignore-matching-lines" if !rev_list => {
+                let pattern = args.next().ok_or_else(|| Error::invalid("missing regex for -I"))?;
+                diff_tuning.push(
+                    std::ffi::OsStr::from_bytes(&[b"--ignore-matching-lines=".as_slice(), pattern].concat()).to_owned(),
+                );
+            }
+            _ if !rev_list && (value.starts_with(b"-I") || value.starts_with(b"--ignore-matching-lines=")) => {
+                diff_tuning.push(std::ffi::OsStr::from_bytes(value).to_owned());
+            }
             _ if let Some(option) = super::rename_option(value, || args.next()) => match option {
                 Ok(flag) => diff_tuning.push(flag),
                 Err(err) => return crate::diff_tree::option_error(err),
@@ -330,35 +369,59 @@ fn display<H: HashKind>(
             _ if !rev_list
                 && (matches!(
                     value,
-                    b"-R" | b"-w" | b"-b" | b"--ignore-space-at-eol" | b"--patience" | b"--histogram"
+                    b"-R"
+                        | b"-w"
+                        | b"-b"
+                        | b"-t"
+                        | b"--ignore-space-at-eol"
+                        | b"--patience"
+                        | b"--histogram"
+                        | b"--indent-heuristic"
+                        | b"--no-indent-heuristic"
+                        | b"--word-diff"
+                        | b"--color-words"
                 ) || matches!(
                     value.strip_prefix(b"--diff-algorithm="),
                     Some(b"default" | b"myers" | b"minimal" | b"patience" | b"histogram")
-                ) || value == b"--ws-error-highlight=all"
-                    || value.starts_with(b"--anchored=")
-                    || matches!(
-                        value.split_last(),
-                        Some((
-                            _,
-                            b"--output-indicator-old=" | b"--output-indicator-new=" | b"--output-indicator-context="
-                        ))
-                    )) =>
+                ) || [
+                    b"--ws-error-highlight=".as_slice(),
+                    b"--anchored=",
+                    b"--word-diff=",
+                    b"--word-diff-regex=",
+                    b"--color-words=",
+                    b"--color-moved=",
+                    b"--color-moved-ws=",
+                    b"--diff-filter=",
+                    b"--output-indicator-new=",
+                    b"--output-indicator-old=",
+                    b"--output-indicator-context=",
+                ]
+                .iter()
+                .any(|prefix| value.starts_with(prefix))
+                    || value
+                        .strip_prefix(b"-U")
+                        .is_some_and(|width| !width.is_empty() && width.iter().all(u8::is_ascii_digit))) =>
             {
+                if value == b"--word-diff=color" || value.starts_with(b"--color-words") {
+                    colour = Some(true);
+                }
                 diff_tuning.push(std::ffi::OsStr::from_bytes(value).to_owned());
             }
             _ if value.starts_with(b"-") => return Err(Error::unsupported("reflog show option")),
-            _ if let Some(name) = value.strip_prefix(b"^") => targets.push((Target::Named(name), !inverted)),
-            _ => targets.push((Target::Named(value), inverted)),
+            _ if let Some(name) = value.strip_prefix(b"^") => {
+                targets.push((Target::Named(name), !inverted, walking_logs))
+            }
+            _ => targets.push((Target::Named(value), inverted, walking_logs)),
         }
     }
     if graph {
         return Err(Error::invalid("cannot combine --walk-reflogs with history-limiting options"));
     }
-    if targets.iter().all(|(target, _)| matches!(target, Target::NoWalk(_))) {
+    if targets.iter().all(|(target, _, _)| matches!(target, Target::NoWalk(_))) {
         if rev_list {
             return crate::rev_list::usage_error();
         }
-        targets.push((Target::Endpoint(b"HEAD"), false));
+        targets.push((Target::Endpoint(b"HEAD"), false, true));
     }
     if nul && (timestamp || sides || rev_style.is_some()) {
         return Err(Error::invalid("-z option used with unsupported option"));
@@ -386,8 +449,13 @@ fn display<H: HashKind>(
     }
     // Unlike -c, --cc and --dd, long merge formats alone do not request non-merge patches.
     let merges_only = !implicit_patch && diff_args.is_empty();
-    if matches!(merge_diff, Some(MergeDiff::First | MergeDiff::Combined { .. })) && diff_args.is_empty() {
+    if matches!(merge_diff, Some(MergeDiff::First | MergeDiff::Combined { .. } | MergeDiff::Remerge))
+        && diff_args.is_empty()
+    {
         diff_args.push("-p".into());
+    }
+    if merge_diff == Some(MergeDiff::Separate) && (!diff_args.is_empty() || full_diff) {
+        return Err(Error::unsupported("separate parent reflog diffs"));
     }
     // Only log (including stash list) defaults merge output to the first parent.
     let merge_diff =
@@ -406,6 +474,9 @@ fn display<H: HashKind>(
         // Tuning rename detection alone does not request a diff or undo -s.
         diff_args.extend(diff_tuning);
         diff_args.extend(diff_abbrev);
+        if let Some(colour) = colour {
+            diff_args.push(if colour { "--color=always".into() } else { "--no-color".into() });
+        }
         if !full_diff {
             diff_args.extend_from_slice(path_args);
         }
@@ -417,7 +488,7 @@ fn display<H: HashKind>(
     } else {
         None
     };
-    let root = diff.is_some() && ctx.repo.config.boolean("log.showroot", true)?;
+    let root = diff.is_some() && root_diff.map_or_else(|| ctx.repo.config.boolean("log.showroot", true), Ok)?;
     let filter = grep.compile(ctx, false)?;
     let mut identity = Vec::new();
     let commit_date = if !rev_list && !reference && date.is_empty() {
@@ -445,6 +516,9 @@ fn display<H: HashKind>(
         standard.colour = ctx.colour("diff")?.force(enabled);
     }
     standard.source_disabled = true;
+    standard.decorate = style.decorate;
+    standard.full = style.full;
+    standard.tabs = style.tabs;
     standard.use_map = !rev_list && mailmap.unwrap_or(ctx.repo.config.boolean("log.mailmap", true)?);
     if standard.mapped_identities()
         || !rev_list && standard.requests(|s| matches!(s, [b'g', b'N' | b'E', ..]))
@@ -459,8 +533,7 @@ fn display<H: HashKind>(
     let store = ctx.display_objects::<H>()?;
     let labels = if !quiet && !count && standard.decorations() {
         let head = revision::initial_head(ctx, refs)?;
-        let filter = super::DecorationRefs { all: rev_list, ..Default::default() };
-        super::decorations(ctx, &store, &standard, &filter, (refs, &head), None, None)?
+        super::decorations(ctx, &store, &standard, &decoration, (refs, &head), None, None)?
     } else {
         Default::default()
     };
@@ -469,9 +542,9 @@ fn display<H: HashKind>(
     let mut note_buf = super::notes::Buffer::default();
     // Git revision.c:add_pending_object_with_path validates named tips, but only
     // direct commits start logs. Missing historical records are skipped instead.
-    let track = targets
-        .iter()
-        .any(|(target, negative)| *negative || matches!(target, Target::Named(name) if ranges::dots(name).is_some()));
+    let track = targets.iter().any(|(target, negative, _)| {
+        *negative || matches!(target, Target::Named(name) if ranges::dots(name).is_some())
+    });
     let mut tips = tags::Tips::tracking(track || boundary);
     // Repeated selectors have independent cursors over one physical log.
     type SharedLog<H> = std::rc::Rc<fori_refs::Reflog<H>>;
@@ -506,7 +579,7 @@ fn display<H: HashKind>(
     let mut logs = Vec::new();
     let mut history = None;
     targets.reverse();
-    while let Some((mut target, mut negative)) = targets.pop() {
+    while let Some((mut target, mut negative, can_log)) = targets.pop() {
         let mut copies = 1;
         let mut parent_set = None;
         if !stash_list
@@ -537,8 +610,8 @@ fn display<H: HashKind>(
                         }
                     }
                     // UNINTERESTING belongs to the object, even under two names.
-                    targets.push((Target::Endpoint(right), negative || a == b));
-                    targets.push((Target::Endpoint(left), !negative || a == b));
+                    targets.push((Target::Endpoint(right), negative || a == b, can_log));
+                    targets.push((Target::Endpoint(left), !negative || a == b, can_log));
                     continue;
                 }
                 Set::Symmetric => {
@@ -552,7 +625,11 @@ fn display<H: HashKind>(
                     // Reflog order does not propagate the left flag to ancestors.
                     left.insert(a.1.target);
                     for (name, _, _) in [b, a] {
-                        targets.push((Target::Endpoint(if name.is_empty() { b"HEAD" } else { name }), negative));
+                        targets.push((
+                            Target::Endpoint(if name.is_empty() { b"HEAD" } else { name }),
+                            negative,
+                            can_log,
+                        ));
                     }
                     continue;
                 }
@@ -586,7 +663,7 @@ fn display<H: HashKind>(
             Target::Group(group, excluded, linked) => {
                 group.visit(ctx, refs, excluded, linked, |full, id, row| {
                     let short = groups::ref_name(full, group.prefix);
-                    if !tips.check(&store, short, id, negative)? {
+                    if !tips.check(&store, short, id, negative)? || !can_log {
                         return Ok(());
                     }
                     if short != full
@@ -768,6 +845,9 @@ fn display<H: HashKind>(
                     if !check(&mut tips, name, id)? {
                         continue;
                     }
+                }
+                if !can_log {
+                    continue;
                 }
                 if dwim && let Some((name, log)) = direct(label, &mut read)? {
                     logs.push((name, log, label.to_vec(), start, cutoff, copies));
@@ -961,9 +1041,10 @@ fn display<H: HashKind>(
                 store: &store,
                 spec,
                 first_parent,
-                full_history: false,
+                full_history,
                 ancestry: &ancestry,
                 parsed: boundary.then_some(&mut parsed),
+                attributes: None,
             };
             if !projection.select(&mut view, &commit, rewritten, parents && !stash_list)? {
                 continue;
@@ -1147,12 +1228,19 @@ fn display<H: HashKind>(
             let single = if merge { merge_diff == MergeDiff::First } else { !merges_only };
             if merge && matches!(merge_diff, MergeDiff::Combined { .. }) {
                 if let Some(ids) = bases {
-                    diff.merge_parents(&store, minimum, entry.commit.tree, ids, None, &mut changes)?;
+                    diff.merge_parents(ctx, &store, minimum, (entry.commit.tree, ids), None, &mut changes)?;
                 } else {
-                    diff.merge(&store, minimum, &entry.commit, None, &mut changes)?;
+                    diff.merge(ctx, &store, minimum, &entry.commit, None, &mut changes)?;
                 }
                 if has_heading {
                     separator = end;
+                }
+            } else if merge && merge_diff == MergeDiff::Remerge {
+                if diff.remerge(ctx, &store, minimum, &entry.commit, Some(&ancestry), &mut changes)?
+                    && !oneline
+                    && has_heading
+                {
+                    separator = super::patch_separator(diff, &standard.style, note);
                 }
             } else if single && (parent.is_some() || root) {
                 let changed = diff.render_follow(

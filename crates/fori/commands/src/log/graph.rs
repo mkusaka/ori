@@ -3,7 +3,7 @@
 use fori_core::{Error, HashKind, Id, Result};
 
 #[derive(Default)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     pub enabled: bool,
     pub no_indent: bool,
     pub limit: usize,
@@ -19,7 +19,7 @@ struct Lane<H: HashKind> {
     color: usize,
 }
 
-pub(super) struct Graph<H: HashKind> {
+pub(crate) struct Graph<H: HashKind> {
     lanes: Vec<Lane<H>>,
     depth: usize,
     cascade: bool,
@@ -60,7 +60,7 @@ impl Row {
 }
 
 impl<H: HashKind> Graph<H> {
-    pub(super) fn new(settings: &Settings, paint: bool, config: Option<&[u8]>) -> Self {
+    pub(crate) fn new(settings: &Settings, paint: bool, config: Option<&[u8]>) -> Self {
         let mut colors = Vec::new();
         if paint {
             let palette = config.unwrap_or(
@@ -101,7 +101,7 @@ impl<H: HashKind> Graph<H> {
         let count = self.lanes.len() + usize::from(!self.lanes.iter().any(|lane| lane.id == id));
         count.saturating_add(parents.saturating_sub(1)).min(self.limit).saturating_mul(2)
     }
-    pub(super) fn peek(&mut self, next: Id<H>, another_root: bool) {
+    pub(crate) fn peek(&mut self, next: Id<H>, another_root: bool) {
         self.peek = Some((next, another_root));
     }
     pub(super) fn separator(&mut self) {
@@ -143,7 +143,7 @@ impl<H: HashKind> Graph<H> {
         Ok(())
     }
 
-    pub(super) fn draw(
+    pub(crate) fn draw(
         &mut self,
         id: Id<H>,
         parents: &[Id<H>],

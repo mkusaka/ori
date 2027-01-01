@@ -9,12 +9,12 @@ pub enum Scope {
     Worktree,
     Command,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Source {
     pub scope: Scope,
     pub file: Option<PathBuf>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Entry {
     source: usize,
     line: usize,
@@ -58,7 +58,7 @@ fn key_bit(key: &[u8]) -> u64 {
 
 const SMALL: usize = 8;
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Config {
     /// Invocation overrides, separate from repository configuration keys.
     pub pathspec_defaults: crate::PathspecDefaults,

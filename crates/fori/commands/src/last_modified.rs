@@ -2,6 +2,7 @@ use crate::{Context, ExitStatus, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::{Item, ReadTrees, TreeIter, quote_path, tree_to_tree_bounded};
 use fori_history::{History, Peel, Position, peel};
+use fori_repo::Pathspec;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
@@ -119,7 +120,10 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     }
     if !path_args.is_empty() {
         let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &path_args)?;
-        if spec.needs_attributes() || opts.depth != usize::MAX && spec.has_exclusions() {
+        if spec.has_object_mode()
+            || spec.needs_attributes() && ctx.repo.layout.worktree.is_none()
+            || opts.depth != usize::MAX && spec.has_exclusions()
+        {
             return Err(Error::unsupported("last-modified attribute or finite-depth exclude pathspec"));
         }
         if opts.depth != usize::MAX && spec.has_wildcards() {
@@ -143,7 +147,17 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let store = Trees(std::cell::RefCell::new(objects.reader()));
     let mut names = Vec::new();
     let initial_tree = history.get(tip)?.tree;
-    opts.collect(&store, initial_tree, &mut Vec::new(), &mut names, 0)?;
+    let snapshot;
+    let mut attributes = if opts.specs.as_ref().is_some_and(|spec| spec.needs_attributes()) {
+        snapshot = crate::ls_files::snapshot::<H>(&ctx.repo)?;
+        Some(fori_work::Cleaner::with_blobs(&ctx.repo, &snapshot.index, |id, buf| objects.read(id, buf).map(drop))?)
+    } else {
+        None
+    };
+    opts.collect(&store, initial_tree, &mut Vec::new(), &mut names, 0, &mut |spec, path| {
+        let resolved = attributes.as_mut().map(|source| source.checkout_attributes(path)).transpose()?;
+        spec.matches(path, resolved.as_ref())
+    })?;
     let ids: HashMap<&[u8], usize> = names.iter().enumerate().map(|(i, name)| (name.as_slice(), i)).collect();
     let rank = ranks(&names)?;
     // An unlisted directory only matters as one changed entry.
@@ -319,6 +333,7 @@ impl Options {
         path: &mut Vec<u8>,
         names: &mut Vec<Vec<u8>>,
         level: usize,
+        matches: &mut impl FnMut(&Pathspec, &[u8]) -> Result<bool>,
     ) -> Result<()> {
         if level >= 128 {
             return Err(Error::unsupported("last-modified deep tree"));
@@ -333,10 +348,8 @@ impl Options {
             let directory = entry.item.mode == 0o040000;
             let selected = match &self.specs {
                 None => true,
-                Some(spec) if directory => {
-                    spec.matches_directory(path, true)? || spec.has_wildcards() && spec.may_match_directory(path, false)
-                }
-                Some(spec) => spec.matches(path, None)?,
+                Some(spec) if directory => spec.matches_tree_directory(path, true),
+                Some(spec) => matches(spec, path)?,
             };
             let recurse = directory
                 && selected
@@ -350,7 +363,7 @@ impl Options {
             }
             if recurse {
                 path.push(b'/');
-                self.collect(store, entry.item.id, path, names, level + 1)?;
+                self.collect(store, entry.item.id, path, names, level + 1, matches)?;
             }
         }
         Ok(())

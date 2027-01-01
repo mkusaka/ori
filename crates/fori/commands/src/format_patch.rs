@@ -634,7 +634,11 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             | b"--color-words"
             | b"--no-color"
             | b"--no-prefix"
-            | b"--default-prefix" => opts.diff.push(arg.clone()),
+            | b"--default-prefix"
+            | b"--submodule"
+            | b"--submodule=log"
+            | b"--submodule=short"
+            | b"--submodule=diff" => opts.diff.push(arg.clone()),
             v if matches!(
                 v.split(|&c| c == b'=').next(),
                 Some(
@@ -833,6 +837,20 @@ fn series<H: HashKind>(
     if display {
         store.reuse_display_bodies();
     }
+    let paths = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, opts.paths)?;
+    let attribute_index = if paths.needs_attributes() {
+        if ctx.repo.layout.worktree.is_none()
+            || paths.has_object_mode()
+            || opts.comparison.previous.is_some()
+            || opts.comparison.interdiff.is_some()
+            || matches!(opts.merges, Mode::Combined { .. })
+        {
+            return Err(Error::unsupported("attributes with this patch series"));
+        }
+        Some(crate::ls_files::snapshot::<H>(&ctx.repo)?)
+    } else {
+        None
+    };
     let mut history = ranges::history(ctx, &store)?;
     let mut range = ranges::Range::default();
     let mut no_walk = opts.no_walk.is_some();
@@ -872,10 +890,15 @@ fn series<H: HashKind>(
         range.tips.push(ranges::commit(ctx, &store, b"HEAD")?);
     }
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
-    let diff = match LogDiff::mail(ctx, &opts.diff, !opts.no_binary, opts.stat) {
+    let diff_args =
+        if attribute_index.is_some() { &opts.diff[..opts.diff.len() - opts.paths.len() - 1] } else { &opts.diff };
+    let mut diff = match LogDiff::mail(ctx, diff_args, !opts.no_binary, opts.stat) {
         Ok(diff) => diff,
         Err(error) => return crate::diff_tree::option_error(error),
     };
+    if attribute_index.is_some() {
+        diff.set_paths(ctx.repo.config.pathspec(&ctx.repo.layout.prefix, opts.paths)?);
+    }
     let diff = diff.non_dense(matches!(opts.merges, Mode::Combined { dense: false, .. }));
     let mut diff = if opts.stat && opts.summary { diff.with_merge_summary() } else { diff };
     let mut upstream = if opts.ignore_upstream || opts.cherry_pick {
@@ -898,16 +921,16 @@ fn series<H: HashKind>(
     } else {
         (0, usize::MAX)
     };
-    if !opts.paths.is_empty() {
-        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, opts.paths)?;
-        if !spec.has_wildcards()
-            && !spec.has_exclusions()
-            && !spec.needs_attributes()
-            && let Some(paths) = spec.literal_prefixes()
+    if let Some(index) = &attribute_index {
+        crate::rev_list::filter_attributes(&mut history, &store, paths.into(), &ctx.repo, index)?;
+    } else if !opts.paths.is_empty() {
+        if !paths.has_wildcards()
+            && !paths.has_exclusions()
+            && let Some(paths) = paths.literal_prefixes()
         {
             walk_opts.paths = paths;
         } else {
-            crate::rev_list::filter_paths(&mut history, &store, spec.into());
+            crate::rev_list::filter_paths(&mut history, &store, paths.into());
         }
     }
     let charset = opts.encoding;
@@ -1030,12 +1053,18 @@ fn series<H: HashKind>(
                     &mut patch,
                 )?;
             } else if mode != Mode::Off {
-                (selected, patch_start) = diff.render_mail(&store, minimum, parent, commit.tree, &mut patch)?;
+                let attributes = attribute_index.as_ref().map(|_| &*ctx);
+                (selected, patch_start) =
+                    diff.render_mail(attributes, &store, minimum, parent, commit.tree, &mut patch)?;
                 if mode == Mode::Separate {
                     for id in effective().skip(1) {
                         let tree = revision::tree(&store, walk.overrides().resolve(id)?, &mut scratch)?;
                         let mut next = Vec::new();
-                        diff.render(&store, minimum, Some(tree), commit.tree, &mut next)?;
+                        if attributes.is_some() {
+                            diff.render_mail(attributes, &store, minimum, Some(tree), commit.tree, &mut next)?;
+                        } else {
+                            diff.render(&store, minimum, Some(tree), commit.tree, &mut next)?;
+                        }
                         if !next.is_empty() {
                             if !patch.is_empty() {
                                 budget.charge(patch.len())?;
@@ -1178,6 +1207,7 @@ fn series<H: HashKind>(
     }
     let term = diff.terminator();
     let cover = comparison::prepare(ctx, opts, &mut series, (&ids, parents), walk.overrides(), minimum, diff)?;
+    drop(walk);
     if strict
         && cover
         && series.last().is_some_and(|(head, title, body)| !head.is_ascii() || !title.is_ascii() || !body.is_ascii())
@@ -1194,6 +1224,7 @@ fn series<H: HashKind>(
         let info = comparison::base_info(ctx, &store, &mut history, &ids, name, opts.optional_base)?;
         content.extend_from_slice(&info);
     }
+    drop(history);
     // Bind every generated name before a signature file can block. The same
     // names are used in MIME headers and for publication.
     // The cover always has serial zero, independent of the first patch.

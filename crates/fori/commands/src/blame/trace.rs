@@ -259,6 +259,14 @@ impl Reverse {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Stats {
+    pub blobs: usize,
+    pub patches: usize,
+    pub commits: usize,
+    pub unloaded_tip: bool,
+}
+
 pub(super) struct Trace<'a, H: HashKind> {
     pub store: &'a ObjectStore<H>,
     pub reader: Reader<'a, H>,
@@ -268,6 +276,7 @@ pub(super) struct Trace<'a, H: HashKind> {
     pub ignored: HashSet<Id<H>>,
     pub opts: &'a Options,
     pub origins: Origins<H>,
+    pub stats: Option<Stats>,
 }
 
 impl<'s, H: HashKind> Trace<'s, H> {
@@ -297,6 +306,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
         {
             return Ok((false, vec![Origin { position, ..origin.clone() }]));
         }
+        let has_parents = !parents.is_empty();
         let mut candidates = Vec::new();
         let mut missing = Vec::new();
         for position in parents {
@@ -327,6 +337,11 @@ impl<'s, H: HashKind> Trace<'s, H> {
                 }
                 candidates.push(next);
             }
+        }
+        if let Some(stats) = &mut self.stats {
+            stats.commits += usize::from(has_parents);
+            let mut blobs = HashSet::new();
+            candidates.retain(|parent| blobs.insert(parent.blob));
         }
         Ok((boundary, candidates))
     }
@@ -367,6 +382,9 @@ impl<'s, H: HashKind> Trace<'s, H> {
             .iter()
             .position(|base| Some(base.blob) == image_id)
             .or_else(|| bases.iter().position(|base| base.data.as_deref().is_none_or(|body| body == data)));
+        if let Some(stats) = &mut self.stats {
+            stats.commits += usize::from(exact.is_none() && !lines.is_empty());
+        }
         for base in bases.into_iter().skip(exact.unwrap_or(0)) {
             if lines.is_empty() {
                 break;
@@ -378,6 +396,10 @@ impl<'s, H: HashKind> Trace<'s, H> {
             }
             let (passed, body) = match base.data {
                 Some(body) if exact.is_none() => {
+                    if let Some(stats) = &mut self.stats {
+                        stats.blobs += 1;
+                        stats.patches += 1;
+                    }
                     let edits = workspace.diff_without_context(&body, data, diff);
                     (spans::pass(&mut lines, edits)?, Some(body))
                 }
@@ -436,6 +458,19 @@ impl<'s, H: HashKind> Trace<'s, H> {
                 let (passed, body) = if parent.blob == job.origin.blob {
                     (std::mem::take(&mut job.lines), job.data.take())
                 } else {
+                    if let Some(stats) = &mut self.stats {
+                        stats.patches += 1;
+                        if job.data.is_none() && std::mem::take(&mut stats.unloaded_tip) {
+                            // Explicit blame reads the display buffer and the initial origin separately.
+                            stats.blobs += 1;
+                        }
+                        // Git keeps a loaded preimage only while that origin holds lines.
+                        stats.blobs += usize::from(
+                            !queue
+                                .iter()
+                                .any(|job| job.origin.position == parent.position && job.origin.path == parent.path),
+                        );
+                    }
                     let mut body = Vec::new();
                     blob(&mut self.reader, lazy, self.history.overrides(), parent.blob, &mut body)?;
                     self.opts.convert(&parent.path, &mut body, parent.mode, parent.blob)?;

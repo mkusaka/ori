@@ -14,7 +14,7 @@ pub enum RefStorage {
     Files,
     Reftable,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Layout {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
@@ -689,6 +689,23 @@ enum Extensions {
 }
 
 impl Repository {
+    /// Independent read-side configuration for a walker that outlives a mutable output borrow.
+    pub fn query_copy(&self) -> Self {
+        Self {
+            layout: self.layout.clone(),
+            config: self.config.clone(),
+            optional_locks: false,
+            no_replace_objects: self.no_replace_objects,
+            dot_git_here: self.dot_git_here,
+            discovered_head: self.discovered_head.clone(),
+            policies: Default::default(),
+            hook_warnings: Default::default(),
+            nested: self.nested,
+            child_git_dir: self.child_git_dir.clone(),
+            child_worktree: self.child_worktree,
+            child_parameters: self.child_parameters.clone(),
+        }
+    }
     /// The default `objects` directory remains a discovery marker even for
     /// repositories using a separate, relative files object database.
     pub fn object_payload(format: &[u8]) -> Result<Option<&Path>> {

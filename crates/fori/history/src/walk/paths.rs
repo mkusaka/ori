@@ -111,11 +111,11 @@ impl<H: HashKind> Paths<H> {
         // Commits outside the graph have no filter slot, not a missing slot.
         let probe_first = first && row.generation != u64::MAX;
         if let Some(names) = &history.decorated {
-            if parent.is_none() || names.contains(&id) {
+            if parent.is_some() && names.contains(&id) {
                 return Ok(false);
             }
             if paths.is_empty() && history.tree_filter.is_none() {
-                return Ok(true);
+                return Ok(parent.is_some() || tree == fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?);
             }
         }
         let old = parent.map(|p| history.get(p).map(|r| r.tree)).transpose()?;

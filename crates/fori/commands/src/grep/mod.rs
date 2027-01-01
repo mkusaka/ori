@@ -174,14 +174,8 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
             "--no-index or --untracked cannot be used with revs"
         }));
     }
-    if let Some(exclude) = opts.exclude {
-        match opts.source {
-            Source::Work | Source::Cached => {
-                return Err(Error::invalid("--[no-]exclude-standard cannot be used for tracked contents"));
-            }
-            Source::Untracked if !exclude => return Err(Error::unsupported("grep untracked without excludes")),
-            _ => (),
-        }
+    if opts.exclude.is_some() && matches!(opts.source, Source::Work | Source::Cached) {
+        return Err(Error::invalid("--[no-]exclude-standard cannot be used for tracked contents"));
     }
     let open = opts.open.take();
     if let Some(pager) = &open {
@@ -604,7 +598,8 @@ impl<H: HashKind> Search<'_, H> {
         }
         let scan;
         if self.opts.source == Source::Untracked {
-            scan = fori_work::scan(self.repo, image, Untracked::All)?;
+            let untracked = if self.opts.exclude == Some(false) { Untracked::Unfiltered } else { Untracked::All };
+            scan = fori_work::scan(self.repo, image, untracked)?;
             for path in scan.untracked.iter() {
                 if !path.ends_with(b"/") && selected(path, &mut scratch)? {
                     paths.push(path);

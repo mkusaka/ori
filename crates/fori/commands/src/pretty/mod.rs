@@ -22,6 +22,7 @@ pub(crate) fn display_parents<'a, H: HashKind>(
 pub(crate) struct Format {
     pub(crate) style: Vec<u8>,
     pub(crate) source: Vec<u8>,
+    pub(crate) source_header: bool,
     pub(crate) source_disabled: bool,
     pub(crate) graph_margin: usize,
     pub(crate) mark: Option<u8>,
@@ -660,7 +661,7 @@ impl<H: HashKind> Entry<'_, H> {
             }
             out.extend_from_slice(&fmt.child_suffix);
             out.extend_from_slice(fmt.colour.reset());
-            if !fmt.source.is_empty() {
+            if fmt.source_header || !fmt.source.is_empty() {
                 out.push(b'\t');
                 out.extend_from_slice(&fmt.source);
             }

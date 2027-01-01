@@ -589,6 +589,10 @@ impl<H: HashKind> Walk<'_, '_, H> {
         self.history.get(pos)
     }
 
+    pub fn take_validated_literal_trees(&mut self) -> HashSet<Id<H>> {
+        std::mem::take(&mut self.history.validated_literal_trees)
+    }
+
     pub fn commit_tree(&mut self, id: Id<H>) -> Result<Id<H>> {
         Ok(self.commit_row(id)?.tree)
     }

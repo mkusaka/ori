@@ -56,9 +56,33 @@ pub struct Change<'a, H: HashKind> {
 
 /// A directory sorts as if followed by a slash, not the terminating NUL.
 pub fn base_name_compare(a: &[u8], am: u32, b: &[u8], bm: u32) -> Ordering {
+    // Tree rows usually have short names or a short common prefix. Compare
+    // a word inline before falling back to the general slice comparator.
+    let (a, b) = match (a.split_first_chunk::<8>(), b.split_first_chunk::<8>()) {
+        (Some((x, a)), Some((y, b))) => match u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y)) {
+            Ordering::Equal => (a, b),
+            order => return order,
+        },
+        _ => (a, b),
+    };
     let n = a.len().min(b.len());
     let end = |s: &[u8], m| s.get(n).copied().unwrap_or(if m == DIRECTORY { b'/' } else { 0 });
-    a.get(..n).cmp(&b.get(..n)).then_with(|| end(a, am).cmp(&end(b, bm)))
+    a[..n].cmp(&b[..n]).then_with(|| end(a, am).cmp(&end(b, bm)))
+}
+
+#[test]
+fn tree_name_order_keeps_the_directory_sentinel_after_a_word() {
+    let names: &[&[u8]] = &[b"", b"some", b"somefile", b"somefile.txt", b"somefile1", b"somefile\xff", b"somefil\x80"];
+    for a in names {
+        for b in names {
+            for am in [DIRECTORY, 0o100644] {
+                for bm in [DIRECTORY, 0o100644] {
+                    let with_end = |s: &[u8], mode| [s, if mode == DIRECTORY { b"/" } else { b"\0" }].concat();
+                    assert_eq!(base_name_compare(a, am, b, bm), with_end(a, am).cmp(&with_end(b, bm)));
+                }
+            }
+        }
+    }
 }
 fn bad() -> Error {
     Error::corrupt("malformed tree")
@@ -160,6 +184,22 @@ fn short_tree_name_search_matches_reference() {
     }
 }
 
+#[test]
+fn member_preserves_directory_order_and_checks_first_read_tail() -> Result<()> {
+    use fori_core::Sha1;
+    let mut tree = Vec::new();
+    for (name, mode) in [(b"a".as_slice(), 0o100644), (b"a.txt", 0o100644), (b"a", DIRECTORY), (b"z", 0o100644)] {
+        append_entry(&mut tree, TreeEntry { name, item: Item::<Sha1> { mode, id: Id::null() } })?;
+    }
+    for validated in [false, true] {
+        assert_eq!(TreeIter::<Sha1>::new(&tree).member(b"a", validated)?.map(|item| item.mode), Some(DIRECTORY));
+        assert!(TreeIter::<Sha1>::new(&tree).member(b"ab", validated)?.is_none());
+    }
+    tree.push(0);
+    assert!(TreeIter::<Sha1>::new(&tree).member(b"a", false).is_err());
+    Ok(())
+}
+
 pub struct TreeIter<'a, H: HashKind> {
     data: &'a [u8],
     previous: Option<(&'a [u8], u32)>,
@@ -174,14 +214,21 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
     pub fn remaining(&self) -> usize {
         self.data.len()
     }
-    /// Look up a member while still validating the entire tree. Unrelated
-    /// rows need their order and bounds checked, but not an owned object ID.
-    pub fn member(mut self, wanted: &[u8]) -> Result<Option<Item<H>>> {
+    /// Check every entry on first use. On subsequent reads of the same tree,
+    /// the caller may rely on the validated ordering and skip the tail.
+    pub fn member(mut self, wanted: &[u8], validated: bool) -> Result<Option<Item<H>>> {
         let mut found = None;
         while !self.data.is_empty() {
             let (name, mode, oid) = self.parse_parts()?;
+            // A tree can contain a file and a directory with the same name.
+            // A miss is final only after passing where the directory sorts.
             if name == wanted {
                 found = Some(Item { mode, id: Id::from_bytes(oid).ok_or_else(bad)? });
+                if validated && mode == DIRECTORY {
+                    break;
+                }
+            } else if validated && base_name_compare(name, mode, wanted, DIRECTORY).is_gt() {
+                break;
             }
         }
         Ok(found)

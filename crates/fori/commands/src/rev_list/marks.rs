@@ -58,10 +58,18 @@ pub(super) fn select<'h, 's, H: HashKind>(
     let mut scratch = Vec::new();
     let use_walk_boundary = !list.has_paths() || list.exclude_promisor;
     let order = list.walk.order;
-    let mut walk = history.excluding(&range.tips, &range.negative, std::mem::take(&mut list.walk))?;
+    let options = std::mem::take(&mut list.walk);
+    let mut walk = if let Some(sorted) = list.no_walk.filter(|_| range.negative.is_empty()) {
+        history.tip_walk(&range.tips, options, sorted)?
+    } else if list.objects {
+        history.excluding_full(&range.tips, &range.negative, options)?
+    } else {
+        history.excluding(&range.tips, &range.negative, options)?
+    };
+    let count = list.count && !list.disk_usage;
     let search = list.search.take();
     let plain = crate::pretty::Format::default();
-    if list.children && !list.count {
+    if list.children && !count {
         walk.prepare_children()?;
     }
     let mut deferred = None;
@@ -69,7 +77,7 @@ pub(super) fn select<'h, 's, H: HashKind>(
         let Some(id) = walk.next() else { break };
         let id = match id {
             Ok(id) => id,
-            Err(err) if list.exclude_promisor && !reverse && !list.count => {
+            Err(err) if list.exclude_promisor && !reverse && !count => {
                 deferred = Some(err);
                 break;
             }
@@ -101,7 +109,7 @@ pub(super) fn select<'h, 's, H: HashKind>(
             }
             continue;
         }
-        if list.quiet {
+        if list.quiet && !list.disk_usage {
             walk.discard_topo_parents(id);
             continue;
         }
@@ -129,7 +137,7 @@ pub(super) fn select<'h, 's, H: HashKind>(
         } else {
             0
         };
-        if !list.count {
+        if !count {
             rows.push(id);
             marks.prefixes.push(mark);
         }
@@ -156,11 +164,11 @@ pub(super) fn select<'h, 's, H: HashKind>(
         });
         // Forward output precedes loading the boundary author dates.
         if let Err(err) = sorted {
-            if reverse || list.count {
+            if reverse || count {
                 return Err(err);
             }
             deferred = Some(err);
-        } else if list.count {
+        } else if count {
             total += edges.len();
             if list.sides {
                 lhs += edges.iter().filter(|id| left.contains(id)).count();
@@ -170,7 +178,7 @@ pub(super) fn select<'h, 's, H: HashKind>(
             marks.prefixes.resize(rows.len(), b'-');
         }
     }
-    if list.count {
+    if count {
         if list.sides {
             write!(ctx.out, "{lhs}\t").map_err(output_error)?;
         }

@@ -109,8 +109,8 @@ pub(super) fn show<H: HashKind>(
             let mut resolved = Vec::new();
             let sources = crate::log::diff_parents(&commit, rewritten, Some(&ancestry), &mut resolved)?;
             let result = match sources {
-                Some(ids) => diff.merge_parents(&store, minimum, commit.tree, ids, None, &mut body),
-                None => diff.merge(&store, minimum, &commit, None, &mut body),
+                Some(ids) => diff.merge_parents(ctx, &store, minimum, (commit.tree, ids), None, &mut body),
+                None => diff.merge(ctx, &store, minimum, &commit, None, &mut body),
             };
             late_error = defer_rotation(result)?;
         }

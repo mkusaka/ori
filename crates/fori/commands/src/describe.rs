@@ -17,6 +17,7 @@ struct Options<'a> {
     tags: bool,
     long: bool,
     always: bool,
+    debug: bool,
     first_parent: bool,
     candidates: usize,
     abbrev: Option<usize>,
@@ -52,6 +53,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ if arg.starts_with(b"--dirty=") => dirty = arg.strip_prefix(b"--dirty="),
             _ if arg.starts_with(b"--broken=") => broken = arg.strip_prefix(b"--broken="),
             b"--always" => o.always = true,
+            b"--debug" | b"--no-debug" => o.debug = arg == b"--debug",
             b"--first-parent" => o.first_parent = true,
             b"--exact-match" => o.candidates = 0,
             b"--no-exact-match" => o.candidates = 10,
@@ -294,6 +296,9 @@ fn introduction<H: HashKind>(
 fn describe<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let map = names(ctx, &o, &store)?;
+    if o.debug && !map.is_empty() {
+        return Err(Error::unsupported("describe debug candidate tracing"));
+    }
     let mut history = ranges::history(ctx, &store)?;
     let width = match o.abbrev {
         Some(n) => n,
@@ -315,6 +320,12 @@ fn describe<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSt
             }
             Err(e) => return Err(e),
         };
+        if o.debug && o.always {
+            eprintln!("describe {}", String::from_utf8_lossy(arg));
+            if o.candidates != 0 {
+                eprintln!("No exact match on refs or tags, searching to describe");
+            }
+        }
         let hex = id.hex();
         let abbrev = || revision::abbreviated(&store, id, &hex, width.clamp(4, H::LEN * 2));
         line.clear();

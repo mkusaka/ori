@@ -589,7 +589,7 @@ fn render<H: HashKind>(
                         opts.width(),
                         commit.tree,
                         || pretty::display_parents(&commit, sources),
-                        (output.render.request, None),
+                        (output.render.request, None, Some((&ctx.repo, &ctx.overrides))),
                         &mut combined,
                     ))?;
                     // Combined headings precede even an empty path intersection.
@@ -621,7 +621,7 @@ fn render<H: HashKind>(
                             pair.map(|(a, b)| diff.reconstruct(ctx, &store, [a, b], Some(&overrides))).transpose()?;
                         let run = |out: &mut Output<'_, '_, H>| {
                             if let Some(plan) = plan {
-                                out.queue_remerge(plan, commit.tree)?;
+                                out.queue_remerge((&ctx.repo, &ctx.overrides), plan, commit.tree)?;
                                 out.flush_request()
                             } else {
                                 let base = parent

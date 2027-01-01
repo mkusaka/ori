@@ -555,7 +555,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }
     opts.prepare_quick();
     if command == Command::Diff && revs.len() >= 3 {
-        if paths.needs_attributes() || dest.is_some() || !opts.anchors.is_empty() {
+        if dest.is_some() || !opts.anchors.is_empty() {
             return Err(Error::unsupported("combined diff options"));
         }
         let diff =
@@ -694,7 +694,9 @@ impl<H: HashKind> Output<'_, '_, H> {
     }
     fn matches_entry(&self, c: &Change<'_, H>, attrs: Option<&fori_repo::Resolved<'_>>) -> Result<bool> {
         let directory = c.before.is_some_and(|i| i.mode == 0o040000) || c.after.is_some_and(|i| i.mode == 0o040000);
-        if (directory || Self::gitlink(c)) && attrs.is_none() {
+        if directory && attrs.is_some() {
+            Ok(self.paths.matches_tree_directory(c.path, self.opts.recursive))
+        } else if (directory || Self::gitlink(c)) && attrs.is_none() {
             self.paths.matches_directory(c.path, directory)
         } else {
             self.paths.matches(c.path, attrs)
@@ -1172,6 +1174,8 @@ enum AttrWalk {
     DiffTree,
     TwoTrees,
 }
+
+type WorktreeAttrs<'a> = (&'a fori_repo::Repository, &'a [OsString]);
 
 impl AttrWalk {
     fn rules<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
@@ -1783,15 +1787,20 @@ impl LogDiff {
         Ok(diff)
     }
 
+    pub(crate) fn needs_attributes(&self) -> bool {
+        self.paths.needs_attributes()
+    }
+
     pub(crate) fn render_mail<H: HashKind>(
         &self,
+        ctx: Option<&Context<'_>>,
         store: &ObjectStore<H>,
         minimum: usize,
         parent: Option<Id<H>>,
         tree: Id<H>,
         out: &mut Vec<u8>,
     ) -> Result<(bool, Option<usize>)> {
-        let receipt = self.render_receipt(None, &crate::show::Trees::new(store), minimum, (parent, tree), out, None)?;
+        let receipt = self.render_receipt(ctx, &crate::show::Trees::new(store), minimum, (parent, tree), out, None)?;
         Ok((receipt.selected, receipt.patch_start))
     }
 
@@ -1805,7 +1814,7 @@ impl LogDiff {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         self.opts.combined_paths = all_paths;
-        self.combined(store, minimum, tree, parents, (Request::Direct, None), out)
+        self.combined(store, minimum, tree, parents, (Request::Direct, None, None), out)
     }
 
     // Reuse the same path selection, order file and diff rules for the whole series.
@@ -1972,7 +1981,7 @@ impl LogDiff {
             self.opts.width(),
             tree,
             || parents.iter().copied(),
-            (request, None),
+            (request, None, Some((&ctx.repo, &ctx.overrides))),
             &mut patch,
         ))?;
         ctx.out.write_all(&patch).map_err(output_error)?;
@@ -1985,25 +1994,40 @@ impl LogDiff {
     /// The stat, unlike the patch, is always relative to the first parent.
     pub(crate) fn merge<H: HashKind>(
         &self,
+        ctx: &Context<'_>,
         store: &ObjectStore<H>,
         minimum: usize,
         commit: &Commit<'_, H>,
         follow: Option<&[u8]>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.combined(store, minimum, commit.tree, || commit.parents(), (Request::Direct, follow), out)
+        self.combined(
+            store,
+            minimum,
+            commit.tree,
+            || commit.parents(),
+            (Request::Direct, follow, Some((&ctx.repo, &ctx.overrides))),
+            out,
+        )
     }
 
     pub(crate) fn merge_parents<H: HashKind>(
         &self,
+        ctx: &Context<'_>,
         store: &ObjectStore<H>,
         minimum: usize,
-        tree: Id<H>,
-        parents: &[Id<H>],
+        (tree, parents): (Id<H>, &[Id<H>]),
         follow: Option<&[u8]>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.combined(store, minimum, tree, || parents.iter().copied(), (Request::Direct, follow), out)
+        self.combined(
+            store,
+            minimum,
+            tree,
+            || parents.iter().copied(),
+            (Request::Direct, follow, Some((&ctx.repo, &ctx.overrides))),
+            out,
+        )
     }
 
     fn combined_stats(&self) -> Options {
@@ -2037,7 +2061,7 @@ impl LogDiff {
         minimum: usize,
         tree: Id<H>,
         parents: impl Fn() -> I,
-        (request, follow): (Request, Option<&[u8]>),
+        (request, follow, attrs): (Request, Option<&[u8]>, Option<WorktreeAttrs<'_>>),
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let mut follow = follow.map(<[u8]>::to_vec);
@@ -2067,14 +2091,36 @@ impl LogDiff {
         // Its rename limit belongs to the private comparison, not the outer walk.
         let parent_stats = stats && per_parent;
         let check_all = per_parent && request.strict_rotation(&self.opts);
+        let snapshot;
+        let mut attributes = if self.paths.needs_attributes() {
+            if self.paths.has_object_mode() || follow.is_some() {
+                return Err(Error::unsupported("combined diff attributes with object modes or follow"));
+            }
+            let (repo, config) =
+                attrs.ok_or_else(|| Error::unsupported("combined diff attributes without a worktree"))?;
+            snapshot = crate::ls_files::snapshot::<H>(repo)?;
+            Some(crate::check_attr::PathAttributes::new(repo, config, &snapshot.index, |id, buf| {
+                store.read(id, buf).map(drop)
+            })?)
+        } else {
+            None
+        };
+        let mut includes = |path: &[u8]| -> Result<bool> {
+            if !path.starts_with(&self.opts.relative) {
+                return Ok(false);
+            }
+            let resolved = attributes
+                .as_mut()
+                .map(|attrs| AttrWalk::TwoTrees.resolve(attrs, &self.paths, path))
+                .transpose()?
+                .flatten();
+            self.paths.matches(path, resolved.as_ref())
+        };
         if paths || parent_stats || check_all {
             let select = self.opts.pickaxe.is_some()
                 || per_parent && self.opts.rotate.is_some()
                 || self.opts.detection == Detection::Copies && !self.opts.find_objects.is_empty();
             let mut batches = select.then(|| Batches::new(store, minimum, self.high));
-            let includes = |path: &[u8]| -> Result<bool> {
-                Ok(path.starts_with(&self.opts.relative) && self.paths.matches(path, None)?)
-            };
             for (ordinal, parent) in parents().enumerate() {
                 let done = ordinal != 0 && (!paths || candidates.pairs.is_empty());
                 if done && !check_all {
@@ -2096,7 +2142,12 @@ impl LogDiff {
                     })?;
                 }
                 // Each parent has its own copy sources, even for the same result path.
-                side.unchanged(&stage::Store(store), Some(if reverse { tree } else { base }), includes, &self.opts)?;
+                side.unchanged(
+                    &stage::Store(store),
+                    Some(if reverse { tree } else { base }),
+                    &mut includes,
+                    &self.opts,
+                )?;
                 side.detect_changes(store, &self.opts)?;
                 if let Some(batches) = &mut batches {
                     side.select_ordered(&self.opts, batches, request, true)?;
@@ -2139,8 +2190,8 @@ impl LogDiff {
             let mut output = Output { opts: &opts, ..self.output(store, minimum, out) };
             output.render.request = request;
             tree_to_tree_with_limit(&stage::Store(store), base, Some(tree), self.opts.max_depth, |c| {
-                if c.path.starts_with(&opts.relative) {
-                    output.push(c)?;
+                if includes(c.path)? {
+                    output.push_matched(c, Output::<'_, '_, H>::gitlink(&c))?;
                 }
                 Ok(())
             })?;

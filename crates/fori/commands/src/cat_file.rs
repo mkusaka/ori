@@ -412,7 +412,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], filter: Option
     }
     if opts.textconv
         && opts.mode != Mode::Check
-        && (opts.all || opts.follow || opts.mode != Mode::Contents || opts.mapping.active())
+        && (opts.all || opts.follow || opts.mode == Mode::Check || opts.mapping.active())
     {
         return Err(Error::unsupported("cat-file textconv batch combination"));
     }

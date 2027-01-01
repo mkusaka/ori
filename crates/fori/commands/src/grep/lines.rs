@@ -202,10 +202,8 @@ impl Options {
             for (index, (offset, line)) in lines(data).enumerate() {
                 let n = index.saturating_add(1);
                 let limited = self.max.is_some_and(|max| count >= max);
-                if in_body && (display.function(line) || line.trim_ascii().is_empty()) {
-                    let next = lines(data.get(offset..).unwrap_or_default())
-                        .map(|(_, s)| s)
-                        .find(|s| !s.trim_ascii().is_empty());
+                if in_body && (display.function(line) || empty_line(line)) {
+                    let next = lines(data.get(offset..).unwrap_or_default()).map(|(_, s)| s).find(|s| !empty_line(s));
                     in_body = next.is_some_and(|s| !display.function(s));
                 }
                 if limited && n > until && !in_body {
@@ -266,6 +264,10 @@ impl Options {
     }
 }
 
+fn empty_line(line: &[u8]) -> bool {
+    line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
 fn lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     data.split_inclusive(|&b| b == b'\n').scan(0usize, |at, line| {
         let begin = *at;
@@ -319,7 +321,7 @@ impl Display<'_> {
                 continue;
             }
             let function = (comments || signature) && self.function(line);
-            if comments && (function || line.trim_ascii().is_empty()) {
+            if comments && (function || empty_line(line)) {
                 comments = false;
                 from = context;
                 if number < from {

@@ -18,6 +18,7 @@ struct Request<'a> {
     nul: bool,
     quote: bool,
     names_only: bool,
+    quiet: bool,
     messages: Option<bool>,
     unrelated: bool,
 }
@@ -36,6 +37,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         nul: false,
         quote: ctx.repo.config.boolean("core.quotepath", true)?,
         names_only: false,
+        quiet: false,
         messages: None,
         unrelated: false,
     };
@@ -54,6 +56,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             b"--messages" => req.messages = Some(true),
             b"--no-messages" => req.messages = Some(false),
             b"--name-only" => req.names_only = true,
+            b"--quiet" | b"--no-quiet" => req.quiet = arg == b"--quiet",
             b"--allow-unrelated-histories" => req.unrelated = true,
             b"--merge-base" => base = Some(args.next().ok_or_else(|| Error::invalid("missing merge base"))?),
             b"--" => {
@@ -81,6 +84,21 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             }
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("merge-tree option")),
             _ => names.push(arg),
+        }
+    }
+    if req.quiet {
+        if base.is_some() {
+            return Err(Error::unsupported("merge-tree quiet with an explicit merge base"));
+        }
+        for (set, name) in [
+            (req.messages == Some(true), "--messages"),
+            (req.names_only, "--name-only"),
+            (req.stdin, "--stdin"),
+            (req.nul, "-z"),
+        ] {
+            if set {
+                return Err(Error::invalid(format!("options '--quiet' and '{name}' cannot be used together")));
+            }
         }
     }
     let objects = ctx.objects::<H>()?;
@@ -156,6 +174,9 @@ impl Request<'_> {
         };
         let (merged, _) = merge::integrate(ctx, objects, input, &opts)?;
         let clean = merged.plan.clean();
+        if self.quiet {
+            return Ok(if clean { ExitStatus::Success } else { ExitStatus::Failure });
+        }
         let end = if self.nul { 0 } else { b'\n' };
         let mut out = Vec::new();
         if self.stdin {

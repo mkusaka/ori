@@ -326,13 +326,13 @@ pub(super) fn prepare<H: HashKind>(
     if let Some(base) = base {
         diff.mail_comparison(true);
         let mut scratch = Vec::new();
-        diff.render(
-            &store,
-            minimum,
-            Some(revision::tree(&store, overrides.resolve(base)?, &mut scratch)?),
-            revision::tree(&store, overrides.resolve(tip)?, &mut scratch)?,
-            &mut content,
-        )?;
+        let old = Some(revision::tree(&store, overrides.resolve(base)?, &mut scratch)?);
+        let new = revision::tree(&store, overrides.resolve(tip)?, &mut scratch)?;
+        if diff.needs_attributes() {
+            diff.render_mail(Some(ctx), &store, minimum, old, new, &mut content)?;
+        } else {
+            diff.render(&store, minimum, old, new, &mut content)?;
+        }
     }
     // A unique base adds a diffstat separator even when the filter removed every pair.
     if comment.is_empty() && base.is_some() {

@@ -88,6 +88,7 @@ pub(super) struct Objects<'p, H: HashKind> {
     pub(super) report: super::missing::Report<H>,
     path: Vec<u8>,
     paths: Vec<Vec<u8>>,
+    pub(super) validated_literal_trees: HashSet<Id<H>>,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
     bytes: Vec<u8>,
     names: bool,
@@ -128,6 +129,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
             report,
             path: Vec::new(),
             paths: list.walk.paths.clone(),
+            validated_literal_trees: HashSet::new(),
             patterns: list.patterns.clone(),
             bytes: Vec::new(),
             names: !list.no_names,
@@ -638,8 +640,35 @@ impl<'p, H: HashKind> Objects<'p, H> {
                     })
                 })
         };
+        let mut component: Option<&[u8]> = None;
+        let dir = self.path.as_slice();
+        for path in &self.paths {
+            if path.is_empty() || dir == path || dir.strip_prefix(path.as_slice()).is_some_and(|s| s.starts_with(b"/"))
+            {
+                component = None;
+                break;
+            }
+            let rest = if dir.is_empty() {
+                Some(path.as_slice())
+            } else {
+                path.strip_prefix(dir).and_then(|tail| tail.strip_prefix(b"/"))
+            };
+            if let Some(name) = rest.and_then(|rest| rest.split(|&b| b == b'/').next())
+                && component.is_none_or(|last| {
+                    fori_diff::base_name_compare(name, fori_diff::DIRECTORY, last, fori_diff::DIRECTORY).is_gt()
+                })
+            {
+                component = Some(name);
+            }
+        }
+        let upper = component.filter(|_| self.validated_literal_trees.contains(&id));
         for row in TreeIter::<H>::new(buf) {
             let e = row?;
+            if upper.is_some_and(|name| {
+                fori_diff::base_name_compare(e.name, e.item.mode, name, fori_diff::DIRECTORY).is_gt()
+            }) {
+                break;
+            }
             // Most entries repeat an earlier tree. Without filters a repeat does
             // nothing, so do not queue it or copy its name.
             let kind = if e.item.mode == 0o040000 { ObjectKind::Tree } else { ObjectKind::Blob };
@@ -652,6 +681,9 @@ impl<'p, H: HashKind> Objects<'p, H> {
             let start = self.names_buf.len();
             self.names_buf.extend_from_slice(e.name);
             self.pending.push(Pending { item: e.item, name: start..self.names_buf.len(), base, depth });
+        }
+        if component.is_some() && upper.is_none() {
+            self.validated_literal_trees.insert(id);
         }
         if let Some(children) = self.pending.get_mut(first..) {
             children.reverse();

@@ -38,6 +38,8 @@ pub(crate) struct Listing<'a> {
     pub(crate) path_args: &'a [OsString],
     pub(crate) count: bool,
     pub(crate) sides: bool,
+    graph: bool,
+    graph_colour: Option<bool>,
     pub(crate) objects: bool,
     edge_hint: bool,
     aggressive: bool,
@@ -290,6 +292,7 @@ impl<'a> Listing<'a> {
                 b"--object-names" => list.no_names = false,
                 b"--left-right" => list.sides = true,
                 b"--reverse" => opts.reverse = !opts.reverse,
+                b"--graph" | b"--no-graph" => list.graph = arg == b"--graph",
                 b"--no-walk" | b"--no-walk=sorted" => list.no_walk = Some(true),
                 b"--no-walk=unsorted" => list.no_walk = Some(false),
                 b"--do-walk" => list.no_walk = None,
@@ -506,21 +509,7 @@ impl<'a> Listing<'a> {
             self.filter(history, store);
             return Ok(());
         };
-        // Pathspec attributes come from the current checkout, not the
-        // historical tree. Resolve even when its parent is no longer present.
-        let mut source = fori_work::Cleaner::with_blobs(repo, &index.index, |id, buf| store.read(id, buf).map(|_| ()))?;
-        history.filter_trees_with_prefixes(spec.literal_prefixes(), move |old, new| {
-            let mut hit = false;
-            fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
-                if !hit {
-                    let attrs = source.checkout_attributes(change.path)?;
-                    hit = spec.matches(change.path, Some(&attrs))?;
-                }
-                Ok(())
-            })?;
-            Ok(hit)
-        });
-        Ok(())
+        filter_attributes(history, store, spec, repo, index)
     }
 
     pub(crate) fn filter<'s, H: HashKind>(
@@ -532,6 +521,29 @@ impl<'a> Listing<'a> {
             filter_paths(history, store, spec);
         }
     }
+}
+
+pub(crate) fn filter_attributes<'s, H: HashKind>(
+    history: &mut fori_history::History<'s, H>,
+    store: &'s fori_odb::ObjectStore<H>,
+    spec: std::sync::Arc<fori_repo::Pathspec>,
+    repo: &'s fori_repo::Repository,
+    index: &'s crate::stage::Snapshot<H>,
+) -> Result<()> {
+    // Pathspec attributes come from the current checkout, not the historical tree.
+    let mut source = fori_work::Cleaner::with_blobs(repo, &index.index, |id, buf| store.read(id, buf).map(drop))?;
+    history.filter_trees_with_prefixes(spec.literal_prefixes(), move |old, new| {
+        let mut hit = false;
+        fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
+            if !hit {
+                let attrs = source.checkout_attributes(change.path)?;
+                hit = spec.matches(change.path, Some(&attrs))?;
+            }
+            Ok(())
+        })?;
+        Ok(hit)
+    });
+    Ok(())
 }
 
 pub(crate) fn filter_paths<'s, H: HashKind>(
@@ -888,7 +900,20 @@ pub(super) fn run_with_boundary(
     };
     let Some(explicit) = flags.explicit_paths(args) else { return usage_error() };
     list.explicit_paths = explicit;
-    list.parse_args(ctx, args, false, input_args)?;
+    list.parse_args(ctx, args, !flags.objects && !flags.edges && !list.verify && !physical, input_args)?;
+    if list.patterns.as_ref().is_some_and(|spec| spec.needs_attributes() && spec.has_object_mode()) {
+        return Err(Error::unsupported("object-mode pathspec in rev-list history"));
+    }
+    if list.graph {
+        if list.walk.reverse {
+            return Err(Error::invalid("options '--reverse' and '--graph' cannot be used together"));
+        }
+        if list.walk.order == Order::Default {
+            list.walk.order = Order::Topo;
+        }
+        list.walk.rewrite_parents = true;
+        list.graph_colour = colour;
+    }
     list.walk.simplify_merges |= list.simplify_by_decoration;
     if list.revs.is_empty()
         && let Some(name) = fallback
@@ -905,7 +930,7 @@ pub(super) fn run_with_boundary(
         if let Some(enabled) = colour {
             fmt.colour = ctx.colour("diff")?.force(enabled);
         }
-    } else if colour.is_some() {
+    } else if colour.is_some() && !list.graph {
         return Err(Error::unsupported("rev-list colour without pretty"));
     } else if bitmap && disk_usage && date.is_some() {
         return Err(Error::unsupported("rev-list date with bitmap disk usage"));
@@ -918,6 +943,22 @@ pub(super) fn run_with_boundary(
         return Err(Error::unsupported("modified message or pretty walk"));
     }
     list.objects |= list.verify;
+    if list.graph
+        && (list.count
+            || disk_usage
+            || bitmap
+            || test_bitmap
+            || list.nul
+            || missing != objects::Missing::Error
+            || list.search.is_some()
+            || physical
+            || exclude_promisor
+            || children
+            || quiet
+            || list.boundary)
+    {
+        return Err(Error::unsupported("rev-list graph with this traversal or output mode"));
+    }
     list.exclude_kept &= !list.unpacked;
     list.unpacked |= list.exclude_kept;
     if list.unpacked && (list.walk.max_count.is_some() || list.walk.skip != 0 || children || list.no_walk.is_some()) {
@@ -931,11 +972,11 @@ pub(super) fn run_with_boundary(
         return Err(Error::invalid("incompatible cherry options"));
     }
     if list.marked()
-        && (list.objects
+        && (list.edge_hint
+            || list.objects && filtered
             || list.unpacked
-            || disk_usage
             || test_bitmap
-            || list.no_walk.is_some()
+            || disk_usage && bitmap
             || physical
                 && (list.search.is_some()
                     || list.pretty.is_some()
@@ -987,7 +1028,8 @@ pub(super) fn run_with_boundary(
         && !list.in_order
         && list.no_walk.is_none();
     if test_bitmap && (header || parents || children || abbrev_commit)
-        || (list.bitmap || disk_usage || test_bitmap) && (missing != objects::Missing::Error || list.sides || quiet)
+        || (list.bitmap || test_bitmap) && (missing != objects::Missing::Error || list.sides || quiet)
+        || disk_usage && missing != objects::Missing::Error
     {
         return Err(Error::unsupported("modified bitmap or disk usage walk"));
     }
@@ -1045,7 +1087,15 @@ pub(super) fn run_with_boundary(
     list.selection = selection;
     list.filter_provided = filter_provided;
     list.print_omitted = print_omitted;
+    let preselect_missing = missing == objects::Missing::Print
+        && !list.objects
+        && !physical
+        && !list.unpacked
+        && !list.count
+        && !children
+        && !list.sides;
     if missing != objects::Missing::Error
+        && !preselect_missing
         && (list.sides
             || list.has_paths()
             || (list.walk.order != Order::Default || children) && (list.header.is_some() || list.unpacked)
@@ -1125,6 +1175,8 @@ fn show<H: HashKind>(
     } else {
         ranges::read_ancestry(ctx, &mut overrides)?;
     }
+    let attribute_index = list.attribute_index::<H>(ctx)?;
+    let attribute_repo = attribute_index.as_ref().map(|_| ctx.repo.query_copy());
     let mut history = ranges::history_with_overrides(ctx, &store, overrides)?;
     // Display-only object listings need the commit's tree, not its body.
     // Explicit verification and graph paranoia still read stored objects.
@@ -1330,17 +1382,26 @@ fn show<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     let count_rows = list.count && !list.verify && !checking;
-    let output = WalkOutput { objects, report, index, graph_rows, filtered, count_rows };
+    let graph = if list.graph {
+        let paint = list.graph_colour.map_or_else(|| ctx.colour("diff").map(|c| c.enabled()), Ok)?;
+        Some(crate::log::graph::Graph::new(&Default::default(), paint, ctx.repo.config.get("log.graphcolors")))
+    } else {
+        None
+    };
+    let attributes = attribute_repo.as_ref().zip(attribute_index.as_ref());
+    let output = WalkOutput { objects, report, index, graph_rows, filtered, count_rows, attributes, graph };
     render(ctx, list, &store, history, range, output)
 }
 
-struct WalkOutput<'p, H: HashKind> {
+struct WalkOutput<'p, 's, H: HashKind> {
     objects: Option<objects::Objects<'p, H>>,
     report: missing::Report<H>,
     index: Option<fori_history::Bitmap<H>>,
     graph_rows: bool,
     filtered: bool,
     count_rows: bool,
+    attributes: Option<(&'s fori_repo::Repository, &'s crate::stage::Snapshot<H>)>,
+    graph: Option<crate::log::graph::Graph<H>>,
 }
 
 // Keep walk pages, formatting and side bookkeeping off the count-only stack.
@@ -1350,9 +1411,9 @@ fn render<'s, H: HashKind>(
     store: &'s fori_odb::ObjectStore<H>,
     mut history: fori_history::History<'s, H>,
     range: ranges::Range<H>,
-    output: WalkOutput<'_, H>,
+    output: WalkOutput<'_, 's, H>,
 ) -> Result<ExitStatus> {
-    let WalkOutput { mut objects, mut report, index, graph_rows, filtered, count_rows } = output;
+    let WalkOutput { mut objects, mut report, index, graph_rows, filtered, count_rows, attributes, mut graph } = output;
     let started = list.progress.map(|_| std::time::Instant::now());
     let mut traversed = 0usize;
     let collect = index.is_some() || list.disk_usage;
@@ -1365,7 +1426,11 @@ fn render<'s, H: HashKind>(
     }
     let mut left = HashSet::new();
     let marked = list.marked();
-    list.walk.discard_parents = !marked;
+    let collected_selection = list.missing == objects::Missing::Print
+        && (list.has_paths() || marked || list.walk.simplify_merges)
+        && !list.objects
+        && !list.children;
+    list.walk.discard_parents = !marked && !collected_selection && graph.is_none();
     let custom_mark =
         !list.count && !list.quiet && list.pretty.as_ref().is_some_and(|fmt| fmt.requests(|s| s.starts_with(b"m")));
     if (marked || list.sides || custom_mark) && !range.left.is_empty() {
@@ -1402,8 +1467,26 @@ fn render<'s, H: HashKind>(
         list.walk.paths.clear();
         list.walk.rewrite_parents = false;
     } else if !list.objects {
-        list.filter(&mut history, store);
+        if let Some((repo, index)) = attributes {
+            if (list.cherry_mark || list.cherry_pick) && !range.left.is_empty() {
+                return Err(Error::unsupported("cherry comparison with attribute pathspec"));
+            }
+            list.filter_log(&mut history, store, repo, Some(index))?;
+        } else {
+            list.filter(&mut history, store);
+        }
     }
+    let first_parent = list.walk.first_parent;
+    let visible = if graph.is_some() && (!range.negative.is_empty() || list.has_paths()) {
+        let mut full = list.walk.clone();
+        full.skip = 0;
+        full.max_count = None;
+        Some(history.excluding(&range.tips, &range.negative, full)?.collect::<Result<HashSet<_>>>()?)
+    } else {
+        None
+    };
+    let mut graph_row = Vec::new();
+    let mut graph_parents = Vec::new();
     let mut marks = marks::Marks::default();
     let minimum = if list.abbrev_commit {
         match list.abbrev {
@@ -1424,12 +1507,21 @@ fn render<'s, H: HashKind>(
     let reverse_selected =
         (skip != 0 || remaining != usize::MAX || search && collect_gaps) && std::mem::take(&mut list.walk.reverse);
     let tips_only = list.no_walk.filter(|_| range.negative.is_empty());
-    let ordered = collect_gaps && tips_only.is_none() && list.walk.order != Order::Default;
-    let prewalk = ordered || collect_gaps && list.children;
+    let ordered = collect_gaps && !collected_selection && tips_only.is_none() && list.walk.order != Order::Default;
+    let prewalk = ordered || collect_gaps && !collected_selection && list.children;
     let mut reverse_missing = !prewalk && list.walk.reverse && list.missing == objects::Missing::Promisor;
     let rewrite = list.walk.rewrite_parents;
+    let missing_selection = |err: Error| {
+        if collected_selection && matches!(err.reason(), fori_core::Reason::Missing(_)) {
+            Error::unsupported("missing parents or trees in a selected revision walk")
+        } else {
+            err
+        }
+    };
     let mut walk = if marked {
-        let Some(walk) = marks::select(ctx, store, &mut history, &mut list, &range, &left, &mut marks)? else {
+        let Some(walk) =
+            marks::select(ctx, store, &mut history, &mut list, &range, &left, &mut marks).map_err(missing_selection)?
+        else {
             return Ok(ExitStatus::Success);
         };
         walk
@@ -1439,13 +1531,18 @@ fn render<'s, H: HashKind>(
         }
         history.ordered_with_gaps(&range.tips, &range.negative, list.walk, list.children)?
     } else if let Some(sorted) = tips_only {
-        history.tip_walk(&range.tips, list.walk, sorted)?
+        history.tip_walk(&range.tips, list.walk, sorted).map_err(missing_selection)?
     } else if collect_gaps || list.objects {
-        history.excluding_full(&range.tips, &range.negative, list.walk)?
+        history.excluding_full(&range.tips, &range.negative, list.walk).map_err(missing_selection)?
     } else {
         history.excluding(&range.tips, &range.negative, list.walk)?
     };
-    if collect_gaps && !ordered {
+    if collected_selection && !marked {
+        // Do not publish a prefix before discovering that the selection needs absent ancestry.
+        let mut selected = (&mut walk).collect::<Result<Vec<_>>>().map_err(missing_selection)?;
+        selected.reverse();
+        walk.output_selected(selected);
+    } else if collect_gaps && !ordered && !collected_selection {
         walk.collect_missing_parents(graph_rows)?;
     }
     if !marked && list.children && (collect_gaps || !list.count && !list.quiet) {
@@ -1481,6 +1578,7 @@ fn render<'s, H: HashKind>(
     let mut grep_line = Vec::new();
     let mut plain = crate::pretty::Format::default();
     let mut labels = std::collections::HashMap::new();
+    let mut description = None;
     if !list.count
         && !list.quiet
         && let Some(fmt) = &mut list.pretty
@@ -1490,6 +1588,9 @@ fn render<'s, H: HashKind>(
         }
         if fmt.decorations() {
             labels = crate::log::revision_labels(ctx, store, fmt, true, None)?;
+        }
+        if let Some(pattern) = fmt.custom() {
+            description = crate::describe::Description::prepare(ctx, store, pattern)?;
         }
     }
     if list.header.is_some() && list.pretty.is_none() {
@@ -1615,11 +1716,11 @@ fn render<'s, H: HashKind>(
         if started.is_some() {
             traversed = traversed.saturating_add(commits.len());
         }
-        if list.quiet {
+        if collect && (!list.quiet || list.disk_usage) {
+            ids.extend_from_slice(commits);
             continue;
         }
-        if collect {
-            ids.extend_from_slice(commits);
+        if list.quiet {
             continue;
         }
         if list.count {
@@ -1636,6 +1737,7 @@ fn render<'s, H: HashKind>(
             abbreviations.widths(commits, minimum, &mut widths)?;
         }
         for (index, id) in commits.iter().enumerate() {
+            let start = bytes.len();
             let mark = if marked {
                 marks.prefixes.pop().ok_or_else(|| Error::corrupt("missing revision mark"))?
             } else if list.sides {
@@ -1667,7 +1769,7 @@ fn render<'s, H: HashKind>(
                 if list.pretty.is_some() && !oneline {
                     bytes.extend_from_slice(b"commit ");
                 }
-                if mark != 0 && !list.nul {
+                if mark != 0 && !list.nul && graph.is_none() {
                     bytes.push(mark);
                 }
                 let hex = id.hex();
@@ -1700,8 +1802,9 @@ fn render<'s, H: HashKind>(
                     b'\n'
                 });
             }
-            let Some((raw, commit)) = body else { continue };
-            if let Some(codec) = &list.header {
+            if let Some((raw, commit)) = body
+                && let Some(codec) = &list.header
+            {
                 // pretty.c uses the side even without a --left-right prefix.
                 if custom_mark && let Some(fmt) = &mut list.pretty {
                     fmt.mark = Some(match mark {
@@ -1709,6 +1812,11 @@ fn render<'s, H: HashKind>(
                         _ if left.contains(id) => b'<',
                         _ => b'>',
                     });
+                }
+                if let Some(description) = &mut description
+                    && let Some(fmt) = &mut list.pretty
+                {
+                    description.render(store, *id, fmt.description.get_or_insert_with(Vec::new))?;
                 }
                 let fmt = list.pretty.as_ref().unwrap_or(&plain);
                 let encoding = commit.encoding();
@@ -1748,6 +1856,32 @@ fn render<'s, H: HashKind>(
                     bytes.push(if list.pretty.is_some() { b'\n' } else { 0 });
                 }
             }
+            if let Some(graph) = &mut graph {
+                if !walk.boundary_parents(*id, &mut graph_parents)? {
+                    walk.commit_edges(*id, &mut graph_parents)?;
+                }
+                if first_parent {
+                    graph_parents.truncate(1);
+                }
+                graph_parents.retain(|p| {
+                    visible.as_ref().is_none_or(|ids| ids.contains(p))
+                        && list.only_left.is_none_or(|side| left.contains(p) == side)
+                });
+                if let Some(next) = commits.get(index + 1) {
+                    graph.peek(*next, false);
+                }
+                graph_row.clear();
+                graph.draw(
+                    *id,
+                    &graph_parents,
+                    if mark == 0 { b'*' } else { mark },
+                    b"",
+                    Some(&bytes[start..]),
+                    &mut graph_row,
+                )?;
+                bytes.truncate(start);
+                bytes.extend_from_slice(&graph_row);
+            }
         }
         ctx.out.write_all(&bytes).map_err(output_error)?;
         if list.in_order
@@ -1764,6 +1898,7 @@ fn render<'s, H: HashKind>(
     }
     parents(&mut objects, &mut report, &walk.missing_parents()[checked..])?;
     if let Some(mut o) = objects {
+        o.validated_literal_trees.extend(walk.take_validated_literal_trees());
         let count = o.finish(store, ctx, count_rows)?;
         traversed = traversed.saturating_add(count);
         o.print_omitted(ctx)?;

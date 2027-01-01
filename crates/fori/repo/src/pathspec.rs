@@ -742,6 +742,31 @@ impl Pathspec {
         }
         Ok(selected)
     }
+    /// Tree traversal keeps directories when only the entries inside can
+    /// decide the match, including wildcard and attribute pathspecs.
+    pub fn matches_tree_directory(&self, path: &[u8], recursive: bool) -> bool {
+        let parent = path.iter().rposition(|&b| b == b'/').map_or(b"".as_slice(), |at| &path[..=at]);
+        let mut selected = self.only_negative;
+        for item in &self.items {
+            let deeper = item.text.split_at_checked(path.len()).is_some_and(|(head, tail)| {
+                (head == path || item.magic.icase && head.eq_ignore_ascii_case(path)) && tail.starts_with(b"/")
+            });
+            if item.magic.exclude {
+                if item.pattern.is_none()
+                    && item.magic.requirements.is_empty()
+                    && !parent.is_empty()
+                    && item.matches(parent)
+                {
+                    return false;
+                }
+            } else if item.matches(path) || deeper || recursive && item.pattern.is_some() && item.shares_prefix(parent)
+            {
+                selected = true;
+            }
+        }
+        selected
+    }
+
     /// An excluded index row can still satisfy a positive --error-unmatch argument.
     pub fn matches_positive(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
         if self.only_negative {

@@ -369,6 +369,7 @@ pub struct History<'a, H: HashKind> {
     edges: Vec<Position>,
     buffer: Vec<u8>,
     tree_buffer: Vec<u8>,
+    pub(crate) validated_literal_trees: HashSet<Id<H>>,
     buffered_commit: Option<Id<H>>,
     reads: usize,
 }
@@ -430,6 +431,7 @@ impl<'a, H: HashKind> History<'a, H> {
             edges: Vec::new(),
             buffer: Vec::new(),
             tree_buffer: Vec::new(),
+            validated_literal_trees: HashSet::new(),
             buffered_commit: None,
             reads: 0,
         }
@@ -547,12 +549,45 @@ impl<'a, H: HashKind> History<'a, H> {
         Ok(Commit::<H>::parse(&self.buffer)?.author_time())
     }
 
-    pub(crate) fn tree_entries(&mut self, tree: Id<H>) -> Result<fori_diff::TreeIter<'_, H>> {
+    pub(crate) fn tree_member(&mut self, tree: Id<H>, name: &[u8]) -> Result<Option<fori_diff::Item<H>>> {
+        let physical = self.overrides.resolve(tree)?;
+        let validated = self.validated_literal_trees.contains(&physical);
+        let hit = self.load_tree(physical)?.member(name, validated)?;
+        if !validated {
+            self.validated_literal_trees.insert(physical);
+        }
+        Ok(hit)
+    }
+
+    pub(crate) fn tree_members(
+        &mut self,
+        tree: Id<H>,
+        last: Option<&[u8]>,
+        mut visit: impl FnMut(fori_diff::TreeEntry<'_, H>) -> Result<()>,
+    ) -> Result<()> {
+        let physical = self.overrides.resolve(tree)?;
+        let validated = self.validated_literal_trees.contains(&physical);
+        for row in self.load_tree(physical)? {
+            let row = row?;
+            if validated
+                && last.is_some_and(|name| {
+                    fori_diff::base_name_compare(row.name, row.item.mode, name, fori_diff::DIRECTORY).is_gt()
+                })
+            {
+                break;
+            }
+            visit(row)?;
+        }
+        if !validated {
+            self.validated_literal_trees.insert(physical);
+        }
+        Ok(())
+    }
+
+    fn load_tree(&mut self, physical: Id<H>) -> Result<fori_diff::TreeIter<'_, H>> {
         self.reads = self.reads.saturating_add(1);
         // Path comparisons run after loading the next parent. Keep its body for read_page.
-        if read_body(&mut self.reader, self.display_only, &self.overrides.resolve(tree)?, &mut self.tree_buffer)?
-            != ObjectKind::Tree
-        {
+        if read_body(&mut self.reader, self.display_only, &physical, &mut self.tree_buffer)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
         }
         Ok(fori_diff::TreeIter::new(&self.tree_buffer))

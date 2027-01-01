@@ -11,6 +11,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let mut timestamp = false;
     let mut limit = None;
     let mut revisions = Vec::new();
+    let mut selection = Vec::new();
+    let mut display = Vec::new();
     let split = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
     let (flags, paths) = args.split_at(split);
     for arg in flags {
@@ -27,12 +29,53 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             {
                 limit = Some(crate::revision::number(n)?);
             }
-            b"--not" | b"--all" | b"--tags" | b"--branches" | b"--remotes" => revisions.push(arg.clone()),
+            b"--not" | b"--all" | b"--tags" | b"--branches" | b"--remotes" | b"--reflog" => revisions.push(arg.clone()),
+            b"--all-match" | b"--invert-grep" | b"--in-commit-order" | b"--no-object-names" | b"--do-walk" => (),
+            b"--full-history"
+            | b"--simplify-merges"
+            | b"--sparse"
+            | b"--dense"
+            | b"--ancestry-path"
+            | b"--topo-order"
+            | b"--date-order"
+            | b"--author-date-order"
+            | b"--exclude-first-parent-only"
+            | b"--reverse" => selection.push(arg.clone()),
+            b"--pretty"
+            | b"--header"
+            | b"--no-commit-header"
+            | b"--quiet"
+            | b"--abbrev-commit"
+            | b"--oneline"
+            | b"--merges"
+            | b"--no-merges"
+            | b"--missing=print" => display.push(arg.clone()),
+            opt if [
+                b"--pretty=".as_slice(),
+                b"--format=",
+                b"--abbrev=",
+                b"--date=",
+                b"--since=",
+                b"--until=",
+                b"--min-parents=",
+                b"--max-parents=",
+            ]
+            .iter()
+            .any(|prefix| opt.starts_with(prefix)) =>
+            {
+                display.push(arg.clone());
+            }
+            opt if [b"--branches=".as_slice(), b"--remotes=", b"--tags=", b"--exclude="]
+                .iter()
+                .any(|prefix| opt.starts_with(prefix)) =>
+            {
+                revisions.push(arg.clone())
+            }
             opt if opt.starts_with(b"-") => return Err(Error::refused_option("rev-list --bisect with", opt)),
             _ => revisions.push(arg.clone()),
         }
     }
-    if (all || vars) && (count || timestamp || limit.is_some()) {
+    if (all || vars) && (count || timestamp || limit.is_some() || !selection.is_empty() || !display.is_empty()) {
         return Err(Error::unsupported("count, limit or timestamp with bisect ranking or variables"));
     }
     let store = ctx.display_objects::<H>()?;
@@ -41,17 +84,21 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     for arg in revisions {
         range.add_display_tip(ctx, &store, &mut history, arg.as_bytes())?;
     }
-    let list = super::Listing::parse(ctx, paths)?;
+    selection.extend_from_slice(paths);
+    let list = super::Listing::parse(ctx, &selection)?;
     let limited = list.has_paths();
     list.filter(&mut history, &store);
     let options = fori_history::Options { first_parent, rewrite_parents: limited, ..list.walk };
     let (ids, edges) = weights::walk(&mut history, &range.tips, &range.negative, options)?;
     // The output limit does not participate in ranking the midpoint.
-    if count {
+    if count && display.is_empty() {
         ctx.line(if ids.is_empty() || limit == Some(0) { b"0" } else { b"1" })?;
         return Ok(ExitStatus::Success);
     }
-    if limit == Some(0) {
+    if limit == Some(0) || ids.is_empty() && count {
+        if count {
+            ctx.line(b"0")?;
+        }
         return Ok(ExitStatus::Success);
     }
     if ids.is_empty() {
@@ -89,6 +136,18 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         let reach = *weights.reaches.get(best).ok_or_else(|| Error::corrupt("missing bisect weight"))?;
         return variables(ctx, id, total, reach, all);
     } else if !all {
+        if !display.is_empty() {
+            if timestamp {
+                display.push("--timestamp".into());
+            }
+            if count {
+                display.push("--count".into());
+            }
+            display.push("--no-walk=unsorted".into());
+            display.push(id.hex().as_str().into());
+            drop(history);
+            return super::run(ctx, &display);
+        }
         if timestamp {
             let pos = history.position(*id)?;
             write!(ctx.out, "{} ", history.get(pos)?.time).map_err(output_error)?;

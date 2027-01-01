@@ -106,7 +106,7 @@ impl<H: HashKind> Trie<H> {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
                     let name = literal.get(start..end).ok_or_else(|| Error::invalid("missing path route"))?;
-                    *entry.insert(history.tree_entries(tree)?.member(name)?)
+                    *entry.insert(history.tree_member(tree, name)?)
                 }
             };
             if end == literal.len() {
@@ -130,15 +130,20 @@ impl<H: HashKind> Shared<H> {
         let mut parent = 0;
         for &node in route {
             if !self.expanded.contains(&(tree, parent)) {
-                for item in history.tree_entries(tree)? {
-                    let item = item?;
-                    if let Ok(i) = self.edges.binary_search_by(|e| {
-                        (e.parent, self.names.get(e.name.clone())).cmp(&(parent, Some(item.name)))
-                    }) && let Some(edge) = self.edges.get(i)
-                    {
-                        self.items.insert((tree, edge.child), item.item);
+                let start = self.edges.partition_point(|edge| edge.parent < parent);
+                let end = self.edges.partition_point(|edge| edge.parent <= parent);
+                let edges = &self.edges[start..end];
+                let name = |edge: &Edge| self.names.get(edge.name.clone());
+                let last = edges
+                    .iter()
+                    .filter_map(name)
+                    .max_by(|a, b| fori_diff::base_name_compare(a, DIRECTORY, b, DIRECTORY));
+                history.tree_members(tree, last, |item| {
+                    if let Ok(i) = edges.binary_search_by(|edge| name(edge).cmp(&Some(item.name))) {
+                        self.items.insert((tree, edges[i].child), item.item);
                     }
-                }
+                    Ok(())
+                })?;
                 self.expanded.insert((tree, parent));
             }
             let Some(&item) = self.items.get(&(tree, node)) else { return Ok(None) };
