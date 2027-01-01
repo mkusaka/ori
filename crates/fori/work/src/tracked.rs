@@ -451,6 +451,28 @@ impl<'a> Directory<'a> {
                 .is_ok()
         }
     }
+    pub(crate) fn stat_selected(
+        &self,
+        fd: &OwnedFd,
+        out: &mut [Option<FileStat>],
+        prefix: &mut Vec<u8>,
+        scope: crate::ScanScope<'_>,
+    ) -> Result<()> {
+        let len = prefix.len();
+        for file in &self.files {
+            if len != 0 {
+                prefix.push(b'/');
+            }
+            prefix.extend_from_slice(file.name);
+            let selected = scope.contains(prefix);
+            prefix.truncate(len);
+            if selected {
+                out[file.position - self.start] = measure(fd, file.name)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn stat(&mut self, fd: &OwnedFd, out: &mut [Option<FileStat>], fold: bool, budget: usize) -> Result<()> {
         if !out.is_empty() {
             let jobs = budget.min(workers(self.files.len()));

@@ -222,7 +222,49 @@ pub struct Listing<'a> {
     pub include_empty: bool,
 }
 
+/// Whole-component prefixes are an I/O bound, not a replacement for pathspec matching.
+#[derive(Clone, Copy, Default)]
+pub struct ScanScope<'a> {
+    prefixes: &'a [Vec<u8>],
+    all_tracked: bool,
+}
+
+impl<'a> ScanScope<'a> {
+    pub fn new<H: HashKind>(repo: &Repository, index: &Index<H>, prefixes: &'a [Vec<u8>]) -> Result<Self> {
+        if prefixes.is_empty()
+            || index.extension(b"sdir").is_some()
+            || repo.config.boolean("core.ignorecase", false)?
+            || prefixes.iter().any(|p| !p.is_ascii() || fori_core::RepoPath::new(p).is_err())
+        {
+            return Ok(Self::default());
+        }
+        Ok(Self { prefixes, all_tracked: false })
+    }
+
+    /// Stash refreshes the whole tracked index, even when it limits untracked paths.
+    pub fn untracked_only(self) -> Self {
+        Self { all_tracked: true, ..self }
+    }
+
+    pub fn active(self) -> bool {
+        !self.prefixes.is_empty()
+    }
+
+    pub fn contains(self, path: &[u8]) -> bool {
+        !self.active() || self.prefixes.iter().any(|p| Self::beneath(path, p))
+    }
+
+    pub fn touches(self, path: &[u8]) -> bool {
+        self.contains(path) || path.is_empty() || self.prefixes.iter().any(|p| Self::beneath(p, path))
+    }
+
+    fn beneath(path: &[u8], prefix: &[u8]) -> bool {
+        path.strip_prefix(prefix).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"))
+    }
+}
+
 struct Walk<'r, 'a, H: HashKind> {
+    scope: ScanScope<'r>,
     listing: Listing<'r>,
     visible: bool,
     layout: &'r fori_repo::Layout,
@@ -253,11 +295,13 @@ impl<H: HashKind> Walk<'_, '_, H> {
         let (Some(first), Some(last)) = (dirs.first(), dirs.last()) else { return Ok(()) };
         let end = last.end;
         let size = end - first.start;
-        let budget = budget.min(if cfg!(target_os = "macos") && budget > 4 {
-            (size / 512).max(1)
+        let budget = if !self.scope.all_tracked && !self.scope.contains(&self.prefix) {
+            1
+        } else if cfg!(target_os = "macos") && budget > 4 {
+            budget.min((size / 512).max(1))
         } else {
-            fori_core::file_threads(size)
-        });
+            budget.min(fori_core::file_threads(size))
+        };
         if budget > 1 && dirs.len() > 1 {
             // Split only between sibling directories. A dominant subtree keeps
             // its share of the worker budget to split again further down.
@@ -276,6 +320,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 empty: self.empty.as_ref().map(|_| crate::Paths::default()),
                 pending: Vec::new(),
                 candidates: Vec::new(),
+                scope: self.scope,
                 listing: self.listing,
                 visible: false,
                 ignore: self.ignore.clone(),
@@ -325,6 +370,12 @@ impl<H: HashKind> Walk<'_, '_, H> {
             }
             let Some((sub, rest)) = dirs.split_first_mut() else { break };
             dirs = rest;
+            self.prefix.extend_from_slice(sub.name);
+            let selected = self.scope.touches(&self.prefix);
+            self.prefix.truncate(len);
+            if !selected && !self.scope.all_tracked {
+                continue;
+            }
             #[cfg(target_os = "macos")]
             let replay = if let Some(cache) = &mut self.cache
                 && let Some(flags) = nofollow_any()
@@ -375,8 +426,24 @@ impl<H: HashKind> Walk<'_, '_, H> {
         if depth > 256 {
             return Err(Error::unsupported("deep worktree"));
         }
-        tracked.stat(&fd, slots, self.fold, budget)?;
+        if self.scope.all_tracked || self.scope.contains(&self.prefix) {
+            tracked.stat(&fd, slots, self.fold, budget)?;
+        } else {
+            tracked.stat_selected(&fd, slots, &mut self.prefix, self.scope)?;
+        }
         let len = self.prefix.len();
+        if !self.scope.touches(&self.prefix) {
+            // A tracked refresh outside the listing scope does not read directories or ignore rules.
+            self.prefix.push(b'/');
+            let result = self.children(
+                fd.as_fd(),
+                Group { dirs: &mut tracked.children, slots, start: tracked.start },
+                depth + 1,
+                budget,
+            );
+            self.prefix.truncate(len);
+            return result;
+        }
         let mark = self.candidates.len();
         let offset = self.pending.len();
         let collapse = len != 0 && self.collapse() && tracked.start == tracked.end;
@@ -592,6 +659,18 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 name
             };
             has_rules |= key == b".gitignore";
+            if self.scope.active() {
+                let len = self.prefix.len();
+                if len != 0 {
+                    self.prefix.push(b'/');
+                }
+                self.prefix.extend_from_slice(name);
+                let selected = self.scope.touches(&self.prefix);
+                self.prefix.truncate(len);
+                if !selected {
+                    continue;
+                }
+            }
             let kind = match entry.file_type() {
                 FileType::Unknown => match fs::statat(fd()?, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(s) => FileType::from_raw_mode(s.st_mode),
@@ -691,7 +770,16 @@ impl<H: HashKind> Walk<'_, '_, H> {
     }
 }
 pub fn scan<H: HashKind>(repo: &Repository, index: &Index<H>, untracked: Untracked) -> Result<Scan> {
-    scan_inner(repo, index, untracked, None)
+    scan_scoped(repo, index, untracked, ScanScope::default())
+}
+
+pub fn scan_scoped<H: HashKind>(
+    repo: &Repository,
+    index: &Index<H>,
+    untracked: Untracked,
+    scope: ScanScope<'_>,
+) -> Result<Scan> {
+    scan_inner(repo, index, untracked, None, scope)
 }
 /// Return physically empty untracked leaf directories separately from files.
 /// The caller must still check the directory identity before removal.
@@ -704,7 +792,7 @@ pub fn scan_with_empty<H: HashKind>(
         return Err(Error::invalid("empty directories require a complete untracked scan"));
     }
     let mut empty = crate::Paths::default();
-    let result = scan_inner(repo, index, untracked, Some(&mut empty))?;
+    let result = scan_inner(repo, index, untracked, Some(&mut empty), ScanScope::default())?;
     Ok((result, empty))
 }
 fn scan_inner<H: HashKind>(
@@ -712,6 +800,7 @@ fn scan_inner<H: HashKind>(
     index: &Index<H>,
     untracked: Untracked,
     empty: Option<&mut crate::Paths>,
+    scope: ScanScope<'_>,
 ) -> Result<Scan> {
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
@@ -722,8 +811,19 @@ fn scan_inner<H: HashKind>(
     let sparse = crate::tracked::sparse(index, &fd)?;
     let mut tracked = vec![None; index.len()];
     if untracked == Untracked::No {
-        let workers = crate::tracked::scan_workers(&repo.layout, index.len());
-        crate::tracked::tracked_only(index, &fd, 0, &mut tracked, workers.jobs)?;
+        if scope.active() && !scope.all_tracked {
+            let mut parents = crate::tracked::Parents::default();
+            let mut cursor = index.cursor();
+            for stat in &mut tracked {
+                let name = cursor.advance()?.ok_or_else(|| Error::corrupt("short index"))?.path;
+                if scope.contains(name) {
+                    *stat = parents.stat(&fd, name)?;
+                }
+            }
+        } else {
+            let workers = crate::tracked::scan_workers(&repo.layout, index.len());
+            crate::tracked::tracked_only(index, &fd, 0, &mut tracked, workers.jobs)?;
+        }
         return Ok(Scan { tracked, untracked: Default::default() });
     }
     let mut cursor = index.cursor();
@@ -731,19 +831,32 @@ fn scan_inner<H: HashKind>(
         (0..index.len()).map(|_| cursor.advance()?.map(|e| e.path).ok_or_else(|| Error::corrupt("short index"))),
         sparse,
     )?;
-    listing(repo, index, untracked, dirs, fd, tracked, empty)
+    listing_scoped(repo, index, untracked, dirs, (fd, tracked), empty, scope)
 }
 pub(crate) fn listing<H: HashKind>(
     repo: &Repository,
     index: &Index<H>,
     untracked: Untracked,
-    mut dirs: Directory<'_>,
+    dirs: Directory<'_>,
     fd: OwnedFd,
-    mut tracked: Vec<Option<FileStat>>,
+    tracked: Vec<Option<FileStat>>,
     empty: Option<&mut crate::Paths>,
+) -> Result<Scan> {
+    listing_scoped(repo, index, untracked, dirs, (fd, tracked), empty, ScanScope::default())
+}
+
+fn listing_scoped<H: HashKind>(
+    repo: &Repository,
+    index: &Index<H>,
+    untracked: Untracked,
+    mut dirs: Directory<'_>,
+    (fd, mut tracked): (OwnedFd, Vec<Option<FileStat>>),
+    empty: Option<&mut crate::Paths>,
+    scope: ScanScope<'_>,
 ) -> Result<Scan> {
     let rules = if untracked == Untracked::Unfiltered { Ignore::default() } else { Ignore::open(repo)? };
     let mut walk = Walk::new(repo, index, untracked, rules)?;
+    walk.scope = scope;
     walk.empty = empty.as_ref().map(|_| crate::Paths::default());
     let workers = crate::tracked::scan_workers(&repo.layout, index.len());
     walk.visit(fd, &mut dirs, &mut tracked, 0, workers.jobs)?;
@@ -761,7 +874,7 @@ pub(crate) fn image_listing<'a, H: HashKind>(
     rules: Ignore,
     cache: Option<&mut crate::cache::Recorder<'a, H>>,
 ) -> Result<Scan> {
-    image_walk(repo, image, mode, rules, cache, None, None).map(|(scan, _)| scan)
+    image_walk(repo, image, mode, rules, cache, None, (None, ScanScope::default())).map(|(scan, _)| scan)
 }
 
 /// `clean -x -e` must prune explicit exclusions before opening untracked
@@ -778,9 +891,19 @@ pub fn scan_with_ignore<H: HashKind>(
     mode: Untracked,
     rules: Ignore,
 ) -> Result<(Scan, bool)> {
+    scan_scoped_with_ignore(repo, image, mode, rules, ScanScope::default())
+}
+
+pub fn scan_scoped_with_ignore<H: HashKind>(
+    repo: &Repository,
+    image: &fori_index::Image<H>,
+    mode: Untracked,
+    rules: Ignore,
+    scope: ScanScope<'_>,
+) -> Result<(Scan, bool)> {
     match mode {
-        Untracked::No | Untracked::Unfiltered => Ok((scan(repo, image, mode)?, false)),
-        _ => image_walk(repo, image, mode, rules, None, Some(true), None),
+        Untracked::No | Untracked::Unfiltered => Ok((scan_scoped(repo, image, mode, scope)?, false)),
+        _ => image_walk(repo, image, mode, rules, None, Some(true), (None, scope)),
     }
 }
 pub fn scan_listing<H: HashKind>(
@@ -791,7 +914,7 @@ pub fn scan_listing<H: HashKind>(
     listing: Listing<'_>,
 ) -> Result<Scan> {
     let mode = if per_directory { Untracked::All } else { Untracked::Unfiltered };
-    image_walk(repo, image, mode, rules, None, None, Some(listing)).map(|(scan, _)| scan)
+    image_walk(repo, image, mode, rules, None, None, (Some(listing), ScanScope::default())).map(|(scan, _)| scan)
 }
 
 fn image_walk<'a, H: HashKind>(
@@ -801,7 +924,7 @@ fn image_walk<'a, H: HashKind>(
     rules: Ignore,
     cache: Option<&mut crate::cache::Recorder<'a, H>>,
     local_rules: Option<bool>,
-    listing: Option<Listing<'_>>,
+    (listing, scope): (Option<Listing<'_>>, ScanScope<'_>),
 ) -> Result<(Scan, bool)> {
     if image.extension(b"link").is_some() {
         return Err(Error::unsupported("split worktree scan"));
@@ -815,6 +938,7 @@ fn image_walk<'a, H: HashKind>(
     let mut tracked = if listing.is_some() { Vec::new() } else { vec![None; image.len()] };
     let mut walk = Walk::new(repo, image, mode, rules)?;
     walk.listing = listing.unwrap_or_default();
+    walk.scope = scope;
     walk.local_rules = local_rules;
     walk.cache = cache.as_ref().map(|c| c.fork());
     let workers = crate::tracked::scan_workers(&repo.layout, image.len());
@@ -827,11 +951,13 @@ fn image_walk<'a, H: HashKind>(
 }
 impl<'r, 'a, H: HashKind> Walk<'r, 'a, H> {
     fn collapse(&self) -> bool {
-        self.mode == Untracked::Normal
-            || self.mode == Untracked::BelowPrefix && self.prefix.starts_with(&self.layout.prefix)
+        self.scope.contains(&self.prefix)
+            && (self.mode == Untracked::Normal
+                || self.mode == Untracked::BelowPrefix && self.prefix.starts_with(&self.layout.prefix))
     }
     fn new(repo: &'r Repository, index: &'a Index<H>, untracked: Untracked, ignore: Ignore) -> Result<Self> {
         Ok(Walk {
+            scope: ScanScope::default(),
             listing: Listing::default(),
             visible: false,
             layout: &repo.layout,

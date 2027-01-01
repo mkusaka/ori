@@ -185,7 +185,21 @@ pub(super) fn compare<H: HashKind>(
     let mut conflict_item = None;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let timestamp = base.timestamp();
-    scan_pages(repo, &base.index, Selection::All(Untracked::No), |page| {
+    let prefixes =
+        if command == Command::Diff { output.paths.literal_prefixes().unwrap_or_default() } else { Vec::new() };
+    let scope = fori_work::ScanScope::new(repo, &base.index, &prefixes)?;
+    let mut slots = Vec::new();
+    let selection = if scope.active() {
+        for slot in base.index.slots() {
+            if scope.contains(base.index.path(slot)?) {
+                slots.push(slot);
+            }
+        }
+        Selection::Slots(&slots)
+    } else {
+        Selection::All(Untracked::No)
+    };
+    scan_pages(repo, &base.index, selection, |page| {
         for (slot, obs) in page.tracked() {
             let e = base.index.entry(slot)?;
             if e.mode == fori_diff::DIRECTORY {

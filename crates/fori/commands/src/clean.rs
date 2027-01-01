@@ -4,7 +4,7 @@ mod dirs;
 mod interactive;
 use crate::{Context, ExitStatus, add, output_error, stage::Snapshot, work_path};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
-use fori_work::{FileStat, Untracked, scan};
+use fori_work::{FileStat, Untracked};
 use rustix::fs::{self, AtFlags};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -184,14 +184,23 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
             rules.push(e.path.strip_suffix(b"/.gitignore").unwrap_or_default(), path.into(), &data);
         }
     }
-    let filtered =
-        || fori_work::scan_with_ignore(&ctx.repo, &base.index, Untracked::All, rules.clone()).map(|(scan, _)| scan);
+    let prefixes =
+        opts.patterns.as_ref().map_or_else(|| opts.specs.clone(), |spec| spec.literal_prefixes().unwrap_or_default());
+    let scope = if opts.excludes.is_none() {
+        fori_work::ScanScope::new(&ctx.repo, &base.index, &prefixes)?
+    } else {
+        fori_work::ScanScope::default()
+    };
+    let filtered = || {
+        fori_work::scan_scoped_with_ignore(&ctx.repo, &base.index, Untracked::All, rules.clone(), scope)
+            .map(|(scan, _)| scan)
+    };
     let list = if opts.all
         && let Some(excludes) = &opts.excludes
     {
         fori_work::scan_excluding(&ctx.repo, &base.index, excludes.clone())?
     } else if opts.all || opts.ignored {
-        scan(&ctx.repo, &base.index, Untracked::Unfiltered)?
+        fori_work::scan_scoped(&ctx.repo, &base.index, Untracked::Unfiltered, scope)?
     } else {
         filtered()?
     };
@@ -244,7 +253,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         }
         plan.push((name, file));
     }
-    let mut dirs = dirs::plan(ctx, opts, &base, &plan, &rules, &nested)?;
+    let mut dirs = dirs::plan(ctx, opts, &base, &plan, &rules, &nested, scope)?;
     let protected = dirs::protect_cwd(&mut dirs)?;
     if dirs.iter().flat_map(dirs::Directory::links).any(|id| !linked.insert(id)) {
         return Err(Error::unsupported("multiple clean targets for one inode"));

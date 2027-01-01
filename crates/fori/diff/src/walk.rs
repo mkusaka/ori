@@ -98,6 +98,23 @@ impl Frame {
         let mut left = self.left.resume(&self.buffers.0, display_duplicates)?;
         let mut right = self.right.resume(&self.buffers.1, display_duplicates)?;
         loop {
+            if !visit_equal && left.head.is_some() && left.head == right.head {
+                // Both iterators have checked the same preceding entry.
+                // Decode the next record once when its wire bytes also match.
+                let raw = left.iter.data;
+                left.take()?;
+                let size = raw.len() - left.iter.data.len();
+                if size != 0
+                    && let Some(tail) = right.iter.data.strip_prefix(&raw[..size])
+                {
+                    right.iter.data = tail;
+                    right.iter.previous = left.iter.previous;
+                    right.head = left.head;
+                } else {
+                    right.take()?;
+                }
+                continue;
+            }
             let order = match (left.head, right.head) {
                 (None, None) => return Ok(None),
                 (None, _) => Ordering::Greater,
@@ -253,6 +270,30 @@ mod tests {
             append_entry(out, TreeEntry { item: Item { mode: 0o100644, id }, name: b"z" })
         }
     }
+    #[test]
+    fn identical_wire_run_is_parsed_once_but_still_checks_order() -> Result<()> {
+        struct Flat(bool);
+        impl ReadTrees<Sha1> for Flat {
+            fn read_tree(&self, id: Id<Sha1>, out: &mut Vec<u8>) -> Result<()> {
+                for &n in if self.0 { &[1, 2, 1][..] } else { &[1, 2, 3, 4][..] } {
+                    let item = Item { mode: 0o100644, id: if n == 4 { id } else { tree(0) } };
+                    append_entry(out, TreeEntry { item, name: &[b'a' + n] })?;
+                }
+                Ok(())
+            }
+        }
+        super::PARSES.set(0);
+        let mut changed = Vec::new();
+        tree_to_tree(&Flat(false), Some(tree(1)), Some(tree(2)), |c| {
+            changed.push(c.path.to_vec());
+            Ok(())
+        })?;
+        assert_eq!(changed, [b"e"]);
+        assert_eq!(super::PARSES.get(), 6);
+        assert!(tree_to_tree(&Flat(true), Some(tree(1)), Some(tree(2)), |_| Ok(())).is_err());
+        Ok(())
+    }
+
     #[test]
     fn directories_precede_their_children() -> Result<()> {
         let mut names = Vec::new();

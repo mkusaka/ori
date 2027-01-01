@@ -1144,6 +1144,21 @@ impl<H: HashKind> Reader<'_, H> {
         self.store
     }
 
+    /// An already loaded index can answer display membership without a new
+    /// catalog snapshot. A miss says nothing about loose or other copies.
+    pub fn display_pack_hit(&self, id: &Id<H>) -> Result<bool> {
+        if self.store.shows()
+            && let Some(catalog) = self.catalog.as_ref().filter(|catalog| catalog.complete.get().is_some())
+        {
+            for index in catalog.iter() {
+                if index.find(id)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// A received link needs a stored copy, not just a readable staging file.
     pub fn stored_header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
         let info = self.header(id)?;
@@ -1675,10 +1690,10 @@ impl<H: HashKind> ObjectStore<H> {
                     break 'chain (kind, Arc::new(bytes));
                 }
             }
-            // A previously decoded base can serve a direct visit as well.
-            // Retention still verifies the requested ID before exposing links.
+            // A decoded base is bound to this pack generation. A direct
+            // verified hit still checks the requested ID below.
             if !RECOVER
-                && (!stack.is_empty() || (!VERIFY || links_only) && output.is_some() && !scratch.delta.is_empty())
+                && (!stack.is_empty() || output.is_some() && !scratch.delta.is_empty())
                 && let Some(hit) =
                     self.packs.cache.lock().map_err(|_| invalid())?.get((idx.checksum, pos), &opened.stamp)
             {
@@ -1848,7 +1863,7 @@ impl<H: HashKind> ObjectStore<H> {
         }
         while let Some((offset, start, size)) = stack.pop() {
             let input = window.cursor(idx.checksum, Region { file, pos: start, end });
-            let delta = if links_only && size <= 32 << 10 {
+            let delta = if size <= 32 << 10 {
                 // Small delta programs need output headroom to enter the
                 // inflater's fast loop, even though their declared size is tiny.
                 let mut decoder = match scratch.state.take() {

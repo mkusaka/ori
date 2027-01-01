@@ -687,12 +687,18 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 )?;
                 continue;
             }
-            self.blob(store, e.item.id, e.depth.saturating_add(1))?;
+            self.blob(store, refreshed.is_none().then_some(&*reader), e.item.id, e.depth.saturating_add(1))?;
             self.path.truncate(base);
         }
         Ok(())
     }
-    fn blob(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize) -> Result<()> {
+    fn blob(
+        &mut self,
+        store: &ObjectStore<H>,
+        reader: Option<&fori_odb::Reader<'_, H>>,
+        id: Id<H>,
+        depth: usize,
+    ) -> Result<()> {
         if self.boundary.is_some_and(|b| b.contains(&id)) {
             return Ok(());
         }
@@ -722,7 +728,10 @@ impl<'p, H: HashKind> Objects<'p, H> {
         }
         let exists = match size {
             Some(value) => value.is_some(),
-            None => present(store, &id)?,
+            None => match reader {
+                Some(reader) if reader.display_pack_hit(&id)? => true,
+                _ => present(store, &id)?,
+            },
         };
         if !exists {
             if self.missing == Missing::Error {
@@ -796,7 +805,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                         if let Some(filter) = &mut self.selection {
                             filter.start(&self.path, false);
                         }
-                        self.blob(store, id, 0)?;
+                        self.blob(store, None, id, 0)?;
                         break;
                     }
                     ObjectKind::Tag => {}

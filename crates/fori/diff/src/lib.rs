@@ -130,6 +130,36 @@ fn tree_mode(data: &[u8]) -> Result<(u32, &[u8])> {
     Ok((mode, bytes.as_slice()))
 }
 
+fn tree_name_end(data: &[u8]) -> Option<usize> {
+    let mut tail = data;
+    for offset in [0, 8] {
+        let Some((word, rest)) = tail.split_first_chunk::<8>() else { break };
+        let word = u64::from_le_bytes(*word);
+        const ONES: u64 = u64::from_le_bytes([1; 8]);
+        const HIGH: u64 = u64::from_le_bytes([0x80; 8]);
+        let zero = |n: u64| n.wrapping_sub(ONES) & !n & HIGH;
+        let hit = zero(word) | zero(word ^ u64::from_le_bytes([b'/'; 8]));
+        // A borrow can mark a later byte, but never before the first match.
+        if hit != 0 {
+            return Some(offset + (hit.trailing_zeros() as usize / 8));
+        }
+        tail = rest;
+    }
+    memchr::memchr2(0, b'/', tail).map(|at| data.len() - tail.len() + at)
+}
+
+#[test]
+fn short_tree_name_search_matches_reference() {
+    for pair in 0..=u16::MAX {
+        let mut data = [b'a'; 25];
+        for at in [0, 7, 8, 15, 16, 23] {
+            data[at..at + 2].copy_from_slice(&pair.to_le_bytes());
+            assert_eq!(tree_name_end(&data), memchr::memchr2(0, b'/', &data));
+            data[at..at + 2].fill(b'a');
+        }
+    }
+}
+
 pub struct TreeIter<'a, H: HashKind> {
     data: &'a [u8],
     previous: Option<(&'a [u8], u32)>,
@@ -151,7 +181,7 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
         }
         let (mode, rest) = tree_mode(self.data)?;
         // Find the terminator and reject embedded separators in one scan.
-        let end = memchr::memchr2(0, b'/', rest).ok_or_else(bad)?;
+        let end = tree_name_end(rest).ok_or_else(bad)?;
         let (name, tail) = rest.split_at_checked(end).ok_or_else(bad)?;
         let tail = tail.strip_prefix(&[0]).ok_or_else(bad)?;
         if !valid_component(name) {

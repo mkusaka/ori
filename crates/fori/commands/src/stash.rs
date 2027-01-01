@@ -937,10 +937,20 @@ fn create_inner<H: HashKind>(
         })?;
     }
     let policy = index::policy(ctx)?;
+    let prefixes = if scoped && include.is_some() { spec.literal_prefixes().unwrap_or_default() } else { Vec::new() };
+    let scope = fori_work::ScanScope::new(&ctx.repo, index, &prefixes)?;
     let (scan, empty_dirs) = if let Some(mode) = include.filter(|_| push && !scoped) {
         fori_work::scan_with_empty(&ctx.repo, index, mode)?
     } else {
-        (fori_work::scan(&ctx.repo, index, include.unwrap_or(fori_work::Untracked::No))?, Default::default())
+        (
+            fori_work::scan_scoped(
+                &ctx.repo,
+                index,
+                include.unwrap_or(fori_work::Untracked::No),
+                scope.untracked_only(),
+            )?,
+            Default::default(),
+        )
     };
     let extras = untracked::Extras::scan(ctx, index, scan.untracked, scoped.then_some(&spec), empty_dirs)?;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;

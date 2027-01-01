@@ -1104,9 +1104,15 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     } else {
         None
     };
+    let incremental_walk = opts.shallow.is_none()
+        && opts.selection == Selection::Incremental
+        && !opts.bitmap
+        && !opts.midx
+        && opts.filter.is_none()
+        && !aged;
     let mut ids = if let Some(stamp) = opts.shallow {
         prune::mark_shallow(store, ctx, &mut seen, stamp, &recent)?
-    } else if opts.selection == Selection::Incremental && !opts.bitmap && !opts.midx && opts.filter.is_none() && !aged {
+    } else if incremental_walk {
         prune::mark_unpacked(store, ctx, opts.expire_logs, &mut seen)?
     } else if let Some(pack) = candidate {
         if single && opts.selection == Selection::All && !opts.bitmap && opts.filter.is_none() {
@@ -1192,7 +1198,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             if opts.pack_kept && bases.contains(&pack.path) {
                 pack.mark(&mut excluded)?;
             } else {
-                pack.mark(&mut skip)?;
+                // In an ordinary incremental run only walked IDs can be
+                // selected. The omit set proves no retirement or coverage.
+                pack.mark_within(&mut skip, incremental_walk.then_some(&seen))?;
             }
         } else {
             if opts.selection == Selection::Cruft

@@ -97,6 +97,7 @@ struct Walk<'a, H: HashKind> {
     rules: &'a fori_repo::Ignore,
     files: &'a [(&'a [u8], FileStat)],
     nested: &'a BTreeSet<&'a [u8]>,
+    scope: fori_work::ScanScope<'a>,
     dirs: Vec<Directory>,
     path: Vec<u8>,
     visited: usize,
@@ -126,6 +127,10 @@ impl<H: HashKind> Walk<'_, H> {
                 self.path.push(b'/');
             }
             self.path.extend_from_slice(name);
+            if !self.scope.touches(&self.path) {
+                empty = false;
+                continue;
+            }
             if self.files.binary_search_by(|(p, _)| p.cmp(&self.path.as_slice())).is_ok() {
                 continue;
             }
@@ -211,6 +216,7 @@ pub(super) fn plan<H: HashKind>(
     files: &[(&[u8], FileStat)],
     rules: &fori_repo::Ignore,
     nested: &BTreeSet<&[u8]>,
+    scope: fori_work::ScanScope<'_>,
 ) -> Result<Vec<Directory>> {
     if !opts.dirs && opts.implicit() {
         return Ok(Vec::new());
@@ -218,8 +224,18 @@ pub(super) fn plan<H: HashKind>(
     let root = ctx.root()?;
     let fd = fs::open(root, OPEN, Mode::empty()).map_err(|e| Error::io("open worktree", root, e.into()))?;
     let _region = fori_core::trace::region("dir", "read_directory");
-    let mut walk =
-        Walk { repo: &ctx.repo, base, opts, rules, files, nested, dirs: Vec::new(), path: Vec::new(), visited: 0 };
+    let mut walk = Walk {
+        repo: &ctx.repo,
+        base,
+        opts,
+        rules,
+        files,
+        nested,
+        scope,
+        dirs: Vec::new(),
+        path: Vec::new(),
+        visited: 0,
+    };
     walk.visit(&fd, 0)?;
     fori_core::trace::number("read_directory", "directories-visited", walk.visited);
     Ok(walk.dirs)

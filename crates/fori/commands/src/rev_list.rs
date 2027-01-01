@@ -1120,8 +1120,10 @@ fn show<H: HashKind>(
         ranges::read_ancestry(ctx, &mut overrides)?;
     }
     let mut history = ranges::history_with_overrides(ctx, &store, overrides)?;
-    // A graph row can schedule a message search, but matching still reads the body.
-    let graph_rows = (boundary.is_some() || list.missing != objects::Missing::Error && list.header.is_none())
+    // Display-only object listings need the commit's tree, not its body.
+    // Explicit verification and graph paranoia still read stored objects.
+    let graph_rows = (boundary.is_some()
+        || (list.missing != objects::Missing::Error || list.objects && !list.verify) && list.header.is_none())
         && !checking
         && history.graph().is_some()
         && !ctx

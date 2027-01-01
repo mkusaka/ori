@@ -104,8 +104,18 @@ pub(super) struct Pack<H: HashKind> {
 }
 impl<H: HashKind> Pack<H> {
     pub(super) fn mark(&self, ids: &mut std::collections::HashSet<Id<H>>) -> Result<()> {
+        self.mark_within(ids, None)
+    }
+    pub(super) fn mark_within(
+        &self,
+        ids: &mut std::collections::HashSet<Id<H>>,
+        candidates: Option<&std::collections::HashSet<Id<H>>>,
+    ) -> Result<()> {
         for row in 0..self.catalog.count() {
-            ids.insert(self.catalog.id(row)?);
+            let id = self.catalog.id(row)?;
+            if candidates.is_none_or(|set| set.contains(&id)) {
+                ids.insert(id);
+            }
         }
         Ok(())
     }

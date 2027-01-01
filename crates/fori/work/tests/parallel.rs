@@ -50,6 +50,23 @@ fn ranges() {
             })
             .unwrap();
             assert_eq!(seen, selected);
+            let prefixes = [b"root/m/d09".to_vec(), b"root/a.c".to_vec()];
+            let scope = fori_work::ScanScope::new(&repo, &index, &prefixes).unwrap();
+            assert!(scope.active());
+            let scoped = fori_work::scan_scoped(&repo, &index, mode, scope).unwrap();
+            for (slot, observed) in image.slots().zip(&scoped.tracked) {
+                let path = image.path(slot).unwrap();
+                let expected = if path == b"root/a.c" || path.starts_with(b"root/m/d09/") {
+                    out.tracked[slot.index()]
+                } else {
+                    None
+                };
+                assert_eq!(*observed, expected, "{}", String::from_utf8_lossy(path));
+            }
+            assert!(scoped.untracked.iter().eq(out.untracked.iter().filter(|p| p.starts_with(b"root/m/d09/"))));
+            let listing = fori_work::scan_scoped(&repo, &index, mode, scope.untracked_only()).unwrap();
+            assert_eq!(listing.tracked, out.tracked);
+            assert!(listing.untracked.iter().eq(scoped.untracked.iter()));
             let other =
                 fori_index::Image::<Sha1>::open(image.original_bytes().to_vec(), Default::default(), false).unwrap();
             let foreign = [other.slot(0).unwrap()];
@@ -120,6 +137,7 @@ fn ranges() {
         assert!(cmd.args(args).status().expect("set FORI_GIT to upstream git").success())
     };
     run(&["init", "-q"]);
+    run(&["config", "core.ignoreCase", "false"]);
     fs::write(tmp.join(".gitignore"), b"*.log\n").unwrap();
     for branch in ["a", "b", "m", "z"] {
         for n in 0..12 {

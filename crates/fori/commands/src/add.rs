@@ -921,7 +921,10 @@ fn plan<H: HashKind>(
         Literal::Walk => (
             match preview {
                 Some(scan) => scan,
-                None => scan(&ctx.repo, &base.index, listing)?,
+                None => {
+                    let scope = fori_work::ScanScope::new(&ctx.repo, &base.index, specs)?;
+                    fori_work::scan_scoped(&ctx.repo, &base.index, listing, scope)?
+                }
             },
             0,
             None,
