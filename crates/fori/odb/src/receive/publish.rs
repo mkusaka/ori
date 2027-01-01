@@ -230,6 +230,34 @@ fn coordinate(result: io::Result<()>) -> Result<()> {
     }
 }
 
+/// The first publisher holds its lock for a few links. One that is stopped, as
+/// by Ctrl-Z, must not hang others for as long as it sleeps.
+fn wait_shared(file: &fs::File, limit: std::time::Duration) -> Result<()> {
+    let end = std::time::Instant::now() + limit;
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::Error(e)) => return coordinate(Err(e)),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() >= end => {
+                return Err(Error::invalid("another process is still publishing the same pack"));
+            }
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+}
+
+#[test]
+fn a_stopped_publisher_is_not_waited_for_without_end() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("fori-publisher-{}", std::process::id()));
+    let held = fs::File::create(&path)?;
+    held.lock()?;
+    let other = fs::File::open(&path)?;
+    assert!(wait_shared(&other, std::time::Duration::from_millis(20)).is_err());
+    held.unlock()?;
+    assert!(wait_shared(&other, std::time::Duration::from_millis(20)).is_ok());
+    fs::remove_file(path)
+}
+
 pub(super) fn install<H: HashKind>(
     temp: Option<TempFile>,
     batch: Batch<H>,
@@ -399,7 +427,7 @@ pub(crate) fn install_index_files<H: HashKind>(
         // An explicit input may be a symlink; an adopted destination may not.
         let (fd, _) =
             if installing { fori_core::open_regular(&pack) } else { crate::open_pack_file(&pack) }.map_err(io_error)?;
-        coordinate(fd.lock_shared())?;
+        wait_shared(&fd, std::time::Duration::from_secs(10))?;
     }
     if marked_repack && (!published || marker.is_none() || idx.try_exists().map_err(io_error)?) {
         return Err(Error::invalid("promisor pack changed during publication"));
