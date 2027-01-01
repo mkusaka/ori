@@ -3878,6 +3878,16 @@ def group_pending(r):
     yield step('rev-list', '--objects', '-z', '--tags=f*', '--tags=tree-*')
 
 
+def object_counts(r):
+    omission_history(r)
+    args = ('rev-list', '--objects', '--count', 'HEAD')
+    yield step(*args)
+    yield step('-c', 'core.maxTreeDepth=0', *args)
+    for name in ('HEAD:dir/tiny', 'HEAD:dir'):
+        with missing_loose(r, name):
+            yield step(*args)
+
+
 def group_exclusions(r):
     grouped_objects(r)
     for args in [('--exclude=file*', '--tags'), ('--exclude=refs/tags/*', '--all'),
@@ -5430,6 +5440,7 @@ cases = {
     'revision.missing-counts': missing_counts,
     'revision.missing-parents': missing_parents,
     'revision.group-pending': group_pending,
+    'revision.object-counts': object_counts,
     'revision.group-exclusions': group_exclusions,
     'revision.group-filters': group_filters,
     'revision.missing-named': missing_named,

@@ -1,9 +1,8 @@
 //! Local copies have no incoming pack verification. Where the source moved or
-//! is borrowed from, check every reachable object before publishing refs,
-//! reading each tree frontier in pack order.
+//! is borrowed from, check every reachable object before publishing refs.
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
-use fori_history::{History, Peel, peel_with};
-use fori_odb::{Batch, Body, ObjectStore};
+use fori_history::{History, Peel, peel_with, walk_trees};
+use fori_odb::ObjectStore;
 use std::collections::HashSet;
 
 pub(super) fn check<H: HashKind>(store: &ObjectStore<H>, tips: &[Id<H>]) -> Result<()> {
@@ -33,37 +32,15 @@ pub(super) fn check<H: HashKind>(store: &ObjectStore<H>, tips: &[Id<H>]) -> Resu
             pending.extend(commit.parents.iter().copied());
         }
     }
-    let mut frontier: Vec<_> = trees.iter().copied().collect();
-    let mut next = Vec::new();
-    let mut reader = store.reader();
-    let mut batch = Batch::new(4 << 20);
-    while !frontier.is_empty() {
-        ids.extend_from_slice(&frontier);
-        for page in frontier.chunks(512) {
-            for body in reader.read_into(page, &mut batch) {
-                let data = match body? {
-                    Body::Bytes(ObjectKind::Tree, data) => data,
-                    Body::Stream(id) if reader.read(&id, &mut bytes)? == ObjectKind::Tree => &bytes,
-                    _ => return Err(Error::corrupt("expected tree")),
-                };
-                for entry in fori_diff::TreeIter::<H>::new(data) {
-                    let item = entry?.item;
-                    match item.mode {
-                        fori_diff::DIRECTORY => {
-                            if trees.insert(item.id) {
-                                next.push(item.id);
-                            }
-                        }
-                        0o160000 => (),
-                        _ if visited.insert(item.id) => ids.push(item.id),
-                        _ => (),
-                    }
-                }
-            }
+    let frontier: Vec<_> = trees.iter().copied().collect();
+    ids.extend_from_slice(&frontier);
+    walk_trees(store, frontier, usize::MAX, |id, kind| {
+        let new = if kind == ObjectKind::Tree { trees.insert(id) } else { visited.insert(id) };
+        if new {
+            ids.push(id);
         }
-        frontier.clear();
-        std::mem::swap(&mut frontier, &mut next);
-    }
+        Ok(new)
+    })?;
     let mut present = Vec::new();
     store.probe(&ids, &mut present)?;
     if present.contains(&false) {

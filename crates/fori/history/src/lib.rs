@@ -3,6 +3,8 @@
 
 mod bitmap;
 pub use bitmap::Bitmap;
+mod closure;
+pub use closure::walk_trees;
 mod graph;
 mod parse;
 mod peel;

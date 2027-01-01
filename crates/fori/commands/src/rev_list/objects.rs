@@ -597,7 +597,10 @@ impl<'p, H: HashKind> Objects<'p, H> {
         let base = self.path.len();
         for row in TreeIter::<H>::new(buf) {
             let e = row?;
-            if e.item.mode == 0o160000 {
+            // Most entries repeat an earlier tree. Without filters a repeat does
+            // nothing, so do not queue it or copy its name.
+            let kind = if e.item.mode == 0o040000 { ObjectKind::Tree } else { ObjectKind::Blob };
+            if e.item.mode == 0o160000 || self.selection.is_none() && self.seen.get(&e.item.id) == Some(&kind) {
                 continue;
             }
             let start = self.names_buf.len();
@@ -790,6 +793,35 @@ impl<'p, H: HashKind> Objects<'p, H> {
                     break;
                 }
             }
+        }
+        // A count needs neither Git's order nor names, so trees are read in pack order.
+        // A lowered depth limit depends on the path by which Git first meets a tree.
+        if self.count
+            && self.max_depth >= 2048
+            && self.selection.is_none()
+            && self.patterns.is_none()
+            && self.paths.is_empty()
+            && self.boundary.is_none()
+            && self.missing == Missing::Error
+            && !self.fetch_missing
+        {
+            let mut frontier = Vec::new();
+            for root in std::mem::take(&mut self.roots) {
+                if !self.seen.contains_key(&root) {
+                    frontier.push(root);
+                }
+                self.covered(root, ObjectKind::Tree)?;
+            }
+            fori_history::walk_trees(store, frontier, self.max_depth, |id, kind| {
+                let new = self.visit(id, kind)?;
+                if new {
+                    if kind == ObjectKind::Blob && !present(store, &id)? {
+                        return Err(Error::corrupt("missing blob"));
+                    }
+                    self.record(id, kind)?;
+                }
+                Ok(new)
+            })?;
         }
         for root in std::mem::take(&mut self.roots) {
             self.path.clear();
