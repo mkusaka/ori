@@ -526,6 +526,8 @@ fn publish_layer<H: HashKind>(
         check()?;
         check_files(&files)?;
         staged.publish()?;
+        #[cfg(test)]
+        pause();
         let installed = Stamp::get(&path)?.ok_or_else(|| Error::invalid("missing published MIDX file"))?;
         verify_layer_file(&path, installed, data)?;
         files.push((path, Some(installed)));
@@ -1543,5 +1545,29 @@ fn invalidation_removes_only_what_was_read() -> std::result::Result<(), Box<dyn 
     read()?.remove(&dir)?;
     assert!(!index.exists() && !side.exists());
     fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local!(static PEER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default());
+#[cfg(test)]
+fn pause() {
+    if let Some(peer) = PEER.take() {
+        peer();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_layer_file_replaced_after_publication_is_not_advertised() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let sum = fori_core::Id::<fori_core::Sha1>::null();
+    let file = root.path().join(format!("multi-pack-index-{sum}.midx"));
+    let peer = file.clone();
+    PEER.set(Some(Box::new(move || {
+        let _ = fs::remove_file(&peer).and_then(|()| fs::write(peer, b"peer"));
+    })));
+    assert!(publish_layer(root.path(), sum, Some(b"layer"), None, None, None, || Ok(())).is_err());
+    assert_eq!(fs::read(file)?, b"peer");
     Ok(())
 }

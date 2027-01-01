@@ -18,7 +18,7 @@ commands/src/diff_tree/destination.rs .persist .persist_new .set_permissions OFl
 commands/src/diff_tree/drivers.rs TempFile::create tmp.write_all*4
 commands/src/difftool.rs DirBuilder::new TempFile::create fs::remove_dir tmp.write_all
 commands/src/difftool/directory.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::rename fs::set_permissions import:symlink import:unlinkat symlink unlinkat*2
-commands/src/effects/absorb.rs .commit_or_restore .move_parent*2 .persist_new .set_permissions Lock::take TempFile::new fs::create_dir fs::create_dir_all fs::remove_file*3 fs::rename*2 fs::write*3 gitfile.write_all lock.write_all
+commands/src/effects/absorb.rs .commit_or_restore .move_parent*2 .persist_new .set_permissions Lock::take TempFile::new fs::create_dir*2 fs::create_dir_all fs::remove_dir fs::remove_file*7 fs::rename*5 fs::write*4 gitfile.write_all lock.write_all
 commands/src/effects/bitmap.rs .persist .persist_new TempFile::new file.write_all
 commands/src/effects/bootstrap.rs .create_new .persist_new*3 .set_permissions .write Lock::take*2 TempFile::new*3 fs::create_dir fs::create_dir_all*2 fs::remove_dir_all fs::remove_file*2 fs::rename*2 fs::set_permissions import:symlink lock.commit lock.write_all symlink temp.write_all*2
 commands/src/effects/claim.rs DirBuilder::new File::create_new fs::create_dir*4 fs::remove_dir fs::remove_dir_all fs::rename import:selfas linkat mkdirat renameat renameat_with unlinkat*2
@@ -65,7 +65,7 @@ commands/src/maintenance/background.rs .commit_new .write Lock::take fs::remove_
 commands/src/merge_one_file/content.rs .persist_new TempFile::new temp.write_all
 commands/src/mergetool.rs .persist_new TempFile::create TempFile::new file.write_all*2 fs::hard_link*2 fs::remove_dir fs::remove_file fs::rename
 commands/src/monitor/state.rs .persist TempFile::new fs::remove_file tmp.write_all
-commands/src/multi_pack_index.rs Lock::take*9 fs::create_dir*3 fs::create_dir_all fs::hard_link fs::remove_dir_all*2 fs::remove_file*8 fs::write*9 lock.commit*2 lock.write_all*2
+commands/src/multi_pack_index.rs Lock::take*9 fs::create_dir*3 fs::create_dir_all fs::hard_link fs::remove_dir_all*2 fs::remove_file*9 fs::write*10 lock.commit*2 lock.write_all*2
 commands/src/multi_pack_index/compact.rs .persist_new Lock::take*2 TempFile::new lock.commit writeln!
 commands/src/mv.rs fs::renameat
 commands/src/mv/sparse/outgoing.rs fs::unlinkat
@@ -75,7 +75,7 @@ commands/src/prune_packed.rs .unlink*4 fs::create_dir*5 fs::remove_dir fs::remov
 commands/src/repack.rs .persist*2 .persist_new .set_permissions TempFile::new*2 fs::create_dir fs::create_dir_all fs::remove_file*7 tmp.write_all
 commands/src/repack/cruft.rs .persist_new .set_modified TempFile::new temp.write_all
 commands/src/repack/rollup.rs Lock::take*4 fs::remove_file lock.commit writeln!
-commands/src/repack/tests.rs fs::copy fs::create_dir*5 fs::remove_dir_all*4 fs::rename fs::write*3
+commands/src/repack/tests.rs .set_modified fs::copy fs::create_dir*8 fs::remove_dir_all*7 fs::rename fs::write*4
 commands/src/signature.rs TempFile::new*2 fs::remove_file temp.write_all
 commands/src/stage.rs fs::create_dir fs::remove_dir_all fs::rename fs::write*2
 commands/src/trace.rs TempFile::new file.write_all
@@ -123,7 +123,7 @@ odb/src/write/tests.rs .set_modified*2 TempFile::new*6 fs::create_dir*8 fs::remo
 refs/src/files/batch.rs fs::create_dir fs::create_dir_all fs::remove_dir_all fs::remove_file fs::write*2
 refs/src/log.rs .commit_or_rollback Lock::take*3 fs::remove_file
 refs/src/pack.rs .persist TempFile::create fs::remove_file tmp.write_all*5
-refs/src/publish.rs .append*2 .commit_or_rollback*3 .create_new .set_len .set_permissions*2 .write*2 Lock::take*3 TempFile::create TempFile::new*2 file.write file.write_all*2 fs::create_dir*2 fs::create_dir_all fs::hard_link*5 fs::remove_dir*5 fs::remove_file*6 fs::rename fs::symlink*2 fs::write lock.write_all writeln!
+refs/src/publish.rs .append*2 .commit_or_rollback*3 .create_new .set_len .set_permissions*2 .write*2 Lock::take*3 TempFile::create TempFile::new*2 file.write file.write_all*2 fs::create_dir*2 fs::create_dir_all fs::hard_link*5 fs::remove_dir*5 fs::remove_file*7 fs::rename fs::symlink*2 fs::write*3 lock.write_all writeln!
 refs/src/table/compact.rs Lock::take fs::remove_file
 refs/src/table/decode/seek/pin.rs .release_private .write_all_at TempFile::new
 refs/src/table/write.rs .commit_or_rollback .persist_new TempFile::new fs::remove_file list.write_all table.write_all writeln!*2
@@ -133,7 +133,7 @@ repo/src/includes.rs fs::create_dir fs::remove_dir_all fs::write
 watch/src/main.rs .create .truncate .write fs::remove_file*2
 watch/src/roots.rs OFlags::CREATE OFlags::WRONLY fs::unlinkat
 watch/src/tests.rs fs::create_dir*2 fs::create_dir_all*4 fs::hard_link fs::remove_dir_all fs::rename fs::write*6
-work/src/checkout/execute.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::create_dir_all fs::mkdirat*2 fs::remove_dir_all fs::symlinkat fs::unlinkat*4 fs::write*2
+work/src/checkout/execute.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::create_dir_all fs::mkdirat*2 fs::remove_dir_all fs::symlinkat fs::unlinkat*4 fs::write*3
 work/src/checkout/preimages.rs fs::linkat fs::mkdirat fs::renameat_with*3 fs::unlinkat*3
 work/src/checkout/tests.rs fs::create_dir*3 fs::create_dir_all fs::remove_dir fs::remove_dir_all fs::remove_file*3 fs::write*6 import:symlink symlink*2
 work/src/clean.rs .set_len TempFile::new temp.write_all

@@ -119,6 +119,8 @@ impl Prepared {
         let publish = || -> Result<()> {
             verify(&self.target, &guard)?;
             gitfile.persist_new(&self.source)?;
+            #[cfg(test)]
+            pause();
             if !matches(&self.source, &self.link) || sync::read(&self.source)? != pointer {
                 return Err(Error::invalid("submodule gitfile changed"));
             }
@@ -131,6 +133,15 @@ impl Prepared {
             return Err(error);
         }
         guard.commit_or_restore(restore)
+    }
+}
+
+#[cfg(test)]
+thread_local!(static PEER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default());
+#[cfg(test)]
+fn pause() {
+    if let Some(peer) = PEER.take() {
+        peer();
     }
 }
 
@@ -173,6 +184,27 @@ fn failed_gitfile_publication_restores_embedded_directory() -> std::result::Resu
     assert!(pending.publish().is_err());
     assert_eq!(fs::read(source.join("config"))?, b"# original\n");
     assert!(!target.exists());
+    // The directory replaced after the move is not moved back.
+    let pending = prepare()?;
+    let (moved, peer_dir) = (root.path().join("moved"), target.clone());
+    PEER.set(Some(Box::new(move || {
+        fs::rename(&peer_dir, &moved).and_then(|()| fs::create_dir(&peer_dir)).expect("replace the moved directory");
+    })));
+    assert!(pending.publish().is_err());
+    assert!(target.is_dir() && source.is_file());
+    fs::remove_file(&source)?;
+    fs::remove_dir(&target)?;
+    fs::rename(root.path().join("moved"), &source)?;
+    let _ = fs::remove_file(source.join("config.lock"));
+    // A gitfile rewritten in place after its publication is not removed by the restore.
+    let pending = prepare()?;
+    let gitfile = source.clone();
+    PEER.set(Some(Box::new(move || fs::write(gitfile, b"peer").expect("rewrite the gitfile"))));
+    assert!(pending.publish().is_err());
+    assert_eq!(fs::read(&source)?, b"peer");
+    fs::remove_file(&source)?;
+    fs::rename(&target, &source)?;
+    let _ = fs::remove_file(source.join("config.lock"));
     prepare()?.publish()?;
     assert!(source.is_file() && target.is_dir());
     assert_eq!(fs::read(target.join("config"))?, b"# moved\n");

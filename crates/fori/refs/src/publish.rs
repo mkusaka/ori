@@ -757,6 +757,8 @@ impl Appended<'_> {
         if bytes != self.bytes || !crate::files::same_generation(&file.metadata().map_err(err)?, &self.after) {
             return Err(changed());
         }
+        #[cfg(test)]
+        pause();
         // Never shorten a pathname or a log with a peer's suffix. The reference lock is still held.
         self.check()?;
         if self.created {
@@ -765,6 +767,15 @@ impl Appended<'_> {
             file.set_len(self.start).map_err(err)?;
         }
         fori_core::close(file).map_err(err)
+    }
+}
+
+#[cfg(test)]
+thread_local!(static PEER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default());
+#[cfg(test)]
+fn pause() {
+    if let Some(peer) = PEER.take() {
+        peer();
     }
 }
 
@@ -822,6 +833,24 @@ mod append_tests {
                 fs::remove_file(&peer).unwrap();
             }
         }
+        // A suffix arriving after the tail was read is kept too.
+        fs::write(&path, b"old\nours\n").unwrap();
+        let append = Appended {
+            path: &path,
+            depth: 2,
+            guard,
+            owner: &owner,
+            after: path.symlink_metadata().unwrap(),
+            start: 4,
+            created: false,
+            separator: false,
+            bytes: b"ours\n",
+        };
+        let peer = path.clone();
+        PEER.set(Some(Box::new(move || fs::write(peer, b"old\nours\npeer\n").unwrap())));
+        assert!(append.undo().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old\nours\npeer\n");
+        fs::remove_file(&path).unwrap();
         drop(lock);
         fs::remove_dir(root).unwrap();
         Ok(())

@@ -1592,6 +1592,8 @@ pub(super) fn archive<H: HashKind>(
     let storage = ctx.storage()?;
     let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
     let stamp = cruft.publish(&path.with_extension("mtimes"), receipt.checksum, sync)?;
+    #[cfg(test)]
+    tests::pause(tests::Phase::Archived, ctx.repo.layout.worktree.as_deref());
     Ok((receipt, pack, stamp))
 }
 
@@ -1978,6 +1980,8 @@ fn apply<H: HashKind>(
                 {
                     let path = old.pack.path.with_extension("bitmap");
                     check_retention()?;
+                    #[cfg(test)]
+                    tests::pause(tests::Phase::Bitmap, ctx.repo.layout.worktree.as_deref());
                     if stamp.matches(&path) && Stamp::get(&path.with_extension("promisor"))?.is_none() {
                         fs::remove_file(&path).map_err(|e| Error::io("remove old bitmap", &path, e))?;
                     }
@@ -1997,6 +2001,8 @@ fn apply<H: HashKind>(
             replacements.push(new);
         }
         drop(check);
+        #[cfg(test)]
+        tests::pause(tests::Phase::Verified, ctx.repo.layout.worktree.as_deref());
         check_retention()?;
         let chain = plan.tip.map(|tip| tip.publish(ctx, &plan.old, &replacements)).transpose()?;
         let _phase = fori_core::trace::region("fori-repack", "retire");

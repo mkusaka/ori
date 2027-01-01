@@ -2447,3 +2447,68 @@ fn reftable_checks_the_target_and_the_implicit_head() -> Test {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn packing_keeps_a_loose_ref_whose_lock_was_taken_over() -> Test {
+    struct Take(PathBuf);
+    impl TransactionHook for Take {
+        fn run(&mut self, phase: Phase, _: &[u8]) -> fori_core::Result<()> {
+            if matches!(phase, Phase::Prepared) && self.0.exists() {
+                let fail = |e| fori_core::Error::io("take over", &self.0, e);
+                fs::remove_file(&self.0).map_err(fail)?;
+                fs::write(&self.0, b"peer").map_err(fail)?;
+            }
+            Ok(())
+        }
+    }
+    let repo = fixture("sha1", false, "taken-prune-lock")?;
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let mut hook = Take(root.join("refs/heads/main.lock"));
+    assert!(store.pack_with_hook(true, |key| key == b"refs/heads/main", |_| Ok(None), Some(&mut hook)).is_err());
+    assert!(root.join("refs/heads/main").is_file());
+    assert_eq!(fs::read(&hook.0)?, b"peer");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn renaming_keeps_a_reflog_reached_through_a_symlinked_directory() -> Test {
+    let repo = fixture("sha1", false, "symlinked-log")?;
+    repo.git(&["branch", "ns/a"]);
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let source = RefName::new(b"refs/heads/ns/a")?;
+    let id = store.resolve(source)?.id.ok_or("missing test ref")?;
+    let (link, outside) = (root.join("logs/refs/heads/ns"), repo.0.join("outside"));
+    fs::rename(&link, &outside)?;
+    std::os::unix::fs::symlink(&outside, &link)?;
+    let log = fs::read(outside.join("a"))?;
+    let edits = [
+        Edit {
+            name: source,
+            expected: Expected::Id(id),
+            change: Change::Delete,
+            follow: Follow::NoDeref,
+            message: b"",
+        },
+        Edit {
+            name: RefName::new(b"refs/heads/next")?,
+            expected: Expected::Missing,
+            change: Change::Set(id),
+            follow: Follow::NoDeref,
+            message: b"rename",
+        },
+    ];
+    let tx = Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: None,
+    };
+    let result = store.prepare_relocation(tx, fori_refs::Relocation::Branch).and_then(|prepared| prepared.commit());
+    assert!(result.is_err());
+    assert_eq!(fs::read(outside.join("a"))?, log);
+    Ok(())
+}

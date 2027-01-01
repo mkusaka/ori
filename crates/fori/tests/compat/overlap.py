@@ -934,7 +934,7 @@ def collector_settings(r):
     r.git('pack-objects .git/objects/pack/pack', (oid + '\n').encode())
     loose = r.dot / 'objects' / oid[:2] / oid[2:]
     os.utime(loose, (1000000000, 1000000000))
-    for cmd in ('prune', 'prune-packed'):
+    for cmd in ('prune', 'prune-packed', '-c gc.auto=1 gc --auto'):
         p = r.run('-c core.commitgraph=bogus ' + cmd, exe=r.exe)
         check(p.returncode == 128 and loose.exists(), (cmd, 'ran with an invalid setting', p.returncode))
 
@@ -1019,6 +1019,325 @@ def midx_replaced(r):
             check(flat.exists() and not (directory / 'multi-pack-index-chain').exists(), 'published over a replaced link')
         elif not retire:
             check(not flat.exists(), 'published an index of a replaced pack')
+
+
+@case('rename-log-retaken')
+def rename_log(r):
+    r.git('branch side')
+    log = r.dot / 'logs/refs/heads/next'
+    receipts = []
+
+    def peer():
+        if r.exe != GIT:
+            tmp = r.base / 'replacement'
+            tmp.write_bytes(log.read_bytes())
+            tmp.replace(log)
+            receipts.append(log.stat().st_ino)
+
+    point = 'rename logs/refs/heads/next' if r.exe == GIT else 'after-rename logs/refs/heads/next'
+    r.overlap('branch -m side next', point, 'rev-parse HEAD', pause_candidate=True, receipt=peer,
+              success=(r.exe == GIT, True))
+    if r.exe != GIT:
+        check(r.oid('side') == r.b and log.stat().st_ino == receipts[0], 'renamed over a replaced log')
+        log.unlink()
+        r.run('branch -m side next', exe=r.exe).check_returncode()
+
+
+@case('head-lock-retaken')
+def head_lock(r):
+    lock = r.dot / 'HEAD.lock'
+
+    def peer():
+        if r.exe != GIT:
+            lock.unlink()
+            lock.write_bytes(b'peer')
+
+    r.git('branch first ' + r.a)
+    history = (r.dot / 'logs/HEAD').read_bytes()
+    # The HEAD log row is written after an earlier reference of the transaction is published.
+    stdin = f'update refs/heads/first {r.b}\nupdate refs/heads/main {r.a}\n'.encode()
+    r.overlap('update-ref --stdin', 'after-rename refs/heads/first', 'rev-parse --git-dir', pause_candidate=True,
+              stdin=stdin, receipt=peer, success=(r.exe == GIT, True))
+    if r.exe != GIT:
+        check(lock.read_bytes() == b'peer', 'removed a foreign lock')
+        check((r.dot / 'logs/HEAD').read_bytes() == history, 'wrote a log under a foreign lock')
+        lock.unlink()
+        # Only the reference under the lock was published: there is no run of Git to compare with.
+        r.refusal = r.snapshot()
+
+
+@case('paired-rollback-adopted', True)
+@case('paired-rollback-lock', True)
+@case('paired-rollback-table', True)
+def paired_rollback(r):
+    r.git('worktree add -q -b linked ../linked')
+    linked = str(r.root.parent / 'linked')
+    stacks = [r.dot / 'reftable', r.dot / 'worktrees/linked/reftable']
+    known = {table for stack in stacks for table in stack.glob('*.ref')}
+    kept, locks = {}, []
+
+    def peer():
+        path, = r.dot.rglob('tables.list.prev')
+        staged = [table for stack in stacks for table in stack.glob('*.ref') if table not in known]
+        check(staged, 'no staged table')
+        for table in staged:
+            listing = table.parent / 'tables.list'
+            tmp = r.base / 'replacement'
+            if r.name.endswith('-adopted'):
+                tmp.write_bytes(listing.read_bytes() + table.name.encode() + b'\n')
+                tmp.replace(listing)
+            elif r.name.endswith('-lock'):
+                lock = table.parent / 'tables.list.lock'
+                if lock.exists():
+                    tmp.write_bytes(lock.read_bytes())
+                    tmp.replace(lock)
+                    locks.append(lock)
+            else:
+                tmp.write_bytes(table.read_bytes())
+                tmp.replace(table)
+            kept[table] = table.stat().st_ino
+        # Fail the publication, so that the staged tables are rolled back.
+        tmp.write_bytes(path.read_bytes())
+        tmp.replace(path)
+        locks.append(path)
+
+    cmd = ['-C', linked, 'update-ref', 'HEAD', r.a]
+    if r.exe == GIT:
+        r.run(cmd).check_returncode()
+        return
+    r.overlap(cmd, 'after-link tables.list.prev', 'rev-parse HEAD', pause_candidate=True, receipt=peer,
+              success=(False, True))
+    held = [table for table in kept if r.name != 'paired-rollback-lock' or (table.parent / 'tables.list.lock').exists()]
+    check(all(table.exists() and table.stat().st_ino == kept[table] for table in held), 'removed a table not ours')
+    for path in locks:
+        path.unlink(missing_ok=True)
+    if r.name.endswith('-adopted'):
+        for table in kept:
+            listing = table.parent / 'tables.list'
+            listing.write_text(listing.read_text().replace(table.name + '\n', ''))
+    r.run(cmd, exe=r.exe).check_returncode()
+
+
+@case('compact-overlapping-base', True)
+def overlapping_base(r):
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = '0'
+    r.git('pack-refs --all')
+    r.git('branch x')
+    r.git('branch y')
+    r.git('update-ref --stdin', b''.join(b'create refs/tags/t%d HEAD\n' % i for i in range(2000)))
+    tables = r.dot / 'reftable'
+    original = (tables / 'tables.list').read_bytes()
+    names = original.splitlines(True)
+    # Only a damaged list places the newest table below older ones.
+    damaged = b''.join(names[-1:] + names[1:-1])
+    (tables / 'tables.list').write_bytes(damaged)
+    if r.exe != GIT:
+        p = r.run('pack-refs --auto', exe=r.exe)
+        check(p.returncode and (tables / 'tables.list').read_bytes() == damaged, ('merged a damaged stack', p.returncode))
+    (tables / 'tables.list').write_bytes(original)
+
+
+@case('gc-roots-moved')
+def gc_roots(r):
+    r.env['GIT_COMMITTER_DATE'] = '1000000000 +0000'
+    r.git('branch old')
+    r.env['GIT_COMMITTER_DATE'] = '1750000000 +0000'
+    logs = r.dot / 'logs/refs/heads/old'
+    before = logs.read_bytes()
+
+    def peer():
+        if r.exe != GIT:
+            (r.dot / 'shallow').write_bytes((r.oid('HEAD') + '\n').encode())
+            r.refusal = r.snapshot()
+
+    r.overlap('gc --quiet', 'after-rename packed-refs', 'rev-parse HEAD', pause_candidate=True, receipt=peer,
+              success=(r.exe == GIT, True))
+    if r.exe != GIT:
+        check(logs.read_bytes() == before, 'expired reflogs although the roots changed')
+        (r.dot / 'shallow').unlink()
+
+
+@case('prune-directory-retaken')
+def prune_directory(r):
+    stale = r.dot / 'objects/tmp_objdir-stale'
+    stale.mkdir()
+    (stale / 'only').write_bytes(b'x')
+    for path in (stale / 'only', stale):
+        os.utime(path, (1000000000, 1000000000))
+    receipts = []
+
+    def peer():
+        if r.exe != GIT:
+            claimed, = [p for p in (r.dot / 'objects').rglob('*') if p.is_dir() and '.fori-' in p.name
+                        and not list(p.iterdir())]
+            claimed.rename(r.base / 'moved')
+            claimed.mkdir()
+            receipts.append((claimed, claimed.stat().st_ino))
+
+    r.overlap('prune --expire=1.day.ago', 'after-unlink only', 'rev-parse HEAD', pause_candidate=True, receipt=peer,
+              success=(r.exe == GIT, True))
+    for claimed, inode in receipts:
+        found = [p for p in (r.dot / 'objects').rglob('*') if p.is_dir() and p.stat().st_ino == inode]
+        check(found, 'removed a replacement directory')
+        found[0].rmdir()
+
+
+@case('tip-cleanup-chain')
+def tip_cleanup(r):
+    for rev in (b'HEAD^\n', b'HEAD\n^HEAD^\n'):
+        r.git('pack-objects --revs .git/objects/pack/pack', rev)
+    r.git('prune-packed')
+    r.git('multi-pack-index write --incremental')
+    directory = r.packs / 'multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    old, = directory.glob('*.midx')
+
+    def peer():
+        tmp = r.base / 'replacement'
+        tmp.write_bytes(chain.read_bytes())
+        tmp.replace(chain)
+
+    r.overlap('-c repack.midxNewLayerThreshold=2 repack -dn --geometric=2 --write-midx=incremental',
+              'after-unlink .pack', 'rev-parse HEAD', pause_candidate=True, receipt=peer, success=(True, True))
+    check(old.exists() or r.exe == GIT, 'retired a layer under another chain')
+    r.git('multi-pack-index verify')
+
+
+@case('paired-previous-retaken', True)
+def paired_previous(r):
+    r.git('worktree add -q -b linked ../linked')
+    linked = str(r.root.parent / 'linked')
+    receipts = []
+
+    def peer():
+        if r.exe != GIT:
+            path, = r.dot.rglob('tables.list.prev')
+            tmp = r.base / 'replacement'
+            tmp.write_bytes(path.read_bytes())
+            tmp.replace(path)
+            receipts.append(path)
+            r.refusal = r.snapshot()
+
+    cmd = ['-C', linked, 'update-ref', 'HEAD', r.a]
+    if r.exe == GIT:
+        r.run(cmd).check_returncode()
+        return
+    r.overlap(cmd, 'after-link tables.list.prev', 'rev-parse HEAD', pause_candidate=True, receipt=peer,
+              success=(False, True))
+    check(r.git(['-C', linked, 'rev-parse', 'HEAD']) == r.b.encode(), 'published over a replaced list backup')
+    for path in receipts:
+        check(path.exists(), 'removed a peer file')
+        path.unlink()
+
+
+@case('nested-log-retaken')
+def nested_log(r):
+    r.git('branch side')
+    log = r.dot / 'logs/refs/heads/side/x'
+    receipts = []
+
+    def peer():
+        tmp = r.base / 'replacement'
+        tmp.write_bytes(log.read_bytes())
+        tmp.replace(log)
+        receipts.append(log.stat().st_ino)
+
+    if r.exe == GIT:
+        r.run('branch -m side side/x').check_returncode()
+        return
+    history = r.git('reflog show --format=%H:%gs side')
+    r.overlap('branch -m side side/x', 'after-link logs/refs/heads/side/x', 'rev-parse HEAD', pause_candidate=True,
+              receipt=peer, success=(False, True))
+    check(r.oid('side') == r.b, 'lost the source branch')
+    # The peer's log blocks the restore, so the source log stays under the name Git uses for a rename.
+    saved = r.dot / 'logs/refs/.tmp-renamed-log'
+    check(b'branch: Created' in saved.read_bytes(), 'lost the source reflog')
+    log.unlink()
+    log.parent.rmdir()
+    saved.rename(log.parent)
+    check(r.git('reflog show --format=%H:%gs side') == history, 'source reflog changed')
+    r.run('branch -m side side/x', exe=r.exe).check_returncode()
+
+
+@case('symbolic-ref-link')
+def symbolic_link(r):
+    r.git('branch x')
+    p = r.run('-c core.preferSymlinkRefs=true symbolic-ref HEAD refs/heads/x', exe=r.exe)
+    p.check_returncode()
+    check((r.dot / 'HEAD').is_symlink(), 'wrote a regular file for a symbolic link')
+
+
+@case('separate-git-dir-itself')
+def separate_itself(r):
+    moved = str(r.root.parent / 'moved.git')
+    r.run(['init', '-q', '--separate-git-dir=' + moved], exe=r.exe).check_returncode()
+    r.run(['init', '-q', '--separate-git-dir=' + moved], exe=r.exe).check_returncode()
+    r.dot = Path(moved)
+    r.packs = r.dot / 'objects/pack'
+
+
+@case('probe-replaced')
+def probe_replaced(r):
+    if sys.platform != 'darwin' or r.exe == GIT:
+        return
+    made = r.base / 'made'
+    probe = made / '.git' / '\u00e4'
+
+    def peer():
+        tmp = r.base / 'replacement'
+        tmp.write_bytes(b'peer')
+        tmp.replace(probe)
+
+    r.overlap(['init', '-q', made], 'after-create \u00e4', 'rev-parse HEAD', pause_candidate=True, receipt=peer,
+              success=(False, True))
+    check(probe.read_bytes() == b'peer', 'removed a peer file')
+
+
+@case('rename-shadow-lock')
+@case('rename-shadow-packed')
+def rename_shadow(r):
+    r.git('branch dest ' + r.a)
+    r.git('pack-refs --all')
+    r.git('branch side')
+    lock = r.dot / 'refs/heads/dest.lock'
+    packed = r.dot / 'packed-refs'
+    path = lock if r.name.endswith('-lock') else packed
+    receipts = []
+
+    def peer():
+        tmp = r.base / 'replacement'
+        tmp.write_bytes(path.read_bytes())
+        tmp.replace(path)
+        receipts.append((path.stat().st_ino, packed.read_bytes()))
+
+    if r.exe == GIT:
+        r.run('branch -M side dest').check_returncode()
+        return
+    # The second packed draft is the one which drops the entry the renamed branch shadows.
+    r.env['OV_NTH'] = '2'
+    r.overlap('branch -M side dest', 'after-create packed-refs.new', 'rev-parse HEAD', pause_candidate=True,
+              receipt=peer, success=(False, True))
+    check(packed.read_bytes() == receipts[0][1], 'rewrote packed refs under a changed generation')
+    check(path != lock or lock.stat().st_ino == receipts[0][0], 'removed a foreign lock')
+    lock.unlink(missing_ok=True)
+    r.refusal = r.snapshot()
+
+
+@case('repack-damaged-ages')
+def damaged_ages(r):
+    r.git('hash-object -w --stdin', b'unreachable')
+    r.git('repack -adq --cruft')
+    times, = r.packs.glob('*.mtimes')
+    original = times.read_bytes()
+    times.chmod(0o644)
+    times.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    r.commit('loose')
+    before = sorted((p.name, p.stat().st_ino) for p in r.packs.iterdir())
+    if r.exe != GIT:
+        p = r.run('repack --geometric=2 -d -q', exe=r.exe)
+        check(p.returncode and sorted((q.name, q.stat().st_ino) for q in r.packs.iterdir()) == before,
+              ('grouped packs around unreadable ages', p.returncode))
+    times.write_bytes(original)
 
 
 @case('head')

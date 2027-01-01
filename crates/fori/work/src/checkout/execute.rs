@@ -760,6 +760,8 @@ impl Worktree {
             if let Some(saved) = &self.preimages {
                 saved.check(name.as_bytes())?;
             }
+            #[cfg(test)]
+            pause();
             if current()? != before {
                 return Ok(false);
             }
@@ -1456,6 +1458,15 @@ impl Worktree {
 }
 
 #[cfg(test)]
+thread_local!(static PEER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default());
+#[cfg(test)]
+fn pause() {
+    if let Some(peer) = PEER.take() {
+        peer();
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn removals_keep_the_startup_directory_and_changed_files() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-removals-{}", std::process::id()));
@@ -1472,6 +1483,13 @@ fn removals_keep_the_startup_directory_and_changed_files() -> std::result::Resul
     std::fs::write(root.join("file"), b"editor change")?;
     assert!(!tree.remove_cached(b"file", &mut None, Some(planned), 0)?);
     assert_eq!(std::fs::read(root.join("file"))?, b"editor change");
+    let file = root.join("file");
+    let written = fori_index::StatData::from(&std::fs::metadata(&file)?);
+    PEER.set(Some(Box::new(move || {
+        let _ = std::fs::write(file, b"peer");
+    })));
+    assert!(!tree.discard_written(RepoPath::new(b"file")?, written, b"editor change"));
+    assert_eq!(std::fs::read(root.join("file"))?, b"peer");
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

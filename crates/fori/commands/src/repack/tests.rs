@@ -8,6 +8,9 @@ use std::process::Command;
 pub(super) enum Phase {
     Planned,
     Published,
+    Verified,
+    Bitmap,
+    Archived,
     Retiring,
 }
 
@@ -96,7 +99,8 @@ pub(super) fn pause(phase: Phase, root: Option<&Path>) {
             .map(|entry| entry.expect("read fixture pack"))
             .filter(|file| file.path().extension().is_some_and(|ext| ext == "keep"))
             .count();
-        assert_eq!(keeps, usize::from(at != Phase::Planned));
+        // A repack which reproduces its input installs no pack, and so holds no keep there.
+        assert!(matches!(at, Phase::Bitmap | Phase::Archived) || keeps == usize::from(at != Phase::Planned));
         git(root, args);
         git(root, &["fsck", "--full"]);
     }
@@ -149,6 +153,77 @@ fn recheck_between_unlinks() -> Result<(), Box<dyn std::error::Error>> {
         git(&root, &["fsck", "--full"]);
         std::fs::remove_dir_all(&root)?;
     }
+    Ok(())
+}
+
+// A sequence that starts while the replacements are checked may name objects the old packs hold.
+#[test]
+fn gc_rechecks_retention_before_retiring() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-retention-test-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    git(&root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+    git(&root, &["repack", "-adn"]);
+    let old = std::fs::read_dir(root.join(".git/objects/pack"))?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "pack"))
+        .expect("source");
+    git(&root, &["commit", "--allow-empty", "-qm", "tip"]);
+    PAUSE.set(Some((Phase::Verified, &["-c", "alias.start=!mkdir .git/sequencer", "start"])));
+    let result = crate::options::dispatch(
+        &["-C".into(), root.clone().into_os_string(), "gc".into(), "--quiet".into()],
+        &mut std::io::sink(),
+    );
+    assert!(PAUSE.take().is_none() && result.is_err(), "{result:?}");
+    assert!(old.exists());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+// A bitmap replaced after planning is not the one whose pack was rewritten.
+#[test]
+fn keeps_a_replaced_bitmap() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-bitmap-test-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    git(&root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+    git(&root, &["repack", "-adbq"]);
+    const ARGS: &[&str] =
+        &["-c", "alias.swap=!cd .git/objects/pack && f=$(echo *.bitmap) && cp $f copy && mv -f copy $f", "swap"];
+    PAUSE.set(Some((Phase::Bitmap, ARGS)));
+    let result = crate::options::dispatch(
+        &["-C".into(), root.clone().into_os_string(), "repack".into(), "-adq".into(), "--no-write-bitmap-index".into()],
+        &mut std::io::sink(),
+    );
+    assert!(PAUSE.take().is_none() && result.is_ok(), "{result:?}");
+    let packs = std::fs::read_dir(root.join(".git/objects/pack"))?;
+    assert!(packs.flatten().any(|file| file.path().extension().is_some_and(|ext| ext == "bitmap")));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+// A boundary which appears while the expired objects are archived may hide what they are reachable from.
+#[test]
+fn gc_rechecks_the_layout_after_archiving() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-archive-test-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    git(&root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+    std::fs::write(root.join("unreachable"), b"expired")?;
+    let id = String::from_utf8(git(&root, &["hash-object", "-w", "unreachable"]))?;
+    let (dir, name) = id.trim_end().split_at(2);
+    let loose = root.join(".git/objects").join(dir).join(name);
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::open(&loose)?.set_modified(old)?;
+    PAUSE.set(Some((Phase::Archived, &["-c", "alias.cut=!git rev-parse HEAD >.git/shallow", "cut"])));
+    let archive = format!("--expire-to={}/pack", root.display());
+    let args = ["gc", "--quiet", "--cruft", "--prune=1.day.ago", &archive];
+    let args: Vec<_> = ["-C".into(), root.clone().into_os_string()].into_iter().chain(args.map(Into::into)).collect();
+    let result = crate::options::dispatch(&args, &mut std::io::sink());
+    assert!(PAUSE.take().is_none() && result.is_err(), "{result:?}");
+    assert!(loose.exists());
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
