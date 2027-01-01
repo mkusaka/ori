@@ -144,14 +144,19 @@ pub(super) fn run<H: HashKind>(
     // A single --continue commits the pending operation, even via the other command.
     let mut action = action;
     if !multiple && control == Control::Continue && stopped.operation.is_none() {
-        action = match action {
+        let alternate = match action {
             Action::Pick => Action::Revert,
             Action::Revert => Action::Pick,
         };
-        stopped.operation = refs.resolve(RefName::new(action.head())?)?.id;
+        stopped.operation = refs.resolve(RefName::new(alternate.head())?)?.id;
+        if stopped.operation.is_some() {
+            action = alternate;
+        }
     }
     if !multiple && stopped.operation.is_none() {
-        return Err(Error::invalid("no cherry-pick or revert in progress"));
+        let operation = if control == Control::Skip { action.command() } else { "cherry-pick or revert" };
+        eprintln!("error: no {operation} in progress");
+        return Err(Error::invalid(format!("{} failed", action.command())));
     }
     if control == Control::Abort && stopped.start.unwrap_or(tip).is_null() {
         eprintln!("error: cannot abort from a branch yet to be born");

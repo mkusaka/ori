@@ -436,8 +436,26 @@ fn work<H: HashKind>(
     opts: &Options<'_>,
 ) -> Result<ExitStatus> {
     if let Operation::Refresh(really) = opts.op {
-        if !paths.is_empty() {
-            return Err(Error::unsupported("refresh followed by update"));
+        let combined = !paths.is_empty();
+        if combined {
+            if really || !opts.quiet || !opts.stdin || opts.add || opts.remove || opts.replace || opts.force {
+                return Err(Error::unsupported("refresh followed by update"));
+            }
+            let mut cursor = base.index.cursor();
+            for path in &paths {
+                if !cursor.get(path, 0)?.is_some_and(|entry| {
+                    matches!(entry.mode & 0o170000, 0o100000 | 0o120000)
+                        && !entry.flags.assume_valid
+                        && !entry.flags.skip_worktree
+                }) {
+                    return Err(Error::unsupported("refresh followed by update of non-file entry"));
+                }
+                if !matches!(fori_work::literal(&ctx.repo, &base.index, path, fori_work::Untracked::No)?,
+                    fori_work::Literal::Tracked { stat: Some(file), .. } if matches!(file.mode & 0o170000, 0o100000 | 0o120000))
+                {
+                    return Err(Error::unsupported("refresh followed by update of missing file"));
+                }
+            }
         }
         let store = ctx.objects::<H>()?;
         let monitor = (opts.force && ctx.repo.config.raw("core.fsmonitor").is_some())
@@ -487,6 +505,23 @@ fn work<H: HashKind>(
             let msg: &[u8] = if letter == b'U' { b": needs merge" } else { b": needs update" };
             ctx.line(&[entry.path, msg].concat())?;
             status = ExitStatus::Failure;
+        }
+        if combined {
+            let refreshed = updates.refreshed_paths();
+            let mut remaining = Vec::new();
+            for path in paths {
+                if let Some(stat) = refreshed.get(path.as_slice())
+                    && matches!(fori_work::literal(&ctx.repo, &base.index, &path, fori_work::Untracked::No)?,
+                        fori_work::Literal::Tracked { stat: Some(file), .. } if file.stat == *stat)
+                {
+                    continue;
+                }
+                remaining.push(path);
+            }
+            if !remaining.is_empty() {
+                let staged = add::update_paths(ctx, base, &remaining, false, &[], None, Some((held?, updates)))?;
+                return Ok(if status == ExitStatus::Success { staged } else { status });
+            }
         }
         if !updates.is_empty() {
             held?.bind(base)?.check_observed(ctx, updates)?.publish(ctx)?;
@@ -587,5 +622,5 @@ fn work<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    add::update_paths(ctx, base, &selected, opts.add, &skip_removals, opts.chmod)
+    add::update_paths(ctx, base, &selected, opts.add, &skip_removals, opts.chmod, None)
 }

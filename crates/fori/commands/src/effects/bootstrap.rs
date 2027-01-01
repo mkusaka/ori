@@ -199,6 +199,17 @@ impl PendingClone {
         temp.persist_new(dot)
     }
 }
+/// Rewrite a private checkout's link before the staged admin directory moves.
+pub(crate) fn retarget_gitfile(dot: &Path, old: &Path, new: &Path) -> Result<()> {
+    let line = |path: &Path| [b"gitdir: ".as_slice(), path.as_os_str().as_bytes(), b"\n"].concat();
+    let (_, expected) = fori_core::open_regular(dot).map_err(|e| Error::io("open gitfile", dot, e))?;
+    let mut lock = Lock::take(dot, FileMode::Normal)?;
+    lock.write_all(&line(new)).map_err(|e| Error::io("write gitfile", dot, e))?;
+    let lock = lock.close()?;
+    fori_core::verify_file(dot, &expected, &line(old))?;
+    lock.commit()
+}
+
 struct Change {
     file: PathBuf,
     before: Vec<u8>,

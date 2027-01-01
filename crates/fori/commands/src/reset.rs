@@ -781,7 +781,26 @@ fn mixed<H: HashKind>(
             cached.map(|e| fori_diff::Item { id: e.id, mode: e.mode })
         };
         let selected = opts.paths.is_empty() || spec.matches(path, None)?;
-        if !selected && cached.is_some_and(|e| e.stage != 0) {
+        if !selected
+            && let Some(e) = cached
+            && (e.stage != 0 || e.flags.intent_to_add)
+        {
+            // A path reset refreshes the whole index without staging other paths.
+            if !opts.quiet
+                && let Some(scan) = &scan
+            {
+                let change = if e.stage != 0 {
+                    b'U'
+                } else if position
+                    .and_then(|slot| scan.tracked.get(slot.index()))
+                    .is_some_and(|file| file.is_some_and(|file| file.mode & 0o170000 != 0o040000))
+                {
+                    b'A'
+                } else {
+                    b'D'
+                };
+                report.push([&[change, b'\t'][..], path].concat());
+            }
             continue;
         }
         let item = if selected { target } else { cached.map(|e| fori_diff::Item { id: e.id, mode: e.mode }) };

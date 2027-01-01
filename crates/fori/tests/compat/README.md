@@ -926,6 +926,15 @@ python3 "$d/faults.py" "${args[@]}" --sample 50 --seed 41
 
 Add `--controls` to each invocation to run the five deliberate losses instead. The sequence controls check the command recipes against the current dispatch table and require every registered command to be scheduled on both clients across seeds 0–169 at 100 steps. The quilt dry run reads a real patch series outside the worktree. `filter-branch` uses the disposable fixture with its warning suppressed; its progress observer validates positions and totals while ignoring elapsed-time estimates. `--count` runs consecutive seeds; a short smoke test can lower `--steps`. Each step includes its original timestamp, worktree, edit, client and arguments. An explicit unsupported refusal is counted separately and must leave the fixture unchanged before upstream can perform the step.
 
+For short, write-heavy, all-upstream versus all-candidate pairs, run:
+
+```bash
+python3 "$d/sequences.py" --writes --upstream .work/upstream-install --fori "$FORI_BINARY" \
+  --seed 0 --count 20 --jsonl "$TMPDIR/write-sequences.jsonl" --fail-on-difference
+```
+
+This runs 15–40 steps per seed per backend (override with `--kinds`). Each pair has separate worktrees and local bare remotes. The observer compares worktree bytes/modes, logical index entries, refs and ordered reflogs, stopped-operation files, strict fsck, and command output with fixture paths normalized. Re-run the reported seed to reproduce a workload. `--shrink` caps reduction work; `--exact-attempts` caps the exhaustive search after chunk reduction. A witness is marked `shortest` only if shorter subsequences retaining the triggering step were ruled out; otherwise it is `1-minimal`.
+
 ### Replaying a difference
 
 The first discrepancy saves the original failing prefix (`*.full.json`) and a deletion-minimal replay (`*.json`). Use `--replay FILE` **only with trusted scenarios**: these contain commands and filesystem edits. Shrinking tries short suffixes and chunk deletions down to one step. It checkpoints each reduction and preserves the failing step number, comparison field and affected state key. The oracle is printed first. Each run records every completed step in `KIND-SEED.full.refs.jsonl.gz` under `--artifacts` (default `mixed-failures`; for `--replay` specify an output directory to record). Each JSON line contains the step and both `oracle` and `mixed` ref maps, backing records including linked HEADs, reflogs and stash, and decoded reftable records. Each side also records `index_times` before and after the command in the active worktree. Index file ctime and mtime are [seconds, nanoseconds]. Each entry's `cached` and `disk` arrays contain ctime and mtime seconds/nanoseconds, device and inode, in that order. These raw observations diagnose clock-boundary failures and are not compared across fixtures.

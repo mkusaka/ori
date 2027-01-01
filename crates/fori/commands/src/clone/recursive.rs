@@ -1,6 +1,9 @@
 //! All child gitfiles and core.worktree entries are relative. Publish the
 //! private root after checkout, including hook and retryable child failures.
 use super::{Error, ExitStatus, Request, Result, Source};
+
+mod separate;
+mod stats;
 use crate::effects::claim::{Claimed, move_new_at};
 use fori_core::HashKind;
 use rustix::fs::{self, Dir, Mode, OFlags};
@@ -17,10 +20,10 @@ pub(super) fn create<H: HashKind>(mut request: Request<'_>, peer: Source, out: &
     let disputed = Cell::new(false);
     if request.opts.active.is_empty() || request.opts.init.bare || request.opts.no_checkout {
         let destination = request.dest.clone();
-        return super::create::<H>(request, peer, out, &destination, &disputed);
+        return super::create::<H>(request, peer, out, &destination, None, &disputed);
     }
     if request.opts.init.separate.is_some() {
-        return Err(Error::unsupported("recursive clone with separate gitdir"));
+        return separate::create::<H>(request, peer, out, &disputed);
     }
     let existing = if request.dest.exists() {
         let open = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -36,11 +39,12 @@ pub(super) fn create<H: HashKind>(mut request: Request<'_>, peer: Source, out: &
         .filter(|p| p.is_dir())
         .ok_or_else(|| Error::unsupported("recursive clone into missing parent directory"))?;
     let private = Claimed::create(parent)?;
+    let overrides = request.overrides;
     let mut output = Vec::new();
     let result = (|| {
         let mut staging = private.checkout()?;
         let destination = std::mem::replace(&mut request.dest, staging.path().to_owned());
-        let result = super::create::<H>(request, peer, &mut output, &destination, &disputed);
+        let result = super::create::<H>(request, peer, &mut output, &destination, None, &disputed);
         if disputed.get() {
             eprintln!("warning: retaining disputed clone at '{}'", staging.path().display());
             staging.retain();
@@ -49,7 +53,9 @@ pub(super) fn create<H: HashKind>(mut request: Request<'_>, peer: Source, out: &
         // Unsupported plans and interrupted operations still discard private state.
         let status = result?;
         if let Some(pin) = &existing {
-            let published = publish_into_empty(&staging, &destination, pin);
+            let published = publish_into_empty(&staging, &destination, pin, |names| {
+                stats::refresh::<H>(staging.path(), overrides, pin, names)
+            });
             if published.is_err() {
                 eprintln!("warning: retaining unfinished clone at '{}'", staging.path().display());
                 staging.retain();
@@ -79,7 +85,12 @@ pub(super) fn create<H: HashKind>(mut request: Request<'_>, peer: Source, out: &
     Ok(status)
 }
 
-fn publish_into_empty(staging: &Claimed, destination: &Path, pin: &File) -> Result<()> {
+fn publish_into_empty(
+    staging: &Claimed,
+    destination: &Path,
+    pin: &File,
+    refresh: impl FnOnce(&[PathBuf]) -> Result<()>,
+) -> Result<()> {
     let identity = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
     let err = |error: std::io::Error| Error::io("publish clone", destination, error);
     let original = identity(pin.metadata().map_err(err)?);
@@ -99,14 +110,18 @@ fn publish_into_empty(staging: &Claimed, destination: &Path, pin: &File) -> Resu
     }
     // Publish .git last and preserve concurrent additions with exclusive moves.
     // shortcut: per-entry moves can leave partial output; use a transactional directory effect if atomicity is required.
-    for name in names.iter().map(PathBuf::as_path).chain([Path::new(".git")]) {
+    let publish = |name: &Path| {
         let current = destination.symlink_metadata().map_err(err)?;
         if !current.is_dir() || identity(current) != original {
             return Err(Error::invalid("clone destination changed"));
         }
-        move_new_at(staging.directory_handle()?, name, pin, name).map_err(|error| err(error.into()))?;
+        move_new_at(staging.directory_handle()?, name, pin, name).map_err(|error| err(error.into()))
+    };
+    for name in &names {
+        publish(name)?;
     }
-    Ok(())
+    refresh(&names)?;
+    publish(Path::new(".git"))
 }
 
 #[test]
@@ -119,10 +134,10 @@ fn existing_directory_publication() -> std::result::Result<(), Box<dyn std::erro
     std::fs::create_dir(&destination)?;
     let pin = File::open(&destination)?;
     std::fs::write(destination.join("file"), b"peer")?;
-    assert!(publish_into_empty(&staging, &destination, &pin).is_err());
+    assert!(publish_into_empty(&staging, &destination, &pin, |_| Ok(())).is_err());
     assert_eq!(std::fs::read(destination.join("file"))?, b"peer");
     std::fs::remove_file(destination.join("file"))?;
-    publish_into_empty(&staging, &destination, &pin)?;
+    publish_into_empty(&staging, &destination, &pin, |_| Ok(()))?;
     assert_eq!(pin.metadata()?.ino(), destination.metadata()?.ino());
     assert_eq!(std::fs::read(destination.join("file"))?, b"clone");
     assert!(destination.join(".git").is_dir());

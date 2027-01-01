@@ -6271,6 +6271,10 @@ def recursive_clone(r, options=None):
         yield step('-c', 'protocol.file.allow=always', '-c', 'clone.filterSubmodules=true', 'clone', '-q',
                    '--recurse-submodules', '--filter=blob:none', r.cwd.as_uri(), '../recursive')
         yield step('-C', '../recursive/sub', 'config', 'remote.origin.partialclonefilter')
+    elif options == 'separate':
+        r.write('../admin/keep', b'keep\n')
+        yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules',
+                   '--separate-git-dir=../admin/.git', '.', '../recursive')
     elif options == 'storage':
         other = 'reftable' if refs == 'files' else 'files'
         r.setup('-C', 'sub', 'branch', 'other')
@@ -6284,7 +6288,8 @@ def recursive_clone(r, options=None):
         r.setup('-C', path, 'fsck', '--full', '--strict')
         assert not r.setup('-C', path, 'status', '--porcelain')
     assert r.setup('-C', '../recursive/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD:sub')
-    assert (r.root/'../recursive/.git/modules/sub/info/exclude').read_bytes() == b'ignore-me\n'
+    admin = '../admin/.git' if options == 'separate' else '../recursive/.git'
+    assert (r.root/admin/'modules/sub/info/exclude').read_bytes() == b'ignore-me\n'
 
 
 def shallow_children(r, parent_depth, child_depth):
@@ -18618,6 +18623,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.replace-depth': clone_depth_replace,
          'clone.sticky': sticky_clone, 'clone.recursive-options': lambda r: recursive_clone(r, 'storage'),
          'clone.recursive-filter': lambda r: recursive_clone(r, 'filter'), 'clone.mixed-names': recursive_mixed_names,
+         'clone.recursive-separate': lambda r: recursive_clone(r, 'separate'),
          'ls-remote.ext-config': external_config, 'remote.legacy-rename': legacy_rename,
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'remote.update': remote_update, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.alternates': push_alternates,

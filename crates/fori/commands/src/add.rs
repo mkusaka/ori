@@ -533,7 +533,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     // An ordinary status never proves the absence of ignored files.
     watch.reuse &=
         opts.listing() != Untracked::Unfiltered && opts.chmod.is_none() && !opts.renormalize && !opts.refresh;
-    let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, None, watch, None)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, None, watch, None, None)?;
     let locked = reservation.bind(base)?;
     if !opts.dry && !updates.is_empty() {
         let mut checked = locked.check(ctx, updates)?;
@@ -670,7 +670,7 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     crate::effects::index::check_write_config(ctx)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
-    let (reservation, updates, status) = plan(ctx, &base, &opts, &[], Some(listing), watch, None)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, &[], Some(listing), watch, None, None)?;
     if !opts.dry && !updates.is_empty() {
         reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
     }
@@ -744,7 +744,7 @@ pub(super) fn selected_with_blobs<H: HashKind>(
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse &= removed.is_empty();
     let opts = Options { update: true, removed, ..Options::default() };
-    let (reservation, updates, status) = plan(ctx, &base, &opts, specs, None, watch, blobs)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, specs, None, watch, blobs, None)?;
     if status != ExitStatus::Success {
         return Err(Error::invalid("cannot stage selected paths"));
     }
@@ -758,12 +758,17 @@ pub(super) fn update_paths<H: HashKind>(
     add: bool,
     skip_removals: &[Vec<u8>],
     chmod: Option<bool>,
+    refresh: Option<(working::Reservation, Updates<H>)>,
 ) -> Result<ExitStatus> {
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
     let opts =
         Options { update: !add, update_index: true, no_warn_embedded: true, force: add, chmod, ..Default::default() };
-    let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch, None)?;
+    let (held, refresh) = refresh.map_or((None, None), |(held, updates)| (Some(held), Some(updates)));
+    let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch, None, held)?;
+    if let Some(refresh) = refresh {
+        updates.merge_refresh(refresh, &base)?;
+    }
     updates.updated_skipworktree = true;
     for path in skip_removals {
         updates.push(path, Action::Remove);
@@ -864,6 +869,7 @@ fn link_guard(ctx: &Context<'_>) -> Result<impl Fn(&[u8]) -> Result<()> + use<>>
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan<H: HashKind>(
     ctx: &mut Context<'_>,
     base: &Snapshot<H>,
@@ -872,6 +878,7 @@ fn plan<H: HashKind>(
     preview: Option<fori_work::Scan>,
     watch: crate::monitor::Observation,
     mut blobs: Option<&mut crate::commit::summary::Blobs<H>>,
+    held: Option<working::Reservation>,
 ) -> Result<(working::Reservation, Updates<H>, ExitStatus)> {
     if watch.reuse && specs.is_empty() {
         return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Success));
@@ -1234,7 +1241,10 @@ fn plan<H: HashKind>(
     };
     // Unsupported conversions must not even change the directory timestamp.
     // Reserve only after every selected path passes, before the first clean filter.
-    let reservation = working::LockedIndex::reserve(ctx, base)?;
+    let reservation = match held {
+        Some(held) => held,
+        None => working::LockedIndex::reserve(ctx, base)?,
+    };
     let mut transaction = store.transaction();
     let mut updates = Updates::for_image(base);
     for (path, id, stat) in links {

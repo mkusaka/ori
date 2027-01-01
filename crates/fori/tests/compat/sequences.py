@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 
 from mixed_checks import check, controls, Loss
@@ -494,4 +495,7 @@ def main():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--writes']:
+        from sequence_writes import main as writes
+        raise SystemExit(writes(sys.argv[2:]))
     raise SystemExit(main())

@@ -4084,9 +4084,7 @@ def encoded_index_diff(r):
 
 
 def external_clone_options(r):
-    r.write('dir/a', b'first\n')
-    r.setup('add', 'dir/a')
-    r.setup('commit', '-qm', 'first')
+    seed(r)
     (r.base/'existing').mkdir()
     (r.base/'not-initialized').mkdir()
     (r.base/'empty-template').mkdir()
@@ -4095,7 +4093,77 @@ def external_clone_options(r):
     yield step('-C', '../existing', 'ls-files', '--stage')
 
 
+def refresh_then_update(r):
+    seed(r)
+    r.write('other', b'original\n')
+    r.setup('add', 'other')
+    r.setup('commit', '-qm', 'other')
+    r.write('a', b'stage this\n')
+    r.write('other', b'leave unstaged\n')
+    yield step('update-index', '-q', '--refresh', '--stdin', data=b'a\n')
+    yield step('diff', '--cached', '--name-only')
+    yield step('diff', '--name-only')
+
+
+def replay_without_operation(r):
+    seed(r)
+    for command in ('revert', 'cherry-pick'):
+        for control in ('--continue', '--skip', '--abort'):
+            yield step(command, control)
+
+
+def sparse_reapply_after_invalid_cone(r):
+    seed(r)
+    yield step('sparse-checkout', 'set', '--cone', 'a')
+    yield step('sparse-checkout', 'reapply')
+    yield step('sparse-checkout', 'disable')
+
+
+def rm_missing_leaf(r):
+    a = r.write('dir/a', b'first\n')
+    b = r.write('kept/b', b'second\n')
+    r.write('kept/untracked', b'keep\n')
+    r.setup('add', 'dir/a', 'kept/b')
+    r.setup('commit', '-qm', 'two directories')
+    a.unlink()
+    b.unlink()
+    yield step('rm', '-f', '--', 'dir/a', 'kept/b')
+    assert not a.parent.exists()
+    assert (b.parent/'untracked').read_bytes() == b'keep\n'
+
+
+def switch_after_squash_conflict(r):
+    seed(r)
+    main = r.setup('symbolic-ref', '--short', 'HEAD').strip().decode()
+    r.setup('switch', '-qc', 'topic')
+    r.write('a', b'topic\n')
+    r.setup('commit', '-qam', 'topic')
+    r.setup('switch', '-q', main)
+    r.write('a', b'main\n')
+    r.setup('commit', '-qam', 'main')
+    yield step('merge', '--squash', 'topic')
+    yield step('switch', '-f', 'topic')
+
+
+def path_reset_keeps_intent(r):
+    seed(r)
+    added = r.write('intent', b'unstaged\n')
+    yield step('add', '-N', '--', 'intent')
+    yield step('reset', 'HEAD', '--', 'a')
+    yield step('diff', '--cached', '--name-only')
+    yield step('checkout', '--detach', 'HEAD')
+    added.unlink()
+    yield step('reset', 'HEAD', '--', 'a')
+    yield step('diff', '--cached', '--name-only')
+
+
 cases = {'options.end-of-options': end_of_options,
+         'options.path-reset-keeps-intent': path_reset_keeps_intent,
+         'options.switch-after-squash-conflict': switch_after_squash_conflict,
+         'options.rm-missing-leaf': rm_missing_leaf,
+         'options.sparse-reapply-after-invalid-cone': sparse_reapply_after_invalid_cone,
+         'options.replay-without-operation': replay_without_operation,
+         'options.refresh-then-update': refresh_then_update,
          'options.external-clone-options': external_clone_options,
          'options.external-object-listing': external_object_listing,
          'options.encoded-index-diff': encoded_index_diff,

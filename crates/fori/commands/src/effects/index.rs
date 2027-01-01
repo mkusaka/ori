@@ -102,6 +102,39 @@ impl<H: HashKind> Updates<H> {
         self.compared.binary_search(&slot).is_ok()
     }
 
+    pub(crate) fn refreshed_paths(&self) -> std::collections::HashMap<&[u8], StatData> {
+        self.items
+            .iter()
+            .filter_map(|(range, action)| match action {
+                Action::Refresh(stat) => Some((&self.names[range.clone()], *stat)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn merge_refresh(&mut self, refresh: Self, base: &Snapshot<H>) -> Result<()> {
+        if !refresh.image.as_ref().is_some_and(|image| std::rc::Rc::ptr_eq(image, &base.identity())) {
+            return Err(Error::invalid("different index image for refresh"));
+        }
+        let paths: std::collections::HashSet<_> = self.items.iter().map(|(r, _)| &self.names[r.clone()]).collect();
+        for (slot, value) in refresh.filter_inputs {
+            if !paths.contains(base.index.entry(slot)?.path) {
+                self.filter_inputs.entry(slot).or_insert(value);
+            }
+        }
+        let prepend: Vec<_> =
+            refresh.items.into_iter().filter(|(r, _)| !paths.contains(&refresh.names[r.clone()])).collect();
+        for (range, action) in prepend {
+            self.push(&refresh.names[range], action);
+        }
+        self.compared.extend(refresh.compared);
+        self.compared.sort_unstable();
+        self.compared.dedup();
+        self.filter_ran |= refresh.filter_ran;
+        self.force_write |= refresh.force_write;
+        Ok(())
+    }
+
     fn check_racy(
         &mut self,
         ctx: &Context<'_>,
@@ -724,12 +757,18 @@ impl<H: HashKind> CheckedIndex<H> {
     }
 
     pub(crate) fn publish(self, ctx: &Context<'_>) -> Result<()> {
-        self.finish(ctx, false, || Ok(()))
+        self.finish(ctx, false, true, || Ok(()))
     }
+
+    /// The checkout hook ran before the private worktree was moved into place.
+    pub(crate) fn publish_clone_stats(self, ctx: &Context<'_>, verify: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.finish(ctx, false, false, verify)
+    }
+
     /// Prepare the complete replacement before editing paths. Unlike commit's
     /// temporary index, notify the hook only after publishing the real one.
     pub(crate) fn publish_after(self, ctx: &Context<'_>, edit: impl FnOnce() -> Result<()>) -> Result<()> {
-        self.finish(ctx, false, edit)
+        self.finish(ctx, false, true, edit)
     }
     /// Renaming changes ctime. Validate the full splice before moving, then
     /// encode the same edits with only the verified destination stat changed.
@@ -870,9 +909,15 @@ impl<H: HashKind> CheckedIndex<H> {
     }
 
     pub(crate) fn refresh(self, ctx: &Context<'_>) -> Result<()> {
-        self.finish(ctx, true, || Ok(()))
+        self.finish(ctx, true, true, || Ok(()))
     }
-    fn finish(mut self, ctx: &Context<'_>, optional: bool, edit: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn finish(
+        mut self,
+        ctx: &Context<'_>,
+        optional: bool,
+        notify: bool,
+        edit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if self.encoded.is_none() {
             if self.updates.is_empty() {
                 return self.lock.close()?.unlock();
@@ -888,7 +933,12 @@ impl<H: HashKind> CheckedIndex<H> {
             || install(ctx, held, &self.original),
             retired,
             split::Retired::after_commit,
-            || ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree),
+            || {
+                if notify {
+                    ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree)?;
+                }
+                Ok(())
+            },
             optional,
         )
     }

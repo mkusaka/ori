@@ -2088,6 +2088,29 @@ fn install_checked<H: HashKind>(
         }
         let entry = cached.filter(|e| e.path == path);
         let position = current;
+        if let Some(entry) = entry.filter(|entry| entry.flags.intent_to_add)
+            && matches!(operation, Operation::Switch | Operation::Checkout)
+            && !force
+            && !discard
+            && !incremental
+            && sparse_rules.is_none()
+            && prior.is_none()
+            && next.is_none()
+            && !path.contains(&b'/')
+            && target.first_descendant(path)?.is_none()
+        {
+            // Neither tree names this file. Leave both the index intent and
+            // the worktree alone across a non-forcing branch change.
+            prime = false;
+            if let Some(out) = changes.as_deref_mut()
+                && work.stat(RepoPath::new(path)?)?.is_some_and(|file| file.mode & 0o170000 != 0o040000)
+            {
+                report_change(out, path, None, Some(Item { id: entry.id, mode: entry.mode }));
+            }
+            current = slots.next();
+            cached = current.map(|slot| base.index.entry(slot)).transpose()?;
+            continue;
+        }
         if let Some(entry) = entry {
             // A one-tree merge still verifies manually skipped files being
             // replaced or removed. Missing paths may be checked out again.

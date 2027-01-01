@@ -155,14 +155,25 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         None => Patterns::Absent,
     };
     if op == Operation::Reapply || (op == Operation::Init && old.is_some()) {
-        let data = old.as_deref().ok_or_else(|| Error::invalid("missing sparse-checkout rules"))?;
+        let Some(data) = old.as_deref() else {
+            update.start()?.publish()?;
+            return Ok(ExitStatus::Success);
+        };
         return reapply::apply(ctx, base, &Rules::patterns(data, cone, fold), patterns, update, conversion);
     }
     let mut input = Vec::new();
     if opts.stdin {
         io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read", "stdin", e))?;
     }
-    let mut paths = validate(ctx, &base, &opts, cone)?;
+    let reject_file = |update: &mut Update| {
+        // Git enables the mode before checking cone operands. No index or
+        // patterns write follows a rejected operand.
+        if op == Operation::Set {
+            std::mem::take(update).start()?.publish()?;
+        }
+        Ok(())
+    };
+    let mut paths = validate(ctx, &base, &opts, cone, || reject_file(&mut update))?;
     // Checking a literal below a collapsed row needs the hidden file names.
     let mut hidden = false;
     if selective && expanded && !opts.skip_checks {
@@ -214,7 +225,7 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         }
         // A newly included directory may have hidden a file named on the command line.
         if !opts.skip_checks {
-            validate(ctx, &base, &opts, cone)?;
+            validate(ctx, &base, &opts, cone, || reject_file(&mut update))?;
         }
         base
     } else {
@@ -229,6 +240,7 @@ fn validate<H: HashKind>(
     base: &Snapshot<H>,
     opts: &Options<'_>,
     cone: bool,
+    reject_file: impl FnOnce() -> Result<()>,
 ) -> Result<Vec<Vec<u8>>> {
     let prefix = &ctx.repo.layout.prefix;
     let mut cursor = base.index.cursor();
@@ -247,7 +259,11 @@ fn validate<H: HashKind>(
             }
             if !name.is_empty() && cursor.get(&name, 0)?.is_some() {
                 if cone {
-                    return Err(Error::invalid(format!("'{}' is not a directory", String::from_utf8_lossy(&name))));
+                    reject_file()?;
+                    return Err(Error::invalid(format!(
+                        "'{}' is not a directory; to treat it as a directory anyway, rerun with --skip-checks",
+                        String::from_utf8_lossy(&name)
+                    )));
                 }
                 let _ = writeln!(
                     io::stderr(),

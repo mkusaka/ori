@@ -1103,6 +1103,7 @@ fn create<H: HashKind>(
     peer: Source,
     out: &mut dyn Write,
     public: &Path,
+    public_git: Option<&Path>,
     disputed: &Cell<bool>,
 ) -> Result<ExitStatus> {
     let opts = &request.opts;
@@ -1145,12 +1146,16 @@ fn create<H: HashKind>(
     if !recursive {
         return Ok(ExitStatus::Success);
     }
-    let root = ctx.root()?.to_owned();
-    let real = match (public.parent().map(Path::canonicalize), public.file_name()) {
-        (Some(Ok(parent)), Some(name)) => parent.join(name),
-        _ => return Err(Error::invalid("clone destination changed")),
+    let staged = ctx.repo.layout.common_dir.clone();
+    let actual = if let Some(git) = public_git {
+        git.to_owned()
+    } else {
+        match (public.parent().map(Path::canonicalize), public.file_name()) {
+            (Some(Ok(parent)), Some(name)) => parent.join(name).join(".git"),
+            _ => return Err(Error::invalid("clone destination changed")),
+        }
     };
-    modules::populate::<H>(&mut ctx, &url, quiet, 0, policy, public, (&root, &real))
+    modules::populate::<H>(&mut ctx, &url, quiet, 0, policy, public, (&staged, &actual))
 }
 
 fn download<'a, H: HashKind>(

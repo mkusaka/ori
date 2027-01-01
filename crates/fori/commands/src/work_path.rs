@@ -97,6 +97,18 @@ fn open_parent<'a>(root: &Path, name: &'a [u8], parents: Parents<'_>) -> Result<
 #[derive(Default)]
 pub(super) struct Siblings(Option<(Vec<u8>, OwnedFd)>);
 
+pub(super) type DirectoryId = (i128, u64);
+
+pub(super) fn directory_id(stat: &fs::Stat) -> DirectoryId {
+    (i128::from(stat.st_dev), stat.st_ino)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Removal {
+    File(fori_work::FileStat),
+    Absent(DirectoryId),
+}
+
 impl Siblings {
     pub(super) fn parent<'a>(&mut self, root: &Path, name: &'a [u8]) -> Result<(&OwnedFd, &'a OsStr)> {
         let (prefix, leaf) = match name.iter().rposition(|&b| b == b'/') {
@@ -122,17 +134,51 @@ impl Siblings {
         keep: &[u8],
         later: &[u8],
     ) -> Result<()> {
-        let (dir, leaf) = self.parent(root, name)?;
-        let now = match fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => fori_work::FileStat::from(stat),
-            Err(Errno::NOENT) => return Ok(()),
-            Err(e) => return Err(Error::io("stat", leaf, e.into())),
+        self.remove_observed(root, name, Removal::File(expected), keep, later)
+    }
+
+    pub(super) fn remove_observed(
+        &mut self,
+        root: &Path,
+        name: &[u8],
+        expected: Removal,
+        keep: &[u8],
+        later: &[u8],
+    ) -> Result<()> {
+        let (dir, leaf) = match self.parent(root, name) {
+            Ok(found) => found,
+            Err(error)
+                if matches!(expected, Removal::Absent(_))
+                    && (error.is_not_found()
+                        || matches!(error.reason(),
+                fori_core::Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::NotADirectory)) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         };
-        if now.mode != expected.mode || now.stat != expected.stat {
-            return Err(Error::invalid("file changed before removal"));
+        match fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat)
+                if matches!(expected, Removal::File(file) if {
+                    let now = fori_work::FileStat::from(stat);
+                    now.mode == file.mode && now.stat == file.stat
+                }) =>
+            {
+                fs::unlinkat(dir, leaf, AtFlags::empty()).map_err(|e| Error::io("remove", leaf, e.into()))?
+            }
+            Err(Errno::NOENT) if matches!(expected, Removal::File(_)) => return Ok(()),
+            Err(Errno::NOENT) => (),
+            Err(e) => return Err(Error::io("stat", leaf, e.into())),
+            Ok(_) => return Err(Error::invalid("file changed before removal")),
         }
-        fs::unlinkat(dir, leaf, AtFlags::empty()).map_err(|e| Error::io("remove", leaf, e.into()))?;
-        // Only empty ancestors can be pruned. Do not cross the worktree root.
+        // A tracked leaf already absent on disk still leaves empty parents to prune.
+        if !name.contains(&b'/') {
+            return Ok(());
+        }
+        let Ok(mut directory) = fs::fstat(dir) else { return Ok(()) };
+        if matches!(expected, Removal::Absent(parent) if parent != directory_id(&directory)) {
+            return Err(Error::invalid("parent changed before removal"));
+        }
         let mut path = name;
         while let Some(i) = path.iter().rposition(|&b| b == b'/') {
             path = path.get(..i).ok_or_else(|| Error::invalid("path"))?;
@@ -142,9 +188,14 @@ impl Siblings {
                 break;
             }
             let Ok(p) = parent(root, path) else { break };
-            if fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR).is_err() {
+            let Ok(next) = fs::fstat(&p.dir) else { break };
+            if !fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|found| directory_id(&found) == directory_id(&directory))
+                || fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR).is_err()
+            {
                 break;
             }
+            directory = next;
             self.0 = None;
         }
         Ok(())
