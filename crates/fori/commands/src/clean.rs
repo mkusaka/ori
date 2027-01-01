@@ -201,6 +201,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     let mut plan = Vec::new();
     let mut linked = std::collections::BTreeSet::new();
     let mut nested = std::collections::BTreeSet::new();
+    let mut found = work_path::Siblings::default();
     for name in list.untracked.iter() {
         if let Some(repo) = name.strip_suffix(b"/") {
             nested.insert(repo);
@@ -230,9 +231,8 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         {
             continue;
         }
-        let p = work_path::parent(&root, name)?;
-        let stat =
-            fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", p.leaf, e.into()))?;
+        let (dir, leaf) = found.parent(&root, name)?;
+        let stat = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", leaf, e.into()))?;
         let file = FileStat::from(stat);
         if !matches!(file.mode & 0o170000, 0o120000 | 0o100000) {
             return Err(Error::unsupported("special untracked file"));
@@ -279,9 +279,10 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     let chosen = |name: &[u8]| picks.as_ref().is_none_or(|selected| interactive::contains(selected, name));
     reports.retain(|(name, _)| chosen(name));
     if !opts.dry {
+        let mut files = work_path::Siblings::default();
         for (name, file) in plan {
             if chosen(name) {
-                work_path::remove(&root, name, file, name)?;
+                files.remove(&root, name, file, name, b"")?;
             }
         }
         for directory in &dirs {

@@ -27,6 +27,8 @@ pub struct Scan {
     pub tracked: Vec<Option<FileStat>>,
     pub untracked: crate::Paths,
 }
+#[cfg(target_os = "macos")]
+const DARWIN_O_NOFOLLOW_ANY: u32 = 0x2000_0000;
 // Darwin sys/fcntl.h AT_SYMLINK_NOFOLLOW_ANY. Verify the running kernel
 // rejects a leading symlink before using two-component statat. Older systems
 // fall back to opening each directory with O_NOFOLLOW.
@@ -35,7 +37,10 @@ pub(crate) fn nofollow_any() -> Option<AtFlags> {
     static CHECK: std::sync::OnceLock<Option<AtFlags>> = std::sync::OnceLock::new();
     *CHECK.get_or_init(|| {
         let flags = AtFlags::from_bits_retain(0x0800) | AtFlags::SYMLINK_NOFOLLOW;
+        // Also O_NOFOLLOW_ANY, which `open_beneath` passes to openat.
+        let open = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::from_bits_retain(DARWIN_O_NOFOLLOW_ANY);
         if matches!(fs::statat(fs::CWD, "/var/.", flags), Err(Errno::LOOP))
+            && matches!(fs::openat(fs::CWD, "/var/.", open, Mode::empty()), Err(Errno::LOOP))
             && fs::statat(fs::CWD, "/var/.", AtFlags::SYMLINK_NOFOLLOW).is_ok()
         {
             Some(flags)
@@ -43,6 +48,29 @@ pub(crate) fn nofollow_any() -> Option<AtFlags> {
             None
         }
     })
+}
+/// Open a directory below `root` in one call that follows no link in `name`.
+/// `None`: walk it component by component, which also gives the exact error.
+pub fn open_beneath(root: impl AsFd, name: &[u8]) -> Option<rustix::io::Result<OwnedFd>> {
+    let options = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY;
+    #[cfg(target_os = "macos")]
+    let opened = {
+        nofollow_any()?;
+        fs::openat(root, path(name), options | OFlags::from_bits_retain(DARWIN_O_NOFOLLOW_ANY), Mode::empty())
+    };
+    #[cfg(target_os = "linux")]
+    let opened = {
+        let mut resolve = fs::ResolveFlags::NO_SYMLINKS;
+        // The kernel refuses this for a path from the root of the system.
+        if path(name).is_relative() {
+            resolve |= fs::ResolveFlags::BENEATH;
+        }
+        fs::openat2(root, path(name), options, Mode::empty(), resolve)
+    };
+    match opened {
+        Ok(_) | Err(Errno::NOENT) => Some(opened),
+        Err(_) => None,
+    }
 }
 pub(crate) fn path(name: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(name))

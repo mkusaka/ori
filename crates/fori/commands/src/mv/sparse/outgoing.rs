@@ -135,7 +135,7 @@ pub(super) fn move_out<H: HashKind>(
             if leaf.dirty {
                 super::rename_dirty(root, src, name(&leaf.dest)?, leaf.file)?;
             } else {
-                work_path::remove(root, src, leaf.file, src)?;
+                work_path::Siblings::default().remove(root, src, leaf.file, src, b"")?;
             }
         }
         for dir in &dirs {

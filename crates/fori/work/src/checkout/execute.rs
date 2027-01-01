@@ -345,6 +345,16 @@ impl Worktree {
             if !missing.is_empty() && bytes.starts_with(missing) {
                 return Ok(None);
             }
+            // One call instead of opening each parent. Anything but a file or
+            // its absence is looked at again below, which gives the exact error.
+            #[cfg(target_os = "macos")]
+            if let Some(flags) = crate::scan::nofollow_any() {
+                match fs::statat(&self.root, bytes, flags) {
+                    Ok(stat) => return Ok(Some(stat.into())),
+                    Err(Errno::NOENT) => return Ok(None),
+                    Err(_) => (),
+                }
+            }
             let result = match self.sibling(bytes, &mut parent) {
                 Ok((dir, leaf)) => fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW),
                 Err(Errno::NOENT) if reuse => {
@@ -943,13 +953,10 @@ impl Worktree {
         // Ask the kernel to check every component in one walk. Old kernels,
         // restricted containers and paths longer than PATH_MAX still use
         // one no-follow descriptor per component, never plain openat(path).
-        #[cfg(target_os = "linux")]
-        if self.bulk && prefix.contains(&b'/') {
-            let resolve = fs::ResolveFlags::BENEATH | fs::ResolveFlags::NO_SYMLINKS;
-            match fs::openat2(&self.root, prefix, options, Mode::empty(), resolve) {
-                Err(Errno::NOSYS | Errno::PERM | Errno::NAMETOOLONG) => (),
-                result => return result,
-            }
+        if prefix.contains(&b'/')
+            && let Some(opened) = crate::scan::open_beneath(&self.root, prefix)
+        {
+            return opened;
         }
         self.at(prefix, |dir, part| fs::openat(dir, part, options, Mode::empty()))
     }

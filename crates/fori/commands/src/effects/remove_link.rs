@@ -419,7 +419,7 @@ impl<H: HashKind> Removal<H> {
                     .map_err(|e| Error::io("remove directory", p.leaf, e.into()))?;
             }
             if let Some(stat) = self.remove_manifest {
-                work_path::remove(root, MANIFEST, stat, &ctx.repo.layout.prefix)?;
+                work_path::Siblings::default().remove(root, MANIFEST, stat, &ctx.repo.layout.prefix, b"")?;
             }
             let Some(lock) = lock else { return Ok(Vec::new()) };
             lock.commit()?;

@@ -15,9 +15,9 @@ impl Target {
     }
 }
 
-fn inspect(root: &Path, name: &[u8]) -> Result<Option<fs::Stat>> {
-    let parent = match work_path::parent(root, name) {
-        Ok(parent) => parent,
+fn inspect(files: &mut work_path::Siblings, root: &Path, name: &[u8]) -> Result<Option<fs::Stat>> {
+    let (dir, leaf) = match files.parent(root, name) {
+        Ok(found) => found,
         Err(err) if err.is_not_found() => return Ok(None),
         Err(err) if matches!(err.reason(), Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::NotADirectory) =>
         {
@@ -25,10 +25,10 @@ fn inspect(root: &Path, name: &[u8]) -> Result<Option<fs::Stat>> {
         }
         Err(err) => return Err(err),
     };
-    match fs::statat(&parent.dir, parent.leaf, fs::AtFlags::SYMLINK_NOFOLLOW) {
+    match fs::statat(dir, leaf, fs::AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => Ok(Some(stat)),
         Err(Errno::NOENT) => Ok(None),
-        Err(err) => Err(Error::io("stat", parent.leaf, err.into())),
+        Err(err) => Err(Error::io("stat", leaf, err.into())),
     }
 }
 
@@ -47,11 +47,12 @@ struct Alias {
 fn verify(root: &Path, names: &[u8], plan: &[Target]) -> Result<HashMap<usize, Alias>> {
     let mut links = HashMap::new();
     let mut next = HashMap::new();
+    let mut files = work_path::Siblings::default();
     for (i, target) in plan.iter().enumerate().rev() {
         if plan.len() == 1 && target.actual.is_some() {
             break;
         }
-        let stat = inspect(root, target.path(names)?)?;
+        let stat = inspect(&mut files, root, target.path(names)?)?;
         if stat.map(FileStat::from) != target.actual {
             return Err(changed());
         }
@@ -69,7 +70,7 @@ fn verify(root: &Path, names: &[u8], plan: &[Target]) -> Result<HashMap<usize, A
 // An unlink changes ctime and link count on the remaining names. Capture the
 // next preimage immediately; never ignore ctime at the next unlink.
 fn remaining(root: &Path, name: &[u8], alias: &Alias, mut before: FileStat) -> Result<FileStat> {
-    let stat = inspect(root, name)?.ok_or_else(changed)?;
+    let stat = inspect(&mut Default::default(), root, name)?.ok_or_else(changed)?;
     if i128::from(stat.st_dev) != alias.device || stat.st_ino != alias.inode {
         return Err(changed());
     }
@@ -87,11 +88,17 @@ fn remaining(root: &Path, name: &[u8], alias: &Alias, mut before: FileStat) -> R
 pub(super) fn remove(root: &Path, names: &[u8], plan: &mut [Target], keep: &[u8]) -> Result<Option<Error>> {
     let next = verify(root, names, plan)?;
     let mut removed = false;
+    let mut files = work_path::Siblings::default();
     for i in 0..plan.len() {
         let target = plan.get(i).ok_or_else(|| Error::corrupt("removal target"))?;
         let Some(file) = target.actual else { continue };
         let name = target.path(names)?;
-        if let Err(err) = work_path::remove(root, name, file, keep) {
+        // A file still to be removed keeps its directories from being empty.
+        let later = match plan.get(i + 1) {
+            Some(target) if target.actual.is_some() => target.path(names)?,
+            _ => b"",
+        };
+        if let Err(err) = files.remove(root, name, file, keep, later) {
             let err = if let Reason::Io { action: "remove", source, .. } = err.reason() {
                 // Git leaves an obstructing directory intact after a prior success.
                 if i != 0 && file.mode & 0o170000 == 0o040000 {

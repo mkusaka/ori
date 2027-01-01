@@ -195,7 +195,7 @@ fn explicit<H: HashKind>(
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
         checked.publish_after(ctx, || {
             if let Some(file) = actual {
-                work_path::remove(ctx.root()?, from, file, from)?;
+                work_path::Siblings::default().remove(ctx.root()?, from, file, from, b"")?;
             }
             Ok(())
         })?;

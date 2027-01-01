@@ -23,6 +23,7 @@ pub use snapshot::SnapshotAttributes;
 mod tracked;
 pub use paths::Paths;
 pub use scan::{
-    Ignored, Listing, Scan, Untracked, scan, scan_excluding, scan_listing, scan_with_empty, scan_with_ignore,
+    Ignored, Listing, Scan, Untracked, open_beneath, scan, scan_excluding, scan_listing, scan_with_empty,
+    scan_with_ignore,
 };
 pub use tracked::{FileStat, MATERIALIZED_SPARSE_DIRECTORY};
