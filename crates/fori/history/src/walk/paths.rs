@@ -31,6 +31,7 @@ pub(super) struct Paths<H: HashKind> {
     trie: trie::Trie<H>,
     literal: trie::Trie<H>,
     choices: HashMap<Position, Choice>,
+    simplified_edges: HashMap<Position, Position>,
     pub skipped: usize,
     pub(super) last_hidden: Option<Position>,
     bloom: Option<fori_core::trace::Bloom>,
@@ -268,15 +269,20 @@ impl<H: HashKind> Paths<H> {
             }
         }
         choice.show |= options.sparse;
-        if history.stops.is_some() && (!options.rewrite_parents || options.sparse) && n > 1 && choice.simplified {
-            // Sparse output and boundaries without --parents use the selected
-            // merge edge, without bypassing unchanged commits on that edge.
-            let start = self.edges.len();
-            let parents = row.parents(history)?;
-            self.edges.push(
-                *parents.get(choice.follow.start).ok_or_else(|| fori_core::Error::corrupt("invalid parent range"))?,
-            );
-            self.rewritten.insert(pos, start..self.edges.len());
+        if n > 1 && choice.simplified {
+            let parent = *row
+                .parents(history)?
+                .get(choice.follow.start)
+                .ok_or_else(|| fori_core::Error::corrupt("invalid parent range"))?;
+            if !options.rewrite_parents && options.show_pulls
+                || history.stops.is_some() && (!options.rewrite_parents || options.sparse)
+            {
+                let start = self.edges.len();
+                self.edges.push(parent);
+                self.rewritten.insert(pos, start..self.edges.len());
+            } else if !options.rewrite_parents {
+                self.simplified_edges.insert(pos, parent);
+            }
         }
         if options.order != super::Order::Default
             || history.stops.is_some() && (options.rewrite_parents || !self.bottoms.is_empty())
@@ -288,6 +294,17 @@ impl<H: HashKind> Paths<H> {
 }
 
 impl<H: HashKind> super::Walk<'_, '_, H> {
+    /// Boundaries keep the selected merge edge, even without parent rewriting.
+    pub fn boundary_parents(&mut self, id: Id<H>, out: &mut Vec<Id<H>>) -> Result<bool> {
+        if self.rewritten_parents(id, out)? {
+            return Ok(true);
+        }
+        let pos = self.history.position(id)?;
+        let Some(&parent) = self.paths.simplified_edges.get(&pos) else { return Ok(false) };
+        out.push(self.history.id(parent)?);
+        Ok(true)
+    }
+
     /// A path-limited range can have visited commits but no visible changes.
     pub fn last_hidden(&self) -> Option<Position> {
         self.paths.last_hidden

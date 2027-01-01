@@ -31,6 +31,7 @@ pub(super) struct Graph<H: HashKind> {
     spreading: bool,
     last: Vec<Option<usize>>,
     separate: bool,
+    skipped: bool,
     header: Option<usize>,
 }
 
@@ -83,6 +84,7 @@ impl<H: HashKind> Graph<H> {
             spreading: false,
             last: Vec::new(),
             separate: false,
+            skipped: false,
             header: None,
         }
     }
@@ -110,13 +112,44 @@ impl<H: HashKind> Graph<H> {
         self.header = Some(len);
     }
 
+    pub(super) fn skip(&mut self, id: Id<H>, parents: &[Id<H>]) -> Result<()> {
+        // Hidden non-merges advance the same lanes without building a routing table.
+        let at = self.lanes.iter().position(|lane| lane.id == id);
+        match parents {
+            [] => {
+                if let Some(i) = at {
+                    self.lanes.remove(i);
+                }
+            }
+            [parent] => {
+                let target = self.lanes.iter().position(|lane| lane.id == *parent);
+                if at.is_none() {
+                    self.color = (self.color + 1) % self.colors.len().max(1);
+                }
+                match (at, target) {
+                    (Some(i), Some(j)) if i == j => self.lanes[i].merged = false,
+                    (Some(i), Some(j)) if i < j => self.lanes[i] = self.lanes.remove(j),
+                    (Some(i), Some(_)) => {
+                        self.lanes.remove(i);
+                    }
+                    (Some(i), None) => self.lanes[i] = Lane { id: *parent, merged: false, color: self.color },
+                    (None, None) => self.lanes.push(Lane { id: *parent, merged: false, color: self.color }),
+                    (None, Some(_)) => (),
+                }
+            }
+            _ => return self.draw(id, parents, b'*', b"", None, &mut Vec::new()),
+        }
+        self.skipped = true;
+        Ok(())
+    }
+
     pub(super) fn draw(
         &mut self,
         id: Id<H>,
         parents: &[Id<H>],
         mark: u8,
         prefix: &[u8],
-        body: &[u8],
+        body: Option<&[u8]>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         // A continuing single lane needs neither a routing table nor a new
@@ -125,6 +158,8 @@ impl<H: HashKind> Graph<H> {
             && let [lane] = self.lanes.as_mut_slice()
             && lane.id == id
             && !self.separate
+            && !self.skipped
+            && let Some(body) = body
             && !body.is_empty()
             && self.header.is_none_or(|len| len == body.len())
         {
@@ -214,6 +249,12 @@ impl<H: HashKind> Graph<H> {
                 }
             }
         }
+        let Some(body) = body else {
+            // The revision advanced the lanes without showing its graph rows.
+            self.lanes = next;
+            self.skipped = true;
+            return Ok(());
+        };
         width = width.min(self.limit.saturating_mul(2).saturating_add(2));
         let dashes = parents.len().saturating_sub(2 + usize::from(left));
         // A root above an unrelated tip must not imply a vertical edge.
@@ -252,7 +293,8 @@ impl<H: HashKind> Graph<H> {
             self.cascade = false;
         }
         // graph.c: lines pending before the commit take the separator's place.
-        if std::mem::take(&mut self.separate) && (at + 1 >= size || dashes == 0) && connector.is_none() {
+        if std::mem::take(&mut self.separate) && !self.skipped && (at + 1 >= size || dashes == 0) && connector.is_none()
+        {
             self.last.clear();
             self.spreading = false;
             let mut row = Row::default();
@@ -266,6 +308,12 @@ impl<H: HashKind> Graph<H> {
             }
             out.extend_from_slice(prefix);
             out.extend(row.finish(width));
+            out.push(b'\n');
+        }
+        if std::mem::take(&mut self.skipped) {
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(b"...");
+            out.extend(std::iter::repeat_n(b' ', width.saturating_sub(3)));
             out.push(b'\n');
         }
         if at + 1 < size {
@@ -494,4 +542,27 @@ impl<H: HashKind> Graph<H> {
         *route = cells;
         Ok(jump)
     }
+}
+
+#[test]
+fn hidden_lanes_match_full_routing() -> Result<()> {
+    use fori_core::Sha1;
+    let oid = |n| Id::<Sha1>::from_bytes(&[n; 20]).expect("SHA-1 width");
+    let graph = || {
+        let mut graph = Graph::new(&Settings::default(), true, None);
+        graph.lanes = (1..=3).map(|n| Lane { id: oid(n), merged: n != 1, color: n as usize }).collect();
+        graph
+    };
+    let lanes = |g: &Graph<Sha1>| g.lanes.iter().map(|l| (l.id, l.color, l.merged)).collect::<Vec<_>>();
+    for id in 1..=4 {
+        for parent in 0..=4 {
+            let parents: Vec<_> = (parent != 0).then(|| oid(parent)).into_iter().collect();
+            let (mut fast, mut full) = (graph(), graph());
+            fast.skip(oid(id), &parents)?;
+            full.draw(oid(id), &parents, b'*', b"", None, &mut Vec::new())?;
+            assert_eq!(lanes(&fast), lanes(&full));
+            assert_eq!(fast.color, full.color);
+        }
+    }
+    Ok(())
 }

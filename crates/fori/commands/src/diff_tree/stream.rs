@@ -312,7 +312,7 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
     }
 }
 
-fn date_mode(value: &[u8]) -> Result<()> {
+pub(crate) fn date_mode(value: &[u8]) -> Result<()> {
     if value.starts_with(b"auto:")
         || value.starts_with(b"format:")
         || value.starts_with(b"format-local:")
@@ -351,6 +351,7 @@ fn render<H: HashKind>(
     all_paths: bool,
 ) -> Result<ExitStatus> {
     let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Tree)?;
+    opts.replace_blobs(ctx)?;
     if stdin && !revs.is_empty() && paths.patterns().next().is_some() {
         return Err(Error::unsupported("diff-tree --stdin revisions with pathspecs"));
     }
@@ -362,7 +363,7 @@ fn render<H: HashKind>(
     let limit = opts.walk_limit.insert(Default::default()).clone();
     let mut advice = super::queue::Limit::default();
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
-    let diff = super::LogDiff { opts, paths, high };
+    let diff = super::LogDiff { opts, paths, high, status: Default::default() };
     let (opts, paths) = (&diff.opts, &diff.paths);
     let store = ctx.objects::<H>()?;
     let mut excluded = HashSet::new();
@@ -582,7 +583,7 @@ fn render<H: HashKind>(
                         opts.width(),
                         commit.tree,
                         || pretty::display_parents(&commit, sources),
-                        output.render.request,
+                        (output.render.request, None),
                         &mut combined,
                     ))?;
                     // Combined headings precede even an empty path intersection.

@@ -22,7 +22,7 @@ impl<'a> Lines<'a> {
         Self { data, offsets }
     }
 
-    fn slice(&self, span: &Span) -> Result<&[u8]> {
+    pub(super) fn slice(&self, span: &Span) -> Result<&[u8]> {
         let end = span.final_line.saturating_add(span.source.len());
         self.offsets
             .get(span.final_line)
@@ -32,7 +32,7 @@ impl<'a> Lines<'a> {
     }
 }
 
-fn score(bytes: &[u8]) -> usize {
+pub(super) fn score(bytes: &[u8]) -> usize {
     bytes.iter().filter(|b| b.is_ascii_alphanumeric()).count().saturating_add(1)
 }
 

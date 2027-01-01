@@ -33,6 +33,7 @@
 -g --walk-reflogs|show reflog history
 --single-worktree|limit subsequent --all reflog walks to the current worktree
 --pretty[=<format>] --format=<format> --oneline|format commit records
+--log-size|print the size of each formatted message
 --date=<format> --relative-date --encoding=<name>|format dates and message text
 --encode-email-headers --no-encode-email-headers|encode mail headers using RFC 2047
 --expand-tabs[=<n>] --no-expand-tabs|control tab expansion
@@ -54,6 +55,8 @@
 -m -c --cc --dd --remerge-diff|choose a merge diff style
 --diff-merges=<style> --no-diff-merges|configure merge diffs
 --name-only --name-status --summary|list changed paths
+--check|report whitespace problems
+--exit-code --no-exit-code|control whether changes affect the exit status
 --stat --numstat --shortstat --compact-summary|show change counts
 --stat-width=<n> --stat-count=<n>|limit diffstat width and rows
 --stat-name-width=<n> --stat-graph-width=<n>|size diffstat columns

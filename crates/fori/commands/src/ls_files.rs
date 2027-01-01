@@ -62,7 +62,7 @@ impl Options {
                 b"--modified" => opts.modified = true,
                 b"--others" => opts.others = true,
                 b"--killed" => opts.killed = true,
-                b"--deduplicate" => opts.deduplicate = true,
+                b"--deduplicate" | b"--no-deduplicate" => opts.deduplicate = bytes == b"--deduplicate",
                 b"--ignored" => opts.ignored = true,
                 b"--exclude-per-directory=.gitignore" => opts.per_directory = true,
                 b"--exclude" | b"-x" => {
@@ -153,10 +153,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::invalid("ls-files --ignored needs some exclude pattern"));
         }
     }
-    if opts.killed || opts.deduplicate {
+    if opts.killed {
         return Err(Error::unsupported("ls-files option"));
     }
     opts.stage |= opts.unmerged;
+    opts.deduplicate &= !opts.stage && !opts.tags;
     opts.tags |= opts.fsmonitor;
     opts.cached |= opts.stage || !(opts.deleted || opts.modified || opts.others || opts.undo);
     if opts.recurse {
@@ -648,8 +649,13 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
             _ => None,
         });
         let mut expansion = None;
+        let deduplicate = opts.deduplicate;
+        let mut last = None;
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
+            if deduplicate && last == Some(entry.path) {
+                continue;
+            }
             if opts.ignored && opts.cached {
                 let directory = matches!(entry.mode, 0o160000 | 0o040000);
                 let path = entry.path.strip_suffix(b"/").unwrap_or(entry.path);
@@ -721,12 +727,13 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                 };
                 output.tracked(&entry, tag, width)?;
             }
-            if deleted {
+            if deleted && (!deduplicate || !cached) {
                 output.tracked(&entry, b'R', width)?;
             }
-            if modified {
+            if modified && (!deduplicate || !cached && !deleted) {
                 output.tracked(&entry, b'C', width)?;
             }
+            last = Some(entry.path);
             if output.bytes.len() >= 65536 {
                 output.flush(ctx.out)?;
             }

@@ -20,6 +20,7 @@ mod render;
 mod rewrite;
 pub(crate) mod stats;
 mod stream;
+pub(crate) use stream::date_mode;
 mod words;
 mod worktree;
 
@@ -134,6 +135,7 @@ fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
             }
         });
         let (mut options, revs, paths) = Options::parse(ctx, &plain, Command::Tree)?;
+        options.replace_blobs(ctx)?;
         let [name] = revs.as_slice() else {
             return Err(Error::unsupported("pretty diff-tree requires a single commit"));
         };
@@ -430,6 +432,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     };
     let (mut opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, &args, command)?;
     opts.worktree_stage = stage;
+    if matches!(command, Command::Diff | Command::Tree) && !revs.is_empty() {
+        opts.replace_blobs(ctx)?;
+    }
     let expanded;
     if matches!(command, Command::Diff | Command::Tree | Command::Index)
         && let [arg] = revs.as_slice()
@@ -553,7 +558,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         if paths.needs_attributes() || dest.is_some() || !opts.anchors.is_empty() {
             return Err(Error::unsupported("combined diff options"));
         }
-        let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
+        let diff =
+            LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)?, status: Default::default() };
         return match ctx.repo.layout.format {
             Format::Sha1 => diff.multi::<Sha1>(ctx, &revs),
             Format::Sha256 => diff.multi::<Sha256>(ctx, &revs),
@@ -823,6 +829,7 @@ impl<H: HashKind> Output<'_, '_, H> {
                 (opts.stat || opts.numstat || n != 0 && (opts.bodies() || similarity)).then_some(id)
             }));
             ids.retain(|id| self.queue.content(*id).is_none());
+            opts.blob_ids(&mut ids)?;
             if crate::transfer::promisor::ensure(ctx, self.store, ids)? {
                 let store = ctx.objects::<H>()?;
                 let mut batches = Batches::new(&store, self.batches.minimum()?, self.batches.high);
@@ -1621,6 +1628,7 @@ pub(crate) struct LogDiff {
     opts: Options,
     paths: Pathspec,
     high: bool,
+    status: std::cell::Cell<(bool, bool)>,
 }
 impl LogDiff {
     fn output<'a, 'w, H: HashKind>(
@@ -1646,8 +1654,25 @@ impl LogDiff {
         if self.opts.abbrev.is_some() { self.opts.width() } else { inherited }
     }
 
+    pub(crate) fn has_output(&self) -> bool {
+        !self.opts.quiet
+            && (self.opts.patch || self.opts.check || self.opts.summary() || self.opts.names != Names::None)
+    }
+
     pub(crate) fn has_stats(&self) -> bool {
         self.opts.stat || self.opts.numstat || self.opts.shortstat || self.opts.dirstat.is_some()
+    }
+
+    pub(crate) fn validate_log_status(&self, other_comparison: bool, exit: bool) -> Result<()> {
+        if exit && self.opts.content_filter() {
+            return Err(Error::unsupported("log exit status with content filtering"));
+        }
+        if self.opts.check
+            && (other_comparison || self.opts.patch || self.opts.summary() || self.opts.names != Names::None)
+        {
+            return Err(Error::unsupported("log whitespace check with other diff output"));
+        }
+        Ok(())
     }
 
     pub(crate) fn reverse(&self) -> bool {
@@ -1732,7 +1757,7 @@ impl LogDiff {
 
     pub(crate) fn mail(ctx: &Context<'_>, args: &[OsString], binary: bool, stat: bool) -> Result<Self> {
         let args = options::arguments(args, false)?;
-        let mut diff = Self::parse(ctx, &args)?;
+        let mut diff = Self::parse(ctx, &args)?.with_blob_replacements(ctx)?;
         // Mail sets widths even when only the cover letter needs stats.
         diff.opts.stat = stat;
         // Unlike log and diff, format-patch does not report the final rename limit advice.
@@ -1768,7 +1793,7 @@ impl LogDiff {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         self.opts.combined_paths = all_paths;
-        self.combined(store, minimum, tree, parents, Request::Direct, out)
+        self.combined(store, minimum, tree, parents, (Request::Direct, None), out)
     }
 
     // Reuse the same path selection, order file and diff rules for the whole series.
@@ -1778,6 +1803,7 @@ impl LogDiff {
         self.opts.merge_summary = cover_stat.then_some(self.high);
         self.opts.numstat = false;
         self.opts.shortstat = false;
+        self.opts.dirstat = None;
         self.opts.names = Names::None;
         self.opts.compact_summary = false;
     }
@@ -1788,8 +1814,13 @@ impl LogDiff {
     }
     pub(crate) fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
         let (opts, _, paths) = Options::parse(ctx, args, Command::Log)?;
-        Ok(Self { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? })
+        Ok(Self { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)?, status: Default::default() })
     }
+    pub(crate) fn with_blob_replacements(mut self, ctx: &Context<'_>) -> Result<Self> {
+        self.opts.replace_blobs(ctx)?;
+        Ok(self)
+    }
+
     pub(crate) fn render<H: HashKind>(
         &self,
         store: &ObjectStore<H>,
@@ -1920,7 +1951,7 @@ impl LogDiff {
             self.opts.width(),
             tree,
             || parents.iter().copied(),
-            request,
+            (request, None),
             &mut patch,
         ))?;
         ctx.out.write_all(&patch).map_err(output_error)?;
@@ -1936,9 +1967,10 @@ impl LogDiff {
         store: &ObjectStore<H>,
         minimum: usize,
         commit: &Commit<'_, H>,
+        follow: Option<&[u8]>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.combined(store, minimum, commit.tree, || commit.parents(), Request::Direct, out)
+        self.combined(store, minimum, commit.tree, || commit.parents(), (Request::Direct, follow), out)
     }
 
     pub(crate) fn merge_parents<H: HashKind>(
@@ -1947,9 +1979,10 @@ impl LogDiff {
         minimum: usize,
         tree: Id<H>,
         parents: &[Id<H>],
+        follow: Option<&[u8]>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.combined(store, minimum, tree, || parents.iter().copied(), Request::Direct, out)
+        self.combined(store, minimum, tree, || parents.iter().copied(), (Request::Direct, follow), out)
     }
 
     fn combined_stats(&self) -> Options {
@@ -1973,6 +2006,7 @@ impl LogDiff {
             colour: self.opts.colour.clone(),
             submodule_prefix: self.opts.submodule_prefix.clone(),
             walk_limit: self.opts.walk_limit.clone(),
+            replacements: self.opts.replacements.clone(),
             ..self.opts
         }
     }
@@ -1982,9 +2016,10 @@ impl LogDiff {
         minimum: usize,
         tree: Id<H>,
         parents: impl Fn() -> I,
-        request: Request,
+        (request, follow): (Request, Option<&[u8]>),
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        let mut follow = follow.map(<[u8]>::to_vec);
         let mut candidates = Queue::default();
         let mut others = Vec::new();
         let mut data = Vec::new();
@@ -1999,6 +2034,7 @@ impl LogDiff {
         // Generic combined walks run diffcore on each parent. Only the fast
         // multi-tree walk can select a path by an object on any one side.
         let per_parent = request == Request::AutoRefresh
+            || follow.is_some()
             || self.opts.pickaxe.is_some()
             || self.opts.detection != Detection::Off
             || self.opts.statuses.active()
@@ -2025,15 +2061,19 @@ impl LogDiff {
                 }
                 let base = revision::tree(store, parent, &mut data)?;
                 let mut side = Queue::default();
-                self.opts.walk(&stage::Store(store), Some(base), Some(tree), |c| {
-                    if includes(c.path)? {
-                        if self.opts.patch && c.before.or(c.after).is_some_and(|i| i.mode == fori_diff::DIRECTORY) {
-                            return Err(Error::unsupported("combined directory patch"));
+                if let Some(path) = &mut follow {
+                    self.follow_pair(&stage::Store(store), store, (Some(base), tree), path, &mut side)?;
+                } else {
+                    self.opts.walk(&stage::Store(store), Some(base), Some(tree), |c| {
+                        if includes(c.path)? {
+                            if self.opts.patch && c.before.or(c.after).is_some_and(|i| i.mode == fori_diff::DIRECTORY) {
+                                return Err(Error::unsupported("combined directory patch"));
+                            }
+                            side.add(c, reverse);
                         }
-                        side.add(c, reverse);
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    })?;
+                }
                 // Each parent has its own copy sources, even for the same result path.
                 side.unchanged(&stage::Store(store), Some(if reverse { tree } else { base }), includes, &self.opts)?;
                 side.detect_changes(store, &self.opts)?;
@@ -2154,6 +2194,12 @@ impl LogDiff {
         }
         Ok(())
     }
+    pub(crate) fn result_code(&self, exit: bool) -> ExitStatus {
+        let (changed, checked) = self.status.get();
+        // Log reports check failures instead of combining both status bits.
+        Receipt { changed, checked, ..Default::default() }.result_code(exit && !checked)
+    }
+
     pub(crate) fn render_follow<H: HashKind>(
         &self,
         ctx: Option<&Context<'_>>,
@@ -2165,7 +2211,7 @@ impl LogDiff {
     ) -> Result<bool> {
         // A file pair that was selected opens the diff section, even when -I or
         // -w hides all of its hunks.
-        self.render_receipt(ctx, trees, minimum, pair, out, follow).map(|r| r.selected)
+        self.render_receipt(ctx, trees, minimum, pair, out, follow).map(|r| self.selected(r))
     }
 
     pub(crate) fn render_follow_tree<H: HashKind>(
@@ -2177,7 +2223,16 @@ impl LogDiff {
         out: &mut Vec<u8>,
         follow: Option<&mut Vec<u8>>,
     ) -> Result<bool> {
-        self.render_tree_receipt(ctx, trees, minimum, pair, out, follow).map(|r| r.selected)
+        self.render_tree_receipt(ctx, trees, minimum, pair, out, follow).map(|r| self.selected(r))
+    }
+
+    fn selected(&self, receipt: Receipt) -> bool {
+        if self.opts.exit || self.opts.check {
+            let (_, checked) = self.status.get();
+            // Each comparison replaces the change bit; check failures persist.
+            self.status.set((receipt.changed, checked || receipt.checked));
+        }
+        receipt.selected
     }
 
     fn render_receipt<H: HashKind>(
@@ -2209,46 +2264,9 @@ impl LogDiff {
         let promisor = ctx.filter(|ctx| trees.display_only && crate::submodule::children::partial(&ctx.repo));
         output.batches.defer = promisor.is_some();
         if let Some(path) = follow {
-            // Most commits leave the path alone or only edit it. Look for possible
-            // sources elsewhere in the tree when it is new or gone.
-            let mut kept = true;
-            let above = |dir: &[u8]| path.strip_prefix(dir).is_some_and(|rest| rest.starts_with(b"/"));
-            fori_diff::tree_to_tree_bounded(trees, before, Some(tree), self.opts.max_depth, above, |c| {
-                if c.path == path {
-                    let file = |item: Option<fori_diff::Item<H>>| item.is_some_and(|item| item.mode != 0o040000);
-                    kept = file(c.before) && file(c.after);
-                    if kept {
-                        output.queue.add(c, false);
-                    }
-                }
-                Ok(())
-            })?;
-            if kept && output.queue.pairs.is_empty() {
+            if !self.follow_pair(trees, store, (before, tree), path, &mut output.queue)? {
                 return Ok(Receipt::default());
             }
-            if !kept {
-                tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| {
-                    if c.path == path || c.after.is_none() {
-                        output.queue.add(c, false);
-                    }
-                    Ok(())
-                })?;
-            }
-            let q = &mut output.queue;
-            // Only a newly added target needs the full parent source set.
-            // Its source may still exist, even outside the current pathspec.
-            q.copy_sources(&stage::Store(store), before, |_| Ok(true), self.opts.max_depth)?;
-            q.detect_configured(store, Detection::Copies, &self.opts)?;
-            let Some(i) = q.pairs.iter().position(|p| q.paths.get(p.path.clone()) == Some(path.as_slice())) else {
-                return Ok(Receipt::default());
-            };
-            let selected = q.pairs.swap_remove(i);
-            if let Some(span) = &selected.from {
-                path.clear();
-                path.extend_from_slice(queue::name(&q.paths, span.clone())?);
-            }
-            q.pairs.clear();
-            q.pairs.push(selected);
         } else {
             self.opts.walk(trees, before, Some(tree), |c| output.push(c))?;
         }
@@ -2262,6 +2280,55 @@ impl LogDiff {
             &self.opts,
         )?;
         output.finish(promisor)
+    }
+
+    fn follow_pair<H: HashKind>(
+        &self,
+        trees: &impl fori_diff::ReadTrees<H>,
+        store: &ObjectStore<H>,
+        (before, tree): (Option<Id<H>>, Id<H>),
+        path: &mut Vec<u8>,
+        q: &mut Queue<H>,
+    ) -> Result<bool> {
+        // Most commits leave the path alone or only edit it. Look for possible
+        // sources elsewhere in the tree when it is new or gone.
+        let mut kept = true;
+        let above = |dir: &[u8]| path.strip_prefix(dir).is_some_and(|rest| rest.starts_with(b"/"));
+        fori_diff::tree_to_tree_bounded(trees, before, Some(tree), self.opts.max_depth, above, |c| {
+            if c.path == path {
+                let file = |item: Option<fori_diff::Item<H>>| item.is_some_and(|item| item.mode != 0o040000);
+                kept = file(c.before) && file(c.after);
+                if kept {
+                    q.add(c, false);
+                }
+            }
+            Ok(())
+        })?;
+        if kept && q.pairs.is_empty() {
+            return Ok(false);
+        }
+        if !kept {
+            tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| {
+                if c.path == path || c.after.is_none() {
+                    q.add(c, false);
+                }
+                Ok(())
+            })?;
+        }
+        q.copy_sources(&stage::Store(store), before, |_| Ok(true), self.opts.max_depth)?;
+        q.detect_configured(store, Detection::Copies, &self.opts)?;
+        let Some(i) = q.pairs.iter().position(|p| q.paths.get(p.path.clone()) == Some(path.as_slice())) else {
+            q.clear();
+            return Ok(false);
+        };
+        let selected = q.pairs.swap_remove(i);
+        if let Some(span) = &selected.from {
+            path.clear();
+            path.extend_from_slice(queue::name(&q.paths, span.clone())?);
+        }
+        q.pairs.clear();
+        q.pairs.push(selected);
+        Ok(true)
     }
 }
 

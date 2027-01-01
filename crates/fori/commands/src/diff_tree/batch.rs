@@ -192,6 +192,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                     }
                 }
             }
+            opts.blob_ids(&mut self.ids)?;
             let mut results = self.reader.read_for_display_if(self.display_only, &self.ids, &mut self.page);
             for pair in group {
                 let widths = sizes.next().copied().unwrap_or([usize::MAX; 2]);

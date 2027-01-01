@@ -98,7 +98,8 @@ pub(super) fn show<H: HashKind>(
         super::warn_limit("diff.renameLimit", limit.take());
     } else {
         let minimum = if opts.remerge && opts.width() == 0 { revision::auto_minimum(&store)? } else { opts.width() };
-        let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
+        let diff =
+            LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)?, status: Default::default() };
         if diff.opts.remerge {
             // Header-only conflicts select the merge even without raw or stat rows.
             keep_heading =
@@ -108,8 +109,8 @@ pub(super) fn show<H: HashKind>(
             let mut resolved = Vec::new();
             let sources = crate::log::diff_parents(&commit, rewritten, Some(&ancestry), &mut resolved)?;
             let result = match sources {
-                Some(ids) => diff.merge_parents(&store, minimum, commit.tree, ids, &mut body),
-                None => diff.merge(&store, minimum, &commit, &mut body),
+                Some(ids) => diff.merge_parents(&store, minimum, commit.tree, ids, None, &mut body),
+                None => diff.merge(&store, minimum, &commit, None, &mut body),
             };
             late_error = defer_rotation(result)?;
         }

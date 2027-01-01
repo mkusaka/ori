@@ -380,6 +380,7 @@ fn display<H: HashKind>(
         diff_args.extend(diff_abbrev);
         diff_args.extend_from_slice(path_args);
         let diff = super::LogDiff::parse(ctx, &diff_args)?
+            .with_blob_replacements(ctx)?
             .non_dense(matches!(merge_diff, MergeDiff::Combined { dense: false, .. }))
             .collect_rename_limit();
         (!suppressed).then_some(diff)
@@ -1116,9 +1117,9 @@ fn display<H: HashKind>(
             let single = if merge { merge_diff == MergeDiff::First } else { !merges_only };
             if merge && matches!(merge_diff, MergeDiff::Combined { .. }) {
                 if let Some(ids) = bases {
-                    diff.merge_parents(&store, minimum, entry.commit.tree, ids, &mut changes)?;
+                    diff.merge_parents(&store, minimum, entry.commit.tree, ids, None, &mut changes)?;
                 } else {
-                    diff.merge(&store, minimum, &entry.commit, &mut changes)?;
+                    diff.merge(&store, minimum, &entry.commit, None, &mut changes)?;
                 }
                 if has_heading {
                     separator = end;

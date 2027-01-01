@@ -50,11 +50,14 @@ fn enqueue<H: HashKind>(queue: &mut Vec<Job<H>>, job: Job<H>) {
     queue.insert(at, job);
 }
 
+pub(super) type OriginName<H> = (Id<H>, Rc<[u8]>);
+pub(super) type Origins<H> = HashMap<OriginName<H>, OriginName<H>>;
+
 pub(super) struct Credit<H: HashKind> {
     pub id: Id<H>,
     pub path: Rc<[u8]>,
     pub boundary: bool,
-    pub previous: Option<(Id<H>, Rc<[u8]>)>,
+    pub previous: Option<OriginName<H>>,
     pub span: Span,
 }
 
@@ -264,6 +267,7 @@ pub(super) struct Trace<'a, H: HashKind> {
     pub excluded: HashSet<Position>,
     pub ignored: HashSet<Id<H>>,
     pub opts: &'a Options,
+    pub origins: Origins<H>,
 }
 
 impl<'s, H: HashKind> Trace<'s, H> {
@@ -393,6 +397,12 @@ impl<'s, H: HashKind> Trace<'s, H> {
                 self.enqueue_copy(&mut queue, origin, span)?;
             }
         }
+        if self.opts.score_debug
+            && exact.is_none()
+            && let Some(previous) = &previous
+        {
+            self.origins.insert((Id::null(), path.clone()), previous.clone());
+        }
         for span in lines {
             result.push(Credit {
                 id: Id::null(),
@@ -411,6 +421,12 @@ impl<'s, H: HashKind> Trace<'s, H> {
             let (boundary, parents) = self.parents(&job.origin, current, &mut scratch)?;
             let previous =
                 parents.first().map(|p| self.history.id(p.position).map(|id| (id, p.path.clone()))).transpose()?;
+            if self.opts.score_debug
+                && let Some(previous) = &previous
+                && !parents.iter().any(|p| p.blob == job.origin.blob)
+            {
+                self.origins.entry((id, job.origin.path.clone())).or_insert_with(|| previous.clone());
+            }
             let ordinary = parents.iter().map(|p| (p, false));
             let fuzzy = parents.iter().filter(|_| self.ignored.contains(&id)).map(|p| (p, true));
             for (parent, ignored) in ordinary.chain(fuzzy) {

@@ -1,6 +1,10 @@
 use crate::{Context, ExitStatus, merge, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
-use fori_diff::{merge::Options, text::merge::Favor};
+use fori_diff::{
+    merge::Options,
+    text::{Whitespace, merge::Favor},
+};
+use fori_history::{Peel, peel};
 use fori_odb::ObjectStore;
 use std::{
     ffi::OsString,
@@ -35,6 +39,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         messages: None,
         unrelated: false,
     };
+    let renames = req.opts.renames.unwrap_or_default();
     let mut args = args.iter().map(|s| s.as_bytes());
     let mut base = None;
     let mut names = Vec::new();
@@ -62,6 +67,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                     Some(b"ours") => req.opts.favor = Favor::Ours,
                     Some(b"theirs") => req.opts.favor = Favor::Theirs,
                     Some(b"no-renames") => req.opts.renames = None,
+                    Some(b"histogram" | b"diff-algorithm=histogram") => (),
+                    Some(b"ignore-space-change") => req.opts.whitespace = Whitespace::IgnoreChange,
+                    Some(b"find-renames") => req.opts.renames = Some(renames),
+                    Some(value) if let Some(score) = value.strip_prefix(b"find-renames=") => {
+                        req.opts.renames = Some(fori_diff::merge::Renames {
+                            minimum: crate::diff_tree::options::score(score, "invalid rename threshold")?,
+                            ..renames
+                        });
+                    }
                     _ => return Err(Error::unsupported("merge strategy option")),
                 }
             }
@@ -120,7 +134,11 @@ impl Request<'_> {
         let opts = Options { labels: [base.unwrap_or_default(), left, right], ..self.opts };
         let input = if let Some(base) = base {
             let mut buf = Vec::new();
-            let mut tree = |name| revision::tree(objects, revision::resolve::<H>(ctx, name)?.id, &mut buf);
+            let mut tree = |name| {
+                let id = revision::resolve::<H>(ctx, name)?.id;
+                let (id, _) = peel(objects, id, Peel::Tags, &mut buf)?;
+                revision::tree(objects, id, &mut buf)
+            };
             merge::Input::Trees([tree(base)?, tree(left)?, tree(right)?])
         } else {
             let mut tips = [Id::null(); 2];

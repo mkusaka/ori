@@ -386,14 +386,14 @@ impl Render {
                     file.old,
                     p.old.mode,
                     p.unknown && opts.reverse,
-                    (!opts.filesystem).then_some(p.old.id.hex().as_bytes()),
+                    (!opts.filesystem && opts.blob_id(p.old.id)? == p.old.id).then_some(p.old.id.hex().as_bytes()),
                 )?;
                 new = after.convert_blob(
                     file.path,
                     file.new,
                     p.new.mode,
                     p.unknown && !opts.reverse,
-                    (!opts.filesystem).then_some(p.new.id.hex().as_bytes()),
+                    (!opts.filesystem && opts.blob_id(p.new.id)? == p.new.id).then_some(p.new.id.hex().as_bytes()),
                 )?;
                 unified.force_text = true;
                 File { old: &old, new: &new, ..file }

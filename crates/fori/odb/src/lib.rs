@@ -3,6 +3,7 @@
 
 mod alternates;
 mod batch;
+pub use batch::StorageOrder;
 mod binary_patch;
 pub use binary_patch::BinaryPatch;
 mod bitmap;

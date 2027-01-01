@@ -317,7 +317,7 @@ impl<H: HashKind> Comparison<H> {
         let q = &mut self.queue;
         let needed = if directories {
             // Filesystem candidates have no object ID when Git tests for empty blobs.
-            q.detect_with(None, self.opts.detection, self.opts.threshold, self.opts.limit, false)?
+            q.detect_with(None, self.opts.detection, self.opts.threshold, self.opts.limit, false, None)?
         } else {
             None
         };

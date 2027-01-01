@@ -1,7 +1,7 @@
 //! Compare two sides of a revision range. Only load the changed blobs when
 //! both sides contain a patch with the same paths and mode transitions.
 use super::Fingerprints;
-use crate::revision;
+use crate::{revision, show::Trees};
 use fori_core::{HashKind, Id, Result};
 use fori_history::{Commit, History, Need, Options, Page};
 use fori_odb::ObjectStore;
@@ -55,11 +55,12 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         let mut walk = history.excluding(&[upstream], &[head], opts)?;
         let mut page = Page::default();
         let mut scratch = Vec::new();
+        let trees = Trees::new(store);
         while walk.read_page(Need::Bodies, 256, &mut page)? {
             for (id, raw) in page.bodies() {
                 let commit = Commit::<H>::parse(raw)?;
                 let base = parent_tree(store, walk.overrides(), id, &commit, &mut scratch)?;
-                let header = result.fingerprints.compute(store, base, commit.tree, true)?;
+                let header = result.fingerprints.compute_in(store, &trees, base, commit.tree, true)?;
                 result.entries.entry(header).or_default().push(Candidate { base, tree: commit.tree, digest: None });
             }
         }
@@ -79,12 +80,13 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         let mut walk = history.excluding(&[head], excluded, opts)?;
         let mut page = Page::default();
         let mut raw = Vec::new();
+        let reader = Trees::new(store);
         let mut trees = std::collections::BTreeSet::new();
         while walk.read_page(Need::Bodies, 256, &mut page)? {
             for (id, bytes) in page.bodies() {
                 let commit = Commit::<H>::parse(bytes)?;
                 let base = parent_tree(store, walk.overrides(), id, &commit, &mut raw)?;
-                let header = self.fingerprints.compute(store, base, commit.tree, true)?;
+                let header = self.fingerprints.compute_in(store, &reader, base, commit.tree, true)?;
                 if let Some(matches) = self.entries.get(&header) {
                     trees.insert((base, commit.tree));
                     trees.extend(matches.iter().map(|c| (c.base, c.tree)));

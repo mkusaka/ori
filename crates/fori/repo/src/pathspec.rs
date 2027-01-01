@@ -494,16 +494,17 @@ impl Pathspec {
         self.only_negative
     }
     /// Depth limits start at each matched path, not at the tree root.
-    pub fn descend_at_depth(&self, path: &[u8], level: usize, depth: usize) -> bool {
-        self.items.iter().any(|item| {
-            if item.matches(path) {
-                level.saturating_sub(item.text.iter().filter(|&&b| b == b'/').count()) < depth
-            } else {
-                item.text.split_at_checked(path.len()).is_some_and(|(head, tail)| {
-                    tail.starts_with(b"/") && (head == path || item.magic.icase && head.eq_ignore_ascii_case(path))
-                })
-            }
-        })
+    pub fn descend_at_depth(&self, path: &[u8], depth: usize) -> bool {
+        let prefix_tail = |name: &[u8], prefix: &[u8]| {
+            name.strip_prefix(prefix).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"))
+        };
+        self.items
+            .iter()
+            .filter(|item| prefix_tail(path, &item.text) || prefix_tail(&item.text, path))
+            .max_by(|a, b| a.text.cmp(&b.text))
+            .is_some_and(|item| {
+                path.len() < item.text.len() || path[item.text.len()..].iter().filter(|&&b| b == b'/').count() < depth
+            })
     }
     pub fn has_wildcards(&self) -> bool {
         self.items.iter().any(|item| item.pattern.is_some())

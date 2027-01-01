@@ -37,6 +37,8 @@ struct Options {
     diff_options: fori_diff::text::Options<'static>,
     email: bool,
     filename: bool,
+    source_number: bool,
+    score_debug: bool,
     silent: bool,
     progress: Option<bool>,
     long: bool,
@@ -88,6 +90,7 @@ impl Options {
         let mut words = Vec::new();
         let mut selection = colour::Selection::default();
         let mut textconv = true;
+        let mut show_stats = false;
         let mut separator = false;
         while let Some(arg) = args.next() {
             match arg.as_bytes() {
@@ -164,6 +167,9 @@ impl Options {
                 }
                 b"--show-email" => opts.email = true,
                 b"--no-show-email" => opts.email = false,
+                b"--show-number" | b"--no-show-number" => opts.source_number = arg == "--show-number",
+                b"--score-debug" | b"--no-score-debug" => opts.score_debug = arg == "--score-debug",
+                b"--show-stats" | b"--no-show-stats" => show_stats = arg == "--show-stats",
                 bytes if bytes.starts_with(b"-M") || bytes.starts_with(b"-C") => {
                     let mut rest = bytes.strip_prefix(b"-").unwrap_or_default();
                     while let Some((&key, tail)) = rest.split_first() {
@@ -199,6 +205,7 @@ impl Options {
                             b'w' => opts.whitespace = true,
                             b'e' => opts.email = true,
                             b'f' => opts.filename = true,
+                            b'n' => opts.source_number = true,
                             b's' => opts.silent = true,
                             b't' => opts.raw = true,
                             b'l' => opts.long = true,
@@ -210,6 +217,10 @@ impl Options {
                 bytes => words.push(bytes),
             }
         }
+        if show_stats && opts.mode != Mode::Incremental {
+            return Err(Error::unsupported("blame work statistics"));
+        }
+        opts.score_debug &= opts.mode == Mode::Normal && !opts.annotate;
         if opts.progress == Some(true) && opts.mode != Mode::Normal {
             return Err(Error::invalid("--progress can't be used with --incremental or porcelain formats"));
         }
@@ -635,7 +646,16 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let final_data = data.as_slice();
     let lines = select(ctx, &store, &opts, final_data)?;
     let image = opts.move_score.map(|_| copies::Lines::new(final_data));
-    let mut trace = trace::Trace { store: &store, reader, history, reverse, excluded, ignored, opts: &opts };
+    let mut trace = trace::Trace {
+        store: &store,
+        reader,
+        history,
+        reverse,
+        excluded,
+        ignored,
+        opts: &opts,
+        origins: Default::default(),
+    };
     let sources = match staged_index {
         Some(index) => trace.staged_sources(position, &index, final_data, &mut bases)?,
         None => Vec::new(),
@@ -650,7 +670,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     // now be faulted in without publishing a pack for a refused request.
     let lazy = lazy.or_else(|| opts.drivers.is_none().then_some((&*ctx, &store)));
     let credits = trace.run(lazy, bases, &sources, final_data, lines, image.as_ref())?;
-    let output = render::render(ctx, &store, &opts, trace.history.overrides(), final_data, credits)?;
+    let output = render::render(ctx, &store, &opts, trace.history.overrides(), final_data, credits, &trace.origins)?;
     if let Some((start, total)) = progress
         && total != 0
         && crate::maintenance::show_progress(start)

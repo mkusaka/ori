@@ -347,6 +347,9 @@ fn perl(bytes: &[u8], settings: Settings) -> Result<Engine> {
 // Keep only operators whose byte semantics agree. Escapes such as \d are
 // not interchangeable between POSIX, GNU BRE and Rust's regex syntax.
 pub(crate) fn translate(text: &str, settings: Settings) -> Result<String> {
+    if settings.utf && text.as_bytes().windows(2).any(|p| matches!(p, b"\\b" | b"\\B")) {
+        return Err(Error::unsupported("locale-dependent word boundary"));
+    }
     translate_posix(text, settings.syntax, false)
 }
 
@@ -468,6 +471,12 @@ fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> 
                     out.push(next);
                 } else if ".*+?()[]{}\\^$|".contains(next) {
                     out.push('\\');
+                    out.push(next);
+                } else if !message && matches!(next, 'b' | 'B') {
+                    // Darwin ERE quotes these letters; Darwin BRE and GNU anchor them.
+                    if basic || !darwin {
+                        out.push('\\');
+                    }
                     out.push(next);
                 } else if message {
                     // BSD ERE treats these as quoted literals. GNU also has
@@ -843,6 +852,15 @@ fn dot_respects_character_boundaries() -> Result<()> {
 }
 
 #[test]
+fn posix_word_boundary_escapes() -> Result<()> {
+    let bytes = b"@if@ _ifi";
+    let basic = Settings::default();
+    assert_eq!(Pattern::compile(br"\bif\b", basic)?.find(bytes, 0)?, Some(1..3));
+    assert_eq!(Pattern::compile(br"\Bif\B", basic)?.find(bytes, 0)?, Some(6..8));
+    Ok(())
+}
+
+#[test]
 fn whole_word_retries() -> Result<()> {
     let settings = Settings { syntax: Syntax::Fixed, word: true, ..Default::default() };
     assert_eq!(Pattern::compile(b"ab", settings)?.find(b"ab_ ab ab", 0)?, Some(4..6));
@@ -861,7 +879,11 @@ fn required_literal(text: &str, fold: bool) -> Option<Finder<'static>> {
     }
     let prefix = bytes.get(..end)?;
     let tail = bytes.strip_suffix(b"$").unwrap_or(bytes);
-    let suffix = tail.rsplit(|b| b".*+?()[]{}\\^$|".contains(b)).next()?;
+    let mut suffix = tail.rsplit(|b| b".*+?()[]{}\\^$|".contains(b)).next()?;
+    // A final escape can be an anchor, not a literal needed by the match.
+    if tail.strip_suffix(suffix).is_some_and(|head| head.ends_with(b"\\")) {
+        suffix = b"";
+    }
     let required = if suffix.len() > prefix.len() { suffix } else { prefix };
     (!required.is_empty()).then(|| Finder::new(required).into_owned())
 }

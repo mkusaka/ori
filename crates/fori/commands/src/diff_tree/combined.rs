@@ -144,11 +144,12 @@ impl<H: HashKind> Combined<'_, H> {
             }
             end(out);
         }
-        let ids: Vec<_> = items
+        let mut ids: Vec<_> = items
             .clone()
             .filter(|item| item.mode != 0 && !item.id.is_null() && item.mode != 0o160000)
             .map(|item| item.id)
             .collect();
+        opts.blob_ids(&mut ids)?;
         let mut page = Batch::new(4 * 1024 * 1024);
         let mut reader = store.reader();
         let mut bodies = reader.read_into(&ids, &mut page);
@@ -185,7 +186,7 @@ impl<H: HashKind> Combined<'_, H> {
                     bytes,
                     item.mode,
                     item.id.is_null(),
-                    Some(item.id.hex().as_bytes()),
+                    (opts.blob_id(item.id)? == item.id).then_some(item.id.hex().as_bytes()),
                 )? {
                     *bytes = std::borrow::Cow::Owned(converted);
                     binary = Some(false);

@@ -103,14 +103,18 @@ impl Report {
         }
         Ok(())
     }
-    fn collect<H: HashKind>(&mut self, ctx: &Context<'_>, list: Listing<'_>) -> Result<()> {
+    fn collect<H: HashKind>(&mut self, ctx: &Context<'_>, mut list: Listing<'_>) -> Result<()> {
         let store = ctx.objects::<H>()?;
         let mut history = ranges::history(ctx, &store)?;
         let mut range = ranges::Range::default();
         // Glob and magic pathspecs are applied by a tree filter, not by `walk`.
         list.filter(&mut history, &store);
-        for arg in list.revs {
+        let cherry = list.revs.contains(&b"--cherry-pick".as_slice());
+        for arg in list.revs.into_iter().filter(|&arg| arg != b"--cherry-pick") {
             range.add(ctx, &store, &mut history, arg)?;
+        }
+        if cherry && !range.left.is_empty() {
+            return Err(Error::unsupported("shortlog cherry-pick with symmetric revisions"));
         }
         let minimum = match self.minimum {
             Some(n) => n,
@@ -121,6 +125,15 @@ impl Report {
             config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8"),
         )?;
         let mut converted = Vec::new();
+        let mut grep_line = Vec::new();
+        let (mut skip, mut remaining) = if list.search.is_some() {
+            if list.walk.reverse && (list.walk.skip != 0 || list.walk.max_count.is_some()) {
+                return Err(Error::unsupported("shortlog reverse with a limited message search"));
+            }
+            (std::mem::take(&mut list.walk.skip), list.walk.max_count.take().unwrap_or(usize::MAX))
+        } else {
+            (0, usize::MAX)
+        };
         let mut walk = if let Some(sorted) = list.no_walk.filter(|_| range.negative.is_empty()) {
             history.tip_walk(&range.tips, list.walk, sorted)?
         } else {
@@ -130,7 +143,7 @@ impl Report {
         let mut title = Vec::new();
         let mut keys = Vec::new();
         let mut values = Vec::new();
-        while walk.read_page(Need::Bodies, 256, &mut page)? {
+        while remaining != 0 && walk.read_page(Need::Bodies, remaining.min(256), &mut page)? {
             for (id, raw) in page.bodies() {
                 title.clear();
                 // Group identities and render subjects in the same output encoding.
@@ -138,6 +151,16 @@ impl Report {
                 let encoding = original.encoding();
                 let bytes = output.convert(encoding, raw, &mut converted)?;
                 let commit = if std::ptr::eq(raw, bytes) { original } else { Commit::parse(bytes)? };
+                if let Some(search) = &list.search {
+                    if !search.matches(raw, commit.message(), &self.fmt, &mut grep_line)? {
+                        continue;
+                    }
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    remaining -= 1;
+                }
                 let entry = pretty::Entry {
                     id,
                     commit,
@@ -341,7 +364,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         .map(|path| crate::diff_tree::Destination::prepare(Some(ctx), &ctx.cwd, path.as_bytes()))
         .transpose()?;
     report.fmt.map.load(ctx)?;
-    let mut list = Listing::parse(ctx, &revs)?;
+    let mut query = crate::log::MessageQuery::default();
+    let mut options = Vec::new();
+    let mut parsing = true;
+    for arg in &revs {
+        parsing &= arg != "--";
+        if !parsing || !query.option(arg.as_bytes()) {
+            options.push(arg.clone());
+        }
+    }
+    let mut list = Listing::parse(ctx, &options)?;
+    list.search = query.compile(ctx, false)?;
     // Listing consumes walk options and leaves ref selectors for Range.
     for &arg in &list.revs {
         if arg == b"--default" {
@@ -355,23 +388,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             && !arg.contains(&b'=')
             && !matches!(
                 arg,
-                b"--all" | b"--branches" | b"--tags" | b"--remotes" | b"--not" | b"--reflog" | b"--alternate-refs"
+                b"--all"
+                    | b"--branches"
+                    | b"--tags"
+                    | b"--remotes"
+                    | b"--not"
+                    | b"--reflog"
+                    | b"--alternate-refs"
+                    | b"--cherry-pick"
             )
         {
             if matches!(
                 arg,
-                b"-i"
-                    | b"-E"
-                    | b"-F"
-                    | b"-P"
-                    | b"--all-match"
-                    | b"--invert-grep"
-                    | b"--cherry-pick"
-                    | b"--simplify-by-decoration"
-                    | b"--regexp-ignore-case"
-                    | b"--extended-regexp"
-                    | b"--fixed-strings"
-                    | b"--perl-regexp"
+                b"--simplify-by-decoration"
                     | b"--boundary"
                     | b"--cherry"
                     | b"--cherry-mark"
@@ -386,6 +415,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if list.count || list.objects || list.sides {
         return Err(Error::unsupported("shortlog revision option"));
+    }
+    if list.revs.iter().all(|&arg| arg == b"--cherry-pick") {
+        list.revs.clear();
     }
     if list.revs.is_empty() && io::stdin().is_terminal() {
         list.revs.push(b"HEAD");

@@ -158,7 +158,8 @@ impl<'a> Preflight<'a> {
             | b"--right-only" => (),
             _ => {
                 let key = arg.split(|&b| b == b'=').next().unwrap_or_default();
-                self.special |= arg.starts_with(b"--abbrev")
+                self.special |= !arg.contains(&b'=') && crate::log::MessageQuery::default().option(arg)
+                    || arg.starts_with(b"--abbrev")
                     || arg.starts_with(b"--no-abbrev")
                     || arg.starts_with(b"--missing=")
                     || matches!(

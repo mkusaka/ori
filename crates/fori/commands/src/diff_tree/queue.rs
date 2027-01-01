@@ -238,7 +238,7 @@ impl<H: HashKind> Queue<H> {
                     if let Some(bytes) = self.content(id) {
                         buf.clear();
                         buf.extend_from_slice(bytes);
-                    } else if reader.read(&id, buf)? != ObjectKind::Blob {
+                    } else if reader.read(&opts.blob_id(id)?, buf)? != ObjectKind::Blob {
                         return Err(Error::corrupt("expected rewrite blob"));
                     }
                 }
@@ -290,7 +290,7 @@ impl<H: HashKind> Queue<H> {
         minimum: u16,
         limit: usize,
     ) -> Result<Limit> {
-        self.detect_with(Some(store), mode, minimum, limit, false).map(Option::unwrap_or_default)
+        self.detect_with(Some(store), mode, minimum, limit, false, None).map(Option::unwrap_or_default)
     }
 
     pub(super) fn detect_configured(
@@ -299,7 +299,7 @@ impl<H: HashKind> Queue<H> {
         mode: Detection,
         opts: &super::Options,
     ) -> Result<Limit> {
-        self.detect_with(Some(store), mode, opts.threshold, opts.limit, opts.no_rename_empty)
+        self.detect_with(Some(store), mode, opts.threshold, opts.limit, opts.no_rename_empty, Some(opts))
             .map(Option::unwrap_or_default)
     }
     // Raw filesystem output includes IDs only when both candidate sets existed.
@@ -310,6 +310,7 @@ impl<H: HashKind> Queue<H> {
         minimum: u16,
         limit: usize,
         no_empty: bool,
+        opts: Option<&super::Options>,
     ) -> Result<Option<Limit>> {
         if mode == Detection::Off {
             return Ok(None);
@@ -357,7 +358,8 @@ impl<H: HashKind> Queue<H> {
             if let Some(&len) = sizes.get(&id) {
                 return Ok(len);
             }
-            let (kind, len) = store.ok_or_else(|| Error::corrupt("missing rename input"))?.header(&id)?;
+            let input = opts.map_or(Ok(id), |opts| opts.blob_id(id))?;
+            let (kind, len) = store.ok_or_else(|| Error::corrupt("missing rename input"))?.header(&input)?;
             if kind != ObjectKind::Blob {
                 return Err(Error::corrupt("expected rename blob"));
             }
@@ -425,7 +427,8 @@ impl<H: HashKind> Queue<H> {
             let mut page = Batch::new(4 * 1024 * 1024);
             let mut buf = Vec::new();
             for group in ids.chunks(64) {
-                for (&id, result) in group.iter().zip(reader.read_into(group, &mut page)) {
+                let input = opts.map_or(Ok(std::borrow::Cow::Borrowed(group)), |opts| opts.blob_inputs(group))?;
+                for (&id, result) in group.iter().zip(reader.read_into(&input, &mut page)) {
                     let data = match result? {
                         Body::Bytes(ObjectKind::Blob, bytes) => bytes,
                         Body::Stream(key) if reader.read(&key, &mut buf)? == ObjectKind::Blob => &buf,

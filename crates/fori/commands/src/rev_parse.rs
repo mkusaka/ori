@@ -783,7 +783,7 @@ pub(super) fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
     std::fs::symlink_metadata(base.join(std::ffi::OsStr::from_bytes(arg))).is_ok()
 }
 
-fn mark_failure(error: &Error) -> bool {
+pub(super) fn mark_failure(error: &Error) -> bool {
     matches!(error.reason(), fori_core::Reason::Invalid(msg)
         if msg == "HEAD does not point to a branch"
             || msg.starts_with("no such branch: '")

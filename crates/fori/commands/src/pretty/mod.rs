@@ -330,7 +330,7 @@ impl<H: HashKind> Entry<'_, H> {
         out: &mut Vec<u8>,
         rewritten: Option<&[Id<H>]>,
     ) -> Result<()> {
-        self.render_fields(fmt, out, rewritten, None, None)
+        self.render_fields(fmt, out, rewritten, None, None).map(|_| ())
     }
 
     pub(crate) fn render_fields(
@@ -340,7 +340,8 @@ impl<H: HashKind> Entry<'_, H> {
         rewritten: Option<&[Id<H>]>,
         mut signatures: Option<&mut crate::log::signatures::Fields<'_, '_>>,
         mut reflog: Option<Reflog<'_>>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
+        let start = out.len();
         let parents = || display_parents(&self.commit, rewritten);
         let msg = self.commit.message();
         let commit_colour = fmt.colour.slot("commit", b"\x1b[33m");
@@ -494,7 +495,8 @@ impl<H: HashKind> Entry<'_, H> {
                                 .ok_or_else(|| Error::invalid("color placeholder"))?;
                             let (spec, next) = rest.split_at(end);
                             auto = spec == b"auto";
-                            if auto && out.len() > entry_start {
+                            let field_start = padding.as_ref().map_or(entry_start, |(_, first)| first.unwrap_or(start));
+                            if auto && out.len() > field_start {
                                 out.extend_from_slice(fmt.colour.reset());
                             } else if !auto && (fmt.colour.enabled() || spec.starts_with(b"always,")) {
                                 let name = spec
@@ -579,7 +581,7 @@ impl<H: HashKind> Entry<'_, H> {
                 }
             }
             out.extend_from_slice(pattern);
-            return wrap.finish(out);
+            return wrap.finish(out).map(|()| start);
         }
         let person = |key| {
             let p = Person::parse(self.raw, key);
@@ -598,7 +600,7 @@ impl<H: HashKind> Entry<'_, H> {
             out.extend_from_slice(b", ");
             date_value(author.date, if fmt.date.is_empty() { b"short" } else { &fmt.date }, out)?;
             out.push(b')');
-            return Ok(());
+            return Ok(start);
         }
         if matches!(style, b"email" | b"mboxrd") {
             let author = person(b"author ");
@@ -608,7 +610,9 @@ impl<H: HashKind> Entry<'_, H> {
             let start = out.len();
             out.extend_from_slice(b"From ");
             self.oid(self.id, false, out)?;
-            out.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
+            out.extend_from_slice(b" Mon Sep 17 00:00:00 2001\n");
+            let body_start = out.len();
+            out.extend_from_slice(b"From: ");
             mail::field(out, author.name, true, encode, charset)?;
             out.extend_from_slice(b" <");
             out.extend_from_slice(author.email);
@@ -626,7 +630,7 @@ impl<H: HashKind> Entry<'_, H> {
             }
             out.extend_from_slice(b"\n\n");
             mail::body(body, style == b"mboxrd", tabs, out);
-            return Ok(());
+            return Ok(body_start);
         }
         if !fmt.body_only {
             out.extend_from_slice(commit_colour);
@@ -653,9 +657,10 @@ impl<H: HashKind> Entry<'_, H> {
             }
             out.push(if style == b"oneline" { b' ' } else { b'\n' });
         }
+        let body_start = out.len();
         if style == b"oneline" {
             subject(message(msg).0, out);
-            return Ok(());
+            return Ok(body_start);
         }
         if style == b"raw" {
             let len = self.raw.len().saturating_sub(msg.len());
@@ -667,7 +672,7 @@ impl<H: HashKind> Entry<'_, H> {
                 out.extend_from_slice(headers);
                 indent(skip_blank(msg), tabs, out);
             }
-            return Ok(());
+            return Ok(body_start);
         }
         if parents().nth(1).is_some() {
             out.extend_from_slice(b"Merge: ");
@@ -697,6 +702,6 @@ impl<H: HashKind> Entry<'_, H> {
             indent(if style == b"short" { message(msg).0 } else { skip_blank(msg) }, tabs, out);
         }
         out.extend_from_slice(self.notes);
-        Ok(())
+        Ok(body_start)
     }
 }

@@ -123,6 +123,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 start = i + 1;
                 choice = None;
             }
+            _ if matches!(option, b"--allow-unknown-type" | b"--no-allow-unknown-type") => {
+                // Git parses the flag but doesn't pass it to object lookups.
+                remaining.extend_from_slice(&args[start..i]);
+                start = i + 1;
+            }
             b"--path" => {
                 path = true;
                 if option == b"--path" {
@@ -194,10 +199,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         };
     }
     for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
-        if matches!(
-            arg.as_bytes().split(|&b| b == b'=').next(),
-            Some(b"--allow-unknown-type" | b"--filters" | b"--path")
-        ) {
+        if matches!(arg.as_bytes().split(|&b| b == b'=').next(), Some(b"--filters" | b"--path")) {
             return Err(Error::unsupported(format!("cat-file {}", arg.to_string_lossy())));
         }
     }
@@ -398,11 +400,18 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], filter: Option
     if !selected {
         return Ok(ExitStatus::Usage);
     }
-    if opts.textconv && (opts.all || opts.follow || opts.mode != Mode::Contents || opts.mapping.active()) {
+    if opts.textconv
+        && opts.mode != Mode::Check
+        && (opts.all || opts.follow || opts.mode != Mode::Contents || opts.mapping.active())
+    {
         return Err(Error::unsupported("cat-file textconv batch combination"));
     }
     opts.process(ctx, &store)?;
     Ok(ExitStatus::Success)
+}
+fn range_not_object(spec: &[u8]) -> bool {
+    let (name, _) = revision::split_path(spec);
+    name.ends_with(b"^!") || name.ends_with(b"^@") || crate::ranges::parent_range(name).is_ok_and(|r| r.is_some())
 }
 fn pretty_tree<H: HashKind>(ctx: &mut Context<'_>, data: &[u8]) -> Result<()> {
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
@@ -537,6 +546,7 @@ fn single<H: HashKind>(
 struct Answers<'a, H: HashKind> {
     index: Option<crate::stage::Snapshot<H>>,
     reader: fori_odb::Reader<'a, H>,
+    storage_order: fori_odb::StorageOrder<H>,
     replacements: &'a fori_history::Overrides<H>,
     bytes: Vec<u8>,
     /// Bytes of all answers so far, to judge whether bodies repay workers.
@@ -656,8 +666,14 @@ impl Batch<'_> {
 
     fn process<H: HashKind>(&mut self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
         let replacements = if self.all { Default::default() } else { crate::ranges::replacements(ctx)? };
-        let mut answers =
-            Answers { index: None, reader: store.reader(), replacements: &replacements, bytes: Vec::new(), sent: 0 };
+        let mut answers = Answers {
+            index: None,
+            reader: store.reader(),
+            storage_order: Default::default(),
+            replacements: &replacements,
+            bytes: Vec::new(),
+            sent: 0,
+        };
         if self.all {
             let contents = self.mode == Mode::Contents;
             let header = contents
@@ -865,7 +881,12 @@ impl Batch<'_> {
                     mode = r.mode;
                     Some(r.id)
                 }
-                Err(e) if matches!(e.reason(), Reason::Invalid(_)) => {
+                Err(e) if crate::rev_parse::mark_failure(&e) => return Err(e),
+                Err(e)
+                    if matches!(e.reason(), Reason::Invalid(_))
+                        || matches!(e.reason(), Reason::Unsupported(message) if message == "revision suffix")
+                            && range_not_object(spec) =>
+                {
                     ambiguous = store.find_prefix(spec)? == Prefix::Ambiguous;
                     None
                 }
@@ -889,6 +910,7 @@ impl Batch<'_> {
                             let mut retry = Answers {
                                 index: None,
                                 reader: fresh.reader(),
+                                storage_order: Default::default(),
                                 replacements: answers.replacements,
                                 bytes: Vec::new(),
                                 sent: 0,
@@ -921,7 +943,7 @@ impl Batch<'_> {
         (contents, body): (bool, Option<(ObjectKind, &[u8])>),
         answers: &mut Answers<'_, H>,
     ) -> Result<()> {
-        let Answers { reader, replacements, bytes, sent, .. } = answers;
+        let Answers { reader, storage_order, replacements, bytes, sent, .. } = answers;
         let actual = replacements.resolve(id)?;
         let mut header = None;
         if let Some(filter) = &self.filter {
@@ -939,10 +961,10 @@ impl Batch<'_> {
             header = Some((kind, size));
         }
         bytes.clear();
-        let prefix = |out: &mut Answer<'_>, kind: ObjectKind, size: u64| -> Result<()> {
+        let mut prefix = |out: &mut Answer<'_>, kind: ObjectKind, size: u64| -> Result<()> {
             let line = &mut *out.bytes;
             let storage = if self.format.contains(&Field::Disk) || self.format.contains(&Field::Base) {
-                store.storage(&actual)?
+                if self.all { store.storage(&actual)? } else { store.display_storage(&actual, storage_order)? }
             } else {
                 (0, Id::null())
             };

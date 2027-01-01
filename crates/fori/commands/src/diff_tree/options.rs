@@ -1,7 +1,8 @@
 use super::Command;
 use crate::{Context, revision::number};
-use fori_core::{Error, Result};
+use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_diff::text::{Unified, Whitespace, rename::MAX_SCORE};
+use fori_history::Overrides;
 use fori_repo::Pathspec;
 use std::{borrow::Cow, ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -151,6 +152,11 @@ impl StatusFilter {
     }
 }
 
+pub(super) enum BlobReplacements {
+    Sha1(Overrides<Sha1>),
+    Sha256(Overrides<Sha256>),
+}
+
 #[derive(Default)]
 pub(super) struct Options {
     pub statuses: StatusFilter,
@@ -175,6 +181,7 @@ pub(super) struct Options {
     pub combined_paths: bool,
     pub show_trees: bool,
     pub content_exit: bool,
+    pub(super) replacements: Option<std::sync::Arc<BlobReplacements>>,
     pub worktree_stage: Option<u8>,
     pub remerge: bool,
     pub line_prefix: Vec<u8>,
@@ -336,7 +343,7 @@ fn ignore(pattern: &[u8]) -> Result<regex::bytes::Regex> {
     regex::bytes::RegexBuilder::new(&expression).unicode(false).build().map_err(|_| invalid())
 }
 
-fn score(bytes: &[u8], error: &'static str) -> Result<u16> {
+pub(crate) fn score(bytes: &[u8], error: &'static str) -> Result<u16> {
     let mut numerator = 0u64;
     let mut scale = 1u64;
     let mut dot = false;
@@ -426,7 +433,7 @@ fn log_raw_width_is_independent_of_the_commit_heading() -> Result<()> {
     for (flag, full, width) in [("--no-abbrev", true, 11), ("--abbrev=5", false, 5), ("--abbrev", false, 11)] {
         let args = ["--raw".into(), "-p".into(), flag.into()];
         let (opts, _, paths) = Options::configured(None, &config, std::path::Path::new("."), &args, Command::Log)?;
-        let diff = super::LogDiff { opts, paths, high: true };
+        let diff = super::LogDiff { opts, paths, high: true, status: Default::default() };
         assert_eq!((diff.opts.full_raw, diff.minimum(40)), (full, width));
         assert!(!diff.opts.full_index);
     }
@@ -464,6 +471,55 @@ fn metadata_summary_does_not_need_blob_bodies() {
 }
 
 impl Options {
+    pub(super) fn replace_blobs(&mut self, ctx: &Context<'_>) -> Result<()> {
+        self.replacements = match ctx.repo.layout.format {
+            Format::Sha1 => {
+                let map = crate::ranges::display_overrides(ctx)?;
+                map.has_replacements().then_some(BlobReplacements::Sha1(map))
+            }
+            Format::Sha256 => {
+                let map = crate::ranges::display_overrides(ctx)?;
+                map.has_replacements().then_some(BlobReplacements::Sha256(map))
+            }
+        }
+        .map(std::sync::Arc::new);
+        Ok(())
+    }
+
+    pub(super) fn blob_id<H: HashKind>(&self, id: Id<H>) -> Result<Id<H>> {
+        let bad = || Error::corrupt("replacement hash format mismatch");
+        match self.replacements.as_deref() {
+            None => Ok(id),
+            Some(BlobReplacements::Sha1(map)) => {
+                let resolved = map.resolve(Id::from_bytes(id.as_bytes()).ok_or_else(bad)?)?;
+                Id::from_bytes(resolved.as_bytes()).ok_or_else(bad)
+            }
+            Some(BlobReplacements::Sha256(map)) => {
+                let resolved = map.resolve(Id::from_bytes(id.as_bytes()).ok_or_else(bad)?)?;
+                Id::from_bytes(resolved.as_bytes()).ok_or_else(bad)
+            }
+        }
+    }
+
+    // Keep logical IDs in the queue and format records; only body lookups use replacements.
+    pub(super) fn blob_ids<H: HashKind>(&self, ids: &mut [Id<H>]) -> Result<()> {
+        if self.replacements.is_some() {
+            for id in ids {
+                *id = self.blob_id(*id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn blob_inputs<'a, H: HashKind>(&self, ids: &'a [Id<H>]) -> Result<Cow<'a, [Id<H>]>> {
+        if self.replacements.is_none() {
+            return Ok(Cow::Borrowed(ids));
+        }
+        let mut mapped = ids.to_vec();
+        self.blob_ids(&mut mapped)?;
+        Ok(Cow::Owned(mapped))
+    }
+
     pub(super) fn write_output(&self, out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
         write_prefixed(out, bytes, &self.line_prefix)
     }
@@ -707,7 +763,7 @@ impl Options {
                     options.remerge = true;
                     options.combined_paths = false;
                 }
-                b"-t" if command == Command::Tree => {
+                b"-t" if matches!(command, Command::Tree | Command::Log) => {
                     options.show_trees = true;
                     options.recursive = true;
                 }

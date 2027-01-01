@@ -454,7 +454,18 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 opts.summary = false;
                 opts.diff.push(arg.clone());
             }
-            b"--numstat" | b"--shortstat" | b"--summary" | b"--raw" => {
+            v if matches!(
+                v,
+                b"--numstat"
+                    | b"--shortstat"
+                    | b"--summary"
+                    | b"--raw"
+                    | b"--dirstat"
+                    | b"--dirstat-by-file"
+                    | b"--cumulative"
+            ) || v.starts_with(b"--dirstat=")
+                || v.starts_with(b"--dirstat-by-file=") =>
+            {
                 // An explicit format suppresses the implicit stat, not an explicit one.
                 if opts.summary {
                     opts.stat = false;
@@ -591,7 +602,14 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                     opts.diff.push(value.clone());
                 }
             }
-            [b'-', b'M' | b'C' | b'B' | b'l', ..]
+            b"--patch-with-stat" => {
+                opts.stat = true;
+                opts.summary = false;
+            }
+            v if opts.comparison.interdiff.is_some() && (v == b"--color-words" || v.starts_with(b"--color-words=")) => {
+                return Err(Error::unsupported("format-patch word colour in interdiff"));
+            }
+            [b'-', b'M' | b'C' | b'B' | b'l' | b'I', ..]
             | b"-D"
             | b"--irreversible-delete"
             | b"--no-renames"
@@ -602,12 +620,27 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             | b"--full-index"
             | b"--no-full-index"
             | b"--no-abbrev"
+            | b"--word-diff"
+            | b"--color-moved"
+            | b"--no-color-moved"
+            | b"--color"
+            | b"--color-words"
             | b"--no-color"
             | b"--no-prefix"
             | b"--default-prefix" => opts.diff.push(arg.clone()),
             v if matches!(
                 v.split(|&c| c == b'=').next(),
-                Some(b"--find-renames" | b"--find-copies" | b"--break-rewrites" | b"--abbrev")
+                Some(
+                    b"--find-renames"
+                        | b"--find-copies"
+                        | b"--break-rewrites"
+                        | b"--abbrev"
+                        | b"--word-diff"
+                        | b"--color"
+                        | b"--color-words"
+                        | b"--color-moved"
+                        | b"--color-moved-ws"
+                )
             ) =>
             {
                 opts.diff.push(arg.clone())
@@ -823,7 +856,8 @@ fn series<H: HashKind>(
     } else if opts.cherry_pick || opts.right_only {
         return Err(Error::unsupported("side selection without a symmetric patch range"));
     }
-    if range.tips.is_empty() {
+    // A root's explicit parent set is empty, not an implicit HEAD selection.
+    if range.tips.is_empty() && !opts.revs.iter().any(|rev| rev.ends_with(b"^@")) {
         range.tips.push(ranges::commit(ctx, &store, b"HEAD")?);
     }
     if !opts.root && opts.walk.max_count.is_none() && range.negative.is_empty() && range.tips.len() == 1 {

@@ -85,7 +85,14 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
                 }
                 continue;
             }
-            if arg.starts_with(b"^") || arg.windows(2).any(|s| s == b"..") && !arg.starts_with(b"../") && arg != b".." {
+            if arg.starts_with(b"^")
+                || arg.windows(2).any(|s| s == b"..") && !arg.starts_with(b"../") && arg != b".."
+                || revision::split_path(arg).1.is_none()
+                    && (arg.ends_with(b"^!")
+                        || arg.ends_with(b"^@")
+                        || ranges::parent_range(arg).is_ok_and(|p| p.is_some()))
+                    && (explicit || !ctx.cwd.join(word).exists())
+            {
                 range.add(ctx, &objects, &mut history, arg)?;
                 continue;
             }
@@ -153,7 +160,8 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         let mut active = pending.paths.remove(&pos).ok_or_else(bad)?;
         let commit = history.get(pos)?;
         let (id, tree) = (commit.id, commit.tree);
-        let boundary = opts.limit == Some(0) || excluded.contains(&pos);
+        // The starting commit is processed before the negative walk marks its ancestors.
+        let boundary = opts.limit == Some(0) || pos != tip && excluded.contains(&pos);
         if !boundary {
             opts.limit = opts.limit.map(|n| n.saturating_sub(1));
             parents.clear();
@@ -258,13 +266,21 @@ impl Options {
             let entry = entry?;
             path.truncate(base);
             path.extend_from_slice(entry.name);
-            let selected = self.specs.as_ref().map_or(Ok(true), |spec| spec.matches(path, None))?;
-            let mut recurse = match &self.specs {
-                None => level < self.depth,
-                Some(spec) if self.depth == usize::MAX => spec.has_wildcards() || spec.matches_directory(path, true)?,
-                Some(spec) => spec.descend_at_depth(path, level, self.depth),
+            let directory = entry.item.mode == 0o040000;
+            let selected = match &self.specs {
+                None => true,
+                Some(spec) if directory => {
+                    spec.matches_directory(path, true)? || spec.has_wildcards() && spec.may_match_directory(path, false)
+                }
+                Some(spec) => spec.matches(path, None)?,
             };
-            recurse &= entry.item.mode == 0o040000;
+            let recurse = directory
+                && selected
+                && match &self.specs {
+                    None => level < self.depth,
+                    Some(_) if self.depth == usize::MAX => true,
+                    Some(spec) => spec.descend_at_depth(path, self.depth),
+                };
             if selected && (!recurse || self.trees) {
                 names.push(path.clone());
             }

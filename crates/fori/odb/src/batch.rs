@@ -7,6 +7,14 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 
+/// Pack recency in an ordered series of display metadata requests.
+// shortcut: nested revision lookups do not update this order; share it if their duplicate choices matter.
+#[derive(Default)]
+pub struct StorageOrder<H: HashKind> {
+    catalog: Option<std::sync::Weak<super::pack::Snapshot<H>>>,
+    slots: Vec<usize>,
+}
+
 impl<H: HashKind> ObjectStore<H> {
     pub fn all_ids(&self) -> Result<Vec<Id<H>>> {
         let mut ids = Vec::new();
@@ -57,12 +65,51 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(())
     }
     pub fn storage(&self, id: &Id<H>) -> Result<(u64, Id<H>)> {
+        self.storage_ordered(id, None)
+    }
+
+    /// Report the copy selected by sequential display queries, not a write-side lookup.
+    pub fn display_storage(&self, id: &Id<H>, order: &mut StorageOrder<H>) -> Result<(u64, Id<H>)> {
+        // Pack recency must never promote an alternate ahead of the primary store.
+        if self.dirs().nth(1).is_some() {
+            return self.storage(id);
+        }
+        self.storage_ordered(id, Some(order))
+    }
+
+    fn storage_ordered(&self, id: &Id<H>, mut order: Option<&mut StorageOrder<H>>) -> Result<(u64, Id<H>)> {
         if *id == self.empty_tree {
             return Ok((0, Id::null()));
         }
         let bad = || Error::corrupt("invalid pack offset");
         for refresh in [false, true] {
-            for idx in self.indexes(refresh)?.iter() {
+            let catalog = self.indexes(refresh)?;
+            let preferred = if let Some(state) = &mut order {
+                if state
+                    .catalog
+                    .as_ref()
+                    .is_none_or(|prior| !std::ptr::eq(prior.as_ptr(), std::sync::Arc::as_ptr(&catalog)))
+                {
+                    state.catalog = Some(std::sync::Arc::downgrade(&catalog));
+                    state.slots.clear();
+                    state.slots.extend(0..catalog.indexes.len());
+                }
+                catalog.preferred(id)?.map(|(slot, _)| slot)
+            } else {
+                None
+            };
+            for step in 0..catalog.indexes.len() + usize::from(preferred.is_some()) {
+                let (slot, recency) = if let Some(slot) = preferred.filter(|_| step == 0) {
+                    (slot, None)
+                } else {
+                    let position = step - usize::from(preferred.is_some());
+                    let slot = order.as_ref().map_or(position, |state| state.slots[position]);
+                    if Some(slot) == preferred {
+                        continue;
+                    }
+                    (slot, Some(position))
+                };
+                let Some(idx) = catalog.indexes.get(slot).and_then(super::pack::Slot::loaded) else { continue };
                 let Some(pos) = idx.find(id)? else { continue };
                 let (file, meta) = match crate::open_pack_file(&idx.path) {
                     Ok(f) => f,
@@ -80,7 +127,13 @@ impl<H: HashKind> ObjectStore<H> {
                     Entry::Ref(id) => id,
                     Entry::Ofs(offset) => idx.id(position(offset)?.0)?,
                 };
-                return Ok((end.checked_sub(pos).ok_or_else(bad)?, base));
+                let size = end.checked_sub(pos).ok_or_else(bad)?;
+                if let Some(state) = &mut order
+                    && let Some(position) = recency
+                {
+                    state.slots[..=position].rotate_right(1);
+                }
+                return Ok((size, base));
             }
             for dir in self.dirs() {
                 let path = loose_path(dir, id);

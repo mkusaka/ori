@@ -337,6 +337,7 @@ def main(home):
     ap.add_argument('--only', help='comma-separated commands')
     ap.add_argument('--no-reduce', action='store_true', help='report original calls without rerunning differences')
     ap.add_argument('--json', type=Path, help='also save counts and seed range')
+    ap.add_argument('--refusals', type=argparse.FileType('w'), help='save original refused calls as JSON lines')
     args = ap.parse_args()
     if args.calls < 1 or args.start < 0 or args.jobs < 1:
         ap.error('calls and jobs must be positive, start must be nonnegative')
@@ -368,11 +369,14 @@ def main(home):
             print('timeout', [label for label, out in zip(('git', 'fori'), (a, b)) if out[0] == 'timeout'],
                   argv, file=sys.stderr, flush=True)
             return 'timeout', a, b
+        failed = [bool(re.search(rb'^(fatal|error|usage|BUG|merge-tree):', x[2], re.M)) for x in (a, b)]
         if b'not supported by fori yet' in b[2]:
-            return 'refused', a, b
+            # Negative matches and whitespace findings are valid results, not usage errors.
+            check = argv[0] in ('diff', 'diff-tree', 'log', 'show') and '--check' in argv
+            answered = a[0] == 0 or not failed[0] and (a[0] == 1 or check and a[0] in (2, 3))
+            return ('refused' if answered else 'both-reject'), a, b
         # Compare contents, not compression or timestamps in mail headers.
         a, b = ((code, re.sub(rb'\.\d{10}\.git\.', b'.N.git.', unpacked(out)), err) for code, out, err in (a, b))
-        failed = [bool(re.search(rb'^(fatal|error|usage|BUG):', x[2], re.M)) for x in (a, b)]
         what = [w for w, same in (('status', a[0] == b[0]), ('stdout', a[1] == b[1]),
                                   ('stderr', failed[0] == failed[1])) if not same]
         return ('+'.join(what) or 'same'), a, b
@@ -383,7 +387,7 @@ def main(home):
         head, opts, tail, stdin = command(name, r, repo)
         argv = lambda o, t: head + [w for x in o for w in words(x)] + t
         verdict, a, b = compare(argv(opts, tail), stdin)
-        if not args.no_reduce and verdict not in ('same', 'refused', 'timeout'):
+        if not args.no_reduce and verdict not in ('same', 'refused', 'both-reject', 'timeout'):
             # Drop options, then trailing operands, while the two still differ.
             opts, tail = list(opts), list(tail)
             for items in (opts, tail):
@@ -402,8 +406,12 @@ def main(home):
         for index, name, argv, opts, verdict, a, b, stdin in pool.map(one, range(args.start, args.start + args.calls)):
             calls[name] += 1
             gits[name] += a[0] not in (0, 1)
-            results[verdict if verdict in ('same', 'refused', 'timeout') else 'different'][name] += 1
-            if verdict not in ('same', 'refused', 'timeout'):
+            results[verdict if verdict in ('same', 'refused', 'both-reject', 'timeout') else 'different'][name] += 1
+            if args.refusals and verdict in ('refused', 'both-reject'):
+                print(json.dumps(dict(index=index, argv=argv, stdin=stdin.hex(), reference=a[0],
+                                      diagnostic=b[2].decode(errors='replace').strip(), verdict=verdict)),
+                      file=args.refusals, flush=True)
+            if verdict not in ('same', 'refused', 'both-reject', 'timeout'):
                 key = name, verdict, tuple(sorted(re.sub(r'[0-9a-f]{7,}|\d+', 'N', o.split('=')[0]) for o in opts))
                 found.setdefault(key, [0, index, argv, a, b, stdin])[0] += 1
     for (name, verdict, _), (count, index, argv, a, b, stdin) in found.items():
@@ -412,14 +420,15 @@ def main(home):
         at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
         for label, out, lines in zip(('git ', 'fori'), (a, b), (x, y)):
             print(f'  {label} {out[0]} line {at} {repr(lines[at:at + 2])[:240]!r} {out[2][:200]!r}')
-    print('\ncommand calls different refused timeout git-failed')
+    counts = ('different', 'refused', 'both-reject', 'timeout')
+    print('\ncommand calls', *counts, 'git-failed')
     for name in sorted(calls):
-        print(name, calls[name], *(results[k][name] for k in ('different', 'refused', 'timeout')), gits[name])
-    total = [sum(results[k].values()) for k in ('different', 'refused', 'timeout')]
+        print(name, calls[name], *(results[k][name] for k in counts), gits[name])
+    total = [sum(results[k].values()) for k in counts]
     print('total', sum(calls.values()), *total, sum(gits.values()), 'signatures', len(found))
     if args.json:
         args.json.write_text(json.dumps(dict(seed=args.seed, start=args.start, calls=sum(calls.values()),
-                                             different=total[0], refused=total[1], timeout=total[2])) + '\n')
+                                             different=total[0], refused=total[1], timeout=total[3])) + '\n')
     return 1 if total[0] else 0
 
 

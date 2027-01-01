@@ -1,4 +1,7 @@
-use super::{Mode, Options, trace::Credit};
+use super::{
+    Mode, Options, copies,
+    trace::{Credit, Origins},
+};
 use crate::{for_each_ref::object::date_value, output_error, pretty::Person, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::Commit;
@@ -110,6 +113,8 @@ fn info<H: HashKind>(
 #[derive(Default)]
 struct Widths {
     digits: usize,
+    source_digits: usize,
+    score_digits: usize,
     name: usize,
     path: usize,
     hash: usize,
@@ -128,7 +133,8 @@ impl Widths {
         credit: &Credit<H>,
         meta: &Info,
         opts: &Options,
-        number: usize,
+        (source, number): (usize, usize),
+        (score, refs): (usize, usize),
     ) -> Result<()> {
         let start = out.len();
         if credit.boundary && !opts.blank_boundary && !opts.annotate {
@@ -157,9 +163,15 @@ impl Widths {
             }
             return write!(out, "{number})").map_err(output_error);
         }
+        if opts.score_debug {
+            write!(out, " {score:>width$} {refs:02}", width = self.score_digits).map_err(output_error)?;
+        }
         if self.filename {
             out.push(b' ');
             padded(out, &credit.path, self.path);
+        }
+        if opts.source_number {
+            write!(out, " {source:>width$}", width = self.source_digits).map_err(output_error)?;
         }
         if !opts.silent {
             out.extend_from_slice(b" (");
@@ -199,6 +211,7 @@ pub(super) fn render<H: HashKind>(
     overrides: &fori_history::Overrides<H>,
     data: &[u8],
     mut credits: Vec<Credit<H>>,
+    origins: &Origins<H>,
 ) -> Result<Vec<u8>> {
     let path = opts.path.as_slice();
     if opts.mode != Mode::Incremental {
@@ -224,6 +237,7 @@ pub(super) fn render<H: HashKind>(
     let mut raw = Vec::new();
     let mut converted = Vec::new();
     let mut last = 0;
+    let mut last_source = 0;
     for c in &credits {
         // A commit can contribute more than one file with -C. Only the
         // author is then reusable across groups, not filename or previous.
@@ -241,10 +255,32 @@ pub(super) fn render<H: HashKind>(
             }
         }
         last = last.max(c.span.final_line.saturating_add(c.span.source.len()));
+        last_source = last_source.max(c.span.source.end);
         widths.path = widths.path.max(c.path.len());
         widths.filename |= c.path.as_ref() != path;
     }
+    let mut refs = HashMap::<_, usize>::new();
+    let mut scores = Vec::new();
+    if opts.score_debug {
+        let image = copies::Lines::new(data);
+        let mut visited = HashSet::new();
+        for c in &credits {
+            let score = copies::score(image.slice(&c.span)?);
+            scores.push(score);
+            let mut name = (c.id, c.path.clone());
+            *refs.entry(name.clone()).or_default() += 1;
+            // Every live origin owns one reference to its predecessor.
+            while visited.insert(name.clone())
+                && let Some(previous) = origins.get(&name)
+            {
+                *refs.entry(previous.clone()).or_default() += 1;
+                name = previous.clone();
+            }
+        }
+        widths.score_digits = scores.iter().copied().max().unwrap_or(0).to_string().len();
+    }
     widths.digits = last.to_string().len();
+    widths.source_digits = last_source.to_string().len();
     if opts.mode == Mode::Normal && (opts.long || opts.abbrev == Some(usize::MAX)) {
         // Validate explicit settings without counting packs for the automatic width.
         if !matches!(ctx.repo.config.get("core.abbrev"), None | Some(b"auto")) {
@@ -277,7 +313,8 @@ pub(super) fn render<H: HashKind>(
     let mut out = Vec::new();
     let mut lines = data.split_inclusive(|&b| b == b'\n').enumerate().peekable();
     let mut previous = None;
-    for c in &credits {
+    for (i, c) in credits.iter().enumerate() {
+        let score = scores.get(i).map_or((0, 0), |&s| (s, refs[&(c.id, c.path.clone())]));
         let (meta, single_path) = authors.get(&c.id).ok_or_else(|| Error::corrupt("missing blame author"))?;
         for (offset, source) in c.span.source.clone().enumerate() {
             let dest = c.span.final_line.saturating_add(offset);
@@ -287,7 +324,7 @@ pub(super) fn render<H: HashKind>(
                 if let Some(code) = colour {
                     out.extend_from_slice(code);
                 }
-                widths.line(&mut out, c, meta, opts, number)?;
+                widths.line(&mut out, c, meta, opts, (source.saturating_add(1), number), score)?;
                 if colour.is_some() {
                     out.extend_from_slice(b"\x1b[m");
                 }

@@ -2,7 +2,7 @@ use super::Patch;
 use crate::stage;
 use fori_core::{Error, HashKind, Id, ObjectDigest, ObjectKind, Result};
 use fori_diff::{
-    Item,
+    Item, ReadTrees,
     text::{self, Unified, Workspace},
     tree_to_tree,
 };
@@ -45,8 +45,19 @@ impl Fingerprints<'_> {
         tree: Id<H>,
         headers: bool,
     ) -> Result<Id<H>> {
+        self.compute_in(store, &stage::Store(store), base, tree, headers)
+    }
+
+    pub(super) fn compute_in<H: HashKind>(
+        &mut self,
+        store: &ObjectStore<H>,
+        trees: &impl ReadTrees<H>,
+        base: Option<Id<H>>,
+        tree: Id<H>,
+        headers: bool,
+    ) -> Result<Id<H>> {
         let mut patch = Patch::<H>::default();
-        tree_to_tree(&stage::Store(store), base, Some(tree), |change| {
+        tree_to_tree(trees, base, Some(tree), |change| {
             if let Some(include) = self.include
                 && !include(change.path)?
             {

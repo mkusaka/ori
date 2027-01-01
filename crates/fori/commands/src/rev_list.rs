@@ -32,6 +32,7 @@ pub(crate) struct Listing<'a> {
     pub(crate) revs: Vec<&'a [u8]>,
     input_revs: std::ops::Range<usize>,
     explicit_paths: bool,
+    pub(crate) path_args: &'a [OsString],
     pub(crate) count: bool,
     pub(crate) sides: bool,
     pub(crate) objects: bool,
@@ -60,7 +61,7 @@ pub(crate) struct Listing<'a> {
     human: bool,
     quiet: bool,
     header: Option<crate::log::Encoding>,
-    search: Option<crate::log::MessageFilter>,
+    pub(crate) search: Option<crate::log::MessageFilter>,
     pretty: Option<crate::pretty::Format>,
     no_commit_header: bool,
     parents: bool,
@@ -256,6 +257,7 @@ impl<'a> Listing<'a> {
         let mut first_path = None;
         let list = self;
         let opts = &mut list.walk;
+        let original = args;
         let total = args.len();
         let mut args = args.iter().map(|s| s.as_bytes());
         while let Some(arg) = args.next() {
@@ -302,6 +304,7 @@ impl<'a> Listing<'a> {
                     list.anchors.push(name);
                 }
                 _ if walk_limit(opts, arg, &mut args)? => (),
+                _ if let Some(mode) = arg.strip_prefix(b"--date=") => crate::diff_tree::date_mode(mode)?,
                 _ if arg.starts_with(b"--") && arg.contains(&b'=') => {
                     let mut pair = arg.splitn(2, |&b| b == b'=');
                     let key = pair.next().unwrap_or_default();
@@ -365,6 +368,7 @@ impl<'a> Listing<'a> {
                 _ => list.revs.push(arg),
             }
         }
+        list.path_args = &original[total - args.len() - usize::from(first_path.is_some())..];
         let paths = first_path.into_iter().chain(args);
         if paths.clone().next().is_some() && ctx.repo.config.pathspec_defaults.icase()?
             || paths.clone().any(|path| path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b)))
@@ -785,7 +789,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                     list.pretty = Some(format);
                 }
-                value if let Some(mode) = value.strip_prefix(b"--date=") => date = Some(mode),
+                value if let Some(mode) = value.strip_prefix(b"--date=") => {
+                    crate::diff_tree::date_mode(mode)?;
+                    date = Some(mode);
+                }
                 b"-z" => list.nul = true,
                 b"--oneline" => {
                     abbrev_commit = true;
@@ -875,12 +882,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if let Some(enabled) = colour {
             fmt.colour = ctx.colour("diff")?.force(enabled);
         }
-    } else if colour.is_some() || date.is_some() {
-        return Err(Error::unsupported("rev-list formatting without pretty"));
+    } else if colour.is_some() {
+        return Err(Error::unsupported("rev-list colour without pretty"));
+    } else if bitmap && disk_usage && date.is_some() {
+        return Err(Error::unsupported("rev-list date with bitmap disk usage"));
     }
-    if (list.search.is_some() || list.pretty.is_some())
-        && (list.verify || test_bitmap || bitmap && list.search.is_some())
-    {
+    // A limited non-count walk cannot use Git's bitmap traversal. Disk
+    // usage and counting have separate bitmap paths, so leave those guarded.
+    let bitmap_search =
+        bitmap && list.search.is_some() && (list.walk.max_count.is_none() || list.count || disk_usage || incremental);
+    if (list.search.is_some() || list.pretty.is_some()) && (list.verify || test_bitmap || bitmap_search) {
         return Err(Error::unsupported("modified message or pretty walk"));
     }
     list.objects |= list.verify;
@@ -949,7 +960,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && list.walk == Options::default()
         && !list.in_order
         && list.no_walk.is_none();
-    if (disk_usage || test_bitmap) && (header || parents || children || abbrev_commit)
+    if disk_usage && (header || parents || children)
+        || test_bitmap && (header || parents || children || abbrev_commit)
         || (list.bitmap || disk_usage || test_bitmap) && (missing != objects::Missing::Error || list.sides || quiet)
     {
         return Err(Error::unsupported("modified bitmap or disk usage walk"));
@@ -984,7 +996,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.children = children;
     list.walk.rewrite_parents = parents || children && list.has_paths();
     list.parents = parents;
-    if timestamp && (test_bitmap || disk_usage) {
+    if timestamp && test_bitmap {
         return Err(Error::unsupported("timestamp with alternate revision output"));
     }
     list.timestamp = timestamp;

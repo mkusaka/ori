@@ -136,6 +136,7 @@ pub(super) fn diff_value(word: &[u8]) -> bool {
                     | b"--ignore-matching-lines"
                     | b"--src-prefix"
                     | b"--dst-prefix"
+                    | b"--word-diff-regex"
                     | b"--output-indicator-new"
                     | b"--output-indicator-old"
                     | b"--output-indicator-context"
