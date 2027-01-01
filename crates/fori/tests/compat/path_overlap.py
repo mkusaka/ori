@@ -4144,8 +4144,8 @@ def recursive_fetch_peers(base, trace, table):
         forced_fetch_peer(base/'forced', trace, table, seed, tip, case)
         if case != 'early':
             forced_fetch_peer(base/'flat', trace, table, seed, tip, case, recursive=False)
-    refusals = ('no-fetch', 'staged-link', 'existing-link', 'incoming-link', 'dirty')
-    for case in (*refusals, 'prepared', 'stage', 'pin', 'manifest', 'checkout', 'unrelated', 'clean'):
+    refusals = ('no-fetch', 'staged-link', 'existing-link', 'incoming-link')
+    for case in (*refusals, 'dirty', 'prepared', 'stage', 'pin', 'manifest', 'checkout', 'unrelated', 'clean'):
         r = Repo(base/case, FORI, trace, table, seed=seed)
         target = nested if case == 'incoming-link' else tip
         r.git(middle + 'update-index --cacheinfo 160000,' + target + ',deep/sub')
@@ -4182,6 +4182,12 @@ def recursive_fetch_peers(base, trace, table):
             result = r.run(command, exe=FORI)
             check(result.returncode == 128 and state() == before, (case, result.stderr))
             unpublished()
+        elif case == 'dirty':
+            # The fetch and the parent's checkout remain, the edited child stays where it was.
+            result = r.run(command, exe=FORI)
+            check(result.returncode == 1 and payload.read_bytes() == b'keep\n', (case, result.stderr))
+            check(r.git(middle + 'rev-parse :deep/sub').decode() == tip, case)
+            check(r.git(leaf + 'rev-parse HEAD').decode() == r.b and r.git(leaf + 'rev-parse origin/main').decode() == tip, case)
         else:
             saved = []
 

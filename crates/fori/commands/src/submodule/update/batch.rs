@@ -299,7 +299,8 @@ impl<H: HashKind> Checkout<H> {
 pub(super) enum Prepared<H: HashKind> {
     Local(Id<H>),
     Blocked,
-    Fetch(Box<PreparedUpdate<H>>),
+    // The flag says that local changes block the checkout: publish only the fetch, as Git does.
+    Fetch(Box<PreparedUpdate<H>>, bool),
 }
 
 impl<H: HashKind> Move<H> {
@@ -327,6 +328,7 @@ impl<H: HashKind> Move<H> {
             }
         };
         let mut target = Prepared::Local(id);
+        let mut blocked = false;
         if (group || fetch.is_some()) && (force || head != Some(id)) {
             let before = head.ok_or_else(|| Error::unsupported("submodule update on unborn branch"))?;
             if let Some(pending) = &fetch {
@@ -341,10 +343,9 @@ impl<H: HashKind> Move<H> {
                 checkout.inspect_target(&child, &objects, id, &image.index, true, opts)?;
                 let clear = switch::probe_submodule_update(&child, &objects, before, id, force)?;
                 child.repo.layout.alternates.pop();
-                // Git reports this checkout and exits 1 after fetching; nothing is published here.
                 if !clear {
                     super::checkout_failure(id, &display)?;
-                    return Ok(Move { repo: child.repo, dir, head, checkout, target: Prepared::Blocked, display });
+                    blocked = true;
                 }
             } else if !switch::probe_submodule_update(&child, &objects, before, id, force)? {
                 super::checkout_failure(id, &display)?;
@@ -352,7 +353,7 @@ impl<H: HashKind> Move<H> {
             }
         }
         if let Some(pending) = fetch {
-            target = Prepared::Fetch(Box::new(pending));
+            target = Prepared::Fetch(Box::new(pending), blocked);
         }
         Ok(Move { repo: child.repo, dir, head, checkout, target, display })
     }

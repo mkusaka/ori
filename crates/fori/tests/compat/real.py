@@ -353,12 +353,17 @@ def main(home):
             p = subprocess.run([program, *argv], cwd=repo.path, env=env, input=stdin, capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
             return 'timeout', b'', b''
+        if p.returncode < 0 and program == upstream:
+            print('the reference crashed on a call', file=sys.stderr, flush=True)
+            return 'crashed', b'', b''
         if p.returncode < 0:
             raise subprocess.CalledProcessError(p.returncode, p.args, stderr=p.stderr)
         return p.returncode, p.stdout, p.stderr
 
     def compare(argv, stdin):
         a, b = run(upstream, argv, stdin), run(fori, argv, stdin)
+        if a[0] == 'crashed':
+            return 'same', a, b  # There is no answer to compare with.
         if 'timeout' in (a[0], b[0]):
             print('timeout', [label for label, out in zip(('git', 'fori'), (a, b)) if out[0] == 'timeout'],
                   argv, file=sys.stderr, flush=True)

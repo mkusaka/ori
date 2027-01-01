@@ -616,9 +616,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                     continue;
                 }
                 batch::Prepared::Local(id) => id,
-                batch::Prepared::Fetch(pending) => {
+                batch::Prepared::Fetch(pending, blocked) => {
                     let id = pending.target();
                     let published = pending.publish(&mut child)?;
+                    if blocked {
+                        if plan.strategy.is_some() {
+                            return Ok(ExitStatus::Failure);
+                        }
+                        result = ExitStatus::Failure;
+                        continue;
+                    }
                     // Even a no-op must revalidate the checkout after fetch publication.
                     verify(&child.repo)?;
                     match published {
