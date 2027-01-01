@@ -208,7 +208,7 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
         };
     }
     if opts.source != Source::Directory || !opts.revisions.is_empty() {
-        return Err(Error::invalid("not a git repository"));
+        return Err(Error::invalid(crate::options::NO_REPOSITORY));
     }
     if let Some(path) = opts.paths.iter().find(|path| {
         path.as_bytes().split(|&b| b == b'/').find(|part| !part.is_empty() && *part != b".") == Some(b"..")

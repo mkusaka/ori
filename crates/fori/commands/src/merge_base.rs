@@ -94,7 +94,14 @@ fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8
                 }
             }
         }
-        let tip = ranges::commit(ctx, &store, rest.first().copied().unwrap_or(b"HEAD"))?;
+        let target = rest.first().copied().unwrap_or(b"HEAD");
+        let tip = ranges::commit(ctx, &store, target).map_err(|error| {
+            if revision::is_missing(&error) {
+                Error::invalid(format!("Not a valid object name: '{}'", String::from_utf8_lossy(target)))
+            } else {
+                error
+            }
+        })?;
         let Some(id) = history.fork_point(tip, reference.id, &candidates)? else { return Ok(ExitStatus::Failure) };
         ctx.line(id.hex().as_bytes())?;
         return Ok(ExitStatus::Success);

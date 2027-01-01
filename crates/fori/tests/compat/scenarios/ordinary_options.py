@@ -4035,7 +4035,35 @@ def receive_verbose(r):
     yield step('index-pack', '--stdin', '-v', '--fix-thin', '--keep=receive', data=pack)
 
 
+def detached_pack_filter(r):
+    seed(r)
+    yield step('pack-objects', '--revs', '--stdout', '--thin', '--quiet', '--filter', 'blob:none', '--non-empty')
+
+
+def script_diagnostics(r):
+    r.cwd = r.base
+    yield step('rev-parse', '--show-toplevel')
+    yield step('hash-object', '-w', '--stdin', data=b'sample\n')
+    yield step('grep', 'needle')
+    yield step('apply', '--index', 'missing.patch')
+    r.cwd = r.root
+    yield step('show', 'HEAD')
+    yield step('archive', '--format=tar', 'HEAD')
+    seed(r)
+    yield step('log', 'absent-ref')
+    yield step('rev-list', '--count', 'absent-ref')
+    yield step('merge-base', 'HEAD', 'absent-ref')
+    yield step('merge-base', '--fork-point', 'main', 'absent-ref')
+    yield step('cat-file', 'commit', 'absent-ref')
+    r.setup('branch', 'a')
+    yield step('diff', '--name-only', 'a')
+    yield step('diff', '--name-only', 'a', '--')
+    yield step('diff', '--name-only', '--', 'a')
+
+
 cases = {'options.end-of-options': end_of_options,
+         'options.script-diagnostics': script_diagnostics,
+         'options.detached-pack-filter': detached_pack_filter,
          'options.receive-verbose': receive_verbose,
          'options.history-output': history_output,
          'options.revision-walk': revision_walk_options,

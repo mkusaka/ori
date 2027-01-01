@@ -352,8 +352,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some((opts, files)) = cli_options(&ctx.config, args)? else { return Ok(ExitStatus::Fatal) };
-    if opts.target != Target::Worktree || opts.three || opts.intent {
-        return Err(Error::invalid("not a git repository"));
+    let requires_repository = match opts.target {
+        _ if opts.three => Some("--3way"),
+        Target::Both => Some("--index"),
+        Target::Cached => Some("--cached"),
+        Target::Worktree => None,
+    };
+    if let Some(flag) = requires_repository {
+        eprintln!("error: '{flag}' outside a repository");
+        return Ok(ExitStatus::Fatal);
+    }
+    if opts.intent {
+        return Err(Error::invalid(crate::options::NO_REPOSITORY));
     }
     let quote = ctx.config.boolean("core.quotepath", true)?;
     let (status, report) = process(None, &ctx.cwd, opts, files, quote)?;

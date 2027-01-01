@@ -120,7 +120,7 @@ pub(super) fn is_missing(error: &Error) -> bool {
 }
 
 pub(super) fn invalid_object(spec: &[u8], error: Error) -> Error {
-    if message_search(spec) && is_missing(&error) {
+    if is_missing(&error) {
         return Error::invalid(format!("Not a valid object name {}", String::from_utf8_lossy(spec)));
     }
     error

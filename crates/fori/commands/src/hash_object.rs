@@ -76,7 +76,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some(o) = parse(args)? else { return Ok(ExitStatus::Usage) };
     if o.write {
-        return Err(Error::invalid("not a git repository"));
+        return Err(Error::invalid(crate::options::NO_REPOSITORY));
     }
     process::<Sha1>(&o, &ctx.cwd, ctx.out, None, |_, _| Ok(()))
 }

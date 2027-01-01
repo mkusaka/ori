@@ -210,7 +210,13 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     // As in Git, an archive does not hash packed bodies again.
     let mut objects = ctx.display_objects::<H>()?;
     objects.reuse_display_bodies();
-    let rev = revision::resolve::<H>(ctx, name)?;
+    let rev = revision::resolve::<H>(ctx, name).map_err(|error| {
+        if revision::is_missing(&error) {
+            Error::invalid(format!("not a valid object name: {}", String::from_utf8_lossy(name)))
+        } else {
+            error
+        }
+    })?;
     let mut raw = Vec::new();
     let (id, kind) = peel(&objects, rev.id, Peel::Tags, &mut raw)?;
     let mut origin = None;

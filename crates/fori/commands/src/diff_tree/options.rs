@@ -731,6 +731,16 @@ impl Options {
                     {
                         check_dashed_revision(ctx, arg, explicit)?;
                     }
+                    let file = !explicit
+                        && ctx.is_some_and(|ctx| ctx.repo.layout.worktree.is_some())
+                        && cwd.join(std::ffi::OsStr::from_bytes(arg)).symlink_metadata().is_ok();
+                    if file
+                        && command == Command::Diff
+                        && let Some(ctx) = ctx
+                        && crate::rev_list::resolves(ctx, arg)?
+                    {
+                        return Err(crate::revision::ambiguous_argument(arg, "both revision and filename"));
+                    }
                     if !explicit
                         && (command != Command::Log
                             && !arg.contains(&b':')
@@ -740,8 +750,7 @@ impl Options {
                             || command == Command::Diff
                                 && !revs.is_empty()
                                 && (arg.starts_with(b":!") || arg.starts_with(b":(exclude)"))
-                            || ctx.is_some_and(|ctx| ctx.repo.layout.worktree.is_some())
-                                && cwd.join(std::ffi::OsStr::from_bytes(arg)).symlink_metadata().is_ok())
+                            || file)
                     {
                         if operands_only
                             && let Some(flag) = iter.clone().map(|a| a.as_bytes()).find(|a| a.starts_with(b"-"))

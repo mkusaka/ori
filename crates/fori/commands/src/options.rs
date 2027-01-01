@@ -74,6 +74,8 @@ impl<'a> Flags<'a> {
     }
 }
 
+pub(super) const NO_REPOSITORY: &str = "not a git repository (or any of the parent directories): .git";
+
 pub(super) fn short_typo(word: &[u8], names: &[&[u8]]) -> bool {
     let [b'-', arg @ ..] = word else { return false };
     if arg.len() < 3 || !(arg.starts_with(b"no-") || names.iter().any(|name| name.starts_with(arg))) {
@@ -789,6 +791,9 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                     && let Some(operation) = crate::cat_file::compat::Operation::parse(name, args.as_slice()) =>
             {
                 return operation.read(&cwd, &options, std::io::stdin().lock(), out);
+            }
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "not a git repository") => {
+                return Err(Error::invalid(NO_REPOSITORY));
             }
             Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("invalid value for 'extensions.refstorage':")) =>
             {

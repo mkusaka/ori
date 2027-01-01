@@ -114,7 +114,8 @@ pub(super) fn run_with_boundary(
         .map_err(|_| Error::invalid("pack.window"))?;
     opts.depth =
         usize::try_from(ctx.repo.config.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?;
-    for arg in args {
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
         match arg.as_bytes() {
             b"--stdout" => plan.stdout = true,
             b"--revs" => plan.revs = true,
@@ -188,7 +189,11 @@ pub(super) fn run_with_boundary(
             b"--include-tag" => plan.include_tag = true,
             b"--no-include-tag" => plan.include_tag = false,
             b"--no-filter" => plan.filter = None,
-            bytes if let Some(raw) = bytes.strip_prefix(b"--filter=") => {
+            bytes if bytes == b"--filter" || bytes.starts_with(b"--filter=") => {
+                let Some(raw) = bytes.strip_prefix(b"--filter=").or_else(|| words.next().map(|a| a.as_bytes())) else {
+                    eprintln!("error: option `filter' requires a value");
+                    return crate::help::usage_error(b"pack-objects");
+                };
                 plan.filter.get_or_insert_default().add(ctx, raw)?;
             }
             bytes if let Some(raw) = bytes.strip_prefix(b"--max-pack-size=") => {
