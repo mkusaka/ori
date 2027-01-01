@@ -4234,9 +4234,11 @@ def stash_reset(base, trace):
     check(p.returncode == 128 and tip.encode() in p.stderr and r.oid('stash') == tip, p.stderr)
     check(r.oid('stash^') == r.b == r.oid() and r.git('show stash:two') == b'saved', tip)
     check(r.git('show stash^3:extra') == b'untracked edit' and not (r.root/'extra').exists(), tip)
-    check((r.root/'two').read_bytes() == b'two\n' and r.oid(':two') == r.oid('HEAD:two'), 'lost reset output')
+    # The reset takes its output back: the edit is in the worktree and in the stash.
+    check((r.root/'two').read_bytes() == b'saved\n' and r.oid(':two') == r.oid('HEAD:two'), 'lost reset input')
     r.run(args[1:], exe=FORI).check_returncode()
-    check(r.oid('stash') == tip and r.git('reflog show --format=%H stash') == tip.encode(), 'duplicate stash')
+    check((r.root/'two').read_bytes() == b'two\n' and r.git('show stash:two') == b'saved', 'retry did not reset')
+    check(r.oid('stash@{1}') == tip, 'lost first stash')
     r.git('fsck --strict')
 
 

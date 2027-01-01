@@ -695,6 +695,12 @@ fi
 ''')
             hook.chmod(0o755)
             result = r.run(cmd, answers, exe=FORI)
+            if case == 'changed':
+                # Another writer moved the stash first. As in Git, both entries stay.
+                check(result.returncode == 0 and (r.dot/'swapped').read_bytes() == b'yes\n', (case, result.stderr))
+                check(r.git('show refs/stash:two') == b'pending' and r.oid('refs/stash@{1}') == r.oid(), case)
+                r.git('fsck --strict')
+                continue
             check(result.returncode == 128 and (r.dot/'swapped').read_bytes() == b'yes\n', (case, result.stderr))
             observed = (r.dot/'observed').read_text().split()
             check(observed[0] == (old if case == 'clear' else '0' * len(old)), (case, observed))
