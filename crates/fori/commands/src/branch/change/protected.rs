@@ -100,13 +100,14 @@ impl Protected {
                 uses.owners.push((wt.root.clone(), true));
                 uses.operation(&start)?;
             }
-            uses.owners.push((wt.root, false));
             let head = RefName::new(&wt.head)?;
             // A rename retargets only worktrees with the exact source spelling.
             let retarget = moving.is_some()
                 && matches!(store.read(head)?, Some(Target::Symbolic(s)) if Some(s.as_slice()) == moving);
-            if !wt.bare && !retarget {
-                uses.insert(store.resolve(head)?.name)?;
+            let name = if !wt.bare && !retarget { wt.head_branch(store)? } else { None };
+            uses.owners.push((wt.root, false));
+            if let Some(name) = name {
+                uses.insert(name)?;
             }
             for file in ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs"] {
                 if finishing_rebase && wt.dir == layout.git_dir && file == "rebase-merge/update-refs" {

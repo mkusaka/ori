@@ -724,6 +724,28 @@ def stash_keep_peer_edit(r):
         r.refusal = r.snapshot()
 
 
+@case('stash-push-race')
+@case('stash-push-race-table', True)
+def stash_push_race(r):
+    r.git('worktree add -q -b peer ../peer')
+    (r.root / 'one').write_text('A\n')
+    (r.base / 'peer/two').write_text('B\n')
+    gate = 'tables.list.lock' if (r.dot / 'reftable').exists() else 'refs/stash.lock'
+    r.overlap('stash push -qm A', 'create ' + gate, '-C ../peer stash push -qm B', pause_candidate=True)
+    r.expect(r.git('stash list --format=%gs') == b'On main: A\nOn peer: B', 'lost stash entry')
+    r.expect((r.root / 'one').read_text() == 'one\n' and (r.base / 'peer/two').read_text() == 'two\n',
+             'stashed change stayed in a worktree')
+
+
+@case('switch-worktree-removed-table', True)
+def switch_worktree_removed(r):
+    r.git('branch side ' + r.a)
+    r.git('worktree add -q -b peer ../peer')
+    r.overlap('switch -q side', 'open worktrees/peer/reftable/tables.list', 'worktree remove ../peer',
+              pause_candidate=True)
+    r.expect(r.git('symbolic-ref HEAD') == b'refs/heads/side', 'did not switch')
+
+
 @case('stash-last')
 @case('stash-last-table', True)
 @case('stash')

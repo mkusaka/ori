@@ -59,6 +59,15 @@ impl Registration {
     pub(crate) fn is_main(&self) -> bool {
         self.main
     }
+
+    /// The name HEAD leads to, or nothing if another writer removed this worktree since it was listed.
+    pub(crate) fn head_branch<H: HashKind>(&self, store: &dyn RefStore<H>) -> Result<Option<Vec<u8>>> {
+        match store.resolve(RefName::new(&self.head)?) {
+            Ok(resolved) => Ok(Some(resolved.name)),
+            Err(e) if e.is_not_found() && !self.main && !self.root.join(".git").exists() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -244,7 +253,8 @@ fn check_branch_in<H: HashKind>(
         if wt.bare || skip == Some(wt.dir.as_path()) {
             continue;
         }
-        let mut occupied = store.resolve(RefName::new(&wt.head)?)?.name == branch;
+        let Some(head) = wt.head_branch(store)? else { continue };
+        let mut occupied = head == branch;
         let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
         for file in ["rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"] {
             if file == "BISECT_START" && !wt.dir.join("BISECT_LOG").exists() {

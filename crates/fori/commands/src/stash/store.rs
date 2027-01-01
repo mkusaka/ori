@@ -33,6 +33,20 @@ pub(super) fn publish<H: HashKind>(
     id: Id<H>,
     message: &[u8],
 ) -> Result<()> {
+    let mut previous = previous;
+    // Another push may move the stash first. Git appends to whatever is there, so read the tip again
+    // and expect that one; the bound ends a publication which keeps losing the race.
+    for _ in 0..64 {
+        let result = append(ctx, store, previous, id, message, &[id]);
+        if result.is_ok() || result.as_ref().is_err_and(|err| err.is_ref_published()) {
+            return result;
+        }
+        let now = revision::refs::<H>(&ctx.repo.layout).and_then(|live| tip(&*live));
+        match now {
+            Ok(now) if now != previous && now != Some(id) => previous = now,
+            _ => return result,
+        }
+    }
     append(ctx, store, previous, id, message, &[id])
 }
 
