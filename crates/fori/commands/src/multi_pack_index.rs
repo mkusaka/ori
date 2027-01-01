@@ -1010,6 +1010,11 @@ impl Existing {
         if !old.iter().any(|p| self.members.contains(pack_name(&p.pack.path))) {
             return Ok(Some(self.stamp));
         }
+        self.remove(dir)?;
+        Ok(None)
+    }
+    /// Removes the index which was read, and no other, with its own sidecars.
+    fn remove(self, dir: &Path) -> Result<()> {
         let path = dir.join("multi-pack-index");
         let _lock = Lock::take(&path, FileMode::Normal)?;
         if !self.stamp.matches(&path) || Stamp::get(&dir.join("multi-pack-index.d/multi-pack-index-chain"))?.is_some() {
@@ -1021,7 +1026,7 @@ impl Existing {
                 fs::remove_file(&side).map_err(|e| Error::io("remove MIDX sidecar", &side, e))?;
             }
         }
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -1493,6 +1498,50 @@ fn sidecar_cleanup_keeps_what_is_still_claimed() -> std::result::Result<(), Box<
 
     run(installed);
     assert_eq!(kept.map(|(path, _)| path.exists()), [true, true, true, false]);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn invalidation_removes_only_what_was_read() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("fori-midx-invalidate-{}", std::process::id()));
+    fs::create_dir_all(dir.join("multi-pack-index.d"))?;
+    let (index, side) = (dir.join("multi-pack-index"), dir.join("multi-pack-index-a.bitmap"));
+    let chain = dir.join("multi-pack-index.d/multi-pack-index-chain");
+    let stamp = |path: &Path| Stamp::get(path)?.ok_or_else(|| Error::invalid("no file"));
+    let read = || -> Result<Existing> {
+        for path in [&index, &side] {
+            fs::write(path, b"old").map_err(|e| Error::io("write", path, e))?;
+        }
+        Ok(Existing {
+            stamp: stamp(&index)?,
+            members: Default::default(),
+            sidecars: vec![(side.clone(), stamp(&side)?)],
+        })
+    };
+
+    let old = read()?;
+    fs::write(&index, b"a peer's index")?;
+    assert!(old.remove(&dir).is_err() && index.exists() && side.exists());
+
+    let old = read()?;
+    fs::write(&chain, b"peer")?;
+    assert!(old.remove(&dir).is_err() && index.exists() && side.exists());
+    fs::remove_file(&chain)?;
+
+    let old = read()?;
+    fs::write(dir.join("multi-pack-index.lock"), b"")?;
+    assert!(old.remove(&dir).is_err() && index.exists() && side.exists());
+    fs::remove_file(dir.join("multi-pack-index.lock"))?;
+
+    // A sidecar rewritten since is another writer's.
+    let old = read()?;
+    fs::write(&side, b"a peer's bitmap")?;
+    old.remove(&dir)?;
+    assert!(!index.exists() && side.exists());
+    read()?.remove(&dir)?;
+    assert!(!index.exists() && !side.exists());
     fs::remove_dir_all(dir)?;
     Ok(())
 }

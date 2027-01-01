@@ -1290,3 +1290,99 @@ impl Drop for Guard {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn temporaries_which_changed_or_are_still_owned_stay() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = std::env::temp_dir().join(format!("fori-gc-temporaries-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let (path, private) = (dir.join("tmp_pack"), dir.join(".claim"));
+    let rewrite = |at: &Path| -> std::io::Result<()> {
+        let modified = fs::metadata(at)?.modified()?;
+        fs::write(at, b"new")?;
+        fs::File::options().write(true).open(at)?.set_modified(modified)
+    };
+    // The ownership check is made before the claim, after it and before the removal: a peer acts there.
+    let retire = |call: u32, peer: &dyn Fn() -> Result<()>| -> std::result::Result<_, Box<dyn std::error::Error>> {
+        fs::write(&path, b"old")?;
+        let stamp = Stamp::from_metadata(&fs::metadata(&path)?);
+        let calls = std::cell::Cell::new(0);
+        let done = Temporary::retire_file(&path, &private, stamp, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == call { peer() } else { Ok(()) }
+        });
+        assert!(!private.exists());
+        let left = fs::read(&path).ok();
+        let _ = fs::remove_file(&path);
+        Ok((done.is_ok(), left))
+    };
+    let io = |e| Error::io("peer", &path, e);
+    let old = || Some(b"old".to_vec());
+    assert_eq!(retire(0, &|| Ok(()))?, (true, None));
+    assert_eq!(retire(1, &|| fs::write(&path, b"longer").map_err(io))?, (true, Some(b"longer".to_vec())));
+    // The same inode, length and modification time.
+    assert_eq!(retire(2, &|| rewrite(&private).map_err(io))?, (true, Some(b"new".to_vec())));
+    assert_eq!(retire(2, &|| fs::hard_link(&private, dir.join("peer")).map_err(io))?, (true, old()));
+    fs::remove_file(dir.join("peer"))?;
+    assert_eq!(retire(3, &|| fs::write(&private, b"longer").map_err(io))?, (true, Some(b"longer".to_vec())));
+    assert_eq!(retire(3, &|| Err(Error::invalid("taken over")))?, (false, old()));
+
+    // A changed entry of a staging directory stops its removal.
+    let staging = dir.join("tmp_objdir-a");
+    fs::create_dir(&staging)?;
+    fs::write(staging.join("object"), b"old")?;
+    let handle = Staged::open(rustix::fs::CWD, staging.as_os_str())?;
+    let tree = Staged::capture(&handle, 0, &mut 8)?;
+    fs::write(staging.join("object"), b"longer")?;
+    assert_eq!(Staged::clear(&handle, &tree, &|| Ok(())), Err(Errno::BUSY));
+    assert_eq!(fs::read(staging.join("object"))?, b"longer");
+
+    // A directory swapped for another of its name while it is emptied is left alone.
+    let staging_sub = staging.join("sub");
+    fs::create_dir(&staging_sub)?;
+    for name in ["a", "b"] {
+        fs::write(staging_sub.join(name), b"old")?;
+    }
+    fs::remove_file(staging.join("object"))?;
+    let moved = dir.join("moved");
+    let tree = Staged::capture(&handle, 0, &mut 8)?;
+    let calls = std::cell::Cell::new(0);
+    let swap = || {
+        calls.set(calls.get() + 1);
+        // The second check is the first one made inside the subdirectory.
+        if calls.get() == 2 {
+            fs::rename(&staging_sub, &moved).and_then(|()| fs::create_dir(&staging_sub)).map_err(|_| Errno::IO)?;
+        }
+        Ok(())
+    };
+    assert_eq!(Staged::clear(&handle, &tree, &swap), Err(Errno::BUSY));
+    assert!(staging_sub.is_dir() && moved.join("a").exists() && moved.join("b").exists());
+
+    let mut child = std::process::Command::new("true").spawn()?;
+    let dead = child.id();
+    child.wait()?;
+    let live = std::process::id();
+    let [stale, fresh, object, own, linked, unrelated] =
+        ["tmp_a", "tmp_b", "tmp_obj_c", "tmp_fori_d", "tmp_e", "pack-f"].map(|name| dir.join(name));
+    for file in [&stale, &fresh, &object, &own, &linked, &unrelated] {
+        fs::write(file, b"x")?;
+    }
+    fs::hard_link(&linked, dir.join("peer"))?;
+    let now = SystemTime::now();
+    fs::File::options().write(true).open(&fresh)?.set_modified(now + std::time::Duration::from_secs(3600))?;
+    for name in ["tmp_objdir-incoming-g", "tmp_objdir-transaction-h"].map(std::ffi::OsString::from) {
+        fs::create_dir(dir.join(name))?;
+    }
+    for pid in [live, dead] {
+        fs::create_dir(dir.join(std::ffi::OsString::from_vec(format!("tmp_objdir-fori-{pid}-i").into_bytes())))?;
+    }
+    let expiry = now.duration_since(UNIX_EPOCH)?.as_secs() + 60;
+    let mut found: Vec<_> = stale_temporaries(&dir, expiry)?.into_iter().map(|t| t.path).collect();
+    found.sort();
+    let mut expected = vec![stale, staging, dir.join(format!("tmp_objdir-fori-{dead}-i"))];
+    expected.sort();
+    assert_eq!(found, expected);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

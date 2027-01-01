@@ -2171,3 +2171,36 @@ fn a_replaced_reservation_publishes_and_deletes_nothing() -> Test {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn a_forced_rename_keeps_a_reflog_replaced_since_it_was_prepared() -> Test {
+    let repo = fixture("sha1", false, "replaced-reflog")?;
+    repo.git(&["branch", "old"]);
+    repo.git(&["branch", "new"]);
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let old = RefName::new(b"refs/heads/old")?;
+    let new = RefName::new(b"refs/heads/new")?;
+    let id = store.resolve(old)?.id.ok_or("missing test ref")?;
+    let edit =
+        |name, change| Edit { name, change, expected: Expected::Any, follow: Follow::NoDeref, message: b"rename" };
+    let edits = [
+        Edit { expected: Expected::Id(id), ..edit(old, Change::Delete) },
+        Edit { expected: Expected::Id(id), ..edit(new, Change::Set(id)) },
+    ];
+    let tx = Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Existing,
+        hook: None,
+    };
+    let prepared = store.prepare_relocation(tx, fori_refs::Relocation::Branch)?;
+    let log = root.join("logs/refs/heads/new");
+    fs::remove_file(&log)?;
+    fs::write(&log, b"peer")?;
+    assert!(prepared.commit().is_err());
+    assert_eq!(fs::read(&log)?, b"peer");
+    assert_eq!(store.resolve(old)?.id, Some(id));
+    Ok(())
+}

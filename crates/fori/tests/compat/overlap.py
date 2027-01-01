@@ -2032,6 +2032,7 @@ def cruft_size(r):
 @case('gc-archive')
 @case('gc-archive-peer')
 @case('gc-archive-root')
+@case('gc-archive-swap')
 def gc_archive(r):
     archive = r.base / 'pack'
     archive.mkdir()
@@ -2050,8 +2051,10 @@ def gc_archive(r):
         check(r.git(['verify-pack', '-v', table.with_suffix('.idx')]).split()[0].decode() == oid, 'wrong archive')
         check(int.from_bytes(table.read_bytes()[12:16], 'big') == age, 'lost archived age')
         if conflict:
-            if r.name == 'gc-archive-peer':
+            if r.name in ('gc-archive-peer', 'gc-archive-swap'):
                 table.rename(archive / 'peer')
+                if r.name == 'gc-archive-swap':
+                    table.write_bytes((archive / 'peer').read_bytes())
             else:
                 r.git('update-ref refs/tags/rescue ' + oid)
             r.refusal = r.snapshot()
@@ -2059,8 +2062,37 @@ def gc_archive(r):
     r.overlap(cmd, point, 'branch peer HEAD', pause_candidate=True, receipt=inspect, success=(not conflict, True))
     if conflict:
         check(r.git('cat-file blob ' + oid) == b'only in old cruft', 'lost object after archive changed')
+        # Later guards refuse too: only the link check can tell a copy from the file it linked.
+        if r.name == 'gc-archive-swap':
+            check(b'changed during link publication' in r.gated_stderr, r.gated_stderr)
     else:
         check(r.run('cat-file -e ' + oid).returncode, 'expired object still present')
+
+
+@case('gc-archive-late')
+def gc_archive_late(r):
+    # An archive which changes between two expirations must stop the second.
+    archive = r.base / 'pack'
+    archive.mkdir()
+    blob = r.git('hash-object -w --stdin', b'only in old cruft').decode()
+    tree = r.git('mktree', f'100644 blob {blob}\tf\n'.encode()).decode()
+    for oid in (blob, tree):
+        os.utime(r.dot / 'objects' / oid[:2] / oid[2:], (1500000000, 1500000000))
+    r.git('repack --cruft -dn')
+    # Referring objects are removed first, so the gate holds the tree's removal.
+    point = 'unlink .mtimes' if r.exe == GIT else 'unlink ' + tree[2:]
+    conflict = r.exe != GIT
+
+    def withdraw():
+        if conflict:
+            table, = archive.glob('*.mtimes')
+            table.rename(archive / 'peer')
+
+    r.overlap('gc --no-detach --cruft --prune=now --expire-to=' + str(archive / 'pack'), point, 'branch peer HEAD',
+              pause_candidate=True, receipt=withdraw, success=(not conflict, True))
+    if conflict:
+        check(r.git('cat-file blob ' + blob) == b'only in old cruft', 'lost object after archive changed')
+        r.refusal = r.snapshot()
 
 
 @case('borrowed-geometry')
