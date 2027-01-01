@@ -37,7 +37,7 @@ pub fn compare_racy<H: HashKind, T: Sync>(
     }
     // As for the scan, only one linked worktree at a time uses helpers.
     #[cfg(target_os = "macos")]
-    let company = crate::tracked::scan_workers(repo, checks.len().saturating_mul(2));
+    let company = crate::tracked::scan_workers(&repo.layout, checks.len().saturating_mul(2));
     #[cfg(target_os = "macos")]
     let jobs = if observing && repo.layout.git_dir != repo.layout.common_dir { jobs.min(company.jobs) } else { jobs };
     let mut matches = vec![false; checks.len()];

@@ -44,8 +44,8 @@ pub(crate) struct ScanWorkers {
     _leader: Option<OwnedFd>,
 }
 
-pub(crate) fn scan_workers(repo: &fori_repo::Repository, files: usize) -> ScanWorkers {
-    let linked = repo.layout.git_dir != repo.layout.common_dir;
+pub(crate) fn scan_workers(layout: &fori_repo::Layout, files: usize) -> ScanWorkers {
+    let linked = layout.git_dir != layout.common_dir;
     #[cfg(not(target_os = "macos"))]
     {
         ScanWorkers { jobs: workers(if linked { files / 3 } else { files }) }
@@ -53,10 +53,11 @@ pub(crate) fn scan_workers(repo: &fori_repo::Repository, files: usize) -> ScanWo
     #[cfg(target_os = "macos")]
     {
         let jobs = workers(files);
-        let leader = if linked && jobs > 1 { lead_scan(&repo.layout.common_dir) } else { None };
+        let leader = if linked && jobs > 1 { lead_scan(&layout.common_dir) } else { None };
         let jobs = if leader.is_some() && jobs == 4 {
-            // The caller also scans; at most four helpers may join it.
-            jobs + 1
+            // Only the elected scan may use the wider budget, and only when
+            // there is enough metadata work to keep each helper occupied.
+            files.div_ceil(4096).clamp(5, 8)
         } else if !linked || leader.is_some() {
             jobs
         } else {
@@ -167,7 +168,6 @@ pub(crate) fn tracked_only<H: HashKind>(
 struct ProbeGroup<'a> {
     head: Option<&'a [u8]>,
     start: usize,
-    initial: Option<rustix::fs::Stat>,
     anchor: Option<crate::scan::StatAnchor>,
     retry: bool,
 }
@@ -207,18 +207,26 @@ pub(crate) fn probe_anchored<'a>(
     flags: AtFlags,
     mut path_at: impl FnMut(usize) -> Result<Option<&'a [u8]>>,
 ) -> Result<()> {
+    let parent = |path: &'a [u8]| memchr::memrchr(b'/', path).map(|slash| &path[..slash]);
     let mut direct = Parents::default();
     let mut group = ProbeGroup::default();
     let len = out.len();
     for i in 0..len {
         let path = path_at(i)?;
-        let head = path.and_then(|p| memchr::memrchr(b'/', p).map(|slash| &p[..slash]));
+        let head = path.and_then(parent);
         if head != group.head {
             group.finish(root, out, i, flags, &mut path_at)?;
             group = ProbeGroup { head, start: i, ..ProbeGroup::default() };
-            if let Some((head, path)) = head.zip(path) {
+            // Index paths are ordered. A short lookahead establishes a wide
+            // group before probing its first file, rather than walking the
+            // same long prefix many times before buying a descriptor.
+            if let Some((head, path)) = head.zip(path)
+                && i + 31 < len
+                && path_at(i + 31)?.and_then(parent) == Some(head)
+            {
                 RepoPath::new(path)?;
-                group.initial = statat(root, head, flags).ok();
+                group.anchor = crate::scan::open_beneath(root, head)
+                    .and_then(|fd| crate::scan::StatAnchor::from_fd(fd.ok()?).ok());
             }
             direct = Parents::default();
         }
@@ -226,20 +234,6 @@ pub(crate) fn probe_anchored<'a>(
             out[i] = None;
             continue;
         };
-        // Tiny groups cost less to probe directly than to open.
-        if let Some(head) = head
-            && i - group.start == 31
-        {
-            RepoPath::new(path)?;
-            group.anchor =
-                crate::scan::open_beneath(root, head).and_then(|fd| crate::scan::StatAnchor::from_fd(fd.ok()?).ok());
-            // The direct observations before promotion must belong to the same parent.
-            if let Some(anchor) = &group.anchor {
-                group.retry = !group.initial.is_some_and(|initial| {
-                    (initial.st_dev, initial.st_ino) == (anchor.stat.st_dev, anchor.stat.st_ino)
-                });
-            }
-        }
         if let Some((anchor, head)) = group.anchor.as_ref().zip(head) {
             if group.retry {
                 continue;

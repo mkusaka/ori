@@ -49,7 +49,9 @@ fn a_linked_parent_hides_its_files() -> std::result::Result<(), Box<dyn std::err
             })?;
             assert!(stats[..40].iter().all(|stat| stat.is_some_and(|s| s.stat.size as usize == replace_at)));
             assert!(stats[40].is_none());
-            assert_eq!(reads[..40], [2; 40]);
+            let mut expected = [2; 40];
+            expected[31] += 1; // The wide-parent lookahead does not make an observation.
+            assert_eq!(reads[..40], expected);
             assert_eq!(reads[40], 1);
         }
     }

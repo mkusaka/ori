@@ -453,7 +453,12 @@ fn record<H: HashKind>(
     } else {
         None
     };
-    let minimum = revision::minimum(&ctx.repo.config, &objects)?;
+    let minimum = if opts.quiet {
+        revision::configured_minimum::<H>(&ctx.repo.config)?;
+        None
+    } else {
+        Some(revision::minimum(&ctx.repo.config, &objects)?)
+    };
     refs::log_policy(ctx)?;
     let mut old = Vec::new();
     let current = if let Some(id) = head.id {
@@ -871,7 +876,7 @@ fn record<H: HashKind>(
         rewrite.amended_as(ctx, &*refs, &objects, format!("{old} {id}\n").as_bytes(), Some(&author));
     }
     retired?;
-    if !opts.quiet {
+    if let Some(minimum) = minimum {
         let hex = id.hex();
         let short = revision::abbreviated(&objects, id, &hex, minimum)?;
         let mut subject = Vec::new();

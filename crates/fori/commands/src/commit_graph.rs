@@ -244,17 +244,23 @@ pub(super) fn referenced<H: HashKind>(
     automatic: bool,
 ) -> Result<()> {
     let mut scratch = Vec::new();
+    // Header reads can share the pack window; tag bodies still use the
+    // ordinary verified reader.
+    let mut reader = store.reader();
     crate::ranges::ref_pages(refs, b"refs/", |page| {
         for row in page.rows() {
             // Automatic selection may skip an absent ref tip, not a broken tag chain or ancestor.
-            let mut direct = true;
-            let (id, kind) = match fori_history::peel_with(store, row.id, Peel::Tags, &mut scratch, |_| direct = false)
-            {
-                Err(err) if automatic && direct && matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
-                other => other?,
+            let kind = match reader.header(&row.id) {
+                Err(err) if automatic && matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
+                other => other?.0,
             };
             if kind == ObjectKind::Commit {
-                tips.push(id);
+                tips.push(row.id);
+            } else if kind == ObjectKind::Tag {
+                let (id, kind) = peel(store, row.id, Peel::Tags, &mut scratch)?;
+                if kind == ObjectKind::Commit {
+                    tips.push(id);
+                }
             }
         }
         Ok(())

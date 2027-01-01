@@ -115,7 +115,7 @@ pub fn scan_pages<H: HashKind>(
     let mut emit = |part: &[Slot]| {
         stats.resize(part.len(), None);
         {
-            let workers = scan_workers(repo, part.len());
+            let workers = scan_workers(&repo.layout, part.len());
             probe(image, &fd, part, &mut stats, workers.jobs)?;
         }
         consume(FactsPage { slots: part, stats: &stats, paths: &paths, range: 0..0 })

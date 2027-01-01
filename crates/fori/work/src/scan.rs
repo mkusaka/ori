@@ -249,10 +249,15 @@ struct Walk<'r, 'a, H: HashKind> {
 }
 impl<H: HashKind> Walk<'_, '_, H> {
     fn children(&mut self, fd: BorrowedFd<'_>, group: Group<'_, '_>, depth: usize, budget: usize) -> Result<()> {
-        let Group { dirs, slots, start } = group;
+        let Group { mut dirs, slots, start } = group;
         let (Some(first), Some(last)) = (dirs.first(), dirs.last()) else { return Ok(()) };
-        let size = last.end - first.start;
-        let budget = budget.min(fori_core::file_threads(size) + usize::from(cfg!(target_os = "macos") && budget > 4));
+        let end = last.end;
+        let size = end - first.start;
+        let budget = budget.min(if cfg!(target_os = "macos") && budget > 4 {
+            (size / 512).max(1)
+        } else {
+            fori_core::file_threads(size)
+        });
         if budget > 1 && dirs.len() > 1 {
             // Split only between sibling directories. A dominant subtree keeps
             // its share of the worker budget to split again further down.
@@ -305,7 +310,21 @@ impl<H: HashKind> Walk<'_, '_, H> {
             return Ok(());
         }
         let len = self.prefix.len();
-        for sub in dirs {
+        #[cfg(target_os = "macos")]
+        let mut next = (depth == 1 && budget == 1 && self.layout.git_dir != self.layout.common_dir)
+            .then_some(first.start.saturating_add(2048));
+        while let Some(position) = dirs.first().map(|dir| dir.start) {
+            #[cfg(target_os = "macos")]
+            if next.is_some_and(|next| position >= next) && end - position >= 4096 {
+                let workers = crate::tracked::scan_workers(self.layout, end - position);
+                if workers.jobs > 1 {
+                    // A faster peer can finish while this scan still has work.
+                    return self.children(fd, Group { dirs, slots, start }, depth, workers.jobs.min(5));
+                }
+                next = Some(position.saturating_add(4096));
+            }
+            let Some((sub, rest)) = dirs.split_first_mut() else { break };
+            dirs = rest;
             #[cfg(target_os = "macos")]
             let replay = if let Some(cache) = &mut self.cache
                 && let Some(flags) = nofollow_any()
@@ -327,7 +346,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             };
             if let Some(child) = child(fd, sub.name)? {
                 self.prefix.extend_from_slice(sub.name);
-                let range = if slots.is_empty() { 0..0 } else { sub.start - start..sub.end - start };
+                let range = if slots.is_empty() { 0..0 } else { position - start..sub.end - start };
                 #[cfg(target_os = "macos")]
                 let anchors = {
                     let previous = self.anchors;
@@ -703,7 +722,7 @@ fn scan_inner<H: HashKind>(
     let sparse = crate::tracked::sparse(index, &fd)?;
     let mut tracked = vec![None; index.len()];
     if untracked == Untracked::No {
-        let workers = crate::tracked::scan_workers(repo, index.len());
+        let workers = crate::tracked::scan_workers(&repo.layout, index.len());
         crate::tracked::tracked_only(index, &fd, 0, &mut tracked, workers.jobs)?;
         return Ok(Scan { tracked, untracked: Default::default() });
     }
@@ -726,7 +745,7 @@ pub(crate) fn listing<H: HashKind>(
     let rules = if untracked == Untracked::Unfiltered { Ignore::default() } else { Ignore::open(repo)? };
     let mut walk = Walk::new(repo, index, untracked, rules)?;
     walk.empty = empty.as_ref().map(|_| crate::Paths::default());
-    let workers = crate::tracked::scan_workers(repo, index.len());
+    let workers = crate::tracked::scan_workers(&repo.layout, index.len());
     walk.visit(fd, &mut dirs, &mut tracked, 0, workers.jobs)?;
     if let (Some(output), Some(mut dirs)) = (empty, walk.empty) {
         dirs.sort();
@@ -798,7 +817,7 @@ fn image_walk<'a, H: HashKind>(
     walk.listing = listing.unwrap_or_default();
     walk.local_rules = local_rules;
     walk.cache = cache.as_ref().map(|c| c.fork());
-    let workers = crate::tracked::scan_workers(repo, image.len());
+    let workers = crate::tracked::scan_workers(&repo.layout, image.len());
     walk.visit(fd, &mut dirs, &mut tracked, 0, workers.jobs)?;
     if let (Some(cache), Some(next)) = (cache, walk.cache) {
         cache.join(next)

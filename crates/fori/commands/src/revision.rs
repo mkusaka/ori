@@ -63,15 +63,19 @@ pub(super) fn auto_minimum<H: HashKind>(store: &ObjectStore<H>) -> Result<usize>
 }
 
 pub(super) fn minimum<H: HashKind>(config: &fori_repo::Config, store: &ObjectStore<H>) -> Result<usize> {
+    configured_minimum::<H>(config)?.map_or_else(|| auto_minimum(store), Ok)
+}
+
+pub(super) fn configured_minimum<H: HashKind>(config: &fori_repo::Config) -> Result<Option<usize>> {
     match config.get("core.abbrev") {
-        None | Some(b"auto") => auto_minimum(store),
-        Some(b"no") => Ok(usize::MAX),
+        None | Some(b"auto") => Ok(None),
+        Some(b"no") => Ok(Some(usize::MAX)),
         Some(value) => {
             let n = number(value)?;
             if n < 4 || n > Id::<H>::null().hex().as_bytes().len() {
                 return Err(Error::invalid("invalid core.abbrev"));
             }
-            Ok(n)
+            Ok(Some(n))
         }
     }
 }
