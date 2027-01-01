@@ -1,4 +1,5 @@
 --cached --staged|compare the index with a tree
+--ita-invisible-in-index --ita-visible-in-index|hide or include intent-to-add entries in index comparisons
 --no-index|compare two paths directly
 --merge-base|compare against a shared ancestor
 -R|reverse the comparison

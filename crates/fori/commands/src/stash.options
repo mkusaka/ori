@@ -13,6 +13,7 @@
 -u --include-untracked --no-include-untracked|control inclusion of untracked files
 -a --all --no-all|include ignored files too or disable untracked collection
 --only-untracked|show only untracked files
+--ita-invisible-in-index --ita-visible-in-index|accepted in stash show, without effect between trees
 --index --no-index|restore staged changes when applying
 --format=<format> --pretty=<format> --oneline|format stash list entries, including %gd and %gs
 -z|use NUL for custom list records and machine-readable diff paths

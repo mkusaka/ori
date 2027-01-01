@@ -42,12 +42,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         };
         if mode != Mode::Many && next != mode {
+            let name = |mode| match mode {
+                Mode::Octopus => "--octopus",
+                Mode::Independent => "--independent",
+                Mode::Ancestor => "--is-ancestor",
+                Mode::Fork => "--fork-point",
+                Mode::Many => "--all",
+            };
+            eprintln!("error: options '{}' and '{}' cannot be used together", name(next), name(mode));
             return Ok(ExitStatus::Usage);
         }
         mode = next;
     }
     match (mode, names.len()) {
-        (Mode::Many | Mode::Ancestor, 0..=1) | (Mode::Fork, 0 | 3..) => return Ok(ExitStatus::Usage),
+        (Mode::Many | Mode::Ancestor, 0..=1) | (Mode::Fork, 0 | 3..) => return crate::help::usage_error(b"merge-base"),
         (Mode::Ancestor, _) if all => {
             return Err(Error::invalid("options '--is-ancestor' and '--all' cannot be used together"));
         }
@@ -69,8 +77,10 @@ fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8
     let mut history = ranges::display_history(ctx, &store)?;
     if mode == Mode::Fork {
         let Some((&name, rest)) = names.split_first() else { return Ok(ExitStatus::Usage) };
-        let reference = revision::resolve::<H>(ctx, name)?;
-        let full = reference.name.ok_or_else(|| Error::invalid("expected a ref"))?;
+        let not_ref = || Error::invalid(format!("No such ref: '{}'", String::from_utf8_lossy(name)));
+        let reference = revision::resolve::<H>(ctx, name)
+            .map_err(|error| if revision::is_missing(&error) { not_ref() } else { error })?;
+        let full = reference.name.ok_or_else(not_ref)?;
         let log = match revision::refs::<H>(&ctx.repo.layout)?.reflog(RefName::new(&full)?) {
             Ok(log) => Some(log),
             Err(e) if e.is_not_found() => None,

@@ -105,7 +105,7 @@ def some(r, pool, most=4):
     return [r.choice(pool) for _ in range(r.randint(0, most))]
 
 
-def pretty(r, repo):
+def pretty(r):
     text = ' '.join(r.choice(FORMATS) for _ in range(r.randint(1, 5)))
     out = []
     if r.random() < .45:
@@ -120,7 +120,7 @@ def command(name, r, repo):
     n = '-n%d' % r.choice([1, 2, 5, 12, 40])
     rev, paths, opts, stdin = repo.commit(r), repo.paths(r), [], b''
     if name == 'log':
-        opts = some(r, DIFF, 3) + some(r, PICK, 2) + some(r, LOG, 2) + some(r, MERGES, 1) + pretty(r, repo)
+        opts = some(r, DIFF, 3) + some(r, PICK, 2) + some(r, LOG, 2) + some(r, MERGES, 1) + pretty(r)
         if r.random() < .06:
             opts.append('--follow')
             paths = ['--', repo.file(r)]
@@ -128,7 +128,7 @@ def command(name, r, repo):
     if name == 'show':
         what = r.choice([[rev], [r.choice(repo.merges)], [rev + ':' + repo.file(r)], [r.choice(repo.tags or [rev])],
                          [rev + ':'], [rev + '^{tree}'], repo.near(r)[:1] + (rev,)])
-        return [name], some(r, DIFF) + some(r, MERGES, 1) + some(r, LOG, 2) + pretty(r, repo), list(what) + paths, stdin
+        return [name], some(r, DIFF) + some(r, MERGES, 1) + some(r, LOG, 2) + pretty(r), list(what) + paths, stdin
     if name in ('diff', 'diff-tree', 'diff-index'):
         a, b = repo.near(r)
         opts = some(r, DIFF) + some(r, ['--cached', '--merge-base', '-R', '--relative'], 1 if r.random() < .3 else 0)
@@ -147,7 +147,7 @@ def command(name, r, repo):
                  '--filter=blob:none', '--filter=tree:0', '--filter=blob:limit=1k', '--use-bitmap-index',
                  '--disk-usage', '--disk-usage=human', '--oneline', '--no-commit-header', '--missing=print']
         what = repo.range(r) if r.random() < .4 or '--objects' in flags else [rev]
-        return [name, n], some(r, flags, 2) + some(r, PICK) + pretty(r, repo), what + paths, stdin
+        return [name, n], some(r, flags, 2) + some(r, PICK) + pretty(r), what + paths, stdin
     if name == 'blame':
         flags = ['-w', '-M', '-M5', '-C', '-C -C', '-C -C -C', '--porcelain', '--line-porcelain', '--incremental', '-s',
                  '-e', '-f', '-n', '-t', '-l', '-c', '-b', '--root', '--first-parent', '--abbrev=6', '--color-lines',
@@ -324,7 +324,7 @@ def words(option):
     return [option]
 
 
-def main():
+def main(home):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('repo')
     ap.add_argument('--upstream', required=True)
@@ -336,7 +336,6 @@ def main():
     ap.add_argument('--only', help='comma-separated commands')
     args = ap.parse_args()
     upstream, fori = (os.path.abspath(p) for p in (args.upstream, args.fori))
-    home = tempfile.mkdtemp()
     env = dict(HOME=home, PATH=os.path.dirname(upstream) + ':/usr/bin:/bin', LC_ALL='C', TZ='EST5EDT',
                GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1', GIT_OPTIONAL_LOCKS='0', GIT_PAGER='cat',
                GIT_COMMITTER_NAME='T', GIT_COMMITTER_EMAIL='t@e.org',
@@ -353,11 +352,10 @@ def main():
 
     def compare(argv, stdin):
         a, b = run(upstream, argv, stdin), run(fori, argv, stdin)
-        # Compressed bytes are free: compare what they hold.
-        a, b = ((x[0], unpacked(x[1]), x[2]) for x in (a, b))
         if b'not supported by fori yet' in b[2]:
             return 'refused', a, b
-        a, b = ((x[0], re.sub(rb'\.\d{10}\.git\.', b'.N.git.', x[1]), x[2]) for x in (a, b))  # the clock
+        # Compare contents, not compression or timestamps in mail headers.
+        a, b = ((code, re.sub(rb'\.\d{10}\.git\.', b'.N.git.', unpacked(out)), err) for code, out, err in (a, b))
         if 'timeout' in (a[0], b[0]):
             print('timeout', 'git' if a[0] == 'timeout' else 'fori', argv, file=sys.stderr, flush=True)
             return 'timeout', a, b
@@ -386,7 +384,7 @@ def main():
         return index, name, argv(opts, tail), opts, verdict, a, b, stdin
 
     calls, results, gits = collections.Counter(), collections.defaultdict(collections.Counter), collections.Counter()
-    found = collections.OrderedDict()
+    found = {}
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for index, name, argv, opts, verdict, a, b, stdin in pool.map(one, range(args.start, args.start + args.calls)):
             calls[name] += 1
@@ -394,15 +392,13 @@ def main():
             results[verdict if verdict in ('same', 'refused', 'timeout') else 'different'][name] += 1
             if verdict not in ('same', 'refused', 'timeout'):
                 key = name, verdict, tuple(sorted(re.sub(r'[0-9a-f]{7,}|\d+', 'N', o.split('=')[0]) for o in opts))
-                if key not in found:
-                    found[key] = [0, index, argv, a, b, stdin]
-                found[key][0] += 1
+                found.setdefault(key, [0, index, argv, a, b, stdin])[0] += 1
     for (name, verdict, _), (count, index, argv, a, b, stdin) in found.items():
         print('\n#%d %s x%d: %r' % (index, verdict, count, argv) + (' stdin=%r' % stdin[:200] if stdin else ''))
-        x, y = a[1].split(b'\n'), b[1].split(b'\n')
+        x, y = (out[1].split(b'\n') for out in (a, b))
         at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
-        for label, out, lines in (('git ', a, x), ('fori', b, y)):
-            print('  %s %s line %d %r %r' % (label, out[0], at, lines[at:at + 2].__repr__()[:240], out[2][:200]))
+        for label, out, lines in zip(('git ', 'fori'), (a, b), (x, y)):
+            print(f'  {label} {out[0]} line {at} {repr(lines[at:at + 2])[:240]!r} {out[2][:200]!r}')
     print('\ncommand calls different refused timeout git-failed')
     for name in sorted(calls):
         print(name, calls[name], *(results[k][name] for k in ('different', 'refused', 'timeout')), gits[name])
@@ -412,4 +408,5 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    with tempfile.TemporaryDirectory() as home:
+        sys.exit(main(home))

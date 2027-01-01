@@ -34,7 +34,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     for arg in args {
         match arg {
-            b"--list" => show.list = true,
+            b"--list" => {
+                show.list = true;
+                show.more = 0;
+            }
             b"--merge-base" => show.bases = true,
             b"--independent" => show.independent = true,
             b"--current" => show.current = true,
@@ -46,7 +49,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-name" => show.no_name = true,
             b"--date-order" => show.date = true,
             b"--topo-order" => show.date = false,
-            b"--more" => show.more = 1,
+            b"--more" => {
+                show.list = false;
+                show.more = 1;
+            }
             b"--no-topo-order" | b"--no-date-order" | b"--no-reflog" => {
                 eprintln!(
                     "error: unknown option `{}'",
@@ -73,10 +79,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"-r" | b"--remotes" => show.remote = true,
             _ if arg.starts_with(b"--more=") => {
-                show.more = arg
+                let more: i32 = arg
                     .get(7..)
                     .and_then(|s| std::str::from_utf8(s).ok()?.parse().ok())
-                    .ok_or_else(|| Error::invalid("invalid --more"))?
+                    .ok_or_else(|| Error::invalid("invalid --more"))?;
+                show.list = more < 0;
+                show.more = more.max(0) as usize;
             }
             _ if arg.starts_with(b"-") || arg.iter().any(|c| b"*?[".contains(c)) => {
                 return Err(Error::unsupported("show-branch option or glob"));
@@ -145,7 +153,7 @@ impl Display {
     fn render<H: HashKind>(mut self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
         let store = ctx.objects::<H>()?;
         let head = revision::head::<H>(&ctx.repo.layout)?;
-        self.local |= self.names.is_empty() && !self.remote && self.reflog.is_none();
+        self.local |= self.names.len() <= usize::from(self.topics) && !self.remote && self.reflog.is_none();
         let mut tips = Vec::new();
         let mut descriptions = Vec::new();
         if let Some((count, base)) = self.reflog {
@@ -180,6 +188,9 @@ impl Display {
             ranges::ref_pages(&*revision::refs::<H>(&ctx.repo.layout)?, prefix, |page| {
                 for row in page.rows() {
                     let name = row.name.strip_prefix(prefix).ok_or_else(|| Error::corrupt("branch prefix"))?;
+                    if self.names.iter().any(|existing| existing == name) {
+                        continue;
+                    }
                     self.names.push(name.to_vec());
                     if self.names.len() > 26 {
                         return Err(Error::unsupported("show-branch column limit"));

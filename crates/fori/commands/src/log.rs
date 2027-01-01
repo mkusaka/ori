@@ -727,19 +727,14 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     if !show {
         magic_paths(ctx, &mut walk)?;
     }
-    if graph.enabled
-        && (graph.linear.is_some()
-            || walk.iter().take_while(|a| *a != "--").any(|a| {
-                matches!(a.as_bytes(), b"--no-walk" | b"--reverse" | b"--no-walk=sorted" | b"--no-walk=unsorted")
-            }))
-    {
-        return Err(Error::invalid("incompatible log options cannot be used together"));
-    }
     if implicit_patch && !output {
         diff.insert(0, "-p".into());
         output = true;
     }
     let mut list = Listing::parse_log(ctx, &walk, !show && !output)?;
+    if graph.enabled && (graph.linear.is_some() || list.walk.reverse || list.no_walk.is_some()) {
+        return Err(Error::invalid("incompatible log options cannot be used together"));
+    }
     if cherry_pick && cherry_mark {
         return Err(Error::invalid("incompatible cherry options"));
     }
@@ -765,6 +760,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     list.walk.simplify_merges |= simplify;
     list.walk.full_history |= full_merge_history;
     list.walk.rewrite_parents = fmt.show_parents || graph.enabled;
+    if list.walk.rewrite_parents && children {
+        return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
+    }
     if graph.enabled && list.walk.order == fori_history::Order::Default {
         list.walk.order = fori_history::Order::Topo;
     }
@@ -845,9 +843,13 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     }
     // Rename following compares a destination to the literal pattern. An
     // ordinary wildcard still filters history, but never becomes a filename.
-    let follow = follow && !list.patterns.as_ref().is_some_and(|spec| spec.single_wildcard());
-    if follow && (list.walk.paths.len() != 1 || list.walk.reverse) {
-        return Err(Error::unsupported("follow requires one path in forward order"));
+    let wildcard = list.patterns.as_ref().is_some_and(|spec| spec.single_wildcard());
+    if follow && (full_diff || !wildcard && list.walk.paths.len() != 1) {
+        return Err(Error::invalid("--follow requires exactly one pathspec"));
+    }
+    let follow = follow && !wildcard;
+    if follow && list.walk.reverse {
+        return Err(Error::unsupported("follow requires forward order"));
     }
     let pickaxe = pickaxe || status_filter;
     if follow && (filter.is_some() || pickaxe && follow_merges) {
@@ -1656,6 +1658,17 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             let mut full = list.walk.clone();
             full.max_count = None;
             full.skip = 0;
+            // Membership for a dense path walk does not need a second graph sort or parent rewrite.
+            if full.order == fori_history::Order::Topo
+                && range.negative.is_empty()
+                && !full.full_history
+                && !full.simplify_merges
+                && !full.ancestry_path
+                && !crate::submodule::children::partial(&ctx.repo)
+            {
+                full.order = fori_history::Order::Default;
+                full.rewrite_parents = false;
+            }
             let ids = history
                 .excluding(&range.tips, &range.negative, full)?
                 .collect::<Result<std::collections::HashSet<_>>>()?;

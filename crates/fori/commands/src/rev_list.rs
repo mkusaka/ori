@@ -282,7 +282,7 @@ impl<'a> Listing<'a> {
                 b"--no-object-names" => list.no_names = true,
                 b"--object-names" => list.no_names = false,
                 b"--left-right" => list.sides = true,
-                b"--reverse" => opts.reverse = true,
+                b"--reverse" => opts.reverse = !opts.reverse,
                 b"--no-walk" | b"--no-walk=sorted" => list.no_walk = Some(true),
                 b"--no-walk=unsorted" => list.no_walk = Some(false),
                 b"--do-walk" => list.no_walk = None,
@@ -535,9 +535,10 @@ pub(crate) fn filter_paths<'s, H: HashKind>(
     store: &'s fori_odb::ObjectStore<H>,
     spec: std::sync::Arc<fori_repo::Pathspec>,
 ) {
+    let trees = crate::show::Trees::new(store);
     history.filter_trees_with_prefixes(spec.literal_prefixes(), move |old, new| {
         let mut hit = false;
-        let walked = fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
+        let walked = fori_diff::tree_to_tree(&trees, old, Some(new), |change| {
             hit = spec.matches(change.path, None)?;
             // As Git's quick tree diff, stop at the first path that counts.
             if hit { Err(fori_core::Error::invalid("path matched")) } else { Ok(()) }

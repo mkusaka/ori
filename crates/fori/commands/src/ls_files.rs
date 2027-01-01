@@ -21,6 +21,8 @@ struct Options {
     deleted: bool,
     modified: bool,
     others: bool,
+    killed: bool,
+    deduplicate: bool,
     directory: bool,
     no_empty_directory: bool,
     exclude: bool,
@@ -35,7 +37,7 @@ struct Options {
     error_unmatch: bool,
     full: bool,
     sparse: bool,
-    format: Option<Vec<format::Field>>,
+    format: Option<Result<Vec<format::Field>>>,
     abbrev: Option<Option<usize>>,
     paths: Vec<OsString>,
 }
@@ -59,6 +61,8 @@ impl Options {
                 b"--deleted" => opts.deleted = true,
                 b"--modified" => opts.modified = true,
                 b"--others" => opts.others = true,
+                b"--killed" => opts.killed = true,
+                b"--deduplicate" => opts.deduplicate = true,
                 b"--ignored" => opts.ignored = true,
                 b"--exclude-per-directory=.gitignore" => opts.per_directory = true,
                 b"--exclude" | b"-x" => {
@@ -89,10 +93,10 @@ impl Options {
                 b"--no-abbrev" => opts.abbrev = None,
                 b"--format" => {
                     opts.format =
-                        Some(format::parse(args.next().ok_or_else(|| Error::invalid("missing format"))?.as_bytes())?)
+                        Some(format::parse(args.next().ok_or_else(|| Error::invalid("missing format"))?.as_bytes()))
                 }
                 _ if bytes.starts_with(b"--format=") => {
-                    opts.format = Some(format::parse(bytes.strip_prefix(b"--format=").unwrap_or_default())?)
+                    opts.format = Some(format::parse(bytes.strip_prefix(b"--format=").unwrap_or_default()))
                 }
                 _ if bytes.starts_with(b"--abbrev=") => {
                     opts.abbrev = Some(Some(revision::number(bytes.strip_prefix(b"--abbrev=").unwrap_or_default())?))
@@ -114,15 +118,13 @@ impl Options {
                             b'd' => opts.deleted = true,
                             b'm' => opts.modified = true,
                             b'o' => opts.others = true,
+                            b'k' => opts.killed = true,
                             b'i' => opts.ignored = true,
                             b's' => opts.stage = true,
                             b'u' => opts.unmerged = true,
                             b't' => opts.tags = true,
                             b'v' => opts.valid = true,
-                            b'f' => {
-                                opts.tags = true;
-                                opts.fsmonitor = true;
-                            }
+                            b'f' => opts.fsmonitor = true,
                             b'z' => opts.zero = true,
                             _ => return Err(Error::unsupported("ls-files option")),
                         }
@@ -131,25 +133,32 @@ impl Options {
                 _ => opts.paths.push(arg.clone()),
             }
         }
-        opts.stage |= opts.unmerged;
-        if opts.ignored {
-            if !opts.cached && !opts.others {
-                return Err(Error::invalid("ls-files -i must be used with either -o or -c"));
-            }
-            if !opts.exclude && !opts.per_directory && opts.exclude_files.is_empty() && opts.excludes.is_empty() {
-                return Err(Error::invalid("ls-files --ignored needs some exclude pattern"));
-            }
-        }
-        opts.cached |= opts.stage || !(opts.deleted || opts.modified || opts.others || opts.undo);
         Ok(opts)
     }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let opts = Options::parse(args)?;
-    if opts.eol && opts.format.is_some() {
-        return Ok(ExitStatus::Usage);
+    let mut opts = Options::parse(args)?;
+    if opts.format.is_some()
+        && (opts.stage || opts.others || opts.killed || opts.tags || opts.undo || opts.deduplicate || opts.eol)
+    {
+        eprintln!("fatal: --format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol\n");
+        return crate::help::usage_error(b"ls-files");
     }
+    if opts.ignored {
+        if !opts.cached && !opts.others {
+            return Err(Error::invalid("ls-files -i must be used with either -o or -c"));
+        }
+        if !opts.exclude && !opts.per_directory && opts.exclude_files.is_empty() && opts.excludes.is_empty() {
+            return Err(Error::invalid("ls-files --ignored needs some exclude pattern"));
+        }
+    }
+    if opts.killed || opts.deduplicate {
+        return Err(Error::unsupported("ls-files option"));
+    }
+    opts.stage |= opts.unmerged;
+    opts.tags |= opts.fsmonitor;
+    opts.cached |= opts.stage || !(opts.deleted || opts.modified || opts.others || opts.undo);
     if opts.recurse {
         if opts.eol || opts.ignored {
             return Err(Error::unsupported("recursive ls-files eol or ignored"));
@@ -163,9 +172,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if opts.format.is_some() || opts.abbrev.is_some() || opts.exclude || !opts.exclude_files.is_empty() {
             return Err(Error::unsupported("recursive ls-files format or exclusions"));
         }
-    }
-    if opts.format.is_some() && (opts.stage || opts.others || opts.tags || opts.undo) {
-        return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
         Format::Sha1 => list::<Sha1>(ctx, opts),
@@ -309,6 +315,8 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
     fn tracked(&mut self, entry: &Entry<'_, H>, tag: u8, width: usize) -> Result<()> {
         self.path(entry.path);
         if let Some(fields) = &self.opts.format {
+            // A custom format is only expanded for an entry that will be printed.
+            let fields = fields.as_ref().map_err(|err| Error::invalid(err.to_string()))?;
             let hex = entry.id.hex();
             let id = hex.as_bytes().get(..width).unwrap_or(hex.as_bytes());
             let endings = if fields.iter().any(|f| matches!(f, format::Field::Eol(_))) {
@@ -565,7 +573,11 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     let read = |id: &fori_core::Id<H>, data: &mut Vec<u8>| store.read(id, data);
     let attributes = if opts.eol
         || paths.needs_attributes()
-        || opts.format.iter().flatten().any(|f| matches!(f, format::Field::Eol(_)))
+        || opts
+            .format
+            .as_ref()
+            .and_then(|f| f.as_ref().ok())
+            .is_some_and(|fields| fields.iter().any(|f| matches!(f, format::Field::Eol(_))))
     {
         if opts.recurse {
             return Err(Error::unsupported("recursive ls-files attribute pathspec"));

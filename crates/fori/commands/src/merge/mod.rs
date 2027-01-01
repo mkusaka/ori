@@ -174,26 +174,6 @@ pub(super) fn selection<'a>(
     Ok(Attributes { driver, marker_size })
 }
 
-pub(super) fn compute<H: HashKind>(
-    ctx: &Context<'_>,
-    objects: &ObjectStore<H>,
-    names: [&[u8]; 2],
-    base: Option<&[u8]>,
-    unrelated: bool,
-    options: &Options<'_>,
-) -> Result<Merged<H>> {
-    let [left, right] = names;
-    let options = Options { labels: [base.unwrap_or_default(), left, right], ..*options };
-    let input = if let Some(base) = base {
-        let mut buf = Vec::new();
-        let mut tree = |name| revision::tree(objects, revision::resolve::<H>(ctx, name)?.id, &mut buf);
-        Input::Trees([tree(base)?, tree(left)?, tree(right)?])
-    } else {
-        Input::Heads([ranges::commit(ctx, objects, left)?, ranges::commit(ctx, objects, right)?], unrelated)
-    };
-    integrate(ctx, objects, input, &options).map(|(merged, _)| merged)
-}
-
 // The private merge planner can reuse a trivial tree without opening it.
 // The command must not advertise a missing root as a successful result.
 fn verify_trivial<H: HashKind>(objects: &ObjectStore<H>, [base, left, right]: [Id<H>; 3]) -> Result<()> {

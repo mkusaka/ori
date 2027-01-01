@@ -647,7 +647,7 @@ impl Batch<'_> {
                 let projection = if names_only {
                     None
                 } else {
-                    let Err(err) = self.emit(ctx, store, (id, None, b""), b"", (contents, None), &mut answers) else {
+                    let Err(err) = self.emit(ctx, store, (id, None, b""), None, (contents, None), &mut answers) else {
                         continue;
                     };
                     // A failed check has emitted no bytes. Never append a missing
@@ -707,7 +707,7 @@ impl Batch<'_> {
                     count += ahead.ids.len() as u64;
                     ahead.answer(store, |id, body| {
                         if body.is_some() {
-                            self.emit(ctx, store, (id, None, b""), b"", (true, body), &mut answers)?;
+                            self.emit(ctx, store, (id, None, b""), None, (true, body), &mut answers)?;
                         } else {
                             let request = Request::Local { contents: true };
                             self.request(ctx, store, id.hex().as_str().as_bytes(), request, &mut answers)?;
@@ -799,11 +799,12 @@ impl Batch<'_> {
             }
         };
         let (spec, rest) = if self.mode != Mode::Command && (self.textconv || self.format.contains(&Field::Rest)) {
-            let n = spec.iter().position(|b| matches!(b, b' ' | b'\t')).unwrap_or(spec.len());
-            let (name, rest) = spec.split_at(n);
-            (name, rest.trim_ascii_start())
+            spec.iter().position(|b| matches!(b, b' ' | b'\t')).map_or((spec, None), |n| {
+                let (name, rest) = spec.split_at(n);
+                (name, Some(rest.trim_ascii_start()))
+            })
         } else {
-            (spec, b"".as_slice())
+            (spec, None)
         };
         let mut ambiguous = false;
         let mut mode = None;
@@ -878,7 +879,7 @@ impl Batch<'_> {
         ctx: &mut Context<'_>,
         store: &ObjectStore<H>,
         (id, mode, spec): (Id<H>, Option<u32>, &[u8]),
-        rest: &[u8],
+        rest: Option<&[u8]>,
         (contents, body): (bool, Option<(ObjectKind, &[u8])>),
         answers: &mut Answers<'_, H>,
     ) -> Result<()> {
@@ -899,14 +900,7 @@ impl Batch<'_> {
             }
             header = Some((kind, size));
         }
-        let converted =
-            if self.textconv && contents && !rest.is_empty() && reader.header(&actual)?.0 == ObjectKind::Blob {
-                Some(display_blob(ctx, store, actual, mode.unwrap_or(0o100644), rest, true, false)?)
-            } else {
-                None
-            };
         bytes.clear();
-        let mut answer = Answer { bytes, sent, out: ctx.out };
         let prefix = |out: &mut Answer<'_>, kind: ObjectKind, size: u64| -> Result<()> {
             let line = &mut *out.bytes;
             let storage = if self.format.contains(&Field::Disk) || self.format.contains(&Field::Base) {
@@ -927,12 +921,34 @@ impl Batch<'_> {
                             write!(line, "{bits:06o}").map_err(output_error)?;
                         }
                     }
-                    Field::Rest => line.extend_from_slice(rest),
+                    Field::Rest => line.extend_from_slice(rest.unwrap_or_default()),
                 }
             }
             line.push(self.output);
             Ok(())
         };
+        if self.textconv && contents {
+            let (kind, size) = reader.header(&actual)?;
+            header = Some((kind, size));
+            if kind == ObjectKind::Blob {
+                let data = rest
+                    .filter(|p| !p.is_empty())
+                    .map(|path| display_blob(ctx, store, actual, 0o100644, path, true, false))
+                    .transpose()?;
+                if data.is_some() || rest.is_none() {
+                    let mut answer = Answer { bytes, sent, out: ctx.out };
+                    prefix(&mut answer, kind, size)?;
+                    if let Some(data) = data {
+                        answer.write_all(&data).map_err(output_error)?;
+                        answer.bytes.push(self.output);
+                        return answer.flush().map_err(output_error);
+                    }
+                    answer.flush().map_err(output_error)?;
+                    return Err(Error::invalid(format!("missing path for '{id}'")));
+                }
+            }
+        }
+        let mut answer = Answer { bytes, sent, out: ctx.out };
         if self.mapping.active() && (contents || self.format.contains(&Field::Size)) {
             let (kind, size) = match header {
                 Some(value) => value,
@@ -956,9 +972,6 @@ impl Batch<'_> {
             if let Some((kind, data)) = body {
                 prefix(&mut answer, kind, data.len() as u64)?;
                 answer.write_all(data).map_err(output_error)?;
-            } else if let Some(data) = converted {
-                prefix(&mut answer, ObjectKind::Blob, reader.header(&actual)?.1)?;
-                answer.write_all(&data).map_err(output_error)?;
             } else {
                 reader.display(&actual, &mut answer, prefix)?;
             }

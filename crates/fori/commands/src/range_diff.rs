@@ -192,8 +192,8 @@ fn read<H: HashKind>(
     minimum: usize,
     notes: &mut [crate::log::notes::Source<H>],
     settings: &Settings,
+    history: &mut fori_history::History<'_, H>,
 ) -> Result<Vec<Patch>> {
-    let mut history = ranges::history(ctx, store)?;
     let mut flags =
         vec!["-p".into(), "--no-color".into(), "--default-prefix".into(), "--submodule=short".into(), "--".into()];
     flags.extend_from_slice(&settings.paths);
@@ -204,6 +204,7 @@ fn read<H: HashKind>(
         opts.parents.max = Some(1);
     }
     let mut walk = history.excluding(&selection.tips, &selection.negative, opts)?;
+    let trees = crate::show::Trees::new(store);
     let mut page = Page::default();
     let mut scratch = Vec::new();
     let output = crate::log::Encoding::configured(&ctx.repo.config)?;
@@ -243,7 +244,7 @@ fn read<H: HashKind>(
             }
             let parent = crate::patch_id::parent_tree(store, walk.overrides(), id, &commit, &mut scratch)?;
             body.clear();
-            diff.render(store, minimum, parent, commit.tree, &mut body)?;
+            diff.render_follow(None, &trees, minimum, (parent, commit.tree), &mut body, None)?;
             if body.is_empty() && !settings.paths.is_empty() {
                 continue;
             }
@@ -388,9 +389,9 @@ fn compare<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], settings: Setting
     let mut history = ranges::history(ctx, &store)?;
     first.add(ctx, &store, &mut history, a)?;
     second.add(ctx, &store, &mut history, b)?;
-    drop(history);
-    let mut left = read(ctx, &store, &first, minimum, &mut notes, &settings)?;
-    let mut right = read(ctx, &store, &second, minimum, &mut notes, &settings)?;
+    // The two ranges usually share most of their excluded ancestry.
+    let mut left = read(ctx, &store, &first, minimum, &mut notes, &settings, &mut history)?;
+    let mut right = read(ctx, &store, &second, minimum, &mut notes, &settings, &mut history)?;
     matching::pair(&mut left, &mut right, settings.factor)?;
     let width = (left.len().max(right.len()) + 1).to_string().len();
     let mut out = Output { settings, width, buf: Vec::new(), workspace: Workspace::default(), dashes: Vec::new() };

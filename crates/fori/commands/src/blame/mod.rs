@@ -15,7 +15,7 @@ use spans::Span;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 enum Mode {
     #[default]
     Normal,
@@ -155,8 +155,8 @@ impl Options {
                 b"--no-textconv" => textconv = false,
                 b"--progress" => opts.progress = Some(true),
                 b"--no-progress" => opts.progress = Some(false),
-                b"--porcelain" => opts.mode = Mode::Porcelain,
-                b"--line-porcelain" => opts.mode = Mode::Line,
+                b"--porcelain" => opts.mode = opts.mode.max(Mode::Porcelain),
+                b"--line-porcelain" => opts.mode = opts.mode.max(Mode::Line),
                 b"--incremental" => opts.mode = Mode::Incremental,
                 b"--encoding" => encoding = args.next().ok_or_else(|| Error::invalid("missing encoding"))?.as_bytes(),
                 value if value.starts_with(b"--encoding=") => {
@@ -202,7 +202,7 @@ impl Options {
                             b's' => opts.silent = true,
                             b't' => opts.raw = true,
                             b'l' => opts.long = true,
-                            b'p' => opts.mode = Mode::Porcelain,
+                            b'p' => opts.mode = opts.mode.max(Mode::Porcelain),
                             _ => return Err(Error::unsupported("blame option")),
                         }
                     }
@@ -534,6 +534,8 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let revision = opts.revision.as_deref().unwrap_or(b"HEAD");
     let mut history = ranges::history(ctx, &store)?;
     let mut excluded = std::collections::HashSet::new();
+    let mut explicit = opts.revision.is_some();
+    let mut shorthand = None;
     let (start, end) = if opts.reverse {
         if opts.revision.is_none() {
             return Err(Error::invalid("reverse blame needs a starting revision"));
@@ -558,10 +560,27 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         // including those reached via a different side of a merge.
         excluded = history.ancestors(&[base], None)?;
         (rest.strip_prefix(b"..").filter(|v| !v.is_empty()).unwrap_or(b"HEAD"), None)
+    } else if !revision.contains(&b':')
+        && (revision.ends_with(b"^!") || revision.ends_with(b"^@") || ranges::parent_range(revision)?.is_some())
+    {
+        let mut range = ranges::Range::default();
+        range.add(ctx, &store, &mut history, revision)?;
+        match range.tips.as_slice() {
+            [] => explicit = false,
+            [tip] => shorthand = Some(*tip),
+            _ => return Err(Error::invalid("More than one commit to dig from")),
+        }
+        if !range.negative.is_empty() {
+            excluded = history.ancestors(&range.negative, None)?;
+        }
+        (b"HEAD".as_slice(), None)
     } else {
         (revision, None)
     };
-    let id = ranges::display_commit(ctx, &store, start)?;
+    let id = match shorthand {
+        Some(id) => id,
+        None => ranges::display_commit(ctx, &store, start)?,
+    };
     let position = history.position(id)?;
     let reverse = end.map(|tip| trace::Reverse::build(&mut history, position, tip, opts.first)).transpose()?;
     let tree = history.get(position)?.tree;
@@ -569,12 +588,11 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let ignored = ignore::resolve(ctx, &store, history.overrides(), &opts)?;
     // Pattern ranges, copy sources and worktree filters can still refuse.
     // Do not publish a promisor pack before those checks.
-    let lazy =
-        (opts.revision.is_some() && opts.contents.is_none() && opts.ranges.is_empty() && opts.move_score.is_none())
-            .then_some((&*ctx, &store));
+    let lazy = (explicit && opts.contents.is_none() && opts.ranges.is_empty() && opts.move_score.is_none())
+        .then_some((&*ctx, &store));
     let mut bases: Vec<_> =
         trace::start(&mut reader, lazy, history.overrides(), position, tree, &opts.path)?.into_iter().collect();
-    let synthetic = opts.revision.is_none() || opts.contents.is_some();
+    let synthetic = !explicit || opts.contents.is_some();
     if synthetic && !opts.first {
         let path = ctx.repo.layout.git_dir.join("MERGE_HEAD");
         let raw = match std::fs::read(&path) {

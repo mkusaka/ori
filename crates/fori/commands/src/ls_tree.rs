@@ -34,7 +34,17 @@ struct Options<'a> {
 
 impl<'a> Options<'a> {
     fn mode(&mut self, mode: Mode) -> bool {
-        self.mode.replace(mode).is_none_or(|prev| prev == mode)
+        if let Some(prev) = self.mode.replace(mode).filter(|&prev| prev != mode) {
+            let name = |mode| match mode {
+                Mode::Long => "--long",
+                Mode::Name => "--name-only",
+                Mode::Status => "--name-status",
+                Mode::Object => "--object-only",
+            };
+            eprintln!("error: options '{}' and '{}' cannot be used together", name(mode), name(prev));
+            return false;
+        }
+        true
     }
 
     fn parse(&mut self, args: &'a [OsString]) -> Result<bool> {
@@ -91,7 +101,7 @@ impl<'a> Options<'a> {
             }
         }
         self.show_trees |= self.recurse && self.trees_only;
-        Ok(self.tree.is_some() && !(self.mode.is_some() && self.format.is_some()))
+        Ok(true)
     }
 
     fn fields(&self) -> Result<Vec<Field>> {
@@ -114,6 +124,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut opts = Options::default();
     if !opts.parse(args)? {
         return Ok(ExitStatus::Usage);
+    }
+    if opts.mode.is_some() && opts.format.is_some() {
+        eprintln!("fatal: --format can't be combined with other format-altering options\n");
+        return crate::help::usage_error(b"ls-tree");
+    }
+    if opts.tree.is_none() {
+        return crate::help::usage_error(b"ls-tree");
     }
     match ctx.repo.layout.format {
         Format::Sha1 => list::<Sha1>(ctx, opts),

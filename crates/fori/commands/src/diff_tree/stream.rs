@@ -126,16 +126,24 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
             }
             b"--always" => invocation.always = true,
             b"--combined-all-paths" => all_paths = true,
-            b"-m" => mode = Mode::Separate,
-            b"--dd" => mode = Mode::First,
-            b"-c" | b"--cc" => mode = Mode::Combined { dense: arg == "--cc", all_paths: false },
-            b"--no-diff-merges" => mode = Mode::Off,
-            b"--remerge-diff" => mode = Mode::Remerge,
-            b"--diff-merges" => {
-                let value = args.next().ok_or_else(|| Error::invalid("Option '--diff-merges' requires a value"))?;
-                mode = Mode::parse(value.as_bytes(), Mode::Separate)?;
+            bytes
+            @ (b"-m" | b"--dd" | b"-c" | b"--cc" | b"--no-diff-merges" | b"--remerge-diff" | b"--diff-merges") => {
+                all_paths = false;
+                mode = match bytes {
+                    b"-m" => Mode::Separate,
+                    b"--dd" => Mode::First,
+                    b"-c" | b"--cc" => Mode::Combined { dense: arg == "--cc", all_paths: false },
+                    b"--no-diff-merges" => Mode::Off,
+                    b"--remerge-diff" => Mode::Remerge,
+                    _ => {
+                        let value =
+                            args.next().ok_or_else(|| Error::invalid("Option '--diff-merges' requires a value"))?;
+                        Mode::parse(value.as_bytes(), Mode::Separate)?
+                    }
+                };
             }
             value if let Some(value) = value.strip_prefix(b"--diff-merges=") => {
+                all_paths = false;
                 mode = Mode::parse(value, Mode::Separate)?;
             }
             [b'-', b'S' | b'G' | b'l' | b'M' | b'C' | b'B' | b'I' | b'U' | b'O', ..] => flags.push(arg.clone()),
@@ -144,10 +152,35 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
                 // Options, but admit only modes supported by the stream walker.
                 let key = value.split(|&b| b == b'=').next().unwrap_or_default();
                 match key {
-                    b"-p" | b"--patch" | b"--patch-with-raw" | b"--full-index" | b"-r" | b"-t" | b"-z" | b"--root"
-                    | b"--raw" | b"--no-commit-id" | b"--name-only" | b"--name-status" | b"--abbrev"
-                    | b"--no-abbrev" | b"--exit-code" | b"-s" | b"--no-patch" | b"-R" | b"--no-full-index"
-                    | b"--line-prefix" | b"--src-prefix" | b"--dst-prefix" | b"--no-prefix" | b"--default-prefix" => (),
+                    b"-p"
+                    | b"--patch"
+                    | b"--patch-with-raw"
+                    | b"--full-index"
+                    | b"-r"
+                    | b"-t"
+                    | b"-z"
+                    | b"--root"
+                    | b"--raw"
+                    | b"--no-commit-id"
+                    | b"--name-only"
+                    | b"--name-status"
+                    | b"--abbrev"
+                    | b"--no-abbrev"
+                    | b"--exit-code"
+                    | b"-s"
+                    | b"--no-patch"
+                    | b"-R"
+                    | b"--no-full-index"
+                    | b"--line-prefix"
+                    | b"--src-prefix"
+                    | b"--dst-prefix"
+                    | b"--no-prefix"
+                    | b"--default-prefix"
+                    | b"-D"
+                    | b"--irreversible-delete"
+                    | b"--submodule"
+                    | b"--ita-invisible-in-index"
+                    | b"--ita-visible-in-index" => (),
                     b"-a"
                     | b"--text"
                     | b"--binary"

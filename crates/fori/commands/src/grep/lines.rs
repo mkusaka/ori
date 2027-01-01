@@ -194,9 +194,9 @@ impl Options {
             return Ok(());
         }
         let mut count = 0usize;
-        let mut last = 0;
         let mut until = 0;
-        let mut display = Display { options: self, name, out, started: false, signature: None, finder: kind.finder };
+        let mut display =
+            Display { options: self, name, out, last: 0, attempted: false, signature: None, finder: kind.finder };
         let mut in_body = false;
         if possible {
             for (index, (offset, line)) in lines(data).enumerate() {
@@ -226,17 +226,15 @@ impl Options {
                         }
                         Output::Lines => (),
                     }
-                    display.before(data.get(..offset).unwrap_or_default(), n, last, line)?;
+                    display.before(data.get(..offset).unwrap_or_default(), n, line)?;
                     in_body = self.body;
                     display.line(n, column, line, true)?;
-                    last = n;
                     until = n.saturating_add(self.after);
                 } else if in_body || n <= until {
                     // A match beyond -m remains context, but --column
                     // still reports the position when the line matches.
                     let column = if limited && self.column { self.select(line, None)?.unwrap_or(0) } else { 0 };
                     display.line(n, column, line, false)?;
-                    last = n;
                 }
             }
         }
@@ -281,7 +279,8 @@ struct Display<'a> {
     options: &'a Options,
     name: &'a [u8],
     out: &'a mut Matches,
-    started: bool,
+    last: usize,
+    attempted: bool,
     signature: Option<usize>,
 }
 
@@ -293,36 +292,52 @@ impl Display<'_> {
         line.first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
     }
 
-    fn before(&mut self, prefix: &[u8], n: usize, mut last: usize, hit: &[u8]) -> Result<()> {
-        let mut first = n.saturating_sub(self.options.before).max(last.saturating_add(1));
+    fn before(&mut self, prefix: &[u8], n: usize, hit: &[u8]) -> Result<()> {
+        let last = self.last + 1;
+        let context = n.saturating_sub(self.options.before).max(last);
+        let mut first = n;
+        let mut from = context;
+        let mut signature = self.options.function;
+        let mut comments = false;
         self.signature = None;
-        // grep.c marks every gap between shown lines, but only with context.
-        let marks = self.options.before > 0 || self.options.after > 0 || self.options.body;
-        if self.options.function || self.options.body {
-            let mut comments = self.options.body && self.function(hit);
-            let previous = prefix.strip_suffix(b"\n").unwrap_or(prefix).rsplit(|&b| b == b'\n');
-            for (number, line) in (last.saturating_add(1)..n).rev().zip(previous) {
-                if comments && (self.function(line) || line.trim_ascii().is_empty()) {
+        if self.options.body {
+            comments = self.function(hit);
+            signature |= !comments;
+            from = last;
+        }
+        let previous = prefix.strip_suffix(b"\n").unwrap_or(prefix).rsplit(|&b| b == b'\n');
+        for (number, line) in (last..n).rev().zip(previous) {
+            if number < from {
+                if !self.options.function || !signature {
                     break;
                 }
-                if self.options.body {
-                    first = first.min(number);
-                }
-                if !comments && self.function(line) {
+                if self.function(line) {
                     self.signature = Some(number);
-                    if !self.options.body {
-                        if number < first {
-                            self.gap(marks, last, number);
-                            self.line(number, 0, line, false)?;
-                            last = number;
-                        }
+                    self.line(number, 0, line, false)?;
+                    break;
+                }
+                continue;
+            }
+            let function = (comments || signature) && self.function(line);
+            if comments && (function || line.trim_ascii().is_empty()) {
+                comments = false;
+                from = context;
+                if number < from {
+                    if signature && function {
+                        self.signature = Some(number);
+                        self.line(number, 0, line, false)?;
                         break;
                     }
-                    comments = true;
+                    continue;
                 }
             }
+            first = number;
+            if signature && function {
+                self.signature = Some(number);
+                signature = false;
+                comments = self.options.body;
+            }
         }
-        self.gap(marks, last, first);
         let mut pos = prefix.len();
         for _ in first..n {
             let Some(bytes) = prefix.get(..pos.saturating_sub(1)) else { break };
@@ -334,16 +349,22 @@ impl Display<'_> {
         Ok(())
     }
 
-    fn gap(&mut self, marks: bool, last: usize, next: usize) {
-        if marks && last > 0 && next > last.saturating_add(1) {
+    fn line(&mut self, number: usize, column: usize, bytes: &[u8], selected: bool) -> Result<()> {
+        if (self.options.before != 0 || self.options.after != 0 || self.options.body)
+            && self.last != 0
+            && number > self.last + 1
+        {
             self.out.bytes.extend_from_slice(self.options.divider());
         }
-    }
-
-    fn line(&mut self, number: usize, column: usize, bytes: &[u8], selected: bool) -> Result<()> {
         if !self.options.only {
             return self.print(number, column, bytes, selected);
         }
+        // A context line can open a hunk without printing a match or a header.
+        // The threaded output drops only the first marker, not those that follow it.
+        if self.last == 0 && self.attempted && (self.out.shown || self.options.threads != 1) {
+            self.out.bytes.extend_from_slice(self.options.separator());
+        }
+        self.attempted = true;
         let mut start = 0;
         while start < bytes.len() {
             let Some(span) = self.options.next(bytes, start)? else { break };
@@ -360,19 +381,19 @@ impl Display<'_> {
     fn print(&mut self, number: usize, column: usize, bytes: &[u8], selected: bool) -> Result<()> {
         let opts = self.options;
         let out = &mut self.out.bytes;
-        if !self.started {
+        if self.last == 0 {
             if self.out.shown {
                 out.extend_from_slice(opts.separator());
             } else {
                 self.out.first = out.len();
             }
-            self.started = true;
             self.out.shown = true;
             if opts.heading {
                 opts.filename(out, self.name);
                 out.push(b'\n');
             }
         }
+        self.last = number;
         let sep = if self.signature == Some(number) {
             b'='
         } else if !selected {

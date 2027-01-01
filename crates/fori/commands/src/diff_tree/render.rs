@@ -60,7 +60,21 @@ pub(super) struct File<'a, H: HashKind> {
     pub old: &'a [u8],
     pub new: &'a [u8],
     pub widths: [usize; 2],
+    pub null_width: usize,
     pub high: bool,
+}
+
+pub(super) fn raw_ids<H: HashKind>(p: &Pair<H>, opts: &Options) -> [Id<H>; 2] {
+    // A content filter runs a quiet patch before emitting the raw record.
+    let unhashed = !opts.content_filter();
+    let unknown = (unhashed || p.status == b'U') && p.unknown;
+    let reverse = opts.reverse && p.status != b'U';
+    let unscored = unhashed && opts.filesystem && (!opts.filesystem_renames || p.status == b'M');
+    let copy_source = opts.filesystem_renames && opts.detection == super::Detection::Copies;
+    [
+        if unscored && !copy_source || unknown && reverse { Id::null() } else { p.old.id },
+        if unscored || unknown && !reverse { Id::null() } else { p.new.id },
+    ]
 }
 
 fn oid<H: HashKind>(out: &mut Vec<u8>, id: Id<H>, width: usize) {
@@ -103,24 +117,21 @@ impl<H: HashKind> File<'_, H> {
             out.extend_from_slice(&opts.line_prefix);
         }
         if opts.names == Names::Raw {
-            let [left, right] = if opts.full_raw { [usize::MAX; 2] } else { self.widths };
             write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;
-            // A content filter runs a quiet patch before emitting the raw record.
-            let unhashed = !opts.content_filter();
-            let unknown = (unhashed || p.status == b'U') && p.unknown;
-            let reverse = opts.reverse && p.status != b'U';
-            let unscored = unhashed && opts.filesystem && (!opts.filesystem_renames || p.status == b'M');
-            let copy_source = opts.filesystem_renames && opts.detection == super::Detection::Copies;
-            oid(out, if unscored && !copy_source || unknown && reverse { Id::null() } else { p.old.id }, left);
-            if opts.ellipsis && left < H::LEN * 2 {
-                out.extend_from_slice(b"...");
+            for (id, width) in raw_ids(p, opts).into_iter().zip(self.widths) {
+                let width = if opts.full_raw {
+                    usize::MAX
+                } else if id.is_null() {
+                    self.null_width
+                } else {
+                    width
+                };
+                oid(out, id, width);
+                if opts.ellipsis && width < H::LEN * 2 {
+                    out.extend_from_slice(b"...");
+                }
+                out.push(b' ');
             }
-            out.push(b' ');
-            oid(out, if unscored || unknown && !reverse { Id::null() } else { p.new.id }, right);
-            if opts.ellipsis && right < H::LEN * 2 {
-                out.extend_from_slice(b"...");
-            }
-            out.push(b' ');
         }
         let path = |out: &mut Vec<u8>, name: &[u8]| {
             if opts.z {
@@ -632,7 +643,10 @@ impl Render {
         let empty = fori_diff::Item { mode: 0, id: Id::null() };
         let deleted = Pair { new: empty, status: b'D', ..file.pair.clone() };
         let added = Pair { old: empty, status: b'A', ..file.pair.clone() };
-        for part in [File { pair: &deleted, new: b"", ..*file }, File { pair: &added, old: b"", ..*file }] {
+        for part in [
+            File { pair: &deleted, path: file.from.unwrap_or(file.path), from: None, new: b"", ..*file },
+            File { pair: &added, from: None, old: b"", ..*file },
+        ] {
             if (part.pair.old.mode == 0o160000 || part.pair.new.mode == 0o160000)
                 && let Some(links) = links
             {

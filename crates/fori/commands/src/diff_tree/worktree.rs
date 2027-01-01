@@ -189,8 +189,9 @@ pub(super) fn compare<H: HashKind>(
             // An absent intent-to-add file is a deletion of the index's
             // empty blob, but a comparison against a tree has no such base.
             let missing_slot = tree.is_none() && matches!(obs, Observation::Missing);
-            let mut before =
-                (!empty_tree && (!e.flags.intent_to_add || missing_slot)).then_some(Item { mode: e.mode, id: e.id });
+            let mut before = (!empty_tree
+                && (!e.flags.intent_to_add || missing_slot || tree.is_none() && !output.opts.hide_intent))
+                .then_some(Item { mode: e.mode, id: e.id });
             while let Some(p) = changes.peek() {
                 let key = name(&delta.paths, p.path.clone())?;
                 if key > path {

@@ -213,6 +213,7 @@ pub(super) struct Options {
     pub root: bool,
     pub no_id: bool,
     pub cached: bool,
+    pub hide_intent: bool,
     pub match_missing: bool,
     pub ignore_submodules: Option<crate::status::submodules::Ignore>,
     pub submodule: Submodule,
@@ -574,6 +575,7 @@ impl Options {
             recursive: command != Command::Tree,
             full_raw: !porcelain,
             textconv: porcelain,
+            hide_intent: matches!(command, Command::Diff | Command::Files),
             // Zero defers automatic sizing until an ID is actually displayed.
             default_abbrev: match config.raw("core.abbrev") {
                 None => 0,
@@ -687,8 +689,12 @@ impl Options {
                 b"-m" if command == Command::Tree => {
                     options.separate = true;
                     options.combined_tree = false;
+                    options.combined_paths = false;
                 }
-                b"--remerge-diff" if command == Command::Tree => options.remerge = true,
+                b"--remerge-diff" if command == Command::Tree => {
+                    options.remerge = true;
+                    options.combined_paths = false;
+                }
                 b"-t" if command == Command::Tree => {
                     options.show_trees = true;
                     options.recursive = true;
@@ -717,6 +723,7 @@ impl Options {
                 b"-c" | b"--cc" if matches!(command, Command::Tree | Command::Diff | Command::Files) => {
                     options.separate = false;
                     options.combined_tree = true;
+                    options.combined_paths = false;
                     options.non_dense = arg == b"-c";
                 }
                 b"--check" => options.check = true,
@@ -822,6 +829,8 @@ impl Options {
                     options.merge_base = true
                 }
                 b"-D" | b"--irreversible-delete" => options.irreversible = true,
+                b"--ita-invisible-in-index" => options.hide_intent = true,
+                b"--ita-visible-in-index" => options.hide_intent = false,
                 [b'-', b'l', n @ ..] => {
                     let n = if n.is_empty() {
                         iter.next().ok_or_else(|| Error::invalid("missing rename limit"))?.as_bytes()
@@ -948,8 +957,6 @@ impl Options {
                                 key,
                                 b"--follow"
                                     | b"--find-object"
-                                    | b"--ita-invisible-in-index"
-                                    | b"--ita-visible-in-index"
                                     | b"--combined-all-paths"
                                     | b"--remerge-diff"
                                     | b"--diff-merges"

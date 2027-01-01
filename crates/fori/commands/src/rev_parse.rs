@@ -159,6 +159,13 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                 }
                 let path = filename(arg.as_bytes());
                 select.show(&mut output, &path);
+                if arg.as_bytes().starts_with(b"-") {
+                    ctx.out.write_all(&output).map_err(crate::output_error)?;
+                    return Err(Error::invalid(format!(
+                        "option '{}' must come before non-option arguments",
+                        arg.to_string_lossy()
+                    )));
+                }
                 if !is_path(ctx, &path, output_prefix.is_some()) {
                     ctx.out.write_all(&output).map_err(crate::output_error)?;
                     return Err(missing_path(arg));
@@ -483,7 +490,10 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                 let resolved = match expanded {
                     Ok(true) => continue,
                     Ok(false) => lookup.resolve(ctx, arg_spec, Hint::Any, !quiet),
-                    Err(e) if mark_failure(&e) => return Err(e),
+                    Err(e) if mark_failure(&e) => {
+                        ctx.out.write_all(&output).map_err(crate::output_error)?;
+                        return Err(e);
+                    }
                     Err(e) if verify && matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
                         Err(Error::invalid("Needed a single revision"))
                     }
@@ -556,7 +566,12 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                         }
                         return Err(e);
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if mark_failure(&e) {
+                            ctx.out.write_all(&output).map_err(crate::output_error)?;
+                        }
+                        return Err(e);
+                    }
                 };
                 let negative = spec.starts_with(b"^");
                 if verify {
@@ -815,7 +830,7 @@ fn expand<H: HashKind>(
             .and_then(|a| lookup.resolve(ctx, right, Hint::Committish, report).map(|b| (a, b)));
         let (a, b) = match pair {
             Ok(pair) => pair,
-            Err(error) if revision::message_search(spec) && revision::is_missing(&error) => {
+            Err(error) if revision::is_missing(&error) => {
                 return Ok(false);
             }
             Err(error) => return Err(error),
@@ -834,21 +849,26 @@ fn expand<H: HashKind>(
         }
         return Ok(true);
     }
-    let selected = crate::ranges::parent_range(spec)?;
+    let selected = crate::ranges::parent_range(spec).ok().flatten();
     let Some(name) =
         selected.map(|(name, _)| name).or_else(|| spec.strip_suffix(b"^!")).or_else(|| spec.strip_suffix(b"^@"))
     else {
         return Ok(false);
     };
-    let rev = lookup.resolve(ctx, name, Hint::Committish, report)?;
+    let rev = match lookup.resolve(ctx, name, Hint::Committish, report) {
+        Ok(rev) => rev,
+        Err(e) if revision::is_missing(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let store = ctx.objects::<H>()?;
-    let tip =
-        crate::ranges::peel(&store, rev.0.id, &mut Vec::new())?.ok_or_else(|| Error::invalid("expected commit"))?;
+    let Some(tip) = crate::ranges::peel(&store, rev.0.id, &mut Vec::new())? else {
+        return Ok(false);
+    };
     let mut history = crate::ranges::history(ctx, &store)?;
     let pos = history.position(tip)?;
     let parents = history.get(pos)?.parents.to_vec();
     if selected.is_some_and(|(_, i)| i >= parents.len()) {
-        return Err(Error::invalid("invalid parent number"));
+        return Ok(false);
     }
     let exclude = !spec.ends_with(b"^@");
     if exclude {

@@ -1,5 +1,5 @@
-use crate::{Context, ExitStatus, merge, output_error};
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use crate::{Context, ExitStatus, merge, output_error, ranges, revision};
+use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_diff::{merge::Options, text::merge::Favor};
 use fori_odb::ObjectStore;
 use std::{
@@ -116,7 +116,27 @@ impl Request<'_> {
         base: Option<&[u8]>,
         names: [&[u8]; 2],
     ) -> Result<ExitStatus> {
-        let merged = merge::compute(ctx, objects, names, base, self.unrelated, &self.opts)?;
+        let [left, right] = names;
+        let opts = Options { labels: [base.unwrap_or_default(), left, right], ..self.opts };
+        let input = if let Some(base) = base {
+            let mut buf = Vec::new();
+            let mut tree = |name| revision::tree(objects, revision::resolve::<H>(ctx, name)?.id, &mut buf);
+            merge::Input::Trees([tree(base)?, tree(left)?, tree(right)?])
+        } else {
+            let mut tips = [Id::null(); 2];
+            for (tip, name) in tips.iter_mut().zip(names) {
+                *tip = match ranges::commit(ctx, objects, name) {
+                    Ok(id) => id,
+                    Err(e) if !self.stdin && revision::is_missing(&e) => {
+                        eprintln!("merge-tree: {} - not something we can merge", String::from_utf8_lossy(name));
+                        return Ok(ExitStatus::Failure);
+                    }
+                    Err(e) => return Err(e),
+                };
+            }
+            merge::Input::Heads(tips, self.unrelated)
+        };
+        let (merged, _) = merge::integrate(ctx, objects, input, &opts)?;
         let clean = merged.plan.clean();
         let end = if self.nul { 0 } else { b'\n' };
         let mut out = Vec::new();

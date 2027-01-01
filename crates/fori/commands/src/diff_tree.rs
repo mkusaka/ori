@@ -454,12 +454,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             Format::Sha256 => stream::validate_revisions::<Sha256>(ctx, names, explicit),
         }
     };
-    if command == Command::Diff && (stage.is_some() || files_quiet) && (opts.cached || !revs.is_empty()) {
-        if !revs.is_empty() {
-            validate(ctx, &revs)?;
-        }
-        eprintln!("{}", include_str!("diff_tree/usage.txt"));
-        return Ok(ExitStatus::Usage);
+    if command == Command::Diff
+        && ((stage.is_some() || files_quiet) && (opts.cached || !revs.is_empty()) || opts.cached && revs.len() == 2)
+    {
+        validate(ctx, &revs)?;
+        return crate::help::repository_diff_usage(false);
     }
     if command == Command::Files && (!revs.is_empty() || stage.is_some_and(|s| s > 3)) {
         if !revs.is_empty() {
@@ -1256,13 +1255,19 @@ fn compare_with_ancestry<H: HashKind>(
         (_, [first, rest @ ..], _) if opts.merge_base => {
             let commit = |name: &[u8]| {
                 let id = resolve(name)?;
+                if command == Command::Diff && peel(&store, id, Peel::Tags, &mut Vec::new())?.1 == ObjectKind::Blob {
+                    return Ok(None);
+                }
                 if store.header(&id)?.0 == ObjectKind::Tree {
                     return Err(Error::invalid(format!("{} is a tree, not a commit", id.hex().as_str())));
                 }
-                peel(&store, id, Peel::To(ObjectKind::Commit), &mut Vec::new()).map(|r| r.0)
+                peel(&store, id, Peel::To(ObjectKind::Commit), &mut Vec::new()).map(|r| Some(r.0))
             };
             let left = commit(first)?;
             let right = commit(rest.first().copied().unwrap_or(b"HEAD"))?;
+            let (Some(left), Some(right)) = (left, right) else {
+                return crate::help::repository_diff_usage(false);
+            };
             let mut history = crate::ranges::history(ctx, &store)?;
             let bases = history.merge_bases(left, &[right])?;
             let map = history.into_overrides();
@@ -1317,8 +1322,11 @@ fn compare_with_ancestry<H: HashKind>(
             };
             let right = revision::resolve_in(ctx, new, &store)?;
             if command == Command::Diff && left.id != empty && store.header(&left.id)?.0 == ObjectKind::Blob {
-                if right.id == empty || store.header(&right.id)?.0 != ObjectKind::Blob {
-                    return Err(Error::invalid("expected two blobs"));
+                if right.id == empty
+                    || store.header(&right.id)?.0 != ObjectKind::Blob
+                    || paths.patterns().next().is_some()
+                {
+                    return crate::help::repository_diff_usage(false);
                 }
                 let item =
                     |rev: revision::Revision<H>| fori_diff::Item { id: rev.id, mode: rev.mode.unwrap_or(0o100644) };
@@ -1329,6 +1337,9 @@ fn compare_with_ancestry<H: HashKind>(
                 blobs = Some(((*old, a), (*new, b)));
                 (None, None)
             } else {
+                if command == Command::Diff && right.id != empty && store.header(&right.id)?.0 == ObjectKind::Blob {
+                    return crate::help::repository_diff_usage(false);
+                }
                 (
                     (left.id != empty).then(|| tree(left.id, map)).transpose()?,
                     (right.id != empty).then(|| tree(right.id, map)).transpose()?,
@@ -1389,6 +1400,9 @@ fn compare_with_ancestry<H: HashKind>(
         }
         (Command::Index | Command::Diff, [old], _) => {
             let id = resolve(old)?;
+            if command == Command::Diff && peel(&store, id, Peel::Tags, &mut Vec::new())?.1 == ObjectKind::Blob {
+                return crate::help::repository_diff_usage(false);
+            }
             let map = prepare()?;
             (Some(tree(id, &map)?), None)
         }
@@ -1524,7 +1538,7 @@ fn compare_with_ancestry<H: HashKind>(
             Ok(())
         };
         if let Some((base, _)) = &index {
-            let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
+            let intent = if opts.hide_intent { Intent::Hide } else { Intent::Show };
             let strict = DisplayTrees::<_, false> { store: &store, visit_equal: trees.visit_equal };
             staged(&strict, before, &base.index, intent, emit)?;
         } else if let Some(levels) = opts.tree_levels {

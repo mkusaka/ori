@@ -119,7 +119,10 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         }
         opts.specs = Some(spec);
     }
+    let had_tip = !range.tips.is_empty();
+    range.tips.retain(|tip| !range.negative.contains(tip));
     let tip = match range.tips.as_slice() {
+        [] if had_tip => return Ok(ExitStatus::Success),
         [] => ranges::commit(ctx, &objects, b"HEAD")?,
         [tip] => *tip,
         _ => {

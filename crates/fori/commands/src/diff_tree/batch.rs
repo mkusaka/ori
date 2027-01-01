@@ -145,6 +145,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
         let mut patches = Vec::new();
         // Probe each loose fanout directory once per queue slice, not once per body page.
         self.widths.clear();
+        let mut null_width = usize::MAX;
         if out.pass != Pass::Search
             && ((opts.patch || opts.driver_probe()) && !opts.full_index || opts.names == Names::Raw && !opts.full_raw)
         {
@@ -152,11 +153,18 @@ impl<'a, H: HashKind> Batches<'a, H> {
             for p in pairs {
                 self.ids.extend([p.old.id, p.new.id]);
             }
+            let raw_abbrev = opts.names == Names::Raw && !opts.full_raw;
+            if raw_abbrev {
+                self.ids.push(Id::null());
+            }
             self.widths.resize(self.ids.len(), 0);
             let minimum = self.minimum()?;
             #[cfg(test)]
             tests::WIDTH_BATCHES.set(tests::WIDTH_BATCHES.get() + 1);
             self.store.abbreviations(&self.ids, minimum, &mut self.widths)?;
+            if raw_abbrev {
+                null_width = self.widths.pop().unwrap_or(usize::MAX);
+            }
         }
         let mut sizes = self.widths.as_chunks::<2>().0.iter();
         for group in pairs.chunks(64) {
@@ -223,7 +231,8 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 #[cfg(test)]
                 tests::observe(new);
                 let start = out.patch.len();
-                changed |= out.file(opts, File { pair, from, path, old, new, widths, high: self.high }, links)?;
+                changed |=
+                    out.file(opts, File { pair, from, path, old, new, widths, null_width, high: self.high }, links)?;
                 if out.remerge_order && start < out.patch.len() {
                     patches.push((from.unwrap_or(path), start..out.patch.len()));
                 }

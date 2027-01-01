@@ -121,7 +121,11 @@ impl Report {
             config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8"),
         )?;
         let mut converted = Vec::new();
-        let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
+        let mut walk = if let Some(sorted) = list.no_walk.filter(|_| range.negative.is_empty()) {
+            history.tip_walk(&range.tips, list.walk, sorted)?
+        } else {
+            history.excluding(&range.tips, &range.negative, list.walk)?
+        };
         let mut page = Page::default();
         let mut title = Vec::new();
         let mut keys = Vec::new();

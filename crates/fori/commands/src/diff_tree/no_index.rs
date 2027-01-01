@@ -347,6 +347,7 @@ impl<H: HashKind> Comparison<H> {
                 old: if pair.old.mode == 0 { b"" } else { q.content(pair.old.id).unwrap_or(&self.old) },
                 new: if pair.new.mode == 0 { b"" } else { q.content(pair.new.id).unwrap_or(&self.new) },
                 widths: [self.width; 2],
+                null_width: self.width,
                 high: self.high,
             };
             self.changed |= self.render.file(&self.opts, file, None)?;

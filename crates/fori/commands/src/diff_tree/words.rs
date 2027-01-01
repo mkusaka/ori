@@ -32,9 +32,7 @@ impl<'a> Request<'a> {
         if arg == b"--color-words" || arg.starts_with(b"--color-words=") {
             self.mode = Mode::Colour;
             self.colour = true;
-            if let Some(expr) = arg.strip_prefix(b"--color-words=") {
-                self.expression = Some(expr);
-            }
+            self.expression = arg.strip_prefix(b"--color-words=");
         } else if let Some(expr) = arg.strip_prefix(b"--word-diff-regex=") {
             self.expression = Some(expr);
             if self.mode == Mode::Off {
