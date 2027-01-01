@@ -766,6 +766,7 @@ pub(super) fn missing_path(arg: &std::ffi::OsStr) -> Error {
     ))
 }
 
+/// Git setup.c:verify_filename: may this operand be a path without a "--" before it?
 pub(super) fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
     let mut bytes = arg.iter();
     while let Some(b) = bytes.next() {
@@ -777,9 +778,17 @@ pub(super) fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
             _ => (),
         }
     }
+    if arg.starts_with(b":(") {
+        return true;
+    }
     if arg.starts_with(b":/") {
         return revision::top_path_exists(ctx, arg);
     }
+    let arg = match arg.strip_prefix(b":!").or_else(|| arg.strip_prefix(b":^")) {
+        Some(b"") => return true,
+        Some(rest) => rest,
+        None => arg,
+    };
     let base = if prefixed { ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.cwd) } else { &ctx.cwd };
     std::fs::symlink_metadata(base.join(std::ffi::OsStr::from_bytes(arg))).is_ok()
 }

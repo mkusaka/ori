@@ -741,15 +741,24 @@ impl Options {
                     {
                         return Err(crate::revision::ambiguous_argument(arg, "both revision and filename"));
                     }
+                    let magic = !explicit
+                        && arg.starts_with(b":")
+                        && match ctx {
+                            Some(ctx) => {
+                                let path = crate::rev_parse::is_path(ctx, arg, false);
+                                let found = path && crate::rev_list::resolves(ctx, arg)?;
+                                if found && crate::revision::top_path_exists(ctx, arg) {
+                                    return Err(crate::revision::ambiguous_argument(arg, "both revision and filename"));
+                                }
+                                path && !found
+                            }
+                            None => false,
+                        };
                     if !explicit
                         && (command != Command::Log
                             && !arg.contains(&b':')
                             && arg.iter().any(|b| matches!(b, b'*' | b'?' | b'['))
-                            || !porcelain
-                                && (arg.starts_with(b":(") || arg.starts_with(b":!") || arg.starts_with(b":^"))
-                            || command == Command::Diff
-                                && !revs.is_empty()
-                                && (arg.starts_with(b":!") || arg.starts_with(b":(exclude)"))
+                            || magic
                             || file)
                     {
                         if operands_only

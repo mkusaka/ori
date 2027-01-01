@@ -840,7 +840,9 @@ fn mixed<H: HashKind>(
             let observed = position
                 .map(|slot| scan.tracked.get(slot.index()).copied().ok_or_else(|| Error::invalid("missing reset stat")))
                 .transpose()?;
+            // The stat data of a nested repository says nothing about its HEAD.
             if same
+                && item.mode != 0o160000
                 && let (Some(e), Some(Some(file))) = (cached, observed)
                 && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
                 && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)

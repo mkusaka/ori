@@ -344,7 +344,9 @@ impl<'a> Listing<'a> {
                     list.revs.push(arg);
                 }
                 _ if !explicit
-                    && (arg.starts_with(b":(")
+                    && (arg.starts_with(b":")
+                        && crate::rev_parse::is_path(ctx, arg, false)
+                        && !resolves(ctx, arg)?
                         || arg.iter().any(|&c| b"*?[".contains(&c))
                             && !arg.starts_with(b"-")
                             && !arg.contains(&b':')

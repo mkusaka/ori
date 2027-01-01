@@ -4261,7 +4261,23 @@ def path_reset_keeps_intent(r):
     yield step('diff', '--cached', '--name-only')
 
 
+def magic_operands(r):
+    seed(r)
+    r.write('k', b'base\n')
+    r.write('d/x', b'base\n')
+    r.setup('add', 'k', 'd/x')
+    r.setup('commit', '-qm', 'k')
+    r.write('k', b'edit\n')
+    r.write('d/x', b'edit\n')
+    operands = (':!*.md', ':!k', ':^k', ':!', ':!absent', ':(exclude)k', ':(glob)d', ':/d', ':/', ':/k')
+    for command in (['diff'], ['diff', 'HEAD'], ['diff-index', 'HEAD'], ['log', '--format=%s'],
+                    ['show', '--name-only', '--format=%s'], ['rev-list', '--count', 'HEAD'], ['grep', 'base', 'HEAD']):
+        for operand in operands:
+            yield step(*command, operand)
+
+
 cases = {'options.end-of-options': end_of_options,
+         'options.magic-operands': magic_operands,
          'options.path-reset-keeps-intent': path_reset_keeps_intent,
          'options.switch-after-squash-conflict': switch_after_squash_conflict,
          'options.rm-missing-leaf': rm_missing_leaf,

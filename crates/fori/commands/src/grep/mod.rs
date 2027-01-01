@@ -139,7 +139,10 @@ fn sources<H: HashKind>(
             }
             Err(e) => return Err(e),
         };
-        if !opts.explicit_paths && ctx.repo.layout.worktree.is_some() && ctx.cwd.join(arg).symlink_metadata().is_ok() {
+        if !opts.explicit_paths
+            && ctx.repo.layout.worktree.is_some()
+            && (ctx.cwd.join(arg).symlink_metadata().is_ok() || revision::top_path_exists(ctx, raw))
+        {
             return Err(revision::ambiguous_argument(raw, "both revision and filename"));
         }
         resolved.push(rev);
@@ -148,7 +151,7 @@ fn sources<H: HashKind>(
         opts.revisions.extend(opts.paths.drain(..resolved.len()));
         for (i, arg) in opts.paths.iter().enumerate() {
             let raw = arg.as_bytes();
-            if raw.starts_with(b":(") || crate::rev_parse::is_path(ctx, raw, false) {
+            if crate::rev_parse::is_path(ctx, raw, false) {
                 continue;
             }
             if i == 0 {
