@@ -718,7 +718,6 @@ impl Options {
                     options.separate = false;
                     options.combined_tree = true;
                     options.non_dense = arg == b"-c";
-                    options.recursive = true;
                 }
                 b"--check" => options.check = true,
                 _ if let Some(tail) = arg.strip_prefix(b"--output-indicator-") => {
@@ -1159,7 +1158,6 @@ impl Options {
         if options.remerge && (options.separate || options.combined_tree) {
             return Err(Error::invalid("incompatible diff options"));
         }
-        options.recursive |= options.patch || options.summary();
         if matches!(options.names, Names::Only | Names::Status) {
             options.patch = false;
             options.stat = false;
@@ -1168,6 +1166,8 @@ impl Options {
             options.merge_summary = None;
             options.dirstat = None;
         }
+        // Only what is still printed after names took over needs the files.
+        options.recursive |= options.patch || options.summary();
         // diff-tree uses a fixed 80-column default; only terminal widths
         // reserve space for the output prefix.
         options.explicit_width |= matches!(command, Command::Tree | Command::Pairs);

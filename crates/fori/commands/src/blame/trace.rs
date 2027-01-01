@@ -242,6 +242,16 @@ impl Reverse {
         if !seen.contains(&start) {
             return Err(Error::invalid("reverse blame range is disconnected"));
         }
+        // revision.c `set_children` prepends while going from new to old: the
+        // oldest child is offered the lines first.
+        for list in children.values_mut().filter(|list| list.len() > 1) {
+            let mut dated = Vec::with_capacity(list.len());
+            for &pos in list.iter() {
+                dated.push((history.get(pos)?.time, pos));
+            }
+            dated.sort_by_key(|&(time, _)| time);
+            *list = dated.into_iter().map(|(_, pos)| pos).collect();
+        }
         Ok(Self { start, children })
     }
 }

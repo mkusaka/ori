@@ -473,7 +473,14 @@ impl Render {
         // have classified the file from its size alone.
         let size_only = large && (opts.binary_level.is_none() || opts.stat || opts.shortstat || opts.numstat);
         let binary = !unified.force_text && driver_binary.unwrap_or(size_only);
-        let ignore = |line: &[u8]| opts.ignored.iter().any(|re| re.is_match(line.strip_suffix(b"\n").unwrap_or(line)));
+        // Git matches the line with its newline under REG_NEWLINE: nothing but the
+        // empty match is found after it, so `^$` takes any whole line.
+        let ignore = |line: &[u8]| {
+            let body = line.strip_suffix(b"\n");
+            let matches =
+                |re: &regex::bytes::Regex| re.is_match(body.unwrap_or(line)) || body.is_some() && re.is_match(b"");
+            opts.ignored.iter().any(matches)
+        };
         let lines = self.lines.get(&p.path.start).cloned().unwrap_or_default();
         let unified = fori_diff::text::Unified { lines: &lines, ..unified };
         let stat = if binary

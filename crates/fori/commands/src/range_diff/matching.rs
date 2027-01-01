@@ -3,7 +3,7 @@
 use super::Patch;
 use fori_core::{Error, Result};
 use fori_diff::text::{Unified, Workspace};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 fn invalid() -> Error {
     Error::invalid("invalid patch correspondence")
@@ -77,17 +77,40 @@ fn assign(cost: &[Vec<i64>], cols: usize) -> Result<Vec<usize>> {
     Ok(owner)
 }
 
-pub(super) fn pair(left: &mut [Patch], right: &mut [Patch], factor: usize) -> Result<()> {
-    let mut exact = HashMap::<&[u8], Vec<usize>>::new();
+/// range-diff.c `find_exact_matches`. Which of several equal patches is taken
+/// follows Git's hash table: the last added, but every resize turns the order
+/// of a chain around (hashmap.c; 64 slots, grown and shrunk fourfold at 80%).
+fn exact(left: &[Patch], right: &mut [Patch]) {
+    let mut chains = HashMap::<&[u8], VecDeque<usize>>::new();
+    let (mut slots, mut count, mut turned) = (64usize, 0usize, false);
     for (n, patch) in left.iter().enumerate() {
-        exact.entry(patch.diff()).or_default().push(n);
-    }
-    for patch in right.iter_mut() {
-        if let Some(i) = exact.get_mut(patch.diff()).and_then(Vec::pop) {
-            patch.pair = Some(i);
+        let chain = chains.entry(patch.diff()).or_default();
+        if turned {
+            chain.push_front(n)
+        } else {
+            chain.push_back(n)
+        }
+        count += 1;
+        if count > slots * 80 / 100 {
+            slots *= 4;
+            turned = !turned;
         }
     }
-    drop(exact);
+    for patch in right.iter_mut() {
+        let Some(chain) = chains.get_mut(patch.diff()) else { continue };
+        patch.pair = if turned { chain.pop_front() } else { chain.pop_back() };
+        if patch.pair.is_some() {
+            count -= 1;
+            if slots > 64 && count < slots * 80 / 100 / 5 {
+                slots /= 4;
+                turned = !turned;
+            }
+        }
+    }
+}
+
+pub(super) fn pair(left: &mut [Patch], right: &mut [Patch], factor: usize) -> Result<()> {
+    exact(left, right);
     for (j, patch) in right.iter().enumerate() {
         if let Some(i) = patch.pair {
             put(left, i)?.pair = Some(j);

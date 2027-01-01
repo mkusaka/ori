@@ -720,7 +720,9 @@ fn collect<H: HashKind>(
     let mut patch = Vec::new();
     if opts.long && opts.verbose > 0 {
         let twice = opts.verbose > 1;
-        if twice && records.iter().any(|r| r.x != b'.' && r.stages.is_none()) {
+        // wt-status.c renames the sides only when something can be committed.
+        let committable = twice && records.iter().any(|r| r.x != b'.' && r.stages.is_none());
+        if committable {
             patch.extend_from_slice(b"Changes to be committed:\n");
         }
         let from = match (opts.amend || opts.stage_all, baseline) {
@@ -728,7 +730,7 @@ fn collect<H: HashKind>(
             (true, id) => id,
             _ => None,
         };
-        crate::diff_tree::status_patch::<H>(ctx, !opts.stage_all, twice, from, &mut patch)?;
+        crate::diff_tree::status_patch::<H>(ctx, !opts.stage_all, committable, from, &mut patch)?;
         if twice && records.iter().any(|r| r.y != b'.') {
             patch.extend_from_slice(
                 b"--------------------------------------------------\nChanges not staged for commit:\n",

@@ -320,7 +320,8 @@ fn describe<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSt
                 line.extend_from_slice(abbrev()?);
             }
         } else if o.always {
-            line.extend_from_slice(abbrev()?);
+            // With --abbrev=0 the bare name is the whole one.
+            line.extend_from_slice(if width == 0 { hex.as_bytes() } else { abbrev()? });
         } else {
             return Err(Error::invalid("no tags can describe this commit"));
         }

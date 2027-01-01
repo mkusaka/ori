@@ -2135,12 +2135,9 @@ impl LogDiff {
         follow: Option<&mut Vec<u8>>,
     ) -> Result<bool> {
         let receipt = self.render_receipt(ctx, trees, minimum, pair, out, follow)?;
-        // Revision filters select file pairs, even when -I or -w hides their hunks.
-        if self.opts.pickaxe.is_some() || !self.opts.find_objects.is_empty() || self.opts.statuses.active() {
-            Ok(receipt.selected)
-        } else {
-            Ok(receipt.changed)
-        }
+        // A file pair that was selected opens the diff section, even when -I or
+        // -w hides all of its hunks.
+        Ok(receipt.selected)
     }
     fn render_receipt<H: HashKind>(
         &self,

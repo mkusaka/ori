@@ -65,6 +65,8 @@ pub(super) struct Padding<'a> {
     align: Align,
     width: usize,
     cut: &'a [u8],
+    /// For `|(n)`: `width` is a column, measured where the field begins.
+    column: Option<usize>,
 }
 
 pub(super) fn arguments(s: &[u8]) -> Result<(&[u8], &[u8])> {
@@ -74,7 +76,7 @@ pub(super) fn arguments(s: &[u8]) -> Result<(&[u8], &[u8])> {
 }
 
 impl<'a> Padding<'a> {
-    pub(super) fn parse(first: u8, tail: &'a [u8], out: &[u8], margin: usize) -> Result<(Self, &'a [u8])> {
+    pub(super) fn parse(first: u8, tail: &'a [u8], margin: usize) -> Result<(Self, &'a [u8])> {
         let (align, rest) = if first == b'<' {
             (Align::Left, tail)
         } else if let Some(rest) = tail.strip_prefix(b"<") {
@@ -87,7 +89,7 @@ impl<'a> Padding<'a> {
         let (spec, next) = arguments(rest.strip_prefix(b"|").unwrap_or(rest))?;
         let mut fields = spec.split(|&c| c == b',');
         let value = fields.next().unwrap_or_default();
-        let mut width = if rest.starts_with(b"|")
+        let width = if rest.starts_with(b"|")
             && let Some(offset) = value.strip_prefix(b"-")
         {
             let terminal =
@@ -99,20 +101,21 @@ impl<'a> Padding<'a> {
         if width > 16_384 {
             return Err(Error::invalid("excessive pretty field width"));
         }
-        if rest.starts_with(b"|") {
-            let line = out.rsplit(|&c| c == b'\n').next().unwrap_or_default();
-            width = width.saturating_sub(columns(line)).saturating_sub(margin);
-        }
+        let column = rest.starts_with(b"|").then_some(margin);
         let cut = fields.next().unwrap_or_default();
         if !matches!(cut, b"" | b"trunc" | b"mtrunc" | b"ltrunc") {
             return Err(Error::invalid("invalid truncation mode"));
         }
-        Ok((Self { align, width, cut }, next))
+        Ok((Self { align, width, cut, column }, next))
     }
 
     pub(super) fn apply(&self, entry: usize, start: usize, out: &mut Vec<u8>) {
         let n = columns(out.get(start..).unwrap_or_default());
         let mut width = self.width;
+        if let Some(margin) = self.column {
+            let line = out.get(..start).unwrap_or_default().rsplit(|&c| c == b'\n').next().unwrap_or_default();
+            width = width.saturating_sub(columns(line)).saturating_sub(margin);
+        }
         let mut start = start;
         if matches!(self.align, Align::Steal) && n > width {
             // Git pretty.c:format_and_pad_commit looks through short SGR sequences.

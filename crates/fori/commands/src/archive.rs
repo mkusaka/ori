@@ -465,7 +465,8 @@ fn collect<H: HashKind>(
         if !path.is_empty() {
             RepoPath::new(&path)?;
             let a = match &mut cleaner {
-                Some(cleaner) => cleaner.attributes(&path, dir)?,
+                // The archived tree may have directories the worktree lacks.
+                Some(cleaner) => cleaner.indexed_path_attributes(&path, dir)?,
                 None => attrs.query(&path, dir),
             };
             paths.mark_matches(&path, Some(&a), &mut found)?;

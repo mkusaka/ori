@@ -107,6 +107,8 @@ impl Report {
         let store = ctx.objects::<H>()?;
         let mut history = ranges::history(ctx, &store)?;
         let mut range = ranges::Range::default();
+        // Glob and magic pathspecs are applied by a tree filter, not by `walk`.
+        list.filter(&mut history, &store);
         for arg in list.revs {
             range.add(ctx, &store, &mut history, arg)?;
         }
@@ -264,7 +266,16 @@ fn parse(args: &[OsString]) -> Result<(Report, Vec<OsString>)> {
                 }
                 report.formats.push([b"format:".as_slice(), group.strip_prefix(b"format:").unwrap_or(group)].concat());
             }
-            [b'-', flags @ ..] if !flags.is_empty() && flags.iter().all(|b| b"snec".contains(b)) => {
+            // As Git's option parser, `-sn20` is `-s -n -20`.
+            [b'-', rest @ ..]
+                if let flags = &rest[..rest.iter().position(|b| !b"snec".contains(b)).unwrap_or(rest.len())]
+                    && let count = &rest[flags.len()..]
+                    && !flags.is_empty()
+                    && count.iter().all(u8::is_ascii_digit) =>
+            {
+                if !count.is_empty() {
+                    revs.push(format!("--max-count={}", String::from_utf8_lossy(count)).into());
+                }
                 report.summary |= flags.contains(&b's');
                 report.numbered |= flags.contains(&b'n');
                 report.email |= flags.contains(&b'e');
@@ -343,6 +354,28 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--all" | b"--branches" | b"--tags" | b"--remotes" | b"--not" | b"--reflog" | b"--alternate-refs"
             )
         {
+            if matches!(
+                arg,
+                b"-i"
+                    | b"-E"
+                    | b"-F"
+                    | b"-P"
+                    | b"--all-match"
+                    | b"--invert-grep"
+                    | b"--cherry-pick"
+                    | b"--simplify-by-decoration"
+                    | b"--regexp-ignore-case"
+                    | b"--extended-regexp"
+                    | b"--fixed-strings"
+                    | b"--perl-regexp"
+                    | b"--boundary"
+                    | b"--cherry"
+                    | b"--cherry-mark"
+                    | b"--left-only"
+                    | b"--right-only"
+            ) {
+                return Err(Error::unsupported("shortlog revision option"));
+            }
             eprintln!("error: unknown option `{}'", String::from_utf8_lossy(arg));
             return Ok(ExitStatus::Usage);
         }

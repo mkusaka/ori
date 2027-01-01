@@ -551,6 +551,8 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"--shortstat"
             | b"--dirstat"
             | b"--dirstat-by-file"
+            | b"--compact-summary"
+            | b"--binary"
             | b"--cumulative"
             | [b'-', b'X', ..]
             | b"--raw"
@@ -586,7 +588,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 if arg.starts_with(b"--color-words") || arg == b"--word-diff=color" {
                     fmt.colour = fmt.colour.force(true);
                 }
-                output = true;
                 diff.push(a.clone());
             }
             b"-I" | b"--ignore-matching-lines" => {
@@ -633,7 +634,8 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"--ignore-all-space"
             | b"--no-prefix"
             | b"--default-prefix"
-            | b"--binary"
+            | b"--indent-heuristic"
+            | b"--no-indent-heuristic"
             | b"--no-binary"
             | b"--full-index" => diff.push(a.clone()),
             _ if arg.starts_with(b"--src-prefix=") || arg.starts_with(b"--dst-prefix=") => diff.push(a.clone()),
@@ -667,6 +669,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 }
             }
             _ if arg.starts_with(b"--date=") => fmt.date = arg.strip_prefix(b"--date=").unwrap_or_default().to_vec(),
+            b"--relative-date" => fmt.date = b"relative".to_vec(),
+            // History is compared between commits, so the index never takes part.
+            b"--ita-invisible-in-index" | b"--ita-visible-in-index" => (),
             b"--pretty" => {
                 fmt.style = b"medium".to_vec();
                 fmt.separator = false;
@@ -1265,6 +1270,31 @@ fn decorations<H: HashKind>(
     Ok(map)
 }
 
+/// Whether the parent limits and the search leave this parent in the output.
+fn drawn<H: HashKind>(
+    store: &ObjectStore<H>,
+    overrides: Option<&fori_history::Overrides<H>>,
+    id: Id<H>,
+    limits: fori_history::Parents,
+    (filter, fmt): (Option<&search::Filter>, &Format),
+    body: &mut Vec<u8>,
+    line: &mut Vec<u8>,
+) -> Result<bool> {
+    if filter.is_none() && limits == Default::default() {
+        return Ok(true);
+    }
+    store.read(&overrides.map_or(Ok(id), |o| o.resolve(id))?, body)?;
+    let commit = Commit::<H>::parse(body)?;
+    let count = overrides.and_then(|o| o.parents(id)).map_or_else(|| commit.parents().count(), <[_]>::len);
+    if count < limits.min || limits.max.is_some_and(|max| count > max) {
+        return Ok(false);
+    }
+    match filter {
+        Some(filter) => filter.matches(body, commit.message(), fmt, line),
+        None => Ok(true),
+    }
+}
+
 fn parents<'a, H: HashKind>(commit: &Commit<'a, H>, graft: Option<&'a [Id<H>]>) -> impl Iterator<Item = Id<H>> + 'a {
     graft.into_iter().flatten().copied().chain(commit.parents().take(if graft.is_none() { usize::MAX } else { 0 }))
 }
@@ -1563,6 +1593,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut ahead = Page::default();
     let mut left = std::collections::HashSet::new();
     let first_parent = list.walk.first_parent;
+    let limits = list.walk.parents;
     // Generation-based topo walks count only first-parent edges, even with uncovered tips.
     let order_all = graph.is_some()
         && history.as_ref().is_none_or(|h| h.graph().is_none())
@@ -1574,7 +1605,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let rewrite = list.walk.simplify_merges || list.walk.rewrite_parents;
     let mut rewritten = Vec::new();
     let mut projection = reflog::paths::Projection::default();
-    let project_diff = !opts.full_diff && list.has_paths() && opts.fmt.show_parents;
+    // A simplified history compares each commit with the parent it was given.
+    let project_diff = !opts.full_diff && (list.has_paths() && opts.fmt.show_parents || opts.simplify);
     let full_history = list.walk.full_history;
     // An ID-only walk can answer from the graph. Keep all body consumers on the normal path.
     let ids_only = history.as_ref().is_some_and(|h| h.graph().is_some())
@@ -1971,17 +2003,18 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                             .take(if first_parent { 1 } else { usize::MAX })
                             .filter(|p| boundary_ids.contains(p)),
                     );
-                } else if graph.is_some()
-                    && let Some(filter) = &opts.filter
-                {
+                } else if graph.is_some() {
+                    // graph.c draws an edge only to a parent that will be shown.
                     let mut kept = Vec::new();
                     for p in previous.drain(..) {
-                        let source = walk.as_ref().map_or(Ok(p), |w| w.overrides().resolve(p))?;
-                        store.read(&source, &mut parent_body)?;
-                        if filter.matches(
-                            &parent_body,
-                            Commit::<H>::parse(&parent_body)?.message(),
-                            &opts.fmt,
+                        let overrides = walk.as_ref().map(|w| w.overrides());
+                        if drawn(
+                            &store,
+                            overrides,
+                            p,
+                            limits,
+                            (opts.filter.as_ref(), &opts.fmt),
+                            &mut parent_body,
                             &mut grep_line,
                         )? {
                             kept.push(p);
@@ -2289,10 +2322,25 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                                 g.peek(id, root && remaining > 2);
                                 break;
                             }
-                            let root = future
-                                .parents()
-                                .take(if first_parent { 1 } else { usize::MAX })
-                                .all(|p| visible.as_ref().is_some_and(|ids| !ids.contains(&p)));
+                            let mut root = true;
+                            let overrides = walk.as_ref().map(|w| w.overrides());
+                            // A shallow or grafted commit has other parents than its bytes name.
+                            let grafted = overrides.and_then(|o| o.parents(candidate));
+                            let parents = grafted.into_iter().flatten().copied();
+                            let parents = parents.chain(future.parents().filter(|_| grafted.is_none()));
+                            for p in parents.take(if first_parent { 1 } else { usize::MAX }) {
+                                root = root
+                                    && (visible.as_ref().is_some_and(|ids| !ids.contains(&p))
+                                        || !drawn(
+                                            &store,
+                                            overrides,
+                                            p,
+                                            limits,
+                                            (opts.filter.as_ref(), &opts.fmt),
+                                            &mut parent_body,
+                                            &mut grep_line,
+                                        )?);
+                            }
                             next = Some((candidate, root));
                             g.peek(candidate, false);
                         }

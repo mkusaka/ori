@@ -1059,7 +1059,63 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.gitlink-paths': gitlink_paths, 'look.mapped-objects': mapped_objects, 'look.blame-repeats': blame_repeats, 'look.batch-ahead': batch_ahead, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.full-diff': full_diff, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+def real_calls(r):
+    """Differences that random calls on real repositories showed."""
+    seed(r)
+    lines = [f'line {i}\n'.encode() for i in range(40)]
+    lines[0] = ('f ' + 'é' * 38 + ' é x\n').encode()
+    r.write('lib/t', b''.join(lines))
+    r.write('zbin', b'\0line 1\n')
+    r.setup('add', 'lib/t', 'zbin')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'side')
+    # Two changes near each other: one combined hunk must not swallow both.
+    lines[10] = b'side\n'
+    r.write('lib/t', b''.join(lines))
+    r.setup('commit', '-qam', 'Merge side')
+    r.setup('switch', '-q', 'main')
+    theirs = list(lines)
+    # The long first line heads the hunk of this change.
+    theirs[2], theirs[10], theirs[15] = b'early\n', b'main\n', b'removed later\n'
+    r.write('lib/t', b''.join(theirs))
+    r.setup('commit', '-qam', 'main', '--author', 'Zoë Ärger <z@example.org>')
+    r.setup('merge', '-q', '--no-ff', '-s', 'ours', '--no-commit', 'side')
+    theirs[10], theirs[15] = b'both\n', b'line 15\n'
+    r.write('lib/t', b''.join(theirs))
+    r.setup('commit', '-qam', 'Merge branch side')
+    for args in [('--cc',), ('-c', '-U0'), ('-U1',), ('--relative-date',), ('--binary', '-1'), ('--compact-summary',),
+                 ('--indent-heuristic', '--ita-invisible-in-index')]:
+        yield step('show', *args)
+    for args in [('--word-diff', '-2'), ('--binary', '-2'), ('--graph', '--merges', '--oneline'),
+                 ('--graph', '--no-merges'), ('--simplify-by-decoration', '--stat'), ('-p', '-I^$'), ('-p', '-I[^e]'), ('-w', '-p'),
+                 ('--date=format:%c|%x|%X|%r|%Z', '-1'), ('--date=format-local:%c %Z', '-1')]:
+        yield step('log', *args)
+    for args in [('-n2', 'HEAD'), ('-sn2', 'HEAD'), ('HEAD', '--', 'l*/t')]:
+        yield step('shortlog', *args)
+    for args in [('-c', 'HEAD'), ('--cc', '--name-only', 'HEAD'), ('--stat-name-width=9', '--name-status', 'HEAD~1')]:
+        yield step('diff-tree', *args)
+    yield step('grep', '-C1', 'line 1')
+    yield step('grep', '-p', '-C1', 'line 3')
+    yield step('blame', 'lib/t')
+    yield step('blame', '--reverse', 'HEAD~2..HEAD', '--', 'lib/t')
+    for fmt in ['%<|(40) %<|(40) %T|', '%at %<|(40) %aL %an']:
+        yield step('log', '-1', '--format=' + fmt)
+    yield step('log', '-2', '--color=always', '--source')
+    yield step('describe', '--always', '--abbrev=0')
+    yield step('diff', '--word-diff=porcelain', '--word-diff', 'HEAD~1')
+    yield step('diff', '--color-words=.', 'HEAD~2', 'HEAD')
+    yield step('range-diff', '--diff-merges=1', 'HEAD~2..HEAD', 'HEAD~2..HEAD')
+    yield step('diff', '-U1', 'HEAD~2', 'HEAD', '--', 'lib/t')
+    r.write('lib/t', b'new\n')
+    r.setup('add', 'lib/t')
+    for args in [('-vv', '-uno'), ('-vv', 'zbin'), ('-v', '-uno')]:
+        yield step('status', *args)
+    (r.root / 'lib/t').unlink()
+    (r.root / 'lib').rmdir()
+    yield step('archive', '--worktree-attributes', 'HEAD')
+
+
+cases = {'look.real-calls': real_calls, 'look.gitlink-paths': gitlink_paths, 'look.mapped-objects': mapped_objects, 'look.blame-repeats': blame_repeats, 'look.batch-ahead': batch_ahead, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.full-diff': full_diff, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'look.rename-matrix': rename_matrix,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,

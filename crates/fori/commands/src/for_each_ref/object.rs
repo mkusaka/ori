@@ -328,6 +328,32 @@ fn relative(stamp: i64, out: &mut Vec<u8>) -> Result<()> {
     write!(out, "{n} {unit}{} ago", plural(n)).map_err(output_error)
 }
 
+/// The directives that mean something else to jiff than to strftime in the C
+/// locale, spelt out. A zone without a name prints nothing.
+fn c_locale(pattern: &[u8], named_zone: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pattern.len());
+    let mut rest = pattern;
+    while let Some((&byte, mut next)) = rest.split_first() {
+        match (byte, next.split_first()) {
+            (b'%', Some((&directive, after))) => {
+                next = after;
+                let kept = [b'%', directive];
+                out.extend_from_slice(match directive {
+                    b'c' => b"%a %b %e %H:%M:%S %Y",
+                    b'x' => b"%m/%d/%y",
+                    b'X' => b"%H:%M:%S",
+                    b'r' => b"%I:%M:%S %p",
+                    b'Z' if !named_zone => b"",
+                    _ => &kept,
+                });
+            }
+            _ => out.push(byte),
+        }
+        rest = next;
+    }
+    out
+}
+
 pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let arg = date_mode(arg);
     let mut parts = raw.split(|&b| b == b' ');
@@ -390,8 +416,9 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
                 let time = jiff::Timestamp::new(stamp, 0)
                     .map_err(|_| invalid())?
                     .to_zoned_datetime(jiff::tz::TimeZone::fixed(tz));
-                let value =
-                    jiff::fmt::strtime::format(pattern, &time).map_err(|_| Error::unsupported("date format"))?;
+                // Git has no name for a zone known only by its offset.
+                let value = jiff::fmt::strtime::format(c_locale(pattern, false), &time)
+                    .map_err(|_| Error::unsupported("date format"))?;
                 out.extend_from_slice(value.as_bytes());
                 return Ok(());
             }
@@ -406,8 +433,8 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
                     time = time.datetime().to_zoned_datetime(jiff::tz::TimeZone::UTC).map_err(|_| invalid())?;
                 }
                 if let Some(pattern) = arg.strip_prefix(b"format-local:") {
-                    let value =
-                        jiff::fmt::strtime::format(pattern, &time).map_err(|_| Error::unsupported("date format"))?;
+                    let value = jiff::fmt::strtime::format(c_locale(pattern, true), &time)
+                        .map_err(|_| Error::unsupported("date format"))?;
                     out.extend_from_slice(value.as_bytes());
                     return Ok(());
                 }

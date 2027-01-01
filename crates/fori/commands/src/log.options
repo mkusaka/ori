@@ -33,7 +33,7 @@
 -g --walk-reflogs|show reflog history
 --single-worktree|limit subsequent --all reflog walks to the current worktree
 --pretty[=<format>] --format=<format> --oneline|format commit records
---date=<format> --encoding=<name>|format dates and message text
+--date=<format> --relative-date --encoding=<name>|format dates and message text
 --encode-email-headers --no-encode-email-headers|encode mail headers using RFC 2047
 --expand-tabs[=<n>] --no-expand-tabs|control tab expansion
 --abbrev[=<n>] --no-abbrev|set object name length
@@ -54,18 +54,20 @@
 -m -c --cc --dd --remerge-diff|choose a merge diff style
 --diff-merges=<style> --no-diff-merges|configure merge diffs
 --name-only --name-status --summary|list changed paths
---stat --numstat --shortstat|show change counts
+--stat --numstat --shortstat --compact-summary|show change counts
 --stat-width=<n> --stat-count=<n>|limit diffstat width and rows
 --stat-name-width=<n> --stat-graph-width=<n>|size diffstat columns
 -X --dirstat --dirstat-by-file --cumulative|summarize directories
 -U<n> --inter-hunk-context=<n> -W --function-context --no-function-context|control patch context
 --diff-algorithm=<name> --minimal --patience --histogram|select a comparison algorithm
+--indent-heuristic --no-indent-heuristic|control where a change is placed
 --anchored=<text>|align changes at matching lines
 -w --ignore-all-space -b --ignore-space-change|ignore whitespace differences
 --ignore-space-at-eol --ignore-cr-at-eol --ignore-blank-lines|ignore line-ending or blank changes
 -I --ignore-matching-lines=<regex>|skip matching changes
 -a --text --binary --no-binary --full-index|control binary patches and object IDs
 --textconv --no-textconv|control text conversion
+--ita-invisible-in-index --ita-visible-in-index|accepted, without effect between commits
 --word-diff[=<mode>] --word-diff-regex=<regex> --color-words|highlight word changes
 --color[=<when>] --no-color --ws-error-highlight=<kind>|configure output colors
 --color-moved --no-color-moved|highlight moved lines

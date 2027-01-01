@@ -275,58 +275,52 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
     let mut rows: Vec<Row<'_>> = Vec::new();
     let mut changes = Vec::new();
     for i in 0..=new.len() {
-        let mut mask = added.get(i).copied().unwrap_or_default();
+        if let Some(&mask) = added.get(i).filter(|&&mask| mask != 0) {
+            changes.push((i, mask));
+        }
         if deleted.first().is_some_and(|(at, _)| *at == i) {
             let (lost, rest) = deleted.split_at(deleted.partition_point(|(at, _)| *at == i));
             deleted = rest;
             let start = rows.len();
             for group in lost.chunk_by(|(_, a), (_, b)| a.mask == b.mask) {
-                if let Some((_, row)) = group.first() {
-                    mask |= row.mask;
-                }
                 previous.clear();
                 previous.extend(rows.drain(start..).map(|r| (i, r)));
                 alignment.append(&previous, group, opts.unified.diff.whitespace, &mut rows);
             }
+            changes.extend(rows.get(start..).unwrap_or_default().iter().map(|r| (i, r.mask)));
         }
         if let Some((&text, &mask)) = new.get(i).zip(added.get(i)) {
             rows.push(Row { text, mask, removed: false });
         }
-        if mask != 0 {
-            changes.push((i, mask));
-        }
     }
+    changes.sort_by_key(|&(at, _)| at);
     let ctx = opts.unified.context;
-    let mut ranges: Vec<(usize, usize, u64)> = Vec::new();
-    for (i, mask) in changes {
-        let start = i.saturating_sub(ctx);
-        let end = i.saturating_add(ctx).saturating_add(1).min(new.len());
-        if let Some((_, last, bits)) = ranges.last_mut()
-            && start <= *last
-        {
-            *last = end;
-            *bits |= mask;
-        } else {
-            ranges.push((start, end, mask));
-        }
-    }
+    let all = (1u64 << old.len()) - 1;
+    let (shown, hidden) = select(&added, &changes, ctx, (!opts.non_dense).then_some(all));
     let mut coords = vec![0usize; old.len() + 1];
     let mut rows = rows.into_iter().peekable();
     let mut body = Vec::new();
-    for (start, end, mask) in ranges {
-        if mask != (1u64 << old.len()) - 1 && !opts.non_dense {
-            continue;
-        }
+    let mut start = 0;
+    while let Some(first) = shown.get(start..).and_then(|s| s.iter().position(|&s| s)) {
+        start += first;
+        let end = start + shown.iter().skip(start).take_while(|&&s| s).count();
+        // With no context, a line that only holds removed lines is not shown.
+        let unchanged = |at: usize| added.get(at).is_none_or(|&mask| mask == 0);
+        let null_context = if ctx == 0 { (start..end).filter(|&at| unchanged(at)).count() } else { 0 };
         body.clear();
         let mut comment = None;
         let mut from = None;
         while let Some(row) = rows.peek() {
             let at = coords.last().copied().unwrap_or_default();
-            if at >= end && !(row.removed && at == new.len()) {
+            if at >= end {
                 break;
             }
             if at >= start {
                 from.get_or_insert_with(|| coords.clone());
+            }
+            let print = at >= start
+                && if row.removed { !hidden.get(at).copied().unwrap_or_default() } else { ctx != 0 || !unchanged(at) };
+            if print {
                 body.extend_from_slice(prefix);
                 body.extend_from_slice(if row.removed {
                     old_colour
@@ -335,7 +329,8 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
                 } else {
                     context
                 });
-            } else if !row.removed
+            } else if at < start
+                && !row.removed
                 && row.text.first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
             {
                 comment = Some(row.text);
@@ -345,7 +340,7 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
                 if marked == row.removed {
                     *n = n.saturating_add(1);
                 }
-                if at >= start {
+                if print {
                     body.push(if !marked {
                         b' '
                     } else if row.removed {
@@ -360,7 +355,7 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
             {
                 *n = n.saturating_add(1);
             }
-            if at >= start {
+            if print {
                 let line = row.text.strip_suffix(b"\n").unwrap_or(row.text);
                 let text = line.strip_suffix(b"\r").unwrap_or(line);
                 body.extend_from_slice(text);
@@ -378,7 +373,10 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
             out.extend(std::iter::repeat_n(b'@', coords.len()));
             for (i, (a, b)) in from.into_iter().zip(&coords).enumerate() {
                 let sign = if i == old.len() { '+' } else { '-' };
-                write!(out, " {sign}{},{}", a.saturating_add(1), b.saturating_sub(a)).map_err(output_error)?;
+                // The result's range stops before the place after its last line.
+                let count = b.saturating_sub(a).min(if i == old.len() { new.len() - start } else { usize::MAX });
+                let count = count.saturating_sub(null_context);
+                write!(out, " {sign}{},{count}", a.saturating_add(1)).map_err(output_error)?;
             }
             out.push(b' ');
             out.extend(std::iter::repeat_n(b'@', coords.len()));
@@ -398,6 +396,77 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
             out.push(b'\n');
             out.extend_from_slice(&body);
         }
+        start = end;
     }
     Ok(())
+}
+
+/// combine-diff.c `make_hunks` and `give_context`: which places to show, from
+/// 0 to the one after the last line, and where removed lines stay unseen.
+/// `changes` holds the parents of every added or removed line, by place.
+fn select(added: &[u64], changes: &[(usize, u64)], context: usize, dense: Option<u64>) -> (Vec<bool>, Vec<bool>) {
+    let len = added.len() + 1;
+    let mut interesting = vec![false; len];
+    for &(at, _) in changes {
+        if let Some(flag) = interesting.get_mut(at) {
+            *flag = true;
+        }
+    }
+    // A last line that is there only for its removals already gives context.
+    let tail = |begin: usize, i: usize| {
+        if begin < i && added.get(i - 1).is_none_or(|&mask| mask == 0) { i - 1 } else { i }
+    };
+    let next = |flags: &[bool], from: usize, want: bool| {
+        flags.iter().enumerate().skip(from).find(|&(_, &f)| f == want).map_or(len, |(i, _)| i)
+    };
+    if let Some(all) = dense {
+        let mut begin = next(&interesting, 0, true);
+        while begin < len {
+            let mut end = begin + 1;
+            while end < len {
+                if !interesting[end] {
+                    let limit = tail(begin, end).saturating_add(context).min(len);
+                    let Some(at) = (end..limit).rev().find(|&i| interesting[i]) else { break };
+                    end = at;
+                }
+                end += 1;
+            }
+            // Keep a hunk only if it holds more than two versions, or its
+            // result differs from every parent.
+            let from = changes.partition_point(|&(at, _)| at < begin);
+            let mut masks = changes[from..].iter().take_while(|&&(at, _)| at < end).map(|&(_, mask)| mask);
+            if let Some(mask) = masks.next()
+                && mask != all
+                && masks.all(|other| other == mask)
+            {
+                interesting[begin..end].fill(false);
+            }
+            begin = next(&interesting, end, true);
+        }
+    }
+    let mut hidden = vec![false; len];
+    let mut i = next(&interesting, 0, true);
+    while i < len {
+        for at in i.saturating_sub(context)..i {
+            hidden[at] |= !interesting[at];
+            interesting[at] = true;
+        }
+        loop {
+            let j = next(&interesting, i, false);
+            if j == len {
+                i = len;
+                break;
+            }
+            let k = next(&interesting, j, true);
+            let j = tail(i, j);
+            i = k;
+            if k < j.saturating_add(context) {
+                interesting[j..k].fill(true);
+            } else {
+                interesting[j..j.saturating_add(context).min(len)].fill(true);
+                break;
+            }
+        }
+    }
+    (interesting, hidden)
 }

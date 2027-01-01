@@ -355,12 +355,17 @@ pub(super) fn display<H: HashKind>(
             if scan.monitored { ",\nbut the results were cached, and subsequent runs may be faster." } else { "." };
         write!(out,"\nIt took {:.2} seconds to enumerate untracked files{suffix}\nSee 'git help status' for information on how to improve this.\n\n",scan.elapsed as f64/1000.0).map_err(output_error)?;
     }
+    // Unlike the closing advice, this one precedes the patch of -v.
+    if staged && opts.untracked == Untracked::No {
+        out.write_all(if opts.hints {
+            b"Untracked files not listed (use -u option to show untracked files)\n"
+        } else {
+            b"Untracked files not listed\n"
+        })
+        .map_err(output_error)?;
+    }
     out.write_all(&scan.patch).map_err(output_error)?;
     let summary: &[u8] = match (staged, dirty, untracked, initial, opts.untracked) {
-        (true, _, _, _, Untracked::No) if opts.hints => {
-            b"Untracked files not listed (use -u option to show untracked files)\n"
-        }
-        (true, _, _, _, Untracked::No) => b"Untracked files not listed\n",
         (true, ..) => b"",
         _ if opts.amend => b"No changes\n",
         _ if opts.draft => b"",

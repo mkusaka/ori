@@ -104,7 +104,9 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let catalog = self.indexes(false)?;
         let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
-        let mut plan: Vec<_> = ids.iter().zip(widths).filter(|(id, _)| !id.is_null()).collect();
+        // Git extends the null ID as any other absent name. From seven digits
+        // on, an object that begins with seven zeros is not looked for.
+        let mut plan: Vec<_> = ids.iter().zip(widths).filter(|(id, _)| !id.is_null() || minimum < 7).collect();
         plan.sort_unstable_by_key(|(id, _)| bucket(id));
         for group in plan.chunk_by_mut(|a, b| bucket(a.0) == bucket(b.0)) {
             let Some((first, _)) = group.first() else { continue };

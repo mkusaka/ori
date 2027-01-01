@@ -178,11 +178,15 @@ impl<H: HashKind> Graph<H> {
                     self.color = (self.color + 1) % self.colors.len().max(1);
                 }
                 let color = self.lanes.iter().find(|l| l.id == target).map_or(self.color, |l| l.color);
+                // graph.c keeps the mark when a second path reaches the same commit.
+                let merged = if i == at { j > 0 } else { self.lanes.get(i).is_some_and(|l| l.merged) };
                 let dest = next.iter().position(|l| l.id == target).unwrap_or_else(|| {
-                    let merged = if i == at { j > 0 } else { self.lanes.get(i).is_some_and(|l| l.merged) };
-                    next.push(Lane { id: target, color, merged });
+                    next.push(Lane { id: target, color, merged: false });
                     next.len() - 1
                 });
+                if let Some(lane) = next.get_mut(dest) {
+                    lane.merged |= merged;
+                }
                 if i == at {
                     destinations.push(dest);
                 }
@@ -212,7 +216,43 @@ impl<H: HashKind> Graph<H> {
         }
         width = width.min(self.limit.saturating_mul(2).saturating_add(2));
         let dashes = parents.len().saturating_sub(2 + usize::from(left));
-        if std::mem::take(&mut self.separate) && (at + 1 >= size || dashes == 0) {
+        // A root above an unrelated tip must not imply a vertical edge.
+        // Consecutive roots cascade across four columns before wrapping.
+        let mut indent = 0;
+        let mut connector = None;
+        if let Some((following, another_root)) = self.peek.take()
+            && parents.is_empty()
+            && at + 1 == size
+            && !self.lanes.get(at).is_some_and(|l| l.merged)
+            && (self.depth > 0 || !next.iter().any(|l| l.id == following))
+        {
+            if self.depth == 0 && another_root {
+                self.cascade = true;
+            }
+            if !another_root && self.depth.is_multiple_of(4) {
+                self.cascade = false;
+            }
+            self.depth += 1;
+            indent = ((self.depth - usize::from(self.cascade)) % 4) * 2;
+            if at < self.lanes.len() && !self.cascade {
+                let mut row = Row::default();
+                for (i, lane) in self.lanes.iter().enumerate() {
+                    if i == at {
+                        row.push(b' ');
+                        self.edge(&mut row, lane.color, b'\\');
+                    } else {
+                        self.edge(&mut row, lane.color, b'|');
+                    }
+                    row.push(b' ');
+                }
+                connector = Some(row.finish(width));
+            }
+        } else {
+            self.depth = 0;
+            self.cascade = false;
+        }
+        // graph.c: lines pending before the commit take the separator's place.
+        if std::mem::take(&mut self.separate) && (at + 1 >= size || dashes == 0) && connector.is_none() {
             self.last.clear();
             self.spreading = false;
             let mut row = Row::default();
@@ -245,43 +285,12 @@ impl<H: HashKind> Graph<H> {
                 out.push(b'\n');
             }
         }
-        // A root above an unrelated tip must not imply a vertical edge.
-        // Consecutive roots cascade across four columns before wrapping.
-        let mut indent = 0;
-        if let Some((following, another_root)) = self.peek.take()
-            && parents.is_empty()
-            && at + 1 == size
-            && !self.lanes.get(at).is_some_and(|l| l.merged)
-            && (self.depth > 0 || !next.iter().any(|l| l.id == following))
-        {
-            if self.depth == 0 && another_root {
-                self.cascade = true;
-            }
-            if !another_root && self.depth.is_multiple_of(4) {
-                self.cascade = false;
-            }
-            self.depth += 1;
-            indent = ((self.depth - usize::from(self.cascade)) % 4) * 2;
-            if at < self.lanes.len() && !self.cascade {
-                let mut connector = Row::default();
-                for (i, lane) in self.lanes.iter().enumerate() {
-                    if i == at {
-                        connector.push(b' ');
-                        self.edge(&mut connector, lane.color, b'\\');
-                    } else {
-                        self.edge(&mut connector, lane.color, b'|');
-                    }
-                    connector.push(b' ');
-                }
-                out.extend_from_slice(prefix);
-                out.extend(connector.finish(width));
-                out.push(b'\n');
-            }
-            width += indent;
-        } else {
-            self.depth = 0;
-            self.cascade = false;
+        if let Some(connector) = connector {
+            out.extend_from_slice(prefix);
+            out.extend(connector);
+            out.push(b'\n');
         }
+        width += indent;
         let mut row = Row::default();
         for i in 0..size {
             if i == at {

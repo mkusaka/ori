@@ -669,12 +669,14 @@ impl Options {
         })?;
         pages.sort_unstable_by_key(|(i, _)| *i);
         for (_, page) in pages {
+            let (before, lines) = page.split();
+            out.bytes.extend_from_slice(before);
             if out.shown && page.shown {
                 out.bytes.extend_from_slice(self.separator());
             }
             out.shown |= page.shown;
             out.hit |= page.hit;
-            out.bytes.extend_from_slice(&page.bytes);
+            out.bytes.extend_from_slice(lines);
         }
         Ok(())
     }

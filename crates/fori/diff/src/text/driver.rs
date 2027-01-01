@@ -195,18 +195,20 @@ impl Finder<'_> {
             line
         };
         let mut s = found.get(..80).unwrap_or(found);
-        // The hunk label has a byte budget, not a character budget. Keep
-        // non-UTF-8 labels bytewise but don't split a multibyte character.
-        if found.len() > s.len()
-            && let Err(e) = std::str::from_utf8(s)
-            && e.error_len().is_none()
-        {
-            s = s.get(..e.valid_up_to()).unwrap_or_default();
-        }
+        let cut = found.len() > s.len();
         while let Some((&c, rest)) = s.split_last()
             && super::lines::space(c)
         {
             s = rest;
+        }
+        // The hunk label has a byte budget, not a character budget. Keep
+        // non-UTF-8 labels bytewise but don't split a multibyte character.
+        // Git trims first, so a space before the split character stays.
+        if cut
+            && let Err(e) = std::str::from_utf8(s)
+            && e.error_len().is_none()
+        {
+            s = s.get(..e.valid_up_to()).unwrap_or_default();
         }
         Some(s)
     }

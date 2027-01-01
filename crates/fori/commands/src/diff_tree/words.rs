@@ -326,7 +326,8 @@ impl Buffer {
             self.old.split(tokenizer)?;
             self.new.split(tokenizer)?;
             let mut at = 0;
-            for edit in self.workspace.diff(
+            // xdi_diff drops the common tail first, which can move a choice.
+            for edit in self.workspace.diff_without_context(
                 &self.old.tokens,
                 &self.new.tokens,
                 Options { indent_heuristic: false, ..Options::default() },

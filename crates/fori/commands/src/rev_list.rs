@@ -414,6 +414,10 @@ impl<'a> Listing<'a> {
     }
 
     pub(super) fn range_error(&self, index: usize, arg: &[u8], err: Error) -> Error {
+        // `show` takes what it does not know as an object name.
+        if arg.starts_with(b"-") {
+            return Error::unsupported("revision option");
+        }
         if (arg.ends_with(b"^!") || arg.ends_with(b"^@") || ranges::parent_range(arg).is_ok_and(|p| p.is_some()))
             && matches!(err.reason(), fori_core::Reason::Invalid(msg) if msg == "expected commit")
         {
@@ -533,10 +537,14 @@ pub(crate) fn filter_paths<'s, H: HashKind>(
 ) {
     history.filter_trees_with_prefixes(spec.literal_prefixes(), move |old, new| {
         let mut hit = false;
-        fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
-            hit = hit || spec.matches(change.path, None)?;
-            Ok(())
-        })?;
+        let walked = fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
+            hit = spec.matches(change.path, None)?;
+            // As Git's quick tree diff, stop at the first path that counts.
+            if hit { Err(fori_core::Error::invalid("path matched")) } else { Ok(()) }
+        });
+        if !hit {
+            walked?;
+        }
         Ok(hit)
     });
 }

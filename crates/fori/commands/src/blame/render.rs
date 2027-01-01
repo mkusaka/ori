@@ -163,7 +163,10 @@ impl Widths {
         }
         if !opts.silent {
             out.extend_from_slice(b" (");
-            padded(out, &meta.who, self.name);
+            // Git pads names by screen columns, paths by bytes.
+            let pad = self.name.saturating_sub(crate::shortlog::columns(&meta.who, true));
+            out.extend_from_slice(&meta.who);
+            out.extend(std::iter::repeat_n(b' ', pad));
             out.push(b' ');
             out.extend_from_slice(&meta.when);
         }
@@ -228,7 +231,7 @@ pub(super) fn render<H: HashKind>(
         match authors.entry(c.id) {
             Entry::Vacant(slot) => {
                 let meta = info(&mut reader, overrides, c.id, &mut raw, &mut converted, opts, &format)?;
-                widths.name = widths.name.max(meta.who.len());
+                widths.name = widths.name.max(crate::shortlog::columns(&meta.who, true));
                 slot.insert((meta, Some(c.path.as_ref())));
             }
             Entry::Occupied(mut slot) => {

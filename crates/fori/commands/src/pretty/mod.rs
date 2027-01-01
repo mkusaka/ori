@@ -367,7 +367,7 @@ impl<H: HashKind> Entry<'_, H> {
                 names
             });
             let labels = |auto: bool| if auto || !self.refs.contains(&0x1b) { self.refs } else { plain.as_slice() };
-            let mut padding = None;
+            let mut padding: Option<(layout::Padding<'_>, Option<usize>)> = None;
             let mut wrap = layout::Wrap::default();
             while let Some(i) = pattern.iter().position(|&b| b == b'%') {
                 let (literal, rest) = pattern.split_at(i);
@@ -391,12 +391,19 @@ impl<H: HashKind> Entry<'_, H> {
                 pattern = tail;
                 match c {
                     b'<' | b'>' => {
-                        let entry = out.get(entry_start..).unwrap_or_default();
-                        let Ok((pad, rest)) = layout::Padding::parse(c, tail, entry, fmt.graph_margin) else {
+                        let Ok((pad, rest)) = layout::Padding::parse(c, tail, fmt.graph_margin) else {
                             out.extend_from_slice(&[b'%', c]);
                             continue;
                         };
-                        padding = Some((pad, None));
+                        // A padding asked for while one waits is its empty field,
+                        // and goes with it (pretty.c:format_and_pad_commit).
+                        match padding.take() {
+                            Some((waiting, field)) => {
+                                let at = field.unwrap_or(out.len());
+                                waiting.apply(entry_start, at, out);
+                            }
+                            None => padding = Some((pad, None)),
+                        }
                         pattern = rest;
                         continue;
                     }
@@ -636,11 +643,11 @@ impl<H: HashKind> Entry<'_, H> {
                     self.oid(parent, fmt.abbrev, out)?;
                 }
             }
+            out.extend_from_slice(fmt.colour.reset());
             if !fmt.source.is_empty() {
                 out.push(b'\t');
                 out.extend_from_slice(&fmt.source);
             }
-            out.extend_from_slice(fmt.colour.reset());
             if fmt.decorate {
                 Self::decorate(self.refs, Some(&fmt.colour), out);
             }

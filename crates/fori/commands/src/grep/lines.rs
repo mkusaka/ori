@@ -10,6 +10,15 @@ pub(super) struct Matches {
     pub bytes: Vec<u8>,
     pub hit: bool,
     pub shown: bool,
+    /// Where the first lines begin; binary notices before them take no mark.
+    first: usize,
+}
+
+impl Matches {
+    /// What precedes the first lines, and the rest.
+    pub(super) fn split(&self) -> (&[u8], &[u8]) {
+        self.bytes.split_at_checked(self.first).unwrap_or((&[], &self.bytes))
+    }
 }
 
 pub(super) struct Candidate<'a> {
@@ -284,9 +293,11 @@ impl Display<'_> {
         line.first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
     }
 
-    fn before(&mut self, prefix: &[u8], n: usize, last: usize, hit: &[u8]) -> Result<()> {
+    fn before(&mut self, prefix: &[u8], n: usize, mut last: usize, hit: &[u8]) -> Result<()> {
         let mut first = n.saturating_sub(self.options.before).max(last.saturating_add(1));
         self.signature = None;
+        // grep.c marks every gap between shown lines, but only with context.
+        let marks = self.options.before > 0 || self.options.after > 0 || self.options.body;
         if self.options.function || self.options.body {
             let mut comments = self.options.body && self.function(hit);
             let previous = prefix.strip_suffix(b"\n").unwrap_or(prefix).rsplit(|&b| b == b'\n');
@@ -301,7 +312,9 @@ impl Display<'_> {
                     self.signature = Some(number);
                     if !self.options.body {
                         if number < first {
+                            self.gap(marks, last, number);
                             self.line(number, 0, line, false)?;
+                            last = number;
                         }
                         break;
                     }
@@ -309,12 +322,7 @@ impl Display<'_> {
                 }
             }
         }
-        if last > 0
-            && first > last.saturating_add(1)
-            && (self.options.before > 0 || self.options.after > 0 || self.options.body)
-        {
-            self.out.bytes.extend_from_slice(self.options.divider());
-        }
+        self.gap(marks, last, first);
         let mut pos = prefix.len();
         for _ in first..n {
             let Some(bytes) = prefix.get(..pos.saturating_sub(1)) else { break };
@@ -324,6 +332,12 @@ impl Display<'_> {
             self.line(number, 0, line, false)?;
         }
         Ok(())
+    }
+
+    fn gap(&mut self, marks: bool, last: usize, next: usize) {
+        if marks && last > 0 && next > last.saturating_add(1) {
+            self.out.bytes.extend_from_slice(self.options.divider());
+        }
     }
 
     fn line(&mut self, number: usize, column: usize, bytes: &[u8], selected: bool) -> Result<()> {
@@ -349,6 +363,8 @@ impl Display<'_> {
         if !self.started {
             if self.out.shown {
                 out.extend_from_slice(opts.separator());
+            } else {
+                self.out.first = out.len();
             }
             self.started = true;
             self.out.shown = true;

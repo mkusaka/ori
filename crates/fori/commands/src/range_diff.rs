@@ -198,7 +198,8 @@ fn read<H: HashKind>(
         vec!["-p".into(), "--no-color".into(), "--default-prefix".into(), "--submodule=short".into(), "--".into()];
     flags.extend_from_slice(&settings.paths);
     let diff = LogDiff::parse(ctx, &flags)?;
-    let mut opts = Options { reverse: true, ..Default::default() };
+    // As range-diff.c asks of `log`: `--reverse --date-order`.
+    let mut opts = Options { reverse: true, order: fori_history::Order::Date, ..Default::default() };
     if !settings.merges {
         opts.parents.max = Some(1);
     }
