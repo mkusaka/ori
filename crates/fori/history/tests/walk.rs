@@ -1476,6 +1476,12 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
     for (ancestor, tip) in [(common, right), (left, right), (right, common), (right, right)] {
         assert_eq!(history.is_ancestor_for_display(ancestor, tip)?, history.is_ancestor(ancestor, tip)?);
     }
+    if history.graph().is_none() {
+        let parent = *repo.list::<H>(&["rev-parse", "b80^"])?.first().ok_or("missing first parent")?;
+        let mut fast = History::with_graph(&store, Overrides::default(), None);
+        assert!(fast.is_ancestor(parent, left)?);
+        assert_eq!(fast.object_reads(), 2);
+    }
     let counts = history.ahead_behind(left, right)?;
     assert_eq!(
         format!("{}\t{}\n", counts.ahead, counts.behind),

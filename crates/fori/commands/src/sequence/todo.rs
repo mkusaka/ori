@@ -247,7 +247,10 @@ pub(super) fn execute<H: HashKind>(
     }
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let start = if let Some(tip) = head.id {
-        super::plan::start_with_body(ctx, machine, tip, &image.index, todo.first_body.as_ref())?
+        // A range walk may have overwritten its last verified body. Keep
+        // the commit read by the staged-path check when the todo needs it too.
+        let first = todo.steps.first().is_some_and(|(id, _)| *id == tip).then_some(&mut todo.first_body);
+        super::plan::start_with_body(ctx, machine, tip, &image.index, first)?
     } else if machine.opts.forward && todo.persist {
         crate::merge::preflight::index(ctx, &image.index)?;
         if image.index.slots().next().is_some() {

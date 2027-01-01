@@ -947,11 +947,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             Err(err) => return crate::diff_tree::option_error(err),
         };
         let parsed = match LogDiff::parse(ctx, &bound) {
-            Ok(diff) => {
-                let diff = if line_specs.is_empty() { diff.with_blob_replacements(ctx)? } else { diff };
-                diff.non_dense(matches!(merge_diff, Some(MergeDiff::Combined { dense: false, .. })))
-                    .collect_rename_limit()
-            }
+            Ok(diff) => diff
+                .non_dense(matches!(merge_diff, Some(MergeDiff::Combined { dense: false, .. })))
+                .collect_rename_limit(),
             Err(err) => return crate::diff_tree::option_error(err),
         };
         parsed.validate_log_status(
@@ -967,7 +965,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             return Err(Error::unsupported("tree entries in this history comparison"));
         }
         renames.extend([OsString::from("--name-only"), "--quiet".into()]);
-        Some(LogDiff::parse(ctx, &renames)?.with_blob_replacements(ctx)?)
+        Some(LogDiff::parse(ctx, &renames)?)
     } else {
         None
     };
@@ -1441,6 +1439,13 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         ranges::read_ancestry(ctx, overrides)?;
         // Single-object show bypasses the walk, not its graph diagnostics.
         ranges::commit_graph(ctx, overrides)?;
+    }
+    // Use the same replacement ref snapshot for the history and patch.
+    if opts.line_specs.is_empty()
+        && let Some(diff) = &mut opts.diff
+        && let Some(map) = replacements.as_ref().or_else(|| history.as_ref().map(fori_history::History::overrides))
+    {
+        diff.reuse_blob_replacements(map);
     }
     if multiple {
         // Keep the caller's ordering. The pathspec limits each diff, not the

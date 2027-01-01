@@ -1829,6 +1829,12 @@ impl LogDiff {
         Ok(self)
     }
 
+    pub(crate) fn reuse_blob_replacements<H: HashKind>(&mut self, map: &fori_history::Overrides<H>) {
+        if map.has_replacements() {
+            self.opts.set_blob_replacements(map.clone());
+        }
+    }
+
     pub(crate) fn render<H: HashKind>(
         &self,
         store: &ObjectStore<H>,

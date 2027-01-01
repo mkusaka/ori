@@ -1048,32 +1048,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - id: select
         env:
           OPS: ${{ inputs.operations }}
         run: python3 crates/fori/bench/shards.py counts --count-batches >> "$GITHUB_OUTPUT"
-      - name: Collect available first-parent counts
+      - name: Collect available main or parent counts
         env:
           GH_TOKEN: ${{ github.token }}
           SHARDS: ${{ steps.select.outputs.shards }}
         run: |
-          parent=$(git rev-parse HEAD^1)
-          mkdir previous
-          jq -r '.[].id' <<< "$SHARDS" > previous/shards
-          while read -r shard; do
-            [[ $shard =~ ^[a-zA-Z0-9_-]+$ ]]
-            name="counts-$shard-$parent"
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')
-            if [[ -n $run ]]; then
-              gh run download "$run" -n "$name" -D "previous/$shard"
-              test -f "previous/$shard/counts.json"
-            fi
-          done < previous/shards
+          bash crates/fori/bench/count-baseline.sh previous
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: first-parent-counts
+          name: baseline-counts
           path: previous/
           retention-days: 1
           if-no-files-found: error
@@ -1096,7 +1085,7 @@ jobs:
       - id: parents
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: first-parent-counts
+          name: baseline-counts
           path: previous
       - name: Compare work counts ${{ matrix.panels[0].id }}
         id: measure

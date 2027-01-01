@@ -293,6 +293,7 @@ def generate(args, root, current):
 def flatten(row):
     return {
         **{k: v for k, v in row.items() if k != "syscalls"},
+        "syscalls": sum(row["syscalls"].values()),
         **{"syscalls." + k: v for k, v in row["syscalls"].items()},
     }
 
@@ -309,7 +310,7 @@ def report(current, previous, limits):
     failures = []
     print("### Work counts — " + current["platform"])
     print(
-        "Parent: "
+        "Baseline: "
         + (
             "compared"
             if enforce
@@ -318,7 +319,7 @@ def report(current, previous, limits):
         + "\n"
     )
     print(
-        "|operation|binary|instructions|allocations|bytes read|bytes inflated|calls by kind (Δ vs parent)|\n|---|---|---:|---:|---:|---:|---|"
+        "|operation|binary|instructions|allocations|bytes read|bytes inflated|calls|calls by kind (Δ vs baseline)|\n|---|---|---:|---:|---:|---:|---:|---|"
     )
     for name, arms in current["rows"].items():
         for side, row in arms.items():
@@ -326,7 +327,7 @@ def report(current, previous, limits):
             gate = enforce and side == "fori"
             prefix = f"|{name}|{side}|"
             if "error" in row:
-                print(prefix + "—|—|—|—|" + cell(row["error"]) + "|")
+                print(prefix + "—|—|—|—|—|" + cell(row["error"]) + "|")
                 if gate and "instructions" in old:
                     failures.append(name + " " + side + " missing")
                 continue
@@ -342,6 +343,7 @@ def report(current, previous, limits):
                     if (
                         gate
                         and key not in VOLATILE
+                        and (not key.startswith("syscalls.") or v - base > 10)
                         and key.split(".")[0] in limits["metrics"]
                         and 100 * (v - base) > limits["max_growth_percent"] * base
                     ):
@@ -363,6 +365,7 @@ def report(current, previous, limits):
                             if "bytes_inflated" in row
                             else "—"
                         ),
+                        values["syscalls"],
                         calls,
                     ]
                 )

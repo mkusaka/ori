@@ -3613,7 +3613,7 @@ class Measurement(unittest.TestCase):
             instructions=100,
             allocations=100,
             bytes_read=100,
-            syscalls=dict.fromkeys(noise + stable, 1),
+            syscalls=dict(dict.fromkeys(noise + stable, 100), close=2_000),
         )
         old = dict(
             limits="same",
@@ -3624,18 +3624,24 @@ class Measurement(unittest.TestCase):
         arms = new["rows"]["small/head"]
         arms["git"]["instructions"] = 200
         arms["git"]["syscalls"]["openat"] = 9
-        arms["fori"]["syscalls"].update(dict.fromkeys(noise, 3))
+        arms["fori"]["syscalls"].update(dict.fromkeys(noise, 115))
+        arms["fori"]["syscalls"].update(writev=11, getrandom=11, read=172, readlink=39)
+        row["syscalls"].update(writev=11, getrandom=11, read=172, readlink=39)
+        arms["fori"]["syscalls"].update(writev=12, getrandom=12, read=181, readlink=44)
         with contextlib.redirect_stdout(io.StringIO()) as table:
             count.report(new, old, limits)
             for name in noise:
-                self.assertIn(name + ": 3 (+2)", table.getvalue())
+                self.assertIn(name + ": 115 (+15)", table.getvalue())
             self.assertIn("200 (+100)", table.getvalue())
             for name in stable:
                 with self.subTest(name=name):
-                    arms["fori"]["syscalls"][name] = 2
-                    with self.assertRaises(SystemExit):
+                    before = row["syscalls"][name]
+                    arms["fori"]["syscalls"][name] = before + 10
+                    count.report(new, old, limits)
+                    arms["fori"]["syscalls"][name] = before + 11
+                    with self.assertRaisesRegex(SystemExit, "syscalls." + name):
                         count.report(new, old, limits)
-                    arms["fori"]["syscalls"][name] = 1
+                    arms["fori"]["syscalls"][name] = before
 
     def test_limit(self):
         limits = json.loads((bench.HERE / "limits.json").read_text())
@@ -3652,8 +3658,11 @@ class Measurement(unittest.TestCase):
                 values[key] = 105
                 count.report(new, old, limits)
                 values[key] = 106
-                with self.assertRaises(SystemExit):
+                with self.assertRaises(SystemExit) as error:
                     count.report(new, old, limits)
+                if key == "open":
+                    self.assertIn("syscalls: 100", str(error.exception))
+                    self.assertNotIn("syscalls.open", str(error.exception))
                 new["limits"] = "changed"
                 count.report(new, old, limits)
 

@@ -881,7 +881,7 @@ Use them to verify shard duration, not for the five-replica comparison.
 An empty selection means all. Nonempty panels alone enter the matrix.
 
 For work counts, `python3 shards.py counts --count-batches` prints the
-original `shards` for first-parent lookup and `batches` for job assignment.
+original `shards` for baseline lookup and `batches` for job assignment.
 By default four jobs restore the static tools once each. Fetch and parallel
 run alone. Clone runs before read and linked; edits runs before original
 and contents. Explicit operation lists and changes to the panel IDs keep
@@ -889,7 +889,7 @@ one job per panel. This does not group timing samples.
 
 Check all eight `Compare work counts` and corresponding `Publish work
 counts` steps, not just the four job names. Each comparison starts a new
-process with its own fixtures, parent input when available and private
+process with its own fixtures, baseline input when available and private
 `counts.json`. Expect a separate `counts-PANEL-SHA` artifact as before
 (`manual-` prefix on dispatch). After successful setup, a failed comparison
 or upload leaves the job red without suppressing later panels. A partial
@@ -1047,10 +1047,12 @@ adds paths whose blobs are already packed, while `add-thousand-new` writes new
 blobs. Timing compares this pair on the synthetic small fixture; the downloaded
 repositories have no guaranteed packed counterpart. Use `--ops head staged`
 to select rows, `--previous counts.json --json next.json` for changes. CI checks
-both binaries against the first parent's counts, when available. Only fori growth
-over `limits.json`'s threshold fails unless that file changed. Scheduling and
-allocator noise (`futex`, `munmap`, `madvise`, `brk`, `sched_yield`) stays in the
-table but does not fail the check. Compare like platforms,
+both binaries against each panel's newest available scheduled main ancestor,
+falling back to the first parent. Only fori growth over `limits.json`'s threshold
+fails unless that file changed. An individual call kind must also grow by more
+than ten calls. Scheduling and allocator calls (`futex`, `munmap`, `madvise`,
+`brk`, `sched_yield`) do not gate individually, but count toward total calls.
+Compare like platforms,
 compilers and tools. Linux uses Valgrind Cachegrind Ir and Memcheck heap allocation
 counts in separate runs, plus strace process-tree calls and successful read/pread
 family bytes. Darwin uses a trimmed mean of nine `/usr/bin/time -l` readings

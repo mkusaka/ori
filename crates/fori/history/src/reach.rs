@@ -155,6 +155,18 @@ impl<H: HashKind> History<'_, H> {
 
     pub fn is_ancestor(&mut self, ancestor: Id<H>, tip: Id<H>) -> Result<bool> {
         if self.stops.is_none() && !self.graph().is_some_and(crate::Graph::has_generations) {
+            // A nearby first parent proves the answer without painting the
+            // older tip's history. Dates cannot disprove ancestry.
+            let target = self.position(ancestor)?;
+            let mut pos = self.position(tip)?;
+            for _ in 0..32 {
+                let Ok(row) = self.get(pos) else { break };
+                if pos == target {
+                    return Ok(true);
+                }
+                let Some(&parent) = row.parents.first() else { break };
+                pos = parent;
+            }
             return Ok(self.merge_base(ancestor, tip)? == Some(ancestor));
         }
         let pos = self.position(ancestor)?;

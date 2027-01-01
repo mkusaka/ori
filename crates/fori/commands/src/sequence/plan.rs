@@ -74,7 +74,7 @@ pub(super) fn start_with_body<H: HashKind>(
     machine: &Replay<'_, H>,
     tip: Id<H>,
     index: &fori_index::Image<H>,
-    first: Option<&(Id<H>, Vec<u8>)>,
+    first: Option<&mut Option<(Id<H>, Vec<u8>)>>,
 ) -> Result<Start<H>> {
     if machine.opts.no_commit {
         let (tree, plan) = preview_index(ctx, machine.objects, index)?;
@@ -85,9 +85,19 @@ pub(super) fn start_with_body<H: HashKind>(
         return Err(Error::invalid("unmerged files"));
     }
     let objects = machine.objects;
-    let tree = match first {
+    let tree = match first.as_ref().and_then(|cached| cached.as_ref()) {
         Some((id, body)) if *id == tip => Commit::<H>::parse(body)?.tree,
-        _ => revision::tree(objects, tip, &mut Vec::new())?,
+        _ => {
+            let mut body = Vec::new();
+            let kind = objects.read(&tip, &mut body)?;
+            let tree = revision::tree_id(kind, tip, &body)?;
+            if kind == ObjectKind::Commit
+                && let Some(first) = first
+            {
+                *first = Some((tip, body));
+            }
+            tree
+        }
     };
     if !fori_diff::merge::staged_paths(&stage::Store(objects), tree, index)?.is_empty() {
         return Ok(Start::Staged);

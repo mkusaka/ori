@@ -37,6 +37,11 @@ struct RuleLookup<'a, H: HashKind> {
     source: crate::snapshot::Source<'a, H>,
     read: ObjectReader<'a, H>,
 }
+struct Directory {
+    end: usize,
+    fd: OwnedFd,
+    identity: Option<fs::Stat>,
+}
 pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     blobs: F,
     scratch: Vec<u8>,
@@ -52,7 +57,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     repo: &'a Repository,
     index: Cursor<'a, H>,
     attrs: Attributes,
-    dirs: Vec<(usize, OwnedFd)>,
+    dirs: Vec<Directory>,
     base: Vec<u8>,
 }
 impl<'a, H: HashKind> Cleaner<'a, H> {
@@ -150,7 +155,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         }
         self.base.clear();
         self.base.extend_from_slice(base);
-        self.dirs.push((base.len(), fd));
+        self.dirs.push(Directory { end: base.len(), fd, identity: None });
         Ok(())
     }
     fn read_index_rules(&mut self, base: &[u8], data: &mut Vec<u8>) -> Result<bool> {
@@ -214,7 +219,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         Ok(())
     }
     fn fd(&self) -> Result<&OwnedFd> {
-        self.dirs.last().map(|(_, fd)| fd).ok_or_else(|| Error::invalid("missing worktree directory"))
+        self.dirs.last().map(|dir| &dir.fd).ok_or_else(|| Error::invalid("missing worktree directory"))
     }
     fn parent<'b>(&mut self, name: &'b [u8]) -> Result<&'b [u8]> {
         self.find_parent(name)?.ok_or_else(changed)
@@ -244,7 +249,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         while !self.base.is_empty() && !name.strip_prefix(self.base.as_slice()).is_some_and(|r| r.starts_with(b"/")) {
             self.dirs.pop();
             self.attrs.pop();
-            self.base.truncate(self.dirs.last().map_or(0, |(n, _)| *n));
+            self.base.truncate(self.dirs.last().map_or(0, |dir| dir.end));
         }
         let mut start = if self.base.is_empty() { 0 } else { self.base.len() + 1 };
         while let Some(i) = memchr::memchr(b'/', name.get(start..).ok_or_else(changed)?) {
@@ -449,12 +454,44 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     }
 
     // A cached parent descriptor may still lead into a renamed directory.
-    fn rooted(&self, name: &[u8], stat: FileStat) -> Result<bool> {
+    fn rooted(&mut self, name: &[u8], stat: FileStat) -> Result<bool> {
         if self.base.is_empty() {
             return Ok(true);
         }
-        let (_, root) = self.dirs.first().ok_or_else(|| Error::invalid("missing worktree directory"))?;
-        Ok(crate::tracked::Parents::default().stat(root, name)? == Some(stat))
+        let (root, dirs) = self.dirs.split_first_mut().ok_or_else(changed)?;
+        if cfg!(target_os = "linux") {
+            // Walk the same nofollow path, using a cached descriptor only
+            // after checking that its directory is still named by its parent.
+            let mut parent = &root.fd;
+            let mut start = 0;
+            for dir in dirs {
+                let component = name.get(start..dir.end).ok_or_else(changed)?;
+                let live = match fs::statat(parent, component, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(s) => s,
+                    Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(false),
+                    Err(err) => return Err(Error::io("stat", path(name), err.into())),
+                };
+                if fs::FileType::from_raw_mode(live.st_mode) != fs::FileType::Directory {
+                    return Ok(false);
+                }
+                let pinned = match dir.identity {
+                    Some(s) => s,
+                    None => {
+                        let s = fs::fstat(&dir.fd).map_err(|err| Error::io("stat", path(name), err.into()))?;
+                        dir.identity = Some(s);
+                        s
+                    }
+                };
+                if (pinned.st_dev, pinned.st_ino) != (live.st_dev, live.st_ino) {
+                    return Ok(false);
+                }
+                parent = &dir.fd;
+                start = dir.end + 1;
+            }
+            Ok(crate::tracked::measure(parent, name.get(start..).ok_or_else(changed)?)? == Some(stat))
+        } else {
+            Ok(crate::tracked::Parents::default().stat(&root.fd, name)? == Some(stat))
+        }
     }
 
     /// Observe a file for comparison, not as proof for a destructive write.

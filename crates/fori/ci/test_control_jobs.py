@@ -477,6 +477,38 @@ tee() {
         for op in ('add', 'commit', 'index-pack'):
             self.assertIn('--trials 8 --command ' + op, (folder / f'fori-faults-{op}.txt').read_text())
 
+    def test_count_baseline_prefers_reachable_main_per_panel(self):
+        script = ROOT / 'crates/fori/bench/count-baseline.sh'
+        stubs = '''
+        git() {
+            case "$*" in
+                'rev-parse HEAD^1') echo parent ;;
+                'rev-parse HEAD') echo head ;;
+                'rev-list --first-parent refs/remotes/origin/main') printf '%s\\n' ahead head recent older ;;
+                'merge-base --is-ancestor recent head'|'merge-base --is-ancestor older head') return 0 ;;
+                *) return 1 ;;
+            esac
+        }
+        gh() {
+            case "$*" in
+                *'event=schedule'*) printf 'older\\t1\\nrecent\\t2\\nhead\\t3\\nahead\\t4\\n' ;;
+                *'/runs/2/artifacts'*) echo counts-a-recent ;;
+                *'/runs/1/artifacts'*) printf '%s\\n' counts-a-older counts-b-older ;;
+                *'artifacts?name=counts-c-parent'*) echo 5 ;;
+                *'artifacts?name=counts-d-parent'*) return 0 ;;
+                'run download '*) mkdir -p "$7"; printf '%s\\n' "$3" > "$7/counts.json" ;;
+                *) return 97 ;;
+            esac
+        }
+        export -f git gh
+        '''
+        result = self.shell(stubs + '\nbash "$SCRIPT" previous', SCRIPT=str(script), GITHUB_REPOSITORY='local/test',
+                            SHARDS=json.dumps([{'id': p} for p in 'abcd']))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        previous = self.root / 'previous'
+        self.assertEqual({p.parent.name: p.read_text().strip() for p in previous.glob('*/counts.json')},
+                         {'a': '2', 'b': '1', 'c': '5'})
+
     def test_count_batches_keep_each_comparison_and_publication_independent(self):
         plan = WORKFLOW.split('\n  count-plan:\n')[1].split('\n  counts:\n')[0]
         self.assertIn('shards.py counts --count-batches', plan)
@@ -491,7 +523,9 @@ tee() {
         self.assertNotIn('continue-on-error', self.counts)
         self.assertNotIn('if:', setup)
         self.assertLess(setup.index('- *restore-tools'), setup.index('- id: parents'))
-        self.assertIn('name: first-parent-counts', setup.split('- id: parents')[1])
+        self.assertIn('name: baseline-counts', setup.split('- id: parents')[1])
+        self.assertIn('fetch-depth: 0', plan)
+        self.assertIn('bench/count-baseline.sh previous', plan)
         for i, (step, block) in enumerate(zip(('measure', 'second', 'third'), trials)):
             panel = f'matrix.panels[{i}]'
             label = '${{ ' + panel + '.id }}'

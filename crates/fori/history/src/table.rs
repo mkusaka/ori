@@ -13,7 +13,7 @@ use rows::Rows;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Position(pub(crate) u32);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Overrides<H: HashKind> {
     replacements: HashMap<Id<H>, Id<H>>,
     grafts: HashMap<Id<H>, Option<Vec<Id<H>>>>,

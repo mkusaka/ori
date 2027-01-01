@@ -48,6 +48,22 @@ fn vanished_parent_does_not_reuse_its_open_descriptor() -> Test {
 }
 
 #[test]
+fn replaced_parent_reopens_after_caching_its_identity() -> Test {
+    fixture("swapped-parent", |root, cleaner| {
+        let stat = cleaner.stat(b"dir/file")?.ok_or("old file")?;
+        let mut bytes = Vec::new();
+        assert!(matches!(cleaner.read_observed(b"dir/file", &stat, &mut bytes)?, ObservedRead::Content(_)));
+        assert_eq!(bytes, b"old bytes");
+        fs::rename(root.join("dir"), root.join("old"))?;
+        fs::create_dir(root.join("dir"))?;
+        fs::write(root.join("dir/file"), b"new bytes")?;
+        assert!(matches!(cleaner.read_observed(b"dir/file", &stat, &mut bytes)?, ObservedRead::Content(_)));
+        assert_eq!(bytes, b"new bytes");
+        Ok(())
+    })
+}
+
+#[test]
 fn replacement_type_is_read_without_following_its_link() -> Test {
     fixture("type", |root, cleaner| {
         let stat = cleaner.stat(b"dir/file")?.ok_or("old file")?;

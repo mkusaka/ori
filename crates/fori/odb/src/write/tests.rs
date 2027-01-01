@@ -10,6 +10,14 @@ fn blob_pages_keep_order_and_publish_only_on_commit() -> std::result::Result<(),
     let data = (0..128).map(|i| vec![i % 47; 512]).collect::<Vec<_>>();
     let ids = data.iter().map(|b| hash_object::<Sha256>(ObjectKind::Blob, b)).collect::<Result<Vec<_>>>()?;
     let input: Vec<_> = data.iter().zip(&ids).map(|(b, id)| (b.as_slice(), (b[0] == 0).then_some(*id))).collect();
+    {
+        // The first large page needs the inventory even with only one unique ID.
+        let mut batch = store.transaction();
+        let repeated = [(&b"repeated"[..], None); 32];
+        batch.write_blobs(&repeated)?;
+        assert_eq!(batch.pending.len(), 1);
+        assert!(batch.fanout.is_some());
+    }
     for publish in [false, true] {
         let mut batch = store.transaction();
         assert_eq!(batch.write_blobs(&input)?, ids);
@@ -142,10 +150,12 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut batch = store.transaction();
     let id = batch.write(ObjectKind::Blob, b"pending")?;
     let source = batch.pending.get(&id).ok_or("not staged")?;
-    let dest = store.destination(&id)?;
+    let dest = store.destination(&id, None)?;
     let dir = dest.parent().ok_or("missing fanout")?;
     let inode = dir.symlink_metadata()?.ino();
-    assert_eq!(store.destination(&id)?, dest);
+    assert_eq!(store.destination(&id, None)?, dest);
+    // A concurrent mkdir after the inventory cannot invalidate publication.
+    assert_eq!(store.destination(&id, Some(&[false; 256]))?, dest);
     assert_eq!(dir.symlink_metadata()?.ino(), inode);
     let mut cached = None;
     store.publish_in(&id, source, &dest, true, Some(&mut cached))?;
@@ -180,7 +190,7 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     fs::remove_dir(dir)?;
     // Resume a direct writer stopped after mkdir, before opening its temporary file.
     let bytes = b"pending";
-    store.destination(&id)?;
+    store.destination(&id, None)?;
     fs::remove_dir(dir)?;
     store.encode(ObjectKind::Blob, bytes, id, &dest, None, None)?;
     data.clear();

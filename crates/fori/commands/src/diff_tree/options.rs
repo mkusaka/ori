@@ -152,11 +152,6 @@ impl StatusFilter {
     }
 }
 
-pub(super) enum BlobReplacements {
-    Sha1(Overrides<Sha1>),
-    Sha256(Overrides<Sha256>),
-}
-
 #[derive(Default)]
 pub(super) struct Options {
     pub statuses: StatusFilter,
@@ -181,7 +176,7 @@ pub(super) struct Options {
     pub combined_paths: bool,
     pub show_trees: bool,
     pub content_exit: bool,
-    pub(super) replacements: Option<std::sync::Arc<BlobReplacements>>,
+    pub(super) replacements: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     pub worktree_stage: Option<u8>,
     pub remerge: bool,
     pub line_prefix: Vec<u8>,
@@ -472,33 +467,22 @@ fn metadata_summary_does_not_need_blob_bodies() {
 
 impl Options {
     pub(super) fn replace_blobs(&mut self, ctx: &Context<'_>) -> Result<()> {
-        self.replacements = match ctx.repo.layout.format {
-            Format::Sha1 => {
-                let map = crate::ranges::display_overrides(ctx)?;
-                map.has_replacements().then_some(BlobReplacements::Sha1(map))
-            }
-            Format::Sha256 => {
-                let map = crate::ranges::display_overrides(ctx)?;
-                map.has_replacements().then_some(BlobReplacements::Sha256(map))
-            }
+        match ctx.repo.layout.format {
+            Format::Sha1 => self.set_blob_replacements(crate::ranges::display_overrides::<Sha1>(ctx)?),
+            Format::Sha256 => self.set_blob_replacements(crate::ranges::display_overrides::<Sha256>(ctx)?),
         }
-        .map(std::sync::Arc::new);
         Ok(())
     }
 
+    pub(super) fn set_blob_replacements<H: HashKind>(&mut self, map: Overrides<H>) {
+        self.replacements = map.has_replacements().then(|| std::sync::Arc::new(map) as _);
+    }
+
     pub(super) fn blob_id<H: HashKind>(&self, id: Id<H>) -> Result<Id<H>> {
-        let bad = || Error::corrupt("replacement hash format mismatch");
-        match self.replacements.as_deref() {
-            None => Ok(id),
-            Some(BlobReplacements::Sha1(map)) => {
-                let resolved = map.resolve(Id::from_bytes(id.as_bytes()).ok_or_else(bad)?)?;
-                Id::from_bytes(resolved.as_bytes()).ok_or_else(bad)
-            }
-            Some(BlobReplacements::Sha256(map)) => {
-                let resolved = map.resolve(Id::from_bytes(id.as_bytes()).ok_or_else(bad)?)?;
-                Id::from_bytes(resolved.as_bytes()).ok_or_else(bad)
-            }
-        }
+        let Some(map) = self.replacements.as_deref() else { return Ok(id) };
+        map.downcast_ref::<Overrides<H>>()
+            .ok_or_else(|| Error::corrupt("replacement hash format mismatch"))?
+            .resolve(id)
     }
 
     // Keep logical IDs in the queue and format records; only body lookups use replacements.

@@ -55,7 +55,7 @@ pub fn compare_racy<H: HashKind, T: Sync>(
             };
             let leaf = cleaner.parent(entry.path)?;
             if cleaner.converts(entry.path)
-                || !read_stable(&cleaner, leaf, entry.path, entry.mode, clean, &mut data, observing)?
+                || !read_stable(&mut cleaner, leaf, entry.path, entry.mode, clean, &mut data, observing)?
             {
                 return Ok(false);
             }
@@ -67,7 +67,7 @@ pub fn compare_racy<H: HashKind, T: Sync>(
 }
 
 fn read_stable<H: HashKind>(
-    cleaner: &Cleaner<'_, H>,
+    cleaner: &mut Cleaner<'_, H>,
     leaf: &[u8],
     name: &[u8],
     mode: u32,
@@ -81,7 +81,7 @@ fn read_stable<H: HashKind>(
         && !cleaner.base.is_empty()
         && let Some(flags) = crate::scan::nofollow_any()
     {
-        let (_, root) = cleaner.dirs.first().ok_or_else(|| fori_core::Error::invalid("missing worktree directory"))?;
+        let root = &cleaner.dirs.first().ok_or_else(|| fori_core::Error::invalid("missing worktree directory"))?.fd;
         // This checks both the open file's full identity and its reachability
         // through the current tree, without following any replaced parent.
         super::stable_read_checked(fd, leaf, name, mode, accept, out, || rustix::fs::statat(root, name, flags))?;

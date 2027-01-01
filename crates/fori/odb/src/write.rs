@@ -175,7 +175,7 @@ impl<H: HashKind> Transaction<'_, H> {
             Error::io("create temporary object directory", &self.store.root, io::ErrorKind::AlreadyExists.into())
         })
     }
-    fn existing(&mut self, id: &Id<H>) -> Result<bool> {
+    fn existing(&mut self, id: &Id<H>, batch: usize) -> Result<bool> {
         if self.catalog.is_none() {
             let snapshot = self.store.indexes(false)?;
             let snapshot = if snapshot.changed() { self.store.indexes(true)? } else { snapshot };
@@ -200,8 +200,9 @@ impl<H: HashKind> Transaction<'_, H> {
                 }
             }
         }
-        // For a small transaction, probe the name rather than list every bucket.
-        if self.fanout.is_none() && self.pending.len() + self.reused_loose.len() >= 32 {
+        // A full page probes all its objects before staging even the first.
+        // Count that page when deciding whether per-name probes pay off.
+        if self.fanout.is_none() && (batch >= 32 || self.pending.len() + self.reused_loose.len() >= 32) {
             self.fanout = Some(self.store.fanout()?);
         }
         let first = id.as_bytes().first().ok_or_else(|| Error::invalid("empty object ID"))?;
@@ -221,7 +222,7 @@ impl<H: HashKind> Transaction<'_, H> {
     }
     fn write_unless(&mut self, kind: ObjectKind, data: &[u8], unchanged: Option<Id<H>>) -> Result<Id<H>> {
         let id = hash_object(kind, data)?;
-        if Some(id) == unchanged || self.pending.contains_key(&id) || self.existing(&id)? {
+        if Some(id) == unchanged || self.pending.contains_key(&id) || self.existing(&id, 1)? {
             return Ok(id);
         }
         let temp = self.compressed(kind, data)?;
@@ -240,7 +241,7 @@ impl<H: HashKind> Transaction<'_, H> {
         let mut missing = Vec::new();
         for &(data, old) in blobs {
             let id = hash_object(ObjectKind::Blob, data)?;
-            if Some(id) != old && !self.pending.contains_key(&id) && !self.existing(&id)? {
+            if Some(id) != old && !self.pending.contains_key(&id) && !self.existing(&id, blobs.len())? {
                 missing.push((data, None));
             }
             ids.push(id);
@@ -275,7 +276,10 @@ impl<H: HashKind> Transaction<'_, H> {
                             }
                             {
                                 let mut state = lock()?;
-                                if !state.1.insert(id) || state.0.pending.contains_key(&id) || state.0.existing(&id)? {
+                                if !state.1.insert(id)
+                                    || state.0.pending.contains_key(&id)
+                                    || state.0.existing(&id, blobs.len())?
+                                {
                                     continue;
                                 }
                                 if directory.is_none() {
@@ -384,7 +388,7 @@ impl<H: HashKind> Transaction<'_, H> {
                 loose_path(&self.store.root, id)
             } else {
                 fanout = None;
-                self.store.destination(id)?
+                self.store.destination(id, self.fanout.as_ref())?
             };
             previous = bucket;
             let repeated = pending.peek().is_some_and(|(next, _)| next.as_bytes().first().copied() == bucket);
@@ -503,18 +507,21 @@ impl<H: HashKind> ObjectStore<H> {
                 break;
             }
             source.check(id, Access::Retry).map_err(|e| Error::io("verify temporary object", &source.path, e))?;
-            self.destination(id)?;
+            self.destination(id, None)?;
             result = publish(None);
         }
         result.map_err(|e| Error::io("publish object", dest, e))
     }
 
-    fn destination(&self, id: &Id<H>) -> Result<PathBuf> {
+    fn destination(&self, id: &Id<H>, fanout: Option<&[bool; 256]>) -> Result<PathBuf> {
         let path = loose_path(&self.root, id);
         let dir = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
         // Even an EEXIST mkdir takes the shared objects directory's write
         // lock on Linux. Publication still opens the bucket with NOFOLLOW.
-        if dir.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
+        // An absent inventory entry can go straight to mkdir. A writer
+        // that created it in the meantime still gets the usual EEXIST path.
+        let may_exist = id.as_bytes().first().is_none_or(|&byte| fanout.is_none_or(|dirs| dirs[usize::from(byte)]));
+        if may_exist && dir.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
             return Ok(path);
         }
         match fs::create_dir(dir) {
@@ -534,7 +541,7 @@ impl<H: HashKind> ObjectStore<H> {
         if self.freshen(&id)? {
             return Ok(id);
         }
-        let path = self.destination(&id)?;
+        let path = self.destination(&id, None)?;
         self.encode(kind, data, id, &path, None, None)?;
         // A concurrent pack and retirement can consume the new loose name
         // before link returns. Restore it while the caller still owns the bytes.
@@ -566,7 +573,7 @@ impl<H: HashKind> ObjectStore<H> {
         if hash_object::<H>(kind, data)? != id {
             return Err(Error::corrupt("object ID mismatch"));
         }
-        let path = self.destination(&id)?;
+        let path = self.destination(&id, None)?;
         let mut published = None;
         let dir = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
         let leaf = path.file_name().ok_or_else(|| Error::invalid("missing object name"))?;
@@ -633,7 +640,7 @@ impl<H: HashKind> Transaction<'_, H> {
         if expected.is_some_and(|expected| expected != id) {
             return Err(Error::corrupt("object ID mismatch"));
         }
-        if self.pending.contains_key(&id) || self.existing(&id)? {
+        if self.pending.contains_key(&id) || self.existing(&id, 1)? {
             temp.discard()?;
         } else {
             self.store.finish_pending(&temp)?;
