@@ -226,6 +226,7 @@ pub struct Listing<'a> {
 #[derive(Clone, Copy, Default)]
 pub struct ScanScope<'a> {
     prefixes: &'a [Vec<u8>],
+    leading: &'a [u8],
     all_tracked: bool,
 }
 
@@ -234,11 +235,43 @@ impl<'a> ScanScope<'a> {
         if prefixes.is_empty()
             || index.extension(b"sdir").is_some()
             || repo.config.boolean("core.ignorecase", false)?
-            || prefixes.iter().any(|p| !p.is_ascii() || fori_core::RepoPath::new(p).is_err())
+            || prefixes
+                .iter()
+                .any(|p| !p.is_ascii() || fori_core::RepoPath::new(p.strip_suffix(b"/").unwrap_or(p)).is_err())
         {
             return Ok(Self::default());
         }
-        Ok(Self { prefixes, all_tracked: false })
+        Ok(Self { prefixes, ..Self::default() })
+    }
+
+    pub fn with_leading_directory(mut self, leading: &'a [u8]) -> Self {
+        self.leading = leading;
+        self
+    }
+
+    /// Git opens the common directory prefix using the operand's spelling.
+    /// A case variant is equivalent only if this filesystem resolves both names to the same directory.
+    pub fn directory_name<'b>(self, fd: BorrowedFd<'_>, parent: &[u8], name: &'b [u8]) -> &'b [u8]
+    where
+        'a: 'b,
+    {
+        let Some(tail) = self.leading.strip_prefix(parent) else { return name };
+        let tail = if parent.is_empty() { tail } else { tail.strip_prefix(b"/").unwrap_or_default() };
+        let Some(split) = memchr::memchr(b'/', tail) else { return name };
+        let alternate = &tail[..split];
+        if alternate == name || !alternate.eq_ignore_ascii_case(name) {
+            return name;
+        }
+        let stat = |path| fs::statat(fd, path, AtFlags::SYMLINK_NOFOLLOW).ok();
+        if let (Some(a), Some(b)) = (stat(OsStr::from_bytes(name)), stat(OsStr::from_bytes(alternate)))
+            && FileType::from_raw_mode(a.st_mode) == FileType::Directory
+            && FileType::from_raw_mode(b.st_mode) == FileType::Directory
+            && a.st_dev == b.st_dev
+            && a.st_ino == b.st_ino
+        {
+            return alternate;
+        }
+        name
     }
 
     /// Stash refreshes the whole tracked index, even when it limits untracked paths.
@@ -259,7 +292,7 @@ impl<'a> ScanScope<'a> {
     }
 
     fn beneath(path: &[u8], prefix: &[u8]) -> bool {
-        path.strip_prefix(prefix).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"))
+        fori_repo::matches_literal(prefix.strip_suffix(b"/").unwrap_or(prefix), path)
     }
 }
 
@@ -370,7 +403,8 @@ impl<H: HashKind> Walk<'_, '_, H> {
             }
             let Some((sub, rest)) = dirs.split_first_mut() else { break };
             dirs = rest;
-            self.prefix.extend_from_slice(sub.name);
+            let name = self.scope.directory_name(fd, self.prefix.strip_suffix(b"/").unwrap_or(&self.prefix), sub.name);
+            self.prefix.extend_from_slice(name);
             let selected = self.scope.touches(&self.prefix);
             self.prefix.truncate(len);
             if !selected && !self.scope.all_tracked {
@@ -395,8 +429,8 @@ impl<H: HashKind> Walk<'_, '_, H> {
             } else {
                 false
             };
-            if let Some(child) = child(fd, sub.name)? {
-                self.prefix.extend_from_slice(sub.name);
+            if let Some(child) = child(fd, name)? {
+                self.prefix.extend_from_slice(name);
                 let range = if slots.is_empty() { 0..0 } else { position - start..sub.end - start };
                 #[cfg(target_os = "macos")]
                 let anchors = {
@@ -659,18 +693,6 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 name
             };
             has_rules |= key == b".gitignore";
-            if self.scope.active() {
-                let len = self.prefix.len();
-                if len != 0 {
-                    self.prefix.push(b'/');
-                }
-                self.prefix.extend_from_slice(name);
-                let selected = self.scope.touches(&self.prefix);
-                self.prefix.truncate(len);
-                if !selected {
-                    continue;
-                }
-            }
             let kind = match entry.file_type() {
                 FileType::Unknown => match fs::statat(fd()?, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(s) => FileType::from_raw_mode(s.st_mode),
@@ -694,6 +716,23 @@ impl<H: HashKind> Walk<'_, '_, H> {
             }
             if directory && tracked.has_child(name, self.fold) {
                 continue;
+            }
+            let name = if directory && !self.scope.leading.is_empty() {
+                self.scope.directory_name(fd()?, &self.prefix, name)
+            } else {
+                name
+            };
+            if self.scope.active() {
+                let len = self.prefix.len();
+                if len != 0 {
+                    self.prefix.push(b'/');
+                }
+                self.prefix.extend_from_slice(name);
+                let selected = self.scope.touches(&self.prefix);
+                self.prefix.truncate(len);
+                if !selected {
+                    continue;
+                }
             }
             if directory || matches!(kind, FileType::RegularFile | FileType::Symlink) {
                 if collapse && !directory {
@@ -914,7 +953,16 @@ pub fn scan_listing<H: HashKind>(
     listing: Listing<'_>,
 ) -> Result<Scan> {
     let mode = if per_directory { Untracked::All } else { Untracked::Unfiltered };
-    image_walk(repo, image, mode, rules, None, None, (Some(listing), ScanScope::default())).map(|(scan, _)| scan)
+    let leading = listing.paths.map_or(b"".as_slice(), fori_repo::Pathspec::leading_directory);
+    let prefix = [leading.to_vec()];
+    let mut scope = ScanScope::default().with_leading_directory(leading);
+    if image.is_empty()
+        && listing.ignored.is_none()
+        && fori_core::RepoPath::new(leading.strip_suffix(b"/").unwrap_or(leading)).is_ok()
+    {
+        scope.prefixes = &prefix;
+    }
+    image_walk(repo, image, mode, rules, None, None, (Some(listing), scope)).map(|(scan, _)| scan)
 }
 
 fn image_walk<'a, H: HashKind>(

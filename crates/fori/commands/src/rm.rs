@@ -105,7 +105,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         let mut path = add::normalize(&ctx.repo.layout.prefix, dir)?;
         if !path.is_empty() {
-            path.push(b'/');
+            if !path.ends_with(b"/") {
+                path.push(b'/');
+            }
             opts.whole_directory = Some(path);
         }
     }
@@ -336,15 +338,17 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
             refused.extend_from_slice(word);
         }
     }
-    if !refused.is_empty() {
+    let status = if refused.is_empty() {
+        ExitStatus::Success
+    } else {
         crate::sparse_checkout::rejected(ctx, &refused)?;
-        return Ok(ExitStatus::Failure);
-    }
+        ExitStatus::Failure
+    };
     if collapsed {
         return Err(Error::unsupported("rm mixed sparse directory pathspec"));
     }
     if files.is_empty() {
-        return Ok(ExitStatus::Success);
+        return Ok(status);
     }
     if !opts.force {
         let head = revision::head::<H>(&ctx.repo.layout)?;
@@ -509,7 +513,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
         }
         if let Some(removal) = link {
             removal.publish(ctx, &objects, checked)?;
-            return Ok(ExitStatus::Success);
+            return Ok(status);
         }
         let mut partial = None;
         checked.publish_after(ctx, || {
@@ -527,5 +531,5 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
             return Err(err);
         }
     }
-    Ok(ExitStatus::Success)
+    Ok(status)
 }

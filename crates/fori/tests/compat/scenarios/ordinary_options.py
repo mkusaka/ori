@@ -2597,6 +2597,110 @@ def clean_directory_name(r):
     yield step('clean', '-f', 'dir/', 'dir')
 
 
+def clean_mixed_pathspecs(r):
+    seed(r)
+    r.write('tree/drop.tmp', b'drop\n')
+    r.write('tree/keep.tmp', b'keep\n')
+    r.write('other/drop', b'drop\n')
+    yield step('clean', '-f', '--', ':(glob)tree/*.tmp', ':(exclude)tree/keep.tmp', 'other/drop')
+    assert (r.root/'tree/keep.tmp').is_file() and (r.root/'other').is_dir()
+    assert not (r.root/'tree/drop.tmp').exists() and not (r.root/'other/drop').exists()
+    r.write('untouched/file', b'drop\n')
+    yield step('clean', '-fd', '--', '.', '*.tmp')
+    assert (r.root/'untouched').is_dir() and not (r.root/'untouched/file').exists()
+    r.write('.gitignore', b'ignored/\n')
+    r.write('ignored/leaf', b'drop\n')
+    yield step('clean', '-fX', '--', 'ignored/leaf')
+    assert not (r.root/'ignored').exists()
+
+
+def clean_retains_cwd(r):
+    seed(r)
+    r.write('directory/child', b'child\n')
+    r.write('before/child', b'child\n')
+    r.write('later/child', b'child\n')
+    r.cwd = r.root/'directory'
+    yield step('clean', '-nd', '--', ':/')
+    yield step('clean', '-qnd', '--', '.')
+    yield step('clean', '-fd', '--', '.')
+    assert r.cwd.is_dir() and not (r.cwd/'child').exists()
+    r.cwd = r.root
+
+
+def add_requires_directory(r):
+    seed(r)
+    r.write('a', b'modified\n')
+    r.write('new', b'new\n')
+    yield step('add', '--', 'new', 'a/')
+    yield step('add', '--pathspec-from-file=-', '--pathspec-file-nul', data=b'new\0a/\0')
+    yield step('commit', '--only', '-qm', 'only', '--', 'a/')
+    yield step('commit', '--include', '-qm', 'include', '--', 'a/')
+    yield step('stash', 'push', '-qu', '--', 'a/')
+    yield step('rm', '-r', '--cached', '--', 'a/')
+    yield step('restore', '--staged', '--worktree', '--', 'a/')
+    yield step('checkout', '--', 'a/')
+    yield step('reset', '-q', '--', 'a/')
+    yield step('ls-files', '--', 'a/')
+    yield step('status', '--porcelain', '--', 'a/')
+    yield step('diff', '--name-status', '--', 'a/')
+    assert (r.root/'a').read_bytes() == b'modified\n'
+    assert r.setup('ls-files') == b'a\n'
+
+
+def add_gitlink_directory(r):
+    seed(r)
+    r.setup('init', '-q', '--object-format=' + r.setup('rev-parse', '--show-object-format').strip().decode(), 'nested')
+    r.setup('-C', 'nested', 'commit', '--allow-empty', '-qm', 'nested')
+    r.write('present.log', b'log\n')
+    r.setup('add', 'present.log')
+    yield step('add', '--', 'nested', '*.log')
+    assert b'nested\n' not in r.setup('ls-files')
+    r.setup('add', 'nested')
+    r.setup('commit', '-qm', 'add link')
+    yield step('ls-files', '--', ':(glob)nested/')
+    yield step('ls-files', '-o', '--', 'nested/*')
+    yield step('add', '--', 'nested/')
+    yield step('restore', '--', 'nested/')
+    yield step('checkout', '--', ':(literal)nested/')
+    yield step('rm', '-n', '--cached', '--', 'nested/')
+
+
+def mv_rejects_incomplete_directory(r):
+    seed(r)
+    r.write('tree/one', b'one\n')
+    r.write('tree/two', b'two\n')
+    r.setup('add', 'tree')
+    (r.root/'tree/one').unlink()
+    yield step('mv', '--', 'tree/', 'next')
+    yield step('mv', '--', 'a', 'next/.')
+    assert (r.root/'tree/two').exists() and (r.root/'a').exists() and not (r.root/'next').exists()
+    r.setup('commit', '-qm', 'add tree')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'included')
+    yield step('mv', '--', 'tree/', 'next/')
+    assert not (r.root/'next').exists()
+
+
+def clean_directory_spelling(r):
+    seed(r)
+    r.write('Upper/file', b'file\n')
+    yield step('ls-files', '-o', '--', 'upper/')
+    yield step('clean', '-nf', '--', 'upper/')
+    yield step('add', '-n', '--', 'upper/')
+    yield step('add', '--', 'upper/')
+    r.write('Tracked/file', b'tracked\n')
+    r.setup('add', 'Tracked/file')
+    yield step('ls-files', '-o', '--', 'tracked/')
+    yield step('clean', '-nf', '--', 'tracked/')
+    directory = r.root/'Tracked'
+    if (r.root/'tracked').is_dir():
+        oid = r.setup('rev-parse', ':Tracked/file').strip().decode()
+        r.setup('update-index', '--force-remove', 'Tracked/file')
+        r.setup('update-index', '--add', '--cacheinfo', f'100644,{oid},TRacked/file')
+        (directory/'file').unlink()
+        yield step('clean', '-fdx', '--', 'tracked/')
+        assert directory.is_dir()
+
+
 def listed_stashes(r):
     seed(r)
     for n, message in enumerate(('first', 'other', 'last')):
@@ -4448,6 +4552,12 @@ cases = {'options.end-of-options': end_of_options,
          'ordinary.reflog-numeric-widths': reflog_numeric_widths,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
          'ordinary.clean-directory-name': clean_directory_name,
+         'ordinary.clean-mixed-pathspecs': clean_mixed_pathspecs,
+         'ordinary.clean-retains-cwd': clean_retains_cwd,
+         'ordinary.clean-directory-spelling': clean_directory_spelling,
+         'ordinary.add-requires-directory': add_requires_directory,
+         'ordinary.add-gitlink-directory': add_gitlink_directory,
+         'ordinary.mv-incomplete-directory': mv_rejects_incomplete_directory,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,
          'ordinary.reset-pick': operation('cherry-pick', False),
          'ordinary.reset-revert': operation('revert', False),

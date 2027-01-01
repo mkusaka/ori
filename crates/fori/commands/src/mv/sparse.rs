@@ -50,6 +50,12 @@ pub(super) fn check<H: HashKind>(
     if rejected.is_empty() {
         return Ok(None);
     }
+    if expanded && !directory && !opts.keep_going && base.index.cursor().get(from, 0)?.is_none() {
+        if opts.destination_dir {
+            dest.push(b'/');
+        }
+        return Err(move_error("not under version control", from, &dest));
+    }
     if opts.sparse {
         if base.index.extension(b"sdir").is_some() {
             return Err(Error::unsupported("move outside sparse index"));

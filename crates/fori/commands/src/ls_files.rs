@@ -186,7 +186,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 enum Candidate {
     Probe,
-    Tracked,
+    Tracked(bool),
     Other,
 }
 
@@ -215,9 +215,11 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         if self.paths.only_negative() && !path.starts_with(self.prefix) {
             return Ok(false);
         }
-        let attrs = self.attributes.as_mut().map(|source| source.resolve(&self.paths, path)).transpose()?;
+        let directory = matches!(candidate, Candidate::Tracked(true));
+        let attrs =
+            self.attributes.as_mut().map(|source| source.resolve_entry(&self.paths, path, directory)).transpose()?;
         if self.required.is_empty() {
-            return self.paths.matches(path, attrs.as_ref());
+            return self.paths.matches_entry(path, directory, attrs.as_ref());
         }
         // Only rows eligible for display count. Git's show_ce records hits
         // before subtraction, but its untracked walk already pruned exclusions.
@@ -226,12 +228,12 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
             Candidate::Other if !self.paths.matches(path, attrs.as_ref())? => return Ok(false),
             _ => (),
         }
-        self.paths.match_index(path, false, attrs.as_ref(), &mut self.required)
+        self.paths.match_index(path, directory, attrs.as_ref(), &mut self.required)
     }
 
-    fn select_tracked(&mut self, path: &[u8], out: &mut dyn Write) -> Result<bool> {
+    fn select_tracked(&mut self, path: &[u8], mode: u32, out: &mut dyn Write) -> Result<bool> {
         // A later attribute lookup can fail after Git has printed earlier rows.
-        self.selected(path, Candidate::Tracked).or_else(|error| {
+        self.selected(path, Candidate::Tracked(mode == 0o160000)).or_else(|error| {
             self.flush(out)?;
             Err(error)
         })
@@ -397,7 +399,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         let mut widths = widths.into_iter();
         for entry in base.index.resolve_undo() {
             let entry = entry?;
-            let selected = self.select_tracked(entry.path, out)?;
+            let selected = self.select_tracked(entry.path, 0, out)?;
             if selected {
                 self.path(entry.path);
             }
@@ -483,39 +485,6 @@ pub(super) fn within<'a>(root: &std::path::Path, path: &'a std::path::Path) -> R
         }
     }
     Err(Error::invalid("path outside repository"))
-}
-
-// A trailing slash normally requires a descendant. A gitlink instead
-// names the directory itself, even when it isn't checked out. Do not
-// relax the pathspec for ordinary files or wildcard matches.
-pub(super) fn gitlink_paths<'a, H: HashKind>(
-    prefix: &[u8],
-    base: &Snapshot<H>,
-    args: &'a [OsString],
-) -> Result<std::borrow::Cow<'a, [OsString]>> {
-    let mut result = std::borrow::Cow::Borrowed(args);
-    let mut cursor = base.index.cursor();
-    for (index, arg) in args.iter().enumerate() {
-        let raw = arg.as_bytes();
-        if !(raw.ends_with(b"/") || raw.ends_with(b"/."))
-            || raw.starts_with(b":")
-            || raw.starts_with(b"/")
-            || raw.iter().any(|b| b"*?[\\".contains(b))
-        {
-            continue;
-        }
-        let path = revision::prefix_path(prefix, raw)?;
-        if path.is_empty() || !cursor.get(&path, 0)?.is_some_and(|e| e.mode == 0o160000) {
-            continue;
-        }
-        let mut name = raw;
-        while let Some(shorter) = name.strip_suffix(b"/").or_else(|| name.strip_suffix(b"/.")) {
-            name = shorter;
-        }
-        let dest = result.to_mut().get_mut(index).ok_or_else(|| Error::invalid("missing gitlink pathspec"))?;
-        *dest = std::ffi::OsStr::from_bytes(name).to_owned();
-    }
-    Ok(result)
 }
 
 fn overlay<H: HashKind>(
@@ -632,6 +601,9 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                 }
                 local.push("./");
                 local.push(rel);
+                if fori_repo::directory_operand(arg.as_bytes()) && !local.as_bytes().ends_with(b"/") {
+                    local.push("/");
+                }
                 normalized.push(local);
             } else {
                 normalized.push(arg.clone());
@@ -644,8 +616,6 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     if prefix.is_empty() && path_args.iter().any(|arg| arg == ".." || arg.as_bytes().starts_with(b"../")) {
         return Err(Error::invalid("path outside repository"));
     }
-    let gitlinks = gitlink_paths(prefix, &base, path_args)?;
-    let path_args = gitlinks.as_ref();
     let paths = ctx.repo.config.pathspec(prefix, path_args)?;
     let read = |id: &fori_core::Id<H>, data: &mut Vec<u8>| store.read(id, data);
     let attributes = if opts.eol
@@ -764,7 +734,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                         let item = c.after.ok_or_else(|| Error::corrupt("missing sparse tree entry"))?;
                         path.truncate(prefix);
                         path.extend_from_slice(c.path);
-                        if output.select_tracked(&path, ctx.out)? {
+                        if output.select_tracked(&path, item.mode, ctx.out)? {
                             let mut width = usize::MAX;
                             if let Some(n) = sparse_minimum {
                                 store.abbreviations(&[item.id], n, std::slice::from_mut(&mut width))?;
@@ -788,7 +758,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
             let deleted = opts.deleted && change == Some(&worktree::Change::Missing);
             let modified =
                 opts.modified && matches!(change, Some(worktree::Change::Missing | worktree::Change::Modified));
-            if !(cached || deleted || modified) || !output.select_tracked(entry.path, ctx.out)? {
+            if !(cached || deleted || modified) || !output.select_tracked(entry.path, entry.mode, ctx.out)? {
                 continue;
             }
             let width = widths.get(slot.index()).copied().unwrap_or(usize::MAX);

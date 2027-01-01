@@ -90,13 +90,31 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
             include_empty: !opts.no_empty_directory,
             paths: (!opts.paths.is_empty()).then_some(&output.paths),
         };
-        let scan = fori_work::scan_listing(
-            &ctx.repo,
-            &base.index,
-            rules.clone(),
-            opts.exclude || opts.per_directory,
-            listing,
-        )?;
+        let leading = output.paths.leading_directory();
+        // The display walk uses only rows under the literal common prefix.
+        // On a folding filesystem the directory may exist under another spelling.
+        let mut prune = !opts.killed
+            && !leading.is_empty()
+            && !base.index.has_sparse_directories()
+            && base.index.directory(leading).is_empty();
+        if prune {
+            let mut cursor = base.index.cursor();
+            for end in memchr::memchr_iter(b'/', leading) {
+                if cursor.get(&leading[..end], 0)?.is_some() {
+                    prune = false;
+                    break;
+                }
+            }
+        }
+        let empty;
+        let index = if prune {
+            empty = fori_index::Image::empty();
+            &empty
+        } else {
+            &base.index
+        };
+        let scan =
+            fori_work::scan_listing(&ctx.repo, index, rules.clone(), opts.exclude || opts.per_directory, listing)?;
         if opts.others {
             for path in scan.untracked.iter() {
                 output.other(path, b"? ")?;

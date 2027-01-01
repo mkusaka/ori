@@ -605,6 +605,8 @@ fn select<'a, H: HashKind>(
         if opts.work && cached.is_some_and(|e| e.mode == 0o160000) && source.first_descendant(path)?.is_some() {
             return Err(Error::unsupported("restore over submodule directory"));
         }
+        let directory =
+            cached.is_some_and(|entry| entry.mode == 0o160000) || target.is_some_and(|item| item.mode == 0o160000);
         if opts.overlay && opts.source.is_some() && target.is_none() {
             if !source.conflicts_with_selection(path, &spec)? {
                 continue;
@@ -612,10 +614,12 @@ fn select<'a, H: HashKind>(
             if !opts.staged {
                 return Err(Error::unsupported("worktree overlay across a file/directory change"));
             }
-        } else if !spec.matches(path, None)? {
-            continue;
+        } else {
+            spec.mark_matches_entry(path, directory, None, &mut checks)?;
+            if !spec.matches_entry(path, directory, None)? {
+                continue;
+            }
         }
-        spec.mark_matches(path, None, &mut checks)?;
         if let Some(rules) = &rules
             && cached.is_none()
         {
@@ -672,8 +676,8 @@ fn select<'a, H: HashKind>(
             disk: Disk::Missing,
         });
     }
-    for (arg, matched) in opts.paths.iter().zip(checks) {
-        if !matched && !arg.as_bytes().starts_with(b":!") && !arg.as_bytes().starts_with(b":(exclude") {
+    for ((arg, matched), excluded) in opts.paths.iter().zip(checks).zip(spec.exclusions()) {
+        if !matched && !excluded {
             crate::work_path::unmatched(arg)?;
             failed = true;
         }
@@ -1141,8 +1145,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 }
                 let directory = file.is_some_and(|f| f.mode & 0o170000 == 0o040000);
                 state.disk = if directory && gitlink {
-                    // Leave the directory in place; only update the superproject index.
-                    Disk::Missing
+                    // A populated gitlink is left in place unless its target changes.
+                    if state.index == state.target { Disk::Clean } else { Disk::Missing }
                 } else if directory
                     && state.target.is_some()
                     && (entry.is_some() || opts.overlay && !opts.staged)

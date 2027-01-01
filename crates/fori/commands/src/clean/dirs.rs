@@ -5,7 +5,7 @@ use super::{Context, FileStat, HashKind, Options, Snapshot, work_path};
 use crate::effects::clean::{Contents, Scope};
 use fori_core::{Error, Result};
 use rustix::{
-    fd::OwnedFd,
+    fd::{AsFd, OwnedFd},
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
     io::Errno,
 };
@@ -34,19 +34,46 @@ pub(super) fn unreadable(root: &Path, name: &[u8]) -> Result<Option<Directory>> 
         inode: stat.st_ino,
     }))
 }
+// A folded index directory can use a third spelling, different from both
+// the operand and the name returned by the directory walk.
+pub(super) fn retain_unindexed<H: HashKind>(
+    dirs: &mut Vec<Directory>,
+    base: &Snapshot<H>,
+    ctx: &Context<'_>,
+) -> Result<()> {
+    if dirs.is_empty() || !ctx.repo.config.boolean("core.ignorecase", false)? {
+        return Ok(());
+    }
+    let mut unindexed: std::collections::HashSet<_> = dirs.iter().map(|dir| dir.name.to_ascii_lowercase()).collect();
+    let mut name = Vec::new();
+    for slot in base.index.slots() {
+        name.clear();
+        name.extend_from_slice(base.index.path(slot)?);
+        name.make_ascii_lowercase();
+        for end in memchr::memchr_iter(b'/', &name).chain(std::iter::once(name.len())) {
+            unindexed.remove(&name[..end]);
+        }
+        if unindexed.is_empty() {
+            break;
+        }
+    }
+    dirs.retain(|dir| unindexed.contains(&dir.name.to_ascii_lowercase()));
+    Ok(())
+}
+
 // -C changes the command prefix, not the invoking process's directory.
 // Compare identities rather than lexical paths (symlinks, case folding).
-pub(super) fn protect_cwd(dirs: &mut Vec<Directory>) -> Result<bool> {
+pub(super) fn protect_cwd(dirs: &mut Vec<Directory>) -> Result<Option<Vec<u8>>> {
     if dirs.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let cwd = fs::stat(".").map_err(|e| Error::io("stat current directory", ".", e.into()))?;
     let Some(here) = dirs.iter().find(|dir| dir.device == i128::from(cwd.st_dev) && dir.inode == cwd.st_ino) else {
-        return Ok(false);
+        return Ok(None);
     };
     let path = here.name.clone();
     dirs.retain(|dir| !crate::add::matches(&dir.name, &path));
-    Ok(true)
+    Ok(Some(path))
 }
 impl Directory {
     pub(super) fn links(&self) -> impl Iterator<Item = (i128, u64)> + '_ {
@@ -90,6 +117,8 @@ fn an_empty_replacement_directory_is_not_removed() -> std::result::Result<(), Bo
     Ok(())
 }
 
+type Selection<'a> = (fori_work::ScanScope<'a>, &'a mut dyn FnMut(&[u8], bool) -> Result<bool>);
+
 struct Walk<'a, H: HashKind> {
     repo: &'a fori_repo::Repository,
     base: &'a Snapshot<H>,
@@ -98,8 +127,10 @@ struct Walk<'a, H: HashKind> {
     files: &'a [(&'a [u8], FileStat)],
     nested: &'a BTreeSet<&'a [u8]>,
     scope: fori_work::ScanScope<'a>,
+    selected: &'a mut dyn FnMut(&[u8], bool) -> Result<bool>,
     dirs: Vec<Directory>,
     path: Vec<u8>,
+    disk_path: Vec<u8>,
     visited: usize,
 }
 impl<H: HashKind> Walk<'_, H> {
@@ -123,10 +154,14 @@ impl<H: HashKind> Walk<'_, H> {
                 continue;
             }
             self.path.truncate(len);
+            self.disk_path.truncate(len);
+            let spelling = self.scope.directory_name(fd.as_fd(), &self.path, name);
             if len != 0 {
                 self.path.push(b'/');
+                self.disk_path.push(b'/');
             }
-            self.path.extend_from_slice(name);
+            self.disk_path.extend_from_slice(name);
+            self.path.extend_from_slice(spelling);
             if !self.scope.touches(&self.path) {
                 empty = false;
                 continue;
@@ -148,15 +183,11 @@ impl<H: HashKind> Walk<'_, H> {
                 .map_err(|e| Error::io("stat directory", leaf, e.into()))?;
             if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
                 || self.base.index.cursor().get(&self.path, 0)?.is_some()
+                || self.disk_path != self.path && self.base.index.cursor().get(&self.disk_path, 0)?.is_some()
             {
                 empty = false;
                 continue;
             }
-            let selected = if self.opts.implicit() {
-                self.path.starts_with(prefix)
-            } else {
-                self.opts.selected(&self.path, true)?
-            };
             let ignored = self.opts.excluded(&self.path)
                 || !self.opts.all
                     && (self.rules.check(&self.path, true).is_some_and(|m| m.ignored)
@@ -168,10 +199,12 @@ impl<H: HashKind> Walk<'_, H> {
             let child =
                 fs::openat(fd, leaf, OPEN, Mode::empty()).map_err(|e| Error::io("open directory", leaf, e.into()))?;
             self.path.push(b'/');
-            let tracked = !self.base.index.directory(&self.path).is_empty();
-            let protected = prefix.starts_with(&self.path);
+            let tracked = !self.base.index.directory(&self.path).is_empty()
+                || self.path.strip_suffix(b"/") != Some(self.disk_path.as_slice())
+                    && !self.base.index.directory(&self.disk_path).is_empty();
+            let selected = (self.selected)(&self.path, true)?;
             self.path.pop();
-            let eligible = selected && !tracked && !protected && (!self.opts.ignored || ignored);
+            let eligible = selected && !tracked && (!self.opts.ignored || ignored);
             let mut contents = None;
             let removable = match fs::statat(&child, ".git", AtFlags::SYMLINK_NOFOLLOW) {
                 Err(Errno::NOENT) => self.visit(&child, depth + 1)?,
@@ -209,6 +242,7 @@ impl<H: HashKind> Walk<'_, H> {
             }
         }
         self.path.truncate(len);
+        self.disk_path.truncate(len);
         Ok(empty)
     }
 }
@@ -219,7 +253,7 @@ pub(super) fn plan<H: HashKind>(
     files: &[(&[u8], FileStat)],
     rules: &fori_repo::Ignore,
     nested: &BTreeSet<&[u8]>,
-    scope: fori_work::ScanScope<'_>,
+    (scope, selected): Selection<'_>,
 ) -> Result<Vec<Directory>> {
     if !opts.dirs && opts.implicit() {
         return Ok(Vec::new());
@@ -235,8 +269,10 @@ pub(super) fn plan<H: HashKind>(
         files,
         nested,
         scope,
+        selected,
         dirs: Vec::new(),
         path: Vec::new(),
+        disk_path: Vec::new(),
         visited: 0,
     };
     walk.visit(&fd, 0)?;

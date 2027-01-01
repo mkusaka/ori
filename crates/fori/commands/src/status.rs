@@ -385,7 +385,7 @@ fn path_filter<'a, H: HashKind>(
     base: &'a Snapshot<H>,
     store: &'a fori_odb::ObjectStore<H>,
     paths: Option<&'a fori_repo::Pathspec>,
-) -> Result<impl FnMut(&[u8], bool) -> Result<bool> + 'a> {
+) -> Result<impl FnMut(&[u8], bool, bool) -> Result<bool> + 'a> {
     let mut source = paths
         .filter(|s| s.needs_attributes())
         .map(|_| {
@@ -394,7 +394,7 @@ fn path_filter<'a, H: HashKind>(
             })
         })
         .transpose()?;
-    Ok(move |path: &[u8], untracked: bool| {
+    Ok(move |path: &[u8], untracked: bool, gitlink: bool| {
         let Some(spec) = paths else { return Ok(true) };
         if untracked
             && let Some(source) = &mut source
@@ -402,8 +402,8 @@ fn path_filter<'a, H: HashKind>(
         {
             return Ok(false);
         }
-        let attrs = source.as_mut().map(|s| s.resolve(spec, path)).transpose()?;
-        spec.matches(path, attrs.as_ref())
+        let attrs = source.as_mut().map(|s| s.resolve_entry(spec, path, gitlink)).transpose()?;
+        spec.matches_entry(path, gitlink, attrs.as_ref())
     })
 }
 
@@ -605,7 +605,8 @@ fn collect<H: HashKind>(
     };
     let mut selected_path = path_filter(ctx, &base, &store, opts.paths.as_ref())?;
     stage::changes(&store, baseline, &base.index, false, |change| {
-        if !selected_path(change.path, false)? {
+        let gitlink = change.after.or(change.before).is_some_and(|item| item.mode == 0o160000);
+        if !selected_path(change.path, false, gitlink)? {
             return Ok(());
         }
         if !change.unmerged
@@ -643,7 +644,7 @@ fn collect<H: HashKind>(
     let staged = records.len();
     for (slot, y, disk, sub) in dirty {
         let entry = base.index.entry(slot)?;
-        if !selected_path(entry.path, false)? {
+        if !selected_path(entry.path, false, entry.mode == 0o160000)? {
             continue;
         }
         let existing = records
@@ -728,11 +729,16 @@ fn collect<H: HashKind>(
     let selected = if opts.paths.is_some() {
         let mut selected = Vec::new();
         for path in observed.untracked.iter() {
-            if !selected_path(path, true)? {
+            if !selected_path(path, true, false)? {
                 continue;
             }
-            if let Some(name) = collapse(opts, &base, path, |dir| selected_path(dir, false))?
-                && selected.last() != Some(&name)
+            if let Some(name) = collapse(opts, &base, path, |dir| {
+                if let Some(spec) = opts.paths.as_ref().filter(|spec| !spec.needs_attributes()) {
+                    Ok(spec.directory_match(dir, None)?.is_some_and(|kind| kind != fori_repo::PathMatch::Leading))
+                } else {
+                    selected_path(dir, false, false)
+                }
+            })? && selected.last() != Some(&name)
             {
                 selected.push(name);
             }
@@ -963,7 +969,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
         let entry = base.index.entry(slot)?;
         if let Some(matches) = &mut selected
-            && !matches(entry.path, false)?
+            && !matches(entry.path, false, entry.mode == 0o160000)?
         {
             continue;
         }

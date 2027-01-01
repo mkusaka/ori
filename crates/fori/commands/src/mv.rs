@@ -66,7 +66,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if paths.len() < 2 {
         return crate::help::usage_error(b"mv");
     }
-    opts.destination_dir = paths.last().is_some_and(|p| p.as_bytes().ends_with(b"/"));
+    opts.destination_dir = paths.last().is_some_and(|p| fori_repo::directory_operand(p.as_bytes()));
     let paths = paths.into_iter().map(|path| literal(ctx, path)).collect::<Result<Vec<_>>>()?;
     let (to, sources) = paths.split_last().ok_or_else(|| Error::invalid("missing destination"))?;
     match ctx.repo.layout.format {
@@ -460,9 +460,9 @@ fn directory_updates<H: HashKind>(
     for pos in entries {
         let slot = index.slot(pos).ok_or_else(|| Error::corrupt("missing move source"))?;
         let entry = index.entry(slot)?;
+        let actual = cleaner.stat_cached(entry.path)?;
         if entry.flags.skip_worktree
-            && (!materialized
-                || !cleaner.stat_cached(entry.path)?.is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000)))
+            && (!materialized || !actual.is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000)))
         {
             return Err(Error::unsupported("move directory with absent sparse entry"));
         }
@@ -474,6 +474,7 @@ fn directory_updates<H: HashKind>(
         path.truncate(dest.len());
         path.extend_from_slice(suffix);
         fori_core::RepoPath::new(&path)?;
+        let actual = actual.ok_or_else(|| sparse::move_error("bad source", entry.path, &path))?;
         if entry.mode == 0o160000 {
             links.push((entry.path.to_vec(), path.clone()));
             continue;
@@ -486,7 +487,6 @@ fn directory_updates<H: HashKind>(
         // Renaming the parent does not change the child inode's ctime.
         let mut stat = entry.stat;
         if stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
-            && let Some(actual) = cleaner.stat_cached(entry.path)?
             && stat.matches(&actual.stat, policy)
             && !unchanged(&mut cleaner, &entry, actual, entry.path, policy)?
         {

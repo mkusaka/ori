@@ -900,13 +900,13 @@ fn create_inner<H: HashKind>(
     let mut selected = Vec::new();
     let mut positive = false;
     let mut matched = false;
+    let mut hits = vec![None; paths.len()];
     if scoped {
-        let mut hits = vec![None; paths.len()];
         let mut cursor = index.cursor();
         while !hits.iter().all(Option::is_some)
             && let Some(e) = cursor.advance()?
         {
-            spec.match_index(e.path, false, None, &mut hits)?;
+            spec.match_index(e.path, e.mode == 0o160000, None, &mut hits)?;
         }
         if include.is_none() && hits.iter().any(Option::is_none) {
             let literal = ctx.repo.config.pathspec_defaults.resolved()?.literal == Some(true);
@@ -923,7 +923,7 @@ fn create_inner<H: HashKind>(
             writeln!(err, "Did you forget to 'git add'?").map_err(crate::output_error)?;
             return Ok(failed);
         }
-        for ((arg, hit), excluded) in paths.iter().zip(hits).zip(spec.exclusions()) {
+        for ((arg, hit), excluded) in paths.iter().zip(&hits).zip(spec.exclusions()) {
             positive |= !excluded;
             matched |= !excluded && hit.is_some();
             if excluded || hit.is_some() {
@@ -986,6 +986,14 @@ fn create_inner<H: HashKind>(
             Default::default(),
         )
     };
+    if scoped && include.is_some() {
+        for name in scan.untracked.iter() {
+            if hits.iter().all(Option::is_some) {
+                break;
+            }
+            spec.match_index(name, false, None, &mut hits)?;
+        }
+    }
     let extras = untracked::Extras::scan(ctx, index, scan.untracked, scoped.then_some(&spec), empty_dirs)?;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut candidates = Vec::new();
@@ -1222,7 +1230,6 @@ fn create_inner<H: HashKind>(
             Edit::Put(entry) => entry.path,
         });
     }
-    transaction.commit()?;
     // Git's test for local changes passes over submodules, staged or not.
     let mut staged_match = false;
     fori_diff::staged(&trees, Some(base.tree), index, fori_diff::Intent::Show, |change| {
@@ -1233,6 +1240,7 @@ fn create_inner<H: HashKind>(
         Ok(())
     })?;
     if edits.is_empty() && !unstaged_match && !staged_match && extras.is_empty() {
+        transaction.commit()?;
         // Git refreshes the entire index before checking for changes, even
         // for a path-limited stash. Reuse the verified reads above.
         if let Some(lock) = reservation {
@@ -1244,6 +1252,53 @@ fn create_inner<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
+    if scoped && include.is_some() {
+        let literal = ctx.repo.config.pathspec_defaults.resolved()?.literal == Some(true);
+        for (i, (path, arg)) in spec.patterns().zip(&paths).enumerate() {
+            let name = if literal { arg.as_bytes().to_vec() } else { spec.prefix_origin(i, arg.as_bytes())? };
+            crate::add::guard_gitlinks(&snapshot, path, Some(&name))?;
+        }
+        if include != Some(fori_work::Untracked::Unfiltered) {
+            // The add used for cleanup also rejects explicitly named ignored paths,
+            // even when the argument is an exclusion. Don't publish a partial stash.
+            for (fixed, excluded) in spec.fixed_prefixes().zip(spec.exclusions()) {
+                let name = fixed.strip_suffix(b"/").unwrap_or(fixed);
+                if fori_core::RepoPath::new(name).is_err() {
+                    continue;
+                }
+                if let Some(file) = cleaner.stat(name)?
+                    && let Some(ignored) =
+                        crate::add::ignored_path(ctx, &snapshot, name, file.mode & 0o170000 == 0o040000)?
+                    && (excluded || ignored != name || index.cursor().get(name, 0)?.is_none())
+                {
+                    eprintln!(
+                        "The following paths are ignored by one of your .gitignore files:\n{}",
+                        String::from_utf8_lossy(ignored)
+                    );
+                    return Ok(failed);
+                }
+            }
+        }
+        for (i, (arg, hit)) in paths.iter().zip(&hits).enumerate() {
+            if hit.is_some() {
+                continue;
+            }
+            if let Some(name) = spec.add_fallback(i) {
+                let leaf = name.strip_suffix(b"/").unwrap_or(name);
+                if leaf.is_empty()
+                    || cleaner.stat(leaf)?.is_some_and(|file| !name.ends_with(b"/") || file.mode & 0o170000 == 0o040000)
+                {
+                    continue;
+                }
+            }
+            let name = if literal { arg.as_bytes().to_vec() } else { spec.prefix_origin(i, arg.as_bytes())? };
+            return Err(Error::invalid(format!(
+                "pathspec '{}' did not match any files",
+                String::from_utf8_lossy(&name)
+            )));
+        }
+    }
+    transaction.commit()?;
     let tree_store = Store(&objects);
     // Explicit create, staged --keep-index and a failed update-index leave
     // the saved index in place. Retain TREE from the same traversal.

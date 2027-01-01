@@ -161,6 +161,46 @@ impl Magic {
         Ok(rest)
     }
 }
+/// Whether normalization must retain a final directory separator.
+pub fn directory_operand(path: &[u8]) -> bool {
+    matches!(path.rsplit(|&b| b == b'/').next(), Some(b"" | b"." | b".."))
+}
+
+fn literal_match(spec: &[u8], path: &[u8], equal: impl Fn(&[u8], &[u8]) -> bool) -> Option<PathMatch> {
+    if spec.is_empty() {
+        return Some(PathMatch::Recursive);
+    }
+    let (head, tail) = path.split_at_checked(spec.len())?;
+    if !equal(spec, head) {
+        None
+    } else if tail.is_empty() {
+        Some(PathMatch::Exact)
+    } else if tail.starts_with(b"/") || spec.ends_with(b"/") {
+        Some(PathMatch::Recursive)
+    } else {
+        None
+    }
+}
+
+/// Match an already normalized literal pathspec without compiling a pattern.
+pub fn matches_literal(spec: &[u8], path: &[u8]) -> bool {
+    matches_literal_entry(spec, path, false)
+}
+
+pub fn matches_literal_entry(spec: &[u8], path: &[u8], directory: bool) -> bool {
+    literal_match(spec, path, |a, b| a == b).is_some() || directory && spec.strip_suffix(b"/") == Some(path)
+}
+
+/// Longest common whole-directory prefix of fixed operand spellings.
+pub fn common_directory<'a>(mut paths: impl Iterator<Item = &'a [u8]>) -> &'a [u8] {
+    let Some(first) = paths.next() else { return b"" };
+    let mut len = first.len();
+    for path in paths {
+        len = first[..len].iter().zip(path).take_while(|(a, b)| a == b).count();
+    }
+    &first[..memchr::memrchr(b'/', &first[..len]).map_or(0, |slash| slash + 1)]
+}
+
 struct Item {
     magic: Magic,
     text: Vec<u8>,
@@ -215,12 +255,7 @@ impl Item {
         }
         // A final separator requires a descendant, not a file of the
         // same name. Preserve it for wildcard matching as well.
-        if !text.is_empty()
-            && (matches!(raw, b"" | b"." | b"..")
-                || raw.ends_with(b"/")
-                || raw.ends_with(b"/.")
-                || raw.ends_with(b"/.."))
-        {
+        if !text.is_empty() && directory_operand(raw) {
             text.push(b'/')
         }
         let exact = magic.prefix.unwrap_or(exact);
@@ -277,16 +312,10 @@ impl Item {
             return None;
         }
         let equal = |a: &[u8], b: &[u8]| a == b || self.magic.icase && a.eq_ignore_ascii_case(b);
-        if let Some((candidate, after)) = path.split_at_checked(self.text.len())
-            && equal(candidate, &self.text)
-        {
-            if after.is_empty() {
-                return Some(PathMatch::Exact);
-            }
-            if after.starts_with(b"/") || self.text.ends_with(b"/") {
-                return Some(PathMatch::Recursive);
-            }
-        } else if directory && self.text.strip_suffix(b"/").is_some_and(|name| equal(name, path)) {
+        if let Some(kind) = literal_match(&self.text, path, equal) {
+            return Some(kind);
+        }
+        if directory && self.text.strip_suffix(b"/").is_some_and(|name| equal(name, path)) {
             return Some(PathMatch::Exact);
         }
         let (n, pattern) = self.pattern.as_ref()?;
@@ -376,6 +405,7 @@ fn double_star_at_start_of_wildcard_part() -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PathMatch {
     Recursive,
+    Leading,
     Wildcard,
     Exact,
 }
@@ -541,6 +571,17 @@ impl Pathspec {
         out.extend_from_slice(&item.text);
         Ok(out)
     }
+    /// Directory prefix from which a worktree walk starts, in operand spelling.
+    pub fn leading_directory(&self) -> &[u8] {
+        common_directory(self.items.iter().filter(|item| !item.magic.exclude).map(|item| {
+            if item.magic.icase {
+                &item.text[..item.exact + usize::from(item.text.get(item.exact) == Some(&b'/'))]
+            } else {
+                item.fixed()
+            }
+        }))
+    }
+
     /// A changed path must touch at least one of these whole components.
     /// Return None if any positive alternative can match without a fixed prefix.
     pub fn literal_prefixes(&self) -> Option<Vec<Vec<u8>>> {
@@ -620,7 +661,7 @@ impl Pathspec {
     /// Git dir.c:dir_match tests attributes on untracked directories before
     /// descending, even when the pathspec itself names a file further down.
     pub fn descend_with_attributes(&self, dir: &[u8], attrs: &Resolved<'_>) -> Result<bool> {
-        self.match_path(dir, Some(attrs), None, b"", true)
+        self.match_path(dir, Some(attrs), None, b"", true, false)
     }
     /// dir.c:exclude_matches_pathspec includes the fixed part of negative
     /// arguments, independently of the eventual attribute selection.
@@ -641,9 +682,20 @@ impl Pathspec {
     }
     /// As if each argument were parsed on its own, including negative-only selection.
     pub fn mark_matches(&self, path: &[u8], attrs: Option<&Resolved<'_>>, hits: &mut [bool]) -> Result<()> {
+        self.mark_matches_entry(path, false, attrs, hits)
+    }
+
+    pub fn mark_matches_entry(
+        &self,
+        path: &[u8],
+        directory: bool,
+        attrs: Option<&Resolved<'_>>,
+        hits: &mut [bool],
+    ) -> Result<()> {
         for (item, hit) in self.items.iter().zip(hits) {
             if !*hit {
-                *hit = item.applies(path, attrs)? != item.magic.exclude;
+                *hit =
+                    (item.match_kind(path, directory).is_some() && item.attributes_match(attrs)?) != item.magic.exclude;
             }
         }
         Ok(())
@@ -720,6 +772,29 @@ impl Pathspec {
         possible
     }
 
+    /// Like dir.c's leading match: an unmatched wildcard may require a deeper walk
+    /// even when another argument matches the directory recursively.
+    pub fn directory_match(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<Option<PathMatch>> {
+        let mut best = self.only_negative.then_some(PathMatch::Recursive);
+        for item in &self.items {
+            let kind = item.match_kind(path, false).or_else(|| {
+                (!item.magic.exclude
+                    && (item.pattern.is_some() || path.len() < item.text.len())
+                    && item.shares_prefix(path))
+                .then_some(PathMatch::Leading)
+            });
+            if let Some(kind) = kind
+                && item.attributes_match(attrs)?
+            {
+                if item.magic.exclude {
+                    return Ok(None);
+                }
+                best = best.max(Some(kind));
+            }
+        }
+        Ok(best)
+    }
+
     /// Non-recursive tree output includes a directory when an argument
     /// names one of its children. A gitlink accepts a trailing slash but
     /// never represents a path inside the nested repository.
@@ -780,7 +855,11 @@ impl Pathspec {
         Ok(false)
     }
     pub fn matches(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
-        self.match_path(path, attrs, None, b"", false)
+        self.matches_entry(path, false, attrs)
+    }
+
+    pub fn matches_entry(&self, path: &[u8], directory: bool, attrs: Option<&Resolved<'_>>) -> Result<bool> {
+        self.match_path(path, attrs, None, b"", false, directory)
     }
 
     /// Apply depth to each matching item before combining inclusions and exclusions.
@@ -792,7 +871,7 @@ impl Pathspec {
         depth: Option<usize>,
         prefix: &[u8],
     ) -> Result<bool> {
-        self.match_path(path, attrs, depth, prefix, path.ends_with(b"/"))
+        self.match_path(path, attrs, depth, prefix, path.ends_with(b"/"), false)
     }
 
     /// Git tree-walk.c considers depth-limited items in reverse spelling order.
@@ -835,12 +914,13 @@ impl Pathspec {
         depth: Option<usize>,
         prefix: &[u8],
         leading: bool,
+        directory: bool,
     ) -> Result<bool> {
         let shallow = |tail: &[u8]| depth.is_none_or(|max| memchr::memchr_iter(b'/', tail).count() <= max);
         let mut selected = self.only_negative
             && (leading && prefix.starts_with(path) || path.strip_prefix(prefix).is_some_and(shallow));
         for item in &self.items {
-            let kind = item.match_kind(path, false);
+            let kind = item.match_kind(path, directory);
             // A possible wildcard descendant still has to pass the directory depth check.
             if kind.is_none()
                 && !(leading

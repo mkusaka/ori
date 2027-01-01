@@ -64,6 +64,56 @@ fn removal_rechecks_later_targets_after_clean_filters() -> io::Result<()> {
 }
 
 #[test]
+fn stash_with_an_unmatched_operand_keeps_the_checkout_and_index() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("stash-unmatched-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fori"))
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+    };
+    fs::create_dir(root.join("nested"))?;
+    fs::create_dir(root.join("ignored"))?;
+    fs::write(root.join(".gitignore"), b"ignored/\n")?;
+    fs::write(root.join("nested/child"), b"child\n")?;
+    fs::write(root.join("ignored/tracked"), b"base\n")?;
+    fs::write(root.join("tracked"), b"base\n")?;
+    for args in [
+        &["init", "-q"][..],
+        &["-C", "nested", "init", "-q"],
+        &["-C", "nested", "add", "child"],
+        &["-C", "nested", "commit", "-qm", "child"],
+        &["add", "-f", ".gitignore", "tracked", "nested", "ignored/tracked"],
+        &["commit", "-qm", "base"],
+    ] {
+        let result = run(args)?;
+        assert!(result.status.success(), "{:?}", result.stderr);
+    }
+    fs::write(root.join("tracked"), b"edit\n")?;
+    fs::write(root.join("untracked"), b"new\n")?;
+    let index = fs::read(root.join(".git/index"))?;
+    for (arg, diagnostic) in [
+        ("absent", "did not match any files"),
+        ("nested/child", "is in submodule 'nested'"),
+        ("ignored/tracked", "ignored by one of your .gitignore files"),
+    ] {
+        let result = run(&["stash", "push", "-qu", "--", "tracked", "untracked", arg])?;
+        assert_eq!(result.status.code(), Some(128));
+        assert!(String::from_utf8_lossy(&result.stderr).contains(diagnostic));
+        assert_eq!(fs::read(root.join("tracked"))?, b"edit\n");
+        assert_eq!(fs::read(root.join("untracked"))?, b"new\n");
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert!(!run(&["rev-parse", "--verify", "refs/stash"])?.status.success());
+    }
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn browser_path_does_not_feed_operands_to_shell_builtins() -> io::Result<()> {
     let root = std::env::temp_dir().join(format!("fori-browser-path-{}", std::process::id()));
     fs::create_dir(&root)?;

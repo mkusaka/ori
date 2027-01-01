@@ -34,5 +34,7 @@ pub use config::{
     integer as config_integer, unsigned as config_unsigned,
 };
 pub use parse::parse;
-pub use pathspec::{PathMatch, Pathspec, PathspecDefaults};
+pub use pathspec::{
+    PathMatch, Pathspec, PathspecDefaults, common_directory, directory_operand, matches_literal, matches_literal_entry,
+};
 pub use precompose::{Precompose, precompose_args};

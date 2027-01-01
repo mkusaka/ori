@@ -17,7 +17,7 @@ use crate::{
 };
 use fori_core::{Error, Format, HashKind, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
 use fori_index::{Comparison, StatData};
-use fori_work::{Cleaner, FileStat, Untracked, scan};
+use fori_work::{Cleaner, FileStat, Untracked};
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -47,11 +47,12 @@ struct Options<'a> {
     paths: Vec<&'a [u8]>,
     removed: &'a [Vec<u8>],
     patterns: Option<Patterns>,
+    pattern_ignored: Vec<Vec<u8>>,
 }
 
 enum Patterns {
     Paths(fori_repo::Pathspec),
-    Attributes { selected: Vec<bool>, ignored: Vec<Vec<u8>> },
+    Attributes(Vec<bool>),
 }
 
 impl Options<'_> {
@@ -406,7 +407,7 @@ pub(super) fn file_paths<'a>(
 
 // A gitlink owns its whole subtree even when deinit leaves an ordinary
 // directory behind. Check index prefixes before scanning or running filters.
-fn guard_gitlinks<H: HashKind>(base: &Snapshot<H>, path: &[u8], argument: Option<&[u8]>) -> Result<()> {
+pub(super) fn guard_gitlinks<H: HashKind>(base: &Snapshot<H>, path: &[u8], argument: Option<&[u8]>) -> Result<()> {
     let path = path.strip_suffix(b"/").unwrap_or(path);
     let mut cursor = base.index.cursor();
     let stages = if base.index.conflicts().len() == 0 { 0 } else { 3 };
@@ -582,32 +583,33 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     // One decision per index slot followed by one per scanned name. Filters
     // can rewrite .gitattributes between preflight and staging.
     let mut selected = Vec::new();
-    let listing = scan(&ctx.repo, &base.index, opts.listing())?;
+    let scope = fori_work::ScanScope::default().with_leading_directory(parsed.leading_directory());
+    let listing = fori_work::scan_scoped(&ctx.repo, &base.index, opts.listing(), scope)?;
     let mut found = parsed.exclusions();
     let mut skipped = vec![false; args.len()];
     let tracked = base.index.slots().map(|slot| {
         let entry = base.index.entry(slot)?;
-        Ok::<_, Error>((entry.path, entry.flags.skip_worktree))
+        Ok::<_, Error>((entry.path, entry.flags.skip_worktree, entry.mode == 0o160000))
     });
-    let others = listing.untracked.iter().map(|name| Ok((name, false)));
+    let others = listing.untracked.iter().map(|name| Ok((name, false, false)));
     for (slot, candidate) in tracked.chain(others).enumerate() {
         if source.is_none() && found.iter().all(|hit| *hit) {
             break;
         }
-        let (name, skip) = candidate?;
+        let (name, skip, directory) = candidate?;
         let outside = skip || opts.rules.as_ref().is_some_and(|r| !r.includes(name));
         let attrs = if let Some(source) = &mut source {
             if slot >= base.index.len() && !source.reachable(&parsed, name)? {
                 selected.push(false);
                 continue;
             }
-            Some(source.resolve(&parsed, name)?)
+            Some(source.resolve_entry(&parsed, name, directory)?)
         } else {
             None
         };
-        parsed.mark_matches(name, attrs.as_ref(), if outside { &mut skipped } else { &mut found })?;
+        parsed.mark_matches_entry(name, directory, attrs.as_ref(), if outside { &mut skipped } else { &mut found })?;
         if attrs.is_some() {
-            selected.push(parsed.matches(name, attrs.as_ref())?);
+            selected.push(parsed.matches_entry(name, directory, attrs.as_ref())?);
         }
     }
     let mut unmatched = Vec::new();
@@ -618,11 +620,9 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         if skipped {
             return Err(Error::unsupported("sparse-only pattern selection"));
         }
-        if let Some(source) = &mut source
-            && let Some(path) = parsed.add_fallback(i)
-        {
+        if let Some(path) = parsed.add_fallback(i) {
             let name = path.strip_suffix(b"/").unwrap_or(path);
-            let file = if name.is_empty() { None } else { source.cleaner.stat(name)? };
+            let file = if name.is_empty() { None } else { Cleaner::new(&ctx.repo, &base.index)?.stat(name)? };
             let directory = file.is_some_and(|f| f.mode & 0o170000 == 0o040000);
             if name.is_empty() || directory || file.is_some() && !path.ends_with(b"/") {
                 if opts.update && !opts.resolved && !opts.ignore_errors {
@@ -643,30 +643,32 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         }
         return Ok(ExitStatus::Fatal);
     }
-    opts.patterns = Some(if let Some(mut source) = source {
-        let mut ignored = Vec::new();
-        if !opts.update && !opts.force {
-            for prefix in parsed.fixed_prefixes() {
-                let name = prefix.strip_suffix(b"/").unwrap_or(prefix);
-                if RepoPath::new(name).is_err() || base.index.cursor().get(name, 0)?.is_some() {
+    if !opts.update && !opts.force {
+        for (prefix, negative) in parsed.fixed_prefixes().zip(parsed.exclusions()) {
+            let name = prefix.strip_suffix(b"/").unwrap_or(prefix);
+            if RepoPath::new(name).is_err() || base.index.cursor().get(name, 0)?.is_some() {
+                continue;
+            }
+            let Some(file) = Cleaner::new(&ctx.repo, &base.index)?.stat(name)? else { continue };
+            let directory = file.mode & 0o170000 == 0o040000;
+            if prefix.ends_with(b"/") && !directory {
+                continue;
+            }
+            if let Some(ignored) = ignored_path(ctx, &base, name, directory)?
+                && (negative || base.index.directory(ignored).is_empty())
+            {
+                if let Some(source) = &mut source
+                    && !source.reachable(&parsed, ignored)?
+                {
                     continue;
                 }
-                let directory = source.cleaner.stat(name)?.is_some_and(|f| f.mode & 0o170000 == 0o040000);
-                if let Some(excluded) = ignored_path(ctx, &base, name, directory)?
-                    && base.index.directory(excluded).is_empty()
-                    && source.reachable(&parsed, excluded)?
-                    && source.cleaner.stat(excluded)?.is_some()
-                {
-                    ignored.push(excluded.to_vec());
-                }
+                opts.pattern_ignored.push(ignored.to_vec());
             }
-            ignored.sort_unstable();
-            ignored.dedup();
         }
-        Patterns::Attributes { selected, ignored }
-    } else {
-        Patterns::Paths(parsed)
-    });
+        opts.pattern_ignored.sort_unstable();
+        opts.pattern_ignored.dedup();
+    }
+    opts.patterns = Some(if source.is_some() { Patterns::Attributes(selected) } else { Patterns::Paths(parsed) });
     crate::effects::index::check_write_config(ctx)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
@@ -700,16 +702,17 @@ pub(super) fn normalize(prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
     {
         return Err(Error::unsupported("non-literal pathspec"));
     }
-    let name = crate::revision::prefix_path(prefix, path)?;
+    let mut name = crate::revision::prefix_path(prefix, path)?;
     if !name.is_empty() {
         RepoPath::new(&name)?;
+        if fori_repo::directory_operand(path) {
+            name.push(b'/');
+        }
     }
     Ok(name)
 }
 
-pub(super) fn matches(spec: &[u8], path: &[u8]) -> bool {
-    spec.is_empty() || path == spec || path.strip_prefix(spec).is_some_and(|rest| rest.starts_with(b"/"))
-}
+pub(super) use fori_repo::matches_literal as matches;
 
 fn show(out: &mut dyn std::io::Write, path: &[u8], remove: bool) -> Result<()> {
     out.write_all(if remove { b"remove '" } else { b"add '" })
@@ -792,7 +795,7 @@ fn report_ignored(status: &mut ExitStatus, name: &[u8]) -> Result<()> {
 
 // Return the first ignored ancestor, not a file inside it. --ignore-missing
 // also uses this for an as-yet absent submodule checkout.
-fn ignored_path<'a, H: HashKind>(
+pub(super) fn ignored_path<'a, H: HashKind>(
     ctx: &Context<'_>,
     base: &Snapshot<H>,
     path: &'a [u8],
@@ -836,7 +839,7 @@ fn skip_link(
     if !matches!(ignore, Some((_, _, Some(b"all")))) {
         return Ok(false);
     }
-    let explicit = specs.iter().any(|s| s == path);
+    let explicit = specs.iter().any(|s| s.strip_suffix(b"/").unwrap_or(s) == path);
     let display = String::from_utf8_lossy(path);
     crate::trace::legacy(format_args!("ignore=all: {display}"));
     crate::trace::legacy(format_args!("pathspec {} pathspec", if specs.is_empty() { "no" } else { "has" }));
@@ -893,7 +896,7 @@ fn plan<H: HashKind>(
     let skipped = |file: &Option<FileStat>| {
         !materialized || !file.is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000))
     };
-    let selected = |name: &[u8], slot: usize| {
+    let selected = |name: &[u8], slot: usize, directory: bool| {
         if !included(name) {
             return Ok(false);
         }
@@ -907,11 +910,14 @@ fn plan<H: HashKind>(
             return Ok(specs.iter().any(|s| s == entry));
         }
         match &opts.patterns {
-            Some(Patterns::Paths(patterns)) => patterns.matches(name, None),
-            Some(Patterns::Attributes { selected, .. }) => {
+            Some(Patterns::Paths(patterns)) if name.ends_with(b"/") => {
+                Ok(patterns.directory_match(name, None)?.is_some_and(|kind| kind != fori_repo::PathMatch::Leading))
+            }
+            Some(Patterns::Paths(patterns)) => patterns.matches_entry(name, directory, None),
+            Some(Patterns::Attributes(selected)) => {
                 selected.get(slot).copied().ok_or_else(|| Error::corrupt("add selection"))
             }
-            None => Ok(specs.is_empty() || specs.iter().any(|s| matches(s, name))),
+            None => Ok(specs.is_empty() || specs.iter().any(|s| fori_repo::matches_literal_entry(s, name, directory))),
         }
     };
     let policy = working::policy(ctx)?;
@@ -921,7 +927,9 @@ fn plan<H: HashKind>(
     use fori_work::{Literal, Scan};
     let listing = opts.listing();
     let observation = match specs {
-        [name] if preview.is_none() => fori_work::literal(&ctx.repo, &base.index, name, listing)?,
+        [name] if preview.is_none() && !name.ends_with(b"/") => {
+            fori_work::literal(&ctx.repo, &base.index, name, listing)?
+        }
         _ => Literal::Walk,
     };
     let (scan, start, single) = match observation {
@@ -930,6 +938,11 @@ fn plan<H: HashKind>(
                 Some(scan) => scan,
                 None => {
                     let scope = fori_work::ScanScope::new(&ctx.repo, &base.index, specs)?;
+                    let scope = if opts.update_index {
+                        scope
+                    } else {
+                        scope.with_leading_directory(fori_repo::common_directory(specs.iter().map(Vec::as_slice)))
+                    };
                     fori_work::scan_scoped(&ctx.repo, &base.index, listing, scope)?
                 }
             },
@@ -959,7 +972,7 @@ fn plan<H: HashKind>(
             let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
             let skip = entry.flags.skip_worktree && skipped(actual);
             for (spec, (normal, skipped)) in specs.iter().zip(&mut seen) {
-                if matches(spec, entry.path) {
+                if fori_repo::matches_literal_entry(spec, entry.path, entry.mode == 0o160000) {
                     if skip && opts.sparse && !(materialized && actual.is_none() && entry.path != spec) {
                         return Err(Error::unsupported("staging a skipped index entry"));
                     }
@@ -996,12 +1009,21 @@ fn plan<H: HashKind>(
         }
         if !spec.is_empty() {
             let name = String::from_utf8_lossy(spec);
+            let leaf = spec.strip_suffix(b"/").unwrap_or(spec);
+            use rustix::fs::FileType;
+            let metadata = || {
+                let parent = crate::work_path::parent(ctx.root()?, leaf)?;
+                use rustix::fs::{AtFlags, statat};
+                statat(&parent.dir, parent.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| Error::io("stat", parent.leaf, e.into()))
+                    .map(|stat| FileType::from_raw_mode(stat.st_mode))
+            };
             // Missing paths take precedence over existing but untracked -u arguments.
             if opts.update
                 && !opts.refresh
                 && !opts.renormalize
                 && let Some(original) = opts.paths.get(i)
-                && fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(spec))).is_ok()
+                && metadata().is_ok_and(|kind| !spec.ends_with(b"/") || kind == FileType::Directory)
             {
                 if !opts.ignore_errors && !opts.resolved {
                     untracked_updates.push(OsStr::from_bytes(original));
@@ -1009,18 +1031,18 @@ fn plan<H: HashKind>(
                 continue;
             }
             if !opts.update
-                && let Ok(meta) = fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(spec)))
+                && let Ok(kind) = metadata()
+                && (kind == FileType::Directory || !spec.ends_with(b"/"))
             {
-                if meta.is_dir() && !fori_work::ignored_directory(&ctx.repo, spec)? {
-                    continue;
+                if !opts.force
+                    && let Some(ignored) = ignored_path(ctx, base, leaf, kind == FileType::Directory)?
+                {
+                    report_ignored(&mut status, ignored)?;
                 }
-                if meta.is_dir() || meta.is_file() || meta.is_symlink() {
-                    report_ignored(&mut status, spec)?;
-                    continue;
-                }
+                continue;
             }
             if opts.ignore_missing {
-                if !opts.force && ignored_path(ctx, base, spec, false)?.is_some() {
+                if !opts.force && ignored_path(ctx, base, leaf, spec.ends_with(b"/"))?.is_some() {
                     report_ignored(&mut status, spec)?;
                 }
                 continue;
@@ -1034,10 +1056,8 @@ fn plan<H: HashKind>(
         }
         return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Fatal));
     }
-    if let Some(Patterns::Attributes { ignored, .. }) = &opts.patterns {
-        for name in ignored {
-            report_ignored(&mut status, name)?;
-        }
+    for name in &opts.pattern_ignored {
+        report_ignored(&mut status, name)?;
     }
     if status == ExitStatus::Failure
         && let Some(advice) = Advice::new(ctx, "advice.addIgnoredFile", true)?
@@ -1088,7 +1108,7 @@ fn plan<H: HashKind>(
         if opts.resolved && (entry.stage == 0 || previous == entry.path) {
             continue;
         }
-        if !selected(entry.path, start + offset)? || entry.flags.assume_valid {
+        if !selected(entry.path, start + offset, entry.mode == 0o160000)? || entry.flags.assume_valid {
             continue;
         }
         if entry.flags.skip_worktree && skipped(file) {
@@ -1143,7 +1163,9 @@ fn plan<H: HashKind>(
                 0o100000 => cleaner.preflight(entry.path)?,
                 0o040000 => {
                     if entry.stage != 0 {
-                        if entry.mode != 0o160000 || !specs.iter().any(|spec| spec == entry.path) {
+                        if entry.mode != 0o160000
+                            || !specs.iter().any(|spec| spec.strip_suffix(b"/").unwrap_or(spec) == entry.path)
+                        {
                             return Err(Error::unsupported("unmerged directory replacement"));
                         }
                         // Conflict stages share one checkout. Record its HEAD
@@ -1178,7 +1200,7 @@ fn plan<H: HashKind>(
     }
     let mut proofs = proofs.into_iter();
     for (offset, path) in untracked().enumerate() {
-        if !selected(path, base.index.len() + offset)? {
+        if !selected(path, base.index.len() + offset, false)? {
             continue;
         }
         if base.index.extension(b"sdir").is_some() {
@@ -1224,7 +1246,7 @@ fn plan<H: HashKind>(
             && entry.mode & 0o170000 == 0o100000
             && !entry.flags.skip_worktree
             && !entry.flags.assume_valid
-            && (!selected(entry.path, slot.index())? || opts.intent)
+            && (!selected(entry.path, slot.index(), entry.mode == 0o160000)? || opts.intent)
             && entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
             && let Err(error) = cleaner.preflight_input(entry.path)
             && cleaner.stat_cached(entry.path)?.is_some_and(|s| {
@@ -1429,7 +1451,7 @@ fn plan<H: HashKind>(
         Ok(())
     };
     for (offset, path) in untracked().enumerate() {
-        if path.ends_with(b"/") || !selected(path, base.index.len() + offset)? {
+        if path.ends_with(b"/") || !selected(path, base.index.len() + offset, false)? {
             continue;
         }
         let staged = match &mut directories {

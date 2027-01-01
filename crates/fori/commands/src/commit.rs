@@ -236,10 +236,11 @@ impl<H: HashKind> Selection<H> {
             hits = patterns.exclusions();
             let mut selected = Vec::new();
             for slot in base.index.slots() {
-                let path = base.index.path(slot)?;
-                patterns.mark_matches(path, None, &mut hits)?;
-                if patterns.matches(path, None)? {
-                    selected.push(path.to_vec());
+                let entry = base.index.entry(slot)?;
+                let directory = entry.mode == 0o160000;
+                patterns.mark_matches_entry(entry.path, directory, None, &mut hits)?;
+                if patterns.matches_entry(entry.path, directory, None)? {
+                    selected.push(entry.path.to_vec());
                 }
             }
             selected
@@ -266,11 +267,12 @@ impl<H: HashKind> Selection<H> {
         let mut removed = Vec::new();
         if !include {
             crate::stage::changes(objects, head, &base.index, false, |change| {
+                let directory = change.after.or(change.before).is_some_and(|item| item.mode == 0o160000);
                 let selected = if let Some(patterns) = &patterns {
-                    patterns.mark_matches(change.path, None, &mut hits)?;
-                    patterns.matches(change.path, None)?
+                    patterns.mark_matches_entry(change.path, directory, None, &mut hits)?;
+                    patterns.matches_entry(change.path, directory, None)?
                 } else {
-                    specs.iter().any(|spec| add::matches(spec, change.path))
+                    specs.iter().any(|spec| fori_repo::matches_literal_entry(spec, change.path, directory))
                 };
                 if selected {
                     if change.after.is_none() {
@@ -304,8 +306,13 @@ impl<H: HashKind> Selection<H> {
             }
         } else {
             for (spec, raw) in specs.iter().zip(paths) {
+                let leaf = spec.strip_suffix(b"/").unwrap_or(spec);
                 if !spec.is_empty()
-                    && base.index.cursor().get(spec, 0)?.is_none()
+                    && !base
+                        .index
+                        .cursor()
+                        .get(leaf, 0)?
+                        .is_some_and(|entry| fori_repo::matches_literal_entry(spec, entry.path, entry.mode == 0o160000))
                     && base.index.directory(spec).is_empty()
                     && !removed.iter().any(|p| add::matches(spec, p))
                 {
@@ -657,7 +664,9 @@ fn record<H: HashKind>(
     } else if opts.paths.is_empty() && !opts.amend_only {
         (prepare_with_blobs(ctx, &objects, opts.all, (!opts.quiet).then_some(&mut blobs))?, None)
     } else {
-        let Some(selected) = partial(ctx, &objects, opts, head.id)? else { return Ok(ExitStatus::Failure) };
+        let Some(selected) = partial(ctx, &objects, opts, head.id)? else {
+            return Ok(if opts.include { ExitStatus::Fatal } else { ExitStatus::Failure });
+        };
         selected
     };
     // The preflight projection cannot see how -a resolves unmerged entries.

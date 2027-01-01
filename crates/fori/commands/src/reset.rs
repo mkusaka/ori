@@ -680,8 +680,8 @@ fn mixed<H: HashKind>(
     let sparse_work =
         sparse.as_ref().map(|_| fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     let prefix = &ctx.repo.layout.prefix;
-    let paths = crate::ls_files::gitlink_paths(prefix, &physical, opts.paths)?;
-    let spec = ctx.repo.config.pathspec(prefix, &paths)?;
+    let paths = opts.paths;
+    let spec = ctx.repo.config.pathspec(prefix, paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("reset attribute pathspec"));
     }
@@ -689,7 +689,7 @@ fn mixed<H: HashKind>(
         && !paths.is_empty()
         && physical.index.extension(b"sdir").is_some()
     {
-        expand_for_paths(ctx, &physical, rules, &paths, &spec)?
+        expand_for_paths(ctx, &physical, rules, paths, &spec)?
     } else {
         false
     };
@@ -700,7 +700,8 @@ fn mixed<H: HashKind>(
     let tree = tree.map(|id| trees.resolve(id)).transpose()?;
     let mut expand_at = early.then_some(0);
     fori_diff::staged(&trees, tree, &physical.index, fori_diff::Intent::Show, |change| {
-        if !opts.paths.is_empty() && !spec.matches(change.path, None)? {
+        let directory = change.after.or(change.before).is_some_and(|item| item.mode == 0o160000);
+        if !opts.paths.is_empty() && !spec.matches_entry(change.path, directory, None)? {
             return Ok(());
         }
         if expand_at.is_none() && sparse.as_ref().is_some_and(|rules| !rules.includes(change.path)) {
