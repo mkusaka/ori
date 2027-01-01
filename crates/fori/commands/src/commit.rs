@@ -163,7 +163,7 @@ fn prepare_with_blobs<H: HashKind>(
             base,
             objects,
             &scan,
-            Some(status::Refresh::Commit),
+            Some(status::Refresh::Commit { except: &[] }),
             |_, _, _, _| {},
             || working::LockedIndex::reserve(ctx, base),
         )?;
@@ -196,6 +196,7 @@ pub(super) struct Selection<H: HashKind> {
     specs: Vec<Vec<u8>>,
     removed: Vec<Vec<u8>>,
     undo: working::Updates<H>,
+    recollapse: Option<crate::sparse_checkout::Rules>,
     has_head: bool,
     include: bool,
 }
@@ -228,19 +229,89 @@ impl<H: HashKind> Selection<H> {
                     .any(|p| p.as_bytes().starts_with(b":") || p.as_bytes().iter().any(|b| b"*?[\\".contains(b)))))
         .then(|| ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths))
         .transpose()?;
+        let sparse = base.index.has_sparse_directories();
+        let materialized = sparse && crate::sparse_checkout::materialized_directory(ctx, &base)?;
+        let expand = sparse
+            && (!include
+                || patterns.is_some()
+                || materialized
+                || paths.iter().any(|path| path.as_bytes().ends_with(b"/")));
+        let physical_hits = if sparse
+            && include
+            && !materialized
+            && let Some(spec) = patterns.as_ref().filter(|spec| !spec.needs_attributes())
+        {
+            // --include obtains its seen marks from diff-files, which can
+            // see the sparse directory row but not its absent leaves.
+            let mut seen = vec![None; paths.len()];
+            let mut cursor = base.index.cursor();
+            while let Some(row) = cursor.advance()? {
+                spec.match_index(row.path, row.mode == 0o160000, None, &mut seen)?;
+            }
+            Some(
+                seen.into_iter()
+                    .zip(spec.exclusions())
+                    .map(|(matched, excluded)| matched.is_some() || excluded)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let recollapse = base.sparse_rules(ctx, expand)?;
+        let base = if expand { crate::sparse_checkout::expand_snapshot(ctx, base)?.0 } else { base };
         let mut hits = Vec::new();
+        let ordered = patterns.as_ref().is_some_and(fori_repo::Pathspec::has_icase_exact);
+        let mut attrs = patterns
+            .as_ref()
+            .map(|spec| crate::check_attr::path_attributes(ctx, &base.index, objects, spec))
+            .transpose()?
+            .flatten();
         let mut specs = if let Some(patterns) = &patterns {
-            if patterns.needs_attributes() || base.index.extension(b"sdir").is_some() {
-                return Err(Error::unsupported("partial commit with attributes or sparse patterns"));
+            if base.index.extension(b"sdir").is_some() {
+                return Err(Error::unsupported("partial commit with sparse patterns"));
             }
             hits = patterns.exclusions();
             let mut selected = Vec::new();
-            for slot in base.index.slots() {
-                let entry = base.index.entry(slot)?;
-                let directory = entry.mode == 0o160000;
-                patterns.mark_matches_entry(entry.path, directory, None, &mut hits)?;
-                if patterns.matches_entry(entry.path, directory, None)? {
-                    selected.push(entry.path.to_vec());
+            if ordered {
+                // A private index is matched in order after overlaying HEAD's missing rows.
+                use std::borrow::Cow;
+                let mut rows = Vec::with_capacity(base.index.len());
+                for slot in base.index.slots() {
+                    let entry = base.index.entry(slot)?;
+                    rows.push((Cow::Borrowed(entry.path), entry.mode));
+                }
+                if !include {
+                    crate::stage::changes(objects, head, &base.index, false, |change| {
+                        if let Some(old) = change.before.filter(|_| change.after.is_none()) {
+                            rows.push((Cow::Owned(change.path.to_vec()), old.mode));
+                        }
+                        Ok(())
+                    })?;
+                    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                }
+                let mut seen = vec![None; paths.len()];
+                for (path, mode) in rows {
+                    let rules = attrs
+                        .as_mut()
+                        .map(|attrs| attrs.resolve_entry(patterns, &path, mode == 0o160000))
+                        .transpose()?;
+                    if patterns.match_index(&path, mode == 0o160000, rules.as_ref(), &mut seen)? {
+                        selected.push(path.into_owned());
+                    }
+                }
+                for (hit, seen) in hits.iter_mut().zip(seen) {
+                    *hit |= seen.is_some();
+                }
+            } else {
+                for slot in base.index.slots() {
+                    let entry = base.index.entry(slot)?;
+                    let directory = entry.mode == 0o160000;
+                    let rules =
+                        attrs.as_mut().map(|attrs| attrs.resolve_entry(patterns, entry.path, directory)).transpose()?;
+                    patterns.mark_matches_entry(entry.path, directory, rules.as_ref(), &mut hits)?;
+                    if patterns.matches_entry(entry.path, directory, rules.as_ref())? {
+                        selected.push(entry.path.to_vec());
+                    }
                 }
             }
             selected
@@ -266,16 +337,30 @@ impl<H: HashKind> Selection<H> {
         let mut undo = working::Updates::for_image(&base);
         let mut removed = Vec::new();
         if !include {
+            let mut cursor = base.index.cursor();
             crate::stage::changes(objects, head, &base.index, false, |change| {
                 let directory = change.after.or(change.before).is_some_and(|item| item.mode == 0o160000);
-                let selected = if let Some(patterns) = &patterns {
-                    patterns.mark_matches_entry(change.path, directory, None, &mut hits)?;
-                    patterns.matches_entry(change.path, directory, None)?
+                let selected = if ordered {
+                    specs.binary_search_by(|path| path.as_slice().cmp(change.path)).is_ok()
+                } else if let Some(patterns) = &patterns {
+                    let rules = attrs
+                        .as_mut()
+                        .map(|attrs| attrs.resolve_entry(patterns, change.path, directory))
+                        .transpose()?;
+                    patterns.mark_matches_entry(change.path, directory, rules.as_ref(), &mut hits)?;
+                    patterns.matches_entry(change.path, directory, rules.as_ref())?
                 } else {
                     specs.iter().any(|spec| fori_repo::matches_literal_entry(spec, change.path, directory))
                 };
-                if selected {
+                let skipped =
+                    recollapse.is_some() && cursor.get(change.path, 0)?.is_some_and(|entry| entry.flags.skip_worktree);
+                if selected && !skipped {
                     if change.after.is_none() {
+                        if recollapse.as_ref().is_some_and(|rules| !rules.includes(change.path)) {
+                            return Err(Error::unsupported(
+                                "partial commit with a staged deletion outside sparse checkout",
+                            ));
+                        }
                         removed.push(change.path.to_vec());
                     }
                 } else {
@@ -293,16 +378,14 @@ impl<H: HashKind> Selection<H> {
         removed.sort_unstable();
         let mut unmatched = false;
         if patterns.is_some() {
-            for (matched, raw) in hits.into_iter().zip(paths) {
+            for (matched, raw) in physical_hits.unwrap_or(hits).into_iter().zip(paths) {
                 if !matched {
                     unmatched = true;
                     crate::work_path::unmatched(raw)?;
                 }
             }
-            specs.extend_from_slice(&removed);
-            // An empty explicit selection must never become add -u without paths.
-            if specs.is_empty() && !unmatched {
-                return Err(Error::unsupported("empty partial commit selection"));
+            if !ordered {
+                specs.extend_from_slice(&removed);
             }
         } else {
             for (spec, raw) in specs.iter().zip(paths) {
@@ -324,7 +407,30 @@ impl<H: HashKind> Selection<H> {
         if unmatched {
             return Ok(None);
         }
-        Ok(Some(Self { base, specs, removed, undo, has_head: head.is_some(), include }))
+        if recollapse.is_some() {
+            // Skipped rows satisfy a path argument without being staged into either index.
+            if patterns.is_some() {
+                specs.sort_unstable();
+            }
+            let mut cursor = base.index.cursor();
+            let mut selected = removed.clone();
+            while let Some(entry) = cursor.advance()? {
+                if !entry.flags.skip_worktree
+                    && if patterns.is_some() {
+                        specs.binary_search_by(|path| path.as_slice().cmp(entry.path)).is_ok()
+                    } else {
+                        specs
+                            .iter()
+                            .any(|spec| fori_repo::matches_literal_entry(spec, entry.path, entry.mode == 0o160000))
+                    }
+                {
+                    selected.push(entry.path.to_vec());
+                }
+            }
+            specs = selected;
+        }
+        drop(attrs);
+        Ok(Some(Self { base, specs, removed, undo, recollapse, has_head: head.is_some(), include }))
     }
 
     pub(super) fn projected(&self, ctx: &Context<'_>) -> Result<Snapshot<H>> {
@@ -346,18 +452,37 @@ impl<H: HashKind> Selection<H> {
     }
 
     fn stage(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>) -> Result<StagedPaths<H>> {
-        let Self { base, specs, removed, undo, has_head, include } = self;
-        let (locked, updates) = if specs.is_empty() {
+        let Self { base, specs, removed, undo, recollapse, has_head, include } = self;
+        let (locked, mut updates) = if specs.is_empty() {
             // An empty --only selects nothing, unlike an empty add pathspec.
             let updates = working::Updates::for_image(&base);
             (working::LockedIndex::after_preflight(ctx, base)?, updates)
         } else {
             add::selected(ctx, base, &specs, &removed)?
         };
+        let base = locked.base();
+        let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
+        let (_, refresh) = status::refresh_after(
+            ctx,
+            base,
+            objects,
+            &scan,
+            Some(status::Refresh::Commit { except: &specs }),
+            |_, _, _, _| {},
+            || Ok(()),
+        )?;
+        updates.merge_refresh(refresh, base)?;
+        updates.force_write |= recollapse.is_some();
         let mut checked = locked.check(ctx, updates)?;
         // The published index needs its own TREE, including changes deliberately
         // omitted from the temporary commit index (builtin/commit.c:537).
         let staged = checked.tree(ctx, objects)?;
+        if let Some(rules) = recollapse {
+            checked.recollapse(ctx, &rules)?;
+            if crate::sparse_checkout::advise_expansion(ctx)? {
+                crate::sparse_checkout::expansion_advice(ctx);
+            }
+        }
         Ok(StagedPaths { checked, staged, undo: (!include).then_some(undo), has_head })
     }
 
@@ -743,7 +868,7 @@ fn record<H: HashKind>(
     if merge.is_none() && !opts.allow_empty && parents.len() < 2 && candidate.tree == compare.unwrap_or(empty) {
         // This is already a failed commit, not a refusal. Optional diagnostics
         // must neither publish an index refresh nor replace that exit status.
-        if let Ok(report) = status::empty_commit(ctx, &opts.status) {
+        if let Ok(report) = status::empty_commit(ctx, &opts.status, opts.include.then_some(opts.paths.as_slice())) {
             ctx.out.write_all(&report).map_err(output_error)?;
         } else {
             ctx.out.write_all(b"nothing to commit, working tree clean\n").map_err(output_error)?;

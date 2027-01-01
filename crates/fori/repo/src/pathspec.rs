@@ -700,8 +700,13 @@ impl Pathspec {
         }
         Ok(())
     }
-    /// Like ce_path_match: record positives even if an exclusion wins. An
-    /// exclusion becomes optional only once a positive candidate was seen.
+    /// Exact matches with case folding can name more than one index row.
+    pub fn has_icase_exact(&self) -> bool {
+        self.items.iter().any(|item| item.magic.icase && item.pattern.is_none())
+    }
+
+    /// Like ce_path_match: record positives even if an exclusion wins, and
+    /// stop using a non-wildcard item after its first exact hit.
     pub fn match_index(
         &self,
         path: &[u8],
@@ -715,6 +720,7 @@ impl Pathspec {
         let mut selected = self.only_negative;
         for (item, hit) in self.items.iter().zip(seen.iter_mut()) {
             if !item.magic.exclude
+                && !(*hit == Some(PathMatch::Exact) && item.pattern.is_none())
                 && let Some(kind) = item.match_kind(path, directory)
                 && item.attributes_match(attrs)?
             {
@@ -724,29 +730,18 @@ impl Pathspec {
         }
         if selected {
             for (item, hit) in self.items.iter().zip(seen) {
-                if item.magic.exclude {
-                    *hit = Some(PathMatch::Wildcard);
-                    if item.match_kind(path, directory).is_some() && item.attributes_match(attrs)? {
+                if item.magic.exclude && !(*hit == Some(PathMatch::Exact) && item.pattern.is_none()) {
+                    *hit = (*hit).max(Some(PathMatch::Wildcard));
+                    if let Some(kind) = item.match_kind(path, directory)
+                        && item.attributes_match(attrs)?
+                    {
+                        *hit = (*hit).max(Some(kind));
                         selected = false;
                     }
                 }
             }
         }
         Ok(selected)
-    }
-    /// After an exact literal hit, Git skips that argument on later stages of
-    /// the same selected path. Other positive arguments can still match it.
-    pub fn matches_later_stage(&self, path: &[u8], directory: bool, attrs: Option<&Resolved<'_>>) -> Result<bool> {
-        for item in &self.items {
-            if !item.magic.exclude
-                && let Some(kind) = item.match_kind(path, directory)
-                && (kind != PathMatch::Exact || item.pattern.is_some())
-                && item.attributes_match(attrs)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(self.only_negative)
     }
     /// A partial selection below a collapsed row needs its logical entries.
     pub fn needs_expansion(&self, dir: &[u8]) -> bool {

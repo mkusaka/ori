@@ -690,14 +690,13 @@ fn mixed<H: HashKind>(
     let prefix = &ctx.repo.layout.prefix;
     let paths = opts.paths;
     let spec = ctx.repo.config.pathspec(prefix, paths)?;
-    if spec.needs_attributes() {
-        return Err(Error::unsupported("reset attribute pathspec"));
-    }
+    let mut attrs = crate::check_attr::path_attributes(ctx, &physical.index, objects, &spec)?;
     let early = if let Some(rules) = &sparse
         && !paths.is_empty()
         && physical.index.extension(b"sdir").is_some()
     {
-        expand_for_paths(ctx, &physical, rules, paths, &spec)?
+        crate::sparse_checkout::materialized_directory(ctx, &physical)?
+            || expand_for_paths(ctx, &physical, rules, paths, &spec)?
     } else {
         false
     };
@@ -709,7 +708,8 @@ fn mixed<H: HashKind>(
     let mut expand_at = early.then_some(0);
     fori_diff::staged(&trees, tree, &physical.index, fori_diff::Intent::Show, |change| {
         let directory = change.after.or(change.before).is_some_and(|item| item.mode == 0o160000);
-        if !opts.paths.is_empty() && !spec.matches_entry(change.path, directory, None)? {
+        let rules = attrs.as_mut().map(|attrs| attrs.resolve_entry(&spec, change.path, directory)).transpose()?;
+        if !opts.paths.is_empty() && !spec.matches_entry(change.path, directory, rules.as_ref())? {
             return Ok(());
         }
         if expand_at.is_none() && sparse.as_ref().is_some_and(|rules| !rules.includes(change.path)) {
@@ -720,6 +720,7 @@ fn mixed<H: HashKind>(
         changes.push((start..names.len(), change.before));
         Ok(())
     })?;
+    drop(attrs);
     let rebuild = expand_at == Some(0)
         && physical.index.extension(b"sdir").is_some()
         && physical.index.cache_tree()?.is_none_or(|tree| tree.valid.is_none());
@@ -749,6 +750,7 @@ fn mixed<H: HashKind>(
             fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
         index::preflight_racy(&base, &mut reader)?;
     }
+    let mut attrs = crate::check_attr::path_attributes(ctx, &base.index, objects, &spec)?;
     let mut changes = changes.into_iter().map(|(range, target)| {
         names.get(range).map(|path| (path, target)).ok_or_else(|| Error::corrupt("reset path offset"))
     });
@@ -789,8 +791,10 @@ fn mixed<H: HashKind>(
         } else {
             cached.map(|e| fori_diff::Item { id: e.id, mode: e.mode })
         };
-        let directory = target.map(|item| item.mode).or(cached.map(|e| e.mode)) == Some(0o160000);
-        let selected = opts.paths.is_empty() || spec.matches_entry(path, directory, None)?;
+        let directory =
+            target.is_some_and(|item| item.mode == 0o160000) || cached.is_some_and(|entry| entry.mode == 0o160000);
+        let rules = attrs.as_mut().map(|attrs| attrs.resolve_entry(&spec, path, directory)).transpose()?;
+        let selected = opts.paths.is_empty() || spec.matches_entry(path, directory, rules.as_ref())?;
         if !selected
             && let Some(e) = cached
             && (e.stage != 0 || e.flags.intent_to_add)
@@ -916,6 +920,7 @@ fn mixed<H: HashKind>(
         }
     }
     drop(cleaner);
+    drop(attrs);
     let verify = || crate::sparse_checkout::verify_patterns(ctx, patterns.as_deref(), "reset");
     if let Some(rules) = sparse.filter(|_| collapsed) {
         // Do not announce expansion on a preflight refusal or lock failure.

@@ -647,7 +647,8 @@ pub(super) fn compare<H: HashKind>(
             }
         }
     }
-    if updates.is_empty() || base.index.extension(b"link").is_some() || base.index.extension(b"sdir").is_some() {
+    // These are stat-only edits to physical leaves. Keep collapsed rows intact.
+    if updates.is_empty() || base.index.extension(b"link").is_some() {
         return Ok(plans);
     }
     if scope.active() && refresh && auto {

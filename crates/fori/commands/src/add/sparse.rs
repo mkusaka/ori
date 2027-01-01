@@ -9,11 +9,16 @@ pub(super) struct Selection<H: HashKind> {
     pub(super) advise: bool,
 }
 
-pub(super) fn select<H: HashKind>(ctx: &Context<'_>, opts: &mut Options<'_>) -> Result<Selection<H>> {
+pub(super) fn select<H: HashKind>(ctx: &Context<'_>, opts: &mut Options<'_>, patterns: bool) -> Result<Selection<H>> {
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let mut recollapse = base.sparse_rules(ctx, opts.sparse)?;
-    let mut advise = false;
-    if let Some(rules) = &recollapse
+    let materialized =
+        base.index.has_sparse_directories() && crate::sparse_checkout::materialized_directory(ctx, &base)?;
+    let mut recollapse = base.sparse_rules(ctx, opts.sparse || patterns || materialized)?;
+    let mut advise =
+        recollapse.is_some() && (patterns || materialized) && crate::sparse_checkout::advise_expansion(ctx)?;
+    if !materialized
+        && !patterns
+        && let Some(rules) = &recollapse
         && !opts.intent
         && let [original] = opts.paths.as_slice()
         && !ctx.repo.config.pathspec_defaults.icase()?

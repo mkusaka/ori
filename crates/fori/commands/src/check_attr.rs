@@ -98,6 +98,29 @@ fn work_mode<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()
     })
 }
 
+type OptionalPathAttributes<'a, H, F> = Result<Option<PathAttributes<'a, H, F>>>;
+
+pub(super) fn path_attributes<'a, H: HashKind>(
+    ctx: &'a Context<'_>,
+    index: &'a fori_index::Image<H>,
+    objects: &'a fori_odb::ObjectStore<H>,
+    spec: &fori_repo::Pathspec,
+) -> OptionalPathAttributes<'a, H, impl FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()> + 'a> {
+    if !spec.needs_attributes() {
+        return Ok(None);
+    }
+    if spec.has_object_mode()
+        || index.has_sparse_directories()
+        || std::env::var_os("GIT_ATTR_SOURCE").is_some()
+        || ctx.repo.config.raw("attr.tree").is_some()
+    {
+        return Err(Error::unsupported("attribute pathspec with object mode, sparse index or alternate source"));
+    }
+    Ok(Some(PathAttributes::new(&ctx.repo, &ctx.overrides, index, move |id, data| {
+        crate::merge::read_blob(objects, *id, data)
+    })?))
+}
+
 pub(super) struct PathAttributes<'a, H: HashKind, F> {
     pub(super) cleaner: Cleaner<'a, H, F>,
     repo: &'a fori_repo::Repository,

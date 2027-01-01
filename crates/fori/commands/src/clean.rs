@@ -111,6 +111,15 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     let root = ctx.root()?.to_owned();
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let base = if base.index.has_sparse_directories() && crate::sparse_checkout::materialized_directory(ctx, &base)? {
+        let (base, _) = crate::sparse_checkout::expand_snapshot(ctx, base)?;
+        if crate::sparse_checkout::advise_expansion(ctx)? {
+            crate::sparse_checkout::expansion_advice(ctx);
+        }
+        base
+    } else {
+        base
+    };
     // Sparse directories must go through the scan: tracked::sparse checks
     // that every collapsed subtree is absent before treating files as untracked.
     // An unreadable untracked directory cannot be enumerated. For a single
@@ -182,7 +191,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
             rules.push(e.path.strip_suffix(b"/.gitignore").unwrap_or_default(), path.into(), &data);
         }
     }
-    let scope = if opts.excludes.is_none() {
+    let mut scope = if opts.excludes.is_none() {
         fori_work::ScanScope::new(&ctx.repo, &base.index, &prefixes)?
     } else {
         fori_work::ScanScope::default()
@@ -190,6 +199,41 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     .with_leading_directory(
         opts.patterns.as_ref().map_or(&ctx.repo.layout.prefix, fori_repo::Pathspec::leading_directory),
     );
+    if opts.excludes.is_none() && !opts.ignored && base.index.extension(b"sdir").is_none() {
+        scope = scope.anchor_directory(&prefixes);
+    }
+    let mut promoted = std::collections::BTreeSet::new();
+    if opts.ignored
+        && opts.excludes.is_none()
+        && let Some(spec) = opts.patterns.as_ref().filter(|spec| !spec.needs_attributes())
+    {
+        let leading = spec.leading_directory();
+        let ignored = fori_work::scan_listing(
+            &ctx.repo,
+            &base.index,
+            rules.clone(),
+            true,
+            fori_work::Listing {
+                paths: Some(spec),
+                ignored: Some(fori_work::Ignored::Traditional),
+                directory: true,
+                include_empty: true,
+            },
+        )?;
+        for path in ignored.untracked.iter() {
+            if let Some(name) = path.strip_suffix(b"/")
+                && (path.starts_with(leading) || leading.starts_with(path))
+                && base.index.directory(name).is_empty()
+                && (rules.check(name, true).is_some_and(|m| m.ignored)
+                    || fori_work::ignored_directory(&ctx.repo, name)?)
+            {
+                promoted.insert(path.to_vec());
+            }
+        }
+        if !promoted.is_empty() {
+            scope = fori_work::ScanScope::default().with_leading_directory(leading);
+        }
+    }
     let filtered = || fori_work::list_untracked(&ctx.repo, &base.index, Untracked::All, rules.clone(), scope);
     let list = if opts.all || opts.ignored {
         // -x -e prunes explicit exclusions without reading .gitignore.
@@ -214,6 +258,9 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     };
     let mut selected = |name: &[u8], directory| {
         let Some(spec) = &opts.patterns else { return Ok(name.starts_with(prefix)) };
+        if !promoted.is_empty() && memchr::memchr_iter(b'/', name).any(|i| promoted.contains(&name[..=i])) {
+            return Ok(true);
+        }
         let resolved = if let Some(source) = &mut attrs {
             if !source.reachable(spec, name.strip_suffix(b"/").unwrap_or(name))? {
                 return Ok(false);

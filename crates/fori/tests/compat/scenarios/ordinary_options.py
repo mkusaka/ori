@@ -2612,6 +2612,11 @@ def clean_mixed_pathspecs(r):
     r.write('ignored/leaf', b'drop\n')
     yield step('clean', '-fX', '--', 'ignored/leaf')
     assert not (r.root/'ignored').exists()
+    r.write('.gitignore', b'ignored/\nignored-file\n')
+    r.write('ignored/leaf', b'drop\n')
+    r.write('ignored-file', b'drop\n')
+    yield step('clean', '-fX', '--', 'ignored-file')
+    assert not (r.root/'ignored').exists() and not (r.root/'ignored-file').exists()
 
 
 def clean_retains_cwd(r):

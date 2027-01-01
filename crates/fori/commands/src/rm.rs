@@ -206,12 +206,17 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
         }
     }
     let mut base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if (spec.needs_attributes() || spec.has_exclusions())
-        && (base.index.extension(b"sdir").is_some() || ctx.repo.config.boolean("core.sparsecheckout", false)?)
+    if spec.has_object_mode()
+        && (base.index.has_sparse_directories() || ctx.repo.config.boolean("core.sparsecheckout", false)?)
     {
-        return Err(Error::unsupported("rm sparse attribute or exclusion pathspec"));
+        return Err(Error::unsupported("rm object-mode pathspec in sparse checkout"));
     }
-    let recollapse = base.sparse_rules(ctx, needs_expansion(&base, spec)?)?;
+    let expand = base.index.has_sparse_directories()
+        && (spec.needs_attributes()
+            || spec.has_exclusions()
+            || needs_expansion(&base, spec)?
+            || crate::sparse_checkout::materialized_directory(ctx, &base)?);
+    let recollapse = base.sparse_rules(ctx, expand)?;
     let rebuild = recollapse.is_some() && base.index.cache_tree()?.is_none_or(|tree| tree.valid.is_none());
     if recollapse.is_some() {
         base = crate::sparse_checkout::expand_snapshot(ctx, base)?.0;
@@ -295,7 +300,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
             if !opts.cached && (prior.mode == 0o160000) != link {
                 return Err(Error::unsupported("mixed gitlink conflict"));
             }
-            if !opts.quiet && spec.matches_later_stage(entry.path, entry.mode == 0o160000, attrs.as_ref())? {
+            if !opts.quiet {
                 reported.push(entry.path);
             }
             continue;

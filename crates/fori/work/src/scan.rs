@@ -250,6 +250,19 @@ impl<'a> ScanScope<'a> {
         self
     }
 
+    /// A directory reported by the common-prefix walk can bound a second
+    /// traversal, because directory_name verifies any spelling substitution.
+    pub fn anchor_directory(mut self, prefixes: &'a [Vec<u8>]) -> Self {
+        if let [name] = prefixes
+            && name.is_ascii()
+            && fori_core::RepoPath::new(name).is_ok()
+            && self.leading.strip_suffix(b"/") == Some(name.as_slice())
+        {
+            self.prefixes = prefixes;
+        }
+        self
+    }
+
     /// Git opens the common directory prefix using the operand's spelling.
     /// A case variant is equivalent only if this filesystem resolves both names to the same directory.
     pub fn directory_name<'b>(self, fd: BorrowedFd<'_>, parent: &[u8], name: &'b [u8]) -> &'b [u8]

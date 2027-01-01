@@ -25,7 +25,7 @@ impl Extras {
         ctx: &Context<'_>,
         image: &Image<H>,
         paths: Paths,
-        spec: Option<&fori_repo::Pathspec>,
+        mut selected: impl FnMut(&[u8]) -> Result<bool>,
         directories: Paths,
     ) -> Result<Self> {
         let mut stats = Vec::with_capacity(paths.len());
@@ -33,9 +33,7 @@ impl Extras {
         if !paths.is_empty() {
             let mut cleaner = Cleaner::<H>::new(&ctx.repo, image)?;
             for path in paths.iter() {
-                if let Some(spec) = spec
-                    && !spec.matches(path, None)?
-                {
+                if !selected(path)? {
                     stats.push(None);
                     continue;
                 }

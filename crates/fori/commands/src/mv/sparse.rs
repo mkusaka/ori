@@ -34,12 +34,14 @@ pub(super) fn check<H: HashKind>(
         (base, false)
     };
     let mut dest = to.to_vec();
-    let directory = to.is_empty()
-        || work_path::parent(ctx.root()?, to).is_ok_and(|p| {
-            fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)
+    let root = ctx.root()?;
+    let kind = |name| {
+        work_path::parent(root, name).ok().and_then(|p| {
+            fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW).ok().map(|s| FileType::from_raw_mode(s.st_mode))
         })
-        || !base.index.directory(to).is_empty();
+    };
+    let destination = (!to.is_empty()).then(|| kind(to)).flatten();
+    let directory = to.is_empty() || destination == Some(FileType::Directory) || !base.index.directory(to).is_empty();
     if directory {
         if !dest.is_empty() {
             dest.push(b'/');
@@ -49,6 +51,9 @@ pub(super) fn check<H: HashKind>(
     let mut rejected = outside(&base, &rules, from, &dest)?;
     if rejected.is_empty() {
         return Ok(None);
+    }
+    if !opts.keep_going && !directory && destination.is_some() && kind(from) == Some(FileType::Directory) {
+        return Err(move_error("destination already exists", from, &dest));
     }
     if expanded && !directory && !opts.keep_going && base.index.cursor().get(from, 0)?.is_none() {
         if opts.destination_dir {

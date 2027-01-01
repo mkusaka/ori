@@ -52,7 +52,7 @@ struct Options<'a> {
 
 enum Patterns {
     Paths(fori_repo::Pathspec),
-    Attributes(Vec<bool>),
+    Observed(Vec<bool>),
 }
 
 impl Options<'_> {
@@ -476,18 +476,16 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let mut opts = opts;
     opts.update |= opts.refresh || opts.renormalize;
     let root = ctx.root()?;
-    let sparse::Selection { base, recollapse, advise } = sparse::select::<H>(ctx, &mut opts)?;
+    let patterns =
+        opts.paths.iter().any(|p| p.starts_with(b":") || p.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')))
+            || (!opts.paths.is_empty() && ctx.repo.config.pathspec_defaults.icase()?);
+    let sparse::Selection { base, recollapse, advise } = sparse::select::<H>(ctx, &mut opts, patterns)?;
     guard_gitlinks(&base, &ctx.repo.layout.prefix, None)?;
     if recollapse.is_some() && opts.intent {
         return Err(Error::unsupported("sparse intent-to-add"));
     }
-    if opts.paths.iter().any(|p| p.starts_with(b":") || p.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')))
-        || (!opts.paths.is_empty() && ctx.repo.config.pathspec_defaults.icase()?)
-    {
-        if recollapse.is_some() {
-            return Err(Error::unsupported("sparse pattern expansion"));
-        }
-        return patterned(ctx, opts, base);
+    if patterns {
+        return patterned(ctx, opts, base, recollapse.as_ref(), advise);
     }
     let mut specs = Vec::with_capacity(opts.paths.len());
     for &path in &opts.paths {
@@ -552,7 +550,13 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
 // Check each positive argument against the same scan that will be staged.
 // Never expand a wildcard to another recursive pathspec: that would include
 // excluded descendants, or an untracked replacement of a deleted directory.
-fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Snapshot<H>) -> Result<ExitStatus> {
+fn patterned<H: HashKind>(
+    ctx: &mut Context<'_>,
+    mut opts: Options<'_>,
+    base: Snapshot<H>,
+    recollapse: Option<&crate::sparse_checkout::Rules>,
+    advise: bool,
+) -> Result<ExitStatus> {
     if opts.ignore_missing || base.index.extension(b"sdir").is_some() || opts.paths.iter().any(|p| p.starts_with(b"/"))
     {
         return Err(Error::unsupported("sparse or mixed absolute add pathspec"));
@@ -567,7 +571,6 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         if !opts.update && (opts.intent || opts.chmod.is_some())
             || opts.refresh
             || opts.renormalize
-            || ctx.repo.config.boolean("core.sparsecheckout", false)?
             || std::env::var_os("GIT_ATTR_SOURCE").is_some()
             || ctx.repo.config.raw("attr.tree").is_some()
         {
@@ -583,17 +586,21 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     // One decision per index slot followed by one per scanned name. Filters
     // can rewrite .gitattributes between preflight and staging.
     let mut selected = Vec::new();
+    let ordered = parsed.has_icase_exact();
+    let mut tracked_seen = vec![None; if ordered { args.len() } else { 0 }];
+    let mut other_seen = tracked_seen.clone();
     let scope = fori_work::ScanScope::default().with_leading_directory(parsed.leading_directory());
     let listing = fori_work::scan_scoped(&ctx.repo, &base.index, opts.listing(), scope)?;
     let mut found = parsed.exclusions();
     let mut skipped = vec![false; args.len()];
+    let mut sparse_paths = std::collections::BTreeSet::new();
     let tracked = base.index.slots().map(|slot| {
         let entry = base.index.entry(slot)?;
         Ok::<_, Error>((entry.path, entry.flags.skip_worktree, entry.mode == 0o160000))
     });
     let others = listing.untracked.iter().map(|name| Ok((name, false, false)));
     for (slot, candidate) in tracked.chain(others).enumerate() {
-        if source.is_none() && found.iter().all(|hit| *hit) {
+        if !ordered && source.is_none() && opts.rules.is_none() && found.iter().all(|hit| *hit) {
             break;
         }
         let (name, skip, directory) = candidate?;
@@ -608,7 +615,27 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
             None
         };
         parsed.mark_matches_entry(name, directory, attrs.as_ref(), if outside { &mut skipped } else { &mut found })?;
-        if attrs.is_some() {
+        if outside && slot >= base.index.len() && parsed.matches(name, attrs.as_ref())? {
+            sparse_paths.insert(name.to_vec());
+        }
+        if ordered {
+            let tracked = slot < base.index.len();
+            let visible = tracked
+                || !name.ends_with(b"/")
+                || parsed
+                    .directory_match(name, attrs.as_ref())?
+                    .is_some_and(|kind| kind != fori_repo::PathMatch::Leading);
+            selected.push(
+                !outside
+                    && visible
+                    && parsed.match_index(
+                        name,
+                        directory,
+                        attrs.as_ref(),
+                        if tracked { &mut tracked_seen } else { &mut other_seen },
+                    )?,
+            );
+        } else if attrs.is_some() {
             selected.push(parsed.matches_entry(name, directory, attrs.as_ref())?);
         }
     }
@@ -618,7 +645,8 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
             continue;
         }
         if skipped {
-            return Err(Error::unsupported("sparse-only pattern selection"));
+            sparse_paths.insert(arg.as_bytes().to_vec());
+            continue;
         }
         if let Some(path) = parsed.add_fallback(i) {
             let name = path.strip_suffix(b"/").unwrap_or(path);
@@ -644,9 +672,11 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         return Ok(ExitStatus::Fatal);
     }
     if !opts.update && !opts.force {
-        for (prefix, negative) in parsed.fixed_prefixes().zip(parsed.exclusions()) {
+        let fold = ctx.repo.config.boolean("core.ignorecase", false)?;
+        let mut indexed_folded = None;
+        for prefix in parsed.fixed_prefixes() {
             let name = prefix.strip_suffix(b"/").unwrap_or(prefix);
-            if RepoPath::new(name).is_err() || base.index.cursor().get(name, 0)?.is_some() {
+            if RepoPath::new(name).is_err() {
                 continue;
             }
             let Some(file) = Cleaner::new(&ctx.repo, &base.index)?.stat(name)? else { continue };
@@ -654,9 +684,25 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
             if prefix.ends_with(b"/") && !directory {
                 continue;
             }
-            if let Some(ignored) = ignored_path(ctx, &base, name, directory)?
-                && (negative || base.index.directory(ignored).is_empty())
-            {
+            if let Some(ignored) = ignored_path(ctx, &base, name, directory)? {
+                if ignored == name && !directory {
+                    if base.index.cursor().get(name, 0)?.is_some() {
+                        continue;
+                    }
+                    if fold {
+                        if indexed_folded.is_none() {
+                            indexed_folded = Some(
+                                base.index
+                                    .slots()
+                                    .map(|slot| base.index.path(slot).map(<[u8]>::to_ascii_lowercase))
+                                    .collect::<Result<std::collections::HashSet<_>>>()?,
+                            );
+                        }
+                        if indexed_folded.as_ref().is_some_and(|paths| paths.contains(&name.to_ascii_lowercase())) {
+                            continue;
+                        }
+                    }
+                }
                 if let Some(source) = &mut source
                     && !source.reachable(&parsed, ignored)?
                 {
@@ -668,13 +714,26 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         opts.pattern_ignored.sort_unstable();
         opts.pattern_ignored.dedup();
     }
-    opts.patterns = Some(if source.is_some() { Patterns::Attributes(selected) } else { Patterns::Paths(parsed) });
+    opts.patterns =
+        Some(if ordered || source.is_some() { Patterns::Observed(selected) } else { Patterns::Paths(parsed) });
     crate::effects::index::check_write_config(ctx)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
     let (reservation, updates, status) = plan(ctx, &base, &opts, &[], Some(listing), watch, None, None)?;
     if !opts.dry && !updates.is_empty() {
-        reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
+        let mut checked = reservation.bind(base)?.check(ctx, updates)?;
+        if let Some(rules) = recollapse {
+            checked.recollapse(ctx, rules)?;
+        }
+        checked.publish(ctx)?;
+    }
+    if advise {
+        crate::sparse_checkout::expansion_advice(ctx);
+    }
+    if !sparse_paths.is_empty() {
+        let names: Vec<_> = sparse_paths.into_iter().collect();
+        crate::sparse_checkout::rejected(ctx, &names.join(&b'\n'))?;
+        return Ok(ExitStatus::Failure);
     }
     Ok(status)
 }
@@ -914,7 +973,7 @@ fn plan<H: HashKind>(
                 Ok(patterns.directory_match(name, None)?.is_some_and(|kind| kind != fori_repo::PathMatch::Leading))
             }
             Some(Patterns::Paths(patterns)) => patterns.matches_entry(name, directory, None),
-            Some(Patterns::Attributes(selected)) => {
+            Some(Patterns::Observed(selected)) => {
                 selected.get(slot).copied().ok_or_else(|| Error::corrupt("add selection"))
             }
             None => Ok(specs.is_empty() || specs.iter().any(|s| fori_repo::matches_literal_entry(s, name, directory))),
@@ -1002,7 +1061,20 @@ fn plan<H: HashKind>(
     }
     let mut sparse = Vec::new();
     let mut untracked_updates = Vec::new();
+    let mut ignored_dirs = std::collections::BTreeSet::new();
     for (i, (spec, (found, mut skipped))) in specs.iter().zip(seen).enumerate() {
+        if found {
+            let leaf = spec.strip_suffix(b"/").unwrap_or(spec);
+            if !opts.update
+                && !opts.force
+                && !leaf.is_empty()
+                && !base.index.directory(leaf).is_empty()
+                && fori_work::ignored_directory(&ctx.repo, leaf)?
+                && let Some(ignored) = ignored_path(ctx, base, leaf, true)?
+            {
+                ignored_dirs.insert(ignored);
+            }
+        }
         if found || opts.removed.iter().any(|p| matches(spec, p)) {
             continue;
         }
@@ -1071,7 +1143,7 @@ fn plan<H: HashKind>(
         }
         return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Fatal));
     }
-    for name in &opts.pattern_ignored {
+    for name in ignored_dirs.into_iter().chain(opts.pattern_ignored.iter().map(Vec::as_slice)) {
         report_ignored(&mut status, name)?;
     }
     if status == ExitStatus::Failure

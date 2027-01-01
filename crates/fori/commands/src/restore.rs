@@ -524,14 +524,14 @@ fn select<'a, H: HashKind>(
     opts: &Options<'_>,
     index: &'a fori_index::Image<H>,
     source: &'a Leaves<H>,
+    objects: &fori_odb::ObjectStore<H>,
 ) -> Result<Option<Vec<PathState<'a, H>>>> {
     let prefix = &ctx.repo.layout.prefix;
     let spec = ctx.repo.config.pathspec(prefix, &opts.paths)?;
-    if spec.needs_attributes() {
-        return Err(Error::unsupported("restore attribute pathspec"));
-    }
+    let mut attrs = crate::check_attr::path_attributes(ctx, index, objects, &spec)?;
     let mut checks = source.matched_dirs.clone();
     checks.resize(opts.paths.len(), false);
+    let mut seen = vec![None; if spec.has_icase_exact() { opts.paths.len() } else { 0 }];
     let mut paths = Vec::new();
     let mut failed = false;
     let mut conflicts = Vec::new();
@@ -615,8 +615,14 @@ fn select<'a, H: HashKind>(
                 return Err(Error::unsupported("worktree overlay across a file/directory change"));
             }
         } else {
-            spec.mark_matches_entry(path, directory, None, &mut checks)?;
-            if !spec.matches_entry(path, directory, None)? {
+            let rules = attrs.as_mut().map(|attrs| attrs.resolve_entry(&spec, path, directory)).transpose()?;
+            spec.mark_matches_entry(path, directory, rules.as_ref(), &mut checks)?;
+            let selected = if seen.is_empty() {
+                spec.matches_entry(path, directory, rules.as_ref())?
+            } else {
+                spec.match_index(path, directory, rules.as_ref(), &mut seen)?
+            };
+            if !selected {
                 continue;
             }
         }
@@ -890,12 +896,25 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     if opts.merge {
         return conflict::recreate(ctx, &opts, snapshot, &objects, head);
     }
-    let base = &snapshot;
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let trees = Store(&objects).materialize(ctx)?;
+    let materialized_rules = if sparse
+        && !opts.ignore_skip
+        && snapshot.index.has_sparse_directories()
+        && crate::sparse_checkout::materialized_directory(ctx, &snapshot)?
+        && root.map_or(Ok(true), |id| {
+            fori_diff::merge::staged_paths(&trees, id, &snapshot.index).map(|paths| paths.is_empty())
+        })? {
+        snapshot.sparse_rules(ctx, true)?
+    } else {
+        None
+    };
+    let snapshot =
+        if materialized_rules.is_some() { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
+    let base = &snapshot;
     let mut directories = Vec::new();
     let mut pending = crate::apply::SparseTrees::new(&objects);
     let mut budget = 256usize * 1024 * 1024;
-    let trees = Store(&objects).materialize(ctx)?;
     let whole = ctx.repo.layout.prefix.is_empty() && matches!(opts.paths.as_slice(), [p] if p == "." || p == ":/");
     let rules = base.sparse_rules(ctx, opts.work && opts.overlay && opts.staged)?;
     let mut project = false;
@@ -987,15 +1006,18 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         && (project || !directories.is_empty())
     {
         crate::merge::preflight::index(ctx, &base.index)?;
-        if !whole && select(ctx, &opts, &base.index, &source)?.is_none() {
+        if !whole && select(ctx, &opts, &base.index, &source, &objects)?.is_none() {
             return Ok(ExitStatus::Failure);
         }
         let (expanded, _) = crate::sparse_checkout::expand_snapshot(ctx, snapshot)?;
         directories.clear();
         (expanded, Leaves::read(&trees, root)?, Some(rules))
     } else {
-        (snapshot, source, None)
+        (snapshot, source, materialized_rules.as_ref())
     };
+    if materialized_rules.is_some() && crate::sparse_checkout::advise_expansion(ctx)? {
+        crate::sparse_checkout::expansion_advice(ctx);
+    }
     let base = &snapshot;
     let all = !sparse
         && !opts.ignore_skip
@@ -1008,7 +1030,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let mut paths = if all {
         Vec::new()
     } else {
-        let Some(paths) = select(ctx, &opts, &base.index, &source)? else { return Ok(ExitStatus::Failure) };
+        let Some(paths) = select(ctx, &opts, &base.index, &source, &objects)? else { return Ok(ExitStatus::Failure) };
         paths
     };
     let mut tree = opts.work.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;

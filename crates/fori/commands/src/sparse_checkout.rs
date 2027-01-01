@@ -4,7 +4,7 @@ mod cleanup;
 pub(super) use cleanup::current_repo;
 mod cone;
 mod convert;
-pub(crate) use convert::{SparseTree, expand_snapshot, read_expanded};
+pub(crate) use convert::{SparseTree, expand_snapshot, materialized_directory, read_expanded};
 mod metadata;
 mod modify;
 mod reapply;

@@ -31,6 +31,7 @@ struct Options {
     removing_worktree: bool,
     amend: bool,
     paths: Option<fori_repo::Pathspec>,
+    included: Option<fori_repo::Pathspec>,
     stage_all: bool,
     verbose: u8,
     colours: crate::colour::Palette,
@@ -65,10 +66,11 @@ enum Layout {
     V2,
 }
 
-enum Report {
+enum Report<'a> {
     Status,
     WorktreeRemoval,
     Preview,
+    EmptyInclude(&'a [OsString]),
     Stash,
 }
 
@@ -100,9 +102,10 @@ pub(super) fn partial_preview(
     report(ctx, args, Report::Preview, false, false, None, Some((paths, include)))
 }
 
-pub(super) fn empty_commit(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Vec<u8>> {
+pub(super) fn empty_commit(ctx: &mut Context<'_>, args: &[OsString], included: Option<&[OsString]>) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    report(ctx, args, Report::Preview, false, false, Some((&mut output, true)), None)?;
+    let mode = included.map_or(Report::Preview, Report::EmptyInclude);
+    report(ctx, args, mode, false, false, Some((&mut output, true)), None)?;
     Ok(output)
 }
 
@@ -122,7 +125,7 @@ pub(super) fn draft(
 fn report(
     ctx: &mut Context<'_>,
     args: &[OsString],
-    mode: Report,
+    mode: Report<'_>,
     stage_all: bool,
     amend: bool,
     capture: Option<(&mut dyn std::io::Write, bool)>,
@@ -135,7 +138,11 @@ fn report(
     }
     let hints = capture.as_ref().is_none_or(|(_, hints)| *hints);
     let draft = capture.map(|(output, _)| output);
-    let preview = matches!(mode, Report::Preview);
+    let preview = matches!(mode, Report::Preview | Report::EmptyInclude(_));
+    let include_paths = match mode {
+        Report::EmptyInclude(paths) => Some(paths),
+        _ => partial.filter(|(_, include)| *include).map(|(paths, _)| paths),
+    };
     // Git validates each occurrence before applying command-line overrides.
     let boolean = |key: &str, default| {
         ctx.repo.config.all(key).try_fold(default, |_, value| {
@@ -156,6 +163,7 @@ fn report(
         removing_worktree: matches!(mode, Report::WorktreeRemoval),
         amend,
         paths: None,
+        included: include_paths.map(|paths| ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)).transpose()?,
         stage_all,
         verbose: 0,
         progress: Default::default(),
@@ -309,7 +317,6 @@ fn report(
         let paths = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &paths)?;
         if paths.needs_attributes()
             && (preview
-                || opts.ignored.is_some()
                 || opts.verbose != 0
                 || ctx.repo.config.boolean("core.sparsecheckout", false)?
                 || std::env::var_os("GIT_ATTR_SOURCE").is_some()
@@ -368,18 +375,6 @@ pub(super) fn sparse_heading<H: HashKind>(
     Ok(format!("You are in a sparse checkout with {percent}% of tracked files present."))
 }
 
-fn materialized_directory<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<bool> {
-    let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
-    for slot in base.index.slots() {
-        if let Some(path) = base.index.path(slot)?.strip_suffix(b"/")
-            && cleaner.stat_cached(path)?.is_some_and(|file| file.mode & 0o170000 == fori_diff::DIRECTORY)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn path_filter<'a, H: HashKind>(
     ctx: &'a Context<'_>,
     base: &'a Snapshot<H>,
@@ -428,6 +423,13 @@ fn collect<H: HashKind>(
     let mut expanded = false;
     let mut sparse_rules = None;
     let mut collapsed = false;
+    // An empty commit still reports the worktree, but does not publish its status index.
+    if draft.is_some()
+        && base.index.has_sparse_directories()
+        && crate::sparse_checkout::materialized_directory(ctx, &base)?
+    {
+        base = crate::sparse_checkout::expand_snapshot(ctx, base)?.0;
+    }
     if draft.is_none()
         && !opts.preview
         && !base.index.is_empty()
@@ -534,7 +536,7 @@ fn collect<H: HashKind>(
                 Err(err)
                     if collapsed
                         && matches!(err.reason(), fori_core::Reason::Unsupported(s) if s == fori_work::MATERIALIZED_SPARSE_DIRECTORY)
-                        && materialized_directory(ctx, &base)?
+                        && crate::sparse_checkout::materialized_directory(ctx, &base)?
                         && base.index.prepare_sparse_scan() =>
                 {
                     None
@@ -655,9 +657,15 @@ fn collect<H: HashKind>(
         Ok(())
     })?;
     let staged = records.len();
+    let mut included = path_filter(ctx, &base, &store, opts.included.as_ref())?;
     for (slot, y, disk, sub) in dirty {
         let entry = base.index.entry(slot)?;
         if !selected_path(entry.path, false, entry.mode == 0o160000)? {
+            continue;
+        }
+        // The staging pass leaves selected submodules with only untracked files
+        // marked up to date; commit's subsequent status does not list them.
+        if opts.included.is_some() && sub == *b"S..U" && included(entry.path, false, true)? {
             continue;
         }
         let existing = records
@@ -761,6 +769,7 @@ fn collect<H: HashKind>(
         None
     };
     drop(selected_path);
+    drop(included);
     // Render before the optional refresh: an unsupported diff driver must
     // never leave the index changed or a partial status on stdout.
     let mut patch = Vec::new();
@@ -794,15 +803,43 @@ fn collect<H: HashKind>(
         patch,
     };
     if opts.ignored.is_some() && opts.untracked != Untracked::No {
+        let attrs = opts.paths.as_ref().filter(|spec| spec.needs_attributes());
+        let traditional = opts.ignored == Some(Ignored::Traditional);
         let options = fori_work::Listing {
-            paths: opts.paths.as_ref(),
-            ignored: opts.ignored,
-            directory: opts.ignored == Some(Ignored::Traditional) && opts.untracked == Untracked::Normal,
+            paths: opts.paths.as_ref().filter(|_| attrs.is_none()),
+            ignored: if attrs.is_some() && traditional { Some(Ignored::Listed) } else { opts.ignored },
+            directory: attrs.is_none() && traditional && opts.untracked == Untracked::Normal,
             include_empty: false,
         };
-        listing.ignored =
+        let ignored =
             fori_work::scan_listing(&ctx.repo, &base.index, fori_repo::Ignore::open(&ctx.repo)?, true, options)?
                 .untracked;
+        if let Some(spec) = attrs {
+            let mut matches = path_filter(ctx, &base, &store, Some(spec))?;
+            let mut names = std::collections::BTreeSet::new();
+            for path in ignored.iter() {
+                if path.ends_with(b"/") && opts.ignored == Some(Ignored::Matching) {
+                    if spec.may_match_directory(path, true) {
+                        names.insert(path);
+                    }
+                } else if matches(path, false, false)? {
+                    if traditional {
+                        if let Some(name) = collapse(opts, &base, path, |dir| {
+                            fori_work::ignored_directory(&ctx.repo, dir.strip_suffix(b"/").unwrap_or(dir))
+                        })? {
+                            names.insert(name);
+                        }
+                    } else {
+                        names.insert(path);
+                    }
+                }
+            }
+            for name in names {
+                listing.ignored.push(name, false);
+            }
+        } else {
+            listing.ignored = ignored;
+        }
     }
     let mut header = Vec::new();
     if opts.long {
@@ -908,8 +945,15 @@ pub(super) fn refresh_unmerged<H: HashKind>(ctx: &Context<'_>, base: Snapshot<H>
         return Ok(());
     }
     let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
-    let (_, updates) =
-        refresh_after(ctx, &base, &ctx.objects()?, &scan, Some(Refresh::Commit), |_, _, _, _| {}, || Ok(()))?;
+    let (_, updates) = refresh_after(
+        ctx,
+        &base,
+        &ctx.objects()?,
+        &scan,
+        Some(Refresh::Commit { except: &[] }),
+        |_, _, _, _| {},
+        || Ok(()),
+    )?;
     if !updates.is_empty()
         && let Some(held) = working::LockedIndex::optional(ctx, base)
     {
@@ -941,7 +985,9 @@ pub(super) enum Refresh<'a> {
         observing: bool,
         scope: fori_work::ScanScope<'a>,
     },
-    Commit,
+    Commit {
+        except: &'a [Vec<u8>],
+    },
     Checkout,
     UpdateIndex {
         really: bool,
@@ -962,7 +1008,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
     // Unspecified refreshes are clean-worktree guards in the sequencer and pull.
     let observing = matches!(
         refresh,
-        Some(Refresh::Status { observing: true, .. } | Refresh::Commit | Refresh::UpdateIndex { .. })
+        Some(Refresh::Status { observing: true, .. } | Refresh::Commit { .. } | Refresh::UpdateIndex { .. })
     );
     if matches!(refresh, Some(Refresh::Checkout)) {
         // Record the exact post-rename stat even when later comparisons ignore subsecond changes.
@@ -978,7 +1024,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
     if scan.tracked.len() != base.index.len() {
         return Err(Error::corrupt("worktree scan length"));
     }
-    let sparse = matches!(refresh, Some(Refresh::Status { .. } | Refresh::Commit | Refresh::Checkout))
+    let sparse = matches!(refresh, Some(Refresh::Status { .. } | Refresh::Commit { .. } | Refresh::Checkout))
         && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let mut checks = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
@@ -997,6 +1043,11 @@ pub(super) fn refresh_after<H: HashKind, T>(
             continue;
         }
         let entry = base.index.entry(slot)?;
+        if let Some(Refresh::Commit { except }) = refresh
+            && except.iter().any(|spec| fori_repo::matches_literal_entry(spec, entry.path, entry.mode == 0o160000))
+        {
+            continue;
+        }
         if let Some(matches) = &mut selected
             && !matches(entry.path, false, entry.mode == 0o160000)?
         {
@@ -1121,7 +1172,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
     let mut data = Vec::new();
     for (slot, file, cmp, racy) in checks {
         let entry = base.index.entry(slot)?;
-        let prove = racy && cmp == Comparison::Clean && matches!(refresh, Some(Refresh::Commit));
+        let prove = racy && cmp == Comparison::Clean && matches!(refresh, Some(Refresh::Commit { .. }));
         let (read, raw) = if observing {
             cleaner.read_observed_for_refresh(entry.path, file, &mut data, prove)?
         } else {

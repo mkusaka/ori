@@ -218,7 +218,7 @@ pub(super) fn recreate<H: HashKind>(
     }
     let image = updates.project(ctx, &base)?;
     let source = Leaves::default();
-    let Some(mut paths) = select(ctx, opts, &image, &source)? else { return Ok(ExitStatus::Failure) };
+    let Some(mut paths) = select(ctx, opts, &image, &source, objects)? else { return Ok(ExitStatus::Failure) };
     let labels = crate::worktree::read(&ctx.repo.layout.git_dir.join("MERGE_LABELS"))?.unwrap_or_default();
     let mut lines = labels.split(|&c| c == b'\n');
     let (ancestor, ours, theirs) = match (lines.next(), lines.next(), lines.next()) {

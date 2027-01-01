@@ -750,8 +750,9 @@ fn create_inner<H: HashKind>(
     staged &= !patch;
     let prefix = &ctx.repo.layout.prefix;
     let spec = ctx.repo.config.pathspec(prefix, &paths)?;
-    if spec.needs_attributes() {
-        return Err(Error::unsupported("stash pathspec combination"));
+    let attributes = spec.needs_attributes();
+    if attributes && (!push || staged || patch || keep || spec.has_icase_exact()) {
+        return Err(Error::unsupported("attribute pathspec with special stash mode"));
     }
     index::check_write_config(ctx)?;
     if push {
@@ -775,8 +776,7 @@ fn create_inner<H: HashKind>(
     }
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
     // A private merge backup can stay in place; an autostash must support restoring it.
-    if sparse
-        && (capture.is_some() && !args.is_empty() || push && (keep || patch || !paths.is_empty() && include.is_some()))
+    if sparse && (capture.is_some() && !args.is_empty() || push && (keep || patch))
         || ctx.repo.config.boolean("submodule.recurse", false)?
     {
         return Err(Error::unsupported("sparse or recursive stash"));
@@ -832,10 +832,19 @@ fn create_inner<H: HashKind>(
     }
     let exact = index.cache_tree()?.and_then(|root| root.valid) == Some((index.len(), base.tree))
         || sparse && push && fori_diff::merge::staged_paths(&trees, base.tree, index)?.is_empty();
+    if attributes && (sparse || !exact && !fori_diff::merge::staged_paths(&trees, base.tree, index)?.is_empty()) {
+        return Err(Error::unsupported("attribute stash with sparse or staged paths"));
+    }
     if sparse && push {
         snapshot.sparse_rules(ctx, true)?;
         crate::merge::preflight::sparse_merge(ctx, index)?;
         let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
+        if !paths.is_empty()
+            && include.is_some()
+            && !spec.literal_prefixes().is_some_and(|prefixes| prefixes.iter().all(|path| rules.covers_subtree(path)))
+        {
+            return Err(Error::unsupported("untracked stash selection outside the sparse cone"));
+        }
         crate::merge::preflight::sparse_paths(index, &rules, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
     }
     // A committed hook can redirect the slot to a branch with the same ID.
@@ -897,16 +906,25 @@ fn create_inner<H: HashKind>(
         crate::checkout_index::preflight_tree(ctx, &objects, base.tree)?;
     }
     let scoped = !paths.is_empty();
+    let mut attrs = crate::check_attr::path_attributes(ctx, index, &objects, &spec)?;
+    let mut attr_tracked = std::collections::BTreeSet::new();
     let mut selected = Vec::new();
     let mut positive = false;
     let mut matched = false;
     let mut hits = vec![None; paths.len()];
     if scoped {
         let mut cursor = index.cursor();
-        while !hits.iter().all(Option::is_some)
+        while (attributes || !hits.iter().all(Option::is_some))
             && let Some(e) = cursor.advance()?
         {
-            spec.match_index(e.path, e.mode == 0o160000, None, &mut hits)?;
+            let rules =
+                attrs.as_mut().map(|attrs| attrs.resolve_entry(&spec, e.path, e.mode == 0o160000)).transpose()?;
+            if spec.match_index(e.path, e.mode == 0o160000, rules.as_ref(), &mut hits)? && attributes {
+                if e.mode == 0o160000 {
+                    return Err(Error::unsupported("attribute stash selecting a submodule"));
+                }
+                attr_tracked.insert(e.path.to_vec());
+            }
         }
         if include.is_none() && hits.iter().any(Option::is_none) {
             let literal = ctx.repo.config.pathspec_defaults.resolved()?.literal == Some(true);
@@ -986,15 +1004,32 @@ fn create_inner<H: HashKind>(
             Default::default(),
         )
     };
-    if scoped && include.is_some() {
-        for name in scan.untracked.iter() {
-            if hits.iter().all(Option::is_some) {
-                break;
+    let extras = untracked::Extras::scan(
+        ctx,
+        index,
+        scan.untracked,
+        |name| {
+            if !scoped {
+                return Ok(true);
             }
-            spec.match_index(name, false, None, &mut hits)?;
-        }
-    }
-    let extras = untracked::Extras::scan(ctx, index, scan.untracked, scoped.then_some(&spec), empty_dirs)?;
+            let rules = if let Some(source) = &mut attrs {
+                if !source.reachable(&spec, name.strip_suffix(b"/").unwrap_or(name))? {
+                    return Ok(false);
+                }
+                Some(source.resolve(&spec, name)?)
+            } else {
+                None
+            };
+            if !hits.iter().all(Option::is_some) {
+                spec.match_index(name, false, rules.as_ref(), &mut hits)?;
+            }
+            spec.matches(name, rules.as_ref())
+        },
+        empty_dirs,
+    )?;
+    drop(attrs);
+    let selected_path =
+        |name: &[u8]| if attributes { Ok(attr_tracked.contains(name)) } else { spec.matches(name, None) };
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut candidates = Vec::new();
     let mut attrs = (push && exact)
@@ -1023,7 +1058,7 @@ fn create_inner<H: HashKind>(
             }
             continue;
         }
-        let in_scope = !scoped || spec.matches(e.path, None)?;
+        let in_scope = !scoped || selected_path(e.path)?;
         // An untracked-only selection removes only the captured extras.
         // A skipped path outside it stays in both trees even when absent.
         if positive && !matched && !in_scope && e.flags.skip_worktree && !e.flags.intent_to_add && e.mode != 0o160000 {
@@ -1086,7 +1121,7 @@ fn create_inner<H: HashKind>(
             // Conversely a staged deletion is always reported against
             // HEAD. update-index --add --remove reads the path again even
             // if the new file is also saved in the untracked parent.
-            if change.after.is_none() && (!scoped || spec.matches(change.path, None)?) {
+            if change.after.is_none() && (!scoped || selected_path(change.path)?) {
                 let actual = cleaner.stat(change.path)?;
                 if let Some(file) = actual
                     && matches!(file.mode & 0o170000, 0o100000 | 0o120000)
@@ -1234,7 +1269,7 @@ fn create_inner<H: HashKind>(
     let mut staged_match = false;
     fori_diff::staged(&trees, Some(base.tree), index, fori_diff::Intent::Show, |change| {
         let link = |side: Option<fori_diff::Item<H>>| side.is_none_or(|item| item.mode == 0o160000);
-        if !(link(change.before) && link(change.after)) && (paths.is_empty() || spec.matches(change.path, None)?) {
+        if !(link(change.before) && link(change.after)) && (paths.is_empty() || selected_path(change.path)?) {
             staged_match = true;
         }
         Ok(())
@@ -1428,7 +1463,7 @@ fn create_inner<H: HashKind>(
             reset::run(ctx, &args)
         };
     }
-    if positive && !matched {
+    if positive && !matched || attributes && attr_tracked.is_empty() {
         // Git adds the selected paths to the index, then removes them
         // with the reverse patch. Invalidate the same cache-tree nodes.
         let mut updates = index::Updates::for_image(&snapshot);
@@ -1475,7 +1510,7 @@ fn create_inner<H: HashKind>(
         if !reuse {
             for (slot, actual) in index.slots().zip(&scan.tracked) {
                 let entry = index.entry(slot)?;
-                if !entry.flags.skip_worktree && (!scoped || spec.matches(entry.path, None)?) {
+                if !entry.flags.skip_worktree && (!scoped || selected_path(entry.path)?) {
                     check(entry.path, *actual)?;
                 }
             }
@@ -1523,7 +1558,7 @@ fn create_inner<H: HashKind>(
         };
         for (slot, &actual) in index.slots().zip(&scan.tracked) {
             let entry = index.entry(slot)?;
-            if !entry.flags.skip_worktree && entry.mode != 0o160000 && (!scoped || spec.matches(entry.path, None)?) {
+            if !entry.flags.skip_worktree && entry.mode != 0o160000 && (!scoped || selected_path(entry.path)?) {
                 check(entry.path, actual)?;
             }
         }
@@ -1535,7 +1570,13 @@ fn create_inner<H: HashKind>(
         }
         Ok(())
     };
-    paths = selected;
+    paths = if attributes {
+        // Do not let attributes changed after saving the stash widen cleanup.
+        use std::os::unix::ffi::OsStringExt;
+        attr_tracked.iter().map(|name| OsString::from_vec([b":(literal,top)".as_slice(), name].concat())).collect()
+    } else {
+        selected
+    };
     let verify = |ctx: &Context<'_>| cleanup::ready(verify_saved(ctx, stash), Ok(()), verify_inputs(ctx));
     if sparse && !paths.is_empty() {
         return crate::restore::reverse_stash(ctx, paths, &verify);
