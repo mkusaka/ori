@@ -228,8 +228,11 @@ impl Table {
     }
     // Fill spare capacity directly on the pinned descriptor. Never publish a
     // short page or reserve an entire untrusted index before reading it.
-    fn read_range(&self, range: Range<usize>) -> Result<Vec<u8>> {
+    pub(super) fn read_range(&self, range: Range<usize>) -> Result<Vec<u8>> {
         let backing = self.backing()?;
+        if range.start > range.end || range.end > backing.len {
+            return Err(bad());
+        }
         let mut bytes = Vec::new();
         while bytes.len() < range.len() {
             let at = range.start + bytes.len();

@@ -43,6 +43,7 @@ struct Candidate<H: HashKind> {
 pub(crate) struct Upstream<'a, H: HashKind> {
     entries: HashMap<Id<H>, Vec<Candidate<H>>>,
     fingerprints: Fingerprints<'a>,
+    delta: super::trees::Delta<H>,
 }
 
 impl<'a, H: HashKind> Upstream<'a, H> {
@@ -63,7 +64,8 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         paths: &[Vec<u8>],
         include: Option<super::trees::Include<'a>>,
     ) -> Result<Self> {
-        let mut result = Self { entries: HashMap::new(), fingerprints: Fingerprints::default() };
+        let mut result =
+            Self { entries: HashMap::new(), fingerprints: Fingerprints::default(), delta: Default::default() };
         result.fingerprints.include = include;
         let mut opts = Options { paths: paths.to_vec(), ..Default::default() };
         opts.parents.max = Some(1);
@@ -133,9 +135,9 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         if self.entries.is_empty() {
             return Ok(false);
         }
-        let delta = self.fingerprints.prepare(store, base, tree)?;
-        let Some(matches) = self.entries.get_mut(&delta.header) else { return Ok(false) };
-        let digest = self.fingerprints.digest(store, delta)?;
+        let header = self.fingerprints.prepare(store, base, tree, &mut self.delta)?;
+        let Some(matches) = self.entries.get_mut(&header) else { return Ok(false) };
+        let digest = self.fingerprints.digest(store, &self.delta)?;
         for item in matches {
             if item.digest.is_none() {
                 item.digest = Some(self.fingerprints.compute(store, item.base, item.tree, false)?);

@@ -231,12 +231,14 @@ impl<H: HashKind> Window<H> {
     }
 
     // A new descriptor can have the same trailer but different contents.
-    pub(super) fn bind(&mut self, stamp: &crate::index::PackStamp) {
-        if self.stamp.as_ref() != Some(stamp) {
-            self.stamp = Some(stamp.clone());
-            self.pack = None;
-            self.blocks = Blocks::default();
+    pub(super) fn bind(&mut self, stamp: &crate::index::PackStamp) -> bool {
+        if self.stamp.as_ref() == Some(stamp) {
+            return false;
         }
+        self.stamp = Some(stamp.clone());
+        self.pack = None;
+        self.blocks = Blocks::default();
+        true
     }
 
     pub(super) fn cursor<'a>(&'a mut self, pack: Id<H>, region: Region<'a>) -> Cursor<'a, H> {

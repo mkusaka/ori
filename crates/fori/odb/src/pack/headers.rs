@@ -11,6 +11,7 @@ pub(super) struct Headers {
 pub(super) enum Header {
     Whole(ObjectKind, u64),
     Base(u64),
+    Delta { base: u64, size: u64 },
     Blob,
 }
 
@@ -22,6 +23,14 @@ impl Headers {
     pub(super) fn get(&self, slot: usize, offset: u64) -> Option<Header> {
         let &(pack, pos, header) = self.entries.get(bucket(offset))?.as_ref()?;
         (pack == slot && pos == offset).then_some(header)
+    }
+
+    pub(super) fn forget(&mut self, slot: usize) {
+        for entry in &mut self.entries {
+            if entry.is_some_and(|(pack, _, _)| pack == slot) {
+                *entry = None;
+            }
+        }
     }
 
     pub(super) fn remember_blob(&mut self, slot: usize, base: u64, stack: &[(u64, u64, u64)]) {
@@ -63,5 +72,11 @@ fn whole_headers_require_the_exact_slot_and_offset() {
     assert_eq!(headers.get(1, 100), None);
     assert_eq!(headers.get(1, other), Some(Header::Base(12)));
     assert_eq!(headers.get(0, other), None);
+    headers.remember(1, other, Header::Delta { base: 12, size: 30 });
+    headers.remember(0, 12, Header::Blob);
+    assert_eq!(headers.get(1, other), Some(Header::Delta { base: 12, size: 30 }));
+    headers.forget(1);
+    assert_eq!(headers.get(1, other), None);
+    assert_eq!(headers.get(0, 12), Some(Header::Blob));
     assert_eq!(headers.entries.len(), 256);
 }

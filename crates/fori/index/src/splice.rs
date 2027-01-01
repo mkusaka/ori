@@ -38,8 +38,7 @@ impl<'a, H: HashKind> Splice<'a, H> {
         cuts: Vec<Cut<Entry<'a, H>>>,
         undo: Vec<usize>,
     ) -> Result<Self> {
-        let old_blocks = index.blocks()?;
-        let (pieces, count, extended) = cuts::build(&cuts, index.len(), |source| match source {
+        let rows = cuts::build(&cuts, index.len(), |source| match source {
             Source::Changed(e) => e.flags.skip_worktree || e.flags.intent_to_add,
             Source::Raw(range) => {
                 let extended = &index.layout.extended;
@@ -48,6 +47,30 @@ impl<'a, H: HashKind> Splice<'a, H> {
             }
         })
         .ok_or_else(bad)?;
+        Self::assemble(index, edits, skip_hash, rows, undo, !cuts.is_empty())
+    }
+
+    pub(super) fn replacement(index: &'a Index<H>, edits: &'a [Edit<'a, H>], skip_hash: bool) -> Result<Self> {
+        let mut pieces = Vec::with_capacity(edits.len());
+        let mut extended = false;
+        for (first, edit) in edits.iter().enumerate() {
+            let Edit::Put(entry) = *edit else { return Err(Error::invalid("replacement requires index entries")) };
+            extended |= entry.flags.skip_worktree || entry.flags.intent_to_add;
+            pieces.push(Piece { first, source: Source::Changed(entry) });
+        }
+        let changed = !edits.is_empty() || !index.is_empty();
+        Self::assemble(index, edits, skip_hash, (pieces, edits.len(), extended), Vec::new(), changed)
+    }
+
+    fn assemble(
+        index: &'a Index<H>,
+        edits: &'a [Edit<'a, H>],
+        skip_hash: bool,
+        (pieces, count, extended): (Vec<Piece<Entry<'a, H>>>, usize, bool),
+        undo: Vec<usize>,
+        changed: bool,
+    ) -> Result<Self> {
+        let old_blocks = index.blocks()?;
         if count > u32::MAX as usize {
             return Err(Error::unsupported("index entry count"));
         }
@@ -60,7 +83,7 @@ impl<'a, H: HashKind> Splice<'a, H> {
             undo: Some(undo),
             consume_undo: false,
             skip_hash,
-            changed: !cuts.is_empty(),
+            changed,
             eoie: index.extension(b"EOIE").is_some(),
             blocks: old_blocks.len(),
             old_blocks,

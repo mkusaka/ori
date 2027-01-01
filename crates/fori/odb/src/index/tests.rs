@@ -140,6 +140,32 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     assert_eq!(index.id(outside as usize)?, id::<H>(outside)?);
     assert_eq!(index.bytes.bytes_read(), first + repeated + H::LEN);
     assert_eq!(index.crc(row as usize)?, v2.then_some(row));
+    if v2 {
+        let columns = Index::<H>::open(pack.clone(), &path)?.ok_or("missing index")?;
+        assert_eq!(columns.find(&key)?, Some(pos));
+        let first = columns.bytes.bytes_read();
+        for _ in 1..16 {
+            assert_eq!(columns.find(&key)?, Some(pos));
+        }
+        assert_eq!(columns.bytes.bytes_read(), first + 15 * 4);
+        assert_eq!(columns.find(&key)?, Some(pos));
+        let warmed = columns.bytes.bytes_read();
+        assert_eq!(warmed, first + 15 * 4 + 4 * COUNT as usize);
+        assert_eq!(columns.find(&key)?, Some(pos));
+        assert_eq!(columns.bytes.bytes_read(), warmed);
+        assert!(!columns.resident());
+
+        let clipped = dir.join("clipped.idx");
+        fs::write(&clipped, &raw)?;
+        let short = Index::<H>::open(pack.clone(), &clipped)?.ok_or("missing clipped index")?;
+        for _ in 0..16 {
+            assert_eq!(short.find(&key)?, Some(pos));
+        }
+        let table = short.offsets.ok_or("missing offset table")?;
+        fs::OpenOptions::new().write(true).open(&clipped)?.set_len((table + 4 * (row as usize + 1)) as u64)?;
+        assert_eq!(short.find(&key)?, Some(pos));
+        assert!(matches!(short.offset_column.get(), Some(None)));
+    }
     assert_eq!(index.physical(pos)?, (row as usize, Some(pos + 32)));
     let rev_bytes = index.rev.get().and_then(Option::as_ref).ok_or("missing rev")?.bytes_read();
     assert!(rev_bytes < 16384);

@@ -212,13 +212,24 @@ fn apply<H: HashKind>(
     let snapshot =
         crate::stage::Snapshot::<H>::read_for_replacement(&ctx.repo.layout.index_file, !opts.merge && !opts.reset)?;
     let base = &snapshot;
+    let plain = !opts.merge && !opts.reset;
+    // Those extensions can depend on which old paths survived.
+    let replace = plain
+        && !opts.dry_run
+        && base.index.shared_base().is_none()
+        && [b"sdir", b"FSMN", b"UNTR"].into_iter().all(|tag| base.index.extension(tag).is_none())
+        && ctx.repo.untracked_policy()?.setting != fori_repo::UntrackedPolicy::Write;
     let mut updates = Updates::for_image(base);
     let mut cursor = base.index.cursor();
-    let mut current = cursor.advance()?;
+    let mut current = if replace { None } else { cursor.advance()? };
     let payload = unpack(&store, root, |path, item| {
         let checked = RepoPath::checked(path, hfs, ntfs)?;
         if item.mode == 0o120000 {
             checked.check_symlink(hfs, ntfs)?;
+        }
+        if replace {
+            updates.push(path, Action::Stage(0, item.id, item.mode, StatData::default(), Default::default()));
+            return Ok(());
         }
         remove_until(&mut cursor, &mut current, Some(path), &mut updates, opts.merge)?;
         let matching = current.filter(|e| e.path == path);
@@ -236,7 +247,9 @@ fn apply<H: HashKind>(
         updates.push(path, Action::Stage(0, item.id, item.mode, StatData::default(), Default::default()));
         Ok(())
     })?;
-    remove_until(&mut cursor, &mut current, None, &mut updates, opts.merge)?;
+    if !replace {
+        remove_until(&mut cursor, &mut current, None, &mut updates, opts.merge)?;
+    }
     // Unchanged entries survive one-tree merges even with local edits.
     // Only replacements and removals need worktree verification.
     if opts.verify_worktree && !updates.is_empty() {
@@ -247,7 +260,8 @@ fn apply<H: HashKind>(
     updates.updated_workdir = true;
     // Plain read-tree removes every old entry or stages its replacement
     // with zero stat data. Git only checks raciness on the output entries.
-    updates.replace_stats = !opts.merge && !opts.reset;
+    updates.replace_stats = plain;
+    updates.replace_all = replace;
     if !opts.dry_run {
         if !updates.replace_stats && !base.index.racy().is_empty() && ctx.repo.layout.worktree.is_some() {
             let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;

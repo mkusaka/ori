@@ -69,6 +69,7 @@ pub(crate) struct Updates<H: HashKind> {
     pub(crate) discard_tree: bool,
     /// No stat data from the original image survives any edit or untouched path.
     pub(crate) replace_stats: bool,
+    pub(crate) replace_all: bool,
     pub(crate) cache: fori_work::CacheUpdate,
     pub(crate) monitor: Option<fori_index::changes::MonitorUpdate>,
     pub(crate) updated_workdir: bool,
@@ -335,10 +336,12 @@ impl<H: HashKind> Updates<H> {
                 }
             });
         }
-        edits.sort_unstable_by_key(|e| match e {
-            Edit::Put(e) => (e.path, e.stage),
-            Edit::Remove(p) | Edit::Stat(p, _) => (*p, 0),
-        });
+        if !self.replace_all {
+            edits.sort_unstable_by_key(|e| match e {
+                Edit::Put(e) => (e.path, e.stage),
+                Edit::Remove(p) | Edit::Stat(p, _) => (*p, 0),
+            });
+        }
         dirty.sort_unstable();
         let options = WriteOptions {
             allow_null: std::env::var_os("GIT_ALLOW_NULL_SHA1")
@@ -350,7 +353,18 @@ impl<H: HashKind> Updates<H> {
             nanoseconds: ctx.repo.config.boolean("core.usenanosec", false)?,
             racily_dirty: &dirty,
         };
-        let plan = base.index.splice(&edits, &options)?;
+        let plan = if self.replace_all {
+            let mut old = base.index.cursor();
+            while let Some(entry) = old.advance()? {
+                // Discarded names still need the old deletion path check.
+                if fori_core::RepoPath::new(entry.path).is_err() {
+                    return Err(Error::unsupported("read-tree removing nonportable index path"));
+                }
+            }
+            base.index.replace_entries(&edits, &options)?
+        } else {
+            base.index.splice(&edits, &options)?
+        };
         let plan = if let Some(version) = self.version {
             plan.with_version(version)?
         } else if base.metadata.is_none() {

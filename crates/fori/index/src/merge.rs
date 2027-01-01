@@ -171,6 +171,52 @@ impl<H: HashKind> Index<H> {
         }
         Ok(())
     }
+    /// Replace the entire entry list, retaining the index's encoding options.
+    /// The caller handles extensions that track old paths and slot numbers.
+    pub fn replace_entries<'a>(&'a self, edits: &'a [Edit<'a, H>], opts: &WriteOptions<'_>) -> Result<Splice<'a, H>> {
+        if self.extension(b"sdir").is_some() || self.extension(b"link").is_some() {
+            return Err(Error::unsupported("replacing sparse or unresolved split index"));
+        }
+        validate(edits, false)?;
+        let mut parent = b"".as_slice();
+        let mut has_null = false;
+        for edit in edits {
+            let Edit::Put(row) = *edit else { return Err(Error::invalid("replacement requires index entries")) };
+            if row.stage != 0 {
+                return Err(Error::invalid("replacement requires stage zero"));
+            }
+            let dir = memchr::memrchr(b'/', row.path).map_or(b"".as_slice(), |slash| &row.path[..slash + 1]);
+            if dir != parent {
+                // Adjacent leaves share these directory checks. A file such
+                // as `a.b` can sort between `a` and `a/child`.
+                for (depth, slash) in memchr::memchr_iter(b'/', dir).enumerate() {
+                    if depth >= 128 {
+                        return Err(Error::unsupported("index nesting exceeds 128 levels"));
+                    }
+                    if edits.binary_search_by(|entry| entry.path().cmp(&dir[..slash])).is_ok() {
+                        return Err(Error::invalid("file/directory conflict in edits"));
+                    }
+                }
+                parent = dir;
+            }
+            if row.id.is_null() {
+                if !opts.allow_null {
+                    return Err(Error::invalid(format!(
+                        "cache entry has null sha1: {}",
+                        String::from_utf8_lossy(row.path)
+                    )));
+                }
+                has_null = true;
+            }
+        }
+        let mut plan = Splice::replacement(self, edits, opts.skip_hash)?;
+        if has_null {
+            plan = plan.discard_tree();
+            plan.has_null = true;
+        }
+        Ok(plan)
+    }
+
     /// Validate and plan once. Both the tree builder and the writer read this
     /// same result; neither has to serialize and reopen an intermediate index.
     pub fn splice<'a>(&'a self, edits: &'a [Edit<'a, H>], opts: &WriteOptions<'_>) -> Result<Splice<'a, H>> {

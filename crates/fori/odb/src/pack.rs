@@ -1660,7 +1660,11 @@ impl<H: HashKind> ObjectStore<H> {
             }
         };
         let window = scratch.windows.slot(slot)?;
-        window.bind(&opened.stamp);
+        if window.bind(&opened.stamp)
+            && let Some(cache) = headers.as_mut()
+        {
+            cache.forget(slot);
+        }
         let file = &opened.file;
         let end = opened.end;
         let mut target = None;
@@ -1716,6 +1720,14 @@ impl<H: HashKind> ObjectStore<H> {
                     return Ok((ObjectKind::Blob, 0));
                 }
                 Some(Header::Whole(kind, size)) if output.is_none() => return Ok((kind, target.unwrap_or(size))),
+                Some(Header::Delta { base, size }) if output.is_none() && !links_only => {
+                    if !seen.insert(pos) {
+                        return Err(invalid());
+                    }
+                    target.get_or_insert(size);
+                    pos = base;
+                    continue;
+                }
                 Some(Header::Base(next)) if output.is_none() && target.is_some() => {
                     if !seen.insert(pos) {
                         return Err(invalid());
@@ -1843,7 +1855,13 @@ impl<H: HashKind> ObjectStore<H> {
             }
             if output.is_none() && !links_only {
                 if target.is_none() {
-                    target = Some(delta_size(input, size, &mut scratch.state)?);
+                    let size = delta_size(input, size, &mut scratch.state)?;
+                    if self.shows()
+                        && let Some(cache) = headers.as_mut()
+                    {
+                        cache.remember(slot, pos, Header::Delta { base: next, size });
+                    }
+                    target = Some(size);
                 } else if let Some(cache) = headers.as_mut() {
                     cache.remember(slot, pos, Header::Base(next));
                 }

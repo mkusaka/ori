@@ -212,7 +212,15 @@ impl<H: HashKind> Snapshot<H> {
     }
 
     pub(super) fn read_for_replacement(path: &Path, allow_empty: bool) -> Result<Self> {
-        Self::load(path, allow_empty, |bytes, time| Image::open_with(bytes, time, false, |id| read_shared(path, id)))
+        Self::load(path, allow_empty, |bytes, time| {
+            if allow_empty {
+                // Every stat will be discarded, but keep validation and the
+                // original bytes for the under-lock comparison.
+                Image::open_for_diff_with(bytes, |id| read_shared(path, id))
+            } else {
+                Image::open_with(bytes, time, false, |id| read_shared(path, id))
+            }
+        })
     }
 
     /// Name lookups need validation, not worktree timestamps or eager directory ranges.

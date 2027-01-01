@@ -5,7 +5,10 @@ use crate::table::{Fanout, Table};
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use std::{
     path::{Path, PathBuf},
-    sync::{OnceLock, atomic::AtomicBool},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 pub struct Index<H: HashKind> {
@@ -23,6 +26,8 @@ pub struct Index<H: HashKind> {
     first: usize,
     stride: usize,
     offsets: Option<usize>,
+    cold_offsets: AtomicUsize,
+    offset_column: OnceLock<Option<Vec<u8>>>,
     pub(super) count: usize,
     reverse: OnceLock<Vec<(u64, usize)>>,
     display_order: OnceLock<Vec<(u64, usize)>>,
@@ -284,6 +289,8 @@ impl<H: HashKind> Index<H> {
             first: start + skip,
             stride: H::LEN + skip,
             offsets: v2.then_some(start + count * (H::LEN + 4)),
+            cold_offsets: Default::default(),
+            offset_column: Default::default(),
             checksum: Id::from_bytes(checksum.as_ref()).ok_or_else(invalid)?,
             freshened: AtomicBool::new(false),
             opened: Default::default(),
@@ -347,7 +354,16 @@ impl<H: HashKind> Index<H> {
         match (found, inline) {
             (false, _) => Ok(None),
             (true, Some(offset)) => Ok(Some((row, u64::from(offset)))),
-            (true, None) => Ok(Some((row, self.offset(row)?))),
+            (true, None) => {
+                if let Some(table) = self.offsets
+                    && let Some(column) = self.cold_offset_column(table)
+                {
+                    let raw = column.get(row * 4..).and_then(|tail| tail.first_chunk()).ok_or_else(invalid)?;
+                    Ok(Some((row, self.v2_offset(table, u32::from_be_bytes(*raw) as usize)?)))
+                } else {
+                    Ok(Some((row, self.offset(row)?)))
+                }
+            }
         }
     }
     pub fn crc(&self, row: usize) -> Result<Option<u32>> {
@@ -362,6 +378,24 @@ impl<H: HashKind> Index<H> {
         }
         let Some(table) = self.offsets else { return Ok(self.bytes.word(self.first - 4 + i * self.stride)? as u64) };
         self.v2_offset(table, self.bytes.word(table + i * 4)?)
+    }
+
+    fn cold_offset_column(&self, table: usize) -> Option<&[u8]> {
+        const TRAIN: usize = 16;
+        let len = 4 * self.count;
+        if self.bytes.resident() || len > 256 * 1024 {
+            return None;
+        }
+        if let Some(column) = self.offset_column.get() {
+            return column.as_deref();
+        }
+        if self.cold_offsets.fetch_add(1, Ordering::Relaxed) < TRAIN {
+            return None;
+        }
+        // The name buckets and the offset column are disjoint. Keep a
+        // bounded copy from this same pinned descriptor once offsets get hot.
+        // A failed speculative read must not replace an exact row read.
+        self.offset_column.get_or_init(|| self.bytes.read_range(table..table + len).ok()).as_deref()
     }
     fn v2_offset(&self, table: usize, off: usize) -> Result<u64> {
         if off < 0x8000_0000 {

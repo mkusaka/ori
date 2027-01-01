@@ -11,6 +11,41 @@ thread_local! {
 
 pub(super) const DEFAULT_DEPTH: usize = 2048;
 
+/// Reuse allocations across comparisons without retaining decoded entries or proofs.
+#[derive(Default)]
+pub struct TreeDiff {
+    path: Vec<u8>,
+    pool: Vec<Buffers>,
+    stack: Vec<Frame>,
+}
+
+impl TreeDiff {
+    pub fn compare<H: HashKind>(
+        &mut self,
+        store: &impl ReadTrees<H>,
+        old: Option<Id<H>>,
+        new: Option<Id<H>>,
+        mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
+    ) -> Result<()> {
+        self.path.clear();
+        let result = walk_selected(
+            store,
+            (old, new),
+            &mut self.path,
+            &mut emit,
+            DEFAULT_DEPTH,
+            &mut self.pool,
+            &mut self.stack,
+            &|_| true,
+            false,
+        );
+        self.stack.clear();
+        self.pool.retain(|(a, b)| a.capacity().max(b.capacity()) <= 128 * 1024);
+        self.pool.truncate(32);
+        result
+    }
+}
+
 pub fn tree_to_tree<H: HashKind>(
     store: &impl ReadTrees<H>,
     old: Option<Id<H>>,
@@ -40,7 +75,17 @@ pub fn tree_to_tree_with_directories<H: HashKind>(
     max_depth: usize,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
-    walk_selected(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), &|_| true, true)
+    walk_selected(
+        store,
+        (old, new),
+        &mut Vec::new(),
+        &mut emit,
+        max_depth,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &|_| true,
+        true,
+    )
 }
 
 /// Emit a changed directory as one entry when the caller stops descent.
@@ -53,7 +98,17 @@ pub fn tree_to_tree_bounded<H: HashKind>(
     descend: impl Fn(&[u8]) -> bool,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
-    walk_selected(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), &descend, false)
+    walk_selected(
+        store,
+        (old, new),
+        &mut Vec::new(),
+        &mut emit,
+        max_depth,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &descend,
+        false,
+    )
 }
 
 pub(super) type Buffers = (Vec<u8>, Vec<u8>);
@@ -213,7 +268,7 @@ pub(super) fn walk<H: HashKind, R: ReadTrees<H>>(
     max_depth: usize,
     pool: &mut Vec<Buffers>,
 ) -> Result<()> {
-    walk_selected(store, (old, new), path, emit, max_depth, pool, &|_| true, false)
+    walk_selected(store, (old, new), path, emit, max_depth, pool, &mut Vec::new(), &|_| true, false)
 }
 
 // Callbacks are trait objects: callers add tree sources, not copies of the walk.
@@ -225,6 +280,7 @@ fn walk_selected<H: HashKind, R: ReadTrees<H>>(
     emit: &mut dyn FnMut(Change<'_, H>) -> Result<()>,
     max_depth: usize,
     pool: &mut Vec<Buffers>,
+    stack: &mut Vec<Frame>,
     descend: &dyn Fn(&[u8]) -> bool,
     show_directories: bool,
 ) -> Result<()> {
@@ -235,7 +291,6 @@ fn walk_selected<H: HashKind, R: ReadTrees<H>>(
     // A sparse-index comparison may start below the root.
     let prefix = path.len();
     let remaining = max_depth.checked_sub(memchr::memchr_iter(b'/', path).count()).ok_or_else(limit)?;
-    let mut stack = Vec::new();
     let mut next = Some((old, new));
     loop {
         if let Some(pair) = next.take() {

@@ -2,12 +2,11 @@ use super::Patch;
 use crate::stage;
 use fori_core::{Error, HashKind, Id, ObjectDigest, ObjectKind, Result};
 use fori_diff::{
-    Change, Item, ReadTrees,
+    Change, Item, ReadTrees, TreeDiff,
     text::{self, Unified, Workspace},
-    tree_to_tree,
 };
 use fori_odb::ObjectStore;
-use std::{cell::RefCell, io::Write};
+use std::{cell::RefCell, io::Write, ops::Range};
 
 const CACHE_SLOTS: usize = 128;
 const CACHE_TREE_MAX: usize = 64 * 1024;
@@ -23,6 +22,7 @@ pub(crate) struct Fingerprints<'a> {
     path: Vec<u8>,
     lines: Vec<u8>,
     trees: RefCell<Vec<TreeSlot>>,
+    walk: TreeDiff,
 }
 
 #[derive(Default)]
@@ -72,11 +72,12 @@ fn compact(bytes: &mut Vec<u8>) {
     bytes.retain(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
 }
 
-type OwnedChange<H> = (Vec<u8>, Option<Item<H>>, Option<Item<H>>);
+type OwnedChange<H> = (Range<usize>, Option<Item<H>>, Option<Item<H>>);
 
+#[derive(Default)]
 pub(crate) struct Delta<H: HashKind> {
+    paths: Vec<u8>,
     changes: Vec<OwnedChange<H>>,
-    pub(crate) header: Id<H>,
 }
 
 impl Fingerprints<'_> {
@@ -87,21 +88,34 @@ impl Fingerprints<'_> {
         store: &ObjectStore<H>,
         base: Option<Id<H>>,
         tree: Id<H>,
-    ) -> Result<Delta<H>> {
+        delta: &mut Delta<H>,
+    ) -> Result<Id<H>> {
+        delta.paths.clear();
+        delta.changes.clear();
+        if delta.paths.capacity() > 1024 * 1024 || delta.changes.capacity() > 8192 {
+            *delta = Delta::default();
+        }
         let mut patch = Patch::<H>::default();
-        let mut changes = Vec::new();
         self.changes(store, base, tree, |this, change| {
             this.hash_change(store, change, &mut patch, true)?;
-            changes.push((change.path.to_vec(), change.before, change.after));
+            let start = delta.paths.len();
+            delta.paths.extend_from_slice(change.path);
+            delta.changes.push((start..delta.paths.len(), change.before, change.after));
             Ok(())
         })?;
-        Ok(Delta { changes, header: finish(patch)? })
+        finish(patch)
     }
 
-    pub(crate) fn digest<H: HashKind>(&mut self, store: &ObjectStore<H>, delta: Delta<H>) -> Result<Id<H>> {
+    pub(crate) fn digest<H: HashKind>(&mut self, store: &ObjectStore<H>, delta: &Delta<H>) -> Result<Id<H>> {
         let mut patch = Patch::<H>::default();
-        for (path, before, after) in delta.changes {
-            self.hash_change(store, Change { path: &path, before, after, unmerged: false }, &mut patch, false)?;
+        for (range, before, after) in &delta.changes {
+            let path = delta.paths.get(range.clone()).ok_or_else(|| Error::corrupt("patch path offset"))?;
+            self.hash_change(
+                store,
+                Change { path, before: *before, after: *after, unmerged: false },
+                &mut patch,
+                false,
+            )?;
         }
         finish(patch)
     }
@@ -130,8 +144,9 @@ impl Fingerprints<'_> {
         // Neighboring commits often share a comparison tree. Keep only a
         // bounded set of bodies already read through the normal ODB path.
         let mut trees = std::mem::take(&mut self.trees);
+        let mut walk = std::mem::take(&mut self.walk);
         trees.get_mut().resize_with(CACHE_SLOTS, Default::default);
-        let result = tree_to_tree(&RecentTrees(store, &trees), base, Some(tree), |change| {
+        let result = walk.compare(&RecentTrees(store, &trees), base, Some(tree), |change| {
             if let Some(include) = self.include
                 && !include(change.path)?
             {
@@ -140,6 +155,7 @@ impl Fingerprints<'_> {
             changed(self, change)
         });
         self.trees = trees;
+        self.walk = walk;
         result
     }
 

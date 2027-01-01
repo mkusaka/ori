@@ -4276,7 +4276,19 @@ def magic_operands(r):
             yield step(*command, operand)
 
 
+def read_tree_unsafe_names(r):
+    seed(r)
+    blob = r.setup('hash-object', '-w', '--stdin', data=b'target').strip()
+    r.setup('config', 'core.protectNTFS', 'true')
+    for name in (b'.gitmodules', b'.GITMODULES', b'GITMOD~1'):
+        tree = r.setup('mktree', data=b'120000 blob ' + blob + b'\t' + name + b'\n').strip().decode()
+        yield step('read-tree', tree)
+        yield step('read-tree', '--reset', tree)
+        yield step('ls-files', '--stage')
+
+
 cases = {'options.end-of-options': end_of_options,
+         'options.read-tree-unsafe-names': read_tree_unsafe_names,
          'options.magic-operands': magic_operands,
          'options.path-reset-keeps-intent': path_reset_keeps_intent,
          'options.switch-after-squash-conflict': switch_after_squash_conflict,

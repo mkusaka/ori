@@ -76,6 +76,7 @@ pub(super) fn filter<H: HashKind>(
         let mut walk = graph.excluding(&[upstream], &[head], Default::default())?;
         let mut page = Page::default();
         let mut parents = Vec::new();
+        let mut delta = Default::default();
         let need = if plain { Need::Ids } else { Need::Bodies };
         while walk.read_page(need, 256, &mut page)? {
             let bodies = page.bodies().map(|(_, raw)| raw).map(Some).chain(std::iter::repeat(None));
@@ -95,9 +96,9 @@ pub(super) fn filter<H: HashKind>(
                     };
                     pair
                 };
-                let delta = fingerprints.prepare(objects, base, tree)?;
-                let Some(candidates) = local.get_mut(&delta.header) else { continue };
-                let digest = fingerprints.digest(objects, delta)?;
+                let header = fingerprints.prepare(objects, base, tree, &mut delta)?;
+                let Some(candidates) = local.get_mut(&header) else { continue };
+                let digest = fingerprints.digest(objects, &delta)?;
                 for item in candidates {
                     if item.digest.is_none() {
                         item.digest = Some(fingerprints.compute(objects, item.base, item.tree, false)?);

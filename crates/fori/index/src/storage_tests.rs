@@ -26,6 +26,31 @@ fn encoded(version: u32, rows: &[(&[u8], u8)]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[test]
+fn complete_replacement_preserves_encoding_and_rejects_nonadjacent_conflicts() -> Result<()> {
+    let old = entries(4, &[(b"unrelated", 0)])?;
+    let id = hash_object(ObjectKind::Blob, b"replacement")?;
+    let put = |path: &'static [u8]| {
+        Edit::Put(Entry { path, id, stage: 0, mode: 0o100644, stat: StatData::default(), flags: Flags::default() })
+    };
+    let opts = WriteOptions::default();
+    for edits in [
+        [put(b"a"), put(b"a.b"), put(b"a/k")],
+        [put(b"a"), put(b"a.b"), put(b"a/.git")],
+        [put(b"a/z"), put(b"a/z"), put(b"b")],
+    ] {
+        assert!(old.replace_entries(&edits, &opts).is_err());
+    }
+    let edits = [put(b"a.b"), put(b"a/k"), put(b"z")];
+    let mut direct = Vec::new();
+    old.replace_entries(&edits, &opts)?.write(None, &mut direct)?;
+    let mut spliced = Vec::new();
+    old.splice(&[edits[0], edits[1], Edit::Remove(b"unrelated"), edits[2]], &opts)?.write(None, &mut spliced)?;
+    assert_eq!(direct, spliced);
+    assert_eq!(Index::<Sha1>::parse(direct)?.version(), 4);
+    Ok(())
+}
+
 fn parse<H: HashKind>(extensions: &[u8]) -> Result<Index<H>> {
     let mut bytes = b"DIRC\0\0\0\x02\0\0\0\0".to_vec();
     bytes.extend_from_slice(extensions);
