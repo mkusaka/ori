@@ -690,6 +690,47 @@ fn an_editable_lock_cannot_claim_a_replacement_after_the_parent_moves() -> Test 
 }
 
 #[test]
+fn draft_release_and_relocation_require_the_original_directory() -> Test {
+    let root = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let dir = root.path().with_extension("dir");
+    let saved = root.path().with_extension("saved");
+    let destination = root.path().with_extension("destination");
+    fs::create_dir(&dir)?;
+    let draft = TempFile::create(dir.join("draft.lock"), FileMode::Private)?;
+    let mut lock = Lock::take(&dir.join("ref"), FileMode::Private)?.close()?;
+    fs::rename(&dir, &saved)?;
+    fs::create_dir(&dir)?;
+    // Even the same inode at the same name does not restore the reservation.
+    fs::rename(saved.join("draft.lock"), draft.path())?;
+    fs::rename(saved.join("ref.lock"), lock.path())?;
+    assert!(draft.release_private().is_err());
+    assert!(dir.join("draft.lock").exists());
+    assert!(lock.move_parent(&destination).is_err());
+    assert!(!destination.exists());
+    drop(lock);
+    fs::remove_dir_all(&dir)?;
+    fs::remove_dir(saved)?;
+    Ok(())
+}
+
+#[test]
+fn an_unsealed_editable_lock_cannot_relocate_its_directory() -> Test {
+    let root = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let dir = root.path().with_extension("dir");
+    let destination = root.path().with_extension("destination");
+    fs::create_dir(&dir)?;
+    let mut lock = Lock::take(&dir.join("index"), FileMode::Private)?.close()?;
+    let _ = lock.editable_path();
+    assert!(lock.move_parent(&destination).is_err());
+    assert!(!destination.exists());
+    lock.seal_edit()?;
+    lock.move_parent(&destination)?;
+    lock.unlock()?;
+    fs::remove_dir(destination)?;
+    Ok(())
+}
+
+#[test]
 fn moved_locks_follow_the_open_directory_and_inode() -> Test {
     // Parallel tests can exhaust the process-wide parent pin budget before the first lock.
     if std::env::var_os("FORI_TEST_PIN_CHILD").is_none() {

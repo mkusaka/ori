@@ -74,6 +74,22 @@ impl Directory {
         fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR).map_err(|e| Error::io("remove directory", p.leaf, e.into()))
     }
 }
+#[cfg(test)]
+#[test]
+fn an_empty_replacement_directory_is_not_removed() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let path = root.path().join("empty");
+    std::fs::create_dir(&path)?;
+    let stat = fs::stat(&path)?;
+    let planned =
+        Directory { name: b"empty".to_vec(), device: i128::from(stat.st_dev), inode: stat.st_ino, contents: None };
+    std::fs::rename(&path, root.path().join("original"))?;
+    std::fs::create_dir(&path)?;
+    assert!(planned.remove(root.path()).is_err());
+    assert!(path.is_dir());
+    Ok(())
+}
+
 struct Walk<'a, H: HashKind> {
     repo: &'a fori_repo::Repository,
     base: &'a Snapshot<H>,

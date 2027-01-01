@@ -291,6 +291,14 @@ fn keeps_what_changed_after_the_inventory() -> std::result::Result<(), Box<dyn s
     };
     let remove = |plan: &Contents| plan.remove(&parent, OsStr::new("tree"));
 
+    // Even an empty inventory belongs only to the directory it examined.
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty)?;
+    let stat = Identity::of(fs::stat(&empty)?);
+    let wrong = OwnedFd::from(File::open(root.join("admin"))?);
+    let empty = Contents { root: stat, names: Vec::new(), entries: Vec::new() };
+    assert!(empty.clear_submodule(&wrong, &mut |_, _| unreachable!()).is_err());
+
     // A replaced file.
     let (contents, _) = plan()?;
     std::fs::write(root.join("peer"), b"peer")?;

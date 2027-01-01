@@ -768,6 +768,66 @@ impl Appended<'_> {
     }
 }
 
+#[cfg(all(test, unix))]
+mod append_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_requires_a_private_matching_tail_on_a_literal_path() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("fori-append-tail-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("log");
+        let peer = root.join("peer");
+        let guard = root.join("ref.lock");
+        let lock = Lock::take(&root.join("ref"), FileMode::Normal)?;
+        let owner = lock_stamp(&lock)?;
+        for (data, expected, linked, symlink) in [
+            (b"old\nours\n".as_slice(), b"ours\n".as_slice(), false, false),
+            (b"old\npeer\n", b"ours\n", false, false),
+            (b"old\nours\npeer\n", b"ours\n", false, false),
+            (b"old\nours\n", b"ours\n", true, false),
+            (b"old\nours\n", b"ours\n", false, true),
+        ] {
+            fs::write(&path, data).unwrap();
+            if linked {
+                fs::hard_link(&path, &peer).unwrap();
+            }
+            let after = path.symlink_metadata().unwrap();
+            // Reach the same log inode through a newly introduced symlink parent.
+            let redirected;
+            let log = if symlink {
+                std::os::unix::fs::symlink(&root, &peer).unwrap();
+                redirected = peer.join("log");
+                &redirected
+            } else {
+                &path
+            };
+            let append = Appended {
+                path: log,
+                depth: 2,
+                guard: guard.clone(),
+                owner: &owner,
+                after,
+                start: 4,
+                created: false,
+                separator: false,
+                bytes: expected,
+            };
+            let valid = data == b"old\nours\n" && !linked && !symlink;
+            assert_eq!(append.check().is_ok(), !symlink);
+            assert_eq!(append.undo().is_ok(), valid);
+            assert_eq!(fs::read(&path).unwrap(), if valid { b"old\n" } else { data });
+            fs::remove_file(&path).unwrap();
+            if linked || symlink {
+                fs::remove_file(&peer).unwrap();
+            }
+        }
+        drop(lock);
+        fs::remove_dir(root).unwrap();
+        Ok(())
+    }
+}
+
 fn rollback_appends(pending: &mut Vec<Appended<'_>>) {
     for append in pending.drain(..).rev() {
         if let Err(error) = append.undo() {

@@ -127,6 +127,14 @@ mod tests {
         fs::write(&leaf, b"unresolved")?;
         fs::set_permissions(&leaf, Permissions::from_mode(0o751))?;
         let original = File::open(&leaf)?;
+        let dir = open(&root, FLAGS | OFlags::DIRECTORY | OFlags::RDONLY, Mode::empty())?;
+        let draft = Prepared::write(&dir, 0o600, b"new")?;
+        let reserved = root.join(&draft.name);
+        fs::write(&alias, b"peer")?;
+        fs::rename(&alias, &reserved)?;
+        drop(draft);
+        assert_eq!(fs::read(&reserved)?, b"peer");
+        fs::remove_file(reserved)?;
         assert!(replace(&root, path, b"stale", b"new").is_err());
         assert_eq!(fs::read_dir(&root)?.count(), 1);
         fs::hard_link(&leaf, &alias)?;

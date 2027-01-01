@@ -161,6 +161,21 @@ pub(in crate::effects) fn remove_checked(
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn marker_cleanup_refuses_non_regular_inputs_before_removing_anything()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    fs::write(&first, b"operation state")?;
+    std::os::unix::fs::symlink(&first, &second)?;
+    assert!(remove([first.clone(), second.clone()]).is_err());
+    assert_eq!(fs::read(first)?, b"operation state");
+    assert!(second.symlink_metadata()?.is_symlink());
+    Ok(())
+}
+
 // A path-based lock guard would unlink a new session's lock after rename.
 struct Locks<'a> {
     dir: &'a File,

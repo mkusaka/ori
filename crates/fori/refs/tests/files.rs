@@ -2135,6 +2135,87 @@ fn files_sha256() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn deleting_a_packed_ref_keeps_its_loose_directory() -> Test {
+    let repo = fixture("sha1", false, "packed-directory")?;
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let name = RefName::new(b"refs/heads/side")?;
+    let id = store.resolve(name)?.id.ok_or("missing packed ref")?;
+    fs::create_dir(root.join("refs/heads/side"))?;
+    let child = root.join("refs/heads/side/child");
+    fs::write(&child, id.hex().as_bytes())?;
+    let edits =
+        [Edit { name, change: Change::Delete, expected: Expected::Id(id), follow: Follow::NoDeref, message: b"" }];
+    store
+        .prepare(Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Existing,
+            hook: None,
+        })?
+        .commit()?;
+    assert_eq!(store.resolve(name)?.id, None);
+    assert_eq!(fs::read(child)?, id.hex().as_bytes());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn packing_keeps_loose_refs_when_their_coverage_changes() -> Test {
+    struct Replace {
+        target: PathBuf,
+        bytes: Vec<u8>,
+        prepared: usize,
+    }
+    impl TransactionHook for Replace {
+        fn run(&mut self, phase: Phase, _: &[u8]) -> fori_core::Result<()> {
+            if matches!(phase, Phase::Prepared) {
+                self.prepared += 1;
+                if self.prepared == 2 {
+                    fs::write(&self.target, &self.bytes)
+                        .map_err(|e| fori_core::Error::io("change prune coverage", &self.target, e))?;
+                }
+            }
+            Ok(())
+        }
+    }
+    for linked in [false, true] {
+        let repo = fixture("sha1", false, if linked { "linked-prune" } else { "packed-prune" })?;
+        let root = repo.0.join(".git");
+        let store = Files::<Sha1>::new(&root, &root);
+        let loose = root.join("refs/heads/main");
+        let peer = repo.git(&["rev-parse", "main^"]);
+        let target = if linked {
+            let target = root.join("referent");
+            fs::rename(&loose, &target)?;
+            std::os::unix::fs::symlink(&target, &loose)?;
+            target
+        } else {
+            root.join("packed-refs")
+        };
+        let mut hook = Replace { target, bytes: if linked { peer } else { Vec::new() }, prepared: 0 };
+        store.pack_with_hook(true, |key| key == b"refs/heads/main", |_| Ok(None), Some(&mut hook))?;
+        assert_eq!(hook.prepared, 2);
+        assert!(loose.exists(), "loose ref lost with linked={linked}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_a_missing_reflog_does_not_take_its_lock() -> Test {
+    let repo = fixture("sha1", false, "missing-log-lock")?;
+    let root = repo.0.join(".git");
+    let lock = root.join("logs/refs/heads/missing.lock");
+    fs::write(&lock, b"peer")?;
+    let store = Files::<Sha1>::new(&root, &root);
+    store.prune_log(RefName::new(b"refs/heads/missing")?, fori_refs::LogCut::Drop, false)?;
+    assert_eq!(fs::read(lock)?, b"peer");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn a_reservation_replaced_by_the_packed_hook_keeps_the_loose_reference() -> Test {
     struct Replace(PathBuf);
     impl TransactionHook for Replace {
@@ -2238,5 +2319,131 @@ fn a_forced_rename_keeps_a_reflog_replaced_since_it_was_prepared() -> Test {
     assert!(prepared.commit().is_err());
     assert_eq!(fs::read(&log)?, b"peer");
     assert_eq!(store.resolve(old)?.id, Some(id));
+    Ok(())
+}
+
+// An input changed after preparation must stop every publication.
+#[cfg(unix)]
+#[test]
+fn a_rewrite_rechecks_packed_refs_before_publication() -> Test {
+    let repo = fixture("sha1", false, "rewrite-packed")?;
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let branch = RefName::new(b"refs/heads/side")?;
+    let backup = RefName::new(b"refs/original/refs/heads/side")?;
+    let old = store.resolve(branch)?.id.ok_or("missing side")?;
+    let new = store.resolve(RefName::new(b"refs/heads/main")?)?.id.ok_or("missing main")?;
+    let edits = [
+        Edit {
+            name: backup,
+            expected: Expected::Missing,
+            change: Change::Set(old),
+            follow: Follow::NoDeref,
+            message: b"filter-branch: backup",
+        },
+        Edit {
+            name: branch,
+            expected: Expected::Direct(old),
+            change: Change::Set(new),
+            follow: Follow::NoDeref,
+            message: b"filter-branch: rewrite",
+        },
+    ];
+    let prepared = store.prepare(Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: None,
+    })?;
+    let packed = root.join("packed-refs");
+    let bytes = fs::read(&packed)?;
+    fs::remove_file(&packed)?;
+    fs::write(&packed, bytes)?;
+    assert!(prepared.commit().is_err());
+    assert_eq!(store.resolve(branch)?.id, Some(old));
+    assert_eq!(store.resolve(backup)?.id, None);
+    Ok(())
+}
+
+// Git's reflog expiry holds <log>.lock: a deletion that rewrites packed refs must not remove a log under it.
+#[cfg(unix)]
+#[test]
+fn deleting_packed_refs_keeps_every_log_if_one_is_locked() -> Test {
+    let repo = fixture("sha1", false, "locked-log")?;
+    repo.git(&["branch", "other"]);
+    repo.git(&["pack-refs", "--all"]);
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let names = [RefName::new(b"refs/heads/other")?, RefName::new(b"refs/heads/side")?];
+    let edits = names.map(|name| Edit {
+        name,
+        change: Change::Delete,
+        expected: Expected::Any,
+        follow: Follow::NoDeref,
+        message: b"",
+    });
+    let lock = root.join("logs/refs/heads/side.lock");
+    fs::write(&lock, b"peer")?;
+    let result = store
+        .prepare(Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Existing,
+            hook: None,
+        })
+        .and_then(|prepared| prepared.commit());
+    assert!(result.is_err());
+    assert_eq!(fs::read(lock)?, b"peer");
+    for name in ["other", "side"] {
+        assert!(root.join("logs/refs/heads").join(name).is_file(), "{name}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn reftable_checks_the_target_and_the_implicit_head() -> Test {
+    struct Refuse;
+    impl TransactionHook for Refuse {
+        fn check_target(&self, _: usize, _: &[u8]) -> fori_core::Result<()> {
+            Err(fori_core::Error::invalid("not a commit"))
+        }
+        fn run(&mut self, _: Phase, _: &[u8]) -> fori_core::Result<()> {
+            Ok(())
+        }
+    }
+    let repo = fixture("sha1", true, "target-checks")?;
+    let root = repo.0.join(".git");
+    let store = fori_refs::Reftable::<Sha1>::new(&root);
+    let main = RefName::new(b"refs/heads/main")?;
+    let old = store.resolve(main)?.id.ok_or("missing main")?;
+    let new = store.resolve(RefName::new(b"refs/heads/side")?)?.id.ok_or("missing side")?;
+    let set = Edit {
+        name: main,
+        expected: Expected::Id(old),
+        change: Change::Set(new),
+        follow: Follow::NoDeref,
+        message: b"",
+    };
+    let head = Edit {
+        name: RefName::new(b"HEAD")?,
+        expected: Expected::Any,
+        change: Change::Verify,
+        follow: Follow::NoDeref,
+        message: b"",
+    };
+    let mut refuse = Refuse;
+    for (edits, refuse) in [(&[set][..], Some(&mut refuse as &mut dyn TransactionHook)), (&[set, head][..], None)] {
+        let result = store
+            .prepare(Transaction {
+                edits,
+                committer: b"Test <test@example.org> 1700000000 +0000",
+                logs: LogPolicy::Normal,
+                hook: refuse,
+            })
+            .and_then(|prepared| prepared.commit());
+        assert!(result.is_err(), "{}", edits.len());
+        assert_eq!(store.resolve(main)?.id, Some(old));
+    }
     Ok(())
 }

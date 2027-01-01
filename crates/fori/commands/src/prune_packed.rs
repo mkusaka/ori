@@ -431,6 +431,12 @@ mod tests {
             fs::write(&path, b"test")?;
             touched.unlink(&path, None)?;
         }
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(root.join("aa"), &alias)?;
+        let peer = root.join("aa/peer");
+        fs::write(&peer, b"peer")?;
+        assert!(touched.unlink(&alias.join("peer"), None).is_err());
+        assert_eq!(fs::read(peer)?, b"peer");
         fs::rename(root.join("bb"), root.join("saved"))?;
         fs::create_dir(root.join("bb"))?;
         fs::write(root.join("cc/new"), b"writer")?;

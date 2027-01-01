@@ -849,6 +849,178 @@ def table_compact(r):
         r.expect((r.dot / 'reftable' / layer).exists(), 'missing live table')
 
 
+@case('compact-retire-adopted', True)
+@case('compact-retire-saved', True)
+@case('compact-retire-guard', True)
+@case('compact-retire-input', True)
+def compact_retire(r):
+    r.git('config reftable.autoCompact false')
+    for name in ['x', 'y', 'z']:
+        r.git('branch ' + name)
+    tables = r.dot / 'reftable'
+    listing = (tables / 'tables.list').read_bytes()
+    inputs = [tables / name for name in listing.decode().splitlines()]
+    kept = {}
+
+    def peer():
+        if r.exe == GIT:
+            return
+        if r.name.endswith('-adopted'):
+            (tables / 'tables.list').write_bytes(listing)
+        elif r.name.endswith('-saved'):
+            (tables / 'tables.list.prev').write_bytes(listing)
+        else:
+            for table in inputs:
+                path = table if r.name.endswith('-input') else table.with_name(table.name + '.lock')
+                tmp = r.base / 'replacement'
+                tmp.write_bytes(path.read_bytes())
+                tmp.replace(path)
+        kept.update((table, table.stat().st_ino) for table in inputs)
+
+    r.overlap('pack-refs --all', 'after-rename tables.list', 'rev-parse HEAD', pause_candidate=True,
+              receipt=peer, success=(True, True))
+    check(all(table.exists() and table.stat().st_ino == ino for table, ino in kept.items()),
+          'removed a table that was no longer ours to remove')
+    for path in [*tables.glob('*.ref.lock'), tables / 'tables.list.prev']:
+        path.unlink(missing_ok=True)
+
+
+@case('stash-last-retaken')
+def stash_retaken(r):
+    (r.root / 'one').write_text('changed')
+    r.git('stash push -qm one')
+    r.git('pack-refs --all')
+    tip = r.oid('refs/stash')
+    (r.dot / 'refs/stash').write_text(tip + '\n')
+    lock = r.dot / 'refs/stash.lock'
+
+    def peer():
+        if r.exe != GIT:
+            lock.unlink()
+            lock.write_bytes(b'peer')
+
+    r.overlap('stash drop -q', 'after-rename packed-refs', 'rev-parse HEAD', pause_candidate=True,
+              receipt=peer, success=(r.exe == GIT, True))
+    if r.exe != GIT:
+        check(lock.read_bytes() == b'peer' and r.oid('refs/stash') == tip, 'dropped under a foreign lock')
+        lock.unlink()
+        r.run('stash drop -q').check_returncode()
+
+
+@case('rewrite-backup-edited')
+def rewrite_backup(r):
+    r.git('branch x')
+    r.env = dict(r.env, FILTER_BRANCH_SQUELCH_WARNING='1')
+    old = r.oid('x')
+    backup = r.dot / 'refs/original/refs/heads/x'
+
+    def peer():
+        if r.exe != GIT:
+            backup.write_text('0' * len(old) + '\n')
+
+    cmd = ['filter-branch', '-f', '--msg-filter', 'echo rewritten', 'x']
+    # Git's filter-branch is a shell script, which the trace cannot follow.
+    if r.exe != GIT:
+        r.overlap(cmd, 'after-link refs/original/refs/heads/x', 'rev-parse HEAD', pause_candidate=True,
+                  receipt=peer, success=(False, True))
+        check(r.oid('x') == old, 'published past an edited backup')
+        backup.unlink(missing_ok=True)
+    r.run(cmd, exe=r.exe).check_returncode()
+
+
+@case('collector-settings')
+def collector_settings(r):
+    oid = r.git('hash-object -w --stdin', b'unpacked').decode()
+    r.git('pack-objects .git/objects/pack/pack', (oid + '\n').encode())
+    loose = r.dot / 'objects' / oid[:2] / oid[2:]
+    os.utime(loose, (1000000000, 1000000000))
+    for cmd in ('prune', 'prune-packed'):
+        p = r.run('-c core.commitgraph=bogus ' + cmd, exe=r.exe)
+        check(p.returncode == 128 and loose.exists(), (cmd, 'ran with an invalid setting', p.returncode))
+
+
+@case('prune-boundary-moved')
+@case('prune-candidate-moved')
+def prune_moved(r):
+    (r.dot / 'shallow').write_bytes((r.oid('HEAD') + '\n').encode())
+    oids = sorted(r.git('hash-object -w --stdin', text).decode() for text in (b'one', b'two'))
+    first, second = (r.dot / 'objects' / oid[:2] / oid[2:] for oid in oids)
+    order = r.git('prune -n --expire=now').decode().split()
+    if order.index(oids[0]) > order.index(oids[1]):
+        first, second = second, first
+    content = second.read_bytes()
+
+    def peer():
+        if r.exe == GIT:
+            return
+        if r.name == 'prune-boundary-moved':
+            with (r.dot / 'shallow').open('ab') as file:
+                file.write((r.oid('HEAD') + '\n').encode())
+        else:
+            os.utime(second, (1100000000, 1100000000))
+
+    r.overlap('prune --expire=now', 'after-unlink ' + str(first.relative_to(r.dot)), 'rev-parse HEAD',
+              pause_candidate=True, receipt=peer, success=(r.exe == GIT, True))
+    if r.exe != GIT:
+        check(second.read_bytes() == content, 'pruned after its basis changed')
+        r.run('prune --expire=now', exe=r.exe).check_returncode()
+
+
+@case('midx-link-replaced')
+@case('midx-retire-replaced')
+@case('midx-pack-replaced')
+def midx_replaced(r):
+    r.git('repack -adn')
+    write = 'multi-pack-index write --bitmap'
+    directory = r.packs / 'multi-pack-index.d'
+    flat = r.packs / 'multi-pack-index'
+    link, retire = r.name == 'midx-link-replaced', r.name == 'midx-retire-replaced'
+    if link or retire:
+        r.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+        r.git(write + (' --incremental' if retire else ''))
+        del r.env['GIT_TEST_MIDX_WRITE_REV']
+        r.commit('third')
+        r.git('repack -dn')
+    receipts = {}
+
+    def peer():
+        if r.exe == GIT:
+            return
+        if link:
+            paths = list(directory.glob('*.bitmap'))
+        elif retire:
+            paths = list(directory.glob('*.midx'))
+        else:
+            paths = list(r.packs.glob('*.pack'))
+        check(paths, 'nothing to replace')
+        for path in paths:
+            tmp = r.base / 'replacement'
+            tmp.write_bytes(path.read_bytes())
+            tmp.replace(path)
+            receipts[path] = path.stat().st_ino
+
+    cmd = write + (' --incremental' if link else '')
+    if retire:
+        # The chain is the entry point, and goes first.
+        point = 'after-unlink multi-pack-index-chain'
+    elif r.exe == GIT:
+        point = 'rename multi-pack-index-chain' if link else 'rename multi-pack-index'
+    else:
+        point = 'after-link bitmap'
+    if link and r.exe != GIT:
+        # The base is linked first; replace it once the new layer file is linked too.
+        r.overlap(cmd, 'after-link midx', 'rev-parse HEAD', pause_candidate=True, next_gate=('midx', peer),
+                  success=(False, True))
+    else:
+        r.overlap(cmd, point, 'rev-parse HEAD', pause_candidate=True, receipt=peer, success=(r.exe == GIT, True))
+    if r.exe != GIT:
+        check(all(p.exists() and p.stat().st_ino == ino for p, ino in receipts.items()), 'removed a peer file')
+        if link:
+            check(flat.exists() and not (directory / 'multi-pack-index-chain').exists(), 'published over a replaced link')
+        elif not retire:
+            check(not flat.exists(), 'published an index of a replaced pack')
+
+
 @case('head')
 def head(r):
     r.git('branch x')
@@ -2691,6 +2863,33 @@ def index_promise(r):
         check(marker.read_bytes() == b'original\n' and index.exists(), 'incomplete promised pack')
 
 
+@case('adopted-pack-before-index')
+def adopted_pack_before_index(r):
+    oid = r.git('hash-object -w --stdin', b'adopted pack') + b'\n'
+    cmd = '-c pack.writeReverseIndex=true pack-objects .git/objects/pack/pack'
+    first = r.run(cmd, oid, r.exe)
+    first.check_returncode()
+    pack = r.packs / f'pack-{first.stdout.decode().strip()}.pack'
+    idx, rev = pack.with_suffix('.idx'), pack.with_suffix('.rev')
+    idx.unlink()
+    rev.unlink()
+    replacement = r.base / 'pack-replacement'
+    replacement.write_bytes(pack.read_bytes())
+    peer = replacement.stat().st_ino
+
+    def replace():
+        replacement.replace(pack)
+
+    control = r.exe == GIT
+    r.overlap(cmd, 'after-link .idx' if control else 'after-link .rev', 'branch peer',
+              pause_candidate=True, stdin=oid, receipt=replace, success=(control, True))
+    check(pack.stat().st_ino == peer, 'lost replacement pack')
+    check(idx.exists() == control, 'published an index for a different pack generation')
+    if not control:
+        r.run(cmd, oid, r.exe).check_returncode()
+    r.git(['verify-pack', idx])
+
+
 @case('draft-pack')
 @case('draft-keep')
 @case('draft-promisor')
@@ -3239,14 +3438,23 @@ def info_packs(r):
 
 @case('prune')
 @case('prune-packed')
+@case('prune-packed-dry')
 def prune(r):
     blob = r.git('hash-object -w --stdin', b'receipt').decode()
     path = 'objects/' + blob[:2] + '/' + blob[2:]
-    if r.name == 'prune-packed':
+    if r.name.startswith('prune-packed'):
         r.git('pack-objects .git/objects/pack/pack', (blob + '\n').encode())
         # The duplicate must be old enough for both collectors to unlink.
         os.utime(r.dot / path, (1000000000, 1000000000))
-        r.overlap('prune-packed', 'unlink ' + path, 'repack -ad --keep-unreachable', pause_candidate=True)
+        if r.name.endswith('-dry'):
+            loose = r.dot / path
+            before = loose.stat().st_ino, loose.read_bytes()
+            result = r.run('prune-packed -n', exe=r.exe)
+            result.check_returncode()
+            check(result.stdout == f'rm -f .git/{path}\n'.encode(), result.stdout)
+            check((loose.stat().st_ino, loose.read_bytes()) == before, 'dry run removed a loose object')
+        else:
+            r.overlap('prune-packed', 'unlink ' + path, 'repack -ad --keep-unreachable', pause_candidate=True)
     else:
         r.overlap('prune --expire=now', 'after-unlink ' + path, 'hash-object -w --stdin',
                   pause_candidate=True, other_input=b'receipt')

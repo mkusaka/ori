@@ -1454,3 +1454,24 @@ impl Worktree {
         first.map_or(Ok(stats), Err)
     }
 }
+
+#[cfg(test)]
+#[test]
+fn removals_keep_the_startup_directory_and_changed_files() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-removals-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("dir"))?;
+    let mut tree = Worktree::open(&root, &Config::default())?;
+    let missing = || "missing test path";
+    let dir = RepoPath::new(b"dir")?;
+    let stat = tree.stat(dir)?.ok_or_else(missing)?;
+    tree.cwd = fs::stat(root.join("dir"))?;
+    tree.prune_empty(dir, stat)?;
+    assert!(root.join("dir").is_dir());
+    std::fs::write(root.join("file"), b"planned")?;
+    let planned = tree.stat(RepoPath::new(b"file")?)?.ok_or_else(missing)?;
+    std::fs::write(root.join("file"), b"editor change")?;
+    assert!(!tree.remove_cached(b"file", &mut None, Some(planned), 0)?);
+    assert_eq!(std::fs::read(root.join("file"))?, b"editor change");
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

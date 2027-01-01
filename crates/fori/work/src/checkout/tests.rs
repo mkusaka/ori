@@ -152,6 +152,8 @@ fn modes_and_stats_follow_the_written_file() -> TestResult {
     assert_eq!(fs::read(scratch.0.join("dir/script"))?, b"#!/bin/sh\n");
     let (script, link) = (RepoPath::new(b"dir/script")?, RepoPath::new(b"link")?);
     assert!(!tree.discard_written(script, stats[0], b"same size!"));
+    // A file with more than the written bytes is not the written file.
+    assert!(!tree.discard_written(script, stats[0], b"#!/bin/"));
     assert!(!tree.discard_written(script, stats[1], b"#!/bin/sh\n"));
     assert!(!tree.discard_written(link, stats[1], b"elsewhere"));
     assert!(tree.discard_written(link, stats[1], b"dir/script"));
