@@ -12,6 +12,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod walk;
+
 // These are not all visible in a refs/ iteration, even with reftable.
 // ORIG_HEAD records a previous tip, not a live operation. A rebase has
 // its own orig-head below; ordinary resets rely on reflog retention.
@@ -257,9 +259,29 @@ struct Boundaries<H: HashKind> {
 /// Whether a commit is already in a pack.
 type Lookup<'a, H> = &'a dyn Fn(&Id<H>) -> Result<bool>;
 
+struct Walk<'a, H: HashKind, F> {
+    seen: &'a mut HashSet<Id<H>>,
+    order: Vec<Id<H>>,
+    links: F,
+}
+
+impl<H: HashKind, F: FnMut(Id<H>, &mut Vec<Id<H>>) -> Result<()>> walk::Walk<Id<H>, Error> for Walk<'_, H, F> {
+    fn discover(&mut self, id: Id<H>) -> bool {
+        if !self.seen.insert(id) {
+            return false;
+        }
+        self.order.push(id);
+        true
+    }
+
+    fn links(&mut self, id: Id<H>, pending: &mut Vec<Id<H>>) -> Result<()> {
+        (self.links)(id, pending)
+    }
+}
+
 fn expand<H: HashKind>(
     store: &ObjectStore<H>,
-    mut pending: Vec<Id<H>>,
+    pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
     verified: Option<&PackIndex<H>>,
     graph: Option<&Graph<H>>,
@@ -268,12 +290,7 @@ fn expand<H: HashKind>(
 ) -> Result<Vec<Id<H>>> {
     let mut reader = store.reader();
     let mut bytes = Vec::new();
-    let mut order = Vec::new();
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        order.push(id);
+    let links = |id, pending: &mut Vec<Id<H>>| {
         // Placement may use a provisional chain type. Publication still
         // requires the producer to check every source entry, even omissions.
         let packed = match verified {
@@ -284,10 +301,10 @@ fn expand<H: HashKind>(
             && let (Some(graph), Some(index)) = (graph, verified)
         {
             let start = pending.len();
-            if graph.repack_links(id, &mut pending) {
+            if graph.repack_links(id, pending) {
                 // No graph edge can authorize a loose or borrowed object.
                 if pending.iter().skip(start).all(|link| index.find(link).is_ok_and(|pos| pos.is_some())) {
-                    continue;
+                    return Ok(());
                 }
                 pending.truncate(start);
             }
@@ -298,7 +315,7 @@ fn expand<H: HashKind>(
             Some(kind) => kind,
             None => reader.header(&id)?.0,
         };
-        if kind != ObjectKind::Blob {
+        if walk::has_links(kind == ObjectKind::Blob) {
             let actual = reader.read(&id, &mut bytes)?;
             if kind != actual {
                 return Err(Error::corrupt("object type changed while marking"));
@@ -310,13 +327,14 @@ fn expand<H: HashKind>(
                 };
             let mut error = None;
             fsck::links(actual, &bytes, false, |child, expected| {
-                if parents_only && expected == ObjectKind::Tree {
+                if walk::commit_edge(actual == ObjectKind::Commit, parents_only && expected == ObjectKind::Tree) {
                     return;
                 }
                 // A boundary excuses a missing edge, never a locally stored dependency.
                 if boundaries.is_some_and(|b| {
                     b.promisor.contains(&id)
-                        || actual == ObjectKind::Commit && expected == ObjectKind::Commit && b.shallow.contains(&id)
+                        || walk::commit_edge(actual == ObjectKind::Commit, expected == ObjectKind::Commit)
+                            && b.shallow.contains(&id)
                 }) {
                     match store.contains(&child) {
                         Ok(true) => (),
@@ -330,8 +348,11 @@ fn expand<H: HashKind>(
                 return Err(err);
             }
         }
-    }
-    Ok(order)
+        Ok(())
+    };
+    let mut work = Walk { seen, order: Vec::new(), links };
+    walk::drain(pending, &mut work)?;
+    Ok(work.order)
 }
 
 struct Options<'a> {
@@ -1190,6 +1211,57 @@ fn storage_roots<H: HashKind>(
     Ok(true)
 }
 
+mod liveness {
+    use super::{Boundaries, HashKind, HashSet, Id, ObjectStore, Result, expand};
+
+    // There is no constructor from a bitmap, commit graph or placement walk.
+    pub(super) struct Walked<H: HashKind>(HashSet<Id<H>>);
+
+    impl<H: HashKind> Walked<H> {
+        pub(super) fn from_roots(store: &ObjectStore<H>, roots: Vec<Id<H>>, bounds: &Boundaries<H>) -> Result<Self> {
+            let mut live = Self(HashSet::new());
+            live.mark(store, roots, Some(bounds))?;
+            Ok(live)
+        }
+
+        pub(super) fn mark(
+            &mut self,
+            store: &ObjectStore<H>,
+            roots: Vec<Id<H>>,
+            bounds: Option<&Boundaries<H>>,
+        ) -> Result<()> {
+            expand(store, roots, &mut self.0, None, None, bounds, None)?;
+            Ok(())
+        }
+
+        pub(super) fn contains(&self, id: &Id<H>) -> bool {
+            self.0.contains(id)
+        }
+    }
+
+    pub(super) enum Marks<H: HashKind> {
+        Listing(HashSet<Id<H>>),
+        Walked(Walked<H>),
+    }
+
+    impl<H: HashKind> Marks<H> {
+        pub(super) fn mark(&mut self, store: &ObjectStore<H>, roots: Vec<Id<H>>, bounds: &Boundaries<H>) -> Result<()> {
+            match self {
+                Self::Listing(seen) => expand(store, roots, seen, None, None, Some(bounds), None).map(|_| ()),
+                Self::Walked(live) => live.mark(store, roots, Some(bounds)),
+            }
+        }
+
+        pub(super) fn contains(&self, id: &Id<H>) -> bool {
+            match self {
+                Self::Listing(seen) => seen.contains(id),
+                Self::Walked(live) => live.contains(id),
+            }
+        }
+    }
+}
+use liveness::{Marks, Walked};
+
 fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Option<Horizon<H>>) -> Result<ExitStatus> {
     let mut store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
@@ -1272,8 +1344,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         }
         return Err(Error::invalid("unindexed pack during prune"));
     }
-    let mut live = HashSet::new();
-    let walk = |pending, seen: &mut HashSet<_>| expand(&store, pending, seen, None, None, Some(&boundaries), None);
     // prune -n only lists, so a bitmap may answer for it, as in Git. It never
     // selects what is deleted: then every link is read.
     let listed = if opts.dry && prior.is_none() && !partial {
@@ -1282,12 +1352,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     } else {
         None
     };
-    match listed {
-        Some(ids) => live.extend(ids),
-        None => {
-            walk(pending, &mut live)?;
-        }
-    }
+    let mut live = match listed {
+        Some(ids) => Marks::Listing(ids.into_iter().collect()),
+        None => Marks::Walked(Walked::from_roots(&store, pending, &boundaries)?),
+    };
     let mut path = PathBuf::new();
     let mut victims = Vec::new();
     for id in ordered {
@@ -1297,7 +1365,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         let Some(&stamp) = possible.get(&id) else { continue };
         loose_path(root, id, &mut path)?;
         if !stamp.matches(&path) || !available(&path) {
-            walk(vec![id], &mut live)?;
+            live.mark(&store, vec![id], &boundaries)?;
             continue;
         }
         // As in Git, listing reads only the type; removal checks the whole copy.
@@ -1306,7 +1374,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         if let Some(kind) = kind {
             victims.push((id, stamp, kind));
         } else {
-            walk(vec![id], &mut live)?;
+            live.mark(&store, vec![id], &boundaries)?;
         }
     }
     // Catch references, reflogs and staged entries that appeared during the
@@ -1320,9 +1388,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     if !opts.dry && !victims.is_empty() {
         check_ref_writers(ctx)?;
     }
-    walk(roots(ctx, &store)?, &mut live)?;
+    live.mark(&store, roots(ctx, &store)?, &boundaries)?;
     victims.retain(|(id, _, _)| !live.contains(id));
-    let order = if opts.dry { Vec::new() } else { removal_order(&store, &victims)? };
+    let removal = match &mut live {
+        Marks::Walked(live) if !opts.dry => Some((removal_order(&store, &victims)?, live)),
+        _ => None,
+    };
     // Keep Git's enumeration order for reporting, independent of unlink order.
     for &(id, stamp, kind) in &victims {
         loose_path(root, id, &mut path)?;
@@ -1333,6 +1404,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             ctx.line(format!("{id} {}", kind.name()).as_bytes())?;
         }
     }
+    let Some((order, live)) = removal else {
+        return prune_packed::duplicates::<H>(ctx, true);
+    };
     if opts.verbose && !order.is_empty() {
         // The output sink can block indefinitely. Recheck the entire reported
         // plan before unlinking anything, without replaying recent-object hooks.
@@ -1346,7 +1420,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             return Err(changed());
         }
         pending.extend(roots(ctx, &fresh)?);
-        expand(&fresh, pending, &mut live, None, None, Some(&boundaries), None)?;
+        live.mark(&fresh, pending, Some(&boundaries))?;
         if Stamp::get(&shallow)? != prior {
             return Err(Error::invalid("shallow boundary changed"));
         }
@@ -1365,7 +1439,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         let published = crate::repack::archive(ctx, &store, dir, &victims)?;
         // A new root may have appeared during the external pack write.
         check_layout(ctx, true).map_err(|_| Error::invalid("reachability changed during archive"))?;
-        mark(&store, roots(ctx, &store)?, &mut live)?;
+        live.mark(&store, roots(ctx, &store)?, None)?;
         if victims.iter().any(|(id, _, _)| live.contains(id)) {
             return Err(Error::invalid("archive candidate became reachable"));
         }

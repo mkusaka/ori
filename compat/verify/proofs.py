@@ -2275,6 +2275,51 @@ PROOFS = [
         ("entry", "compat/verify/graph_layers.rs", "if dates::missing(word,l.bytes)", "if false", "postcondition not satisfied"),
         ("newest", "compat/verify/graph_layers.rs", "return Some((i,k,a));", "return Some((0,k,a));", "postcondition not satisfied"),
     ]),
+    ("F220", "verus", "compat/verify/fori_prune_walk.rs", set(), [
+        ("drain", "crates/fori/commands/src/prune/walk.rs", "walk.links(id, &mut pending)?;", "",
+         "assertion failed|invariant not satisfied"),
+        ("has_links", "crates/fori/commands/src/prune/walk.rs", "    !stored_blob\n", "    stored_blob\n",
+         "postcondition not satisfied"),
+        ("commit_edge", "crates/fori/commands/src/prune/walk.rs", "    stored_commit && role\n", "    role\n",
+         "postcondition not satisfied"),
+    ]),
+    ("F221", "verus", "compat/verify/fori_deletion.rs", set(), [
+        ("temporary", "crates/fori/commands/src/deletion.rs", "    expiry != 0\n        && old\n", "    old\n",
+         "postcondition not satisfied"),
+        ("temporary", "crates/fori/commands/src/deletion.rs", "            TemporaryKind::Staging { owned } => !owned,",
+         "            TemporaryKind::Staging { owned: _ } => true,", "postcondition not satisfied"),
+        ("temporary", "crates/fori/commands/src/deletion.rs", "    expiry != 0\n        && old\n", "    expiry != 0\n",
+         "postcondition not satisfied"),
+        *(("temporary", "crates/fori/commands/src/deletion.rs",
+           "regular && !reserved && links == 1 && size <= MAX_TEMPORARY_BYTES", weakened,
+           "postcondition not satisfied")
+          for weakened in ("regular && !reserved && size <= MAX_TEMPORARY_BYTES",
+                           "regular && !reserved && links == 1", "regular && links == 1 && size <= MAX_TEMPORARY_BYTES")),
+    ]),
+    ("F222", "verus", "compat/verify/fori_deletion.rs", set(), [
+        ("branch", "crates/fori/commands/src/deletion.rs", "unchanged && !occupied && !matches!(merged, Some(false))",
+         weakened, "postcondition not satisfied")
+        for weakened in ("!occupied && !matches!(merged, Some(false))",
+                         "unchanged && !matches!(merged, Some(false))", "unchanged && !occupied")
+    ]),
+    ("F223", "verus", "compat/verify/fori_deletion.rs", set(), [
+        ("registration", "crates/fori/commands/src/deletion.rs", "missing_checkout && !matches!(old_index, Some(false))",
+         weakened, "postcondition not satisfied")
+        for weakened in ("!matches!(old_index, Some(false))", "missing_checkout")
+    ]),
+    ("F224", "verus", "compat/verify/fori_replace.rs", set(), [
+        ("", "compat/verify/fori_replace.rs", " && pre.holders.dom().is_empty()", "",
+         "could not show invariant `exclusive` on the `post` state"),
+        ("", "compat/verify/fori_replace.rs", "Phase::Read(pre.versions.len())", "Phase::Read(0)",
+         "could not show invariant `coherent` on the `post` state"),
+        ("", "compat/verify/fori_replace.rs", "require(pre.visible == Image::Whole(edit.expected));", "",
+         "could not show invariant `coherent` on the `post` state"),
+        ("", "compat/verify/fori_replace.rs", "    transition!{ write_part(p: bool) {",
+         "    transition!{ write_part(p: bool) {\n        update visible = Image::Part;",
+         "could not show invariant `only_complete_commits_visible` on the `post` state"),
+        ("finish", "crates/fori/refs/src/table/write/publication.rs", "Ok(()) => validate(),", "Ok(()) => Ok(()),",
+         "precondition not satisfied|postcondition not satisfied"),
+    ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
         ("prune", DECISION, "mtime > expire", "mtime < expire", "postcondition not satisfied"),

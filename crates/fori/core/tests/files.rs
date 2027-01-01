@@ -6,6 +6,46 @@ use std::{fs, io::Write, os::unix::process::ExitStatusExt, process::Command};
 type Test = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn replacement_hides_the_draft_from_a_second_writer() -> Test {
+    const CHILD: &str = "TEST_REPLACEMENT_TARGET";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = std::path::Path::new(&path);
+        match Lock::take(path, FileMode::Private) {
+            Err(error) => {
+                assert!(matches!(error.reason(), Reason::Locked(_)));
+                assert_eq!(fs::read(path)?, b"old");
+            }
+            Ok(mut lock) => {
+                let current = fs::read(path)?;
+                assert_eq!(current, b"complete");
+                lock.write_all(&current)?;
+                lock.write_all(b" + peer")?;
+                lock.commit()?;
+            }
+        }
+        return Ok(());
+    }
+    let target = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    fs::write(target.path(), b"old")?;
+    let peer = || {
+        Command::new(std::env::current_exe()?)
+            .args(["--exact", "replacement_hides_the_draft_from_a_second_writer", "--nocapture"])
+            .env(CHILD, target.path())
+            .status()
+    };
+    let mut lock = Lock::take(target.path(), FileMode::Private)?;
+    lock.write_all(b"com")?;
+    assert!(peer()?.success());
+    assert_eq!(fs::read(target.path())?, b"old");
+    lock.write_all(b"plete")?;
+    lock.commit()?;
+    assert!(peer()?.success());
+    assert_eq!(fs::read(target.path())?, b"complete + peer");
+    fs::remove_file(target.path())?;
+    Ok(())
+}
+
+#[test]
 fn directory_visits_preserve_raw_names_across_buffer_refills() -> Test {
     use fori_core::{Directory, directory_names};
     use std::borrow::Cow;

@@ -30,6 +30,7 @@ mod commit_tree;
 mod config;
 mod count_objects;
 mod credential;
+mod deletion;
 mod describe;
 mod diagnose;
 mod diff;

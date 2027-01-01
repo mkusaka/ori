@@ -4236,6 +4236,96 @@ They do not verify I/O, arbitrary damaged directories, graph opening or
 error text. Controls change the overflow boundary, suppress its diagnostic
 and return the base layer index for every hit.
 
+### F220 — object closure for prune
+
+`fori_prune_walk.rs` checks production `commands/src/prune/walk.rs`. For a
+finite ID domain, if the initial marks are closed and `Walk` reports the
+stored edges, `drain` succeeds only with a closed set containing the old
+marks and every supplied root. Discovering a new ID consumes one of the
+finite unmarked IDs; a duplicate consumes a pending entry. The harness's
+`drain_keeps_reachable` calls `drain` and then applies path induction to its
+actual postcondition, excluding the endpoint of any root path from the dead set. Failed
+reads never return a successful walk. `has_links` uses the stored type, and
+`commit_edge` cannot use a declared role to skip an edge of a real tree.
+The prune adapter reads the type by ID, uses the body of each non-blob,
+and passes tree children by ID, not their advertised type. `Walked` has a
+private constructor that only runs this walk without placement shortcuts;
+`Marks::Listing` cannot supply that type to the unlink path.
+
+Status: `partial` (V). The worklist and the type decisions are proved;
+root collection, reader and parser correctness, `HashSet` equality and
+membership, and the adapter's contract are not proved. The graph must be
+stable for a walk (and for reused marks). It is the locally stored graph:
+gitlinks are not dependencies in this repository, and shallow or promisor
+edges may be excused only when their targets are absent. Placement walks
+using commit graphs, pack hints or packed commit cutoffs do not meet this
+contract. This is not a proof of concurrent pruning or of root completeness.
+Controls omit link expansion, invert the stored blob test and use a claimed
+role without the real commit gate. `prune_blob_mode_tree` exercises the
+conflicting modes against the real reader.
+
+### F221–F223 — eligibility of deletion candidates
+
+`fori_deletion.rs` imports production `commands/src/deletion.rs`. Status:
+`proved` (V) for the pure predicates on the observations below; enumeration,
+observation and deletion are outside the proof.
+
+* F221: `temporary` follows `builtin/prune.c` (`remove_temporary_files`,
+  `prune_tmp_file`) and `git-prune`: only at or below the cutoff. The caller
+  supplies a root `tmp_` entry and the age comparison (F02). This client
+  also disallows disabled expiry, staging areas whose owner may still be
+  active, and ordinary entries unless they are single-link regular files
+  within the byte limit and outside reserved namespaces. No process probe,
+  age observation, claim or unlink is proved.
+* F222: `branch` follows `builtin/branch.c` (`delete_branches`,
+  `check_branch_commit`, `branch_merged`) and `git-branch`: reject an occupied
+  branch and require the applicable ancestry result (upstream, otherwise
+  HEAD). Remote, forced, symbolic and broken refs do not require ancestry.
+  Expected-old equality is the condition in `git-update-ref`; this client
+  rechecks the observed target and occupation under the deletion reservation
+  without changing the hook's unconditional old ID. Ancestry, upstream
+  selection and stability of the other branch evidence are not proved.
+* F223: `registration` follows the valid, unlocked backlink case of
+  `should_prune_worktree` in `worktree.c` and `git-worktree`: a missing
+  checkout and either a missing index or one at or below the cutoff (F02).
+  Present nonregular indexes are kept. Explicit removal uses the missing
+  checkout check after removing the checkout, with no age gate. Ownership,
+  locks, changed inventories and ambiguous paths are separate checks (F04).
+
+Controls bypass disabled expiry, age, owner and ordinary-file checks; drop
+occupation, expected old or ancestry checks; and relax the missing checkout
+or index rule.
+
+### F224 — one-file locked replacement with a peer
+
+`fori_replace.rs` uses an inductive state machine (V, `partial`). Either of
+two writers may take each enabled step. Both can stop at any point, leaving
+an orphan lock, or abort while owning it. The invariants establish exclusion,
+a visible image equal to the last complete commit, and a commit history in
+which each update was read at the preceding generation and compared against
+its value. A completed peer update cannot be superseded by a stale plan;
+the model does not restrict what a deliberate update can write.
+
+`take` represents `Lock::take` and the exclusive `openat` in
+`TempFile::create` (`core/src/files.rs`). In `refs/src/table/write.rs`,
+`prepare_inner` takes the list lock before `snapshot` (`read`) and `View::plan`
+(`decide`). `Publication::prepare` writes `tables.list.lock` and closes it
+only after the complete list (`write_part`, `seal`). `compare` represents
+`Installed::check_tables`, including the freshly read bytes versus `original`.
+`Installed::commit_with` passes this comparison and the draft check to
+`publication::finish` (F06), which the harness verifies. Its rename callback
+follows `ClosedLock::commit_or_rollback` to `Guard::publish` and `fs::rename`.
+
+Exclusive creation must work (`O_EXCL` or its equivalent), rename must
+atomically publish the complete draft and release the same name, and every
+writer must use that name and preserve others' locks. Readers use the target,
+not its draft. File I/O, snapshot/cache correctness, the syscall mapping,
+noncooperating writers, paired stacks, machine crashes and durability are
+not proved. A child-process test exercises visibility before and after
+`Lock::commit` and checks that a cooperative peer sees the new base. Model
+controls bypass exclusion, read a stale generation, skip the comparison or
+expose a partial draft. A production control skips the final draft check.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
@@ -4453,7 +4543,8 @@ Until then these are covered by what phase 1 has: the comparison with upstream, 
 
 ## Changes to the list
 
-No property was added, split or dropped.
+* F220–F224: added object closure, stale-temporary eligibility, branch deletion,
+  worktree registration eligibility and one-file replacement with two writers.
 
 * E05, E06: the offset was encoded and decoded within larger functions, and decoded
   in four places. The arithmetic is now in `encode_ofs_delta` and

@@ -403,7 +403,8 @@ impl<'a> OwnedRegistration<'a> {
     }
 
     fn disconnected(&self) -> Result<()> {
-        if !Self::link_absent(self.wt) {
+        // Prune revalidates the index separately; explicit removal has no age gate.
+        if !crate::deletion::registration(Self::link_absent(self.wt), None) {
             return Err(Error::invalid("worktree link still present"));
         }
         self.check()

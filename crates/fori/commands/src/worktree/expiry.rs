@@ -30,21 +30,26 @@ pub(super) struct Expired {
 impl Registration {
     pub(super) fn expired(&self, cutoff: u64) -> Result<Option<Expired>> {
         let file = self.root.join(".git");
-        match file.symlink_metadata() {
-            Ok(_) => return Ok(None),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => (),
+        let missing_checkout = match file.symlink_metadata() {
+            Ok(_) => false,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => true,
             Err(e) => return Err(Error::io("inspect worktree", &file, e)),
-        }
-        let index = self.dir.join("index");
-        match index.symlink_metadata() {
-            Ok(meta) if !meta.is_file() => Ok(None),
-            Ok(meta) => {
-                let stamp = Stamp::from_metadata(&meta);
-                Ok(stamp.older_than_or_equal(cutoff).then_some(Expired { index: Some(stamp) }))
+        };
+        let (index, old) = if missing_checkout {
+            let path = self.dir.join("index");
+            match path.symlink_metadata() {
+                Ok(meta) if !meta.is_file() => (None, Some(false)),
+                Ok(meta) => {
+                    let stamp = Stamp::from_metadata(&meta);
+                    (Some(stamp), Some(stamp.older_than_or_equal(cutoff)))
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => (None, None),
+                Err(e) => return Err(Error::io("inspect worktree index", path, e)),
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some(Expired { index: None })),
-            Err(e) => Err(Error::io("inspect worktree index", index, e)),
-        }
+        } else {
+            (None, None)
+        };
+        Ok(crate::deletion::registration(missing_checkout, old).then_some(Expired { index }))
     }
 }
 

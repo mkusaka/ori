@@ -1,5 +1,6 @@
 //! Housekeeping. Resolve settings and prepare replacements before
 //! advertising a PID; a competing collector must not inherit our cleanup.
+use crate::deletion::{MAX_TEMPORARY_BYTES, TemporaryKind};
 use crate::effects::hooks::{Hook, Outcome};
 use crate::maintenance::{GcTask, background, report};
 use crate::prune_packed::{Stamp, catalogs};
@@ -528,7 +529,6 @@ pub(super) struct Temporary {
 // A write inside an existing fanout does not change the staging root's mtime.
 // Bound the entire plan and the number of descriptors held during descent.
 const STAGING_ENTRIES: usize = 32_768;
-const MAX_TEMPORARY_BYTES: u64 = 16 * 1024 * 1024;
 type StagingTree = std::collections::BTreeMap<OsString, Staged>;
 
 #[derive(PartialEq, Eq)]
@@ -641,33 +641,35 @@ pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporar
             Err(e) => return Err(Error::io("stat temporary", &path, e)),
         };
         let stamp = Stamp::from_metadata(&meta);
-        if !stamp.older_than_or_equal(expiry) {
+        let old = stamp.older_than_or_equal(expiry);
+        if !old {
             continue;
         }
-        if meta.is_dir() && suffix.starts_with(b"objdir-") {
-            // Git's temporary object stores have no owner PID. A paused writer
-            // can leave the entire tree unchanged through every claim check.
-            if suffix.starts_with(b"objdir-incoming-")
-                || suffix.starts_with(b"objdir-transaction-")
-                || suffix.starts_with(b"objdir-remerge-diff-")
-            {
-                continue;
-            }
-            if let Some(rest) = suffix.strip_prefix(b"objdir-fori-")
+        let kind = if meta.is_dir() && suffix.starts_with(b"objdir-") {
+            // A paused owner can leave the entire tree unchanged through every claim check.
+            let owned = if let Some(rest) = suffix.strip_prefix(b"objdir-fori-")
                 && let Ok(rest) = std::str::from_utf8(rest)
                 && let Some((pid, _)) = rest.split_once('-')
                 && let Ok(pid) = pid.parse::<i32>()
                 && pid > 0
                 && let Some(pid) = Pid::from_raw(pid)
-                && test_kill_process(pid) != Err(rustix::io::Errno::SRCH)
             {
-                continue;
+                test_kill_process(pid) != Err(rustix::io::Errno::SRCH)
+            } else {
+                [b"objdir-incoming-".as_slice(), b"objdir-transaction-", b"objdir-remerge-diff-"]
+                    .iter()
+                    .any(|prefix| suffix.starts_with(prefix))
+            };
+            TemporaryKind::Staging { owned }
+        } else {
+            TemporaryKind::Other {
+                regular: meta.is_file(),
+                links: meta.nlink(),
+                size: stamp.len,
+                reserved: [b"obj_".as_slice(), b"objdir-", b"fori_"].iter().any(|s| suffix.starts_with(s)),
             }
-        } else if !meta.is_file()
-            || meta.nlink() != 1
-            || stamp.len > MAX_TEMPORARY_BYTES
-            || [b"obj_".as_slice(), b"objdir-", b"fori_"].iter().any(|s| suffix.starts_with(s))
-        {
+        };
+        if !crate::deletion::temporary(expiry, old, kind) {
             continue;
         }
         let contents = if meta.is_dir() {

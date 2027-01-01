@@ -520,6 +520,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                 continue;
             }
         };
+        let mut merge_evidence = None;
         if let Target::Direct(id, _) = target
             && merge_check
         {
@@ -596,7 +597,8 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                     );
                 }
             }
-            if merged {
+            merge_evidence = Some(merged);
+            if crate::deletion::branch(false, true, merge_evidence) {
                 if let Some(base) = base
                     && bases.insert(base.to_vec(), raw).is_some_and(|prior| prior != raw)
                 {
@@ -632,7 +634,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             messages.push([b"Deleted ".as_slice(), kind.as_bytes(), b" ", short, b" (was ", previous, b")."].concat());
         }
         names.push(refs::UnconditionalDelete(full));
-        observed.push(target);
+        observed.push((target, merge_evidence));
     }
     if crate::refs::duplicate_deletion(&names) {
         return Ok(ExitStatus::Failure);
@@ -676,8 +678,10 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                 return Err(Error::invalid("merge target changed during branch deletion"));
             }
         }
-        for (refs::UnconditionalDelete(name), target) in names.iter().zip(&observed) {
-            if store.read(RefName::for_deletion(name)?)?.as_ref() != Some(target) || occupied.get(name)?.is_some() {
+        for (refs::UnconditionalDelete(name), (target, merged)) in names.iter().zip(&observed) {
+            let unchanged = store.read(RefName::for_deletion(name)?)?.as_ref() == Some(target);
+            let checked_out = unchanged && occupied.get(name)?.is_some();
+            if !crate::deletion::branch(checked_out, unchanged, *merged) {
                 return Err(Error::invalid("branch changed or checked out during deletion"));
             }
         }

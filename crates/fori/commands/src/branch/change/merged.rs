@@ -96,7 +96,7 @@ pub(super) fn run<H: HashKind>(
             continue;
         }
         let Some(base) = ranges::peel(&objects, upstream, &mut scratch)? else { continue };
-        if !history.is_ancestor(tip, base)? {
+        if !crate::deletion::branch(false, true, Some(history.is_ancestor(tip, base)?)) {
             continue;
         }
         if let Some(&(key, value)) = policy.get(row.branch)
@@ -130,9 +130,11 @@ pub(super) fn run<H: HashKind>(
             let occupied = Protected::read(ctx, store, None)?;
             for row in &current {
                 if let Some((name, tip, target, upstream)) = selected.get(row.branch) {
-                    if !check.accepts(name)
-                        || occupied.get(name)?.is_some()
-                        || !matches!(store.read(RefName::new(name)?)?, Some(Target::Direct(id, _)) if id == *tip)
+                    let checked_out = !check.accepts(name) || occupied.get(name)?.is_some();
+                    let unchanged = !checked_out
+                        && matches!(store.read(RefName::new(name)?)?, Some(Target::Direct(id, _)) if id == *tip);
+                    // Only branches with an ancestor witness entered `selected`.
+                    if !crate::deletion::branch(checked_out, unchanged, Some(true))
                         || row.target != *target
                         || row.dangling.contains(&row.target)
                         || for_each_ref::tracking::target_id(store, &row.target)? != Some(*upstream)
