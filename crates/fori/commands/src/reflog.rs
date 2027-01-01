@@ -429,14 +429,26 @@ fn prune<H: HashKind>(
     let mut stores = Vec::new();
     let mut work = Vec::new();
     if all {
-        for wt in crate::worktree::registrations(ctx)? {
+        let registrations =
+            if dry_run { crate::worktree::registrations(ctx)? } else { crate::worktree::stable_registrations(ctx)? };
+        for wt in registrations {
             let current = wt.dir == ctx.repo.layout.git_dir;
             if !single || current {
-                stores.push((current, refs::worktree_store::<H>(ctx, &wt.dir)?));
+                let store = refs::worktree_store::<H>(ctx, &wt.dir)?;
+                stores.push((wt, current, store));
             }
         }
-        for (current, store) in &stores {
-            for name in store.reflog_names()? {
+        for (wt, current, store) in &stores {
+            let changed = || Error::invalid("worktree changed during reflog collection");
+            let generation = crate::fsck::worktree_id(&wt.dir)?;
+            let names = if dry_run {
+                let Some(names) = wt.observe_refs(|| store.reflog_names())? else { continue };
+                names
+            } else {
+                generation.ok_or_else(changed)?;
+                store.reflog_names()?
+            };
+            for name in names {
                 let key = RefName::new(&name)?;
                 if !*current && key.split_scope().0 == fori_refs::Scope::Shared {
                     continue;
@@ -445,7 +457,12 @@ fn prune<H: HashKind>(
                 // Preserve opaque files rather than treating them as empty logs.
                 // A partly damaged log still fails closed during validation.
                 if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
-                    let log = store.reflog_for_edit(key)?;
+                    let log = if dry_run {
+                        let Some(log) = wt.observe_refs(|| store.reflog_for_edit(key))? else { break };
+                        log
+                    } else {
+                        store.reflog_for_edit(key)?
+                    };
                     if log.checked_entries().next().is_some_and(|entry| entry.is_err())
                         && log.entries().next().is_none()
                     {
@@ -464,11 +481,24 @@ fn prune<H: HashKind>(
                             }
                             settings_checked = true;
                         }
-                        policy.cut_with_history(ctx, &**store, key, &mut history)?
+                        if dry_run {
+                            let Some(cut) =
+                                wt.observe_refs(|| policy.cut_with_history(ctx, &**store, key, &mut history))?
+                            else {
+                                break;
+                            };
+                            cut
+                        } else {
+                            policy.cut_with_history(ctx, &**store, key, &mut history)?
+                        }
                     }
                     None => fori_refs::LogCut::Drop,
                 };
-                work.push((&**store, name, Plan::Ready(cut), None));
+                let registration = generation.filter(|_| !*current && !wt.is_main()).map(|stamp| (wt, stamp));
+                work.push((&**store, name, Plan::Ready(cut), None, registration));
+            }
+            if !dry_run && crate::fsck::worktree_id(&wt.dir)? != generation {
+                return Err(changed());
             }
         }
     }
@@ -524,7 +554,7 @@ fn prune<H: HashKind>(
             (Some(selection), None) => Plan::Delete(selection),
             (None, Some(policy)) => Plan::Ready(policy.cut_with_history(ctx, refs, key, &mut history)?),
             (None, None) if drop_log => {
-                if work.iter().any(|(_, name, _, _)| *name == full) {
+                if work.iter().any(|(_, name, ..)| *name == full) {
                     edit_error(format_args!("reflog could not be found: '{}'", String::from_utf8_lossy(input)))?;
                     status = ExitStatus::Negative;
                     continue;
@@ -536,7 +566,7 @@ fn prune<H: HashKind>(
         if matches!(key.split_scope().0, fori_refs::Scope::Linked(_) | fori_refs::Scope::Main) {
             return Err(Error::unsupported("explicit cross-worktree log selector"));
         }
-        work.push((refs, full, cut, Some(name)));
+        work.push((refs, full, cut, Some(name), None));
     }
     drop(history);
     drop(policy);
@@ -566,7 +596,7 @@ fn prune<H: HashKind>(
         };
     // Preflight every distinct log before writing any of them.
     let mut prior = std::collections::HashMap::<Vec<u8>, Deleted<H>>::new();
-    for (step, (refs, name, plan, _)) in work.iter_mut().enumerate() {
+    for (step, (refs, name, plan, _, _)) in work.iter_mut().enumerate() {
         // Check the files writer's namespace before an earlier edit can be published.
         if !dry_run && files && !name.starts_with(b"refs/") {
             let key = RefName::new(name)?;
@@ -586,8 +616,15 @@ fn prune<H: HashKind>(
     }
     let edits = work.len();
     let mut completed = 0usize;
-    for (step, (refs, name, plan, selector)) in work.into_iter().enumerate() {
+    for (step, (refs, name, plan, selector, registration)) in work.into_iter().enumerate() {
         let name = RefName::new(&name)?;
+        let same_worktree = || -> Result<bool> {
+            let Some((wt, stamp)) = registration else { return Ok(true) };
+            Ok(crate::fsck::worktree_id(&wt.dir)? == Some(stamp))
+        };
+        if dry_run && !same_worktree()? {
+            continue;
+        }
         // Reselecting a repeated ordinal or resolving a shorthand can fail
         // after an earlier edit, even before the next writer is called.
         let cut = (|| -> Result<_> {
@@ -642,11 +679,15 @@ fn prune<H: HashKind>(
                     cut = cut.with_log_witness(log);
                 }
             }
-            if !dry_run
-                && let Some(input) = selector
-                && edit_log(ctx, refs, input)?.as_deref() != Some(name.as_bytes())
-            {
-                return Err(Error::invalid("reflog target changed before update"));
+            if !dry_run {
+                if let Some(input) = selector
+                    && edit_log(ctx, refs, input)?.as_deref() != Some(name.as_bytes())
+                {
+                    return Err(Error::invalid("reflog target changed before update"));
+                }
+                if !same_worktree()? {
+                    return Err(Error::invalid("worktree changed before reflog update"));
+                }
             }
             Ok(cut)
         })()

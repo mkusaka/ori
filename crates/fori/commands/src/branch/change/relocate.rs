@@ -3,7 +3,7 @@ use super::{
     protected::{Protected, Reset},
     refs, with_advice,
 };
-use crate::{Context, ExitStatus, worktree::registrations};
+use crate::{Context, ExitStatus, worktree::stable_registrations};
 use fori_core::{Error, HashKind, Result};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 
@@ -116,8 +116,11 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         let mut sources = Vec::new();
         let mut destinations = Vec::new();
         if opts.rename || chain.is_some() {
-            for wt in registrations(ctx)? {
-                let Some(Target::Symbolic(branch)) = store.read(RefName::new(&wt.head)?)? else { continue };
+            for wt in stable_registrations(ctx)? {
+                let target = wt
+                    .observe_refs(|| store.read(RefName::new(&wt.head)?))?
+                    .ok_or_else(|| Error::invalid("worktree changed during branch relocation"))?;
+                let Some(Target::Symbolic(branch)) = target else { continue };
                 if opts.rename && branch == old {
                     sources.push((wt.dir, wt.root));
                 } else if chain.is_some() && branch == new {

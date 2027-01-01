@@ -759,7 +759,7 @@ pub(super) fn merge_preimages<H: HashKind>(
     work: &Worktree,
     base: &Snapshot<H>,
     plan: &Plan<'_, H>,
-) -> Result<Vec<bool>> {
+) -> Result<Vec<Option<Id<H>>>> {
     let removals: std::collections::HashMap<_, _> = plan
         .removals
         .iter()
@@ -778,9 +778,9 @@ pub(super) fn merge_preimages<H: HashKind>(
             && !entry.flags.intent_to_add
             && entry.mode == if file.mode & 0o100 != 0 { 0o100755 } else { 0o100644 }
         {
-            work.matches_blob(*path, *file, entry.id)?
+            work.matches_blob(*path, *file, entry.id)?.then_some(entry.id)
         } else {
-            false
+            None
         };
         proven.push(clean);
     }
@@ -830,7 +830,7 @@ impl<H: HashKind> Prepared<H> {
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
         retain_restored: bool,
-        merge: Option<&[bool]>,
+        merge: Option<&[Option<Id<H>>]>,
         local: bool,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
         let cleanup = self.checkout_cleanup(base, plan, retain_restored, merge, local);
@@ -842,7 +842,7 @@ impl<H: HashKind> Prepared<H> {
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
         retain_restored: bool,
-        merge: Option<&[bool]>,
+        merge: Option<&[Option<Id<H>>]>,
         local: bool,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData], Option<&Snapshot<H>>) + use<H> {
         let merge = merge.map(|proof| {
@@ -850,7 +850,7 @@ impl<H: HashKind> Prepared<H> {
                 .iter()
                 .zip(proof)
                 .filter_map(|((_, change), &clean)| {
-                    matches!(change, fori_work::checkout::Change::Replace(Some(_))).then_some(clean)
+                    matches!(change, fori_work::checkout::Change::Replace(Some(_))).then_some(clean.is_some())
                 })
                 .collect::<Vec<_>>()
         });

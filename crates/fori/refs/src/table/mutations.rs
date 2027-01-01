@@ -1,7 +1,12 @@
 use super::{Snapshot, encode::Delta};
-use crate::{PackedRefs, Peel, Target, parse_loose, transaction::log_record};
+use crate::{PackedRefs, Peel, RefName, RefStore, Target, parse_loose, transaction::log_record};
 use fori_core::{HashKind, Id, Result, Sha1, Sha256};
-use std::cmp::Reverse;
+use std::{
+    cell::RefCell,
+    cmp::Reverse,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[test]
 fn reload_survives_four_compactions_but_does_not_retry_corruption() -> Result<()> {
@@ -17,6 +22,46 @@ fn reload_survives_four_compactions_but_does_not_retry_corruption() -> Result<()
     });
     assert!(failure.is_err());
     assert_eq!(attempts, 6);
+    Ok(())
+}
+
+thread_local! {
+    static REPLACE_LIST: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+}
+
+pub(super) fn after_list_open(path: &Path) {
+    REPLACE_LIST.with_borrow_mut(|replacement| {
+        if replacement.as_ref().is_some_and(|(live, _)| live == path) {
+            let (_, draft) = replacement.take().expect("armed table list replacement");
+            fs::rename(draft, path).expect("replace opened table list");
+        }
+    });
+}
+
+#[test]
+fn lookup_restarts_after_the_open_table_list_is_replaced() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("fori-list-generation-{}", std::process::id()));
+    let table = dir.join("reftable");
+    fs::create_dir_all(&table)?;
+    let path = table.join("tables.list");
+    let draft = table.join("draft");
+    let head = RefName::new(b"HEAD")?;
+    let new = Id::<Sha1>::parse("ab".repeat(20).as_bytes())?;
+    let mut delta = Delta::<Sha1>::default();
+    delta.refs.insert(b"HEAD".to_vec(), (1, Some(Target::Symbolic(b"refs/heads/unborn".to_vec()))));
+    fs::write(table.join("old.ref"), delta.encode(1, 1, super::Settings::default())?)?;
+    delta.refs.insert(b"HEAD".to_vec(), (2, Some(Target::Direct(new, Peel::Unknown))));
+    fs::write(table.join("new.ref"), delta.encode(2, 2, super::Settings::default())?)?;
+    for display in [false, true] {
+        fs::write(&path, b"old.ref\n")?;
+        fs::write(&draft, b"new.ref\n")?;
+        REPLACE_LIST.set(Some((path.clone(), draft.clone())));
+        let store = super::Reftable::<Sha1>::new(&dir);
+        let got = if display { store.resolve_for_display(head) } else { store.resolve(head) };
+        assert!(REPLACE_LIST.take().is_none(), "lookup must open the armed manifest");
+        assert_eq!(got?.id, Some(new), "the old member still exists but is no longer advertised");
+    }
+    fs::remove_dir_all(dir)?;
     Ok(())
 }
 

@@ -4389,6 +4389,57 @@ def merge_preimage(base, trace):
     r.git('fsck --strict')
 
 
+def stash_pop_preimage(base, trace):
+    restore = None
+    for state in ('control', 'blocked', 'missing', 'changed'):
+        r = Repo(base/state, FORI, trace, False)
+        (r.root/'one').write_bytes(b'stashed conflict\n')
+        (r.root/'two').write_bytes(b'stashed output\n')
+        r.git('stash push -q')
+        saved_stash = r.oid('stash')
+        (r.root/'one').write_bytes(b'current conflict\n')
+        r.git('commit -qam current')
+        two = r.root/'two'
+        original = two.read_bytes()
+        oid = r.oid(':two')
+        blob = r.dot/'objects'/oid[:2]/oid[2:]
+        compressed = blob.read_bytes()
+        log, hit = r.base/'events', r.base/'injected'
+        log.touch()
+        r.trace = dict(trace, OV_IO_LOG=str(log))
+        if state in ('blocked', 'missing'):
+            r.trace.update(OV_IO_OP='rename', OV_IO_NTH=str(restore[1]), OV_IO_ERR=str(errno.EEXIST), OV_IO_HIT=str(hit))
+        blocker = r.dot/'AUTO_MERGE.lock'
+        with two.open('ab', buffering=0) as old:
+            def interfere():
+                check(two.read_bytes() == b'stashed output\n', 'stash output was not installed')
+                if state == 'changed':
+                    old.write(b'late input\n')
+                if state == 'missing':
+                    blob.unlink()
+                blocker.write_bytes(b'peer lock')
+            status = r.overlap('stash pop -q', 'create AUTO_MERGE.lock', 'rev-parse HEAD', pause_candidate=True,
+                               held=['index.lock'], receipt=interfere, success=(False, True))
+        stderr = r.gated_stderr
+        check(status == (128, 0) and not r.errors and blocker.read_bytes() == b'peer lock', (status, stderr, r.errors))
+        check(r.oid('stash') == saved_stash, 'failed pop dropped the stash')
+        stages = list(r.dot.glob('.fori-stage-*'))
+        if state == 'control':
+            restore, = [s for s in io_errors.sites(log, r.root) if s[0] == 'rename' and s[2] == 'two']
+            check(two.read_bytes() == original and not stages, stderr)
+        elif state == 'blocked':
+            check(hit.is_dir() and not stages and r.git('show :two') + b'\n' == original, stderr)
+        elif state == 'missing':
+            kept, = [p for stage in stages for p in stage.iterdir() if p.read_bytes() == original]
+            check(hit.is_dir() and os.fsencode(kept) in stderr, stderr)
+            blob.write_bytes(compressed)
+        else:
+            kept, = [p for stage in stages for p in stage.iterdir() if p.read_bytes() == original + b'late input\n']
+            check(os.fsencode(kept) in stderr and two.read_bytes() == b'stashed output\n', stderr)
+        blocker.unlink()
+        r.git('fsck --strict')
+
+
 def merge_retirement(base, trace):
     seed = Repo(base/'seed', FORI, trace, False)
     seed.git('switch -qc side')
@@ -5498,6 +5549,7 @@ if __name__ == '__main__':
         racy_publication(root/'racy')
         print('racy index preparation and failed clean filter recovery passed')
         merge_preimage(root/'merge-preimage', trace)
+        stash_pop_preimage(root/'stash-pop-preimage', trace)
         print('Failed merge stage and index publication restored clean files and kept peer edits')
         merge_retirement(root/'retirement', trace)
         print('Merge output write, close, retirement and persistent disk failures kept tracked preimages')

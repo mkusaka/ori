@@ -15,18 +15,18 @@ fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -
     let path = dir.join("tables.list");
     super::reload(|| {
         tables.truncate(start);
-        let (list, _) = super::read_list(&path)?;
+        let Some((list, _)) = super::list_generation(&path)? else { return Ok(None) };
         let mut pins = Pins::default();
         let mut previous = None;
         for (index, name) in super::list_names(&list, false)?.enumerate() {
             let file = dir.join(name);
             let (fd, stamp) = match fori_core::open_regular(&file) {
                 Ok(opened) => opened,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        && super::read_list(&path).is_ok_and(|(new, _)| new != list) =>
-                {
-                    return Ok(None);
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if super::list_generation(&path)?.is_none_or(|(new, _)| new != list) {
+                        return Ok(None);
+                    }
+                    return Err(Error::io("open reftable", file, e));
                 }
                 Err(e) => return Err(Error::io("open reftable", file, e)),
             };

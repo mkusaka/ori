@@ -127,6 +127,61 @@ pub(super) fn after_index(path: &Path) {
 }
 
 #[test]
+fn verify_bitmap_coverage() -> Result<(), Box<dyn std::error::Error>> {
+    verify_coverage(false)
+}
+
+#[test]
+fn verify_cruft_coverage() -> Result<(), Box<dyn std::error::Error>> {
+    verify_coverage(true)
+}
+
+fn verify_coverage(cruft: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    let temp = crate::effects::claim::Claimed::scratch(None)?;
+    {
+        let root = temp.path().join(if cruft { "cruft" } else { "bitmap" });
+        fs::create_dir(&root)?;
+        git(&root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+        git(&root, &["commit", "--allow-empty", "-qm", "live"]);
+        git(&root, &["repack", "-ad"]);
+        fs::write(root.join("payload"), b"unreachable payload\n")?;
+        let blob = String::from_utf8(git(&root, &["hash-object", "-w", "payload"]))?;
+        let packs = root.join(".git/objects/pack");
+        let ordinary = fs::read_dir(&packs)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "pack"))
+            .ok_or("ordinary pack")?;
+        let args: &[&str] = if cruft {
+            git(&root, &["repack", "-d", "--cruft"]);
+            &["repack", "-d", "--cruft", "--combine-cruft-below-size=1"]
+        } else {
+            git(&root, &["update-ref", "refs/tags/blob", blob.trim()]);
+            git(&root, &["repack", "-d"]);
+            git(&root, &["update-ref", "-d", "refs/tags/blob"]);
+            &["repack", "--write-midx", "--write-bitmap-index"]
+        };
+        let pack = fs::read_dir(&packs)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p != &ordinary && p.extension().is_some_and(|e| e == "pack"))
+            .ok_or("coverage pack")?;
+        let mut data = fs::read(&pack)?;
+        let last_body_byte = data.len() - 21;
+        data[last_body_byte] ^= 1;
+        let replacement = packs.join("replacement");
+        fs::write(&replacement, data)?;
+        fs::rename(replacement, pack)?;
+        let argv =
+            ["-C".into(), root.into_os_string()].into_iter().chain(args.iter().map(Into::into)).collect::<Vec<_>>();
+        let error = crate::options::dispatch(&argv, &mut std::io::sink()).expect_err("unread corrupt pack member");
+        assert!(error.to_string().contains("bad packed object CRC"), "{args:?}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn recheck_between_unlinks() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-retire-test-{}", std::process::id()));
     for action in ["keep", "catalog", "replacement"] {

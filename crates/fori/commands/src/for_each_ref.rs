@@ -999,7 +999,8 @@ fn list<H: HashKind>(
             {
                 head.name.clone()
             } else {
-                refs.resolve(RefName::new(&wt.head)?)?.name
+                let Some(head) = wt.resolve_head(&*refs)? else { continue };
+                head.name
             };
             if name.starts_with(b"refs/heads/") {
                 worktrees.insert(name, wt.root);

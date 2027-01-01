@@ -285,7 +285,7 @@ pub(crate) fn other_heads<H: HashKind>(
     }
     for wt in crate::worktree::registrations(ctx)? {
         if wt.dir != layout.git_dir
-            && let Some(id) = refs.resolve(fori_refs::RefName::new(&wt.head)?)?.id
+            && let Some(id) = wt.resolve_head(refs)?.and_then(|head| head.id)
         {
             visit(&wt.head, id)?;
         }
@@ -556,14 +556,15 @@ impl<H: HashKind> Range<H> {
                 return Ok(None);
             }
             b"--reflog" if glob.is_none() => {
-                if ctx.repo.layout.common_dir.join("worktrees").is_dir() {
+                let layout = &ctx.repo.layout;
+                let display = matches!(self.access, Access::Display);
+                if !display && layout.common_dir.join("worktrees").is_dir() {
                     return Err(Error::unsupported("reflog tips across linked worktrees"));
                 }
-                let refs = revision::refs::<H>(&ctx.repo.layout)?;
+                let refs = revision::refs::<H>(layout)?;
                 let mut seen = std::collections::HashSet::new();
                 let mut bytes = Vec::new();
-                for name in refs.reflog_names()? {
-                    let log = refs.reflog(fori_refs::RefName::new(&name)?)?;
+                let mut add = |log: fori_refs::Reflog<H>| -> Result<()> {
                     for entry in log.checked_entries() {
                         let entry = entry?;
                         for id in [entry.old, entry.new] {
@@ -574,6 +575,26 @@ impl<H: HashKind> Range<H> {
                                 self.label(commit, b"");
                                 self.pending.push(commit);
                                 self.side(false).push(commit);
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                for name in refs.reflog_names()? {
+                    add(refs.reflog(fori_refs::RefName::new(&name)?)?)?;
+                }
+                if display {
+                    for wt in crate::worktree::registrations(ctx)? {
+                        if wt.dir == layout.git_dir {
+                            continue;
+                        }
+                        let refs = crate::fsck::worktree_refs::<H>(layout, &wt.dir);
+                        let Some(names) = wt.observe_refs(|| refs.reflog_names())? else { continue };
+                        for name in names {
+                            let key = fori_refs::RefName::new(&name)?;
+                            if key.split_scope().0 != fori_refs::Scope::Shared {
+                                let Some(log) = wt.observe_refs(|| refs.reflog(key))? else { break };
+                                add(log)?;
                             }
                         }
                     }

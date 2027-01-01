@@ -60,13 +60,124 @@ impl Registration {
         self.main
     }
 
-    /// The name HEAD leads to, or nothing if another writer removed this worktree since it was listed.
-    pub(crate) fn head_branch<H: HashKind>(&self, store: &dyn RefStore<H>) -> Result<Option<Vec<u8>>> {
-        match store.resolve(RefName::new(&self.head)?) {
-            Ok(resolved) => Ok(Some(resolved.name)),
-            Err(e) if e.is_not_found() && !self.main && !self.root.join(".git").exists() => Ok(None),
-            Err(e) => Err(e),
+    /// Do not hide failures in the shared store when a linked worktree goes away.
+    pub(crate) fn observe_refs<T>(&self, mut read_refs: impl FnMut() -> Result<T>) -> Result<Option<T>> {
+        let mut result = read_refs();
+        if !self.main
+            && let Err(e) = &result
+            && e.is_not_found()
+            && let fori_core::Reason::Io { path, .. } = e.reason()
+            && path == &self.dir.join("reftable/tables.list")
+            && !absent(path)?
+        {
+            result = read_refs();
         }
+        if !self.main {
+            match &result {
+                Ok(_) if absent(&self.dir.join("gitdir"))? => return Ok(None),
+                Err(e) if e.is_not_found() => {
+                    if let fori_core::Reason::Io { path, .. } = e.reason()
+                        && path.starts_with(&self.dir)
+                        && (absent(&self.dir.join("gitdir"))?
+                            || path == &self.dir.join("reftable/tables.list")
+                                && (absent(&self.root.join(".git"))?
+                                    || crate::effects::registration::link_data(&self.dir.join("locked"))?.as_deref()
+                                        == Some(b"initializing")))
+                    {
+                        return Ok(None);
+                    }
+                }
+                _ => (),
+            }
+        }
+        result.map(Some)
+    }
+
+    pub(crate) fn resolve_head<H: HashKind>(&self, store: &dyn RefStore<H>) -> Result<Option<fori_refs::Resolved<H>>> {
+        self.observe_refs(|| store.resolve(RefName::new(&self.head)?))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn head_observation_distinguishes_retirement_from_damage() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp = crate::effects::claim::Claimed::scratch(None)?;
+    let common = temp.path().join("common");
+    let dir = common.join("worktrees/linked");
+    let root = temp.path().join("checkout");
+    fs::create_dir_all(&dir)?;
+    fs::create_dir(&root)?;
+    fs::write(root.join(".git"), b"gitdir: registration\n")?;
+    fs::write(dir.join("gitdir"), b"checkout/.git\n")?;
+    let wt = Registration { dir, root, head: b"worktrees/linked/HEAD".to_vec(), main: false, bare: false };
+    let store = fori_refs::Reftable::<Sha256>::new(&common);
+    assert!(wt.resolve_head(&store).is_err());
+    fs::write(wt.dir.join("locked"), b"initializing\n")?;
+    assert!(wt.resolve_head(&store)?.is_none());
+    fs::remove_file(wt.dir.join("locked"))?;
+    fs::create_dir(wt.dir.join("reftable"))?;
+    fs::write(wt.dir.join("reftable/tables.list"), b"")?;
+    assert!(wt.resolve_head(&store)?.is_some());
+    fs::remove_file(wt.dir.join("gitdir"))?;
+    assert!(read(&wt.dir.join("gitdir"))?.is_none());
+    assert!(stable_backlink(&wt.dir.join("gitdir")).is_err());
+    fs::rename(&wt.dir, temp.path().join("retired"))?;
+    assert!(wt.resolve_head(&store)?.is_none());
+    assert!(wt.observe_refs(|| store.read(RefName::new(b"refs/heads/main")?)).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn switch_during_linked_reftable_initialization() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp = crate::effects::claim::Claimed::scratch(None)?;
+    let root = temp.path().join("repo");
+    fs::create_dir(&root)?;
+    let run = |args: &[&str]| -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        let argv = [
+            "-C".into(),
+            root.clone().into_os_string(),
+            "-c".into(),
+            "user.name=Test".into(),
+            "-c".into(),
+            "user.email=test@example.org".into(),
+        ]
+        .into_iter()
+        .chain(args.iter().map(Into::into))
+        .collect::<Vec<_>>();
+        let status = crate::options::dispatch(&argv, &mut output)?;
+        assert_eq!(status, ExitStatus::Success, "{args:?}");
+        Ok(output)
+    };
+    run(&["init", "-q", "-b", "main", "--ref-format=reftable", "--object-format=sha256"])?;
+    run(&["commit", "-qm", "initial", "--allow-empty"])?;
+    run(&["branch", "target"])?;
+    run(&["branch", "keep"])?;
+    let dir = root.join(".git/worktrees/linked");
+    let linked = temp.path().join("linked");
+    fs::create_dir_all(&dir)?;
+    fs::create_dir(&linked)?;
+    fs::write(dir.join("locked"), b"initializing\n")?;
+    fs::write(dir.join("gitdir"), [linked.join(".git").as_os_str().as_bytes(), b"\n"].concat())?;
+    fs::write(dir.join("commondir"), b"../..\n")?;
+    fs::write(linked.join(".git"), [b"gitdir: ", dir.as_os_str().as_bytes(), b"\n"].concat())?;
+    // The peer has published its linking files but has not created its stack yet.
+    run(&["switch", "-q", "target"])?;
+    assert_eq!(run(&["symbolic-ref", "HEAD"])?, b"refs/heads/target\n");
+    fs::remove_file(dir.join("gitdir"))?;
+    // An abandoned registration does not block the others for good.
+    for args in [["branch", "-D", "keep"], ["reflog", "expire", "--all"], ["branch", "-m", "other"]] {
+        run(&args)?;
+    }
+    Ok(())
+}
+
+fn absent(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(Error::io("inspect worktree metadata", path, e)),
     }
 }
 
@@ -127,6 +238,23 @@ pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
     enumerate(ctx, None, read)
 }
 
+pub(crate) fn stable_registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
+    let stable = crate::fsck::while_registered(&ctx.repo.layout, || enumerate(ctx, None, stable_backlink));
+    // Nobody is completing it: like Git, pass over a registration without a backlink.
+    stable.or_else(|_| registrations(ctx))
+}
+
+fn stable_backlink(path: &Path) -> Result<Option<Vec<u8>>> {
+    let changed = || Error::invalid("worktree backlink changed during discovery");
+    let dir = path.parent().ok_or_else(changed)?;
+    let generation = crate::fsck::worktree_id(dir)?.ok_or_else(changed)?;
+    let link = read(path)?.filter(|link| !link.is_empty()).ok_or_else(changed)?;
+    if crate::fsck::worktree_id(dir)? != Some(generation) {
+        return Err(changed());
+    }
+    Ok(Some(link))
+}
+
 fn enumerate(
     ctx: &Context<'_>,
     prune: Option<bool>,
@@ -173,7 +301,12 @@ fn enumerate(
                 eprintln!("Skipping worktrees/{}: {reason}", item.file_name().to_string_lossy());
             }
         };
-        if !item.file_type().map_err(|e| Error::io("inspect worktree", &dir, e))?.is_dir() {
+        let kind = match item.file_type() {
+            Ok(kind) => kind,
+            Err(e) if !pruning && e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io("inspect worktree", &dir, e)),
+        };
+        if !kind.is_dir() {
             skip("not a valid directory");
             continue;
         }
@@ -253,8 +386,8 @@ fn check_branch_in<H: HashKind>(
         if wt.bare || skip == Some(wt.dir.as_path()) {
             continue;
         }
-        let Some(head) = wt.head_branch(store)? else { continue };
-        let mut occupied = head == branch;
+        let Some(head) = wt.resolve_head(store)? else { continue };
+        let mut occupied = head.name == branch;
         let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
         for file in ["rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"] {
             if file == "BISECT_START" && !wt.dir.join("BISECT_LOG").exists() {
@@ -326,7 +459,7 @@ fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool, cutoff: u64) -> Re
         if wt.bare {
             label.extend_from_slice(b"(bare)");
         } else {
-            let (id, raw) = listed_head(&*store, &wt.head)?;
+            let Some((id, raw)) = wt.observe_refs(|| listed_head(&*store, &wt.head))? else { continue };
             short.extend_from_slice(crate::revision::abbreviated(&objects, id, &id.hex(), min)?);
             abbrev = abbrev.max(short.len());
             match raw {
@@ -376,14 +509,19 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, zero: bool, cutoff: u64) -> Result<E
     let mut out = Vec::new();
     let end = if zero { 0 } else { b'\n' };
     for wt in registrations(ctx)? {
+        let head = if wt.bare {
+            None
+        } else {
+            let Some(head) = wt.observe_refs(|| listed_head(&*store, &wt.head))? else { continue };
+            Some(head)
+        };
         out.extend_from_slice(b"worktree ");
         out.extend_from_slice(wt.root.as_os_str().as_bytes());
         out.push(end);
         if wt.bare {
             out.extend_from_slice(b"bare");
             out.push(end);
-        } else {
-            let (id, raw) = listed_head(&*store, &wt.head)?;
+        } else if let Some((id, raw)) = head {
             out.extend_from_slice(b"HEAD ");
             out.extend_from_slice(id.hex().as_bytes());
             out.push(end);

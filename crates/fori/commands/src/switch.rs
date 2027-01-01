@@ -3118,10 +3118,10 @@ fn install_checked<H: HashKind>(
     }
     if local {
         save_inputs(&mut work)?;
-    } else if let Some(proven) = preimages.filter(|v| v.iter().any(|&b| b)) {
+    } else if let Some(proven) = preimages.as_deref().filter(|v| v.iter().any(Option::is_some)) {
         let dir = crate::effects::claim::Claimed::create(&ctx.repo.layout.git_dir)?;
         let pin = dir.directory_handle()?.try_clone().map_err(|e| Error::io("pin merge inputs", dir.path(), e))?;
-        work.save_merge_inputs(pin, dir.path(), &plan, &proven);
+        work.save_merge_inputs(pin, dir.path(), &plan, proven);
         // Never recursively clean up a disputed input, even during unwind.
         dir.retain();
     }
@@ -3206,7 +3206,14 @@ fn install_checked<H: HashKind>(
         crate::restore::finish_inputs(&mut work, true, result)?;
         return Ok(true);
     }
-    let released = work.release_inputs(result.is_ok() && !failed_strategy);
+    let mut reader = None;
+    let mut bytes = Vec::new();
+    let released = work.release_merge_inputs(result.is_ok() && !failed_strategy, |slot| {
+        let Some(id) = preimages.as_ref().and_then(|ids| ids.get(slot).copied().flatten()) else { return false };
+        bytes.clear();
+        reader.get_or_insert_with(|| objects.reader()).read(&id, &mut bytes).is_ok_and(|kind| kind == ObjectKind::Blob)
+            && fori_core::hash_object::<H>(ObjectKind::Blob, &bytes).is_ok_and(|actual| actual == id)
+    });
     if result.is_err()
         && let Err(e) = &released
     {

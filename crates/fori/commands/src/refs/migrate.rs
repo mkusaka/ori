@@ -51,7 +51,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         eprintln!("error: repository already uses '{}' format", String::from_utf8_lossy(target));
         return Ok(ExitStatus::Negative);
     }
-    if ctx.repo.layout.git_dir != ctx.repo.layout.common_dir || crate::worktree::registrations(ctx)?.len() > 1 {
+    if ctx.repo.layout.git_dir != ctx.repo.layout.common_dir || crate::worktree::stable_registrations(ctx)?.len() > 1 {
         eprintln!("error: migrating repositories with worktrees is not supported yet");
         return Ok(ExitStatus::Negative);
     }

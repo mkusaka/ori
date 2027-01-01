@@ -46,6 +46,7 @@ struct Pruned {
 #[derive(Default)]
 struct Slot {
     leaf: String,
+    proof: usize,
     deletion: bool,
     parent: OnceLock<Identity>,
     moved: OnceLock<Input>,
@@ -72,14 +73,14 @@ impl Preimages {
         directory: File,
         location: PathBuf,
         plan: &Plan<'_, H>,
-        proven: &[bool],
+        proven: impl IntoIterator<Item = bool>,
         local: bool,
     ) -> Self {
         let mut slots = BTreeMap::new();
         // Preserve existing output slot numbers when the merge also deletes paths.
         let mut outputs = 0usize..;
         let mut deletions = plan.files.len()..;
-        for ((path, change), &keep) in plan.edits.iter().zip(proven) {
+        for (proof, ((path, change), keep)) in plan.edits.iter().zip(proven).enumerate() {
             let (index, deletion) = match change {
                 Change::Replace(Some(item)) => {
                     let index = outputs.next();
@@ -92,7 +93,8 @@ impl Preimages {
                 _ => continue,
             };
             if keep && let Some(i) = index {
-                slots.insert(path.as_bytes().to_vec(), Slot { leaf: i.to_string(), deletion, ..Slot::default() });
+                slots
+                    .insert(path.as_bytes().to_vec(), Slot { leaf: i.to_string(), proof, deletion, ..Slot::default() });
             }
         }
         if local && slots.len() != plan.removals.len() {
@@ -435,20 +437,29 @@ impl Preimages {
         fs::unlinkat(&self.directory, source, AtFlags::empty())
     }
 
-    pub(super) fn release(self, published: bool) -> Result<()> {
+    pub(super) fn release(self, published: bool, mut backed: impl FnMut(usize) -> bool) -> Result<()> {
         let mut error = None;
         for (name, slot) in &self.slots {
-            let result = match (slot.restored.get(), self.stat(slot)) {
-                (Some(Err(e)), _) => Err(*e),
+            let restored = slot.restored.get();
+            let blocked = !self.local && matches!(restored, Some(Err(Errno::EXIST | Errno::AGAIN)));
+            let result = match (restored, self.stat(slot)) {
+                (Some(Err(e)), _) if self.local => Err(*e),
                 (_, Err(Errno::NOENT)) => continue,
-                (None, Ok(_))
-                    if order::release(self.local, published, slot.opened.get().is_some(), slot.deletion)
+                (_, Ok(_))
+                    if (blocked
+                        || restored.is_none()
+                            && order::release(self.local, published, slot.opened.get().is_some(), slot.deletion))
                         && let Some(&held) = slot.moved.get() =>
                 {
-                    self.change_link(slot, held, true, |_| {
+                    self.change_link(slot, held, true, |current| {
+                        // The editor may have changed the saved inode during the object read.
+                        if blocked && (!backed(slot.proof) || self.stat(slot)? != current) {
+                            return Err(Errno::AGAIN);
+                        }
                         fs::unlinkat(&self.directory, slot.leaf.as_str(), AtFlags::empty())
                     })
                 }
+                (Some(Err(e)), Ok(_)) => Err(*e),
                 (_, Ok(_)) => Err(Errno::AGAIN),
                 (_, Err(e)) => Err(e),
             };
@@ -469,9 +480,6 @@ impl Preimages {
                 error = Some(Error::io(action, file, e.into()));
             }
         }
-        if let Some(error) = error {
-            return Err(error);
-        }
         let remove = || -> rustix::io::Result<()> {
             let pin = fs::fstat(&self.directory)?;
             let current = fs::statat(fs::CWD, &self.location, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -481,6 +489,55 @@ impl Preimages {
             fs::unlinkat(fs::CWD, &self.location, AtFlags::REMOVEDIR)
         };
         let action = if self.local { "remove checkout staging directory" } else { "remove merge staging directory" };
-        remove().map_err(|e| Error::io(action, self.location, e.into()))
+        let removed = remove();
+        error.map_or_else(|| removed.map_err(|e| Error::io(action, self.location, e.into())), Err)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn release_cleans_verified_merge_inputs_but_preserves_a_peer_edit()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let stage = std::env::temp_dir().join(format!("fori-saved-merge-{}", std::process::id()));
+    for (present, changed, restore_error, backed) in [
+        (false, false, Errno::EXIST, false),
+        (true, false, Errno::EXIST, true),
+        (true, false, Errno::EXIST, false),
+        (true, true, Errno::EXIST, true),
+        (true, false, Errno::IO, true),
+    ] {
+        std::fs::create_dir(&stage)?;
+        let super::Decision::Ready(plan) = super::plan::<fori_core::Sha1>([], super::Mode::Discard)? else {
+            return Err("empty plan refused".into());
+        };
+        let mut saved = Preimages::new(File::open(&stage)?, stage.clone(), &plan, [], false);
+        let slot = Slot { leaf: "0".into(), ..Slot::default() };
+        assert!(slot.restored.set(Err(restore_error)).is_ok());
+        let file = stage.join(&slot.leaf);
+        if present {
+            std::fs::write(&file, b"clean")?;
+            assert!(slot.moved.set(saved.stat(&slot)?).is_ok());
+        }
+        saved.slots.insert(b"path".to_vec(), slot);
+        if changed {
+            std::fs::write(&file, b"different bytes")?;
+        }
+        let mut reads = 0;
+        let released = saved.release(false, |proof| {
+            assert_eq!(proof, 0);
+            reads += 1;
+            backed
+        });
+        assert_eq!(reads, usize::from(present && !changed && restore_error == Errno::EXIST));
+        if present && (!backed || changed || restore_error == Errno::IO) {
+            let error = released.expect_err("disputed input is retained");
+            assert!(error.to_string().contains(stage.to_str().ok_or("test path")?));
+            assert_eq!(std::fs::read(&file)?, if changed { b"different bytes".as_slice() } else { b"clean" });
+            std::fs::remove_dir_all(&stage)?;
+        } else {
+            released?;
+            assert!(!stage.exists());
+        }
+    }
+    Ok(())
 }

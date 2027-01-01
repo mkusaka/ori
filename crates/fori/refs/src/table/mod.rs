@@ -12,30 +12,55 @@ use fori_core::{Error, HashKind, Result};
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 pub use write::TablePrepared;
 
 // Pin the generation actually read, without following a replacement or chasing a growing file.
-fn read_regular(path: &std::path::Path) -> std::io::Result<(Vec<u8>, fs::Metadata)> {
-    use std::io::Read;
+fn read_regular(path: &Path) -> std::io::Result<(Vec<u8>, fs::Metadata)> {
     let (input, stamp) = fori_core::open_regular(path)?;
+    Ok((read_sized(&input, &stamp)?, stamp))
+}
+
+fn read_sized(input: &fs::File, stamp: &fs::Metadata) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
     let mut bytes = Vec::new();
     input.take(stamp.len().saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != stamp.len() {
         return Err(std::io::Error::other("reftable changed while reading"));
     }
-    Ok((bytes, stamp))
+    Ok(bytes)
 }
 
-fn read_list(path: &std::path::Path) -> Result<(Vec<u8>, fs::Metadata)> {
-    let (bytes, stamp) = read_regular(path).map_err(|e| Error::io("read tables.list", path, e))?;
+fn read_list(path: &Path) -> Result<(Vec<u8>, fs::Metadata)> {
+    reload(|| list_generation(path))
+}
+
+fn list_generation(path: &Path) -> Result<Option<(Vec<u8>, fs::Metadata)>> {
+    let read = |e| Error::io("read tables.list", path, e);
+    let (input, stamp) = fori_core::open_regular(path).map_err(read)?;
+    #[cfg(test)]
+    mutations::after_list_open(path);
+    let bytes = read_sized(&input, &stamp);
+    let current = match path.symlink_metadata() {
+        Ok(current) => current,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(read(e)),
+    };
+    if !current.is_file() {
+        return Err(Error::corrupt("invalid reftable list file type"));
+    }
+    if (current.dev(), current.ino()) != (stamp.dev(), stamp.ino()) {
+        return Ok(None);
+    }
+    let bytes = bytes.map_err(read)?;
     // Appending to an incomplete record would concatenate two table names.
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         return Err(Error::corrupt("unterminated reftable list"));
     }
-    Ok((bytes, stamp))
+    Ok(Some((bytes, stamp)))
 }
 
 fn list_names(bytes: &[u8], verify: bool) -> Result<impl Iterator<Item = &str>> {
@@ -54,7 +79,7 @@ fn list_names(bytes: &[u8], verify: bool) -> Result<impl Iterator<Item = &str>> 
 }
 
 // Git reftable/stack.c:reftable_stack_reload_maybe_reuse gives concurrent compaction
-// three seconds. Only a missing member with a changed list warrants another read.
+// three seconds. Retry a replaced list or a missing member from an older list.
 fn reload<T>(mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<T> {
     use std::time::{Duration, Instant};
     let start = Instant::now();
@@ -196,7 +221,7 @@ impl<H: HashKind> Reftable<H> {
         let path = self.dir.join("tables.list");
         let mut cache = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
         reload(|| {
-            let (list, _) = read_list(&path)?;
+            let Some((list, _)) = list_generation(&path)? else { return Ok(None) };
             if !verify && cache.list == list {
                 return Ok(Some(Arc::clone(&cache)));
             }
@@ -211,11 +236,11 @@ impl<H: HashKind> Reftable<H> {
                         next.apply(&data)?;
                         next.members.push((file, stamp));
                     }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            && read_list(&path).is_ok_and(|(new, _)| new != list) =>
-                    {
-                        return Ok(None);
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if list_generation(&path)?.is_none_or(|(new, _)| new != list) {
+                            return Ok(None);
+                        }
+                        return Err(Error::io("read reftable", file, e));
                     }
                     Err(e) => return Err(Error::io("read reftable", file, e)),
                 }

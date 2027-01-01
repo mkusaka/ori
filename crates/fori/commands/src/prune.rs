@@ -190,7 +190,8 @@ fn plan_roots<H: HashKind>(
     for &id in recent {
         roots.record(Source::Recent, id);
     }
-    let scan = read_roots(ctx, store, expire_logs, &mut roots);
+    // Roots of a repeated scan only add to those found before.
+    let scan = fsck::while_registered(&ctx.repo.layout, || read_roots(ctx, store, expire_logs, &mut roots));
     roots.finish(scan)
 }
 
@@ -204,9 +205,12 @@ fn read_roots<H: HashKind>(
     let mut history = None;
     let layout = &ctx.repo.layout;
     let dirs = fsck::worktrees(layout)?;
+    let changed = || Error::invalid("worktree changed during retention scan");
+    let generations =
+        dirs[1..].iter().map(|dir| fsck::worktree_id(dir)?.ok_or_else(changed)).collect::<Result<Vec<_>>>()?;
     fsck::retention_roots(ctx, &dirs, !expire_logs, |id, source| roots.record(source, id))?;
     let mut reader = store.reader();
-    for dir in dirs {
+    for (i, dir) in dirs.into_iter().enumerate() {
         operation_ids(&dir, roots)?;
         // Root refs may have no loose file (e.g. AUTO_MERGE in reftable).
         let refs = fsck::worktree_refs::<H>(layout, &dir);
@@ -252,6 +256,9 @@ fn read_roots<H: HashKind>(
         fsck::index_roots(store, &dir, &index, &mut visit)?;
         if dir == layout.git_dir && layout.index_file != index {
             fsck::index_roots(store, &dir, &layout.index_file, visit)?;
+        }
+        if i != 0 && fsck::worktree_id(&dir)? != Some(generations[i - 1]) {
+            return Err(changed());
         }
     }
     Ok(())

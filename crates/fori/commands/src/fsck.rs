@@ -268,6 +268,62 @@ fn visit_index<H: HashKind>(
 }
 
 pub(super) fn worktrees(layout: &Layout) -> Result<Vec<PathBuf>> {
+    let dirs = while_registered(layout, || {
+        let dirs = worktree_dirs(layout, false)?;
+        for dir in &dirs[1..] {
+            if worktree_id(dir)?.is_none() {
+                return Err(Error::invalid("worktree disappeared during discovery"));
+            }
+        }
+        Ok(dirs)
+    })?;
+    #[cfg(test)]
+    if let Some(path) = VANISH_AFTER_LIST.take() {
+        assert!(dirs.contains(&path));
+        fs::remove_dir(path).expect("retire listed worktree");
+    }
+    Ok(dirs)
+}
+
+#[cfg(test)]
+thread_local! {
+    static VANISH_AFTER_LIST: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run again whatever saw worktrees being added or removed meanwhile.
+pub(super) fn while_registered<T>(layout: &Layout, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let parent = layout.common_dir.join("worktrees");
+    let stamp = || match parent.symlink_metadata() {
+        Ok(meta) => Ok(Some(crate::prune_packed::Stamp::from_metadata(&meta))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("inspect worktree registrations", &parent, e)),
+    };
+    for _ in 0..40 {
+        let before = stamp()?;
+        let result = attempt();
+        // A new registration is listed before its files are complete.
+        let incomplete = matches!(&result, Err(e)
+            if matches!(e.reason(), fori_core::Reason::Invalid(text) if text.starts_with("worktree ")));
+        if stamp()? == before && !incomplete {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Err(Error::invalid("worktree registrations keep changing"))
+}
+
+/// Which directory this is. Its times do not matter: every command in a worktree changes them.
+pub(super) fn worktree_id(path: &Path) -> Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => Ok(Some((meta.dev(), meta.ino()))),
+        Ok(_) => Err(Error::invalid("unsafe worktree directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("inspect worktree directory", path, e)),
+    }
+}
+
+fn worktree_dirs(layout: &Layout, display: bool) -> Result<Vec<PathBuf>> {
     let mut dirs = vec![layout.common_dir.clone()];
     let worktrees = layout.common_dir.join("worktrees");
     let entries = match fs::read_dir(&worktrees) {
@@ -278,7 +334,11 @@ pub(super) fn worktrees(layout: &Layout) -> Result<Vec<PathBuf>> {
     if let Some(entries) = entries {
         for entry in entries {
             let entry = entry.map_err(|e| Error::io("read directory", &worktrees, e))?;
-            let kind = entry.file_type().map_err(|e| Error::io("stat", entry.path(), e))?;
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) if display && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io("stat", entry.path(), e)),
+            };
             if kind.is_symlink() {
                 return Err(Error::unsupported("symlinked worktree registration"));
             }
@@ -847,7 +907,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     let shallow = crate::transfer::shallow::read::<H>(&ctx.repo.layout.common_dir.join("shallow"))?
         .into_iter()
         .collect::<HashSet<_>>();
-    let dirs = worktrees(&ctx.repo.layout)?;
+    let dirs = worktree_dirs(&ctx.repo.layout, true)?;
     let mut snapshot = Vec::new();
     let mut inventory = Inventory { labels: opts.name_objects.then(labels::Labels::default), ..Inventory::default() };
     if opts.references
@@ -1299,6 +1359,56 @@ pub(super) fn retention_roots<H: HashKind>(
     collect_roots(ctx, dirs, logs, None, true, |id, _, source| visit(id, source))
 }
 
+#[cfg(test)]
+#[test]
+fn vanished_root_is_skipped_only_for_diagnosis() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp = crate::effects::claim::Claimed::scratch(None)?;
+    let cwd = temp.path().to_owned();
+    let mut out = std::io::sink();
+    crate::options::dispatch(
+        &[
+            "-C".into(),
+            cwd.clone().into_os_string(),
+            "init".into(),
+            "--object-format=sha1".into(),
+            "--ref-format=files".into(),
+        ],
+        &mut out,
+    )?;
+    let repo = fori_repo::Repository::discover(&cwd, &[])?;
+    let dir = repo.layout.common_dir.join("worktrees/linked");
+    fs::create_dir_all(&dir)?;
+    let dirs = worktrees(&repo.layout)?;
+    assert!(dirs.contains(&dir));
+    fs::rename(&dir, cwd.join("retired"))?;
+    let ctx = Context {
+        repo,
+        out: &mut out,
+        cwd,
+        optional_locks: false,
+        overrides: Vec::new(),
+        git_dir: None,
+        storage: Default::default(),
+        author_env: None,
+        paging: false,
+    };
+    collect_roots::<Sha1>(&ctx, &dirs, true, Some(&mut Names::default()), false, |_, _, _| ())?;
+    assert!(retention_roots::<Sha1>(&ctx, &dirs, true, |_, _| ()).is_err());
+    let objects = ctx.objects::<Sha1>()?;
+    for for_gc in [false, true] {
+        fs::create_dir(&dir)?;
+        VANISH_AFTER_LIST.set(Some(dir.clone()));
+        // A lost root is an error for one scan; the next one lists the worktrees again.
+        if for_gc {
+            crate::prune::mark_for_pack(&objects, &ctx, false, &mut HashSet::new(), true, &[], None)?;
+        } else {
+            crate::prune::roots(&ctx, &objects)?;
+        }
+        assert!(VANISH_AFTER_LIST.take().is_none());
+    }
+    Ok(())
+}
+
 fn collect_roots<H: HashKind>(
     ctx: &Context<'_>,
     dirs: &[PathBuf],
@@ -1308,7 +1418,7 @@ fn collect_roots<H: HashKind>(
     mut visit: impl FnMut(Id<H>, Root, crate::prune::root_set::Source),
 ) -> Result<()> {
     use crate::prune::root_set::Source;
-    for (i, dir) in dirs.iter().enumerate() {
+    let mut scan = |i, dir: &Path, names: &mut Option<&mut Names>| -> Result<()> {
         let refs = worktree_refs::<H>(&ctx.repo.layout, dir);
         if let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id {
             let slot = names.as_deref_mut().map_or(0, |names| names.local(&ctx.repo.layout, dir, b"HEAD"));
@@ -1355,6 +1465,31 @@ fn collect_roots<H: HashKind>(
                 Ok(())
             })?;
         }
+        Ok(())
+    };
+    for (i, dir) in dirs.iter().enumerate() {
+        let linked = i != 0 && *dir != ctx.repo.layout.git_dir;
+        let generation = if linked { worktree_id(dir)? } else { None };
+        let changed = || Error::invalid("worktree changed during root collection");
+        if linked && generation.is_none() {
+            if names.is_some() {
+                continue;
+            }
+            return Err(changed());
+        }
+        let result = scan(i, dir, &mut names);
+        if linked {
+            let after = worktree_id(dir)?;
+            if names.is_some() && after.is_none()
+                && result.as_ref().err().is_some_and(|e| matches!(e.reason(), fori_core::Reason::Io { path, .. } if path.starts_with(dir) && e.is_not_found()))
+            {
+                continue;
+            }
+            if names.is_none() && after != generation {
+                return Err(changed());
+            }
+        }
+        result?;
     }
     Ok(())
 }

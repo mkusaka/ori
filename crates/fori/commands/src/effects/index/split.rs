@@ -22,6 +22,33 @@ impl Retired {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn retirement_preserves_an_index_or_base_replaced_after_commit() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    use std::fs;
+    let dir = crate::effects::claim::Claimed::scratch(None)?;
+    let index = dir.path().join("index");
+    let old = dir.path().join("sharedindex.old");
+    let peer = dir.path().join("peer");
+    for replaced in [Some(&index), Some(&old), None] {
+        fs::write(&index, b"new delta")?;
+        fs::write(&old, b"old base")?;
+        let pin = IndexBase::verify(&old, &old.metadata()?, b"old base")?;
+        if let Some(replaced) = replaced {
+            fs::write(&peer, b"peer")?;
+            fs::rename(&peer, replaced)?;
+        }
+        Retired { index: index.clone(), old: old.clone(), pin, expected: b"new delta".to_vec() }.after_commit();
+        if let Some(replaced) = replaced {
+            assert_eq!(fs::read(&old)?, if replaced == &old { b"peer".as_slice() } else { b"old base" });
+        } else {
+            assert!(!old.exists());
+        }
+    }
+    Ok(())
+}
+
 fn matches_file(path: &std::path::Path, expected: &[u8]) -> Result<()> {
     let stamp = path.metadata().map_err(|e| Error::io("inspect index", path, e))?;
     IndexBase::verify(path, &stamp, expected).map(drop)

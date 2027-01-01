@@ -1,6 +1,6 @@
 use crate::{
     Context,
-    worktree::{read, registrations},
+    worktree::{read, registrations, stable_registrations},
 };
 use fori_core::{Error, HashKind, Result};
 use fori_refs::{RefName, RefStore, Target};
@@ -89,10 +89,13 @@ impl Protected {
             names: HashMap::new(),
             files: HashMap::new(),
         };
-        for wt in registrations(ctx)? {
+        for wt in stable_registrations(ctx)? {
             if wt.bare && moving.is_none() {
                 continue;
             }
+            let changed = || Error::invalid("worktree changed during branch check");
+            let generation =
+                (!wt.is_main()).then(|| crate::fsck::worktree_id(&wt.dir)?.ok_or_else(changed)).transpose()?;
             let bisect = wt.dir.join("BISECT_LOG");
             if bisect.try_exists().map_err(|e| Error::io("stat", &bisect, e))?
                 && let Some(start) = read(&wt.dir.join("BISECT_START"))?
@@ -104,7 +107,13 @@ impl Protected {
             // A rename retargets only worktrees with the exact source spelling.
             let retarget = moving.is_some()
                 && matches!(store.read(head)?, Some(Target::Symbolic(s)) if Some(s.as_slice()) == moving);
-            let name = if !wt.bare && !retarget { wt.head_branch(store)? } else { None };
+            let name = if !wt.bare && !retarget {
+                Some(
+                    wt.resolve_head(store)?.ok_or_else(|| Error::invalid("worktree changed during branch check"))?.name,
+                )
+            } else {
+                None
+            };
             uses.owners.push((wt.root, false));
             if let Some(name) = name {
                 uses.insert(name)?;
@@ -118,6 +127,9 @@ impl Protected {
                         uses.operation(line)?;
                     }
                 }
+            }
+            if generation.is_some() && crate::fsck::worktree_id(&wt.dir)? != generation {
+                return Err(changed());
             }
         }
         Ok(uses)
@@ -144,7 +156,7 @@ impl Protected {
             if wt.bare {
                 continue;
             }
-            let head = store.resolve(RefName::new(&wt.head)?)?;
+            let Some(head) = wt.resolve_head(store)? else { continue };
             if head.id.is_some() {
                 continue;
             }

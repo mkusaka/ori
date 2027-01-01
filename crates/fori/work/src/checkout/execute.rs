@@ -1,6 +1,6 @@
 use super::{Plan, order};
 use crate::scan::{flags, path};
-use fori_core::{Error, HashKind, RepoPath, Result};
+use fori_core::{Error, HashKind, Id, RepoPath, Result};
 use fori_diff::Item;
 use fori_index::StatData;
 use fori_repo::Config;
@@ -591,14 +591,22 @@ impl Worktree {
     }
 
     /// The caller owns the private staging directory and keeps it pinned until release.
-    pub fn save_merge_inputs<H: HashKind>(&mut self, dir: File, location: &Path, plan: &Plan<'_, H>, proven: &[bool]) {
-        self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, proven, false));
+    pub fn save_merge_inputs<H: HashKind>(
+        &mut self,
+        dir: File,
+        location: &Path,
+        plan: &Plan<'_, H>,
+        proven: &[Option<Id<H>>],
+    ) {
+        let proved = proven.iter().map(Option::is_some);
+        self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, proved, false));
     }
 
     /// Local edits need not exist in any blob. Never fall back to unlinking
     /// their only copy when a private move fails.
     pub fn save_local_inputs<H: HashKind>(&mut self, dir: File, location: &Path, plan: &Plan<'_, H>, keep: &[bool]) {
-        self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, keep, true));
+        self.preimages =
+            Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, keep.iter().copied(), true));
     }
 
     /// Match an output to its proven displaced input without folding unrelated names.
@@ -668,7 +676,12 @@ impl Worktree {
     }
 
     pub fn release_inputs(&mut self, published: bool) -> Result<()> {
-        self.preimages.take().map_or(Ok(()), |saved| saved.release(published))
+        self.release_merge_inputs(published, |_| false)
+    }
+
+    /// A failed merge rollback may discard a preimage only with a still-readable blob.
+    pub fn release_merge_inputs(&mut self, published: bool, backed: impl FnMut(usize) -> bool) -> Result<()> {
+        self.preimages.take().map_or(Ok(()), |saved| saved.release(published, backed))
     }
 
     /// A hard reset can restore a missing tracked file, or replace a local
