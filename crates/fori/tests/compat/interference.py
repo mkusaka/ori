@@ -716,6 +716,10 @@ def like_git(case, args, item, clean, finding):
         args = ['reset', '--merge']
     elif args[:2] == ['submodule', 'deinit']:
         args = ['submodule--helper', *args[1:]]
+    elif args[:2] == ['submodule', 'add']:
+        args = ['config', '-f', '.gitmodules', f'submodule.{args[-1]}.path', args[-1]]
+    elif args[:2] == ['bisect', 'reset']:
+        args = ['checkout', 'main', '--']
 
     def has(sites, first=False):
         return shared(finding['problems'], attempt(case, overlap.GIT, args, item, sites, clean, first)[0])
