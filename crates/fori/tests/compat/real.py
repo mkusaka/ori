@@ -3,7 +3,8 @@
 
 Call n of seed s is the same on every run. Calls only read, but merge-tree writes
 objects: give a scratch clone, dirtied beforehand so status and diff have work."""
-import argparse, collections, concurrent.futures, gzip, io, os, random, re, subprocess, sys, tempfile, zipfile
+import argparse, collections, concurrent.futures, gzip, io, json, os, random, re, subprocess, sys, tempfile, zipfile
+from pathlib import Path
 
 FORMATS = ['%H', '%h', '%T', '%t', '%P', '%p', '%an', '%aN', '%ae', '%aE', '%al', '%aL', '%ad', '%aD', '%ar', '%at',
            '%ai', '%aI', '%as', '%ah', '%cn', '%ce', '%cd', '%cr', '%ci', '%d', '%D', '%(decorate)',
@@ -334,7 +335,11 @@ def main(home):
     ap.add_argument('--calls', type=int, default=1000)
     ap.add_argument('--jobs', type=int, default=4)
     ap.add_argument('--only', help='comma-separated commands')
+    ap.add_argument('--no-reduce', action='store_true', help='report original calls without rerunning differences')
+    ap.add_argument('--json', type=Path, help='also save counts and seed range')
     args = ap.parse_args()
+    if args.calls < 1 or args.start < 0 or args.jobs < 1:
+        ap.error('calls and jobs must be positive, start must be nonnegative')
     upstream, fori = (os.path.abspath(p) for p in (args.upstream, args.fori))
     env = dict(HOME=home, PATH=os.path.dirname(upstream) + ':/usr/bin:/bin', LC_ALL='C', TZ='EST5EDT',
                GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1', GIT_OPTIONAL_LOCKS='0', GIT_PAGER='cat',
@@ -348,17 +353,20 @@ def main(home):
             p = subprocess.run([program, *argv], cwd=repo.path, env=env, input=stdin, capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
             return 'timeout', b'', b''
+        if p.returncode < 0:
+            raise subprocess.CalledProcessError(p.returncode, p.args, stderr=p.stderr)
         return p.returncode, p.stdout, p.stderr
 
     def compare(argv, stdin):
         a, b = run(upstream, argv, stdin), run(fori, argv, stdin)
+        if 'timeout' in (a[0], b[0]):
+            print('timeout', [label for label, out in zip(('git', 'fori'), (a, b)) if out[0] == 'timeout'],
+                  argv, file=sys.stderr, flush=True)
+            return 'timeout', a, b
         if b'not supported by fori yet' in b[2]:
             return 'refused', a, b
         # Compare contents, not compression or timestamps in mail headers.
         a, b = ((code, re.sub(rb'\.\d{10}\.git\.', b'.N.git.', unpacked(out)), err) for code, out, err in (a, b))
-        if 'timeout' in (a[0], b[0]):
-            print('timeout', 'git' if a[0] == 'timeout' else 'fori', argv, file=sys.stderr, flush=True)
-            return 'timeout', a, b
         failed = [bool(re.search(rb'^(fatal|error|usage|BUG):', x[2], re.M)) for x in (a, b)]
         what = [w for w, same in (('status', a[0] == b[0]), ('stdout', a[1] == b[1]),
                                   ('stderr', failed[0] == failed[1])) if not same]
@@ -370,7 +378,7 @@ def main(home):
         head, opts, tail, stdin = command(name, r, repo)
         argv = lambda o, t: head + [w for x in o for w in words(x)] + t
         verdict, a, b = compare(argv(opts, tail), stdin)
-        if verdict not in ('same', 'refused', 'timeout'):
+        if not args.no_reduce and verdict not in ('same', 'refused', 'timeout'):
             # Drop options, then trailing operands, while the two still differ.
             opts, tail = list(opts), list(tail)
             for items in (opts, tail):
@@ -404,6 +412,9 @@ def main(home):
         print(name, calls[name], *(results[k][name] for k in ('different', 'refused', 'timeout')), gits[name])
     total = [sum(results[k].values()) for k in ('different', 'refused', 'timeout')]
     print('total', sum(calls.values()), *total, sum(gits.values()), 'signatures', len(found))
+    if args.json:
+        args.json.write_text(json.dumps(dict(seed=args.seed, start=args.start, calls=sum(calls.values()),
+                                             different=total[0], refused=total[1], timeout=total[2])) + '\n')
     return 1 if total[0] else 0
 
 

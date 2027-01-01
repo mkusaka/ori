@@ -2,6 +2,7 @@
 """Compare bursts of agents sharing one disposable clone; print median milliseconds."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import resource
@@ -59,26 +60,15 @@ def run(binary, jobs):
     finally:
         for child, _, _ in running.values():
             child.wait()
-    elapsed = time.perf_counter_ns() - start
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return elapsed / 1e6, 1000 * ((after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime))
+    return bench.child_milliseconds(start, before)
 
 
 def measure(args, root):
-    # An inherited index, config or object directory must not escape the clone.
-    for key in tuple(os.environ):
-        if key.startswith(('GIT_', 'FORI_')):
-            del os.environ[key]
-    bench.A = args.git
-    bench.environment(root)
-    repo = root / 'repo'
-    sp.run([args.git, 'clone', '--quiet', '--no-hardlinks', '--dissociate', '--', args.source, repo], check=True)
+    repo = bench.clone_checkout(args.git, args.source, root)
 
     def git(cwd, *words):
         return sp.check_output([args.git, *words], cwd=cwd)
 
-    git(repo, 'config', 'maintenance.auto', 'false')
-    git(repo, 'config', 'gc.auto', '0')
     head = git(repo, 'rev-parse', 'HEAD').strip().decode()
     if (repo / 'bench-input').exists() or (repo / 'bench-input').is_symlink():
         raise ValueError('bench-input already exists in source')
@@ -95,6 +85,7 @@ def measure(args, root):
     print(f'{len(trees)} agents, {len(extra)} concurrent worktree changes; median ms, Git/fori ratios', flush=True)
     print(f'{"cache":<6} {"operation":<16} {"Git wall":>10} {"fori wall":>10} {"ratio":>7} '
           f'{"Git CPU":>10} {"fori CPU":>10} {"ratio":>7}', flush=True)
+    rows = {}
     for cache in ('false', 'true'):
         git(repo, 'config', 'core.untrackedCache', cache)
         # Prime the normal clean index and the optional directory cache alike.
@@ -136,13 +127,18 @@ def measure(args, root):
                         assert not any(path.exists() for path in extra)
                     if i:
                         samples[arm].append(sample)
-            (gw, gc), (fw, fc), *baseline = [tuple(map(median, zip(*arm))) for arm in samples]
+            a, b, *baseline = [tuple(map(median, zip(*arm))) for arm in samples]
+            gw, fw = a[0], b[0]
+            gc, fc = [median(user + system for _, user, system in arm) for arm in samples[:2]]
             prior = ''
             if baseline:
-                bw, bc = baseline[0]
+                bw = baseline[0][0]
+                bc = median(user + system for _, user, system in samples[2])
                 prior = f'  before: {bw:.2f} wall {bc:.2f} CPU'
             print(f'{cache:<6} {label:<16} {gw:10.2f} {fw:10.2f} {gw/fw:7.2f} '
                   f'{gc:10.2f} {fc:10.2f} {gc/fc:7.2f}{prior}', flush=True)
+            rows[f'{args.worktrees} worktrees, cache={cache}: {label}'] = dict(git=a, fori=b)
+    return rows
 
 
 def main():
@@ -156,11 +152,14 @@ def main():
     parser.add_argument('--worktrees', type=int, default=20)
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--only', choices=ROUNDS, nargs='+')
+    parser.add_argument('--json', type=Path, help='also save wall, user and system medians')
     args = parser.parse_args()
     if args.worktrees < 1 or args.rounds < 1:
         parser.error('worktree and round counts must be positive')
     with tempfile.TemporaryDirectory(prefix='many-worktrees-') as scratch:
-        measure(args, Path(scratch).resolve())
+        rows = measure(args, Path(scratch).resolve())
+    if args.json:
+        args.json.write_text(json.dumps(rows) + '\n')
 
 
 if __name__ == '__main__':

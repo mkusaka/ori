@@ -1,6 +1,6 @@
 """Paired process measurements. Run in a disposable directory, never the checkout."""
 
-import argparse, json, os, random, shutil, subprocess as sp, sys, tempfile, time
+import argparse, json, os, random, resource, shutil, subprocess as sp, sys, tempfile, time
 import cases
 from itertools import islice
 from statistics import median
@@ -91,6 +91,27 @@ def environment(root):
             NAME="Test", EMAIL="test@example.org", DATE="2024-01-01T00:00:00Z"
         ).items():
             os.environ[f"GIT_{role}_{k}"] = v
+
+
+def clone_checkout(upstream, source, root):
+    # An inherited index, config or object directory must not escape the clone.
+    for key in tuple(os.environ):
+        if key.startswith(('GIT_', 'FORI_')):
+            del os.environ[key]
+    global A
+    A = upstream
+    environment(root)
+    repo = root / 'repo'
+    git('clone', '--quiet', '--no-hardlinks', '--dissociate', '--', source, repo)
+    git('-C', repo, 'config', 'maintenance.auto', 'false')
+    git('-C', repo, 'config', 'gc.auto', '0')
+    return repo
+
+
+def child_milliseconds(start, before):
+    wall = (time.perf_counter_ns() - start) / 1e6
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return wall, 1000 * (after.ru_utime - before.ru_utime), 1000 * (after.ru_stime - before.ru_stime)
 
 
 def rooted_history(store, tip, length):

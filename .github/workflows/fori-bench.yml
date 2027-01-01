@@ -5,8 +5,11 @@ on:
       operations:
         type: string
         description: Space-separated bench labels, hour for the fixed ten rows, or empty for all
+      sweep:
+        type: boolean
+        description: Run the everyday command sweep on hosted Linux
   push:
-    branches: ['fori-ci/bench**']
+    branches: ['fori-ci/bench**'] # Includes fori-ci/bench-sweep**.
 permissions:
   contents: read
 concurrency:
@@ -19,7 +22,7 @@ jobs:
   storage:
     permissions:
       contents: read
-    if: startsWith(github.ref_name, 'fori-ci/bench-storage-')
+    if: ${{ !inputs.sweep && startsWith(github.ref_name, 'fori-ci/bench-storage-') }}
     runs-on: macos-26
     timeout-minutes: 45
     strategy:
@@ -57,7 +60,7 @@ jobs:
   plan:
     permissions:
       contents: read
-    if: ${{ !startsWith(github.ref_name, 'fori-ci/bench-storage-') }}
+    if: ${{ !inputs.sweep && !startsWith(github.ref_name, 'fori-ci/bench-storage-') && !startsWith(github.ref_name, 'fori-ci/bench-sweep') }}
     # Keep ordinary timed replicas hosted. Only the paired pilot changes sample placement.
     runs-on: &reader ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 5
@@ -259,7 +262,7 @@ jobs:
       contents: read
     timeout-minutes: 15
     needs: [plan, sample, sample-macos, linux-tools, macos-tools]
-    if: ${{ !cancelled() && needs.plan.outputs.pilot == '' && !startsWith(github.ref_name, 'fori-ci/bench-storage-') }}
+    if: ${{ !cancelled() && needs.plan.outputs.pilot == '' && !inputs.sweep && !startsWith(github.ref_name, 'fori-ci/bench-storage-') && !startsWith(github.ref_name, 'fori-ci/bench-sweep') }}
     runs-on: *reader
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -296,3 +299,112 @@ jobs:
           name: summary
           path: summary.md
           if-no-files-found: error
+  sweep-x64-tools:
+    permissions:
+      contents: read
+    if: inputs.sweep || startsWith(github.ref_name, 'fori-ci/bench-sweep')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs: *client-outputs
+    steps: *build
+  sweep-arm64-tools:
+    permissions:
+      contents: read
+    if: inputs.sweep || startsWith(github.ref_name, 'fori-ci/bench-sweep')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    outputs: *client-outputs
+    steps: *build
+  sweep:
+    permissions:
+      contents: read
+    needs: [sweep-x64-tools, sweep-arm64-tools]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        shard: [0, 1, 2, 3, 4]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+        with:
+          mode: controls
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: *client
+      - env:
+          FORI_CLIENT_DIGEST: ${{ matrix.os == 'ubuntu-24.04' && needs.sweep-x64-tools.outputs.digest || needs.sweep-arm64-tools.outputs.digest }}
+        run: bash crates/fori/ci/compat_clients.sh restore-bench
+      - name: Time the paired commands and worktree bursts
+        env:
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        working-directory: crates/fori
+        run: |
+          ulimit -c 0
+          ulimit -n 1024
+          mkdir "$RUNNER_TEMP/sweep-results"
+          python3 -B bench/sweep.py "$FORI_GIT" "$FORI" "$GITHUB_WORKSPACE" \
+            --shard "$SHARD" --shards 5 --json "$RUNNER_TEMP/sweep-results/commands.json"
+          case "$SHARD" in
+            0) trees=20 ;;
+            1) trees=50 ;;
+            *) exit 0 ;;
+          esac
+          python3 -B bench/many_worktrees.py "$FORI_GIT" "$FORI" "$GITHUB_WORKSPACE" \
+            --worktrees "$trees" --json "$RUNNER_TEMP/sweep-results/worktrees.json"
+      - name: Compare 1,000 seeded calls
+        if: ${{ !cancelled() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          LC_ALL: C
+        shell: bash
+        working-directory: crates/fori
+        run: |
+          ulimit -c 0
+          ulimit -n 1024
+          repo="$RUNNER_TEMP/real-repo"
+          results="$RUNNER_TEMP/sweep-results"
+          mkdir -p "$results"
+          "$FORI_GIT" clone -q --no-hardlinks --dissociate -- "$GITHUB_WORKSPACE" "$repo"
+          printf '\nlocal change\n' >> "$repo/crates/fori/DESIGN.md"
+          printf 'untracked\n' > "$repo/sweep-untracked.txt"
+          status=0
+          python3 -B tests/compat/real.py "$repo" --upstream "$FORI_GIT" --fori "$FORI" \
+            --seed "$((SHARD + 1))" --calls 1000 --no-reduce \
+            --json "$results/real.json" > "$results/real.log" 2>&1 || status=$?
+          tail -n 35 "$results/real.log"
+          [[ $status -le 1 && -s "$results/real.json" ]]
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sweep-${{ runner.arch }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/sweep-results
+          if-no-files-found: error
+  sweep-summary:
+    permissions:
+      contents: read
+    needs: sweep
+    if: ${{ !cancelled() && (inputs.sweep || startsWith(github.ref_name, 'fori-ci/bench-sweep')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - run: python3 -B -m unittest discover -s crates/fori/bench -p test_sweep.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/sweep-joined
+          pattern: sweep-*
+      - shell: bash
+        env:
+          SAMPLES: ${{ needs.sweep.result }}
+        run: |
+          python3 -B crates/fori/bench/sweep_summary.py "$RUNNER_TEMP/sweep-joined" >> "$GITHUB_STEP_SUMMARY"
+          test "$SAMPLES" = success
