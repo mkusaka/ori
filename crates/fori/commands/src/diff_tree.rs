@@ -1687,6 +1687,10 @@ impl LogDiff {
         self.opts.reverse
     }
 
+    pub(crate) fn terminator(&self) -> u8 {
+        self.opts.term()
+    }
+
     /// Whether these options can leave a commit with nothing to show.
     pub(crate) fn selects(&self) -> bool {
         self.opts.pickaxe.is_some() || !self.opts.find_objects.is_empty() || self.opts.statuses.active()

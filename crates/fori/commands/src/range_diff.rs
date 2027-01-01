@@ -13,6 +13,8 @@ struct Settings {
     abbrev: Option<usize>,
     factor: usize,
     context: usize,
+    whitespace: fori_diff::text::Whitespace,
+    max_memory: Option<u64>,
     summary: bool,
     stat: bool,
     short: bool,
@@ -64,6 +66,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         abbrev: None,
         factor: 60,
         context: 3,
+        whitespace: Default::default(),
+        max_memory: None,
         summary: false,
         stat: false,
         short: false,
@@ -92,6 +96,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--diff-merges=1" | b"--diff-merges=first-parent" => opts.merges = true,
             b"--diff-merges=off" => opts.merges = false,
             b"-s" | b"--no-patch" => opts.summary = true,
+            b"-w" | b"--ignore-all-space" => opts.whitespace = fori_diff::text::Whitespace::IgnoreAll,
+            _ if let Some(n) = arg.strip_prefix(b"--max-memory=") => {
+                opts.max_memory = Some(fori_repo::config_unsigned(n)?);
+            }
             b"--no-notes" => opts.notes = crate::log::notes::Selection { enabled: Some(false), ..Default::default() },
             b"--notes" => {
                 opts.notes.enabled = Some(true);
@@ -172,6 +180,8 @@ pub(crate) fn commentary<H: HashKind>(
         // Rerolls describe the same series, so prefer pairing changed patches.
         factor,
         context: 3,
+        whitespace: Default::default(),
+        max_memory: None,
         summary: false,
         stat: false,
         short: false,
@@ -329,7 +339,11 @@ impl Output {
             let stat = self.workspace.unified(
                 &old.full,
                 &new.full,
-                Unified { context: self.settings.context, ..Default::default() },
+                Unified {
+                    context: self.settings.context,
+                    diff: fori_diff::text::Options { whitespace: self.settings.whitespace, ..Default::default() },
+                    ..Default::default()
+                },
                 &mut patch,
             )?;
             if self.settings.stat || self.settings.short {
@@ -392,6 +406,10 @@ fn compare<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], settings: Setting
     // The two ranges usually share most of their excluded ancestry.
     let mut left = read(ctx, &store, &first, minimum, &mut notes, &settings, &mut history)?;
     let mut right = read(ctx, &store, &second, minimum, &mut notes, &settings, &mut history)?;
+    let series = left.len().saturating_add(right.len()) as u64;
+    if settings.max_memory.is_some_and(|limit| series.saturating_mul(series).saturating_mul(4) >= limit) {
+        return Err(Error::unsupported("range-diff cost matrix exceeds --max-memory"));
+    }
     matching::pair(&mut left, &mut right, settings.factor)?;
     let width = (left.len().max(right.len()) + 1).to_string().len();
     let mut out = Output { settings, width, buf: Vec::new(), workspace: Workspace::default(), dashes: Vec::new() };

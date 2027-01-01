@@ -524,7 +524,8 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                     }
                     Err(e)
                         if !verify
-                            && matches!(e.reason(), fori_core::Reason::Invalid(message) if message == "Needed a single revision") =>
+                            && (matches!(e.reason(), fori_core::Reason::Invalid(message) if message == "Needed a single revision")
+                                || quiet && mark_failure(&e) && !nested_mark(arg_spec)) =>
                     {
                         if separator {
                             ctx.out.write_all(&output).map_err(crate::output_error)?;

@@ -36,6 +36,7 @@ pub(crate) struct Format {
     pub(crate) date: Vec<u8>,
     pub(crate) abbrev: bool,
     pub(crate) show_parents: bool,
+    pub(crate) child_suffix: Vec<u8>,
     pub(crate) body_only: bool,
     pub(crate) decorate: bool,
     pub(crate) full: bool,
@@ -421,7 +422,15 @@ impl<H: HashKind> Entry<'_, H> {
                             out.extend_from_slice(b"%w");
                             continue;
                         };
-                        if next_wrap.format != wrap.format {
+                        if let Some((pad, field)) = padding.take() {
+                            let at = field.unwrap_or(start);
+                            pad.apply(entry_start, at, out);
+                            // A padded %w formats an empty field before wrapping the entry.
+                            if next_wrap.format != wrap.format {
+                                next_wrap.start = entry_start;
+                                wrap = next_wrap;
+                            }
+                        } else if next_wrap.format != wrap.format {
                             wrap.finish(out)?;
                             next_wrap.start = out.len();
                             wrap = next_wrap;
@@ -647,6 +656,7 @@ impl<H: HashKind> Entry<'_, H> {
                     self.oid(parent, fmt.abbrev, out)?;
                 }
             }
+            out.extend_from_slice(&fmt.child_suffix);
             out.extend_from_slice(fmt.colour.reset());
             if !fmt.source.is_empty() {
                 out.push(b'\t');

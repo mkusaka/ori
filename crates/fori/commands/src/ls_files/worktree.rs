@@ -83,7 +83,7 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
 ) -> Result<Vec<Change>> {
     let opts = output.opts;
     let mut dirty = Vec::new();
-    if opts.others {
+    if opts.others || opts.killed {
         let listing = fori_work::Listing {
             ignored: opts.ignored.then_some(fori_work::Ignored::Listed),
             directory: opts.directory,
@@ -97,8 +97,51 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
             opts.exclude || opts.per_directory,
             listing,
         )?;
-        for path in scan.untracked.iter() {
-            output.other(path)?;
+        if opts.others {
+            for path in scan.untracked.iter() {
+                output.other(path, b"? ")?;
+            }
+        }
+        if opts.killed {
+            let mut cursor = base.index.cursor();
+            for path in scan.untracked.iter() {
+                let mut killed = false;
+                for slash in memchr::memchr_iter(b'/', path) {
+                    if cursor.get(&path[..slash], 0)?.is_some() {
+                        killed = true;
+                        break;
+                    }
+                }
+                if !killed {
+                    let below = base.index.directory(path);
+                    let entry = |i| {
+                        let slot = base.index.slot(i).ok_or_else(|| Error::corrupt("missing index entry"))?;
+                        base.index.entry(slot)
+                    };
+                    for i in below.clone() {
+                        if entry(i)?.stage == 0 {
+                            killed = true;
+                            break;
+                        }
+                    }
+                    if killed {
+                        for i in (0..below.start).rev() {
+                            let previous = entry(i)?;
+                            if !previous.path.starts_with(path) {
+                                break;
+                            }
+                            if previous.stage == 0 {
+                                return Err(Error::unsupported(
+                                    "ls-files killed paths with an intervening index entry",
+                                ));
+                            }
+                        }
+                    }
+                }
+                if killed {
+                    output.other(path, b"K ")?;
+                }
+            }
         }
     }
     let sparse = ctx.repo.layout.worktree.is_some()

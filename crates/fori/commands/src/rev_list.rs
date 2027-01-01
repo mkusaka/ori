@@ -45,6 +45,7 @@ pub(crate) struct Listing<'a> {
     exclude_kept: bool,
     cherry_pick: bool,
     cherry_mark: bool,
+    simplify_by_decoration: bool,
     only_left: Option<bool>,
     boundary: bool,
     selection: Option<filter::Rules>,
@@ -803,6 +804,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--unpacked" => list.unpacked = true,
                 b"--no-kept-objects" => list.exclude_kept = true,
                 b"--boundary" => list.boundary = true,
+                b"--simplify-by-decoration" => list.simplify_by_decoration = true,
                 b"--cherry-pick" => list.cherry_pick = true,
                 b"--cherry-mark" => list.cherry_mark = true,
                 b"--left-only" | b"--right-only" | b"--cherry" => {
@@ -867,6 +869,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let Some(explicit) = flags.explicit_paths(args) else { return usage_error() };
     list.explicit_paths = explicit;
     list.parse_args(ctx, args, false, input_args)?;
+    list.walk.simplify_merges |= list.simplify_by_decoration;
     if list.revs.is_empty()
         && let Some(name) = fallback
     {
@@ -938,11 +941,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if list.edge_hint && (bitmap || test_bitmap || incremental || missing != objects::Missing::Error) {
         return Err(Error::unsupported("edge hints with bitmap, incremental or missing object traversal"));
     }
+    if list.edge_hint && list.simplify_by_decoration {
+        return Err(Error::unsupported("edge hints with decoration simplification"));
+    }
     if test_bitmap && (list.revs.len() != 1 || list.has_paths()) {
         return Err(Error::invalid("you must specify exactly one commit to test"));
     }
-    if disk_usage && list.count {
-        return Err(Error::invalid("--disk-usage and --count cannot be combined"));
+    if disk_usage && list.count && bitmap {
+        return Err(Error::unsupported("combined bitmap count and disk usage"));
     }
     list.test_bitmap = test_bitmap;
     list.objects |= test_bitmap;
@@ -960,8 +966,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && list.walk == Options::default()
         && !list.in_order
         && list.no_walk.is_none();
-    if disk_usage && (header || parents || children)
-        || test_bitmap && (header || parents || children || abbrev_commit)
+    if test_bitmap && (header || parents || children || abbrev_commit)
         || (list.bitmap || disk_usage || test_bitmap) && (missing != objects::Missing::Error || list.sides || quiet)
     {
         return Err(Error::unsupported("modified bitmap or disk usage walk"));
@@ -1132,6 +1137,10 @@ fn show<H: HashKind>(
     } else {
         ranges::Range::default()
     };
+    if list.simplify_by_decoration {
+        let labels = crate::log::revision_labels(ctx, &store, &Default::default(), false, None)?;
+        history.simplify_by_decoration(labels.into_keys());
+    }
     let filtered = list.selection.is_some();
     let mut report = missing::Report::new(ctx, &list, graph_rows)?;
     let mut objects = if list.objects {
@@ -1277,7 +1286,7 @@ fn show<H: HashKind>(
     } else {
         None
     };
-    if range.negative.is_empty() && list.unrestricted_count(index.is_some()) {
+    if !list.disk_usage && range.negative.is_empty() && list.unrestricted_count(index.is_some()) {
         let total = history.count_reachable(&range.tips, &range.negative)?;
         ctx.line(total.to_string().as_bytes())?;
         return Ok(ExitStatus::Success);
@@ -1309,7 +1318,7 @@ fn render<'s, H: HashKind>(
     let collect = index.is_some() || list.disk_usage;
     let mut ids = Vec::new();
     if collect
-        && !list.count
+        && (!list.count || list.disk_usage)
         && let Some(o) = &mut objects
     {
         o.ids = Some(Vec::new());
@@ -1741,6 +1750,10 @@ fn render<'s, H: HashKind>(
             size = size.checked_add(store.storage(&id)?.0).ok_or_else(|| Error::corrupt("disk usage overflow"))?;
         }
         let text = if list.human { crate::count_objects::human(size.into()) } else { size.to_string() };
+        if list.count {
+            // Disk usage suppresses the normal counting callback.
+            ctx.line(if list.cherry_mark { b"0\t0" } else { b"0" })?;
+        }
         ctx.line(text.as_bytes())?;
     } else if list.count {
         if list.sides {

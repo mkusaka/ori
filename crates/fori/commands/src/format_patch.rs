@@ -460,6 +460,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                     | b"--shortstat"
                     | b"--summary"
                     | b"--raw"
+                    | b"--patch-with-raw"
                     | b"--dirstat"
                     | b"--dirstat-by-file"
                     | b"--cumulative"
@@ -544,7 +545,13 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             | b"--histogram"
             | b"--indent-heuristic"
             | b"--no-indent-heuristic" => opts.diff.push(arg.clone()),
-            b"--always" => (),
+            // These flags neither alter the selected commits nor affect mail's exit status.
+            b"--always"
+            | b"--exit-code"
+            | b"--no-exit-code"
+            | b"--ita-invisible-in-index"
+            | b"--ita-visible-in-index" => (),
+            b"-R" | b"-z" => opts.diff.push(arg.clone()),
             b"--encode-email-headers" | b"--no-encode-email-headers" => opts.encode = arg == "--encode-email-headers",
             b"--root" => opts.root = true,
             b"--notes" | b"--show-notes" => {
@@ -893,7 +900,11 @@ fn series<H: HashKind>(
     };
     if !opts.paths.is_empty() {
         let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, opts.paths)?;
-        if let Some(paths) = spec.literal_prefixes() {
+        if !spec.has_wildcards()
+            && !spec.has_exclusions()
+            && !spec.needs_attributes()
+            && let Some(paths) = spec.literal_prefixes()
+        {
             walk_opts.paths = paths;
         } else {
             crate::rev_list::filter_paths(&mut history, &store, spec.into());
@@ -1165,6 +1176,7 @@ fn series<H: HashKind>(
         message_info.reverse();
         splits.reverse();
     }
+    let term = diff.terminator();
     let cover = comparison::prepare(ctx, opts, &mut series, (&ids, parents), walk.overrides(), minimum, diff)?;
     if strict
         && cover
@@ -1385,7 +1397,7 @@ fn series<H: HashKind>(
         } else {
             let out: &mut dyn Write = if stage { &mut stream } else { ctx.out };
             if opts.stdout && index != 0 && !(cover && index == 1) {
-                out.write_all(b"\n").map_err(output_error)?;
+                out.write_all(&[term]).map_err(output_error)?;
             }
             if opts.stdout && mime.is_none() {
                 out.write_all(&header).and_then(|_| out.write_all(&content)).map_err(output_error)?;

@@ -322,6 +322,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let mut object_search = false;
     let mut show_trees = false;
     let mut show_walk = false;
+    let mut show_reflog = false;
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
         let arg = a.as_bytes();
@@ -371,6 +372,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                     diff.push(iter.next().ok_or_else(|| Error::invalid("missing orderfile"))?.clone());
                 }
             }
+            b"--walk-reflogs" | b"-g" if show => show_reflog = true,
             b"--show-signature" => verify = true,
             b"--log-size" => log_size = true,
             b"--no-show-signature" => verify = false,
@@ -726,7 +728,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         diff.insert(0, "-p".into());
         output = true;
     }
-    let mut list = Listing::parse_log(ctx, &walk, !show && !output)?;
+    let mut list = Listing::parse_log(ctx, &walk, !show && (!output || full_diff))?;
     if graph.enabled && (graph.linear.is_some() || list.walk.reverse) {
         return Err(Error::invalid("incompatible log options cannot be used together"));
     }
@@ -873,19 +875,24 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             }
         }
     }
+    if show_reflog && !objects_only {
+        return Err(Error::unsupported("show reflog walk"));
+    }
     if objects_only && graph.enabled {
         return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
     }
-    // prepare_revision_walk returns before collecting children for an explicit show.
-    if children && (list.walk.simplify_merges || !objects_only && fmt.custom().is_none()) {
-        return Err(Error::unsupported("log child headers"));
+    if children && (list.walk.simplify_merges || follow) {
+        return Err(Error::unsupported("log child headers with simplified merges or follow"));
     }
+    // An explicit show bypasses the walk; a custom format has no child header.
+    let child_headers = children && !objects_only && fmt.custom().is_none();
+    list.walk.rewrite_parents |= child_headers && list.has_paths();
     // Explicit show objects bypass the walk, but still need its path selection.
     if objects_only && list.patterns.is_none() && !list.path_args.is_empty() {
         list.patterns = Some(ctx.repo.config.pathspec(&ctx.repo.layout.prefix, list.path_args)?.into());
     }
-    let require_change =
-        objects_only && list.has_paths() || matches!(mode, Mode::WhatChanged) && !follow && line_specs.is_empty();
+    let require_change = objects_only && list.has_paths() && !children
+        || matches!(mode, Mode::WhatChanged) && !follow && line_specs.is_empty();
     // Git diff-merges.c supplies patch output for explicit merge comparisons.
     // A search also requires diffs for ordinary commits (revision.c).
     let merge_patch = !per_parent && merge_diff.is_some_and(|mode| mode != MergeDiff::Off);
@@ -985,6 +992,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         full_diff,
         merge_only: merge_only && !follow,
         blob_textconv,
+        show_reflog,
         verify,
         log_size,
         merge_diff: merge_diff.unwrap_or(if list.walk.first_parent {
@@ -1010,6 +1018,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         follow_merges,
         encoding: Encoding::parse(encoding)?,
         show: objects_only,
+        child_headers,
         minimum,
         diff,
         notes,
@@ -1053,6 +1062,7 @@ struct Options {
     full_diff: bool,
     merge_only: bool,
     blob_textconv: bool,
+    show_reflog: bool,
     verify: bool,
     log_size: bool,
     merge_diff: MergeDiff,
@@ -1070,6 +1080,7 @@ struct Options {
     follow_merges: bool,
     encoding: Encoding,
     show: bool,
+    child_headers: bool,
     minimum: Option<usize>,
     diff: Option<LogDiff>,
     notes: notes::Selection,
@@ -1453,15 +1464,16 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         // Git builtin/log.c:cmd_show walks each pending object separately.
         list.walk.reverse = false;
         let history = history.as_mut().ok_or_else(|| Error::invalid("missing show history"))?;
-        let mut add = |range: &mut ranges::Range<H>, id, name: &[u8]| -> Result<()> {
-            if history.tip_kind(id)? != fori_core::ObjectKind::Commit {
-                headings.insert(range.tips.len(), name.to_vec());
-            } else if !opts.fmt.source.is_empty() {
-                sources.entry(id).or_insert_with(|| name.into());
-            }
-            range.tips.push(id);
-            Ok(())
-        };
+        let mut add =
+            |history: &mut fori_history::History<'_, H>, range: &mut ranges::Range<H>, id, name: &[u8]| -> Result<()> {
+                if history.tip_kind(id)? != fori_core::ObjectKind::Commit {
+                    headings.insert(range.tips.len(), name.to_vec());
+                } else if !opts.fmt.source.is_empty() {
+                    sources.entry(id).or_insert_with(|| name.into());
+                }
+                range.tips.push(id);
+                Ok(())
+            };
         let exclusion = |arg: &[u8]| arg.starts_with(b"--exclude=") || arg.starts_with(b"--exclude-hidden=");
         if list.revs.iter().all(|arg| exclusion(arg)) {
             list.revs.push(b"HEAD");
@@ -1477,6 +1489,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             if arg.starts_with(b"--")
                 && range.group(ctx, arg, |range, id, row| {
                     add(
+                        history,
                         range,
                         id,
                         row.map_or(b"HEAD".as_slice(), |(name, prefix, _)| ranges::groups::ref_name(name, prefix)),
@@ -1485,10 +1498,20 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             {
                 continue;
             }
-            let id = revision::show_object(ctx, arg, &store).map_err(|err| list.range_error(index, arg, err))?.id;
-            add(&mut range, id, arg)?;
+            if let Some(name) = arg.strip_suffix(b"^@").filter(|_| !ranges::object_path(arg)) {
+                let id = ranges::commit(ctx, &store, name).map_err(|err| list.range_error(index, arg, err))?;
+                let pos = history.position(id)?;
+                for i in 0..history.get(pos)?.parents.len() {
+                    let parent = history.get(pos)?.parents[i];
+                    let id = history.id(parent)?;
+                    add(history, &mut range, id, name)?;
+                }
+            } else {
+                let id = revision::show_object(ctx, arg, &store).map_err(|err| list.range_error(index, arg, err))?.id;
+                add(history, &mut range, id, arg)?;
+            }
         }
-        if !headings.is_empty() {
+        if !headings.is_empty() || opts.show_reflog {
             if opts.blob_textconv || opts.diff.as_ref().is_some_and(LogDiff::child_patches) {
                 return Err(Error::unsupported("mixed show with conversions or child patches"));
             }
@@ -1526,6 +1549,10 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         else {
             return Ok(ExitStatus::Success);
         };
+        if opts.show_reflog {
+            // An explicit show has no reflog queue for its pending commit.
+            return Ok(ExitStatus::Success);
+        }
         if single {
             page = Page::single(commit, bytes);
         } else {
@@ -1573,7 +1600,10 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     // count for a comparison that produces no record (builtin/log.c).
     let mut skip = 0;
     let (mut follow, mut remaining) = if opts.follow {
-        (list.walk.paths.pop(), list.walk.max_count.take().unwrap_or(usize::MAX))
+        // Decoration simplification still compares the original path. Only
+        // the displayed diff's path changes as it follows a rename.
+        let path = if opts.simplify { list.walk.paths.last().cloned() } else { list.walk.paths.pop() };
+        (path, list.walk.max_count.take().unwrap_or(usize::MAX))
     } else {
         (None, usize::MAX)
     };
@@ -1666,8 +1696,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut projection = reflog::paths::Projection::default();
     let path_limited = list.has_paths() || follow.is_some() || lines.is_some();
     // A simplified history compares each commit with the parent it was given.
-    let project_diff =
-        !opts.full_diff && (list.has_paths() && opts.fmt.show_parents || opts.simplify || list.walk.show_pulls);
+    let project_diff = !opts.full_diff
+        && (list.has_paths() && (opts.fmt.show_parents || opts.child_headers) || opts.simplify || list.walk.show_pulls);
     let full_history = list.walk.full_history;
     // A dense, unfiltered positive path walk has already pruned each drawn edge.
     let projected_paths = graph.is_some()
@@ -1783,7 +1813,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         } else if !sources.is_empty() {
             walk.track_sources(range.tips.iter().chain(&range.negative).copied())?;
         }
+        if opts.child_headers {
+            walk.prepare_children()?;
+        }
     }
+    let mut children = Vec::new();
     let mut previous = Vec::new();
     let mut linear_parents = None::<Vec<_>>;
     let mut edges = Vec::new();
@@ -1843,7 +1877,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             else {
                 continue;
             };
-            if !emitted.insert(commit) {
+            if opts.show_reflog || !emitted.insert(commit) {
                 continue;
             }
             if !arg.is_empty() && !opts.fmt.source.is_empty() {
@@ -2224,6 +2258,21 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             } else {
                 None
             };
+            if opts.child_headers
+                && let Some(walk) = &walk
+            {
+                walk.child_ids(id, &mut children)?;
+                opts.fmt.child_suffix.clear();
+                for &child in &children {
+                    let hex = child.hex();
+                    opts.fmt.child_suffix.push(b' ');
+                    opts.fmt.child_suffix.extend_from_slice(if opts.fmt.abbrev {
+                        revision::abbreviated(&store, child, &hex, minimum)?
+                    } else {
+                        hex.as_bytes()
+                    });
+                }
+            }
             let start = out.len();
             let note = note_buf.render(&store, &mut notes, id, &opts.encoding, opts.fmt.custom().is_some(), b"")?;
             if let Some(description) = &mut description {
@@ -2338,11 +2387,13 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 let verify_each =
                     opts.verify || opts.fmt.custom().is_some() && entry.commit.signatures().next().is_some();
                 // log-tree.c:show_log prints the comparison after all displayed parent IDs.
-                let anchor = if opts.fmt.show_parents {
-                    parents(&entry.commit, display_parents).last().unwrap_or(id)
-                } else {
-                    id
-                };
+                let anchor = children.last().copied().unwrap_or_else(|| {
+                    if opts.fmt.show_parents {
+                        parents(&entry.commit, display_parents).last().unwrap_or(id)
+                    } else {
+                        id
+                    }
+                });
                 let mut any = false;
                 for (i, from) in parents(&entry.commit, graft).enumerate().skip(first_match.unwrap_or(0)) {
                     if first_match != Some(i) {
@@ -2355,11 +2406,14 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                             &mut patch,
                             follow.as_mut(),
                         )?;
-                        if !matched || patch.is_empty() && !preselect {
+                        if !matched {
                             continue;
                         }
                     }
                     if any && (opts.fmt.multiline() || opts.fmt.separator) {
+                        if opts.fmt.multiline() && opts.term == b'\n' {
+                            out.extend_from_slice(prefix);
+                        }
                         out.push(opts.term);
                     }
                     // Each matching parent gets a separate show_log call and verifier transcript.
@@ -2404,7 +2458,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     }
                     any = true;
                     if heading
-                        && (!patch.is_empty() || preselect && !follow_each && !opts.no_patch)
+                        && (!patch.is_empty() || !follow_each && !opts.no_patch && diff.has_output())
                         && opts.fmt.style != b"oneline"
                     {
                         out.extend_from_slice(prefix);
@@ -2562,6 +2616,12 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             }
             first = false;
             remaining = remaining.saturating_sub(1);
+            if multiple
+                && opts.exit_code
+                && opts.diff.as_ref().is_some_and(|d| d.result_code(true) != ExitStatus::Success)
+            {
+                remaining = 0;
+            }
             if remaining == 0 {
                 break;
             }

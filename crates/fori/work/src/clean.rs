@@ -243,14 +243,17 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         }
         Ok(())
     }
-    fn find_parent<'b>(&mut self, name: &'b [u8]) -> Result<Option<&'b [u8]>> {
-        RepoPath::new(name)?;
+    fn retain_parents(&mut self, name: &[u8]) {
         self.clear_missing();
         while !self.base.is_empty() && !name.strip_prefix(self.base.as_slice()).is_some_and(|r| r.starts_with(b"/")) {
             self.dirs.pop();
             self.attrs.pop();
             self.base.truncate(self.dirs.last().map_or(0, |dir| dir.end));
         }
+    }
+    fn find_parent<'b>(&mut self, name: &'b [u8]) -> Result<Option<&'b [u8]>> {
+        RepoPath::new(name)?;
+        self.retain_parents(name);
         let mut start = if self.base.is_empty() { 0 } else { self.base.len() + 1 };
         while let Some(i) = memchr::memchr(b'/', name.get(start..).ok_or_else(changed)?) {
             let end = start + i;
@@ -323,7 +326,11 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     }
     /// `name` excludes the trailing slash, even for a directory query.
     pub fn indexed_path_attributes(&mut self, name: &[u8], directory: bool) -> Result<fori_repo::Resolved<'_>> {
-        self.indexed_parents(name)?;
+        if name.is_empty() {
+            self.retain_parents(name);
+        } else {
+            self.indexed_parents(name)?;
+        }
         Ok(self.attrs.query(name, directory))
     }
     pub fn preflight(&mut self, name: &[u8]) -> Result<()> {

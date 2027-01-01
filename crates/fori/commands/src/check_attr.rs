@@ -86,7 +86,7 @@ fn work_mode<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()
     path: &[u8],
     indexed: Option<u32>,
 ) -> Result<u32> {
-    let stat = cleaner.stat(path)?.ok_or_else(|| {
+    let stat = if path.is_empty() { None } else { cleaner.stat(path)? }.ok_or_else(|| {
         Error::invalid(format!("unable to stat '{}': No such file or directory", String::from_utf8_lossy(path)))
     })?;
     Ok(match stat.mode & 0o170000 {

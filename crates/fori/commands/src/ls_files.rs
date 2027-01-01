@@ -153,18 +153,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::invalid("ls-files --ignored needs some exclude pattern"));
         }
     }
-    if opts.killed {
-        return Err(Error::unsupported("ls-files option"));
+    if opts.killed && opts.directory {
+        return Err(Error::unsupported("ls-files killed paths with collapsed directories"));
     }
     opts.stage |= opts.unmerged;
     opts.deduplicate &= !opts.stage && !opts.tags;
     opts.tags |= opts.fsmonitor;
-    opts.cached |= opts.stage || !(opts.deleted || opts.modified || opts.others || opts.undo);
+    opts.cached |= opts.stage || !(opts.deleted || opts.modified || opts.others || opts.killed || opts.undo);
     if opts.recurse {
         if opts.eol || opts.ignored {
             return Err(Error::unsupported("recursive ls-files eol or ignored"));
         }
-        if opts.deleted || opts.others || opts.unmerged || opts.modified || opts.undo {
+        if opts.deleted || opts.others || opts.killed || opts.unmerged || opts.modified || opts.undo {
             return Err(Error::invalid("ls-files --recurse-submodules unsupported mode"));
         }
         if opts.error_unmatch {
@@ -292,7 +292,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         Ok([index, work, attr])
     }
 
-    fn other(&mut self, path: &[u8]) -> Result<()> {
+    fn other(&mut self, path: &[u8], tag: &[u8]) -> Result<()> {
         if self.paths.needs_attributes()
             && !self.opts.ignored
             && let Some(source) = &mut self.attributes
@@ -305,7 +305,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         }
         self.path(path);
         if self.opts.tags || self.opts.valid {
-            self.bytes.extend_from_slice(b"? ");
+            self.bytes.extend_from_slice(tag);
         }
         if self.opts.eol {
             self.endings(path, None)?;
@@ -617,6 +617,9 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         output.recurse(ctx, &base, &mut Vec::new(), 0)?;
         output.flush(ctx.out)?;
         return output.finish();
+    }
+    if opts.killed && collapsed {
+        return Err(Error::unsupported("ls-files killed paths with a sparse index"));
     }
     let rules = worktree::excludes(ctx, &opts, &base, &store)?;
     let dirty = worktree::observe(ctx, &base, &mut output, &rules)?;

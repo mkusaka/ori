@@ -221,6 +221,9 @@ impl<'a, H: HashKind> History<'a, H> {
             sparse: true,
             order: if immediate { Order::Default } else { options.order },
             since: options.since,
+            // A limited revision list applies date filters before marking its edges.
+            until: if immediate { None } else { options.until },
+            since_as_filter: if immediate { None } else { options.since_as_filter },
             paths: options.paths.clone(),
             first_parent: options.first_parent,
             exclude_first_parent: options.exclude_first_parent,

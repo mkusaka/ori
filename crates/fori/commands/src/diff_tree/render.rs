@@ -543,6 +543,12 @@ impl Render {
         // Diffstat replaces the record probe's change bit. Only a visible patch can add it back.
         let raw_stats = converted && (suppressed || !patch) && opts.line_stats() && !opts.quiet;
         if suppressed && !raw_stats {
+            // File and change dirstats measure raw pairs, not the displayed hunks.
+            if !opts.quiet
+                && let Some(settings) = opts.dirstat.filter(|mode| !mode.by_line())
+            {
+                self.directories.record(settings, file.path, stat, raw.0, raw.1, opts.filesystem);
+            }
             return Ok(external.unwrap_or(false));
         }
         if !opts.quiet {

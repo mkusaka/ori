@@ -154,6 +154,7 @@ impl<'a> Preflight<'a> {
             | b"--cherry"
             | b"--cherry-mark"
             | b"--cherry-pick"
+            | b"--simplify-by-decoration"
             | b"--left-only"
             | b"--right-only" => (),
             _ => {

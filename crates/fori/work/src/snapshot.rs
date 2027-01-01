@@ -136,7 +136,9 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<ObjectKind>> Snap
         self.attrs
     }
     pub fn query(&mut self, path: &[u8], directory: bool) -> Result<Resolved<'_>> {
-        RepoPath::new(path)?;
+        if !path.is_empty() {
+            RepoPath::new(path)?;
+        }
         while !self.active.is_empty() && !path.strip_prefix(self.active.as_slice()).is_some_and(|r| r.starts_with(b"/"))
         {
             self.attrs.pop();

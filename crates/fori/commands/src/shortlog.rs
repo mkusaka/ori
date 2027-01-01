@@ -109,12 +109,35 @@ impl Report {
         let mut range = ranges::Range::default();
         // Glob and magic pathspecs are applied by a tree filter, not by `walk`.
         list.filter(&mut history, &store);
-        let cherry = list.revs.contains(&b"--cherry-pick".as_slice());
-        for arg in list.revs.into_iter().filter(|&arg| arg != b"--cherry-pick") {
-            range.add(ctx, &store, &mut history, arg)?;
+        let mut cherry = false;
+        let mut mark = false;
+        let mut side = None;
+        for arg in list.revs {
+            match arg {
+                b"--cherry-pick" => cherry = true,
+                b"--cherry-mark" => mark = true,
+                b"--left-only" | b"--right-only" => {
+                    let left = arg == b"--left-only";
+                    if side.replace(left).is_some_and(|previous| previous != left) {
+                        return Err(Error::invalid("incompatible side selection"));
+                    }
+                }
+                b"--simplify-by-decoration" => {
+                    let labels = crate::log::revision_labels(ctx, &store, &Default::default(), false, None)?;
+                    history.simplify_by_decoration(labels.into_keys());
+                    list.walk.simplify_merges = true;
+                }
+                _ => range.add(ctx, &store, &mut history, arg)?,
+            }
         }
-        if cherry && !range.left.is_empty() {
-            return Err(Error::unsupported("shortlog cherry-pick with symmetric revisions"));
+        if cherry && mark {
+            return Err(Error::invalid("incompatible cherry options"));
+        }
+        if (cherry || mark || side.is_some() || list.sides) && !range.left.is_empty() {
+            return Err(Error::unsupported("shortlog side selection or marks with symmetric revisions"));
+        }
+        if side == Some(true) {
+            return Ok(());
         }
         let minimum = match self.minimum {
             Some(n) => n,
@@ -254,7 +277,7 @@ pub(super) fn request<H: HashKind>(
     report.print(out).map_err(output_error)
 }
 
-fn parse(args: &[OsString]) -> Result<(Report, Vec<OsString>)> {
+fn parse(args: &[OsString]) -> Result<Option<(Report, Vec<OsString>)>> {
     let mut report = Report::default();
     report.fmt.style = b"format:%s".to_vec();
     let mut revs = Vec::new();
@@ -272,6 +295,11 @@ fn parse(args: &[OsString]) -> Result<(Report, Vec<OsString>)> {
             b"--email" => report.email = true,
             b"--group=author" => report.author = true,
             b"--committer" | b"--group=committer" => report.committer = true,
+            b"--no-committer" => report.committer = false,
+            opt if opt.starts_with(b"--committer=") || opt.starts_with(b"--no-committer=") => {
+                crate::options::no_value(b"committer", !opt.starts_with(b"--no-"))?;
+                return Ok(None);
+            }
             b"--no-group" => {
                 report.author = false;
                 report.committer = false;
@@ -319,11 +347,11 @@ fn parse(args: &[OsString]) -> Result<(Report, Vec<OsString>)> {
         }
     }
     report.author |= !report.committer && report.formats.is_empty() && report.trailers.is_empty();
-    Ok((report, revs))
+    Ok(Some((report, revs)))
 }
 
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (mut report, revs) = parse(args)?;
+    let Some((mut report, revs)) = parse(args)? else { return Ok(ExitStatus::Usage) };
     if report.output.is_some() {
         return Err(Error::unsupported("shortlog output outside repository"));
     }
@@ -357,7 +385,7 @@ pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> 
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (mut report, revs) = parse(args)?;
+    let Some((mut report, revs)) = parse(args)? else { return Ok(ExitStatus::Usage) };
     let destination = report
         .output
         .take()
@@ -369,7 +397,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut parsing = true;
     for arg in &revs {
         parsing &= arg != "--";
-        if !parsing || !query.option(arg.as_bytes()) {
+        if parsing && arg == "--cherry" {
+            options.extend(["--right-only".into(), "--cherry-mark".into(), "--no-merges".into()]);
+        } else if !parsing || !query.option(arg.as_bytes()) {
             options.push(arg.clone());
         }
     }
@@ -396,28 +426,32 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     | b"--reflog"
                     | b"--alternate-refs"
                     | b"--cherry-pick"
-            )
-        {
-            if matches!(
-                arg,
-                b"--simplify-by-decoration"
-                    | b"--boundary"
-                    | b"--cherry"
                     | b"--cherry-mark"
+                    | b"--simplify-by-decoration"
                     | b"--left-only"
                     | b"--right-only"
-            ) {
+            )
+        {
+            if arg == b"--boundary" {
                 return Err(Error::unsupported("shortlog revision option"));
             }
             eprintln!("error: unknown option `{}'", String::from_utf8_lossy(arg));
             return Ok(ExitStatus::Usage);
         }
     }
-    if list.count || list.objects || list.sides {
+    if list.count || list.objects {
         return Err(Error::unsupported("shortlog revision option"));
     }
     if list.revs.iter().all(|&arg| arg == b"--cherry-pick") {
         list.revs.clear();
+    }
+    if list
+        .revs
+        .iter()
+        .all(|&arg| matches!(arg, b"--left-only" | b"--right-only" | b"--cherry-mark" | b"--simplify-by-decoration"))
+        && (list.sides || !list.revs.is_empty())
+    {
+        return Err(Error::unsupported("shortlog side or decoration options without revisions"));
     }
     if list.revs.is_empty() && io::stdin().is_terminal() {
         list.revs.push(b"HEAD");

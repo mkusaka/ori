@@ -89,7 +89,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ if arg.starts_with(b"-") || arg.iter().any(|c| b"*?[".contains(c)) => {
                 return Err(Error::unsupported("show-branch option or glob"));
             }
-            _ => show.names.push(arg.to_vec()),
+            _ if !show.names.iter().any(|name| name == arg) => show.names.push(arg.to_vec()),
+            _ => (),
         }
     }
     if (show.list || show.more != 0 || show.reflog.is_some()) && (show.bases || show.independent) {

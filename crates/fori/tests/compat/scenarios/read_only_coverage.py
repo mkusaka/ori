@@ -17,6 +17,16 @@ def history_tree_entries(r):
     yield step('show', 'HEAD', 'dir/file')
     for name in ('HEAD', 'HEAD^{tree}', 'HEAD:dir/file'):
         yield step('show', '--children', name)
+        yield step('show', '--walk-reflogs', name)
+    yield step('show', '--walk-reflogs', 'HEAD', 'HEAD:dir/file')
+    r.write('dir/sub/deep.md', b'no match\n')
+    r.setup('add', 'dir/sub')
+    r.setup('commit', '-qm', 'nested markdown')
+    r.write('dir/shallow.md', b'match\n')
+    r.setup('add', 'dir/shallow.md')
+    r.setup('commit', '-qm', 'shallow markdown')
+    yield step('log', '-n2', '--graph', '--oneline', '--', ':(top,glob)*/*.md')
+    yield step('log', '-n2', '--graph', '--oneline', '--', ':(top,glob)**/*.md')
 
 
 def history_sides(r):
@@ -30,6 +40,18 @@ def revision_dates(r):
     yield step('rev-list', '--date=relative-local', '--count', 'HEAD')
     yield step('rev-list', '--date=invalid', 'HEAD')
     yield step('rev-list', '--disk-usage=human', '--date=short', '--abbrev-commit', 'HEAD')
+    yield step('rev-list', '--count', '--disk-usage', '-n1', 'HEAD')
+    yield step('rev-list', '--count', '--disk-usage', '--objects', 'HEAD')
+    yield step('rev-list', '--count', '--disk-usage', '--children', 'HEAD')
+    r.setup('tag', 'boundary', 'HEAD')
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    r.write('a', b'third\n')
+    r.setup('commit', '-qam', 'third')
+    yield step('rev-list', '--simplify-by-decoration', 'HEAD')
+    yield step('rev-list', '--bisect', '-n1', '--timestamp', 'HEAD')
+    yield step('rev-list', '--bisect', '-n3', '--count', 'HEAD')
+    yield step('rev-list', '--bisect', '-n0', '--count', 'HEAD')
     yield step('rev-list', '--max-count=1', '--use-bitmap-index', '--grep=first', 'HEAD')
     yield step('rev-list', '-F', '--all-match', '--invert-grep', 'HEAD')
 
@@ -54,6 +76,15 @@ def patch_diff_options(r):
                  '--color=always', '--color-words=.', '--word-diff-regex=[a-z]+'):
         yield step('format-patch', '--stdout', flag, '-1', 'HEAD')
     yield step('format-patch', '--stdout', '--word-diff=plain', '-1', 'HEAD^1^@')
+    yield step('format-patch', '--stdout', 'HEAD^..HEAD', '--', 'dir/missing*')
+    for flag in ('-R', '-z', '--exit-code', '--ita-invisible-in-index', '--patch-with-raw'):
+        yield step('format-patch', '--stdout', flag, '-1', 'HEAD')
+    r.write('dir/two', b'changed\n')
+    r.setup('commit', '-qam', 'change subdirectory')
+    yield step('log', '-1', '--dirstat', '-I^$')
+    yield step('log', '-1', '--dirstat=lines', '-I^$')
+    yield step('format-patch', '--stdout', '-z', '--inline=bnd', '-2', 'HEAD')
+    yield step('range-diff', '--creation-factor=999', '--max-memory=1g', '-w', 'HEAD^^..HEAD^', 'HEAD^..HEAD')
 
 
 def batch_revision_sets(r):
@@ -114,6 +145,12 @@ def branch_names(r):
     r.setup('merge', '-qm', 'merge', 'side')
     yield step('show-branch', '--more=2', 'HEAD')
     yield step('show-branch', 'HEAD', 'HEAD^^')
+    yield step('show-branch', '--no-name', 'HEAD', 'HEAD')
+    yield step('show', '--children', 'HEAD^', '--', 'missing')
+    yield step('show', '--diff-merges=first-parent', '--show-linear-break', 'HEAD^^', 'HEAD^@')
+    yield step('show', '-m', '-I^$', '--dirstat=lines,0', '--format=%s %b', 'HEAD')
+    yield step('show', '-m', '--line-prefix=> ', '--numstat', 'HEAD')
+    yield step('rev-list', '--objects-edge', '--until=2000-01-01', 'HEAD^^..HEAD', '--', 'a')
     yield step('log', '-1', '--boundary', '--reverse', 'HEAD')
     yield step('log', '-1', '--boundary', '--date-order', 'HEAD')
     yield step('log', '-2', '-z', '--graph', 'HEAD')
@@ -130,6 +167,9 @@ def branch_names(r):
     yield step('log', '-n1', '--full-diff', '--diff-merges=first-parent', 'HEAD^', '--', 'b')
     yield step('log', '-n2', '--graph', '--', ':(glob)*')
     yield step('log', '-n2', '--graph', '--', ':(glob)a')
+    yield step('log', '-n3', '--children', '--oneline')
+    yield step('log', '-n3', '--children', '--abbrev-commit', '--', 'a')
+    yield step('log', '-n2', '--children', '--numstat', '-m')
     yield step('log', '-n1', '--no-walk', '--graph', 'HEAD^...HEAD')
     yield step('log', '--graph', '--no-walk', 'HEAD')
     yield step('log', '-n2', '--graph', '--right-only', 'HEAD')
@@ -142,6 +182,7 @@ def branch_names(r):
     r.setup('commit', '-qam', 'unrelated change')
     yield step('log', '-n1', '--diff-filter=R', '--graph')
     yield step('log', '-n1', '--follow', '--diff-filter=R', '--graph', '--', 'c')
+    yield step('log', '--simplify-by-decoration', '--follow', '--right-only', '--', 'c')
 
 
 def log_sizes(r):
@@ -150,6 +191,8 @@ def log_sizes(r):
         yield step('log', '-1', '--log-size', f'--pretty={fmt}')
         yield step('show', '--log-size', f'--pretty={fmt}', 'HEAD')
     yield step('log', '-1', '--color-words', '--format=%<(12,trunc) %h %<(20) %C(auto) %GG')
+    yield step('log', '-1', '--pretty=format:%ai %<(12,trunc) %w(40,2,4)')
+    yield step('log', '-1', '--pretty=format:%>(15,ltrunc) %w(40,2,4) %S')
 
 
 def log_diff_status(r):
@@ -159,6 +202,7 @@ def log_diff_status(r):
     for command in ('log', 'show'):
         for flags in (('--exit-code',), ('--exit-code', '-s'), ('--check',), ('--check', '--exit-code')):
             yield step(command, '-1', *flags, 'HEAD')
+    yield step('show', '--exit-code', 'HEAD', 'HEAD^')
     r.setup('commit', '--allow-empty', '-qm', 'empty')
     yield step('log', '-1', '--exit-code', 'HEAD')
     yield step('show', '--exit-code', 'HEAD')
@@ -201,6 +245,8 @@ def shortlog_query(r):
     r.setup('commit', '--allow-empty', '-qm', 'unrelated')
     yield step('shortlog', '--max-count=1', '-F', '--grep=fix', 'HEAD')
     yield step('shortlog', '--cherry-pick', '--max-count=1', 'HEAD')
+    for flag in ('--cherry', '--cherry-mark', '--left-only', '--right-only', '--left-right', '--simplify-by-decoration'):
+        yield step('shortlog', flag, 'HEAD')
 
 
 def files_deduplicate(r):
@@ -210,6 +256,22 @@ def files_deduplicate(r):
     yield step('ls-files', '--deduplicate', '-dm')
     yield step('ls-files', '--deduplicate', '-tcdm')
     yield step('ls-files', '--deduplicate', '--no-deduplicate', '-cdm')
+
+
+def killed_paths(r):
+    seed(r)
+    r.write('dir/file', b'tracked\n')
+    r.setup('add', 'dir/file')
+    (r.cwd / 'a').unlink()
+    r.write('a/child', b'untracked\n')
+    (r.cwd / 'dir/file').unlink()
+    (r.cwd / 'dir').rmdir()
+    r.write('dir', b'obstruction\n')
+    r.write('unrelated', b'untracked\n')
+    yield step('ls-files', '-k')
+    yield step('ls-files', '-okt')
+    yield step('ls-files', '-kz', '--', 'a')
+    yield step('ls-files', '-k', '--exclude=a/')
 
 
 def batch_pack_recency(r):
@@ -237,6 +299,16 @@ def batch_pack_recency(r):
                data=b'\n'.join((common, newer, common, b'')))
 
 
+def root_reads_and_usage(r):
+    seed(r)
+    r.write('.gitattributes', b'* text\n')
+    r.write('sub/.gitattributes', b'* -text\n')
+    yield step('check-attr', 'text', '--', 'sub/a', '.', './')
+    yield step('check-attr', '--cached', '-a', '--', '.')
+    yield step('rev-parse', '--abbrev-ref', '-q', 'HEAD', 'missing@{upstream}')
+    yield step('shortlog', '--committer=e', 'HEAD')
+
+
 def batch_tracking_error(r):
     seed(r)
     r.setup('checkout', '-q', '--detach')
@@ -244,9 +316,11 @@ def batch_tracking_error(r):
 
 
 cases = {
+    'look.root-reads-and-usage': root_reads_and_usage,
     'grep.word-boundary-escapes': word_boundary_grep,
     'shortlog.revision-message-query': shortlog_query,
     'look.files-deduplicate': files_deduplicate,
+    'look.killed-paths': killed_paths,
     'look.batch-pack-recency': batch_pack_recency,
     'look.batch-tracking-error': batch_tracking_error,
     'look.patch-blob-replacements': patch_blob_replacements,

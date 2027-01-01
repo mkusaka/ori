@@ -7,6 +7,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let mut all = false;
     let mut vars = false;
     let mut first_parent = false;
+    let mut count = false;
+    let mut timestamp = false;
+    let mut limit = None;
     let mut revisions = Vec::new();
     let split = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
     let (flags, paths) = args.split_at(split);
@@ -16,10 +19,21 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             b"--bisect-all" => all = true,
             b"--bisect-vars" => vars = true,
             b"--first-parent" => first_parent = true,
+            b"--count" => count = true,
+            b"--timestamp" => timestamp = true,
+            opt if let Some(n) = opt.strip_prefix(b"-n").or_else(|| opt.strip_prefix(b"--max-count="))
+                && !n.is_empty()
+                && n.iter().all(u8::is_ascii_digit) =>
+            {
+                limit = Some(crate::revision::number(n)?);
+            }
             b"--not" | b"--all" | b"--tags" | b"--branches" | b"--remotes" => revisions.push(arg.clone()),
             opt if opt.starts_with(b"-") => return Err(Error::refused_option("rev-list --bisect with", opt)),
             _ => revisions.push(arg.clone()),
         }
+    }
+    if (all || vars) && (count || timestamp || limit.is_some()) {
+        return Err(Error::unsupported("count, limit or timestamp with bisect ranking or variables"));
     }
     let store = ctx.display_objects::<H>()?;
     let mut history = ranges::display_history(ctx, &store)?;
@@ -32,6 +46,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     list.filter(&mut history, &store);
     let options = fori_history::Options { first_parent, rewrite_parents: limited, ..list.walk };
     let (ids, edges) = weights::walk(&mut history, &range.tips, &range.negative, options)?;
+    // The output limit does not participate in ranking the midpoint.
+    if count {
+        ctx.line(if ids.is_empty() || limit == Some(0) { b"0" } else { b"1" })?;
+        return Ok(ExitStatus::Success);
+    }
+    if limit == Some(0) {
+        return Ok(ExitStatus::Success);
+    }
     if ids.is_empty() {
         // Git reverses the input before ranking. An all-TREESAME range
         // retains that first entry for variables, but prints no ranked IDs.
@@ -67,6 +89,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         let reach = *weights.reaches.get(best).ok_or_else(|| Error::corrupt("missing bisect weight"))?;
         return variables(ctx, id, total, reach, all);
     } else if !all {
+        if timestamp {
+            let pos = history.position(*id)?;
+            write!(ctx.out, "{} ", history.get(pos)?.time).map_err(output_error)?;
+        }
         ctx.line(id.hex().as_bytes())?;
     }
     Ok(ExitStatus::Success)
