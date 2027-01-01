@@ -171,9 +171,6 @@ fn names<H: HashKind>(ctx: &Context<'_>, o: &Options<'_>, store: &ObjectStore<H>
                 continue;
             }
             let annotated = id != row.id;
-            if !annotated && !o.tags && !o.all {
-                continue;
-            }
             let name = if annotated {
                 store.read(&row.id, &mut buf)?;
                 let parsed = Tag::<H>::parse(&buf)?;
@@ -209,20 +206,29 @@ fn nearest<'a, H: HashKind>(
     tip: Id<H>,
     o: &Options<'_>,
 ) -> Result<Option<(&'a Name, usize)>> {
-    if let Some(name) = map.get(&tip) {
+    let eligible = |name: &&Name| o.tags || o.all || name.rank.0 == 2;
+    if let Some(name) = map.get(&tip).filter(eligible) {
         return Ok(Some((name, 0)));
     }
     if o.candidates == 0 {
-        return Err(Error::invalid("no tag exactly matches this commit"));
+        return Err(Error::invalid(format!("no tag exactly matches '{tip}'")));
     }
     if map.is_empty() {
+        return if o.always { Ok(None) } else { Err(Error::invalid("No names found, cannot describe anything.")) };
+    }
+    if o.always && map.values().all(|name| !eligible(&name)) {
         return Ok(None);
     }
     let walk = history.walk(&[tip], fori_history::Options { first_parent: o.first_parent, ..Default::default() })?;
     let mut candidates = Vec::new();
+    let mut unannotated = false;
     for (depth, id) in walk.enumerate() {
         let id = id?;
         if let Some(name) = map.get(&id) {
+            if !eligible(&name) {
+                unannotated = true;
+                continue;
+            }
             if o.first_parent {
                 return Ok(Some((name, depth)));
             }
@@ -240,6 +246,13 @@ fn nearest<'a, H: HashKind>(
         if best.is_none_or(|(_, previous)| depth < previous) {
             best = Some((name, depth));
         }
+    }
+    if best.is_none() && !o.always {
+        return Err(Error::invalid(if unannotated {
+            format!("No annotated tags can describe '{tip}'.\nHowever, there were unannotated tags: try --tags.")
+        } else {
+            format!("No tags can describe '{tip}'.\nTry --always, or create some tags.")
+        }));
     }
     Ok(best)
 }
@@ -319,11 +332,9 @@ fn describe<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSt
                 write!(line, "-{depth}-g").map_err(output_error)?;
                 line.extend_from_slice(abbrev()?);
             }
-        } else if o.always {
+        } else {
             // With --abbrev=0 the bare name is the whole one.
             line.extend_from_slice(if width == 0 { hex.as_bytes() } else { abbrev()? });
-        } else {
-            return Err(Error::invalid("no tags can describe this commit"));
         }
         if !path.is_empty() {
             line.push(b':');

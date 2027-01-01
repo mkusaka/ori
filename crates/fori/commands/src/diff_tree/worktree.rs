@@ -15,7 +15,7 @@ pub(super) fn stage_args(args: &mut std::borrow::Cow<'_, [std::ffi::OsString]>) 
     let mut named = None;
     let mut count = None;
     let mut kept: Option<Vec<_>> = None;
-    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let end = args.iter().position(super::options::ends_options).unwrap_or(args.len());
     let mut iter = args[..end].iter().enumerate();
     while let Some((i, arg)) = iter.next() {
         let value = arg.as_encoded_bytes();

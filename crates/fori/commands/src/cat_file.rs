@@ -84,6 +84,10 @@ fn usage(reason: impl std::fmt::Display) -> ExitStatus {
     );
     ExitStatus::Usage
 }
+fn ends_options(arg: &OsString) -> bool {
+    matches!(arg.as_bytes(), b"--" | b"--end-of-options")
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut mode = None;
     let mut batch = false;
@@ -96,7 +100,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut iter = args.iter().enumerate();
     while let Some((i, arg)) = iter.next() {
         let option = arg.as_bytes();
-        if option == b"--" {
+        if ends_options(arg) {
             break;
         }
         match option.split(|&b| b == b'=').next().unwrap_or_default() {
@@ -182,7 +186,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if batch && !conversion {
             return Ok(usage(format_args!("fatal: '{key}' is incompatible with batch mode")));
         }
-        if !batch && !path && !args.iter().any(|arg| arg == "--") {
+        if !batch && !path && !args.iter().any(ends_options) {
             if operands == 0 {
                 let kind = if conversion { "rev" } else { "object" };
                 return Ok(usage(format_args!("fatal: <{kind}> required with '{key}'")));
@@ -198,7 +202,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha256 => converted::<Sha256>(ctx, args),
         };
     }
-    for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
+    for arg in args.iter().take_while(|arg| !ends_options(arg)) {
         if matches!(arg.as_bytes().split(|&b| b == b'=').next(), Some(b"--filters" | b"--path")) {
             return Err(Error::unsupported(format!("cat-file {}", arg.to_string_lossy())));
         }
@@ -270,6 +274,14 @@ fn converted<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Ex
     let mut textconv = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        if ends_options(arg) {
+            match args.as_slice() {
+                [] => (),
+                [arg] if name.is_none() => name = Some(arg.as_bytes()),
+                _ => return Ok(ExitStatus::Usage),
+            }
+            break;
+        }
         match arg.as_bytes() {
             b"--textconv" => textconv = true,
             b"--filters" => (),
@@ -325,30 +337,28 @@ fn converted<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Ex
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], filter: Option<Filter>) -> Result<ExitStatus> {
     let store = ctx.display_objects::<H>()?;
     let mut mapping = mailmap::Mapping::default();
-    let mut filtered = Vec::new();
+    let end = args.iter().position(ends_options).unwrap_or(args.len());
+    let tail = args.get(end + 1..).unwrap_or_default();
     let switch = |arg: &OsString| match arg.as_bytes() {
         b"--use-mailmap" | b"--mailmap" => Some(true),
         b"--no-use-mailmap" | b"--no-mailmap" => Some(false),
         _ => None,
     };
-    let args = if let Some(active) = args.iter().take_while(|arg| *arg != "--").filter_map(switch).last() {
+    if let Some(active) = args[..end].iter().filter_map(switch).next_back() {
         mapping.set(ctx, active)?;
-        let mut options = true;
-        for arg in args {
-            options &= arg != "--";
-            if !options || switch(arg).is_none() {
-                filtered.push(arg.clone());
-            }
+    }
+    let flags = args[..end].iter().filter(|arg| switch(arg).is_none());
+    let mut operands = flags.clone().chain(tail);
+    if let (Some(op), Some(name), None) = (operands.next(), operands.next(), operands.next()) {
+        if tail.len() == 2 && ObjectKind::from_name(op.as_bytes()).is_none() {
+            return Err(Error::invalid(format!("invalid object type \"{}\"", op.to_string_lossy())));
         }
-        filtered.as_slice()
-    } else {
-        args
-    };
-    if let [op, name] = args
-        && !op.as_bytes().starts_with(b"--")
-        && !name.as_bytes().starts_with(b"-")
-    {
-        return single(ctx, &store, op.as_bytes(), name.as_bytes(), &mapping);
+        if !op.as_bytes().starts_with(b"--") && (!name.as_bytes().starts_with(b"-") || !tail.is_empty()) {
+            return single(ctx, &store, op.as_bytes(), name.as_bytes(), &mapping);
+        }
+    }
+    if !tail.is_empty() {
+        return Ok(ExitStatus::Usage);
     }
     let mut opts = Batch {
         mapping,
@@ -364,7 +374,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], filter: Option
         output: b'\n',
     };
     let mut selected = false;
-    for arg in args {
+    for arg in flags {
         let mut pieces = arg.as_bytes().splitn(2, |b| *b == b'=');
         let key = pieces.next().unwrap_or_default();
         let value = pieces.next();

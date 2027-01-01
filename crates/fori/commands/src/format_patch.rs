@@ -656,7 +656,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--relative" | b"--no-relative" | b"--ignore-submodules" => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--ignore-submodules=") => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--relative=") => opts.diff.push(arg.clone()),
-            b"--min-parents" | b"--max-parents" => {
+            b"--min-parents" | b"--max-parents" | b"--no-word-diff" => {
                 return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
             }
             v if options::walk_limit(&mut opts, v, &mut iter)? => (),

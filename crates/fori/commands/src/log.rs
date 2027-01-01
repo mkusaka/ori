@@ -302,6 +302,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let mut quiet = false;
     let mut suppress_diff = None;
     let mut names = false;
+    let mut formats = Vec::new();
     let mut line_specs = Vec::new();
     let mut follow = None;
     let mut follow_merges = false;
@@ -540,7 +541,21 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             }
             b"--root" => root = true,
             b"--no-root" => root = false,
-            b"-s" | b"--no-patch" => suppress_diff = Some(true),
+            b"-s" | b"--no-patch" => {
+                suppress_diff = Some(true);
+                names = false;
+                output = false;
+                // Keep non-format arguments, including option values that look like flags.
+                if !formats.is_empty() {
+                    let mut remove = formats.drain(..).peekable();
+                    let mut i = 0;
+                    diff.retain(|_| {
+                        let keep = remove.next_if_eq(&i).is_none();
+                        i += 1;
+                        keep
+                    });
+                }
+            }
             b"--exit-code" | b"--no-exit-code" => exit_code = arg == b"--exit-code",
             b"-q" | b"--quiet" | b"--no-quiet" => quiet = arg != b"--no-quiet",
             b"-p"
@@ -568,6 +583,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                     suppress_diff = Some(false);
                 }
                 output = true;
+                formats.push(diff.len());
                 diff.push(a.clone());
             }
             _ if let Some(path) = arg.strip_prefix(b"--output=") => destination = Some(path),
@@ -959,10 +975,8 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 .collect_rename_limit(),
             Err(err) => return crate::diff_tree::option_error(err),
         };
-        parsed.validate_log_status(
-            matches!(merge_diff, Some(MergeDiff::Remerge | MergeDiff::Combined { .. })) || !line_specs.is_empty(),
-            exit_code,
-        )?;
+        parsed
+            .validate_log_status(matches!(merge_diff, Some(MergeDiff::Remerge)) || !line_specs.is_empty(), exit_code)?;
         if !line_specs.is_empty() && (full_diff || parsed.has_stats() && !no_patch) {
             return Err(Error::invalid("-L does not yet support the requested diff format"));
         }

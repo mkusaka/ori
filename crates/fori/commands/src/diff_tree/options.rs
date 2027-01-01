@@ -6,6 +6,10 @@ use fori_history::Overrides;
 use fori_repo::Pathspec;
 use std::{borrow::Cow, ffi::OsString, os::unix::ffi::OsStrExt};
 
+pub(super) fn ends_options(arg: &OsString) -> bool {
+    matches!(arg.as_bytes(), b"--" | b"--end-of-options")
+}
+
 // Bind values before looking for no-index paths or --output. A prefix or search
 // string that looks like another option must never redirect the command.
 pub(crate) fn arguments(args: &[OsString], mut no_index: bool) -> Result<Cow<'_, [OsString]>> {
@@ -13,7 +17,7 @@ pub(crate) fn arguments(args: &[OsString], mut no_index: bool) -> Result<Cow<'_,
     let mut iter = args.iter().enumerate();
     while let Some((i, arg)) = iter.next() {
         let key = arg.as_bytes();
-        if key == b"--" {
+        if ends_options(arg) {
             if let Some(mut out) = joined {
                 out.extend_from_slice(&args[i..]);
                 return Ok(Cow::Owned(out));
@@ -74,6 +78,27 @@ pub(crate) fn arguments(args: &[OsString], mut no_index: bool) -> Result<Cow<'_,
         }
     }
     Ok(joined.map_or(Cow::Borrowed(args), Cow::Owned))
+}
+
+fn late_option(arg: &[u8]) -> Error {
+    Error::invalid(format!("option '{}' must come before non-option arguments", String::from_utf8_lossy(arg)))
+}
+
+fn check_dashed_revision(ctx: &Context<'_>, arg: &[u8], explicit: bool) -> Result<()> {
+    use crate::revision::{is_missing, resolve};
+    let result = match ctx.repo.layout.format {
+        Format::Sha1 => resolve::<Sha1>(ctx, arg).map(drop),
+        Format::Sha256 => resolve::<Sha256>(ctx, arg).map(drop),
+    };
+    result.map_err(|error| {
+        if !is_missing(&error) {
+            error
+        } else if explicit {
+            Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(arg)))
+        } else {
+            late_option(arg)
+        }
+    })
 }
 
 pub(super) fn binary_level(config: &fori_repo::Config) -> Result<i32> {
@@ -691,11 +716,44 @@ impl Options {
         let mut implicit = None;
         let mut name_only = false;
         let mut name_status = false;
+        let mut operands_only = false;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             let arg = arg.as_bytes();
             match arg {
                 b"--" => break,
+                b"--end-of-options" if !operands_only => operands_only = true,
+                _ if operands_only || !arg.starts_with(b"-") => {
+                    if operands_only
+                        && arg.starts_with(b"-")
+                        && arg != b"-"
+                        && let Some(ctx) = ctx
+                    {
+                        check_dashed_revision(ctx, arg, explicit)?;
+                    }
+                    if !explicit
+                        && (command != Command::Log
+                            && !arg.contains(&b':')
+                            && arg.iter().any(|b| matches!(b, b'*' | b'?' | b'['))
+                            || !porcelain
+                                && (arg.starts_with(b":(") || arg.starts_with(b":!") || arg.starts_with(b":^"))
+                            || command == Command::Diff
+                                && !revs.is_empty()
+                                && (arg.starts_with(b":!") || arg.starts_with(b":(exclude)"))
+                            || ctx.is_some_and(|ctx| ctx.repo.layout.worktree.is_some())
+                                && cwd.join(std::ffi::OsStr::from_bytes(arg)).symlink_metadata().is_ok())
+                    {
+                        if operands_only
+                            && let Some(flag) = iter.clone().map(|a| a.as_bytes()).find(|a| a.starts_with(b"-"))
+                        {
+                            return Err(late_option(flag));
+                        }
+                        let start = args.len().saturating_sub(iter.len()).saturating_sub(1);
+                        implicit = args.get(start..);
+                        break;
+                    }
+                    revs.push(arg);
+                }
                 b"--relative" => relative = cwd_prefix,
                 b"--no-relative" => relative = &[],
                 _ if arg.starts_with(b"--relative=") => relative = arg.strip_prefix(b"--relative=").unwrap_or_default(),
@@ -1102,24 +1160,7 @@ impl Options {
                 [b'-', _, ..] if command != Command::Log => {
                     return Err(Error::invalid(format!("invalid option: {}", arg.escape_ascii())));
                 }
-                _ if arg.starts_with(b"-") => return Err(Error::refused_option("diff", arg)),
-                _ if !explicit
-                    && (command != Command::Log
-                        && !arg.contains(&b':')
-                        && arg.iter().any(|b| matches!(b, b'*' | b'?' | b'['))
-                        || !porcelain
-                            && (arg.starts_with(b":(") || arg.starts_with(b":!") || arg.starts_with(b":^"))
-                        || command == Command::Diff
-                            && !revs.is_empty()
-                            && (arg.starts_with(b":!") || arg.starts_with(b":(exclude)"))
-                        || ctx.is_some_and(|ctx| ctx.repo.layout.worktree.is_some())
-                            && cwd.join(std::ffi::OsStr::from_bytes(arg)).symlink_metadata().is_ok()) =>
-                {
-                    let start = args.len().saturating_sub(iter.len()).saturating_sub(1);
-                    implicit = args.get(start..);
-                    break;
-                }
-                _ => revs.push(arg),
+                _ => return Err(Error::refused_option("diff", arg)),
             }
         }
         words.compile(ctx, config, &mut options)?;

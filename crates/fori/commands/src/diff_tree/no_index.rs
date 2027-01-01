@@ -34,7 +34,7 @@ fn parse(
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 paths.extend_from_slice(iter.as_slice());
                 break;
             }
@@ -98,11 +98,12 @@ fn usage() -> ExitStatus {
 }
 
 pub(super) fn repository(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Option<ExitStatus>> {
-    let leading = args.iter().take_while(|a| *a != "--" && *a != "-" && a.as_bytes().starts_with(b"-"));
+    let leading =
+        args.iter().take_while(|a| !super::options::ends_options(a) && *a != "-" && a.as_bytes().starts_with(b"-"));
     if !leading.clone().any(|a| a == "--no-index") {
         let Some(root) = ctx.repo.layout.worktree.as_deref() else { return Ok(None) };
         let paths = &args[leading.count()..];
-        let paths = if paths.first().is_some_and(|a| a == "--") { &paths[1..] } else { paths };
+        let paths = if paths.first().is_some_and(super::options::ends_options) { &paths[1..] } else { paths };
         if paths.len() != 2
             || !paths.iter().any(|name| {
                 let path = Path::new(name);

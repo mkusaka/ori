@@ -184,7 +184,7 @@ fn small_leaf_inherits_reconstruction_peak() -> Result<()> {
         pack.extend(compressed(&[base.len() as u8, 1, 1, byte])?);
     }
     checksum::<Sha1>(&mut pack);
-    super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender), false)?;
+    super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender), false, None)?;
     let work = sender.close()?.finish()?.ok_or_else(super::invalid)?;
     assert_eq!(work.items.last().map(|item| item.work), Some(12 + 4 + 1));
     Ok(())
@@ -201,7 +201,7 @@ fn loose_bodies_respect_both_limits() -> Result<()> {
             pack.extend(compressed(&vec![i as u8; 4096 + usize::from(extra)])?);
         }
         checksum::<Sha1>(&mut pack);
-        let batch = super::scan_pages::<Sha1>(pack.as_slice(), io::sink(), false, None, true)?;
+        let batch = super::scan_pages::<Sha1>(pack.as_slice(), io::sink(), false, None, true, None)?;
         if count == 100 {
             let slots = batch.loose.ok_or_else(super::invalid)?;
             assert_eq!(slots.len(), 100);
@@ -230,7 +230,7 @@ fn loose_delta_uses_resolved_body_in_wire_order() -> Result<()> {
     checksum::<Sha1>(&mut pack);
     for workers in [1, 4] {
         let (mut file, mut sender) = delta_spool(workers)?;
-        let batch = super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender), true)?;
+        let batch = super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender), true, None)?;
         sender.close()?.finish()?;
         let slots = batch.loose.ok_or_else(super::invalid)?;
         assert_eq!(slots.first().and_then(|s| s.get()).map(Vec::as_slice), Some(b"b".as_slice()));
@@ -265,7 +265,7 @@ fn failed_last_consume_stops_before_delta_page_flush() -> Result<()> {
     scan::<Sha1>(&pack[..], io::sink(), false)?;
     let (_file, mut sender) = delta_spool(2)?;
     let mut target = RejectWrite(0);
-    let result = super::scan_pages(&pack[..], &mut target, false, Some(&mut sender), false);
+    let result = super::scan_pages(&pack[..], &mut target, false, Some(&mut sender), false, None);
     assert_eq!(target.0, 1);
     let Err(error) = result else { panic!("accepted failed spill") };
     assert!(matches!(error.reason(), Reason::Io { source, .. } if source.kind() == io::ErrorKind::StorageFull));
@@ -285,7 +285,7 @@ fn whole_prefix_registered_before_the_last_page() -> Result<()> {
         pack.extend(compressed(&[byte])?);
     }
     checksum::<Sha1>(&mut pack);
-    super::scan_pages(&pack[..], &mut file, false, Some(&mut producer), false)?;
+    super::scan_pages(&pack[..], &mut file, false, Some(&mut producer), false, None)?;
     let work = producer.close()?.finish()?.ok_or_else(super::invalid)?;
     assert_eq!(ready.into_iter().collect::<Vec<_>>(), [128, 256]);
     assert_eq!(work.items.len(), 256);
@@ -338,7 +338,7 @@ fn deltas_finish_while_the_sender_is_paused() -> Result<()> {
         expected: 129,
         data: &pack[second..],
     });
-    super::scan_pages(input, &mut file, false, Some(&mut sender), false)?;
+    super::scan_pages(input, &mut file, false, Some(&mut sender), false, None)?;
     let work = sender.close()?.finish()?.ok_or_else(|| Error::invalid("missing resolver"))?;
     assert!(work.items.iter().all(|item| item.resolved.is_some()));
     assert!(work.cache.into_inner().map_err(|_| super::invalid())?.bytes <= 512);

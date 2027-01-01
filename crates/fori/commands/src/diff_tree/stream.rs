@@ -37,6 +37,11 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
             continue;
         }
         match arg.as_bytes() {
+            b"--end-of-options" => {
+                flags.push(arg.clone());
+                flags.extend(args.cloned());
+                break;
+            }
             b"--encode-email-headers" => fmt.raw_mail_headers = false,
             b"--no-encode-email-headers" => fmt.raw_mail_headers = true,
             b"--parents" => fmt.show_parents = true,

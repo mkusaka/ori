@@ -49,6 +49,10 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
             help.split_ascii_whitespace().filter_map(|s| spelling.find(s).map(|m| m.as_str())).collect();
         assert!(!listed.is_empty(), "no help for {name}");
         let mut check = |flag: &str| {
+            // This is an argument delimiter, not a command-specific option.
+            if flag == "--end-of-options" {
+                return;
+            }
             // These spellings are parsed solely to reject the request.
             if matches!(
                 (name, flag),

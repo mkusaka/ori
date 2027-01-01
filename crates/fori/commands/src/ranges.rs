@@ -169,13 +169,16 @@ pub(super) fn read_ancestry_from<H: HashKind>(
     config: Option<&Config>,
 ) -> Result<()> {
     read_grafts_from(dir, overrides, config)?;
-    let path = dir.join("shallow");
-    let file = match std::fs::File::open(&path) {
+    read_shallow_from(&dir.join("shallow"), overrides)
+}
+
+pub(super) fn read_shallow_from<H: HashKind>(path: &Path, overrides: &mut Overrides<H>) -> Result<()> {
+    let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", path, e)),
     };
-    shallow_boundaries(file, &path, overrides)
+    shallow_boundaries(file, path, overrides)
 }
 
 fn shallow_boundaries<H: HashKind>(

@@ -165,7 +165,13 @@ impl<'a> Preflight<'a> {
                     || arg.starts_with(b"--missing=")
                     || matches!(
                         key,
-                        b"--oneline" | b"--pretty" | b"--format" | b"--grep" | b"--author" | b"--committer"
+                        b"--oneline"
+                            | b"--pretty"
+                            | b"--format"
+                            | b"--grep"
+                            | b"--author"
+                            | b"--committer"
+                            | b"--progress"
                     );
                 return;
             }

@@ -35,8 +35,8 @@ pub use produce::{OpenPack, PackOptions, PackStats, RepackBlobs, RepackReceipt};
 pub use table::{open_pack_file, read_pack_index};
 mod receive;
 pub use receive::{
-    Connectivity, Fsck, FsckScope, Inspection, KeepGuard, PackStat, ReceiveOptions, Received, ReceivedPack, Verified,
-    VerifiedIds, discard_pack_draft,
+    Connectivity, Fsck, FsckScope, Inspection, KeepGuard, PackStat, ReceiveOptions, ReceivePhase, ReceiveProgress,
+    Received, ReceivedPack, Verified, VerifiedIds, discard_pack_draft,
 };
 mod write;
 pub use write::Transaction;

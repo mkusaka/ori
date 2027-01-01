@@ -1,4 +1,7 @@
-use super::{Batch, Connectivity, ReceiveOptions, ReceivedPack, Resolver, publish, scan, thin};
+use super::{
+    Batch, Connectivity, Entry, Progress, ReceiveOptions, ReceivePhase, ReceivedPack, Resolver, publish, scan_pages,
+    thin,
+};
 use crate::{ObjectStore, pack::Catalog};
 use fori_core::{Error, FileMode, HashKind, Result, TempFile};
 use std::fs::File;
@@ -173,6 +176,20 @@ impl<'a, H: HashKind> Received<'a, H> {
         let compression = self.options.compression.or(self.store.options.compression).unwrap_or(1);
         let items = &mut self.batch.items;
         let original = items.len();
+        if let Some(report) = self.options.progress {
+            let (mut total, mut resolved) = (0, 0);
+            for item in items.iter().filter(|item| !matches!(item.entry, Entry::Whole(_))) {
+                total += 1;
+                resolved += u64::from(item.resolved.is_some());
+            }
+            if let Some(mut delta) = Progress::new(report, ReceivePhase::Resolving, total) {
+                // Work already completed by the receipt worker contributes once.
+                for done in 0..=resolved {
+                    delta.update(done);
+                }
+                progress.waiting.progress = Some(delta);
+            }
+        }
         let mut recover = Some(recover);
         let mut refreshed = None;
         while !resolver.advance(items, self.options.workers.unwrap_or(4), &mut progress.waiting)? {
@@ -193,6 +210,9 @@ impl<'a, H: HashKind> Received<'a, H> {
                 return Err(unresolved());
             }
             refreshed = Some(store);
+        }
+        if let Some(delta) = progress.waiting.progress.take() {
+            delta.finish();
         }
         drop(resolve);
         let collisions = fori_core::trace::region("odb", "received_collisions");
@@ -372,7 +392,7 @@ impl<H: HashKind> Verified<'_, H> {
 impl<H: HashKind> ObjectStore<H> {
     /// `unpack-objects -n` checks the container and compressed streams only.
     pub fn check_pack_stream(input: impl Read) -> Result<Vec<u8>> {
-        Ok(scan::<H>(input, io::sink(), true)?.tail)
+        Ok(scan_pages::<H>(input, io::sink(), true, None, false, None)?.tail)
     }
     pub fn receive_file(&self, options: &ReceiveOptions) -> Result<Received<'_, H>> {
         if options.fix_thin || options.promisor.is_some() {
@@ -384,7 +404,8 @@ impl<H: HashKind> ObjectStore<H> {
         if limit != 0 && meta.len() > limit {
             return Err(too_large(limit));
         }
-        let batch = scan(&file, io::sink(), false)?;
+        let progress = options.progress.map(|report| (report, ReceivePhase::Indexing));
+        let batch = scan_pages(&file, io::sink(), false, None, false, progress)?;
         Ok(Received {
             source: Source::Existing(file),
             batch,
@@ -432,14 +453,15 @@ impl<H: HashKind> ObjectStore<H> {
             self.options.delta_cache_bytes.unwrap_or(96 << 20),
         )?;
         let limit = options.max_input_size;
+        let progress = options.progress.map(|report| (report, ReceivePhase::Receiving));
         let batch = if limit == 0 {
-            super::scan_pages(input, &mut temp, options.pipe, Some(&mut producer), options.retain_loose)?
+            scan_pages(input, &mut temp, options.pipe, Some(&mut producer), options.retain_loose, progress)?
         } else {
             // Read at most one byte past the boundary. Buffered protocol
             // bytes following the pack do not count against the limit.
             let mut bounded = input.take(limit.saturating_add(1));
             let result =
-                super::scan_pages(&mut bounded, &mut temp, options.pipe, Some(&mut producer), options.retain_loose);
+                scan_pages(&mut bounded, &mut temp, options.pipe, Some(&mut producer), options.retain_loose, progress);
             if bounded.limit() == 0 && limit != u64::MAX && !matches!(&result, Ok(batch) if !batch.tail.is_empty()) {
                 return Err(too_large(limit));
             }

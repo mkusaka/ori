@@ -57,6 +57,41 @@ impl<H: HashKind> Connectivity<H> for &ObjectStore<H> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ReceivePhase {
+    Receiving,
+    Indexing,
+    Resolving,
+}
+
+pub type ReceiveProgress = fn(ReceivePhase, u64, u64, bool);
+
+struct Progress {
+    report: ReceiveProgress,
+    phase: ReceivePhase,
+    total: u64,
+    done: u64,
+    shown: Option<u64>,
+}
+
+impl Progress {
+    fn new(report: ReceiveProgress, phase: ReceivePhase, total: u64) -> Option<Self> {
+        (total != 0).then_some(Self { report, phase, total, done: 0, shown: None })
+    }
+
+    fn update(&mut self, done: u64) {
+        self.done = done;
+        let percent = done * 100 / self.total;
+        if self.shown.replace(percent) != Some(percent) {
+            (self.report)(self.phase, done, self.total, false);
+        }
+    }
+
+    fn finish(self) {
+        (self.report)(self.phase, self.done, self.total, true);
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct ReceiveOptions {
     /// Retain small bodies for a planned loose installation.
@@ -91,6 +126,8 @@ pub struct ReceiveOptions {
     pub fsync_pack: bool,
     pub fsync_index: bool,
     pub workers: Option<usize>,
+    /// Optional observer of bytes parsed and deltas resolved; never publishes objects.
+    pub progress: Option<ReceiveProgress>,
 }
 pub struct ReceivedPack<H: HashKind> {
     pub checksum: Id<H>,
@@ -183,7 +220,7 @@ struct Batch<H: HashKind> {
     checksum: Id<H>,
 }
 fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<Batch<H>> {
-    scan_pages(input, temp, pipe, None, false)
+    scan_pages(input, temp, pipe, None, false, None)
 }
 fn scan_pages<H: HashKind>(
     input: impl Read,
@@ -191,6 +228,7 @@ fn scan_pages<H: HashKind>(
     pipe: bool,
     mut flight: Option<&mut flight::Producer<H>>,
     retain_loose: bool,
+    progress: Option<(ReceiveProgress, ReceivePhase)>,
 ) -> Result<Batch<H>> {
     let mut stream = Incoming::<H, _, _> {
         input: BufReader::with_capacity(65536, input),
@@ -210,6 +248,7 @@ fn scan_pages<H: HashKind>(
     let mut buf = vec![0; 32768];
     let mut state = None;
     let count = u32::from_be_bytes([i, j, k, l]);
+    let mut progress = progress.and_then(|(report, phase)| Progress::new(report, phase, u64::from(count)));
     // Positions stay in wire order even when the resolver drains a page.
     let loose: LooseBodies = (retain_loose && count <= 100).then(|| (0..count).map(|_| Default::default()).collect());
     let mut page_start = stream.pos;
@@ -277,6 +316,9 @@ fn scan_pages<H: HashKind>(
             resolved,
             redundant: false,
         });
+        if let Some(progress) = &mut progress {
+            progress.update(u64::from(count - remaining));
+        }
         // A positional read by the resolver must never race the buffered
         // writer. Only hand off complete records from a flushed prefix.
         if (deltas || overlap)
@@ -289,6 +331,9 @@ fn scan_pages<H: HashKind>(
             sender.send(std::mem::take(&mut items), &loose)?;
             page_start = stream.pos;
         }
+    }
+    if let Some(progress) = progress {
+        progress.finish();
     }
     let checksum = stream.hash.finish()?;
     let mut trailer = H::Bytes::default();
@@ -325,6 +370,7 @@ impl Bases {
 }
 #[derive(Default)]
 struct Waiting<H: HashKind> {
+    progress: Option<Progress>,
     loose: LooseBodies,
     registered: usize,
     offsets: HashMap<u64, Vec<usize>>,
@@ -402,7 +448,7 @@ impl<H: HashKind> Resolver<'_, H> {
         self.advance(items, workers, &mut Waiting::default())
     }
     fn advance(&mut self, items: &mut [Item<H>], workers: usize, waiting: &mut Waiting<H>) -> Result<bool> {
-        let Waiting { registered, offsets, refs, loose } = waiting;
+        let Waiting { registered, offsets, refs, loose, progress } = waiting;
         let mut ready = Vec::new();
         for (key, item) in items.iter().enumerate().skip(*registered) {
             self.offsets.insert(item.offset, key);
@@ -464,6 +510,9 @@ impl<H: HashKind> Resolver<'_, H> {
                 // A later delta with the same ID can depend on this very
                 // base. Never redirect an already resolved edge to it.
                 self.ids.entry(id).or_insert(key);
+                if let Some(progress) = progress {
+                    progress.update(progress.done + 1);
+                }
             }
         }
         Ok(offsets.is_empty() && refs.is_empty())

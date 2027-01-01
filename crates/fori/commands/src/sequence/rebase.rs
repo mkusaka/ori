@@ -1315,12 +1315,7 @@ fn start<H: HashKind>(
         }
         revision::tree(&objects, current, &mut Vec::new())?
     } else {
-        let plan::Start::Ready(old, _) = plan::start(ctx, &machine, current, &image.index)? else {
-            eprintln!(
-                "error: cannot rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them."
-            );
-            return Ok(ExitStatus::Failure);
-        };
+        let start = plan::start(ctx, &machine, current, &image.index)?;
         let scan = fori_work::scan(&ctx.repo, &image.index, fori_work::Untracked::No)?;
         let mut dirty = false;
         let (_, updates) =
@@ -1330,10 +1325,22 @@ fn start<H: HashKind>(
             refresh = Some(updates);
         }
         if dirty {
-            eprintln!("error: cannot rebase: You have unstaged changes.\nerror: Please commit or stash them.");
-            return Ok(ExitStatus::Failure);
+            eprintln!("error: cannot rebase: You have unstaged changes.");
         }
-        old
+        match start {
+            plan::Start::Ready(old, _) if !dirty => old,
+            start => {
+                if matches!(start, plan::Start::Staged) {
+                    if dirty {
+                        eprintln!("error: additionally, your index contains uncommitted changes.");
+                    } else {
+                        eprintln!("error: cannot rebase: Your index contains uncommitted changes.");
+                    }
+                }
+                eprintln!("error: Please commit or stash them.");
+                return Ok(ExitStatus::Failure);
+            }
+        }
     };
     let mut ids = Vec::new();
     let mut join = None;

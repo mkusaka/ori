@@ -175,7 +175,7 @@ impl Destination {
     ) -> Result<(Cow<'a, [OsString]>, Option<Self>)> {
         let mut outputs = args
             .iter()
-            .take_while(|a| *a != "--")
+            .take_while(|a| !super::options::ends_options(a))
             .enumerate()
             .filter_map(|(i, arg)| arg.as_bytes().strip_prefix(b"--output=").map(|name| (i, name)));
         let Some((index, name)) = outputs.next() else { return Ok((Cow::Borrowed(args), None)) };

@@ -76,7 +76,7 @@ fn plumbing(name: &[u8], result: Result<ExitStatus>) -> Result<ExitStatus> {
 }
 
 fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let flags = args.iter().take_while(|s| s.as_bytes() != b"--");
+    let flags = args.iter().take_while(|s| !options::ends_options(s));
     if flags.clone().any(|s| {
         let name = s.as_bytes().split(|&b| b == b'=').next().unwrap_or_default();
         matches!(
@@ -112,7 +112,7 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
 }
 
 fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let flags = args.iter().take_while(|s| s.as_bytes() != b"--");
+    let flags = args.iter().take_while(|s| !options::ends_options(s));
     let suppress = flags.clone().any(|s| matches!(s.as_bytes(), b"-s" | b"--no-patch"));
     if let Some(pos) = flags.clone().position(|arg| {
         matches!(arg.as_bytes(), b"--pretty" | b"--pretty=medium" | b"--pretty=oneline")
@@ -124,7 +124,7 @@ fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         let mut notes = Vec::new();
         let mut paths_started = false;
         plain.retain(|arg| {
-            paths_started |= arg == "--";
+            paths_started |= options::ends_options(arg);
             if !paths_started
                 && (matches!(arg.as_bytes(), b"--notes" | b"--no-notes") || arg.as_bytes().starts_with(b"--notes="))
             {
@@ -287,7 +287,7 @@ pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
     match diff_inner(ctx, &args) {
         Err(error) if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("invalid option: ")) =>
         {
-            let flags = args.iter().take_while(|a| *a != "--");
+            let flags = args.iter().take_while(|a| !options::ends_options(a));
             // Only the files-to-index form identifies a leftover switch by name.
             if !flags.into_iter().any(|a| {
                 matches!(a.as_bytes(), b"--cached" | b"--staged")

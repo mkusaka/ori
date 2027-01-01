@@ -3955,7 +3955,81 @@ def file_selection(r):
     yield step('status', '--porcelain')
 
 
-cases = {'ordinary.suppress-patch': suppress_patch,
+def end_of_options(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    r.setup('commit', '-qam', 'second')
+    yield step('merge-base', '--end-of-options', 'HEAD^', 'HEAD')
+    yield step('cat-file', '--end-of-options', 'commit', 'HEAD')
+    yield step('diff-tree', '-r', '--name-status', '--end-of-options', 'HEAD^', 'HEAD')
+    args = ('diff', '--name-only', '--no-renames', '-z', '--merge-base', '--end-of-options')
+    yield step(*args, 'HEAD^', 'HEAD')
+    yield step(*args, '--output=protected', 'HEAD^', 'HEAD')
+    assert not (r.root / 'protected').exists()
+
+
+def history_output(r):
+    seed(r)
+    r.write('a', b'second \n')
+    r.setup('commit', '-qam', 'second')
+    for cmd in ('log', 'show'):
+        yield step(cmd, '-n', '2', '--check', '-s', '--oneline')
+        yield step(cmd, '-n', '2', '-s', '--check', '--oneline')
+        yield step(cmd, '-n', '2', '--no-patch', '--oneline', '--children')
+        yield step(cmd, '-n', '2', '--no-patch', '--pretty=oneline', '--children')
+    yield step('log', '-n', '2', '--check', '--cc')
+    yield step('format-patch', '--stdout', '--no-word-diff', '-1')
+
+
+def revision_walk_options(r):
+    seed(r)
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    tip = r.setup('rev-parse', 'HEAD')
+    r.write('.git/custom-shallow', tip)
+    yield step('--shallow-file', '.git/custom-shallow', 'rev-list', '--count', 'HEAD')
+    yield step('--shallow-file', '.git/custom-shallow', 'rev-list', '--objects', '--stdin', '--quiet',
+               '--alternate-refs', data=tip)
+    r.env['GIT_PROGRESS_DELAY'] = '0'
+    yield step('rev-list', '--objects', '--stdin', '--quiet', '--progress=Walk', data=tip)
+    yield step('rev-list', '--objects', '--stdin', '--not', '--all', '--quiet', '--alternate-refs',
+               '--progress=Walk', data=tip)
+
+
+def dirty_rebase(r):
+    seed(r)
+    r.write('staged', b'new\n')
+    r.setup('add', 'staged')
+    r.write('a', b'changed\n')
+    yield step('rebase', '-q', 'HEAD')
+
+
+def describe_no_match(r):
+    seed(r)
+    r.setup('tag', 'v1')
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    yield step('describe')
+    yield step('describe', '--tags', '--exact-match')
+
+
+def receive_verbose(r):
+    seed(r)
+    common = b''.join(f'content {i:04}\n'.encode() for i in range(1000))
+    for tail in (b'before\n', b'after\n'):
+        r.write('a', common + tail)
+        r.setup('commit', '-qam', 'change')
+    pack = r.setup('pack-objects', '--stdout', '--revs', '--delta-base-offset', data=b'HEAD\n')
+    yield step('index-pack', '--stdin', '-v', '--fix-thin', '--keep=receive', data=pack)
+
+
+cases = {'options.end-of-options': end_of_options,
+         'options.receive-verbose': receive_verbose,
+         'options.history-output': history_output,
+         'options.revision-walk': revision_walk_options,
+         'options.dirty-rebase': dirty_rebase,
+         'options.describe-no-match': describe_no_match,
+         'ordinary.suppress-patch': suppress_patch,
          'ordinary.sourced-blobs': sourced_blobs,
          'ordinary.file-selection': file_selection,
          'ordinary.path-file-errors': path_file_errors,

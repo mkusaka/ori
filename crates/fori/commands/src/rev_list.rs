@@ -21,7 +21,9 @@ use fori_history::{Options, Order};
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
+    io::Write,
     os::unix::ffi::OsStrExt,
+    path::Path,
 };
 
 #[derive(Default)]
@@ -61,6 +63,7 @@ pub(crate) struct Listing<'a> {
     disk_usage: bool,
     human: bool,
     quiet: bool,
+    progress: Option<&'a [u8]>,
     header: Option<crate::log::Encoding>,
     pub(crate) search: Option<crate::log::MessageFilter>,
     pretty: Option<crate::pretty::Format>,
@@ -641,6 +644,14 @@ pub(super) fn usage_error() -> Result<ExitStatus> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    run_with_boundary(ctx, args, None)
+}
+
+pub(super) fn run_with_boundary(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    shallow: Option<&Path>,
+) -> Result<ExitStatus> {
     crate::refs::default_config(ctx)?;
     let single = match args {
         [arg] => Some(arg.as_bytes()),
@@ -658,6 +669,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     } else {
         args
     };
+    if shallow.is_some() && (flags.connectivity || flags.incremental || flags.full || flags.bisect || flags.reflog) {
+        return Err(Error::unsupported("alternate shallow file with special revision walk"));
+    }
     if flags.reflog {
         return match ctx.repo.layout.format {
             Format::Sha1 => {
@@ -672,7 +686,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
     }
     // Share log's graph renderer only for explicit revisions and display flags.
-    if flags.oneline
+    if shallow.is_none()
+        && flags.oneline
         && flags.graph
         && args.iter().any(|a| !a.as_bytes().starts_with(b"-"))
         && args.iter().all(|a| matches!(a.as_bytes(), b"--graph" | b"--oneline") || !a.as_bytes().starts_with(b"-"))
@@ -856,6 +871,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--no-filter" | b"--filter-print-omitted" => (),
                 arg if arg.starts_with(b"--filter=") => (),
                 b"--quiet" => quiet = true,
+                value if let Some(title) = value.strip_prefix(b"--progress=") => list.progress = Some(title),
                 b"--connectivity-check=full" | b"--connectivity-check=incremental" => (),
                 _ => expanded.push(arg.clone()),
             }
@@ -1062,8 +1078,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return usage_error();
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => show::<Sha1>(ctx, list, checking, physical, incremental, single),
-        Format::Sha256 => show::<Sha256>(ctx, list, checking, physical, incremental, single),
+        Format::Sha1 => show::<Sha1>(ctx, list, checking, physical, incremental, single, shallow),
+        Format::Sha256 => show::<Sha256>(ctx, list, checking, physical, incremental, single, shallow),
     }
 }
 
@@ -1074,6 +1090,7 @@ fn show<H: HashKind>(
     physical: bool,
     incremental: bool,
     single: Option<&[u8]>,
+    shallow: Option<&Path>,
 ) -> Result<ExitStatus> {
     let mut store = if checking { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
     // Explicit --missing=error fetches tree contents later, after parsing.
@@ -1093,7 +1110,16 @@ fn show<H: HashKind>(
         return Ok(status);
     }
     let boundary = list.exclude_promisor.then(|| promisor::Boundary::load(ctx, &store)).transpose()?;
-    let mut history = if checking { ranges::history(ctx, &store)? } else { ranges::display_history(ctx, &store)? };
+    let mut overrides = if checking { ranges::replacements(ctx)? } else { ranges::display_overrides(ctx)? };
+    if let Some(path) = shallow {
+        ranges::read_grafts(ctx, &mut overrides)?;
+        if !path.as_os_str().is_empty() {
+            ranges::read_shallow_from(&ctx.cwd.join(path), &mut overrides)?;
+        }
+    } else {
+        ranges::read_ancestry(ctx, &mut overrides)?;
+    }
+    let mut history = ranges::history_with_overrides(ctx, &store, overrides)?;
     // A graph row can schedule a message search, but matching still reads the body.
     let graph_rows = (boundary.is_some() || list.missing != objects::Missing::Error && list.header.is_none())
         && !checking
@@ -1286,7 +1312,11 @@ fn show<H: HashKind>(
     } else {
         None
     };
-    if !list.disk_usage && range.negative.is_empty() && list.unrestricted_count(index.is_some()) {
+    if !list.disk_usage
+        && range.negative.is_empty()
+        && list.progress.is_none()
+        && list.unrestricted_count(index.is_some())
+    {
         let total = history.count_reachable(&range.tips, &range.negative)?;
         ctx.line(total.to_string().as_bytes())?;
         return Ok(ExitStatus::Success);
@@ -1315,6 +1345,8 @@ fn render<'s, H: HashKind>(
     output: WalkOutput<'_, H>,
 ) -> Result<ExitStatus> {
     let WalkOutput { mut objects, mut report, index, graph_rows, filtered, count_rows } = output;
+    let started = list.progress.map(|_| std::time::Instant::now());
+    let mut traversed = 0usize;
     let collect = index.is_some() || list.disk_usage;
     let mut ids = Vec::new();
     if collect
@@ -1572,6 +1604,9 @@ fn render<'s, H: HashKind>(
         if list.missing == objects::Missing::Promisor {
             objects.as_mut().map_or(&mut report, |o| &mut o.report).finish_commits(commits);
         }
+        if started.is_some() {
+            traversed = traversed.saturating_add(commits.len());
+        }
         if list.quiet {
             continue;
         }
@@ -1722,6 +1757,7 @@ fn render<'s, H: HashKind>(
     parents(&mut objects, &mut report, &walk.missing_parents()[checked..])?;
     if let Some(mut o) = objects {
         let count = o.finish(store, ctx, count_rows)?;
+        traversed = traversed.saturating_add(count);
         o.print_omitted(ctx)?;
         if list.verify {
             o.verify(store)?;
@@ -1760,6 +1796,15 @@ fn render<'s, H: HashKind>(
             write!(ctx.out, "{left_count}\t").map_err(output_error)?;
         }
         writeln!(ctx.out, "{}", total.saturating_sub(left_count)).map_err(output_error)?;
+    }
+    if let (Some(title), Some(started)) = (list.progress, started)
+        && traversed != 0
+        && started.elapsed().as_secs()
+            >= std::env::var("GIT_PROGRESS_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    {
+        let mut err = std::io::stderr().lock();
+        err.write_all(title).map_err(output_error)?;
+        writeln!(err, ": {traversed}, done.").map_err(output_error)?;
     }
     Ok(ExitStatus::Success)
 }

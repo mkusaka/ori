@@ -424,6 +424,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 match command.as_bytes() {
                     b"unpack-objects" | b"index-pack" if !file.is_empty() => (),
                     b"pack-objects" if file.is_empty() => (),
+                    b"rev-list" => (),
                     _ => return Err(Error::unsupported("alternate shallow file")),
                 }
                 shallow_file = args.next().cloned();
@@ -886,6 +887,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 b"unpack-objects" => crate::unpack_objects::run_with_boundary(&mut ctx, &args, path),
                 b"index-pack" => crate::index_pack::run_with_boundary(&mut ctx, &args, path),
                 b"pack-objects" => crate::pack_objects::run_with_boundary(&mut ctx, &args, true),
+                b"rev-list" => crate::rev_list::run_with_boundary(&mut ctx, &args, path),
                 _ => Err(Error::unsupported("alternate shallow file")),
             };
         }

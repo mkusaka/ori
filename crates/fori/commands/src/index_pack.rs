@@ -1,6 +1,6 @@
 use crate::{Context, ExitStatus, output_error};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
-use fori_odb::{Connectivity, ReceiveOptions};
+use fori_odb::{Connectivity, ReceiveOptions, ReceivePhase};
 
 #[derive(Clone, Copy)]
 enum Verify {
@@ -477,6 +477,7 @@ fn receive<H: HashKind>(
         Some(_) => return Err(Error::unsupported("index-pack boundary outside streaming verification")),
         None => None,
     };
+    opts.progress = mode.verbose.then_some(report_progress);
     let progress = mode
         .verbose
         .then(|| fori_core::trace::region("progress", if stdin { "Receiving objects" } else { "Indexing objects" }));
@@ -492,26 +493,10 @@ fn receive<H: HashKind>(
         // Signal the parent after the trailer, before delta resolution.
         io::Write::write_all(&mut io::stderr().lock(), b"\0").map_err(output_error)?;
     }
-    let progress = |verified: &fori_odb::Verified<'_, H>| -> Result<()> {
-        if !mode.verbose {
-            return Ok(());
-        }
-        use std::io::Write;
-        let stats = verified.stats()?;
-        let count = stats.len();
-        let deltas = stats.iter().filter(|item| item.base.is_some()).count();
-        let verb = if stdin { "Receiving" } else { "Indexing" };
-        let _ = writeln!(io::stderr().lock(), "{verb} objects: 100% ({count}/{count}), done.");
-        if deltas != 0 {
-            let _ = writeln!(io::stderr().lock(), "Resolving deltas: 100% ({deltas}/{deltas}), done.");
-        }
-        Ok(())
-    };
     let status = |external| if mode.connected && external { ExitStatus::Failure } else { ExitStatus::Success };
     if let Some(verify) = mode.verify {
         let mut out = location.output();
         return received.inspect(mode.connected, |verified, external, missing_modules| {
-            progress(verified)?;
             let path = opts.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
             let index = crate::verify_pack::index::<H>(path)?;
             // --rev-index verifies a sidecar if present; it does not require one.
@@ -556,7 +541,6 @@ fn receive<H: HashKind>(
     } else {
         (received.verify(&mut links)?, Vec::new())
     };
-    progress(&verified)?;
     let status = status(links.external);
     let _protection = if links.cut.is_empty() {
         protect_links(&store, verified.ids(), links.local, &opts, mode.midx)?
@@ -577,4 +561,19 @@ fn receive<H: HashKind>(
         writeln!(out, "{id}").map_err(output_error)?;
     }
     Ok(status)
+}
+
+fn report_progress(phase: ReceivePhase, count: u64, total: u64, done: bool) {
+    use std::io::Write;
+    let err = io::stderr();
+    if !done && rustix::termios::tcgetpgrp(&err).is_ok_and(|pgid| pgid != rustix::process::getpgrp()) {
+        return;
+    }
+    let title = match phase {
+        ReceivePhase::Receiving => "Receiving objects",
+        ReceivePhase::Indexing => "Indexing objects",
+        ReceivePhase::Resolving => "Resolving deltas",
+    };
+    let suffix = if done { ", done.\n" } else { "\r" };
+    let _ = write!(err.lock(), "{title}: {:3}% ({count}/{total}){suffix}", count * 100 / total);
 }
