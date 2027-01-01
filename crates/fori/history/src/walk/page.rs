@@ -72,6 +72,17 @@ impl<H: HashKind> Walk<'_, '_, H> {
     /// No lookahead beyond `limit`. A failure following a valid prefix belongs
     /// to the next call, so the caller can publish that prefix first.
     pub fn read_page(&mut self, need: Need, limit: usize, page: &mut Page<H>) -> Result<bool> {
+        self.read_page_selected(need, limit, page, |_, _| Ok(true))
+    }
+
+    /// Select from traversal rows before loading the bodies needed for output.
+    pub fn read_page_selected(
+        &mut self,
+        need: Need,
+        limit: usize,
+        page: &mut Page<H>,
+        mut select: impl FnMut(&mut Self, Id<H>) -> Result<bool>,
+    ) -> Result<bool> {
         page.ids.clear();
         page.spans.clear();
         page.bytes.clear();
@@ -79,6 +90,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
         while page.ids.len() < limit.min(256) && page.bytes.len() < 1024 * 1024 {
             let Some(next) = self.next() else { break };
             let result = next.and_then(|id| {
+                if !select(self, id)? {
+                    return Ok(());
+                }
                 if need == Need::Bodies {
                     if self.saved_id.take() != Some(id) {
                         self.history.load_body(id, &mut self.saved)?;

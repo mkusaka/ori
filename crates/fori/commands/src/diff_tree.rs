@@ -2134,11 +2134,23 @@ impl LogDiff {
         out: &mut Vec<u8>,
         follow: Option<&mut Vec<u8>>,
     ) -> Result<bool> {
-        let receipt = self.render_receipt(ctx, trees, minimum, pair, out, follow)?;
         // A file pair that was selected opens the diff section, even when -I or
         // -w hides all of its hunks.
-        Ok(receipt.selected)
+        self.render_receipt(ctx, trees, minimum, pair, out, follow).map(|r| r.selected)
     }
+
+    pub(crate) fn render_follow_tree<H: HashKind>(
+        &self,
+        ctx: Option<&Context<'_>>,
+        trees: &crate::show::Trees<'_, H>,
+        minimum: usize,
+        pair: (Option<Id<H>>, Id<H>),
+        out: &mut Vec<u8>,
+        follow: Option<&mut Vec<u8>>,
+    ) -> Result<bool> {
+        self.render_tree_receipt(ctx, trees, minimum, pair, out, follow).map(|r| r.selected)
+    }
+
     fn render_receipt<H: HashKind>(
         &self,
         ctx: Option<&Context<'_>>,
@@ -2148,8 +2160,20 @@ impl LogDiff {
         out: &mut Vec<u8>,
         follow: Option<&mut Vec<u8>>,
     ) -> Result<Receipt> {
-        let store = trees.store;
         let before = parent.map(|p| trees.parent_tree(p)).transpose()?;
+        self.render_tree_receipt(ctx, trees, minimum, (before, tree), out, follow)
+    }
+
+    fn render_tree_receipt<H: HashKind>(
+        &self,
+        ctx: Option<&Context<'_>>,
+        trees: &crate::show::Trees<'_, H>,
+        minimum: usize,
+        (before, tree): (Option<Id<H>>, Id<H>),
+        out: &mut Vec<u8>,
+        follow: Option<&mut Vec<u8>>,
+    ) -> Result<Receipt> {
+        let store = trees.store;
         let mut output = self.output(store, minimum, out);
         output.links = ctx.map(|ctx| gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Log));
         output.batches.display_only = trees.display_only;

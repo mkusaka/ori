@@ -3216,6 +3216,7 @@ def clipped_log(r):
     yield step('log', '--output=history', '-L2,2:file')
     yield step('log', '--graph', '--oneline', '-L2,2:file')
     yield step('log', '-1', '-R', '--format=', '-L2,2:file')
+    yield step('log', '--skip=2', '--diff-filter=A', '--format=%s', '-L2,2:file')
     yield step('log', '--format=%s', '-L2,2:file', '--find-object=' + r.setup('rev-parse', 'HEAD:file').strip().decode())
     for flag in ('--word-diff', '--no-prefix', '--full-index', '-w', '--raw', '--name-status',
                  '--diff-filter=M', '--diff-filter=A', '-Snew', '-Gold', '--color=always', '--stat', '--stat=20'):
@@ -3241,6 +3242,10 @@ def clipped_log(r):
         yield step('log', '--format=%h %p', *ranges, *flags)
     yield step('log', '--format=%h', *ranges, '--stat', '-s')
     yield step('log', '--format=%h', *ranges, '--color-words', '--word-diff=porcelain')
+    r.setup('commit-graph', 'write', '--reachable', '--changed-paths')
+    for config in ((), ('-c', 'core.commitGraph=false')):
+        yield step(*config, 'log', *ranges)
+        yield step(*config, 'log', '--follow', '--name-status', '-2', '--', 'moved')
 
 
 def mail_details(r):

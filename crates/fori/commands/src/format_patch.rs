@@ -788,7 +788,11 @@ fn series<H: HashKind>(
     let output = opts.output.map(|name| Destination::prepare(Some(ctx), &ctx.cwd, name)).transpose()?;
     let directory = ctx.cwd.join(std::ffi::OsStr::from_bytes(opts.dir.unwrap_or_default()));
     let folder = (!opts.stdout).then(|| OutputDirectory::prepare(ctx, &directory)).transpose()?;
-    let store = ctx.objects::<H>()?;
+    let display = opts.stdout && output.is_none() && capture.is_none();
+    let mut store = if display { ctx.display_objects::<H>()? } else { ctx.objects::<H>()? };
+    if display {
+        store.reuse_display_bodies();
+    }
     let mut history = ranges::history(ctx, &store)?;
     let mut range = ranges::Range::default();
     let mut no_walk = opts.no_walk.is_some();

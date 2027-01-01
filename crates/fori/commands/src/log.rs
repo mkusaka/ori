@@ -1540,7 +1540,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     // The shown commits in walk order, for the graph's lookahead.
     let mut line_order = Vec::new();
     let mut line_seen = 0;
-    let mut line_diff = false;
+    let mut line_selection = lines::Selection { patch: false, show: true };
     let mut lines = if opts.line_specs.is_empty() {
         None
     } else {
@@ -1605,6 +1605,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let rewrite = list.walk.simplify_merges || list.walk.rewrite_parents;
     let mut rewritten = Vec::new();
     let mut projection = reflog::paths::Projection::default();
+    let path_limited = list.has_paths() || follow.is_some() || lines.is_some();
     // A simplified history compares each commit with the parent it was given.
     let project_diff = !opts.full_diff && (list.has_paths() && opts.fmt.show_parents || opts.simplify);
     let full_history = list.walk.full_history;
@@ -1714,6 +1715,26 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let defer =
         reverse_selected || opts.destination.is_some() || opts.diff.as_ref().is_some_and(LogDiff::child_patches);
     let mut selected = Vec::new();
+    let line_rows = lines.is_some() && comparison.is_none() && opts.only_left.is_none() && walk.is_some();
+    let follow_rows = follow.is_some()
+        && !opts.follow_merges
+        && matches!(opts.merge_diff, MergeDiff::Off | MergeDiff::First)
+        && graph.is_none()
+        && !opts.graph.boundary
+        && opts.filter.is_none()
+        && !opts.require_change
+        && !rewrite
+        && comparison.is_none()
+        && opts.only_left.is_none()
+        && opts.diff.is_some()
+        && walk.as_ref().is_some_and(|w| !w.overrides().has_replacements());
+    if follow_rows
+        && !opts.graph.prefix.is_empty()
+        && let Some(diff) = &mut opts.diff
+    {
+        diff.record_prefix(&opts.graph.prefix);
+    }
+    let mut walk_edges = Vec::new();
     while remaining != 0 {
         if let Some(objects) = &mut mixed {
             let Some((index, id)) = objects.next() else { break };
@@ -1733,7 +1754,35 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         } else if !ahead.ids().is_empty() {
             page = std::mem::take(&mut ahead);
         } else if let Some(walk) = &mut walk
-            && (boundary || !walk.read_page(need, limit, &mut page)?)
+            && (boundary
+                || !if line_rows || follow_rows {
+                    // Ranges and rename targets evolve in walk order. Keep just
+                    // the patch that belongs to the body selected for this page.
+                    walk.read_page_selected(need, 1, &mut page, |walk, id| {
+                        patch.clear();
+                        if line_rows && let Some(lines) = &mut lines {
+                            let Some(selection) =
+                                lines.step_walk(&store, walk, id, first_parent, &mut walk_edges, Some(&mut patch))?
+                            else {
+                                return Ok(false);
+                            };
+                            line_selection = selection;
+                            return Ok(line_selection.show || skip > 0);
+                        }
+                        let (Some(path), Some(diff)) = (&mut follow, &opts.diff) else { return Ok(true) };
+                        let tree = walk.commit_edges(id, &mut walk_edges)?;
+                        if walk_edges.len() > 1 && opts.merge_diff != MergeDiff::First {
+                            return Ok(false);
+                        }
+                        let before = walk_edges.first().map(|&p| walk.commit_tree(p)).transpose()?;
+                        if !walk.literal_changed(id, path, before, tree)? {
+                            return Ok(false);
+                        }
+                        diff.render_follow_tree(Some(ctx), &trees, minimum, (before, tree), &mut patch, Some(path))
+                    })?
+                } else {
+                    walk.read_page(need, limit, &mut page)?
+                })
         {
             if !boundary && opts.graph.boundary {
                 let map = walk.overrides();
@@ -1779,7 +1828,14 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 continue;
             }
             let signed_bytes = raw;
-            let original = Commit::<H>::parse(raw)?;
+            let original = if path_limited
+                && !boundary
+                && let Some(walk) = &walk
+            {
+                walk.display_commit(id, raw)?
+            } else {
+                Commit::<H>::parse(raw)?
+            };
             let projected = if !opts.show
                 && rewrite
                 && !boundary
@@ -1869,13 +1925,17 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 continue;
             }
             if !boundary && let Some(lines) = &mut lines {
-                patch.clear();
-                let map = overrides.ok_or_else(|| Error::invalid("missing line history"))?;
-                let Some(diff) = lines.step(&store, id, &commit, map, first_parent, &mut patch)? else { continue };
+                if !line_rows {
+                    patch.clear();
+                    let map = overrides.ok_or_else(|| Error::invalid("missing line history"))?;
+                    let Some(selection) = lines.step_commit(&store, id, &commit, map, first_parent, &mut patch)? else {
+                        continue;
+                    };
+                    line_selection = selection;
+                }
                 if line_until.is_some_and(|max| commit.time > max) {
                     continue;
                 }
-                line_diff = diff;
             }
             if let Some(filter) = &opts.filter {
                 let message = note_buf.render(&store, &mut notes, id, &opts.encoding, true, commit.message())?;
@@ -1948,7 +2008,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     continue;
                 }
             }
-            if !follow_each
+            if !follow_rows
+                && !follow_each
                 && let Some(path) = &mut follow
                 && let Some(diff) = &opts.diff
             {
@@ -1972,6 +2033,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             }
             if skip > 0 {
                 skip = skip.saturating_sub(1);
+                continue;
+            }
+            if !boundary && !line_selection.show {
                 continue;
             }
             if !first
@@ -2145,7 +2209,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 g.end_header(width);
             }
             if lines.is_some() {
-                if !opts.no_patch && line_diff {
+                if !opts.no_patch && line_selection.patch {
                     if heading && opts.fmt.style != b"oneline" {
                         out.push(b'\n');
                     }

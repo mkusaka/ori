@@ -127,6 +127,10 @@ impl Search {
         if old.len().max(new.len()) > 1023 * 1024 * 1024 {
             return Err(Error::unsupported("large pickaxe text"));
         }
+        // A line absent from both inputs cannot appear in the diff.
+        if ![old, new].into_iter().any(|data| data.split(|&b| b == b'\n').any(|line| pattern.is_match(line))) {
+            return Ok(false);
+        }
         // Git searches a plain textual diff, independently of output whitespace and -I rules.
         workspace.diff(old, new, Default::default());
         for (data, before) in [(old, true), (new, false)] {

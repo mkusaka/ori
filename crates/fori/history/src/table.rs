@@ -118,6 +118,7 @@ struct Row<H: HashKind> {
     author: Option<u64>,
     generation: u64,
     edges: Range<u32>,
+    display_offset: Option<std::num::NonZeroU32>,
 }
 
 // A walk can load more rows between parent visits. Published edges never
@@ -554,6 +555,16 @@ impl<'a, H: HashKind> History<'a, H> {
             .then_some(self.buffer)
     }
 
+    pub(crate) fn display_commit<'r>(&self, id: Id<H>, raw: &'r [u8]) -> Result<Commit<'r, H>> {
+        if let Some(row) = self.known_position(id).and_then(|pos| self.rows.get(pos))
+            && let Some(offset) = row.display_offset
+            && let Some(commit) = Commit::from_walk(raw, row.tree, row.time, offset)
+        {
+            return Ok(commit);
+        }
+        Commit::parse(raw)
+    }
+
     pub(crate) fn load_body(&mut self, id: Id<H>, into: &mut Vec<u8>) -> Result<()> {
         if !self.take_body(id, into) {
             self.reads = self.reads.saturating_add(1);
@@ -653,6 +664,7 @@ impl<'a, H: HashKind> History<'a, H> {
                 author: None,
                 generation,
                 edges: start..narrow(self.edges.len())?,
+                display_offset: None,
             });
         }
         let original = self.overrides.resolve(id)?;
@@ -681,6 +693,7 @@ impl<'a, H: HashKind> History<'a, H> {
             author: (dated && self.collect_author).then(|| commit.author_time()),
             generation: u64::MAX,
             edges: start..narrow(self.edges.len())?,
+            display_offset: if self.display_only && dated { commit.metadata_offset() } else { None },
         })
     }
 

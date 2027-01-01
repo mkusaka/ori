@@ -641,8 +641,8 @@ impl Options {
         if n <= 1 || paths.len() < 2 {
             return files(0, paths, out);
         }
-        // Sizes differ widely. Let each worker take the next small run, not a fixed share.
-        let size = paths.len().div_ceil(n * 16).max(8);
+        // Keep enough runs to balance uneven files without repeatedly reopening their directories.
+        let size = if self.quiet { paths.len().div_ceil(n * 16).max(8) } else { paths.len().div_ceil(n * 4).max(16) };
         let runs: Vec<_> = paths.chunks(size).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let work = || {

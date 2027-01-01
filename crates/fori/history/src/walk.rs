@@ -539,6 +539,22 @@ impl<H: HashKind> Walk<'_, '_, H> {
         Ok(self.commit_row(id)?.tree)
     }
 
+    /// Format a body emitted by this walk without parsing its header again
+    /// when traversal had to read the commit outside the graph.
+    pub fn display_commit<'r>(&self, id: Id<H>, raw: &'r [u8]) -> Result<crate::Commit<'r, H>> {
+        self.history.display_commit(id, raw)
+    }
+
+    pub fn commit_edges(&mut self, id: Id<H>, out: &mut Vec<Id<H>>) -> Result<Id<H>> {
+        let pos = self.history.known_position(id).ok_or_else(|| Error::invalid("unknown walk commit"))?;
+        let row = self.history.walk_row(pos)?;
+        out.clear();
+        for &parent in row.parents(self.history)? {
+            out.push(self.history.id(parent)?);
+        }
+        self.commit_tree(id)
+    }
+
     fn gap(&self, pos: Position) -> bool {
         self.missing.as_ref().is_some_and(|m| m.ordered.contains(&pos))
     }

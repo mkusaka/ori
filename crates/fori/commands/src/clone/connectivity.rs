@@ -34,7 +34,7 @@ pub(super) fn check<H: HashKind>(store: &ObjectStore<H>, tips: &[Id<H>]) -> Resu
     }
     let frontier: Vec<_> = trees.iter().copied().collect();
     ids.extend_from_slice(&frontier);
-    walk_trees(store, frontier, usize::MAX, |id, kind| {
+    walk_trees(store, frontier, usize::MAX, false, |id, kind| {
         let new = if kind == ObjectKind::Tree { trees.insert(id) } else { visited.insert(id) };
         if new {
             ids.push(id);

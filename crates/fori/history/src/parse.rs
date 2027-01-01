@@ -130,6 +130,21 @@ impl<'a, H: HashKind> Commit<'a, H> {
         Ok(Self { tree, metadata, time, raw })
     }
 
+    pub(crate) fn metadata_offset(&self) -> Option<std::num::NonZeroU32> {
+        u32::try_from(self.metadata).ok().and_then(std::num::NonZeroU32::new)
+    }
+
+    // Display can reuse the header parsed for this object name by the walk.
+    pub(crate) fn from_walk(raw: &'a [u8], tree: Id<H>, time: u64, offset: std::num::NonZeroU32) -> Option<Self> {
+        let metadata = offset.get() as usize;
+        (metadata >= 6 + 2 * H::LEN && metadata < raw.len() && raw.get(metadata - 1) == Some(&b'\n')).then_some(Self {
+            tree,
+            time,
+            metadata,
+            raw,
+        })
+    }
+
     pub fn parents(&self) -> impl Iterator<Item = Id<H>> + 'a {
         self.raw[6 + 2 * H::LEN..self.metadata]
             .chunks_exact(8 + 2 * H::LEN)

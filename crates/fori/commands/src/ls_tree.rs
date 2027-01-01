@@ -160,7 +160,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let prefix = if opts.full_tree { &[][..] } else { &ctx.repo.layout.prefix };
     let specs = specs(ctx, prefix, &opts.paths)?;
     let fields = opts.fields()?;
-    let objects = ctx.objects::<H>()?;
+    let objects = ctx.display_objects::<H>()?;
     let mut loaded = false;
     let name = opts.tree.ok_or_else(|| Error::invalid("missing tree"))?;
     let target = revision::parse_arg::<H>(ctx, name, revision::ambiguity::Hint::Any, true, &mut loaded)?.id;
@@ -181,7 +181,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSta
         None => usize::MAX,
     };
     let mut listing = Listing {
-        objects,
+        objects: &objects,
         replacements,
         out: ctx.out,
         fields,
@@ -201,7 +201,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSta
 }
 
 struct Listing<'a, H: HashKind> {
-    objects: ObjectStore<H>,
+    objects: &'a ObjectStore<H>,
     replacements: Overrides<H>,
     out: &'a mut dyn Write,
     fields: Vec<Field>,
@@ -218,6 +218,7 @@ struct Listing<'a, H: HashKind> {
 
 impl<H: HashKind> Listing<'_, H> {
     fn walk(&mut self, tree: Id<H>, limit: usize) -> Result<ExitStatus> {
+        let mut reader = self.objects.reader();
         let mut parents = Vec::new();
         let mut next = Some(tree);
         'walk: loop {
@@ -227,7 +228,7 @@ impl<H: HashKind> Listing<'_, H> {
                     return Ok(ExitStatus::Failure);
                 }
                 let mut data = self.buffers.pop().unwrap_or_default();
-                if self.objects.read(&self.replacements.resolve(id)?, &mut data)? != ObjectKind::Tree {
+                if reader.read(&self.replacements.resolve(id)?, &mut data)? != ObjectKind::Tree {
                     return Err(Error::corrupt("expected tree"));
                 }
                 (data, self.path.len(), None)
@@ -268,7 +269,7 @@ impl<H: HashKind> Listing<'_, H> {
                     continue;
                 }
                 if (!descend || self.opts.show_trees) && (dir || entry.item.mode == 0o160000 || !self.opts.trees_only) {
-                    self.emit(entry.item)?;
+                    self.emit(entry.item, &mut reader)?;
                 }
                 if descend {
                     self.path.push(b'/');
@@ -281,7 +282,7 @@ impl<H: HashKind> Listing<'_, H> {
         }
     }
 
-    fn emit(&mut self, item: Item<H>) -> Result<()> {
+    fn emit(&mut self, item: Item<H>, reader: &mut fori_odb::Reader<'_, H>) -> Result<()> {
         let kind = match item.mode {
             0o040000 => "tree",
             0o160000 => "commit",
@@ -289,7 +290,7 @@ impl<H: HashKind> Listing<'_, H> {
         };
         let hex = item.id.hex();
         let id = if self.width < hex.as_bytes().len() {
-            revision::abbreviated(&self.objects, item.id, &hex, self.width)?
+            revision::abbreviated(self.objects, item.id, &hex, self.width)?
         } else {
             hex.as_bytes()
         };
@@ -304,7 +305,7 @@ impl<H: HashKind> Listing<'_, H> {
                 Field::Size(padded) => {
                     let width = if *padded { 7 } else { 0 };
                     if kind == "blob" {
-                        let size = self.objects.header(&self.replacements.resolve(item.id)?)?.1;
+                        let size = reader.header(&self.replacements.resolve(item.id)?)?.1;
                         write!(line, "{size:>width$}").map_err(output_error)?;
                     } else {
                         write!(line, "{:>width$}", "-").map_err(output_error)?;

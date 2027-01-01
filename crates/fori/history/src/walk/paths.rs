@@ -29,6 +29,7 @@ pub(super) struct Paths<H: HashKind> {
     covered: HashSet<Id<H>>,
     pending: BinaryHeap<(u64, Id<H>)>,
     trie: trie::Trie<H>,
+    literal: trie::Trie<H>,
     choices: HashMap<Position, Choice>,
     pub skipped: usize,
     pub(super) last_hidden: Option<Position>,
@@ -308,6 +309,32 @@ impl<H: HashKind> super::Walk<'_, '_, H> {
             .and_then(|p| self.paths.choices.get(p))
             .is_some_and(|choice| !choice.show);
         Ok((pos, parents, hidden))
+    }
+
+    /// A literal may change after a rename; cache its route only while it is current.
+    pub fn literal_changed(&mut self, id: Id<H>, path: &[u8], before: Option<Id<H>>, after: Id<H>) -> Result<bool> {
+        let probe = self.paths.probe(self.history, id, path);
+        if probe == Some(false) {
+            return Ok(false);
+        }
+        if path.is_empty() {
+            return Ok(before != Some(after));
+        }
+        if before != Some(after) {
+            let trie = &mut self.paths.literal;
+            trie.set_literal(path);
+            let new = trie.item(self.history, after, 0)?;
+            let old = before.map(|tree| trie.item(self.history, tree, 0)).transpose()?.flatten();
+            if old != new {
+                return Ok(true);
+            }
+        }
+        self.paths.unchanged(probe);
+        Ok(false)
+    }
+
+    pub fn path_unchanged(&mut self, id: Id<H>, path: &[u8]) -> bool {
+        self.paths.probe(self.history, id, path) == Some(false)
     }
 
     /// A rename changes the literal path for the next commit, so probe it

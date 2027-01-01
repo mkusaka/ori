@@ -742,7 +742,12 @@ impl<'p, H: HashKind> Objects<'p, H> {
         Ok(())
     }
 
-    pub(super) fn finish(&mut self, store: &ObjectStore<H>, ctx: &mut Context<'_>) -> Result<usize> {
+    pub(super) fn finish(
+        &mut self,
+        store: &ObjectStore<H>,
+        ctx: &mut Context<'_>,
+        display_count: bool,
+    ) -> Result<usize> {
         let mut buf = Vec::new();
         if self.selection.is_some() {
             // Commit trees lose their explicit-root exemption before the
@@ -812,16 +817,35 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 }
                 self.covered(root, ObjectKind::Tree)?;
             }
-            fori_history::walk_trees(store, frontier, self.max_depth, |id, kind| {
+            let mut blobs = Vec::new();
+            let mut found = Vec::new();
+            let mut check_blobs = |blobs: &mut Vec<Id<H>>| -> Result<()> {
+                store.probe(blobs, &mut found)?;
+                for (id, hit) in blobs.drain(..).zip(&found) {
+                    if !hit && !present(store, &id)? {
+                        return Err(Error::corrupt("missing blob"));
+                    }
+                }
+                Ok(())
+            };
+            fori_history::walk_trees(store, frontier, self.max_depth, display_count, |id, kind| {
                 let new = self.visit(id, kind)?;
                 if new {
-                    if kind == ObjectKind::Blob && !present(store, &id)? {
-                        return Err(Error::corrupt("missing blob"));
+                    if kind == ObjectKind::Blob {
+                        if display_count {
+                            blobs.push(id);
+                            if blobs.len() == 4096 {
+                                check_blobs(&mut blobs)?;
+                            }
+                        } else if !present(store, &id)? {
+                            return Err(Error::corrupt("missing blob"));
+                        }
                     }
                     self.record(id, kind)?;
                 }
                 Ok(new)
             })?;
+            check_blobs(&mut blobs)?;
         }
         for root in std::mem::take(&mut self.roots) {
             self.path.clear();

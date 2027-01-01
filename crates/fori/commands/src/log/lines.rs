@@ -1,7 +1,7 @@
 use crate::{Context, blame, diff_tree::Queue, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::text::{Edit, Options, Workspace};
-use fori_history::{Commit, Overrides};
+use fori_history::{Commit, Overrides, Walk};
 use fori_odb::ObjectStore;
 use std::{
     cmp::Ordering,
@@ -15,28 +15,45 @@ type Ranges = Vec<Range<usize>>;
 type Files = Vec<(Vec<u8>, Ranges)>;
 /// The shown commits in walk order, and the parents of each.
 type Rewritten<H> = (Vec<Id<H>>, HashMap<Id<H>, Vec<Id<H>>>);
+type Mapped<H> = (Files, Queue<H>, HashMap<usize, Ranges>);
 
-pub(super) struct Trace<H: HashKind> {
+pub(super) struct Selection {
+    pub patch: bool,
+    pub show: bool,
+}
+
+pub(super) struct Trace<'s, H: HashKind> {
+    trees: crate::show::Trees<'s, H>,
     pending: HashMap<Id<H>, Files>,
     followed: Vec<Id<H>>,
-    touched: bool,
     workspace: Workspace,
     minimum: usize,
     diff: super::LogDiff,
 }
 
-fn blob<H: HashKind>(store: &ObjectStore<H>, overrides: &Overrides<H>, id: Id<H>) -> Result<Vec<u8>> {
+struct Trees<'a, 's, H: HashKind>(&'a crate::show::Trees<'s, H>, &'a Overrides<H>);
+
+impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, '_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        if self.0.read(&self.1.resolve(id)?, out)? != ObjectKind::Tree {
+            return Err(Error::corrupt("expected tree"));
+        }
+        Ok(())
+    }
+}
+
+fn blob<H: HashKind>(trees: &Trees<'_, '_, H>, id: Id<H>) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    if store.read(&overrides.resolve(id)?, &mut data)? != ObjectKind::Blob {
+    if trees.0.read(&trees.1.resolve(id)?, &mut data)? != ObjectKind::Blob {
         return Err(Error::corrupt("expected line history blob"));
     }
     Ok(data)
 }
 
-impl<H: HashKind> Trace<H> {
+impl<'s, H: HashKind> Trace<'s, H> {
     pub(super) fn start(
         ctx: &Context<'_>,
-        store: &ObjectStore<H>,
+        store: &'s ObjectStore<H>,
         overrides: &Overrides<H>,
         (tip, tree): (Id<H>, Id<H>),
         specs: Vec<Vec<u8>>,
@@ -55,18 +72,20 @@ impl<H: HashKind> Trace<H> {
             grouped.entry(path).or_default().push(range.to_vec());
         }
         let mut scratch = Vec::new();
+        let mut trees = crate::show::Trees::new(store);
+        trees.display_only = true;
         let mut files = Files::new();
         for (path, ranges) in grouped {
             let item = blame::lookup(&mut store.reader(), overrides, tree, &path, &mut scratch)?.ok_or_else(|| {
                 Error::invalid(format!("There is no path {} in the commit", String::from_utf8_lossy(&path)))
             })?;
-            let spans = blame::line_ranges(ctx, store, &path, ranges, &blob(store, overrides, item.id)?)?;
+            let spans = blame::line_ranges(ctx, store, &path, ranges, &blob(&Trees(&trees, overrides), item.id)?)?;
             files.push((path, spans));
         }
         Ok(Self {
+            trees,
             pending: HashMap::from([(tip, files)]),
             followed: Vec::new(),
-            touched: false,
             workspace: Workspace::default(),
             minimum,
             diff,
@@ -82,16 +101,12 @@ impl<H: HashKind> Trace<H> {
     ) -> Result<Rewritten<H>> {
         let initial = self.pending.clone();
         let mut edges = Vec::new();
-        let mut raw = Vec::new();
-        let mut patch = Vec::new();
+        let mut parents = Vec::new();
         while let Some(id) = walk.next().transpose()? {
-            if !self.pending.contains_key(&id) {
-                continue;
+            if self.pending.contains_key(&id) {
+                let touched = self.step_walk(store, &mut walk, id, first, &mut parents, None)?.is_some();
+                edges.push((id, touched, std::mem::take(&mut self.followed)));
             }
-            store.read(&walk.overrides().resolve(id)?, &mut raw)?;
-            patch.clear();
-            self.step(store, id, &Commit::parse(&raw)?, walk.overrides(), first, &mut patch)?;
-            edges.push((id, self.touched, std::mem::take(&mut self.followed)));
         }
         self.pending = initial;
         // An untouched commit stands for its parent, or for none when it is a root.
@@ -112,9 +127,36 @@ impl<H: HashKind> Trace<H> {
         Ok((order, visible))
     }
 
-    /// Map the ranges of one commit to its parents, and write what changed in them.
-    /// None hides the commit; true says that a diff follows its header.
-    pub(super) fn step(
+    pub(super) fn step_walk(
+        &mut self,
+        store: &ObjectStore<H>,
+        walk: &mut Walk<'_, '_, H>,
+        id: Id<H>,
+        first: bool,
+        parents: &mut Vec<Id<H>>,
+        out: Option<&mut Vec<u8>>,
+    ) -> Result<Option<Selection>> {
+        let Some(files) = self.pending.get(&id) else { return Ok(None) };
+        let tree = walk.commit_edges(id, parents)?;
+        let unchanged = if files.iter().all(|(_, ranges)| ranges.is_empty()) {
+            true
+        } else if let Some(&parent) = parents.first() {
+            if let [(path, _)] = files.as_slice() {
+                let old = walk.commit_tree(parent)?;
+                !walk.literal_changed(id, path, Some(old), tree)?
+            } else {
+                files.iter().all(|(path, _)| walk.path_unchanged(id, path))
+            }
+        } else {
+            false
+        };
+        self.step(store, id, parents, first, unchanged, out, |trace, parent, files| {
+            let base = parent.map(|p| walk.commit_tree(p)).transpose()?;
+            trace.map_parent(store, walk.overrides(), base, tree, files)
+        })
+    }
+
+    pub(super) fn step_commit(
         &mut self,
         store: &ObjectStore<H>,
         id: Id<H>,
@@ -122,32 +164,47 @@ impl<H: HashKind> Trace<H> {
         overrides: &Overrides<H>,
         first: bool,
         out: &mut Vec<u8>,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<Selection>> {
+        let parents: Vec<_> = super::parents(commit, overrides.parents(id)).collect();
+        let mut scratch = Vec::new();
+        self.step(store, id, &parents, first, false, Some(out), |trace, parent, files| {
+            let base = parent.map(|p| revision::tree(store, overrides.resolve(p)?, &mut scratch)).transpose()?;
+            trace.map_parent(store, overrides, base, commit.tree, files)
+        })
+    }
+
+    // A range touch qualifies for --skip even when the diff filter hides it.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        store: &ObjectStore<H>,
+        id: Id<H>,
+        parents: &[Id<H>],
+        first: bool,
+        unchanged: bool,
+        out: Option<&mut Vec<u8>>,
+        mut compare: impl FnMut(&mut Self, Option<Id<H>>, &Files) -> Result<Mapped<H>>,
+    ) -> Result<Option<Selection>> {
         self.followed.clear();
-        self.touched = false;
         let Some(files) = self.pending.remove(&id) else { return Ok(None) };
-        let graft = overrides.parents(id);
-        let merge = super::parents(commit, graft).nth(1).is_some();
-        let mut parents: Vec<_> =
-            super::parents(commit, graft).take(if first { 1 } else { usize::MAX }).map(Some).collect();
-        // Without lines left, the first parent takes everything and nothing shows.
-        if files.iter().all(|(_, ranges)| ranges.is_empty()) {
-            if let Some(&Some(parent)) = parents.first() {
+        // A negative changed-path filter is relative to the first parent.
+        if unchanged || files.iter().all(|(_, ranges)| ranges.is_empty()) {
+            if let Some(&parent) = parents.first() {
                 self.follow(parent, files);
             }
             return Ok(None);
         }
-        if parents.is_empty() {
-            parents.push(None);
-        }
+        let merge = parents.len() > 1;
+        let root = parents.is_empty();
+        let parents = parents.iter().copied().take(if first { 1 } else { usize::MAX }).map(Some);
         let mut next = Vec::new();
         let mut shown = (Queue::default(), HashMap::new());
-        self.touched = true;
-        for parent in parents {
-            let (prior, queue, lines) = self.map_parent(store, overrides, parent, commit.tree, &files)?;
+        let mut touched = true;
+        for parent in parents.chain(root.then_some(None)) {
+            let (prior, queue, lines) = compare(self, parent, &files)?;
             if lines.is_empty() {
                 // A parent that explains every line takes them all.
-                self.touched = false;
+                touched = false;
                 next.clear();
                 next.push((parent, prior));
                 break;
@@ -156,11 +213,15 @@ impl<H: HashKind> Trace<H> {
             next.push((parent, prior));
         }
         let mut selected = None;
-        if self.touched {
+        if touched {
             let (queue, lines) = shown;
             // A merge shows no diff, whatever the diff options.
-            let diff = !merge && self.diff.ranges(store, self.minimum, queue, lines, out)?;
-            selected = (diff || !self.diff.selects()).then_some(diff);
+            let diff = if let Some(out) = out.filter(|_| !merge) {
+                self.diff.ranges(store, self.minimum, queue, lines, out)?
+            } else {
+                false
+            };
+            selected = Some(Selection { patch: diff, show: diff || !self.diff.selects() });
         }
         for (parent, prior) in next {
             if let Some(parent) = parent {
@@ -204,31 +265,44 @@ impl<H: HashKind> Trace<H> {
         &mut self,
         store: &ObjectStore<H>,
         overrides: &Overrides<H>,
-        parent: Option<Id<H>>,
+        base: Option<Id<H>>,
         tree: Id<H>,
         files: &Files,
-    ) -> Result<(Files, Queue<H>, HashMap<usize, Ranges>)> {
-        let mut scratch = Vec::new();
-        let base = parent.map(|p| revision::tree(store, overrides.resolve(p)?, &mut scratch)).transpose()?;
+    ) -> Result<Mapped<H>> {
+        if base == Some(tree) {
+            return Ok((files.clone(), Queue::default(), HashMap::new()));
+        }
+        let trees = Trees(&self.trees, overrides);
         let reverse = self.diff.reverse();
-        let mut reader = store.reader();
         let mut queue = Queue::default();
         let mut created = false;
-        for (path, _) in files {
-            let mut find = |tree| {
-                let item = blame::lookup(&mut reader, overrides, tree, path, &mut scratch)?;
-                Ok::<_, Error>(item.filter(|item| item.mode != fori_diff::DIRECTORY))
-            };
-            let after = find(tree)?;
-            let before = base.map(&mut find).transpose()?.flatten();
+        let mut changes = vec![(None, None); files.len()];
+        fori_diff::tree_to_tree_bounded(
+            &trees,
+            base,
+            Some(tree),
+            files.iter().map(|(p, _)| p.len()).max().unwrap_or_default(),
+            |dir| files.iter().any(|(p, _)| p.strip_prefix(dir).is_some_and(|tail| tail.starts_with(b"/"))),
+            |change| {
+                for ((path, _), pair) in files.iter().zip(&mut changes) {
+                    if *path == change.path {
+                        let file = |item: &fori_diff::Item<H>| matches!(item.mode & 0o170000, 0o100000 | 0o120000);
+                        pair.0 = pair.0.or(change.before.filter(file));
+                        pair.1 = pair.1.or(change.after.filter(file));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        for ((path, _), (before, after)) in files.iter().zip(changes) {
             // Reversed ranges are lines of the parent's file, so one that only the commit has is skipped.
-            if after.is_some() && before != after && !(reverse && before.is_none()) {
+            if after.is_some() && !(reverse && before.is_none()) {
                 created |= before.is_none() && base.is_some();
                 queue.add(fori_diff::Change { path, before, after, unmerged: false }, reverse);
             }
         }
         if created && self.diff.detects_renames() {
-            fori_diff::tree_to_tree(&blame::Trees(store, overrides), base, Some(tree), |change| {
+            fori_diff::tree_to_tree(&trees, base, Some(tree), |change| {
                 if change.after.is_none() {
                     queue.add(change, false);
                 }
@@ -248,7 +322,7 @@ impl<H: HashKind> Trace<H> {
                 continue;
             };
             let side = |item: fori_diff::Item<H>| {
-                if item.mode == 0 { Ok(Vec::new()) } else { blob(store, overrides, item.id) }
+                if item.mode == 0 { Ok(Vec::new()) } else { blob(&trees, item.id) }
             };
             let (old, new) = (side(pair.old)?, side(pair.new)?);
             // Git maps with a plain Myers diff, whatever the output options.

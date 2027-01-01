@@ -1252,7 +1252,7 @@ fn show<H: HashKind>(
                 let mut trees = Vec::new();
                 let commits = index.fill(&range.tips, &store, &mut trees, |id, kind| o.covered(id, kind))?;
                 o.roots.extend(trees);
-                let count = commits + o.finish(&store, ctx)?;
+                let count = commits + o.finish(&store, ctx, !checking)?;
                 ctx.line(count.to_string().as_bytes())?;
                 return Ok(ExitStatus::Success);
             }
@@ -1269,7 +1269,8 @@ fn show<H: HashKind>(
         ctx.line(total.to_string().as_bytes())?;
         return Ok(ExitStatus::Success);
     }
-    let output = WalkOutput { objects, report, index, graph_rows, filtered };
+    let count_rows = list.count && !list.verify && !checking;
+    let output = WalkOutput { objects, report, index, graph_rows, filtered, count_rows };
     render(ctx, list, &store, history, range, output)
 }
 
@@ -1279,6 +1280,7 @@ struct WalkOutput<'p, H: HashKind> {
     index: Option<fori_history::Bitmap<H>>,
     graph_rows: bool,
     filtered: bool,
+    count_rows: bool,
 }
 
 // Keep walk pages, formatting and side bookkeeping off the count-only stack.
@@ -1290,7 +1292,7 @@ fn render<'s, H: HashKind>(
     range: ranges::Range<H>,
     output: WalkOutput<'_, H>,
 ) -> Result<ExitStatus> {
-    let WalkOutput { mut objects, mut report, index, graph_rows, filtered } = output;
+    let WalkOutput { mut objects, mut report, index, graph_rows, filtered, count_rows } = output;
     let collect = index.is_some() || list.disk_usage;
     let mut ids = Vec::new();
     if collect
@@ -1449,7 +1451,8 @@ fn render<'s, H: HashKind>(
     };
     let mut rewritten = Vec::new();
     let verbose = list.header.is_some() || list.timestamp && !gaps && !(collect_gaps && graph_rows);
-    let need = if list.objects && !graph_rows && !gaps || verbose || list.search.is_some() {
+    // Counting needs the tree already recorded by the traversal, not the commit message.
+    let need = if list.objects && !graph_rows && !gaps && !count_rows || verbose || list.search.is_some() {
         fori_history::Need::Bodies
     } else {
         fori_history::Need::Ids
@@ -1679,7 +1682,7 @@ fn render<'s, H: HashKind>(
         if list.in_order
             && let Some(o) = &mut objects
         {
-            o.finish(store, ctx)?;
+            o.finish(store, ctx, false)?;
         }
     }
     if let Some(error) = marks.deferred {
@@ -1690,7 +1693,7 @@ fn render<'s, H: HashKind>(
     }
     parents(&mut objects, &mut report, &walk.missing_parents()[checked..])?;
     if let Some(mut o) = objects {
-        let count = o.finish(store, ctx)?;
+        let count = o.finish(store, ctx, count_rows)?;
         o.print_omitted(ctx)?;
         if list.verify {
             o.verify(store)?;

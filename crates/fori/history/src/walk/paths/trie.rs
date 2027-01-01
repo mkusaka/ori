@@ -81,6 +81,12 @@ impl<H: HashKind> Trie<H> {
         Ok(Self::Shared(trie))
     }
 
+    pub(super) fn set_literal(&mut self, path: &[u8]) {
+        if !matches!(self, Self::Literal { path: known, .. } if known == path) {
+            *self = Self::Literal { path: path.to_vec(), items: HashMap::new() };
+        }
+    }
+
     pub(super) fn item(
         &mut self,
         history: &mut History<'_, H>,

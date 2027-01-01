@@ -517,6 +517,10 @@ impl<H: HashKind> Inventory<H> {
                     if promisor {
                         index.verify_checksum()?;
                     }
+                    if connectivity {
+                        self.nodes.reserve(index.count());
+                        self.inspect_order.reserve(index.count());
+                    }
                     for row in 0..index.count() {
                         let id = index.id(row)?;
                         if connectivity {
@@ -589,13 +593,12 @@ impl<H: HashKind> Inventory<H> {
 
     fn inspect(
         &mut self,
-        store: &ObjectStore<H>,
+        (store, reader): (&ObjectStore<H>, &mut fori_odb::Reader<'_, H>),
         mut checker: Option<Inspection<H>>,
         shallow: &HashSet<Id<H>>,
         ctx: &mut Context<'_>,
         opts: &Options,
     ) -> Result<()> {
-        let mut reader = store.fsck_reader();
         let mut bytes = Vec::new();
         for id in std::mem::take(&mut self.inspect_order) {
             if checker.is_none() {
@@ -701,12 +704,11 @@ impl<H: HashKind> Inventory<H> {
     fn walk(
         &mut self,
         ctx: &mut Context<'_>,
-        store: &ObjectStore<H>,
+        reader: &mut fori_odb::Reader<'_, H>,
         mut pending: Vec<Id<H>>,
         shallow: &HashSet<Id<H>>,
         lazy: bool,
     ) -> Result<()> {
-        let mut reader = store.fsck_reader();
         let mut data = Vec::new();
         let mut children = Vec::new();
         while let Some(id) = pending.pop() {
@@ -817,8 +819,12 @@ impl<H: HashKind> Inventory<H> {
                     node.reachable = true;
                     self.errors |= 2;
                 } else if !node.reachable {
-                    node.kind.get_or_insert(expected);
-                    pending.push(child);
+                    if *node.kind.get_or_insert(expected) == ObjectKind::Blob {
+                        // The walk only marks blob nodes. Do it with this lookup.
+                        node.reachable = true;
+                    } else {
+                        pending.push(child);
+                    }
                 }
             }
         }
@@ -888,7 +894,13 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         }
     }
     if !opts.connectivity {
-        inventory.inspect(&store, Some(policy.inspection(opts.strict)), &shallow, ctx, &opts)?;
+        inventory.inspect(
+            (&store, &mut store.fsck_reader()),
+            Some(policy.inspection(opts.strict)),
+            &shallow,
+            ctx,
+            &opts,
+        )?;
     }
     if lazy {
         // Reflogs require HAS_OBJ from the physical scan. Unlike ordinary
@@ -1075,12 +1087,11 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             })?;
         }
     }
-    drop(reader);
-    inventory.walk(ctx, &store, roots, &shallow, lazy)?;
+    inventory.walk(ctx, &mut reader, roots, &shallow, lazy)?;
     // Connectivity checks need only the links. A reachable blob is known
     // by its incoming edge; never inflate it just to see that it exists.
     if opts.connectivity && (opts.unreachable || opts.dangling || opts.lost_found) {
-        inventory.inspect(&store, None, &shallow, ctx, &opts)?;
+        inventory.inspect((&store, &mut reader), None, &shallow, ctx, &opts)?;
     }
     let mut reports = Vec::new();
     #[allow(clippy::iter_over_hash_type)] // Sorted below, before any output or recovery.
