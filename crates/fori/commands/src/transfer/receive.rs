@@ -1250,6 +1250,20 @@ fn install<'a, H: HashKind>(
         &mut untracked
     };
     let protect = options.from_promisor || options.protect_local;
+    if options.source == Source::Clone
+        && filtered
+        && !mapped
+        && !protect
+        && !options.borrowed
+        && !options.existing_promises
+        && !check_pack
+        && receive.promisor.is_some()
+        && options.filter.to_string() == "blob:none"
+    {
+        // A fresh blobless clone names many omitted blobs. Check their
+        // membership together while the completed pack is still private.
+        links.batch_blobs();
+    }
     let verified = if protect || options.borrowed && receive.promisor.is_some() {
         let mode = if protect {
             promises::LocalMode::Plumbing(boundary.current())
@@ -1283,6 +1297,10 @@ fn install<'a, H: HashKind>(
     } else {
         incoming.verify_with_bases(links, Some(wants), recover)
     }
+    .and_then(|verified| {
+        links.finish_blobs(store)?;
+        Ok(verified)
+    })
     .map_err(fetch_diagnostic::<H>)?;
     if check_pack && let Some(result) = &options.connectivity {
         result.set(!links.external);

@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn batched_promisor_blobs_still_check_stored_types() -> Result<()> {
+    use fori_core::{Sha1, hash_object};
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let store = ObjectStore::<Sha1>::open(root.path(), &Default::default())?;
+    let boundary = Boundary { path: PathBuf::new(), original: Vec::new(), current: BTreeSet::new(), additions: None };
+    let missing = hash_object(ObjectKind::Blob, b"missing")?;
+    let blob = store.write(ObjectKind::Blob, b"present")?;
+    let mut tree = b"100644 file\0".to_vec();
+    tree.extend_from_slice(blob.as_bytes());
+    let tree = store.write(ObjectKind::Tree, &tree)?;
+    let mut links = boundary.links(&store);
+    links.batch_blobs();
+    links.check(&missing, ObjectKind::Blob)?;
+    assert!(links.check(&missing, ObjectKind::Tree).is_err());
+    links.check(&blob, ObjectKind::Blob)?;
+    links.finish_blobs(&store)?;
+    links.batch_blobs();
+    links.check(&tree, ObjectKind::Blob)?;
+    assert!(links.finish_blobs(&store).is_err());
+    Ok(())
+}
+
+#[test]
 fn only_complete_linear_received_paths_reach_external_stops() -> Result<()> {
     fn check<H: HashKind>() -> Result<()> {
         let store = ObjectStore::<H>::standalone()?;

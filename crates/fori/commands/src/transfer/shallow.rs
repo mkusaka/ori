@@ -396,6 +396,7 @@ impl<H: HashKind> Boundary<H> {
             boundary: &self.current,
             frontier: None,
             parents: HashMap::new(),
+            pending_blobs: None,
             external: false,
         }
     }
@@ -515,9 +516,40 @@ pub(crate) struct Links<'a, H: HashKind> {
     boundary: &'a BTreeSet<Id<H>>,
     frontier: Option<HashSet<(Id<H>, Option<ObjectKind>)>>,
     parents: HashMap<Id<H>, Id<H>>,
+    pending_blobs: Option<HashSet<Id<H>>>,
     pub(super) external: bool,
 }
 impl<H: HashKind> Links<'_, H> {
+    pub(super) fn batch_blobs(&mut self) {
+        self.pending_blobs = Some(HashSet::new());
+    }
+
+    pub(super) fn finish_blobs(&mut self, store: &ObjectStore<H>) -> Result<()> {
+        let Some(blobs) = self.pending_blobs.take() else { return Ok(()) };
+        let mut ids: Vec<_> = blobs.into_iter().collect();
+        ids.sort_unstable();
+        let mut present = Vec::new();
+        // Keep both observations of absent objects and the stored-type check
+        // for any present object, but refresh the pack list once per batch.
+        for _ in 0..2 {
+            if ids.is_empty() {
+                break;
+            }
+            store.probe(&ids, &mut present)?;
+            for (id, &found) in ids.iter().zip(&present) {
+                if found {
+                    match self.check(id, ObjectKind::Blob) {
+                        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => (),
+                        result => result?,
+                    }
+                }
+            }
+            let mut found = present.iter();
+            ids.retain(|_| found.next() == Some(&false));
+        }
+        Ok(())
+    }
+
     pub(super) fn track(&mut self, tips: &[Id<H>]) {
         self.frontier = Some(tips.iter().map(|&id| (id, None)).collect());
     }
@@ -543,6 +575,13 @@ impl<H: HashKind> Connectivity<H> for Links<'_, H> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
         // The resolver calls check only for links outside the resolved pack.
         self.external = true;
+        if expected == ObjectKind::Blob
+            && let Some(pending) = &mut self.pending_blobs
+            && pending.len() < 65_536
+        {
+            pending.insert(*id);
+            return Ok(());
+        }
         self.history.check(id, expected)?;
         if let Some(roots) = &mut self.frontier {
             roots.insert((*id, Some(expected)));

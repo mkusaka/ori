@@ -112,7 +112,7 @@ odb/src/produce/open/catalog.rs TempFile::new*2
 odb/src/produce/open/catalog/index.rs TempFile::new
 odb/src/produce/open/catalog/tests.rs TempFile::new*4 fs::copy fs::create_dir*6 fs::remove_dir_all*3 fs::remove_file fs::rename
 odb/src/receive.rs file.write_all*2
-odb/src/receive/mutations.rs TempFile::new*4
+odb/src/receive/mutations.rs TempFile::new*5 fs::create_dir fs::remove_dir_all
 odb/src/receive/publish.rs .persist*2 .persist_new .release_private*4 .unlock File::create File::create_new TempFile::new*7 file.write_all*3 fs::hard_link*2 fs::remove_file*6 temp.write_all*2
 odb/src/receive/stages.rs .release_private TempFile::new*2 fs::create_dir
 odb/src/receive/thin.rs .write_all_at*3

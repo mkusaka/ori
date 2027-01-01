@@ -201,8 +201,20 @@ impl<'a, H: HashKind> Received<'a, H> {
             }
         }
         let source = matches!(self.source, Source::Existing(_)).then_some(self.batch.checksum);
-        let mut local =
-            resolver.check_existing(self.store, items, source, self.options.promisor.is_some(), checks.inspection)?;
+        // Like Git's thin repair, read and hash a local base, but do not
+        // compare it back to the same store as if the peer supplied it.
+        let compared = if self.options.retain_loose && self.options.promisor.is_none() && refreshed.is_none() {
+            items.get(..original).ok_or_else(super::invalid)?
+        } else {
+            items.as_slice()
+        };
+        let mut local = resolver.check_existing(
+            self.store,
+            compared,
+            source,
+            self.options.promisor.is_some(),
+            checks.inspection,
+        )?;
         let check_links = tips.is_some() || self.options.promisor.is_some();
         if check_links || self.options.strict || self.options.fsck_objects {
             resolver.strict(items, links, &self.options, checks, check_links, &mut local)?;

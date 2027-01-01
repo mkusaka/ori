@@ -112,6 +112,36 @@ fn collision_errors_propagate_from_both_received_pack_and_object_digest() -> Res
     Ok(())
 }
 #[test]
+fn loose_thin_repair_checks_the_local_base_and_publishes_the_wire_object() -> Result<()> {
+    use crate::{ObjectStore, ReceiveOptions};
+    use fori_core::{FileMode, TempFile};
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    std::fs::create_dir(&root).map_err(|e| fori_core::Error::io("create", &root, e))?;
+    let store = ObjectStore::<Sha256>::open(&root, &Default::default())?;
+    let base = hash_object::<Sha256>(ObjectKind::Blob, b"base")?;
+    let new = hash_object::<Sha256>(ObjectKind::Blob, b"new")?;
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x01\x76".to_vec();
+    pack.extend_from_slice(base.as_bytes());
+    pack.extend(compressed(b"\x04\x03\x03new")?);
+    checksum::<Sha256>(&mut pack);
+    let options = ReceiveOptions { fix_thin: true, retain_loose: true, ..Default::default() };
+    let result = (|| {
+        let verify = || store.receive(pack.as_slice(), &options)?.verify(&mut &store);
+        assert!(verify().is_err());
+        assert!(!store.stored(&new)?);
+        store.write(ObjectKind::Blob, b"base")?;
+        verify()?.install_loose()?;
+        let mut body = Vec::new();
+        assert_eq!(store.read(&new, &mut body)?, ObjectKind::Blob);
+        assert_eq!(body, b"new");
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root).map_err(|e| fori_core::Error::io("remove", &root, e))?;
+    result
+}
+
+#[test]
 fn small_leaf_inherits_reconstruction_peak() -> Result<()> {
     use fori_core::{FileMode, TempFile};
     let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;

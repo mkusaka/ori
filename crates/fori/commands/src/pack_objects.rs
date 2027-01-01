@@ -317,7 +317,7 @@ pub(super) fn run_with_boundary(
         // A partial receiver may not have the blobs below its common
         // commits. Keep this pack independent of external delta bases.
         opts.thin = false;
-        plan.bitmaps = false;
+        plan.bitmaps &= filters.blobless();
     }
     if plan.shallow || ignore_shallow_file {
         if !plan.stdout || !plan.revs || !plan.shallow || plan.all {
@@ -447,6 +447,7 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
     let metrics = fori_core::trace::wants_metrics();
     let bitmap_reuse = plan.stdout
         && plan.revs
+        && plan.filter.is_none()
         && !plan.unpacked
         && !plan.incremental
         && plan.bitmaps
@@ -750,15 +751,20 @@ fn select<H: HashKind>(
             && !plan.incremental
             && !plan.exclude_promisor
             && !plan.best_effort
-            && plan.filter.is_none()
         {
-            bitmap_closure(ctx, store, &mut history, &selection.ids, &haves, Some(&mut selection.hints))?
+            match &plan.filter {
+                None => bitmap_closure(ctx, store, &mut history, &selection.ids, &haves, Some(&mut selection.hints))?,
+                Some(filter) if haves.is_empty() && filter.blobless() && history.allows_bitmap() => {
+                    bitmap_blobless(ctx, store, &selection.ids)?
+                }
+                Some(_) => None,
+            }
         } else {
             None
         };
         if bitmap.is_some() {
             // Git marks no preferred bases here; the boundary trees are cheap.
-            if plan.opts.thin {
+            if plan.opts.thin && !haves.is_empty() {
                 selection.bases =
                     walk(store, &mut history, &haves, &mut HashSet::new(), None, |_| Ok(true), Walk::Boundary)?;
                 available_bases(store, &mut selection.bases)?;
@@ -998,6 +1004,26 @@ pub(crate) fn bitmap_closure<H: HashKind>(
         result.extend(walk(store, history, &trees, &mut seen, names, |_| Ok(true), Walk::Required)?);
     }
     Ok(Some(result))
+}
+
+fn bitmap_blobless<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    wants: &[Id<H>],
+) -> Result<Option<Vec<Id<H>>>> {
+    let midx = ctx.repo.config.boolean("core.multipackindex", true)?;
+    let Ok(Some(index)) = fori_history::Bitmap::open(store, None, midx, true, true) else { return Ok(None) };
+    // Explicit non-commit wants and uncovered trees still use the filtered walk.
+    if wants.is_empty() || !wants.iter().all(|id| index.kind(id) == Some(ObjectKind::Commit)) {
+        return Ok(None);
+    }
+    let mut trees = Vec::new();
+    let (mut covered, _) = index.closure(wants, store, &mut trees)?;
+    if !trees.is_empty() {
+        return Ok(None);
+    }
+    covered.retain(|id| index.kind(id) != Some(ObjectKind::Blob));
+    Ok(Some(covered))
 }
 
 pub(crate) fn closure<H: HashKind>(

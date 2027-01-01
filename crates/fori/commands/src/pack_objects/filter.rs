@@ -48,6 +48,10 @@ impl Filters {
         Ok(())
     }
 
+    pub(super) fn blobless(&self) -> bool {
+        self.depth.is_none() && !self.sparse() && matches!(self.predicates.as_slice(), [Filter::BlobLimit(0)])
+    }
+
     pub(super) fn sparse(&self) -> bool {
         !self.patterns.is_empty()
     }
