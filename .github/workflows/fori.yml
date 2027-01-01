@@ -70,7 +70,7 @@ jobs:
       - if: ${{ !cancelled() }}
         working-directory: crates/fori
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Check the optimized code of object names
+      - name: Check code size and allocations of the smallest loops
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         working-directory: compat/ir
         run: cargo test --locked

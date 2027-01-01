@@ -12,6 +12,7 @@ publish = false
 
 [dependencies]
 fori-core = { path = "../../crates/fori/core" }
+fori-diff = { path = "../../crates/fori/diff" }
 
 [dev-dependencies]
 ir-assert = "=0.1.2"
