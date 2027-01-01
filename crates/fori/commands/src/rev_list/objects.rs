@@ -77,6 +77,7 @@ pub(super) struct Objects<'p, H: HashKind> {
     sparse_paths: HashSet<(Id<H>, Vec<u8>)>,
     pending: Vec<Pending<H>>,
     names_buf: Vec<u8>,
+    runs: fori_diff::TreeRuns<H>,
     seen: HashMap<Id<H>, ObjectKind>,
     pub(super) packs: Vec<fori_odb::PackIndex<H>>,
     pub(super) roots: Vec<Id<H>>,
@@ -120,6 +121,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
             sparse_paths: HashSet::new(),
             pending: Vec::new(),
             names_buf: Vec::new(),
+            runs: fori_diff::TreeRuns::default(),
             seen: HashMap::new(),
             roots: Vec::new(),
             edges: Vec::new(),
@@ -662,25 +664,33 @@ impl<'p, H: HashKind> Objects<'p, H> {
             }
         }
         let upper = component.filter(|_| self.validated_literal_trees.contains(&id));
-        for row in TreeIter::<H>::new(buf) {
-            let e = row?;
-            if upper.is_some_and(|name| {
-                fori_diff::base_name_compare(e.name, e.item.mode, name, fori_diff::DIRECTORY).is_gt()
-            }) {
-                break;
-            }
-            // Most entries repeat an earlier tree. Without filters a repeat does
-            // nothing, so do not queue it or copy its name.
+        let unfiltered = self.selection.is_none();
+        let seen = &self.seen;
+        let mut entry = |e: fori_diff::TreeEntry<'_, H>| {
             let kind = if e.item.mode == 0o040000 { ObjectKind::Tree } else { ObjectKind::Blob };
-            if e.item.mode == 0o160000
-                || self.selection.is_none() && self.seen.get(&e.item.id) == Some(&kind)
-                || !selected(e.name, kind)
-            {
-                continue;
+            if e.item.mode == 0o160000 || unfiltered && seen.get(&e.item.id) == Some(&kind) {
+                return Ok(true);
             }
             let start = self.names_buf.len();
             self.names_buf.extend_from_slice(e.name);
             self.pending.push(Pending { item: e.item, name: start..self.names_buf.len(), base, depth });
+            Ok(false)
+        };
+        if unfiltered && self.paths.is_empty() {
+            self.runs.scan(buf, entry)?;
+        } else {
+            for row in TreeIter::<H>::new(buf) {
+                let e = row?;
+                if upper.is_some_and(|name| {
+                    fori_diff::base_name_compare(e.name, e.item.mode, name, fori_diff::DIRECTORY).is_gt()
+                }) {
+                    break;
+                }
+                let kind = if e.item.mode == 0o040000 { ObjectKind::Tree } else { ObjectKind::Blob };
+                if selected(e.name, kind) {
+                    entry(e)?;
+                }
+            }
         }
         if component.is_some() && upper.is_none() {
             self.validated_literal_trees.insert(id);
@@ -939,6 +949,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
         }
         ctx.out.write_all(&self.bytes).map_err(output_error)?;
         self.bytes.clear();
+        self.runs.trace("rev-list");
         Ok(self.total)
     }
 

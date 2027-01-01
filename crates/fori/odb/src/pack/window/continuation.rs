@@ -11,7 +11,7 @@ fn one_window_continuations_keep_the_first_page_without_reading_it_again() -> io
         for spare in [0, 65536] {
             for len in [4097, 4900, 8192, 24471, 65535, 65536] {
                 let end = start + len;
-                let mut window = Window::<H> { bytes: Vec::with_capacity(spare), ..Default::default() };
+                let mut window = Window::<H> { bytes: Vec::with_capacity(spare).into(), ..Default::default() };
                 let mut reads = Refills::default();
                 let mut expected = vec![0; len as usize];
                 file.read_exact_at(&mut expected, start)?;
@@ -53,7 +53,7 @@ fn tree_read_ahead_only_limits_the_first_exact_continuation() -> io::Result<()> 
                 (Some(u64::MAX), PAGE + 65536),
                 (None, PAGE + 65536),
             ] {
-                let mut window = Window::<Sha256> { bytes: Vec::with_capacity(spare), ..Default::default() };
+                let mut window = Window::<Sha256> { bytes: Vec::with_capacity(spare).into(), ..Default::default() };
                 let mut reads = Refills::default();
                 let mut cursor = window.cursor(Id::null(), Region { file: &file, pos: start, end });
                 cursor.refills = Some(&mut reads);
@@ -70,7 +70,7 @@ fn tree_read_ahead_only_limits_the_first_exact_continuation() -> io::Result<()> 
                 assert_eq!(cursor.fill_buf()?, &expected[PAGE..span]);
                 assert_eq!(cursor.refills.as_ref().map(|r| (r.calls, r.bytes)), Some((2, span as u64)));
                 if span < 65536 {
-                    assert_eq!(cursor.window.bytes, expected[..span]);
+                    assert_eq!(&*cursor.window.bytes, &expected[..span]);
                 }
                 // A compressed stream need not fit the advertised output size.
                 cursor.consume(span - PAGE);
@@ -102,7 +102,7 @@ fn tree_hints_respect_other_streams_and_region_limits() -> io::Result<()> {
         if let Some(other) = other {
             let mut bytes = vec![0; 65536];
             file.read_exact_at(&mut bytes, other)?;
-            window.previous = Some((other, bytes));
+            window.previous = Some((other, bytes.into()));
         }
         let mut reads = Refills::default();
         let pos = next + gap;
@@ -176,9 +176,10 @@ fn refill_stops_at_the_region_end_even_with_a_larger_backing_file() -> io::Resul
                     let mut expected = bytes.clone();
                     expected.resize(capacity.min(retained + available), 0);
                     file.read_exact_at(&mut expected[retained..], pos)?;
+                    let mut bytes = Span::from(bytes);
                     let suffix = refill(Region { file: &file, pos, end }, &mut bytes, capacity, retained, 0)?;
                     assert_eq!(suffix, 0);
-                    assert_eq!(bytes, expected);
+                    assert_eq!(&*bytes, expected);
                 }
             }
         }
@@ -200,13 +201,30 @@ fn short_and_failed_appends_never_publish_spare_bytes() -> io::Result<()> {
             let mut expected = bytes.clone();
             expected.resize(PAGE + 127, 0);
             file.read_exact_at(&mut expected[PAGE..], pos)?;
+            let mut bytes = Span::from(bytes);
             refill(Region { file: &file, pos, end }, &mut bytes, capacity, PAGE, 0)?;
-            assert_eq!(bytes, expected);
+            assert_eq!(&*bytes, expected);
             refill(Region { file: &file, pos: eof, end }, &mut bytes, capacity, PAGE + 127, 0)?;
-            assert_eq!(bytes, expected);
+            assert_eq!(&*bytes, expected);
             assert!(refill(Region { file: &directory, pos: 0, end }, &mut bytes, capacity, PAGE, 0).is_err());
             assert!(bytes.is_empty());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn clipped_reads_keep_initialized_storage_without_exposing_it() -> io::Result<()> {
+    let file = File::open(std::env::current_exe()?)?;
+    let mut bytes = Span::from(vec![0xa5; 65536]);
+    for (pos, len) in [(12, PAGE), (400_000, PAGE + 127), (13, 11), (300_000, 2 * PAGE)] {
+        let end = pos + len as u64;
+        refill(Region { file: &file, pos, end }, &mut bytes, 65536, 0, 0)?;
+        let mut expected = vec![0; len];
+        file.read_exact_at(&mut expected, pos)?;
+        assert_eq!(&*bytes, expected);
+        assert_eq!(bytes.storage.len(), 65536);
+        assert_eq!(bytes.storage.last(), Some(&0xa5));
     }
     Ok(())
 }

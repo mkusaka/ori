@@ -116,20 +116,20 @@ pub fn append_entry<H: HashKind>(out: &mut Vec<u8>, entry: TreeEntry<'_, H>) -> 
 }
 // Include the space in every fast match: a longer octal mode may
 // start with a canonical spelling and normalize to a different kind.
-fn tree_mode(data: &[u8]) -> Result<(u32, &[u8])> {
+fn tree_mode(data: &[u8]) -> Option<(u32, &[u8])> {
     #[cfg(test)]
     walk::PARSES.set(walk::PARSES.get() + 1);
     if let Some((digits, rest)) = data.split_first_chunk::<7>() {
         match digits {
-            b"100644 " => return Ok((0o100644, rest)),
-            b"100755 " => return Ok((0o100755, rest)),
-            b"120000 " => return Ok((0o120000, rest)),
-            b"160000 " => return Ok((0o160000, rest)),
+            b"100644 " => return Some((0o100644, rest)),
+            b"100755 " => return Some((0o100755, rest)),
+            b"120000 " => return Some((0o120000, rest)),
+            b"160000 " => return Some((0o160000, rest)),
             _ => (),
         }
     }
     if let Some(rest) = data.strip_prefix(b"40000 ") {
-        return Ok((DIRECTORY, rest));
+        return Some((DIRECTORY, rest));
     }
     // Preserve checked normalization of historical modes and leading zeros.
     let mut raw = 0u32;
@@ -138,9 +138,9 @@ fn tree_mode(data: &[u8]) -> Result<(u32, &[u8])> {
         match bytes.next().copied() {
             Some(b' ') => break,
             Some(c @ b'0'..=b'7') => {
-                raw = raw.checked_mul(8).and_then(|n| n.checked_add(u32::from(c - b'0'))).ok_or_else(bad)?;
+                raw = raw.checked_mul(8)?.checked_add(u32::from(c - b'0'))?;
             }
-            _ => return Err(bad()),
+            _ => return None,
         }
     }
     let mode = match raw & 0o170000 {
@@ -149,9 +149,9 @@ fn tree_mode(data: &[u8]) -> Result<(u32, &[u8])> {
         0o160000 => 0o160000,
         0o100000 if raw & 0o100 != 0 => 0o100755,
         0o100000 => 0o100644,
-        _ => return Err(bad()),
+        _ => return None,
     };
-    Ok((mode, bytes.as_slice()))
+    Some((mode, bytes.as_slice()))
 }
 
 fn tree_name_end(data: &[u8]) -> Option<usize> {
@@ -200,6 +200,9 @@ fn member_preserves_directory_order_and_checks_first_read_tail() -> Result<()> {
     Ok(())
 }
 
+mod runs;
+pub use runs::TreeRuns;
+
 pub struct TreeIter<'a, H: HashKind> {
     data: &'a [u8],
     previous: Option<(&'a [u8], u32)>,
@@ -219,7 +222,7 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
     pub fn member(mut self, wanted: &[u8], validated: bool) -> Result<Option<Item<H>>> {
         let mut found = None;
         while !self.data.is_empty() {
-            let (name, mode, oid) = self.parse_parts()?;
+            let Some((name, mode, oid)) = self.wire() else { return Err(self.wire_error()) };
             // A tree can contain a file and a directory with the same name.
             // A miss is final only after passing where the directory sorts.
             if name == wanted {
@@ -233,30 +236,37 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
         }
         Ok(found)
     }
-    fn parse_parts(&mut self) -> Result<(&'a [u8], u32, &'a [u8])> {
+    fn wire(&mut self) -> Option<(&'a [u8], u32, &'a [u8])> {
         // Even the shortest mode, space and NUL must precede the raw ID.
         if self.data.len().saturating_sub(H::LEN) < 3 {
-            return Err(Error::corrupt("too-short tree object"));
+            return None;
         }
         let (mode, rest) = tree_mode(self.data)?;
         // Find the terminator and reject embedded separators in one scan.
-        let end = tree_name_end(rest).ok_or_else(bad)?;
-        let (name, tail) = rest.split_at_checked(end).ok_or_else(bad)?;
-        let tail = tail.strip_prefix(&[0]).ok_or_else(bad)?;
-        if !valid_component(name) {
-            return Err(bad());
+        let (name, tail) = rest.split_at_checked(tree_name_end(rest)?)?;
+        let tail = tail.strip_prefix(&[0])?;
+        if !valid_component(name) || !self.ordered(name, mode) {
+            return None;
         }
-        if self.previous.is_some_and(|(prev, m)| match base_name_compare(prev, m, name, mode) {
-            Ordering::Greater => true,
-            Ordering::Equal => !self.display_duplicates,
-            Ordering::Less => false,
-        }) {
-            return Err(bad());
-        }
-        let (oid, next) = tail.split_at_checked(H::LEN).ok_or_else(bad)?;
+        let (oid, next) = tail.split_at_checked(H::LEN)?;
         self.data = next;
         self.previous = Some((name, mode));
-        Ok((name, mode, oid))
+        Some((name, mode, oid))
+    }
+    #[cold]
+    fn wire_error(&self) -> Error {
+        if self.data.len().saturating_sub(H::LEN) < 3 { Error::corrupt("too-short tree object") } else { bad() }
+    }
+    fn ordered(&self, name: &[u8], mode: u32) -> bool {
+        self.previous.is_none_or(|(prev, m)| match base_name_compare(prev, m, name, mode) {
+            Ordering::Greater => false,
+            Ordering::Equal => self.display_duplicates,
+            Ordering::Less => true,
+        })
+    }
+    fn parse(&mut self) -> Result<TreeEntry<'a, H>> {
+        let (name, mode, oid) = self.wire().ok_or_else(|| self.wire_error())?;
+        Ok(TreeEntry { name, item: Item { mode, id: Id::from_bytes(oid).ok_or_else(bad)? } })
     }
 }
 impl<'a, H: HashKind> Iterator for TreeIter<'a, H> {
@@ -265,10 +275,7 @@ impl<'a, H: HashKind> Iterator for TreeIter<'a, H> {
         if self.data.is_empty() {
             return None;
         }
-        let e = self.parse_parts().and_then(|(name, mode, oid)| {
-            let id = Id::from_bytes(oid).ok_or_else(bad)?;
-            Ok(TreeEntry { name, item: Item { mode, id } })
-        });
+        let e = self.parse();
         if e.is_err() {
             self.data = &[];
         }

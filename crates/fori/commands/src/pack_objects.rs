@@ -1786,6 +1786,12 @@ fn walk<H: HashKind>(
     let mut sparse_trees = HashMap::<Id<H>, HashSet<Vec<u8>>>::new();
     let first_path = filter.is_some_and(Filters::first_path);
     let mut children = Vec::new();
+    let mut runs = fori_diff::TreeRuns::default();
+    let reuse = filter.is_none()
+        && !paths
+        && direct_blobs.is_empty()
+        && !matches!(mode, Walk::BestEffort { endpoints: Some(_), .. })
+        && names.as_ref().is_none_or(|hints| hints.paths.is_none());
     let mut phase = 0;
     while let Some((tree, prefix, depth, mut path)) = trees.pop_front() {
         if depth.is_none() && direct_blobs.contains(&tree) {
@@ -1857,8 +1863,7 @@ fn walk<H: HashKind>(
             continue;
         }
         let base = path.len();
-        for entry in fori_diff::TreeIter::<H>::new(&bytes) {
-            let entry = entry?;
+        let mut edge = |entry: fori_diff::TreeEntry<'_, H>| -> Result<bool> {
             let item = entry.item;
             if paths {
                 path.truncate(base);
@@ -1866,6 +1871,9 @@ fn walk<H: HashKind>(
             }
             match item.mode {
                 0o040000 => {
+                    if reuse && seen.contains(&item.id) {
+                        return Ok(true);
+                    }
                     let hash = match &mut names {
                         Some(hints) => hints.child(prefix, entry.name, true)?,
                         None => 0,
@@ -1882,7 +1890,7 @@ fn walk<H: HashKind>(
                         trees.push_front(child);
                     }
                 }
-                0o160000 => (),
+                0o160000 => return Ok(true),
                 _ if omit_children => {
                     seen.insert(item.id);
                 }
@@ -1891,15 +1899,18 @@ fn walk<H: HashKind>(
                 _ if direct_blobs.contains(&item.id) => {
                     seen.insert(item.id);
                 }
-                _ if seen.contains(&item.id) => mode.endpoint(&mut reader, item.id, ObjectKind::Blob)?,
+                _ if seen.contains(&item.id) => {
+                    mode.endpoint(&mut reader, item.id, ObjectKind::Blob)?;
+                    return Ok(true);
+                }
                 _ if include(&item.id)? => {
                     if let Some(f) = filter {
                         if !f.accepts(ObjectKind::Blob, 0) || !f.matches(&path) {
-                            continue;
+                            return Ok(false);
                         }
                         if f.needs_size() {
                             match reader.header(&item.id) {
-                                Ok((_, size)) if !f.accepts(ObjectKind::Blob, size) => continue,
+                                Ok((_, size)) if !f.accepts(ObjectKind::Blob, size) => return Ok(false),
                                 // Leave absent objects to the selected --missing policy.
                                 Err(e) if !matches!(e.reason(), fori_core::Reason::Missing(_)) => return Err(e),
                                 _ => (),
@@ -1910,7 +1921,7 @@ fn walk<H: HashKind>(
                         match reader.stored_header(&item.id) {
                             Ok((ObjectKind::Blob, _)) => (),
                             Ok(_) => return Err(Error::corrupt("expected blob")),
-                            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
+                            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => return Ok(false),
                             Err(e) => return Err(e),
                         }
                     }
@@ -1923,14 +1934,24 @@ fn walk<H: HashKind>(
                         let group = hints.child(prefix, entry.name, false)?;
                         hints.names.insert(item.id, group);
                     }
+                    return Ok(true);
                 }
                 _ => (),
+            }
+            Ok(false)
+        };
+        if reuse {
+            runs.scan(&bytes, edge)?;
+        } else {
+            for row in fori_diff::TreeIter::<H>::new(&bytes) {
+                edge(row?)?;
             }
         }
         for child in children.drain(..).rev() {
             trees.push_front(child);
         }
     }
+    runs.trace("pack-objects");
     if let Walk::Filtered(_, Some(wanted)) = mode {
         *wanted = direct_blobs;
     }

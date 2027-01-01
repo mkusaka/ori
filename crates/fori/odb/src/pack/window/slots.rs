@@ -10,8 +10,8 @@ fn only_touched_slots_own_window_storage() -> fori_core::Result<()> {
             assert!(windows.slot(usize::MAX).is_err());
             assert!(windows.slot(PINNED + 1).is_err());
             assert_eq!(windows.active.capacity(), 0);
-            windows.slot(first)?.bytes.push(1);
-            assert_eq!(windows.slot(first)?.bytes, [1]);
+            windows.slot(first)?.bytes.extend_from_slice(&[1]);
+            assert_eq!(&*windows.slot(first)?.bytes, &[1]);
             assert_eq!(windows.active.capacity(), 1);
             let mut old = Vec::<Window<H>>::new();
             old.resize_with(first + 1, Default::default);
@@ -39,15 +39,18 @@ fn out_of_order_hits_keep_both_spans_through_growth() -> fori_core::Result<()> {
                 assert!(window.previous.is_none());
                 window.pack = Some(Id::null());
                 window.start = 12 + n as u64;
-                window.bytes.push(slot as u8);
-                window.previous = Some((200 + n as u64, vec![n as u8]));
+                window.bytes.extend_from_slice(&[slot as u8]);
+                window.previous = Some((200 + n as u64, vec![n as u8].into()));
                 assert_eq!(windows.len(), n + 1);
                 for i in (0..=n).rev() {
                     let key = (PINNED + step * i) % (PINNED + 1);
                     let retained = windows.slot(key)?;
                     assert_eq!(retained.start, 12 + i as u64);
-                    assert_eq!(retained.bytes, [key as u8]);
-                    assert_eq!(retained.previous, Some((200 + i as u64, vec![i as u8])));
+                    assert_eq!(&*retained.bytes, &[key as u8]);
+                    assert_eq!(
+                        retained.previous.as_ref().map(|(at, b)| (*at, &**b)),
+                        Some((200 + i as u64, &[i as u8][..]))
+                    );
                 }
             }
             assert_eq!(windows.active.capacity(), PINNED + 1);

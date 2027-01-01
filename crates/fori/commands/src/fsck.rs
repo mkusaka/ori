@@ -778,6 +778,9 @@ impl<H: HashKind> Inventory<H> {
     ) -> Result<()> {
         let mut data = Vec::new();
         let mut children = Vec::new();
+        let mut runs = fori_diff::TreeRuns::default();
+        let reuse = self.labels.is_none() && !lazy;
+        let mut settled = vec![None; if reuse { 1 << 14 } else { 0 }];
         while let Some(id) = pending.pop() {
             let node = lookup(&mut self.nodes, id);
             if node.reachable {
@@ -827,9 +830,27 @@ impl<H: HashKind> Inventory<H> {
                 continue;
             }
             children.clear();
-            if let Err(err) =
+            let linked = if kind == ObjectKind::Tree && reuse && !diagnostic {
+                runs.scan(&data, |row| {
+                    let Some(expected) = stored_kind(row.item.mode) else { return Ok(true) };
+                    let child = row.item.id;
+                    // A present, already visited object cannot change type during this walk.
+                    let key = child.as_bytes().first_chunk().copied().map_or(0, u16::from_ne_bytes);
+                    let slot = &mut settled[usize::from(key) % (1 << 14)];
+                    if *slot == Some((child, expected)) {
+                        return Ok(true);
+                    }
+                    if self.nodes.get(&child).is_some_and(|n| n.present && n.reachable && n.kind == Some(expected)) {
+                        *slot = Some((child, expected));
+                        return Ok(true);
+                    }
+                    children.push((child, expected));
+                    Ok(false)
+                })
+            } else {
                 links(kind, &data, shallow.contains(&id), |child, expected| children.push((child, expected)))
-            {
+            };
+            if let Err(err) = linked {
                 if kind == ObjectKind::Tree && empty_tree_name::<H>(&data) {
                     let mut err = stderr().lock();
                     let _ = writeln!(err, "error: empty filename in tree entry");
@@ -895,6 +916,7 @@ impl<H: HashKind> Inventory<H> {
                 }
             }
         }
+        runs.trace("fsck");
         Ok(())
     }
 }

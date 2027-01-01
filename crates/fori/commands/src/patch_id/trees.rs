@@ -9,6 +9,9 @@ use fori_diff::{
 use fori_odb::ObjectStore;
 use std::{cell::RefCell, io::Write};
 
+const CACHE_SLOTS: usize = 128;
+const CACHE_TREE_MAX: usize = 64 * 1024;
+
 pub(super) type Include<'a> = &'a dyn Fn(&[u8]) -> Result<bool>;
 
 #[derive(Default)]
@@ -34,7 +37,7 @@ impl<H: HashKind> ReadTrees<H> for RecentTrees<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         let key = id.as_bytes();
         let mut slots = self.1.borrow_mut();
-        let slot = key.first().and_then(|&b| slots.get_mut(usize::from(b) % 64));
+        let slot = key.first().and_then(|&b| slots.get_mut(usize::from(b) % CACHE_SLOTS));
         if let Some(slot) = &slot
             && slot.id == key
         {
@@ -44,7 +47,7 @@ impl<H: HashKind> ReadTrees<H> for RecentTrees<'_, H> {
         }
         stage::Store(self.0).read_tree(id, out)?;
         if let Some(slot) = slot
-            && out.len() <= 16 * 1024
+            && out.len() <= CACHE_TREE_MAX
         {
             slot.id.clear();
             slot.id.extend_from_slice(key);
@@ -127,7 +130,7 @@ impl Fingerprints<'_> {
         // Neighboring commits often share a comparison tree. Keep only a
         // bounded set of bodies already read through the normal ODB path.
         let mut trees = std::mem::take(&mut self.trees);
-        trees.get_mut().resize_with(64, Default::default);
+        trees.get_mut().resize_with(CACHE_SLOTS, Default::default);
         let result = tree_to_tree(&RecentTrees(store, &trees), base, Some(tree), |change| {
             if let Some(include) = self.include
                 && !include(change.path)?

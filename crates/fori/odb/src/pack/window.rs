@@ -15,9 +15,74 @@ pub(super) struct Window<H: HashKind> {
     pack: Option<Id<H>>,
     stamp: Option<crate::index::PackStamp>,
     start: u64,
-    bytes: Vec<u8>,
-    previous: Option<(u64, Vec<u8>)>,
+    bytes: Span,
+    previous: Option<(u64, Span)>,
     blocks: Blocks,
+}
+
+/// Initialized storage may outlive a clipped read; only `used` bytes are current.
+#[derive(Default)]
+struct Span {
+    storage: Vec<u8>,
+    used: usize,
+}
+
+impl Span {
+    fn room(&mut self, len: usize) -> &mut [u8] {
+        if self.storage.len() < len {
+            self.storage.resize(len, 0);
+        }
+        &mut self.storage[..len]
+    }
+
+    fn capacity(&self) -> usize {
+        self.storage.capacity()
+    }
+
+    fn extend_from_slice(&mut self, data: &[u8]) {
+        let start = self.used;
+        let end = start + data.len();
+        self.room(end)[start..].copy_from_slice(data);
+        self.used = end;
+    }
+
+    fn read_exact(&mut self, region: Region<'_>) -> io::Result<()> {
+        let Region { file, pos, end } = region;
+        let len = (end - pos) as usize;
+        match refill(Region { file, pos, end }, self, len, 0, 0) {
+            Ok(_) => (),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+            Err(err) => return Err(err),
+        }
+        // Retry partial reads as read_exact_at did. Never publish a hole.
+        let filled = self.used;
+        if filled != len {
+            self.used = 0;
+            file.read_exact_at(&mut self.room(len)[filled..], pos + filled as u64)?;
+            self.used = len;
+        }
+        Ok(())
+    }
+}
+
+impl From<Vec<u8>> for Span {
+    fn from(storage: Vec<u8>) -> Self {
+        Self { used: storage.len(), storage }
+    }
+}
+
+impl std::ops::Deref for Span {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.storage[..self.used]
+    }
+}
+
+impl std::ops::DerefMut for Span {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.storage[..self.used]
+    }
 }
 
 /// Many jumps mean that most of the pack is wanted in another order. Then keep
@@ -25,7 +90,7 @@ pub(super) struct Window<H: HashKind> {
 #[derive(Default)]
 struct Blocks {
     misses: usize,
-    kept: std::collections::HashMap<u64, Vec<u8>>,
+    kept: std::collections::HashMap<u64, Span>,
     order: std::collections::VecDeque<u64>,
 }
 impl Blocks {
@@ -39,16 +104,15 @@ impl Blocks {
         if self.kept.contains_key(&block) {
             return true;
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Span::default();
         if self.order.len() == Self::LIMIT
             && let Some(old) = self.order.pop_front()
         {
             bytes = self.kept.remove(&old).unwrap_or_default();
         }
         let start = block * Self::SIZE;
-        bytes.resize((region.end - start).min(Self::SIZE) as usize, 0);
-        // A short or failed read is left to the ordinary window.
-        if region.file.read_exact_at(&mut bytes, start).is_err() {
+        let len = (region.end - start).min(Self::SIZE) as usize;
+        if bytes.read_exact(Region { pos: start, end: start + len as u64, ..*region }).is_err() {
             return false;
         }
         if super::trace_ranges()
@@ -61,7 +125,7 @@ impl Blocks {
         true
     }
     fn span(&self, region: &Region<'_>) -> &[u8] {
-        let bytes = self.kept.get(&(region.pos / Self::SIZE)).map_or(&[][..], Vec::as_slice);
+        let bytes = self.kept.get(&(region.pos / Self::SIZE)).map_or(&[][..], |span| &**span);
         let bytes = bytes.get((region.pos % Self::SIZE) as usize..).unwrap_or_default();
         &bytes[..bytes.len().min(usize::try_from(region.end - region.pos).unwrap_or(usize::MAX))]
     }
@@ -141,18 +205,18 @@ impl<H: HashKind> Window<H> {
             return None;
         }
         let range = opening_range::<H>(region.pos, region.end)?;
-        let mut bytes = vec![0; (range.end - range.start) as usize];
+        let mut bytes = Span::default();
         // A speculative payload failure must not turn a readable header
         // into a pack error. Fall back to the original independent reads.
-        region.file.read_exact_at(&mut bytes, range.start).ok()?;
-        Some(bytes)
+        bytes.read_exact(Region { pos: range.start, end: range.end, ..region }).ok()?;
+        Some(bytes.storage)
     }
 
     pub(super) fn seed(&mut self, pack: Id<H>, stamp: &crate::index::PackStamp, pos: u64, bytes: Vec<u8>) {
         self.bind(stamp);
         self.pack = Some(pack);
         self.start = pos;
-        self.bytes = bytes;
+        self.bytes = bytes.into();
         self.previous = None;
         self.blocks = Blocks::default();
         self.trace(pos, self.bytes.len());
@@ -178,7 +242,7 @@ impl<H: HashKind> Window<H> {
     pub(super) fn cursor<'a>(&'a mut self, pack: Id<H>, region: Region<'a>) -> Cursor<'a, H> {
         if self.pack != Some(pack) {
             self.pack = Some(pack);
-            self.bytes.clear();
+            self.bytes.used = 0;
             self.previous = None;
             self.blocks = Blocks::default();
         }
@@ -193,7 +257,7 @@ pub(super) struct Cursor<'a, H: HashKind> {
 }
 // After slot selection the buffer about to be overwritten may already
 // cover one edge of the new span. Keep that edge in its final position.
-fn overlap(bytes: &mut Vec<u8>, old: u64, start: u64, pos: u64, len: usize) -> (usize, usize) {
+fn overlap(bytes: &mut Span, old: u64, start: u64, pos: u64, len: usize) -> (usize, usize) {
     if bytes.is_empty() {
         return (0, 0);
     }
@@ -211,8 +275,7 @@ fn overlap(bytes: &mut Vec<u8>, old: u64, start: u64, pos: u64, len: usize) -> (
         let keep = len - offset;
         // A clipped span leaving another hole would cost an extra read.
         if keep <= bytes.len() {
-            bytes.resize(len, 0);
-            bytes.copy_within(..keep, offset);
+            bytes.room(len).copy_within(..keep, offset);
             return (0, keep);
         }
     }
@@ -221,34 +284,29 @@ fn overlap(bytes: &mut Vec<u8>, old: u64, start: u64, pos: u64, len: usize) -> (
 
 // Keep the allocation policy separate from the read limit: a reused scan
 // buffer can extend beyond both a random probe and the pinned payload end.
-fn refill(
-    region: Region<'_>,
-    bytes: &mut Vec<u8>,
-    capacity: usize,
-    retained: usize,
-    suffix: usize,
-) -> io::Result<usize> {
+fn refill(region: Region<'_>, bytes: &mut Span, capacity: usize, retained: usize, suffix: usize) -> io::Result<usize> {
     let available = usize::try_from(region.end - region.pos).unwrap_or(usize::MAX);
     let limit = capacity.min(retained.saturating_add(available));
+    bytes.used = 0;
     if suffix == 0 {
         if bytes.capacity() < capacity {
-            bytes.reserve_exact(capacity - bytes.len());
+            bytes.storage.reserve_exact(capacity - bytes.storage.len());
         }
-        if bytes.capacity() == limit {
-            bytes.truncate(retained);
-            rustix::io::pread(region.file, rustix::buffer::spare_capacity(bytes), region.pos)
-                .inspect_err(|_| bytes.clear())?;
+        if bytes.capacity() == limit && bytes.storage.len() < limit {
+            bytes.storage.truncate(retained);
+            rustix::io::pread(region.file, rustix::buffer::spare_capacity(&mut bytes.storage), region.pos)?;
+            bytes.used = bytes.storage.len();
             return Ok(0);
         }
     }
-    bytes.resize(limit, 0);
     let stop = limit - suffix;
-    let n = rustix::io::pread(region.file, &mut bytes[retained..stop], region.pos).inspect_err(|_| bytes.clear())?;
+    let n = rustix::io::pread(region.file, &mut bytes.room(limit)[retained..stop], region.pos)?;
     // Never splice a cached suffix across a short read.
     if retained + n != stop {
-        bytes.truncate(retained + n);
+        bytes.used = retained + n;
         return Ok(0);
     }
+    bytes.used = limit;
     Ok(suffix)
 }
 
@@ -415,7 +473,7 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
                 && w.previous.as_ref().is_none_or(|(_, bytes)| bytes.len() <= PAGE)
         {
             // Keep a displaced scan across isolated probes, replacing the smaller span first.
-            let (old_start, old) = w.previous.get_or_insert_with(|| (0, Vec::new()));
+            let (old_start, old) = w.previous.get_or_insert_with(|| (0, Span::default()));
             std::mem::swap(old, &mut w.bytes);
             std::mem::swap(old_start, &mut w.start);
         }
@@ -436,8 +494,7 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
                 && let Some(tail) = bytes.get(..len - (*other - start) as usize)
             {
                 suffix = tail.len();
-                w.bytes.resize(len, 0);
-                w.bytes[len - suffix..].copy_from_slice(tail);
+                w.bytes.room(len)[len - suffix..].copy_from_slice(tail);
             }
             if suffix != 0 {
                 capacity = len;
@@ -509,8 +566,8 @@ fn measuring_the_current_span_never_loads_or_switches_windows() -> io::Result<()
         pack: Some(Id::null()),
         stamp: None,
         start: 100,
-        bytes: vec![1, 2, 3, 4],
-        previous: Some((104, vec![5, 6])),
+        bytes: vec![1, 2, 3, 4].into(),
+        previous: Some((104, vec![5, 6].into())),
         blocks: Blocks::default(),
     };
     for (pos, end, expected) in [(99, 110, &[][..]), (101, 103, &[2, 3]), (102, 110, &[3, 4]), (104, 110, &[])] {
@@ -738,15 +795,15 @@ fn displaced_edges_match_a_bytewise_oracle() {
                         if (old..old + used).contains(&pos) {
                             continue;
                         }
-                        let mut bytes = wire[old..old + used].to_vec();
+                        let mut bytes = Span::from(wire[old..old + used].to_vec());
                         let (prefix, suffix) = overlap(&mut bytes, old as u64, start as u64, pos as u64, len);
                         let cached = |p: &usize| (old..old + used).contains(p);
                         assert_eq!(prefix, (start..pos).take_while(cached).count());
                         assert_eq!(suffix, (pos + 1..start + len).rev().take_while(cached).count());
                         assert!((prefix..len - suffix).contains(&(pos - start)));
-                        bytes.resize(len, 0);
+                        let bytes = bytes.room(len);
                         bytes[prefix..len - suffix].copy_from_slice(&wire[start + prefix..start + len - suffix]);
-                        assert_eq!(bytes, wire[start..start + len]);
+                        assert_eq!(bytes, &wire[start..start + len]);
                     }
                 }
             }
@@ -768,8 +825,8 @@ fn short_gap_reads_do_not_move_cached_bytes_across_eof() -> io::Result<()> {
             let mut window = Window::<fori_core::Sha1> {
                 pack: Some(Id::null()),
                 start: right,
-                bytes: vec![0xaa; 65536],
-                previous: Some((old, vec![0xbb; 65536])),
+                bytes: vec![0xaa; 65536].into(),
+                previous: Some((old, vec![0xbb; 65536].into())),
                 ..Default::default()
             };
             let pos = start + requested;
@@ -800,8 +857,8 @@ fn failed_gap_reads_invalidate_repositioned_edges() -> io::Result<()> {
         let mut window = Window::<fori_core::Sha256> {
             pack: Some(Id::null()),
             start: 150_000,
-            bytes: vec![0xaa; 65536],
-            previous: Some((old, vec![0xbb; 65536])),
+            bytes: vec![0xaa; 65536].into(),
+            previous: Some((old, vec![0xbb; 65536].into())),
             ..Default::default()
         };
         let mut cursor = window.cursor(Id::null(), Region { file: &file, pos: 90_000, end: 300_000 });

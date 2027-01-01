@@ -362,6 +362,7 @@ fn expand_with_receipt<H: HashKind>(
         queued = None;
     }
     let mut bytes = Vec::new();
+    let mut runs = fori_diff::TreeRuns::default();
     let strict = !matches!(bodies, Bodies::Headers);
     let track_reads = receipt.is_some();
     // Before a visit this is a claim; after a visit it is the checked stored kind.
@@ -393,22 +394,20 @@ fn expand_with_receipt<H: HashKind>(
                     Some(packed) => packed(&id)?,
                     None => false,
                 };
+            let promisor = boundaries.is_some_and(|b| b.promisor.contains(&id));
+            let shallow = kind == ObjectKind::Commit && boundaries.is_some_and(|b| b.shallow.contains(&id));
             let mut error = None;
-            fsck::links(kind, &bytes, false, |child, expected| {
+            let mut edge = |child, expected| {
                 if error.is_some()
                     || walk::commit_edge(kind == ObjectKind::Commit, parents_only && expected == ObjectKind::Tree)
                 {
-                    return;
+                    return false;
                 }
                 // A boundary excuses a missing edge, never a locally stored dependency.
-                if boundaries.is_some_and(|b| {
-                    b.promisor.contains(&id)
-                        || walk::commit_edge(kind == ObjectKind::Commit, expected == ObjectKind::Commit)
-                            && b.shallow.contains(&id)
-                }) {
+                if promisor || shallow && expected == ObjectKind::Commit {
                     match store.contains(&child) {
                         Ok(true) => (),
-                        Ok(false) => return,
+                        Ok(false) => return false,
                         Err(err) => error = Some(err),
                     }
                 }
@@ -416,10 +415,10 @@ fn expand_with_receipt<H: HashKind>(
                 if let Some(kind) = packed {
                     if let Err(err) = walk::checked_kind(expected as u8, Ok(kind as u8), mismatch) {
                         error = Some(err);
-                        return;
+                        return false;
                     }
                     if whole_pack {
-                        return;
+                        return true;
                     }
                 } else if strict {
                     use std::collections::hash_map::Entry;
@@ -442,13 +441,30 @@ fn expand_with_receipt<H: HashKind>(
                     };
                     if let Err(err) = check {
                         error = Some(err);
-                        return;
+                        return false;
                     }
                 }
-                if !visited.contains(&child) && queued.as_mut().is_none_or(|queued| queued.insert(child)) {
+                if visited.contains(&child) {
+                    return true;
+                }
+                if queued.as_mut().is_none_or(|queued| queued.insert(child)) {
                     pending.push(child);
                 }
-            })?;
+                false
+            };
+            if kind == ObjectKind::Tree && strict && !promisor {
+                runs.scan(&bytes, |row| {
+                    Ok(match row.item.mode {
+                        0o160000 => true,
+                        fori_diff::DIRECTORY => edge(row.item.id, ObjectKind::Tree),
+                        _ => edge(row.item.id, ObjectKind::Blob),
+                    })
+                })?;
+            } else {
+                fsck::links(kind, &bytes, false, |child, expected| {
+                    edge(child, expected);
+                })?;
+            }
             if let Some(err) = error {
                 return Err(err);
             }
@@ -458,6 +474,7 @@ fn expand_with_receipt<H: HashKind>(
     let mut work = Walk { seen, order: Vec::new(), queued, links };
     walk::drain(pending, &mut work)?;
     let order = work.order;
+    runs.trace("stored-links");
     reader.check_link_pack()?;
     if let Some(receipt) = receipt {
         *receipt = reader.completed_link_pack();

@@ -45,7 +45,7 @@ fn tree_entries_and_object_names_allocate_nothing() {
         seen = TreeIter::<Sha1>::new(&tree).filter(|e| e.as_ref().is_ok_and(|e| e.item.id == id)).count()
     });
     assert_eq!((seen, count), (1000, 0));
-    let found = allocations(|| assert!(TreeIter::<Sha1>::new(&tree).member(b"file-0500").unwrap().is_some()));
+    let found = allocations(|| assert!(TreeIter::<Sha1>::new(&tree).member(b"file-0500", false).unwrap().is_some()));
     assert_eq!(found, 0);
     let hex = id.hex();
     assert_eq!(allocations(|| assert_eq!(Id::<Sha1>::from_hex(hex.as_bytes()), Some(id))), 0);

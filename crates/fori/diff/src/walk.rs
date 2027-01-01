@@ -99,21 +99,7 @@ impl Frame {
         let mut right = self.right.resume(&self.buffers.1, display_duplicates)?;
         loop {
             if !visit_equal && left.head.is_some() && left.head == right.head {
-                // Both iterators have checked the same preceding entry.
-                // Decode the next record once when its wire bytes also match.
-                let raw = left.iter.data;
-                left.take()?;
-                let size = raw.len() - left.iter.data.len();
-                if size != 0
-                    && let Some(tail) = right.iter.data.strip_prefix(&raw[..size])
-                {
-                    right.iter.data = tail;
-                    right.iter.previous = left.iter.previous;
-                    right.head = left.head;
-                } else {
-                    right.take()?;
-                }
-                continue;
+                left.skip_equal(&mut right)?;
             }
             let order = match (left.head, right.head) {
                 (None, None) => return Ok(None),
@@ -187,6 +173,28 @@ impl<'a, H: HashKind> Side<'a, H> {
             cursor.mode = head.item.mode;
         }
         cursor
+    }
+
+    // Same checked predecessor on both sides. Check complete wire records
+    // on one side without constructing IDs until the streams differ.
+    fn skip_equal(&mut self, other: &mut Self) -> Result<()> {
+        while !self.iter.data.is_empty() {
+            let raw = self.iter.data;
+            let (name, mode, oid) = self.iter.wire().ok_or_else(|| self.iter.wire_error())?;
+            let size = raw.len() - self.iter.data.len();
+            if let Some(rest) = other.iter.data.strip_prefix(&raw[..size]) {
+                other.iter.data = rest;
+                other.iter.previous = self.iter.previous;
+            } else {
+                let id = Id::from_bytes(oid).ok_or_else(bad)?;
+                self.head = Some(TreeEntry { name, item: super::Item { mode, id } });
+                other.take()?;
+                return Ok(());
+            }
+        }
+        self.head = None;
+        other.take()?;
+        Ok(())
     }
 
     fn take(&mut self) -> Result<Option<TreeEntry<'a, H>>> {
