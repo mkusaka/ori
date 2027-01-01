@@ -1917,7 +1917,7 @@ def filtered_wants(r):
     r.setup('tag', '-am', 'explicit', 'direct', 'HEAD:a')
     tag = r.setup('rev-parse', 'direct')
     for spec, wants in (('blob:none', commit), ('blob:none', blob), ('blob:none', tag),
-                        ('blob:limit=6', tree), ('blob:limit=7', tree)):
+                        ('blob:none', tree+blob), ('blob:limit=6', tree), ('blob:limit=7', tree)):
         # Stored blocks make the tiny pack comparable without depending on
         # which compression choices the two zlib implementations make.
         yield step('pack-objects', '--stdout', '--revs', '--thin', '--delta-base-offset',

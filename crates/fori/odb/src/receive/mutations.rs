@@ -142,6 +142,36 @@ fn loose_thin_repair_checks_the_local_base_and_publishes_the_wire_object() -> Re
 }
 
 #[test]
+fn promisor_clone_requires_wire_tips_and_an_empty_local_store() -> Result<()> {
+    use crate::{ObjectStore, ReceiveOptions};
+    use fori_core::{FileMode, TempFile};
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    std::fs::create_dir(&root).map_err(|e| fori_core::Error::io("create", &root, e))?;
+    let store = ObjectStore::<Sha1>::open(&root, &Default::default())?;
+    let missing = hash_object::<Sha1>(ObjectKind::Tree, b"missing")?;
+    let mut tree = b"40000 missing\0".to_vec();
+    tree.extend_from_slice(missing.as_bytes());
+    let tip = hash_object::<Sha1>(ObjectKind::Tree, &tree)?;
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
+    crate::produce::output::header_bytes(2, tree.len(), &mut pack);
+    pack.extend(compressed(&tree)?);
+    checksum::<Sha1>(&mut pack);
+    let options = ReceiveOptions { promisor: Some(Vec::new()), ..Default::default() };
+    let result = (|| {
+        let receive = || store.receive(pack.as_slice(), &options);
+        assert!(receive()?.verify_promisor_clone(&mut &store, &[tip]).is_ok());
+        assert!(receive()?.verify_promisor_clone(&mut &store, &[missing]).is_err());
+        assert!(receive()?.verify_tips(&mut &store, &[tip]).is_err());
+        store.write(ObjectKind::Blob, b"local")?;
+        assert!(receive()?.verify_promisor_clone(&mut &store, &[tip]).is_err());
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root).map_err(|e| fori_core::Error::io("remove", &root, e))?;
+    result
+}
+
+#[test]
 fn small_leaf_inherits_reconstruction_peak() -> Result<()> {
     use fori_core::{FileMode, TempFile};
     let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;

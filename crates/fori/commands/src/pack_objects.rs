@@ -754,8 +754,8 @@ fn select<H: HashKind>(
         {
             match &plan.filter {
                 None => bitmap_closure(ctx, store, &mut history, &selection.ids, &haves, Some(&mut selection.hints))?,
-                Some(filter) if haves.is_empty() && filter.blobless() && history.allows_bitmap() => {
-                    bitmap_blobless(ctx, store, &selection.ids)?
+                Some(filter) if haves.is_empty() && filter.blobless() && history.allows_pack_bitmap() => {
+                    bitmap_blobless(ctx, store, &mut history, &selection.ids, filter)?
                 }
                 Some(_) => None,
             }
@@ -804,7 +804,7 @@ fn select<H: HashKind>(
             None if plan.best_effort => {
                 Walk::Standalone { midx: ctx.repo.config.boolean("core.multipackindex", true)? }
             }
-            Some(filter) => Walk::Filtered(filter),
+            Some(filter) => Walk::Filtered(filter, None),
             None if plan.unpacked => Walk::Unpacked,
             None if sparse => Walk::Sparse,
             None => Walk::Required,
@@ -1009,21 +1009,48 @@ pub(crate) fn bitmap_closure<H: HashKind>(
 fn bitmap_blobless<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
     wants: &[Id<H>],
+    filter: &Filters,
 ) -> Result<Option<Vec<Id<H>>>> {
     let midx = ctx.repo.config.boolean("core.multipackindex", true)?;
     let Ok(Some(index)) = fori_history::Bitmap::open(store, None, midx, true, true) else { return Ok(None) };
-    // Explicit non-commit wants and uncovered trees still use the filtered walk.
-    if wants.is_empty() || !wants.iter().all(|id| index.kind(id) == Some(ObjectKind::Commit)) {
+    let mut commits = Vec::new();
+    let mut others = Vec::new();
+    for &id in wants {
+        match index.kind(&id) {
+            Some(ObjectKind::Commit) => commits.push(id),
+            Some(_) => others.push(id),
+            None => return Ok(None),
+        }
+    }
+    if commits.is_empty() {
         return Ok(None);
     }
     let mut trees = Vec::new();
-    let (mut covered, _) = index.closure(wants, store, &mut trees)?;
+    let (mut covered, _) = index.closure(&commits, store, &mut trees)?;
     if !trees.is_empty() {
         return Ok(None);
     }
-    covered.retain(|id| index.kind(id) != Some(ObjectKind::Blob));
-    Ok(Some(covered))
+    if others.is_empty() {
+        covered.retain(|id| index.kind(id) != Some(ObjectKind::Blob));
+        return Ok(Some(covered));
+    }
+    // Keep explicit objects in the same walk order as the non-bitmap path.
+    let mut seen = HashSet::new();
+    let mut tip_blobs = HashSet::new();
+    let mut explicit =
+        walk(store, history, &others, &mut seen, None, |_| Ok(true), Walk::Filtered(filter, Some(&mut tip_blobs)))?;
+    for id in &explicit {
+        tip_blobs.remove(id);
+    }
+    covered.retain(|id| {
+        // Git's type filter exempts wanted blob IDs already in the bitmap,
+        // even if traversing an explicit tree did not select them again.
+        if index.kind(id) == Some(ObjectKind::Blob) { tip_blobs.contains(id) } else { !seen.contains(id) }
+    });
+    explicit.extend(covered);
+    Ok(Some(explicit))
 }
 
 pub(crate) fn closure<H: HashKind>(
@@ -1045,7 +1072,7 @@ pub(crate) fn filtered_closure<H: HashKind>(
 ) -> Result<Vec<Id<H>>> {
     let mut filter = Filters::default();
     filter.add(ctx, spec)?;
-    walk(store, history, roots, seen, None, |_| Ok(true), Walk::Filtered(&filter))
+    walk(store, history, roots, seen, None, |_| Ok(true), Walk::Filtered(&filter, None))
 }
 
 pub(crate) fn closure_with_hints<H: HashKind>(
@@ -1536,7 +1563,7 @@ enum Walk<'a, H: HashKind> {
     Required,
     Standalone { midx: bool },
     BestEffort { marked: Marks<H>, endpoints: Option<&'a mut BTreeMap<Id<H>, Endpoint>> },
-    Filtered(&'a Filters),
+    Filtered(&'a Filters, Option<&'a mut HashSet<Id<H>>>),
     Unpacked,
     Sparse,
     SparseHave,
@@ -1629,12 +1656,14 @@ fn walk<H: HashKind>(
     mut mode: Walk<'_, H>,
 ) -> Result<Vec<Id<H>>> {
     let filter = match mode {
-        Walk::Filtered(f) => Some(f),
+        Walk::Filtered(f, _) => Some(f),
         _ => None,
     };
     let sparse = filter.is_some_and(Filters::sparse);
+    let blobless = filter.is_some_and(Filters::blobless);
     let paths = sparse || matches!(mode, Walk::Follow(_));
     let mut explicit = HashSet::new();
+    let mut direct_blobs = HashSet::new();
     let mut result = Vec::new();
     let mut trees = VecDeque::new();
     let mut commits = Vec::new();
@@ -1667,8 +1696,10 @@ fn walk<H: HashKind>(
                     break;
                 }
                 ObjectKind::Blob => {
-                    seen.insert(id);
-                    if include(&id)? {
+                    if blobless {
+                        direct_blobs.insert(id);
+                        trees.push_back((id, 0, None, Vec::new()));
+                    } else if seen.insert(id) && include(&id)? {
                         result.push(id);
                     }
                     break;
@@ -1742,7 +1773,7 @@ fn walk<H: HashKind>(
         boundary.extend(trees.iter().map(|row| row.0));
         sparse_edges(store, boundary, seen)?;
     }
-    if names.is_none() {
+    if names.is_none() && direct_blobs.is_empty() {
         trees.make_contiguous().reverse();
     }
     // Breadth first for depth filters: the shortest path to a shared tree
@@ -1752,6 +1783,12 @@ fn walk<H: HashKind>(
     let mut children = Vec::new();
     let mut phase = 0;
     while let Some((tree, prefix, depth, mut path)) = trees.pop_front() {
+        if depth.is_none() && direct_blobs.contains(&tree) {
+            if seen.insert(tree) && include(&tree)? {
+                result.push(tree);
+            }
+            continue;
+        }
         let visible = depth.is_none_or(|level| filter.is_none_or(|f| f.within(level)));
         if !visible && !first_path {
             continue;
@@ -1834,7 +1871,7 @@ fn walk<H: HashKind>(
                     let child = (item.id, hash, Some(next), path.clone());
                     if first_path {
                         children.push(child);
-                    } else if filter.is_some() {
+                    } else if filter.is_some() && direct_blobs.is_empty() {
                         trees.push_back(child);
                     } else {
                         trees.push_front(child);
@@ -1842,6 +1879,11 @@ fn walk<H: HashKind>(
                 }
                 0o160000 => (),
                 _ if omit_children => {
+                    seen.insert(item.id);
+                }
+                // Git filters a later direct blob want if an earlier tree
+                // has already marked that blob as an indirect object.
+                _ if direct_blobs.contains(&item.id) => {
                     seen.insert(item.id);
                 }
                 _ if seen.contains(&item.id) => mode.endpoint(&mut reader, item.id, ObjectKind::Blob)?,
@@ -1883,6 +1925,9 @@ fn walk<H: HashKind>(
         for child in children.drain(..).rev() {
             trees.push_front(child);
         }
+    }
+    if let Walk::Filtered(_, Some(wanted)) = mode {
+        *wanted = direct_blobs;
     }
     Ok(result)
 }

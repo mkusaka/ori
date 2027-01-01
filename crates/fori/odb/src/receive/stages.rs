@@ -87,6 +87,17 @@ impl<'a, H: HashKind> Received<'a, H> {
     pub fn verify_tips(self, links: &mut impl Connectivity<H>, tips: &[fori_core::Id<H>]) -> Result<Verified<'a, H>> {
         self.verify_with_bases(links, Some(tips), |_| Ok(None))
     }
+    /// An empty partial clone can establish connectivity by proving that
+    /// every wanted tip is in this verified promisor pack.
+    pub fn verify_promisor_clone(
+        self,
+        links: &mut impl Connectivity<H>,
+        tips: &[fori_core::Id<H>],
+    ) -> Result<Verified<'a, H>> {
+        let mut checks = super::fsck::Checks::new(self.store);
+        checks.promisor_tips = true;
+        self.verify_inner(&mut checks, links, Some(tips), |_| Ok(None))
+    }
     /// Offer unresolved REF_DELTA bases once, only after exhausting the pack and local store.
     pub fn verify_with_bases(
         self,
@@ -147,6 +158,7 @@ impl<'a, H: HashKind> Received<'a, H> {
         recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
     ) -> Result<Verified<'a, H>> {
         let _verify = fori_core::trace::region("odb", "verify_received");
+        let resolve = fori_core::trace::region("odb", "resolve_received");
         let mut progress = self.pending.finish()?.unwrap_or_default();
         if !progress.items.is_empty() {
             self.batch.items = progress.items;
@@ -182,6 +194,8 @@ impl<'a, H: HashKind> Received<'a, H> {
             }
             refreshed = Some(store);
         }
+        drop(resolve);
+        let collisions = fori_core::trace::region("odb", "received_collisions");
         if resolver.ids.len() != items.len() {
             if self.options.strict {
                 return Err(Error::corrupt("duplicate pack object"));
@@ -215,11 +229,26 @@ impl<'a, H: HashKind> Received<'a, H> {
             self.options.promisor.is_some(),
             checks.inspection,
         )?;
+        drop(collisions);
+        // An empty collision catalog also proves that no outgoing tree
+        // link can name a local object that needs promisor protection.
+        checks.promisor_tips = checks.promisor_tips
+            && self.options.promisor.is_some()
+            && !self.options.strict
+            && !self.options.fsck_objects
+            && original == items.len()
+            && local.is_empty()
+            && {
+                let _tips = fori_core::trace::region("odb", "promisor_tips");
+                tips.is_some_and(|tips| tips.iter().all(|tip| resolver.ids.contains_key(tip)))
+            };
         let check_links = tips.is_some() || self.options.promisor.is_some();
         if check_links || self.options.strict || self.options.fsck_objects {
+            let _links = fori_core::trace::region("odb", "received_links");
             resolver.strict(items, links, &self.options, checks, check_links, &mut local)?;
         }
-        if let Some(tips) = tips {
+        if let Some(tips) = tips.filter(|_| !checks.promisor_tips) {
+            let _tips = fori_core::trace::region("odb", "received_tips");
             let mut local = self.store.reader();
             for tip in tips {
                 if !resolver.ids.contains_key(tip) {
@@ -228,6 +257,7 @@ impl<'a, H: HashKind> Received<'a, H> {
             }
         }
         if original != items.len() {
+            let _seal = fori_core::trace::region("odb", "seal_thin_pack");
             self.batch.checksum = thin::finish(self.source.file(), items)?;
         }
         drop(resolver);
@@ -299,6 +329,7 @@ impl<H: HashKind> Verified<'_, H> {
         if options.promisor.is_some() || options.keep.is_some() {
             return Err(Error::invalid("a pack marker requires packed installation"));
         }
+        let stage = fori_core::trace::region("odb", "stage_loose");
         let resolver = self.resolver()?;
         let mut loose = store.transaction();
         for (key, item) in batch.items.iter().enumerate() {
@@ -316,6 +347,8 @@ impl<H: HashKind> Verified<'_, H> {
             }
         }
         drop(resolver);
+        drop(stage);
+        let _publish = fori_core::trace::region("odb", "publish_loose");
         let Received { source, batch, store, .. } = self.0;
         if let Source::Incoming(temp) = source {
             publish::discard_pack_draft(temp)?;
@@ -377,6 +410,7 @@ impl<H: HashKind> ObjectStore<H> {
         }
     }
     pub fn receive(&self, input: impl Read, options: &ReceiveOptions) -> Result<Received<'_, H>> {
+        let _receive = fori_core::trace::region("odb", "scan_received");
         if options.promisor.is_some() && (options.pack_path.is_some() || options.output.is_some()) {
             return Err(Error::invalid("promisor packs require canonical names"));
         }

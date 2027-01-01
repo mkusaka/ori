@@ -28,6 +28,7 @@ pub(crate) struct Options<'a, 'out> {
     pub(crate) deepen_backfill: bool,
     pub(crate) existing_promises: bool,
     pub(crate) checkout_commit: Option<&'a [u8]>,
+    pub(crate) promisor_clone: bool,
     keep: Keep,
     unpack_limit: u32,
     source: Source,
@@ -245,6 +246,7 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
         deepen_backfill: false,
         existing_promises: false,
         checkout_commit: None,
+        promisor_clone: false,
         warn_no_common: !keep,
         keep: if keep { Keep::Always } else { Keep::Threshold(unpack_limit) },
         unpack_limit,
@@ -1184,7 +1186,8 @@ fn install<'a, H: HashKind>(
     let loose = !keep && !options.receive.strict && options.receive.promisor.is_none();
     // Only index-pack performs a requested self-containment check. Do not
     // turn a small loose transfer into a packed one to get a result.
-    let check_pack = !loose && options.connectivity.is_some() && stream.uris.is_empty();
+    let single_pack = stream.uris.is_empty();
+    let check_pack = !loose && options.connectivity.is_some() && single_pack;
     if options.from_promisor && !stream.uris.is_empty() {
         return Err(Error::unsupported("promisor fetch-pack with packfile URIs"));
     }
@@ -1250,7 +1253,7 @@ fn install<'a, H: HashKind>(
         &mut untracked
     };
     let protect = options.from_promisor || options.protect_local;
-    if options.source == Source::Clone
+    let fresh_blobless = options.source == Source::Clone
         && filtered
         && !mapped
         && !protect
@@ -1258,8 +1261,8 @@ fn install<'a, H: HashKind>(
         && !options.existing_promises
         && !check_pack
         && receive.promisor.is_some()
-        && options.filter.to_string() == "blob:none"
-    {
+        && options.filter.to_string() == "blob:none";
+    if fresh_blobless {
         // A fresh blobless clone names many omitted blobs. Check their
         // membership together while the completed pack is still private.
         links.batch_blobs();
@@ -1294,6 +1297,8 @@ fn install<'a, H: HashKind>(
         incoming.verify_with_bases(&mut TreePromises(links), Some(wants), recover)
     } else if let Some(commit) = checkout {
         incoming.verify_tips(&mut CheckoutTree { links, commit, selected: false }, wants)
+    } else if fresh_blobless && options.promisor_clone && single_pack && boundary.current().is_empty() {
+        incoming.verify_promisor_clone(links, wants)
     } else {
         incoming.verify_with_bases(links, Some(wants), recover)
     }

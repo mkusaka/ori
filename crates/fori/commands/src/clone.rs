@@ -1465,6 +1465,7 @@ fn download<'a, H: HashKind>(
         if opts.filter.is_some() && !bare && !opts.no_checkout {
             options.checkout_commit = head.as_ref().map(Id::as_bytes);
         }
+        options.promisor_clone = (bare || opts.no_checkout) && opts.depth.is_none();
         options.borrowed = !opts.alternates.is_empty();
         let pack =
             receive::fetch_seeded(&options, session, opts.depth.clone(), &*refs, &store, tips.iter().copied(), haves)
@@ -1475,6 +1476,7 @@ fn download<'a, H: HashKind>(
                 _ => error,
             })?;
         options.checkout_commit = None;
+        options.promisor_clone = false;
         // Receive checks explicit depth through the boundary and filtered
         // clones through the borrowed links. Neither allows a full walk.
         if options.borrowed && opts.depth.is_none() && opts.filter.is_none() {

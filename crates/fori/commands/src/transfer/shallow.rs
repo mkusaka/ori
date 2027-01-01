@@ -526,6 +526,7 @@ impl<H: HashKind> Links<'_, H> {
 
     pub(super) fn finish_blobs(&mut self, store: &ObjectStore<H>) -> Result<()> {
         let Some(blobs) = self.pending_blobs.take() else { return Ok(()) };
+        let _check = fori_core::trace::region("fetch", "check_omitted_blobs");
         let mut ids: Vec<_> = blobs.into_iter().collect();
         ids.sort_unstable();
         let mut present = Vec::new();

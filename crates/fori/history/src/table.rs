@@ -447,6 +447,14 @@ impl<'a, H: HashKind> History<'a, H> {
         self.overrides.allows_graph()
     }
 
+    /// Pack bitmaps describe the stored history, not ordinary grafts.
+    pub fn allows_pack_bitmap(&self) -> bool {
+        !self.overrides.shallow_file
+            && self.overrides.single_shallow.is_none()
+            && self.overrides.grafts.values().all(Option::is_some)
+            && !self.overrides.has_replacements()
+    }
+
     /// Only for rendering history, never for reachability decisions used
     /// by repack, deletion or verification. Loose objects remain checked.
     pub fn for_display(mut self) -> Self {

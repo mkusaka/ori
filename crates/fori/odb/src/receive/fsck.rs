@@ -431,11 +431,19 @@ pub(super) struct Checks<'a, H: HashKind> {
     pub(super) index_pack_promisor: Option<&'a dyn Fn() -> Result<bool>>,
     pub(super) missing_modules: Vec<Id<H>>,
     pub(super) queued: Result<()>,
+    pub(super) promisor_tips: bool,
 }
 
 impl<'a, H: HashKind> Checks<'a, H> {
     pub(super) fn new(store: &'a crate::ObjectStore<H>) -> Self {
-        Self { store, inspection: None, index_pack_promisor: None, missing_modules: Vec::new(), queued: Ok(()) }
+        Self {
+            store,
+            inspection: None,
+            index_pack_promisor: None,
+            missing_modules: Vec::new(),
+            queued: Ok(()),
+            promisor_tips: false,
+        }
     }
 }
 
@@ -451,6 +459,7 @@ impl<H: HashKind> Resolver<'_, H> {
     ) -> Result<()> {
         use super::existing::CopyState;
         let fsck = options.strict || options.fsck_objects;
+        let promisor_tips = checks.promisor_tips;
         let store = checks.store;
         let report = checks.index_pack_promisor.is_some() || (checks.inspection.is_some() && !fetch);
         let mut special = special::Files::new(report && fsck && !options.strict);
@@ -505,6 +514,8 @@ impl<H: HashKind> Resolver<'_, H> {
                     }
                 }
                 Ok(())
+            } else if promisor_tips {
+                Ok(())
             } else if parent {
                 links.check_parent(source, &id)
             } else if expected == ObjectKind::Blob && owed.contains(&id) {
@@ -526,7 +537,9 @@ impl<H: HashKind> Resolver<'_, H> {
         for (key, item) in items.iter().enumerate() {
             let (id, kind) = item.resolved.ok_or_else(invalid)?;
             let policy = if !fsck || options.fsck.skipped(&id) { &suppressed } else { &options.fsck };
-            if kind == ObjectKind::Blob {
+            // With no local objects to protect, an outgoing tree scan
+            // cannot affect a tip-only promisor connectivity check.
+            if kind == ObjectKind::Blob || (promisor_tips && kind == ObjectKind::Tree) {
                 links.received(id, kind, None);
                 continue;
             }
