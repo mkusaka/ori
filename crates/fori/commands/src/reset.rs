@@ -781,7 +781,8 @@ fn mixed<H: HashKind>(
         } else {
             cached.map(|e| fori_diff::Item { id: e.id, mode: e.mode })
         };
-        let selected = opts.paths.is_empty() || spec.matches(path, None)?;
+        let directory = target.map(|item| item.mode).or(cached.map(|e| e.mode)) == Some(0o160000);
+        let selected = opts.paths.is_empty() || spec.matches_entry(path, directory, None)?;
         if !selected
             && let Some(e) = cached
             && (e.stage != 0 || e.flags.intent_to_add)
