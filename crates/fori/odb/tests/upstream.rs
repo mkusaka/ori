@@ -560,6 +560,7 @@ fn packed_tree_header_never_authorizes_the_body() -> Test {
         let mut out = Vec::new();
         for _ in 0..2 {
             assert_eq!(reader.stored_header(&wrong)?.0, ObjectKind::Tree);
+            assert!(reader.read_links(&wrong, &mut out).is_err());
             assert!(reader.read(&wrong, &mut out).is_err());
             assert!(out.is_empty());
         }
@@ -929,7 +930,12 @@ fn intermediate_delta_links_never_supply_target_headers() -> Test {
             }
             // An intermediate's payload is not needed to type its child. A
             // direct probe must still inflate it, even after warming that link.
+            assert_eq!(reader.link_kind(&middle)?, ObjectKind::Blob);
+            assert_eq!(reader.link_kind(&tip)?, ObjectKind::Blob);
             let mut bytes = Vec::new();
+            assert_eq!(reader.read_links(&middle, &mut bytes)?, ObjectKind::Blob);
+            assert_eq!(reader.read_links(&tip, &mut bytes)?, ObjectKind::Blob);
+            assert!(bytes.is_empty());
             if damaged {
                 assert!(reader.header(&middle).is_err());
                 assert!(reader.read(&tip, &mut bytes).is_err());
@@ -940,6 +946,23 @@ fn intermediate_delta_links_never_supply_target_headers() -> Test {
                 assert_eq!(bytes, b"abc");
             }
         }
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut reader = store.reader();
+        reader.prepare_links(true)?;
+        let mut links = Vec::new();
+        assert_eq!(reader.read_links(&tip, &mut links)?, ObjectKind::Blob);
+        assert!(reader.completed_link_pack().is_none());
+        for id in [middle, hash_object::<H>(ObjectKind::Blob, b"a")?] {
+            assert_eq!(reader.read_links(&id, &mut links)?, ObjectKind::Blob);
+        }
+        let proof = reader.completed_link_pack().ok_or("complete blob walk lost its receipt")?;
+        assert!(proof.current());
+        let loose = store.write(ObjectKind::Blob, b"off-pack dependency")?;
+        assert_eq!(reader.read_links(&loose, &mut links)?, ObjectKind::Blob);
+        assert!(reader.completed_link_pack().is_none());
+        fs::rename(&path, path.with_extension("saved"))?;
+        fs::write(&path, &pack)?;
+        assert!(!proof.current());
         Ok(())
     }
     check::<Sha1>()?;

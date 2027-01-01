@@ -16,6 +16,11 @@ pub trait TransactionHook {
         Ok(())
     }
 
+    /// Hooks that always abort on a rejected row can use one validation barrier.
+    fn allows_rejections(&self) -> bool {
+        true
+    }
+
     /// Only an explicitly partial transaction can continue past a bad row.
     fn reject(&mut self, _slot: usize, _name: &[u8], _reason: &'static str, error: Error) -> Result<()> {
         Err(error)

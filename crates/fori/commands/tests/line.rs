@@ -55,6 +55,7 @@ fn main() -> Test {
         Fixture::new(hash)?.worktree_edits()?;
         Fixture::new(hash)?.nested_clean()?;
         Fixture::new(hash)?.prune_blob_mode_tree()?;
+        Fixture::new(hash)?.prune_validates_links_but_not_reachable_blob_bodies()?;
         Fixture::new(hash)?.bitmap_bundle()?;
         Fixture::new(hash)?.remove_gitlink()?;
         Fixture::new(hash)?.index_info()?;

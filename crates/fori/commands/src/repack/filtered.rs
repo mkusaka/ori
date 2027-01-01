@@ -22,7 +22,7 @@ pub(super) fn marked<H: HashKind>(ctx: &Context<'_>) -> Result<ExitStatus> {
         return Err(unsupported());
     }
     let mut ids = HashSet::new();
-    prune::mark_for_pack(&store, ctx, false, &mut ids, None).map_err(|_| unsupported())?;
+    prune::mark_for_pack(&store, ctx, false, &mut ids, true, &[], None).map_err(|_| unsupported())?;
     for pack in &mut packs {
         if Stamp::get(&pack.path.with_extension("promisor"))?.is_none() || fori_odb::temporary_pack(&pack.path) {
             return Err(unsupported());
@@ -121,6 +121,7 @@ pub(super) fn preview<H: HashKind>(ctx: &mut Context<'_>, limit: u64) -> Result<
         let mut indexed = false;
         fsck::index_roots(&store, &layout.git_dir, &layout.index_file, |id, _, source| {
             indexed |= matches!(source, fsck::IndexSource::Entry(_)) && candidates.contains(&id);
+            Ok(())
         })?;
         if indexed {
             return Err(Error::invalid("cannot drop a blob referenced by the current index"));

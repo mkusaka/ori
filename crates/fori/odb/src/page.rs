@@ -139,6 +139,75 @@ impl<H: HashKind> Reader<'_, H> {
         self.stream(id, into)
     }
 
+    /// Classify a root or an already walked object without reading a body or delta size.
+    pub fn link_kind(&mut self, id: &Id<H>) -> Result<ObjectKind> {
+        if let Some(kind) = self.packed_link_kind(id) {
+            return Ok(kind);
+        }
+        self.links_only = true;
+        let result = self.get::<true, std::io::Sink>(id, None, |_, _, _| Ok(()));
+        self.links_only = false;
+        result.map(|(kind, _)| kind)
+    }
+
+    /// Verify link-bearing bodies; for blobs consult only the stored header chain.
+    pub fn read_links(&mut self, id: &Id<H>, into: &mut Vec<u8>) -> Result<ObjectKind> {
+        into.clear();
+        if let Some(result) = self.read_prepared_links(id, into) {
+            if result.is_ok() {
+                self.note_link_read(id, true);
+                return result;
+            }
+            // The ordinary reader can recover from another installed copy.
+            into.clear();
+        }
+        self.note_link_read(id, false);
+        self.links_only = true;
+        let result = self.get::<true, _>(id, Some(into), |_, _, _| Ok(()));
+        self.links_only = false;
+        result.map(|(kind, _)| kind)
+    }
+
+    /// Verify this exact loose pathname, optionally retaining its link body.
+    /// Blob candidates are hashed without buffering their bodies.
+    pub fn verify_loose_at(
+        &mut self,
+        path: &std::path::Path,
+        id: &Id<H>,
+        links: Option<&mut Vec<u8>>,
+    ) -> Result<ObjectKind> {
+        struct Body<'a>(Option<&'a mut Vec<u8>>);
+        impl Write for Body<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(out) = &mut self.0 {
+                    out.extend_from_slice(bytes);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let file = std::fs::File::open(path).map_err(|e| Error::io("open loose object", path, e))?;
+        let (_, buf, state) = self.loose_scratch();
+        let mut body = Body(links);
+        super::loose::decode_with(
+            super::loose::Input::new(file, buf),
+            state,
+            path,
+            id,
+            Some(&mut body),
+            false,
+            |out, kind, _| {
+                if kind == ObjectKind::Blob {
+                    out.0 = None;
+                }
+                Ok(true)
+            },
+        )
+        .map(|(kind, _)| kind)
+    }
+
     /// Display installed packed objects without rehashing. Not for verification or writes.
     pub fn read_display(&mut self, id: &Id<H>, into: &mut Vec<u8>) -> Result<ObjectKind> {
         into.clear();

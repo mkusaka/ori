@@ -1,7 +1,7 @@
 //! Retire loose duplicates only against verified, local, still installed packs.
 use crate::{Context, ExitStatus, count_objects, prune};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
-use fori_odb::{Inspection, ObjectStore, PackIndex};
+use fori_odb::{PackIndex, Reader};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -262,14 +262,15 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Nam
 /// Require a complete, verified read by ID, but never transfer permission
 /// to unlink to the replacement (even if it is loose again).
 pub(super) fn inspect_candidate<H: HashKind>(
-    store: &ObjectStore<H>,
+    reader: &mut Reader<'_, H>,
     path: &Path,
     id: &Id<H>,
+    links: Option<&mut Vec<u8>>,
 ) -> Result<Option<ObjectKind>> {
-    match Inspection::loose(path, id, &mut io::sink()) {
+    match reader.verify_loose_at(path, id, links) {
         Ok(kind) => Ok(Some(kind)),
         Err(e) if matches!(e.reason(), Reason::Io { source, .. } if source.kind() == io::ErrorKind::NotFound) => {
-            store.stream(id, &mut io::sink())?;
+            reader.stream(id, &mut io::sink())?;
             Ok(None)
         }
         Err(e) => Err(e),
@@ -282,12 +283,18 @@ pub(super) fn inspect_candidate<H: HashKind>(
 pub(super) struct Touched(std::collections::BTreeMap<PathBuf, (u64, u64)>);
 
 impl Touched {
-    pub(super) fn unlink(&mut self, path: &Path) -> io::Result<()> {
+    pub(super) fn unlink(&mut self, path: &Path, checked: Option<&fs::Metadata>) -> io::Result<()> {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         if self.0.contains_key(parent) {
             return fs::remove_file(path);
         }
-        let dir = parent.symlink_metadata()?;
+        let fresh;
+        let dir = if let Some(dir) = checked {
+            dir
+        } else {
+            fresh = parent.symlink_metadata()?;
+            &fresh
+        };
         if !dir.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
@@ -320,6 +327,7 @@ pub(super) fn duplicates_with<H: HashKind>(
     let pack_dir = root.join("pack");
     let mut packs = inventory(&pack_dir, replacements, Names::Standard)?;
     let mut candidates = Vec::new();
+    let mut reader = store.reader();
     count_objects::loose_files::<H>(root, |path, id| {
         let Some(id) = id else { return Ok(()) };
         let Some(parent) = path.parent().filter(|p| directory(p)) else { return Ok(()) };
@@ -345,7 +353,7 @@ pub(super) fn duplicates_with<H: HashKind>(
                 }
                 return Err(err);
             }
-            if inspect_candidate(&store, path, &id)?.is_some() && stamp.matches(path) && directory(parent) {
+            if inspect_candidate(&mut reader, path, &id, None)?.is_some() && stamp.matches(path) && directory(parent) {
                 candidates.push((id, stamp, slot));
             }
             break;
@@ -357,7 +365,7 @@ pub(super) fn duplicates_with<H: HashKind>(
     let expiry = prune::expiry(ctx.repo.config.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago")).unwrap_or(0);
     if candidates.iter().any(|(_, stamp, _)| !stamp.older_than_or_equal(expiry)) {
         let mut live = std::collections::HashSet::new();
-        if prune::mark_for_pack(&store, ctx, false, &mut live, None).is_err() {
+        if prune::mark_for_pack(&store, ctx, false, &mut live, !dry, &[], None).is_err() {
             // An incomplete walk cannot prove any young copy redundant.
             live.clear();
         }
@@ -393,7 +401,7 @@ pub(super) fn duplicates_with<H: HashKind>(
             && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none()
             && stamp.matches(&path)
             && pack.verified_unchanged()
-            && let Err(err) = touched.unlink(&path)
+            && let Err(err) = touched.unlink(&path, None)
         {
             crate::maintenance::report(format_args!("warning: cannot remove {}: {err}", path.display()))?;
         }
@@ -405,7 +413,7 @@ pub(super) fn duplicates_with<H: HashKind>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fori_odb::{PackOptions, ReceiveOptions, StoreOptions};
+    use fori_odb::{ObjectStore, PackOptions, ReceiveOptions, StoreOptions};
 
     #[test]
     fn only_empty_unchanged_touched_fanouts() -> io::Result<()> {
@@ -417,11 +425,11 @@ mod tests {
             fs::create_dir(&parent)?;
             let path = parent.join("a".repeat(38));
             if dir == "aa" {
-                assert!(touched.unlink(&path).is_err());
+                assert!(touched.unlink(&path, None).is_err());
                 continue;
             }
             fs::write(&path, b"test")?;
-            touched.unlink(&path)?;
+            touched.unlink(&path, None)?;
         }
         fs::rename(root.join("bb"), root.join("saved"))?;
         fs::create_dir(root.join("bb"))?;
@@ -441,16 +449,17 @@ mod tests {
         fs::create_dir(root.join("pack"))?;
         let store = ObjectStore::<Sha1>::open(&root, &StoreOptions::default())?;
         let id = store.write(ObjectKind::Blob, b"written during gc")?;
+        let mut reader = store.reader();
         let mut path = PathBuf::new();
         crate::prune::loose_path(&root, id, &mut path)?;
-        assert_eq!(inspect_candidate(&store, &path, &id)?, Some(ObjectKind::Blob));
+        assert_eq!(inspect_candidate(&mut reader, &path, &id, None)?, Some(ObjectKind::Blob));
         let mut pack = Vec::new();
         store.write_pack(&[id], &[], &PackOptions::default(), &mut pack)?;
         fs::remove_file(&path)?;
-        assert!(inspect_candidate(&store, &path, &id).is_err());
+        assert!(inspect_candidate(&mut reader, &path, &id, None).is_err());
         let other = ObjectStore::<Sha1>::open(&root, &StoreOptions::default())?;
         other.receive_pack(pack.as_slice(), &ReceiveOptions::default())?;
-        assert_eq!(inspect_candidate(&store, &path, &id)?, None);
+        assert_eq!(inspect_candidate(&mut reader, &path, &id, None)?, None);
         let copy = || store.write_loose_copy(id, ObjectKind::Blob, b"written during gc", Some(100));
         let first = copy()?.ok_or("copy was not published")?;
         assert!(Stamp::get(&path)?.is_some_and(|stamp| stamp.published_from(&first)));
@@ -462,7 +471,7 @@ mod tests {
         assert!(current.published_from(&second));
         fs::remove_file(&path)?;
         fs::write(&path, b"corrupt")?;
-        assert!(inspect_candidate(&store, &path, &id).is_err());
+        assert!(inspect_candidate(&mut reader, &path, &id, None).is_err());
         fs::remove_dir_all(&root)?;
         Ok(())
     }

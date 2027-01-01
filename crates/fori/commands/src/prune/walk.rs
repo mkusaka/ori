@@ -25,12 +25,12 @@ pub(super) trait Walk<T, E> {
     ))]
     fn discover(&mut self, id: T) -> bool;
 
-    // On success append every edge of the selected graph, never dropping queued work.
+    // Account for every edge in seen or pending, never dropping queued work.
     #[cfg_attr(verus_only, verus_spec(ret =>
         ensures final(self).edges() == old(self).edges(), final(self).seen() == old(self).seen(),
             ret is Ok ==> old(pending)@.to_set().subset_of(final(pending)@.to_set()),
             ret is Ok ==> (forall |to: T| #[trigger] final(self).edges().contains((id, to))
-                ==> final(pending)@.to_set().contains(to)),
+                ==> final(self).seen().contains(to) || final(pending)@.to_set().contains(to)),
     ))]
     fn links(&mut self, id: T, pending: &mut Vec<T>) -> Result<(), E>;
 }
@@ -133,4 +133,20 @@ pub(super) fn has_links(stored_blob: bool) -> bool {
 #[inline]
 pub(super) fn commit_edge(stored_commit: bool, role: bool) -> bool {
     stored_commit && role
+}
+
+// A type claim may reject a read, but it never supplies the type to traverse.
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires actual is Ok && actual != Ok(expected) ==> mismatch.requires(()),
+    ensures
+        actual is Err ==> ret == Err(actual->Err_0),
+        actual == Ok(expected) ==> ret == Ok(()),
+        actual is Ok && actual != Ok(expected) ==> ret is Err && mismatch.ensures((), ret->Err_0),
+))]
+#[inline]
+pub(super) fn checked_kind<E>(expected: u8, actual: Result<u8, E>, mismatch: impl FnOnce() -> E) -> Result<(), E> {
+    if actual? != expected {
+        return Err(mismatch());
+    }
+    Ok(())
 }

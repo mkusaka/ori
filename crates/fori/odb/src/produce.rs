@@ -77,6 +77,7 @@ impl<H: HashKind> ObjectStore<H> {
                 &path,
                 &id,
                 Some(&mut body.as_mut_slice()),
+                false,
                 |_, kind, size| Ok(kind == ObjectKind::Blob && size <= 24),
             )?;
             if kind == ObjectKind::Blob && size <= 24 {
@@ -563,6 +564,7 @@ impl<H: HashKind> ObjectStore<H> {
                         &path,
                         &id,
                         Some(&mut &mut *space),
+                        false,
                         |_, _, size| Ok(size <= limit),
                     )?;
                     if info.1 <= limit {

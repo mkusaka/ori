@@ -156,7 +156,7 @@ impl<H: HashKind> Ages<H> {
                     self.record(id, u32::try_from(expiry).map_err(|_| invalid())?);
                 }
             } else if !recent.is_empty() {
-                prune::mark(store, recent, live)?;
+                prune::mark_recent(store, recent, live)?;
             }
         }
         if u32::try_from(self.times.len()).is_err() {

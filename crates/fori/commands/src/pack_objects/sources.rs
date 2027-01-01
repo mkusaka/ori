@@ -76,7 +76,10 @@ pub(super) fn roots<H: HashKind>(
     if plan.indexed {
         for dir in dirs {
             let index = if dir == layout.git_dir { layout.index_file.clone() } else { dir.join("index") };
-            fsck::index_roots(store, &dir, &index, |id, _, _| ids.push(id))?;
+            fsck::index_roots(store, &dir, &index, |id, _, _| {
+                ids.push(id);
+                Ok(())
+            })?;
         }
     }
     Ok(())

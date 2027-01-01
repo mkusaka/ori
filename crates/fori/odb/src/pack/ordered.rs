@@ -184,6 +184,7 @@ pub(super) struct Scan<'a> {
     pub(super) calls: u64,
     pub(super) bytes: u64,
     deferred: Option<Vec<(u64, usize)>>,
+    types_only: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -202,6 +203,7 @@ impl<'a> Scan<'a> {
             calls: 0,
             bytes: 0,
             deferred: None,
+            types_only: false,
         }
     }
 
@@ -214,11 +216,13 @@ impl<'a> Scan<'a> {
         let file = self.region.file;
         let end = self.region.end;
         let origin = self.work.map(|_| Instant::now());
+        let types_only = self.types_only;
         let mut intervals = Vec::new();
         let run = |(positions, entries): (&[u64], &mut [Slot])| {
             let timing = origin.map(|clock| (clock, clock.elapsed(), Work::default()));
             let mut scan = Scan::buffered(file, end);
             scan.work = timing.as_ref().map(|(_, _, work)| work);
+            scan.types_only = types_only;
             scan.deferred = super::trace_ranges().then(Vec::new);
             let mut state = None;
             for (row, (&pos, entry)) in positions.iter().zip(entries).enumerate() {
@@ -312,7 +316,8 @@ impl<'a> Scan<'a> {
             return Ok(Link::Whole(ObjectKind::Blob));
         }
         let work = self.work;
-        boundary_entry(self, pos, true, state, work, lookup)
+        let delta_size = !self.types_only;
+        boundary_entry(self, pos, delta_size, state, work, lookup)
     }
 
     fn position(&mut self, pos: u64, following: &[u64]) {
@@ -334,6 +339,94 @@ impl<'a> Scan<'a> {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reach {
+    Blob,
+    Body(ObjectKind),
+    Base(ObjectKind),
+}
+
+impl Reach {
+    pub(super) fn kind(self) -> ObjectKind {
+        match self {
+            Self::Blob => ObjectKind::Blob,
+            Self::Body(kind) | Self::Base(kind) => kind,
+        }
+    }
+}
+
+/// Resolve stored types and identify linked bodies that will serve as delta bases.
+pub(super) fn reachability<H: HashKind>(
+    file: &File,
+    end: u64,
+    offsets: &[u64],
+    lookup: impl Fn(&Id<H>) -> fori_core::Result<u64> + Sync,
+) -> fori_core::Result<Vec<Reach>> {
+    let mut scan = Scan::buffered(file, end);
+    scan.types_only = true;
+    let rows = scan.parallel(offsets, workers(offsets.len()), lookup)?;
+    resolved_roles(offsets, &rows)
+}
+
+fn resolved_roles(offsets: &[u64], rows: &[Slot]) -> fori_core::Result<Vec<Reach>> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Unseen,
+        Pending,
+        Known(ObjectKind),
+    }
+    let mut kinds = vec![State::Unseen; rows.len()];
+    let mut bases = vec![false; rows.len()];
+    let mut path = Vec::new();
+    for start in 0..rows.len() {
+        let mut row = start;
+        let kind = loop {
+            match kinds[row] {
+                State::Unseen => (),
+                State::Pending => return Err(invalid()),
+                State::Known(kind) => break kind,
+            }
+            kinds[row] = State::Pending;
+            path.push(row);
+            match rows[row].link().continue_value().ok_or_else(invalid)? {
+                Link::Whole(kind) => break kind,
+                Link::Ofs(base) | Link::Ref(base) => {
+                    row = offsets.binary_search(&base).map_err(|_| invalid())?;
+                    bases[row] = true;
+                }
+            }
+        };
+        for row in path.drain(..) {
+            kinds[row] = State::Known(kind);
+        }
+    }
+    kinds
+        .into_iter()
+        .zip(bases)
+        .map(|(state, base)| match state {
+            State::Known(ObjectKind::Blob) => Ok(Reach::Blob),
+            State::Known(kind) if base => Ok(Reach::Base(kind)),
+            State::Known(kind) => Ok(Reach::Body(kind)),
+            _ => Err(invalid()),
+        })
+        .collect()
+}
+
+#[test]
+fn blob_kinds_follow_forward_chains_but_refuse_cycles_and_missing_bases() {
+    let offsets = [12, 20, 30, 40];
+    let mut rows =
+        [Link::Ref(40), Link::Whole(ObjectKind::Tree), Link::Ofs(20), Link::Whole(ObjectKind::Blob)].map(Slot::from);
+    assert_eq!(
+        resolved_roles(&offsets, &rows).ok(),
+        Some(vec![Reach::Blob, Reach::Base(ObjectKind::Tree), Reach::Body(ObjectKind::Tree), Reach::Blob,])
+    );
+    rows[3] = Link::Ofs(12).into();
+    assert!(resolved_roles(&offsets, &rows).is_err());
+    rows[3] = Link::Ofs(31).into();
+    assert!(resolved_roles(&offsets, &rows).is_err());
 }
 
 impl Read for Scan<'_> {

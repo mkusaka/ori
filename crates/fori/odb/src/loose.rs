@@ -178,7 +178,7 @@ pub(super) fn decode<H: HashKind>(
     id: &Id<H>,
     output: Option<&mut impl Write>,
 ) -> Result<(ObjectKind, u64)> {
-    decode_with(input, &mut None, path, id, output, |_, _, _| Ok(true))
+    decode_with(input, &mut None, path, id, output, false, |_, _, _| Ok(true))
 }
 
 pub(super) fn decode_with<H: HashKind, W: Write>(
@@ -187,6 +187,7 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
     path: &Path,
     id: &Id<H>,
     output: Option<&mut W>,
+    exact_header: bool,
     prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<bool>,
 ) -> Result<(ObjectKind, u64)> {
     let io = |e| Error::io("read loose object", path, e);
@@ -197,9 +198,19 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
     // Also used under ref validation and checkout on a limited stack.
     let mut buf = [0; 8192];
     let mut used = 0;
+    let mut header_error = None;
     let end = loop {
-        let tail = buf.get_mut(used..32).ok_or_else(invalid)?;
-        let n = decoder.read(tail).map_err(io)?;
+        let limit = if exact_header { (used + 1).min(32) } else { 32 };
+        let tail = buf.get_mut(used..limit).ok_or_else(invalid)?;
+        let n = match decoder.read(tail) {
+            // The inflater can report a bad trailer after emitting the last
+            // header byte of an empty blob. Only a header-only read may use it.
+            Err(err) if exact_header && decoder.z.total_out() == used as u64 + 1 && tail.first() == Some(&0) => {
+                header_error = Some(err);
+                1
+            }
+            result => result.map_err(io)?,
+        };
         if n == 0 {
             return Err(invalid());
         }
@@ -219,6 +230,9 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
         *state = Some(decoder.state());
         return Ok((kind, size));
     };
+    if let Some(err) = header_error {
+        return Err(io(err));
+    }
     let mut hash = ObjectHasher::<H>::new(kind, size);
     let mut remaining = size;
     let mut chunk = buf.get(end + 1..used).ok_or_else(invalid)?;
@@ -255,6 +269,23 @@ fn compressed(data: &[u8]) -> Result<Vec<u8>> {
     }
     super::write::compress(&mut z, &[], &mut out)?;
     Ok(out)
+}
+
+#[test]
+fn short_blob_headers_do_not_inflate_a_damaged_body() -> Result<()> {
+    for data in [&b""[..], b"x"] {
+        let id = fori_core::hash_object::<fori_core::Sha1>(ObjectKind::Blob, data)?;
+        let mut raw = format!("blob {}\0", data.len()).into_bytes();
+        raw.extend_from_slice(data);
+        let mut encoded = compressed(&raw)?;
+        *encoded.last_mut().ok_or_else(invalid)? ^= 1;
+        let path = Path::new("blob");
+        assert!(decode(encoded.as_slice(), path, &id, Some(&mut io::sink())).is_err());
+        let info =
+            decode_with(encoded.as_slice(), &mut None, path, &id, Some(&mut io::sink()), true, |_, _, _| Ok(false))?;
+        assert_eq!(info, (ObjectKind::Blob, data.len() as u64));
+    }
+    Ok(())
 }
 
 #[test]
@@ -310,7 +341,7 @@ fn reused_input_discards_read_ahead_after_partial_and_failed_loose_reads() -> Re
     let mut output = Vec::new();
     let mut read = |file: &[u8], name, dest: Option<&mut Vec<u8>>| {
         let input = Input::new(file, &mut buf);
-        decode_with(input, &mut state, Path::new("blob"), &name, dest, |_, _, _| Ok(true))
+        decode_with(input, &mut state, Path::new("blob"), &name, dest, false, |_, _, _| Ok(true))
     };
     assert_eq!(read(&encoded, id, None)?, (ObjectKind::Blob, 25000));
     assert!(read(&[], other, Some(&mut output)).is_err());
@@ -401,7 +432,8 @@ fn reset_inflater_after_partial_header_and_full_read() -> Result<()> {
         super::write::compress(&mut z, &[], &mut encoded)?;
         let mut out = Vec::new();
         for dest in [None, Some(&mut out)] {
-            let header = decode_with(encoded.as_slice(), &mut state, Path::new("blob"), &id, dest, |_, _, _| Ok(true))?;
+            let header =
+                decode_with(encoded.as_slice(), &mut state, Path::new("blob"), &id, dest, false, |_, _, _| Ok(true))?;
             assert_eq!(header, (ObjectKind::Blob, data.len() as u64));
             assert!(state.is_some());
         }

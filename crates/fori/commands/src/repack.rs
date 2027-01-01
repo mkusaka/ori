@@ -442,6 +442,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     // Only explicit -ad expires unselected packed objects regardless of
     // age. GC and geometric maintenance never select this mode.
     if opts.selection == Selection::All && opts.delete {
+        opts.recent_hook = cfg.raw("gc.recentobjectshook").is_some();
         if ctx.repo.layout.worktree.is_none()
             && crate::fsck::has_promisor(ctx)?
             && !bitmap
@@ -463,14 +464,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         } else if !opts.midx
             && filters.is_empty()
             && !incremental
-            && cfg.raw("gc.recentobjectshook").is_none()
             && !crate::fsck::has_promisor(ctx)?
             && let Some(stamp) = Stamp::get(&ctx.repo.layout.common_dir.join("shallow"))?
         {
             prune::standalone_layout(ctx)?;
             opts.shallow = Some(stamp);
         } else {
-            prune::check_repack_layout(ctx, false)?;
+            prune::check_repack_layout(ctx, true)?;
         }
         opts.expiry = u64::MAX;
     }
@@ -625,10 +625,17 @@ impl<H: HashKind> Prepared<H> {
         Ok(())
     }
 
-    pub(super) fn run(self, ctx: &mut Context<'_>, horizon: Option<&mut prune::Horizon<H>>) -> Result<ExitStatus> {
+    pub(super) fn run(
+        mut self,
+        ctx: &mut Context<'_>,
+        mut horizon: Option<&mut prune::Horizon<H>>,
+    ) -> Result<ExitStatus> {
         #[cfg(test)]
         tests::pause(tests::Phase::Planned, ctx.repo.layout.worktree.as_deref());
         self.check_sources()?;
+        if let Some(horizon) = horizon.as_deref_mut() {
+            horizon.pack = self.plan.expiry_pack.take();
+        }
         // Unlike GC, repack has no mandate to expire pre-existing loose
         // objects. Only consider copies created by this repack itself.
         let expiry = self.options.expiry;
@@ -915,6 +922,7 @@ struct Plan<H: HashKind> {
     old: Vec<Old<H>>,
     cruft: Vec<cruft::Cruft<H>>,
     blobs: Option<fori_odb::RepackBlobs<H>>,
+    expiry_pack: Option<fori_odb::ReadPack<H>>,
     midx: Option<Writer>,
     midx_ids: Option<(Vec<Id<H>>, bool)>,
     tip: Option<rollup::Tip<H>>,
@@ -1022,6 +1030,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     {
         crate::refs::verify_stores::<H>(ctx, false)?;
     }
+    // Collect hook roots before the pack inventory: the hook can write objects.
+    let recent =
+        if opts.selection == Selection::All && opts.recent_hook { prune::recent(ctx, store)? } else { Vec::new() };
     let replace_bitmap = opts.bitmap || retire;
     let mut midx = opts.midx.then(|| Writer::prepare(ctx, root, replace_bitmap)).transpose()?;
     if replace_bitmap && let Some(writer) = &mut midx {
@@ -1084,9 +1095,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     };
     let bases = opts.bases.select(&packs)?;
     let mut seen = HashSet::new();
-    // Move one mandatory check before the walk. One lookup in the largest
-    // retiring pack avoids chasing chains to identify blobs, without
-    // multiplying the walk cost by the number of packs on a miss.
+    let mut expiry_pack = None;
+    // Reserve the largest retiring source early for the pack producer.
     let single = packs.len() == 1;
     let aged = packs.iter().any(|p| p.path.with_extension("mtimes").exists());
     let candidate = if retire {
@@ -1095,7 +1105,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         None
     };
     let mut ids = if let Some(stamp) = opts.shallow {
-        prune::mark_shallow(store, ctx, &mut seen, stamp)?
+        prune::mark_shallow(store, ctx, &mut seen, stamp, &recent)?
     } else if opts.selection == Selection::Incremental && !opts.bitmap && !opts.midx && opts.filter.is_none() && !aged {
         prune::mark_unpacked(store, ctx, opts.expire_logs, &mut seen)?
     } else if let Some(pack) = candidate {
@@ -1104,14 +1114,22 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         } else {
             pack.verify_source()?;
         }
-        let ids = prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, Some((&pack.catalog, single)))?;
+        let ids = prune::mark_for_pack(
+            store,
+            ctx,
+            opts.expire_logs,
+            &mut seen,
+            retire,
+            &recent,
+            (opts.full_gc && opts.expiry != 0 && single).then_some(&mut expiry_pack),
+        )?;
         if !pack.planned_unchanged() {
             let stale = io::Error::new(io::ErrorKind::Interrupted, "source pack changed during walk");
             return Err(Error::io("mark for repack", &pack.path, stale));
         }
         ids
     } else {
-        prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, None)?
+        prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, retire, &recent, None)?
     };
     let replace_pack_bitmaps = opts.selection == Selection::Incremental && opts.bitmap && opts.midx && !opts.delete;
     for mut pack in packs {
@@ -1254,6 +1272,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     } else {
         skip.extend(excluded);
     }
+    if retire && !skip.is_empty() {
+        prune::check_kept(ctx, store, &skip, &mut seen, opts.shallow)?;
+    }
     if u32::try_from(ids.len()).is_err() {
         return Err(Error::unsupported("too many objects for one pack"));
     }
@@ -1372,6 +1393,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         existing,
         bitmap,
         stale_bitmaps,
+        expiry_pack,
         server_before: None,
         promisor: None,
         tip: None,

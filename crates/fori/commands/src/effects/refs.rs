@@ -198,6 +198,10 @@ struct RefHook<'a, 'b, H: HashKind> {
 }
 
 impl<H: HashKind> TransactionHook for RefHook<'_, '_, H> {
+    fn allows_rejections(&self) -> bool {
+        self.rejected.is_some()
+    }
+
     fn reject(&mut self, slot: usize, name: &[u8], reason: &'static str, error: Error) -> Result<()> {
         let Some(rows) = &mut self.rejected else { return Err(error) };
         rows.push(Rejected { slot, name: name.to_vec(), reason, error });

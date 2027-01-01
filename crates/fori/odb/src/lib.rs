@@ -27,7 +27,7 @@ mod page;
 mod probe;
 mod produce;
 mod table;
-pub use pack::Reader;
+pub use pack::{ReadPack, Reader};
 pub use page::{Batch, Body, Read};
 pub use probe::Abbreviations;
 pub use produce::{OpenPack, PackOptions, PackStats, RepackBlobs, RepackReceipt};
@@ -192,6 +192,7 @@ impl<H: HashKind> Reader<'_, H> {
                 Err(e) => return Err(e),
             };
             let store = self.store;
+            let links_only = self.links_only;
             let (path, buf, state) = self.loose_scratch();
             for dir in store.dirs() {
                 set_loose_path(path, dir, id);
@@ -206,9 +207,10 @@ impl<H: HashKind> Reader<'_, H> {
                     path,
                     id,
                     output.as_deref_mut(),
+                    links_only,
                     |out, kind, size| {
                         started = true;
-                        prefix(out, kind, size).map(|()| true)
+                        prefix(out, kind, size).map(|()| !links_only || kind != ObjectKind::Blob)
                     },
                 );
                 let err = match result {

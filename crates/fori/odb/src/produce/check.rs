@@ -272,9 +272,12 @@ impl<H: HashKind> PackIndex<H> {
         }
         let (mut file, meta) = crate::open_pack_file(&self.path).map_err(|e| Error::io("open", &self.path, e))?;
         let before = PackStamp::from(meta);
-        // Only the exact file whose bytes the writer hashed may use the
-        // receipt directly. An adopted pack still needs an independent read.
-        if receipt.published.as_ref() == Some(&before) {
+        // Reuse a digest only for the exact file already checked: the
+        // writer's published inode, or a previously verified source image.
+        if receipt.published.as_ref() == Some(&before)
+            || self.repack_complete.get().is_some() && self.repack.get().is_some_and(|source| source.stamp == before)
+            || self.verified.get().is_some_and(|(stamp, _)| *stamp == before)
+        {
             return Ok(());
         }
         let io = |e| Error::io("read", &self.path, e);

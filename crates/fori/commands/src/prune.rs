@@ -2,8 +2,7 @@
 use crate::prune_packed::Stamp;
 use crate::{Context, ExitStatus, count_objects, fsck, prune_packed, revision};
 use fori_core::{Error, FileMode, Format, HashKind, Id, Lock, ObjectKind, Result, Sha1, Sha256};
-use fori_history::Graph;
-use fori_odb::{ObjectStore, PackIndex};
+use fori_odb::{ObjectStore, ReadPack};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -12,7 +11,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(super) mod root_set;
 mod walk;
+use root_set::{Roots, Source};
 
 // These are not all visible in a refs/ iteration, even with reftable.
 // ORIG_HEAD records a previous tip, not a live operation. A rebase has
@@ -47,7 +48,7 @@ const SPECIAL: &[&str] = &[
     "rebase-merge/update-refs",
 ];
 
-fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Vec<Id<H>>) -> Result<()> {
+fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Roots<Id<H>>) -> Result<()> {
     for name in SPECIAL {
         let path = dir.join(name);
         let file = match fs::File::open(&path) {
@@ -74,7 +75,7 @@ fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Vec<Id<H>>) -> Result<()> 
                     && let Some(id) = Id::<H>::from_hex(value)
                     && !id.is_null()
                 {
-                    roots.push(id);
+                    roots.record(Source::Operation, id);
                 }
             }
         }
@@ -83,10 +84,7 @@ fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Vec<Id<H>>) -> Result<()> 
 }
 
 pub(super) fn roots<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Id<H>>> {
-    let mut operations = Vec::new();
-    let mut roots = plan_roots(ctx, store, false, &mut operations)?;
-    roots.extend(operations);
-    Ok(roots)
+    Ok(plan_roots(ctx, store, false, &[])?.into_all())
 }
 
 /// Placement is not permission to expire. Git leaves operation-only objects
@@ -98,36 +96,19 @@ pub(super) fn mark_for_pack<H: HashKind>(
     ctx: &Context<'_>,
     expire_logs: bool,
     seen: &mut HashSet<Id<H>>,
-    source: Option<(&PackIndex<H>, bool)>,
+    deleting: bool,
+    recent: &[Id<H>],
+    receipt: Option<&mut Option<ReadPack<H>>>,
 ) -> Result<Vec<Id<H>>> {
-    let mut operations = Vec::new();
-    let roots = {
+    let Roots { ordinary: roots, operations } = {
         let _phase = fori_core::trace::region("fori-repack", "roots");
-        plan_roots(ctx, store, expire_logs, &mut operations)?
+        plan_roots(ctx, store, expire_logs, recent)?
     };
     let _phase = fori_core::trace::region("fori-repack", "walk");
-    let verified = source.map(|(index, _)| index);
-    let ids = if let Some((index, true)) = source
-        && seen.is_empty()
-        && let Some(graph) = repack_graph::<H>(ctx)
-    {
-        // Even a checksummed graph can have wrong links. Never let a
-        // graph shortcut omit a single member of the retiring pack.
-        let attempt = expand(store, roots.clone(), seen, verified, Some(&graph), None, None);
-        drop(graph);
-        if let Ok(ids) = attempt
-            && seen.len() >= index.count()
-            && (0..index.count()).all(|row| index.id(row).is_ok_and(|id| seen.contains(&id)))
-        {
-            ids
-        } else {
-            seen.clear();
-            expand(store, roots, seen, verified, None, None, None)?
-        }
-    } else {
-        expand(store, roots, seen, verified, None, None, None)?
-    };
-    for id in expand(store, operations, seen, verified, None, None, None)? {
+    let mode = if deleting { Bodies::Verified } else { Bodies::Headers };
+    let walk = if deleting { Bodies::VerifiedPack } else { mode };
+    let ids = expand_with_receipt(store, roots, seen, walk, None, None, receipt)?;
+    for id in expand(store, operations, seen, mode, None, None)? {
         seen.remove(&id);
     }
     Ok(ids)
@@ -142,9 +123,9 @@ pub(super) fn mark_unpacked<H: HashKind>(
     expire_logs: bool,
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
-    let roots = plan_roots(ctx, store, expire_logs, &mut Vec::new())?;
+    let roots = plan_roots(ctx, store, expire_logs, &[])?.ordinary;
     let packed = store.pack_membership()?;
-    expand(store, roots, seen, None, None, None, Some(&packed))
+    expand(store, roots, seen, Bodies::Headers, None, Some(&packed))
 }
 
 pub(super) fn mark_shallow<H: HashKind>(
@@ -152,57 +133,76 @@ pub(super) fn mark_shallow<H: HashKind>(
     ctx: &Context<'_>,
     seen: &mut HashSet<Id<H>>,
     stamp: Stamp,
+    recent: &[Id<H>],
 ) -> Result<Vec<Id<H>>> {
+    let boundaries = repack_boundaries(ctx, stamp)?;
+    let Roots { ordinary: roots, operations } = plan_roots(ctx, store, false, recent)?;
+    let ids = expand(store, roots, seen, Bodies::VerifiedPack, Some(&boundaries), None)?;
+    for id in expand(store, operations, seen, Bodies::Verified, Some(&boundaries), None)? {
+        seen.remove(&id);
+    }
+    Ok(ids)
+}
+
+fn repack_boundaries<H: HashKind>(ctx: &Context<'_>, stamp: Stamp) -> Result<Boundaries<H>> {
     let path = ctx.repo.layout.common_dir.join("shallow");
     let mut boundaries = Boundaries::default();
     boundaries.shallow.extend(crate::transfer::shallow::read::<H>(&path)?);
     if !stamp.matches(&path) {
         return Err(Error::invalid("shallow boundary changed"));
     }
-    let mut operations = Vec::new();
-    let roots = plan_roots(ctx, store, false, &mut operations)?;
-    let ids = expand(store, roots, seen, None, None, Some(&boundaries), None)?;
-    for id in expand(store, operations, seen, None, None, Some(&boundaries), None)? {
-        seen.remove(&id);
-    }
-    Ok(ids)
+    Ok(boundaries)
 }
 
-fn repack_graph<H: HashKind>(ctx: &Context<'_>) -> Option<Graph<H>> {
-    let layout = &ctx.repo.layout;
-    if !ctx.repo.config.boolean("core.commitgraph", true).ok()?
-        || layout.common_dir.join("shallow").try_exists().ok()?
-        || layout.common_dir.join("info/grafts").try_exists().ok()?
-        || ["GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE"]
-            .iter()
-            .any(|key| ctx.repo.local_env(key).is_some())
-    {
-        return None;
+// Check dependencies of kept packs without changing what goes in the new pack.
+pub(super) fn check_kept<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    kept: &HashSet<Id<H>>,
+    seen: &mut HashSet<Id<H>>,
+    shallow: Option<Stamp>,
+) -> Result<()> {
+    let mut roots = Roots::empty();
+    #[allow(clippy::iter_over_hash_type)] // Sort the resulting roots before reporting any failure.
+    for &id in kept {
+        roots.record(Source::Kept, id);
     }
-    let graph = Graph::open_for_repack(&layout.objects_dir)?;
-    let mut page = fori_refs::RefPage::default();
-    let query = fori_refs::Query::Prefix { prefix: b"refs/replace/", after: None };
-    let next = revision::refs::<H>(layout).ok()?.read_batch(query, &mut page).ok()?;
-    if next != fori_refs::Next::Done || page.rows().next().is_some() || page.broken().next().is_some() {
-        return None;
+    roots.ordinary.sort_unstable();
+    let boundaries = shallow.map(|stamp| repack_boundaries(ctx, stamp)).transpose()?;
+    for id in expand(store, roots.into_all(), seen, Bodies::Verified, boundaries.as_ref(), None)? {
+        seen.remove(&id);
     }
-    Some(graph)
+    Ok(())
 }
 
 fn plan_roots<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     expire_logs: bool,
-    operations: &mut Vec<Id<H>>,
-) -> Result<Vec<Id<H>>> {
+    recent: &[Id<H>],
+) -> Result<Roots<Id<H>>> {
+    let mut roots = Roots::empty();
+    for &id in recent {
+        roots.record(Source::Recent, id);
+    }
+    let scan = read_roots(ctx, store, expire_logs, &mut roots);
+    roots.finish(scan)
+}
+
+fn read_roots<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    expire_logs: bool,
+    roots: &mut Roots<Id<H>>,
+) -> Result<()> {
     let expiry = expire_logs.then(|| crate::reflog::expire::Policy::new(ctx, [None, None])).transpose()?;
     let mut history = None;
-    let mut roots = Vec::new();
     let layout = &ctx.repo.layout;
     let dirs = fsck::worktrees(layout)?;
-    fsck::reference_roots(ctx, &dirs, !expire_logs, |id, _| roots.push(id))?;
+    fsck::retention_roots(ctx, &dirs, !expire_logs, |id, source| roots.record(source, id))?;
+    let mut reader = store.reader();
     for dir in dirs {
-        operation_ids(&dir, operations)?;
+        operation_ids(&dir, roots)?;
         // Root refs may have no loose file (e.g. AUTO_MERGE in reftable).
         let refs = fsck::worktree_refs::<H>(layout, &dir);
         // GC expires logs before repacking. Project the same cuts for planning
@@ -218,7 +218,11 @@ fn plan_roots<H: HashKind>(
                 for (pos, entry) in log.checked_entries().rev().enumerate() {
                     let entry = entry?;
                     if !cut.removes(pos, &entry) {
-                        roots.extend([entry.old, entry.new].into_iter().filter(|id| !id.is_null()));
+                        for (id, source) in [(entry.old, Source::LogOld), (entry.new, Source::LogNew)] {
+                            if !id.is_null() {
+                                roots.record(source, id);
+                            }
+                        }
                     }
                 }
             }
@@ -228,26 +232,46 @@ fn plan_roots<H: HashKind>(
             if key.is_root()
                 && let Some(id) = refs.resolve(key)?.id
             {
-                operations.push(id);
+                roots.record(Source::Operation, id);
             }
         }
         let index = dir.join("index");
-        fsck::index_roots(store, &dir, &index, |id, _, _| roots.push(id))?;
+        let mut visit = |id: Id<H>, kind: ObjectKind, source: fsck::IndexSource<'_>| {
+            walk::checked_kind(kind as u8, reader.link_kind(&id).map(|actual| actual as u8), || {
+                Error::corrupt("object type disagrees with index")
+            })?;
+            let source = if matches!(source, fsck::IndexSource::CacheTree) { Source::CacheTree } else { Source::Index };
+            roots.record(source, id);
+            Ok(())
+        };
+        fsck::index_roots(store, &dir, &index, &mut visit)?;
         if dir == layout.git_dir && layout.index_file != index {
-            fsck::index_roots(store, &dir, &layout.index_file, |id, _, _| roots.push(id))?;
+            fsck::index_roots(store, &dir, &layout.index_file, visit)?;
         }
     }
-    Ok(roots)
+    Ok(())
 }
 
-/// Expand additional roots into an existing closure, so marking recent objects
-/// can share work with marking refs. Missing or unreadable links stop the plan.
+/// Add recent roots to a verified retention walk before retiring packs.
+pub(super) fn mark_recent<H: HashKind>(
+    store: &ObjectStore<H>,
+    recent: impl IntoIterator<Item = Id<H>>,
+    seen: &mut HashSet<Id<H>>,
+) -> Result<()> {
+    let mut roots = Roots::empty();
+    for id in recent {
+        roots.record(Source::Recent, id);
+    }
+    expand(store, roots.into_all(), seen, Bodies::Verified, None, None)?;
+    Ok(())
+}
+
 pub(super) fn mark<H: HashKind>(
     store: &ObjectStore<H>,
     pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
-    expand(store, pending, seen, None, None, None, None)
+    expand(store, pending, seen, Bodies::Headers, None, None)
 }
 
 #[derive(Default)]
@@ -262,11 +286,17 @@ type Lookup<'a, H> = &'a dyn Fn(&Id<H>) -> Result<bool>;
 struct Walk<'a, H: HashKind, F> {
     seen: &'a mut HashSet<Id<H>>,
     order: Vec<Id<H>>,
+    queued: Option<HashSet<Id<H>>>,
     links: F,
 }
 
-impl<H: HashKind, F: FnMut(Id<H>, &mut Vec<Id<H>>) -> Result<()>> walk::Walk<Id<H>, Error> for Walk<'_, H, F> {
+impl<H: HashKind, F: FnMut(Id<H>, &HashSet<Id<H>>, &mut Option<HashSet<Id<H>>>, &mut Vec<Id<H>>) -> Result<()>>
+    walk::Walk<Id<H>, Error> for Walk<'_, H, F>
+{
     fn discover(&mut self, id: Id<H>) -> bool {
+        if let Some(queued) = &mut self.queued {
+            queued.remove(&id);
+        }
         if !self.seen.insert(id) {
             return false;
         }
@@ -275,65 +305,87 @@ impl<H: HashKind, F: FnMut(Id<H>, &mut Vec<Id<H>>) -> Result<()>> walk::Walk<Id<
     }
 
     fn links(&mut self, id: Id<H>, pending: &mut Vec<Id<H>>) -> Result<()> {
-        (self.links)(id, pending)
+        (self.links)(id, self.seen, &mut self.queued, pending)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Bodies {
+    Headers,
+    Verified,
+    VerifiedPack,
 }
 
 fn expand<H: HashKind>(
     store: &ObjectStore<H>,
     pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
-    verified: Option<&PackIndex<H>>,
-    graph: Option<&Graph<H>>,
+    bodies: Bodies,
     boundaries: Option<&Boundaries<H>>,
     packed_commit: Option<Lookup<'_, H>>,
 ) -> Result<Vec<Id<H>>> {
+    expand_with_receipt(store, pending, seen, bodies, boundaries, packed_commit, None)
+}
+
+fn expand_with_receipt<H: HashKind>(
+    store: &ObjectStore<H>,
+    pending: Vec<Id<H>>,
+    seen: &mut HashSet<Id<H>>,
+    bodies: Bodies,
+    boundaries: Option<&Boundaries<H>>,
+    packed_commit: Option<Lookup<'_, H>>,
+    receipt: Option<&mut Option<ReadPack<H>>>,
+) -> Result<Vec<Id<H>>> {
     let mut reader = store.reader();
+    if matches!(bodies, Bodies::VerifiedPack) && !pending.is_empty() {
+        let track = receipt.is_some() && seen.is_empty() && boundaries.is_none() && packed_commit.is_none();
+        reader.prepare_links(track)?;
+    }
+    // Prune queues the whole pack in physical order. Keep those reads
+    // sequential instead of pulling a later, already queued child forward.
+    let mut queued =
+        (matches!(bodies, Bodies::VerifiedPack) && pending.len() >= 8192).then(|| pending.iter().copied().collect());
+    let whole_pack = queued.as_ref().is_some_and(|roots| reader.covers_link_pack(roots));
+    if whole_pack {
+        queued = None;
+    }
     let mut bytes = Vec::new();
-    let links = |id, pending: &mut Vec<Id<H>>| {
-        // Placement may use a provisional chain type. Publication still
-        // requires the producer to check every source entry, even omissions.
-        let packed = match verified {
-            Some(index) => index.repack_hint(&id)?,
-            None => None,
-        };
-        if packed == Some(ObjectKind::Commit)
-            && let (Some(graph), Some(index)) = (graph, verified)
-        {
-            let start = pending.len();
-            if graph.repack_links(id, pending) {
-                // No graph edge can authorize a loose or borrowed object.
-                if pending.iter().skip(start).all(|link| index.find(link).is_ok_and(|pos| pos.is_some())) {
-                    return Ok(());
-                }
-                pending.truncate(start);
+    let strict = !matches!(bodies, Bodies::Headers);
+    // Before a visit this is a claim; after a visit it is the checked stored kind.
+    let mut kinds = HashMap::new();
+    let mismatch = || Error::corrupt("object type disagrees with traversal input");
+    let links = |id, visited: &HashSet<Id<H>>, queued: &mut Option<HashSet<Id<H>>>, pending: &mut Vec<Id<H>>| {
+        let kind = if strict {
+            let packed = reader.packed_link_kind(&id);
+            let kind = reader.read_links(&id, &mut bytes)?;
+            if let Some(expected) = packed.or_else(|| kinds.insert(id, kind)) {
+                walk::checked_kind(expected as u8, Ok(kind as u8), mismatch)?;
             }
-        }
-        // Ask every object for its type: the mode of a tree entry that names it
-        // proves nothing, and a tree taken for a blob would lose its contents.
-        let kind = match packed {
-            Some(kind) => kind,
-            None => reader.header(&id)?.0,
+            kind
+        } else {
+            let kind = reader.header(&id)?.0;
+            if walk::has_links(kind == ObjectKind::Blob) {
+                walk::checked_kind(kind as u8, reader.read(&id, &mut bytes).map(|actual| actual as u8), mismatch)?;
+            }
+            kind
         };
         if walk::has_links(kind == ObjectKind::Blob) {
-            let actual = reader.read(&id, &mut bytes)?;
-            if kind != actual {
-                return Err(Error::corrupt("object type changed while marking"));
-            }
-            let parents_only = actual == ObjectKind::Commit
+            let parents_only = kind == ObjectKind::Commit
                 && match packed_commit {
                     Some(packed) => packed(&id)?,
                     None => false,
                 };
             let mut error = None;
-            fsck::links(actual, &bytes, false, |child, expected| {
-                if walk::commit_edge(actual == ObjectKind::Commit, parents_only && expected == ObjectKind::Tree) {
+            fsck::links(kind, &bytes, false, |child, expected| {
+                if error.is_some()
+                    || walk::commit_edge(kind == ObjectKind::Commit, parents_only && expected == ObjectKind::Tree)
+                {
                     return;
                 }
                 // A boundary excuses a missing edge, never a locally stored dependency.
                 if boundaries.is_some_and(|b| {
                     b.promisor.contains(&id)
-                        || walk::commit_edge(actual == ObjectKind::Commit, expected == ObjectKind::Commit)
+                        || walk::commit_edge(kind == ObjectKind::Commit, expected == ObjectKind::Commit)
                             && b.shallow.contains(&id)
                 }) {
                     match store.contains(&child) {
@@ -342,7 +394,42 @@ fn expand<H: HashKind>(
                         Err(err) => error = Some(err),
                     }
                 }
-                pending.push(child);
+                let packed = reader.packed_link_kind(&child);
+                if let Some(kind) = packed {
+                    if let Err(err) = walk::checked_kind(expected as u8, Ok(kind as u8), mismatch) {
+                        error = Some(err);
+                        return;
+                    }
+                    if whole_pack {
+                        return;
+                    }
+                } else if strict {
+                    use std::collections::hash_map::Entry;
+                    let check = match kinds.entry(child) {
+                        Entry::Occupied(kind) => walk::checked_kind(expected as u8, Ok(*kind.get() as u8), mismatch),
+                        Entry::Vacant(slot) => {
+                            let check = if visited.contains(&child) {
+                                // A previous walk did not leave its kind table behind.
+                                walk::checked_kind(
+                                    expected as u8,
+                                    reader.link_kind(&child).map(|actual| actual as u8),
+                                    mismatch,
+                                )
+                            } else {
+                                Ok(())
+                            };
+                            slot.insert(expected);
+                            check
+                        }
+                    };
+                    if let Err(err) = check {
+                        error = Some(err);
+                        return;
+                    }
+                }
+                if !visited.contains(&child) && queued.as_mut().is_none_or(|queued| queued.insert(child)) {
+                    pending.push(child);
+                }
             })?;
             if let Some(err) = error {
                 return Err(err);
@@ -350,9 +437,14 @@ fn expand<H: HashKind>(
         }
         Ok(())
     };
-    let mut work = Walk { seen, order: Vec::new(), links };
+    let mut work = Walk { seen, order: Vec::new(), queued, links };
     walk::drain(pending, &mut work)?;
-    Ok(work.order)
+    let order = work.order;
+    reader.check_link_pack()?;
+    if let Some(receipt) = receipt {
+        *receipt = reader.completed_link_pack();
+    }
+    Ok(order)
 }
 
 struct Options<'a> {
@@ -1038,6 +1130,8 @@ pub(super) fn recent<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> 
         for line in output.stdout.split_inclusive(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\n").unwrap_or(line);
             let id = Id::parse(line.strip_suffix(b"\r").unwrap_or(line))?;
+            // The hook supplements ages for stored objects; an absent ID is
+            // not a root, just as it would not appear in the object inventory.
             if store.contains(&id)? {
                 ids.push(id);
             }
@@ -1122,13 +1216,14 @@ fn index_generations(ctx: &Context<'_>) -> Result<Vec<(PathBuf, Option<Stamp>)>>
 // sweep new loose objects written during an expensive pack construction.
 pub(super) struct Horizon<H: HashKind> {
     pub(super) shallow: Option<Stamp>,
+    pub(super) pack: Option<ReadPack<H>>,
     files: HashMap<Id<H>, Stamp>,
     recent: Vec<Id<H>>,
     archive: Option<PathBuf>,
 }
 impl<H: HashKind> Horizon<H> {
     pub(super) fn empty() -> Self {
-        Self { files: HashMap::new(), recent: Vec::new(), archive: None, shallow: None }
+        Self { files: HashMap::new(), recent: Vec::new(), archive: None, shallow: None, pack: None }
     }
     pub(super) fn capture(ctx: &Context<'_>, expiry: u64, archive: Option<PathBuf>) -> Result<Self> {
         let mut result = Self { archive, ..Self::empty() };
@@ -1146,7 +1241,9 @@ impl<H: HashKind> Horizon<H> {
             })?;
             // A writer can stage new objects while the hook is blocked.
             if ctx.repo.config.raw("gc.recentobjectshook").is_some() {
-                result.recent = recent(ctx, &ctx.objects::<H>()?)?;
+                let store = ctx.objects::<H>()?;
+                result.recent = recent(ctx, &store)?;
+                mark_recent(&store, result.recent.iter().copied(), &mut HashSet::new())?;
             }
         }
         Ok(result)
@@ -1164,9 +1261,13 @@ impl<H: HashKind> Horizon<H> {
     }
 }
 
+fn available_dir(path: &Path) -> Option<fs::Metadata> {
+    let dir = path.parent()?.symlink_metadata().ok()?;
+    (dir.is_dir() && Stamp::get(&path.with_extension("keep")).is_ok_and(|stamp| stamp.is_none())).then_some(dir)
+}
+
 fn available(path: &Path) -> bool {
-    path.parent().is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
-        && Stamp::get(&path.with_extension("keep")).is_ok_and(|stamp| stamp.is_none())
+    available_dir(path).is_some()
 }
 
 // A pack is not retired by prune, so a loose dependency must survive too.
@@ -1176,7 +1277,7 @@ fn storage_roots<H: HashKind>(
     possible: &HashMap<Id<H>, Stamp>,
     partial: bool,
     boundaries: &mut Boundaries<H>,
-    pending: &mut Vec<Id<H>>,
+    pending: &mut Roots<Id<H>>,
 ) -> Result<bool> {
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     for dir in store.dirs() {
@@ -1196,19 +1297,31 @@ fn storage_roots<H: HashKind>(
             if promised {
                 pack.verify()?;
             }
-            for row in 0..pack.catalog.count() {
+            let mut record = |row| -> Result<()> {
                 let id = pack.catalog.id(row)?;
                 if promised {
                     boundaries.promisor.insert(id);
                 }
-                pending.push(id);
+                pending.record(Source::Kept, id);
+                Ok(())
+            };
+            // The LIFO worklist can start at the first physical pack entry.
+            // An unusable reverse index is no excuse to omit inventory rows.
+            if let Ok(order) = pack.catalog.reverse() {
+                for &(_, row) in order.iter().rev() {
+                    record(row)?;
+                }
+            } else {
+                for row in 0..pack.catalog.count() {
+                    record(row)?;
+                }
             }
         }
         count_objects::loose_files::<H>(dir, |path, id| {
             if let Some(id) = id
                 && (dir != root || !possible.get(&id).is_some_and(|stamp| stamp.matches(path)))
             {
-                pending.push(id);
+                pending.record(Source::Kept, id);
             }
             Ok(())
         })?;
@@ -1217,15 +1330,24 @@ fn storage_roots<H: HashKind>(
 }
 
 mod liveness {
-    use super::{Boundaries, HashKind, HashSet, Id, ObjectStore, Result, expand};
+    use super::{Bodies, Boundaries, HashKind, HashSet, Id, ObjectStore, ReadPack, Result, expand};
 
     // There is no constructor from a bitmap, commit graph or placement walk.
     pub(super) struct Walked<H: HashKind>(HashSet<Id<H>>);
 
     impl<H: HashKind> Walked<H> {
-        pub(super) fn from_roots(store: &ObjectStore<H>, roots: Vec<Id<H>>, bounds: &Boundaries<H>) -> Result<Self> {
-            let mut live = Self(HashSet::new());
-            live.mark(store, roots, Some(bounds))?;
+        pub(super) fn from_roots(
+            store: &ObjectStore<H>,
+            roots: Vec<Id<H>>,
+            bounds: &Boundaries<H>,
+            pack: Option<&ReadPack<H>>,
+        ) -> Result<Self> {
+            // A reused pack was proved closed by the previous strict walk.
+            let (mut live, mode) = match pack {
+                Some(pack) => (Self(pack.ids().iter().copied().collect()), Bodies::Verified),
+                None => (Self(HashSet::new()), Bodies::VerifiedPack),
+            };
+            expand(store, roots, &mut live.0, mode, Some(bounds), None)?;
             Ok(live)
         }
 
@@ -1235,7 +1357,7 @@ mod liveness {
             roots: Vec<Id<H>>,
             bounds: Option<&Boundaries<H>>,
         ) -> Result<()> {
-            expand(store, roots, &mut self.0, None, None, bounds, None)?;
+            expand(store, roots, &mut self.0, Bodies::Verified, bounds, None)?;
             Ok(())
         }
 
@@ -1252,7 +1374,7 @@ mod liveness {
     impl<H: HashKind> Marks<H> {
         pub(super) fn mark(&mut self, store: &ObjectStore<H>, roots: Vec<Id<H>>, bounds: &Boundaries<H>) -> Result<()> {
             match self {
-                Self::Listing(seen) => expand(store, roots, seen, None, None, Some(bounds), None).map(|_| ()),
+                Self::Listing(seen) => expand(store, roots, seen, Bodies::Headers, Some(bounds), None).map(|_| ()),
                 Self::Walked(live) => live.mark(store, roots, Some(bounds)),
             }
         }
@@ -1271,7 +1393,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     let mut store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     crate::refs::verify_stores::<H>(ctx, false)?;
-    let mut pending = roots(ctx, &store)?;
+    let mut pending = plan_roots(ctx, &store, false, &[])?;
     let shallow = ctx.repo.layout.common_dir.join("shallow");
     let prior = Stamp::get(&shallow)?;
     if horizon.as_ref().is_some_and(|h| h.shallow != prior) {
@@ -1296,19 +1418,19 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         if !store.contains(&id)? {
             return Err(Error::invalid(format!("unable to parse object: {}", String::from_utf8_lossy(tip))));
         }
-        pending.push(id);
+        pending.record(Source::Reference, id);
     }
     if opts.expiry == 0 {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
     let indexes = (!opts.dry).then(|| index_generations(ctx)).transpose()?;
-    let mut loose = false;
+    let mut loose = 0;
     let mut possible = HashMap::new();
     let mut ordered = Vec::new();
     count_objects::loose_files::<H>(root, |path, id| {
         let Some(id) = id else { return Ok(()) };
         let Some(stamp) = Stamp::get(path)? else { return Ok(()) };
-        loose = true;
+        loose += 1;
         if stamp.older_than_or_equal(opts.expiry)
             && horizon.as_ref().is_none_or(|h| h.files.get(&id) == Some(&stamp))
             && available(path)
@@ -1318,19 +1440,23 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
                 ordered.push(id);
             }
         } else {
-            pending.push(id);
+            pending.record(Source::Kept, id);
         }
         Ok(())
     })?;
     // Bound the removal plan before calling out. storage_roots treats later
     // arrivals and replacements as roots, including their older dependencies.
     if let Some(limit) = &horizon {
-        pending.extend_from_slice(&limit.recent);
-    } else if loose
+        for &id in &limit.recent {
+            pending.record(Source::Recent, id);
+        }
+    } else if loose != 0
         && ctx.repo.config.raw("gc.recentobjectshook").is_some()
         && (!possible.is_empty() || !prune_packed::catalogs::<H>(&root.join("pack"))?.is_empty())
     {
-        pending.extend(recent(ctx, &store)?);
+        for id in recent(ctx, &store)? {
+            pending.record(Source::Recent, id);
+        }
         let fresh = ctx.objects::<H>()?;
         if !fresh.dirs().eq(store.dirs()) || check_promisor::<H>(ctx)? != partial {
             return Err(Error::invalid("object storage changed during recent objects hook"));
@@ -1351,18 +1477,28 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     }
     // prune -n only lists, so a bitmap may answer for it, as in Git. It never
     // selects what is deleted: then every link is read.
+    let pending = pending.into_all();
     let listed = if opts.dry && prior.is_none() && !partial {
         let mut history = crate::ranges::history(ctx, &store)?;
         crate::pack_objects::bitmap_closure(ctx, &store, &mut history, &pending, &[], None).ok().flatten()
     } else {
         None
     };
+    let reused = horizon.as_ref().and_then(|h| h.pack.as_ref()).filter(|pack| pack.current());
     let mut live = match listed {
         Some(ids) => Marks::Listing(ids.into_iter().collect()),
-        None => Marks::Walked(Walked::from_roots(&store, pending, &boundaries)?),
+        None if opts.dry => {
+            let mut seen = HashSet::new();
+            expand(&store, pending, &mut seen, Bodies::Headers, Some(&boundaries), None)?;
+            Marks::Listing(seen)
+        }
+        None => Marks::Walked(Walked::from_roots(&store, pending, &boundaries, reused)?),
     };
     let mut path = PathBuf::new();
     let mut victims = Vec::new();
+    let mut links = HashMap::new();
+    let mut body = Vec::new();
+    let mut reader = store.reader();
     for id in ordered {
         if live.contains(&id) {
             continue;
@@ -1374,9 +1510,24 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             continue;
         }
         // As in Git, listing reads only the type; removal checks the whole copy.
-        let kind =
-            if opts.dry { Some(store.header(&id)?.0) } else { prune_packed::inspect_candidate(&store, &path, &id)? };
+        body.clear();
+        let kind = if opts.dry {
+            Some(reader.header(&id)?.0)
+        } else {
+            prune_packed::inspect_candidate(&mut reader, &path, &id, Some(&mut body))?
+        };
         if let Some(kind) = kind {
+            if !opts.dry && kind != ObjectKind::Blob {
+                let mut children = Vec::new();
+                fsck::links(kind, &body, false, |child, _| {
+                    if possible.contains_key(&child) {
+                        children.push(child);
+                    }
+                })?;
+                if !children.is_empty() {
+                    links.insert(id, children);
+                }
+            }
             victims.push((id, stamp, kind));
         } else {
             live.mark(&store, vec![id], &boundaries)?;
@@ -1396,7 +1547,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     live.mark(&store, roots(ctx, &store)?, &boundaries)?;
     victims.retain(|(id, _, _)| !live.contains(id));
     let removal = match &mut live {
-        Marks::Walked(live) if !opts.dry => Some((removal_order(&store, &victims)?, live)),
+        Marks::Walked(live) if !opts.dry => Some((removal_order(&victims, &links)?, live)),
         _ => None,
     };
     // Keep Git's enumeration order for reporting, independent of unlink order.
@@ -1419,13 +1570,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         let changed = || Error::invalid("reachability changed during verbose prune");
         standalone_layout(ctx).map_err(|_| changed())?;
         let fresh = ctx.objects::<H>()?;
-        let mut pending = Vec::new();
+        let mut pending = Roots::empty();
         if !fresh.dirs().eq(store.dirs()) || !storage_roots(&fresh, &possible, partial, &mut boundaries, &mut pending)?
         {
             return Err(changed());
         }
-        pending.extend(roots(ctx, &fresh)?);
-        live.mark(&fresh, pending, Some(&boundaries))?;
+        pending.ordinary.extend(roots(ctx, &fresh)?);
+        live.mark(&fresh, pending.into_all(), Some(&boundaries))?;
         if Stamp::get(&shallow)? != prior {
             return Err(Error::invalid("shallow boundary changed"));
         }
@@ -1458,11 +1609,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             return Err(Error::invalid("index reachability changed during prune"));
         }
     }
+    let removed_all = order.len() == loose;
     let mut touched = prune_packed::Touched::default();
     for slot in order {
         let &(id, stamp, _) = victims.get(slot).ok_or_else(bad_plan)?;
         loose_path(root, id, &mut path)?;
-        if !available(&path) || !stamp.matches(&path) {
+        if !stamp.matches(&path) {
             return Err(Error::invalid("prune candidate changed"));
         }
         if let Some((_, pack, ages)) = &archive
@@ -1473,7 +1625,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         if prior.is_some() && Stamp::get(&shallow)? != prior {
             return Err(Error::invalid("shallow boundary changed"));
         }
-        touched.unlink(&path).map_err(|e| Error::io("prune loose object", &path, e))?;
+        if reused.is_some_and(|pack| !pack.current()) {
+            return Err(Error::invalid("verified pack changed during expiration"));
+        }
+        let dir = available_dir(&path).ok_or_else(|| Error::invalid("prune candidate changed"))?;
+        touched.unlink(&path, Some(&dir)).map_err(|e| Error::io("prune loose object", &path, e))?;
     }
     touched.finish();
     // Only retire boundaries actually unlinked here and still absent under lock.
@@ -1497,7 +1653,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             }
         }
     }
-    prune_packed::duplicates::<H>(ctx, opts.dry)
+    // New arrivals were not part of this sweep and need not be checked for duplicates.
+    if removed_all { Ok(ExitStatus::Success) } else { prune_packed::duplicates::<H>(ctx, opts.dry) }
 }
 
 fn bad_plan() -> Error {
@@ -1506,24 +1663,18 @@ fn bad_plan() -> Error {
 
 // Remove users before dependencies. A kill or a newly marked file then
 // leaves a closed set even for the unreachable part of the repository.
-fn removal_order<H: HashKind>(store: &ObjectStore<H>, victims: &[(Id<H>, Stamp, ObjectKind)]) -> Result<Vec<usize>> {
+fn removal_order<H: HashKind>(
+    victims: &[(Id<H>, Stamp, ObjectKind)],
+    links: &HashMap<Id<H>, Vec<Id<H>>>,
+) -> Result<Vec<usize>> {
     let slots: HashMap<_, _> = victims.iter().enumerate().map(|(i, v)| (v.0, i)).collect();
     let mut users = vec![0usize; victims.len()];
     let mut edges = Vec::new();
     let mut ranges = Vec::with_capacity(victims.len());
-    let mut reader = store.reader();
-    let mut data = Vec::new();
-    for &(id, _, kind) in victims {
+    for &(id, _, _) in victims {
         let start = edges.len();
-        if kind != ObjectKind::Blob {
-            if reader.read(&id, &mut data)? != kind {
-                return Err(bad_plan());
-            }
-            fsck::links(kind, &data, false, |child, _| {
-                if let Some(&slot) = slots.get(&child) {
-                    edges.push(slot);
-                }
-            })?;
+        if let Some(children) = links.get(&id) {
+            edges.extend(children.iter().filter_map(|child| slots.get(child).copied()));
         }
         ranges.push(start..edges.len());
     }

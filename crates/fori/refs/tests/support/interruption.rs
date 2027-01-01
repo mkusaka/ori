@@ -25,18 +25,19 @@ fn batch<H: HashKind>(tables: bool) -> Test {
     let head = RefName::new(b"HEAD")?;
     let side = RefName::new(b"refs/heads/side")?;
     let id = store.resolve(side)?.id.ok_or("missing branch")?;
+    let old = store.resolve(head)?.id.ok_or("missing HEAD")?;
     let edits = [
         Edit {
             name: head,
             change: Change::Set(id),
-            expected: Expected::Any,
+            expected: Expected::Id(old),
             follow: Follow::Dereference,
             message: b"move",
         },
         Edit {
             name: side,
             change: Change::Delete,
-            expected: Expected::Any,
+            expected: Expected::Id(id),
             follow: Follow::Dereference,
             message: b"remove",
         },

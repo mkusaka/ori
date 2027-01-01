@@ -201,12 +201,12 @@ pub(super) fn index_roots<H: HashKind>(
     store: &ObjectStore<H>,
     dir: &Path,
     path: &Path,
-    mut visit: impl FnMut(Id<H>, ObjectKind, IndexSource<'_>),
+    mut visit: impl FnMut(Id<H>, ObjectKind, IndexSource<'_>) -> Result<()>,
 ) -> Result<()> {
     // Retention must include every saved stage and all descendants even if
     // fsck would stop checking a cache-tree branch at a missing parent.
     visit_index(store, dir, path, false, |id, kind, source| {
-        visit(id, kind, source);
+        visit(id, kind, source)?;
         Ok(true)
     })
 }
@@ -245,8 +245,9 @@ fn visit_index<H: HashKind>(
         let trees = SparseTrees { source: crate::stage::Store(store), built: Default::default() };
         match fori_diff::trees_from_index(&trees, &image) {
             Ok(_) => (),
-            // Missing leaves are already reported by the normal index walk.
-            Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => (),
+            // Diagnostics report missing leaves through the normal index walk.
+            // Retention cannot consume a partial sparse-tree reconstruction.
+            Err(err) if diagnostic && matches!(err.reason(), fori_core::Reason::Missing(_)) => (),
             Err(err) => return Err(err),
         }
         for id in trees.built.into_inner() {
@@ -852,7 +853,9 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     let mut names = Names::default();
     if tips.is_empty() {
         let files = matches!(ctx.repo.layout.ref_storage, RefStorage::Files);
-        collect_roots(ctx, &dirs, opts.logs && !files, Some(&mut names), |id, source| snapshot.push((id, source)))?;
+        collect_roots(ctx, &dirs, opts.logs && !files, Some(&mut names), false, |id, source, _| {
+            snapshot.push((id, source));
+        })?;
         if opts.logs && files {
             snapshot_file_logs(&ctx.repo.layout, &dirs, &mut names, &mut snapshot)?;
         }
@@ -1276,9 +1279,18 @@ pub(super) fn reference_roots<H: HashKind>(
     ctx: &Context<'_>,
     dirs: &[PathBuf],
     logs: bool,
-    visit: impl FnMut(Id<H>, Root),
+    mut visit: impl FnMut(Id<H>, Root),
 ) -> Result<()> {
-    collect_roots(ctx, dirs, logs, None, visit)
+    collect_roots(ctx, dirs, logs, None, false, |id, root, _| visit(id, root))
+}
+
+pub(super) fn retention_roots<H: HashKind>(
+    ctx: &Context<'_>,
+    dirs: &[PathBuf],
+    logs: bool,
+    mut visit: impl FnMut(Id<H>, crate::prune::root_set::Source),
+) -> Result<()> {
+    collect_roots(ctx, dirs, logs, None, true, |id, _, source| visit(id, source))
 }
 
 fn collect_roots<H: HashKind>(
@@ -1286,13 +1298,15 @@ fn collect_roots<H: HashKind>(
     dirs: &[PathBuf],
     logs: bool,
     mut names: Option<&mut Names>,
-    mut visit: impl FnMut(Id<H>, Root),
+    strict: bool,
+    mut visit: impl FnMut(Id<H>, Root, crate::prune::root_set::Source),
 ) -> Result<()> {
+    use crate::prune::root_set::Source;
     for (i, dir) in dirs.iter().enumerate() {
         let refs = worktree_refs::<H>(&ctx.repo.layout, dir);
         if let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id {
             let slot = names.as_deref_mut().map_or(0, |names| names.local(&ctx.repo.layout, dir, b"HEAD"));
-            visit(id, Root::Reference(slot));
+            visit(id, Root::Reference(slot), Source::Head);
         }
         let diagnose = names.is_some();
         let mut record = |name: &[u8]| names.as_deref_mut().map_or(0, |names| names.add(name));
@@ -1302,9 +1316,9 @@ fn collect_roots<H: HashKind>(
                 let slot = record(&name);
                 for row in log.checked_entries() {
                     let row = row?;
-                    for (id, time) in [(row.old, 0), (row.new, row.timestamp)] {
+                    for (id, time, source) in [(row.old, 0, Source::LogOld), (row.new, row.timestamp, Source::LogNew)] {
                         if !id.is_null() {
-                            visit(id, Root::Log(slot, time));
+                            visit(id, Root::Log(slot, time), source);
                         }
                     }
                 }
@@ -1315,12 +1329,21 @@ fn collect_roots<H: HashKind>(
         for prefix in prefixes {
             ranges::ref_pages(refs.as_ref(), prefix, |page| {
                 for row in page.rows() {
-                    visit(row.id, Root::Reference(record(row.name)));
+                    visit(row.id, Root::Reference(record(row.name)), Source::Reference);
                 }
-                // Broken entries are diagnostic roots only, never retention or pack inputs.
-                if diagnose {
-                    for name in page.broken() {
-                        visit(Id::null(), Root::Reference(record(name)));
+                for name in page.broken() {
+                    if diagnose {
+                        visit(Id::null(), Root::Reference(record(name)), Source::Reference);
+                    } else if strict {
+                        // A dangling symbolic ref contributes no ID. A direct ref
+                        // reported broken is not permission to ignore its target.
+                        match refs.read(RefName::for_deletion(name)?)? {
+                            Some(fori_refs::Target::Symbolic(_)) => (),
+                            Some(fori_refs::Target::Direct(id, _)) => {
+                                visit(id, Root::Reference(0), Source::Reference);
+                            }
+                            None => return Err(Error::invalid("reference changed during root collection")),
+                        }
                     }
                 }
                 Ok(())

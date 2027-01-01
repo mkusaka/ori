@@ -21,7 +21,7 @@ use entry::SIZE_BYTES;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use headers::Header;
 use ordered::Link;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -695,7 +695,7 @@ impl<H: HashKind> ObjectStore<H> {
             let mut output: &mut dyn Write = if retain { &mut body } else { &mut sink };
             let result = self.resolve::<true, false, _>(
                 (index, &opened, 0),
-                (offset, &id),
+                (offset, &id, false),
                 None,
                 Some(&mut output),
                 |_, _, size| if retain { budget.charge(size) } else { Ok(()) },
@@ -772,6 +772,8 @@ impl<H: HashKind> ObjectStore<H> {
             lookup: Lookup::Ordinary,
             frames: Frames::Required,
             failed_entry: false,
+            links_only: false,
+            link_pack: None,
         }
     }
     pub(super) fn with_reader<T>(&self, f: impl FnOnce(&mut Reader<'_, H>) -> Result<T>) -> Result<T> {
@@ -827,6 +829,49 @@ pub struct Reader<'a, H: HashKind> {
     lookup: Lookup,
     frames: Frames,
     failed_entry: bool,
+    pub(super) links_only: bool,
+    link_pack: Option<LinkPack<H>>,
+}
+
+/// A completely read pack whose exact generation can be checked again.
+pub struct ReadPack<H: HashKind> {
+    path: std::path::PathBuf,
+    pack: PackStamp,
+    index: PackStamp,
+    ids: Vec<Id<H>>,
+}
+
+impl<H: HashKind> ReadPack<H> {
+    pub fn current(&self) -> bool {
+        same_pack(&self.path, &self.pack, &self.index)
+    }
+
+    pub fn ids(&self) -> &[Id<H>] {
+        &self.ids
+    }
+}
+
+fn same_pack(path: &std::path::Path, pack: &PackStamp, index: &PackStamp) -> bool {
+    fs::metadata(path).is_ok_and(|m| *pack == m.into())
+        && fs::metadata(path.with_extension("idx")).is_ok_and(|m| *index == m.into())
+}
+
+struct LinkPack<H: HashKind> {
+    catalog: Catalog<H>,
+    path: std::path::PathBuf,
+    opened: OpenedPack,
+    index: PackStamp,
+    entries: HashMap<Id<H>, (u64, ordered::Reach, bool)>,
+    unread: Option<usize>,
+}
+
+impl<H: HashKind> LinkPack<H> {
+    fn check(&self) -> Result<()> {
+        if self.catalog.changed() || !same_pack(&self.path, &self.opened.stamp, &self.index) {
+            return Err(Error::invalid("pack inventory changed during retention walk"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1105,6 +1150,133 @@ impl<H: HashKind> Reader<'_, H> {
         Ok(info)
     }
 
+    /// Classify a large single pack in physical order. Only stored blob
+    /// kinds can bypass a body read, and only for this pack generation.
+    pub fn prepare_links(&mut self, track: bool) -> Result<()> {
+        let catalog = self.store.catalog(false)?;
+        let catalog = if catalog.changed() { self.store.catalog(true)? } else { catalog };
+        let [slot] = catalog.indexes.as_slice() else { return Ok(()) };
+        if catalog.has_temporary || !catalog.multi.is_empty() {
+            return Ok(());
+        }
+        // Use the same catalog and index for REF bases and lookups during the walk.
+        let path = slot.path.clone();
+        let index_path = path.with_extension("idx");
+        let stat = |e| Error::io("stat pack index", &index_path, e);
+        let index_stamp = PackStamp::from(fs::metadata(&index_path).map_err(stat)?);
+        let Some(index) = slot.open(catalog.report)? else { return Ok(()) };
+        if index.count == 0 || !track && index.count < 8192 {
+            return Ok(());
+        }
+        index.verify_checksum()?;
+        index.verify_names()?;
+        let order = index.reverse().or_else(|_| index.order(true))?;
+        let offsets = order.iter().map(|&(pos, _)| pos).collect::<Vec<_>>();
+        let (file, meta) = super::open_pack_file(&path).map_err(|e| Error::io("open pack", &path, e))?;
+        let (end, stamp) = pack_end(&file, meta, index, None, &Frames::Required)?;
+        let roles = ordered::reachability(&file, end, &offsets, |id| index.find(id)?.ok_or_else(invalid))?;
+        let mut entries = HashMap::with_capacity(order.len());
+        for (&(offset, row), role) in order.iter().zip(roles) {
+            entries.insert(index.id(row)?, (offset, role, false));
+        }
+        let local = self.store.dirs().next().is_some_and(|dir| path.parent() == Some(dir.join("pack").as_path()));
+        let proof = LinkPack {
+            catalog: catalog.clone(),
+            path,
+            opened: OpenedPack { file, end, stamp },
+            index: index_stamp,
+            unread: (track && local).then_some(entries.len()),
+            entries,
+        };
+        proof.check()?;
+        self.catalog = Some(catalog);
+        self.link_pack = Some(proof);
+        Ok(())
+    }
+
+    fn active_link_pack(&self) -> Option<&LinkPack<H>> {
+        let proof = self.link_pack.as_ref()?;
+        Arc::ptr_eq(&proof.catalog, self.catalog.as_ref()?).then_some(proof)
+    }
+
+    pub fn packed_link_kind(&self, id: &Id<H>) -> Option<ObjectKind> {
+        if *id == self.store.empty_tree {
+            return None;
+        }
+        Some(self.active_link_pack()?.entries.get(id)?.1.kind())
+    }
+
+    pub fn covers_link_pack(&self, roots: &HashSet<Id<H>>) -> bool {
+        self.active_link_pack().is_some_and(|pack| pack.entries.keys().all(|id| roots.contains(id)))
+    }
+
+    pub(super) fn read_prepared_links(&mut self, id: &Id<H>, out: &mut Vec<u8>) -> Option<Result<ObjectKind>> {
+        let proof = self.link_pack.as_ref()?;
+        if !Arc::ptr_eq(&proof.catalog, self.catalog.as_ref()?) || *id == self.store.empty_tree {
+            return None;
+        }
+        let &(offset, role, _) = proof.entries.get(id)?;
+        if role == ordered::Reach::Blob {
+            return Some(Ok(ObjectKind::Blob));
+        }
+        let index = proof.catalog.indexes.first()?.loaded()?;
+        Some(
+            self.store
+                .resolve::<true, false, _>(
+                    (index, &proof.opened, 0),
+                    (offset, id, true),
+                    Some(&mut self.headers),
+                    Some(out),
+                    |_, _, _| Ok(()),
+                    &mut self.scratch,
+                )
+                .map(|(kind, _)| {
+                    let limit = self.store.options.delta_cache_bytes.unwrap_or(96 * 1024 * 1024);
+                    if matches!(role, ordered::Reach::Base(_))
+                        && out.len() < limit
+                        && let Ok(mut cache) = self.store.packs.cache.lock()
+                    {
+                        cache.insert(
+                            Base {
+                                pack: index.checksum,
+                                stamp: proof.opened.stamp.clone(),
+                                offset,
+                                kind,
+                                data: Arc::new(out.clone()),
+                                used: 0,
+                            },
+                            limit,
+                        );
+                    }
+                    kind
+                }),
+        )
+    }
+
+    pub(super) fn note_link_read(&mut self, id: &Id<H>, pinned: bool) {
+        let Some(proof) = &mut self.link_pack else { return };
+        let Some(unread) = &mut proof.unread else { return };
+        if !pinned {
+            proof.unread = None;
+        } else if let Some((_, _, done)) = proof.entries.get_mut(id)
+            && !std::mem::replace(done, true)
+        {
+            *unread -= 1;
+        }
+    }
+
+    /// Only seal after the caller's entire link walk succeeds. A fallback
+    /// or off-pack dependency prevents reuse as a closed set.
+    pub fn completed_link_pack(&self) -> Option<ReadPack<H>> {
+        let proof = self.active_link_pack().filter(|pack| pack.unread == Some(0))?;
+        let ids = proof.entries.keys().copied().collect();
+        Some(ReadPack { path: proof.path.clone(), pack: proof.opened.stamp.clone(), index: proof.index.clone(), ids })
+    }
+
+    pub fn check_link_pack(&self) -> Result<()> {
+        self.link_pack.as_ref().map_or(Ok(()), LinkPack::check)
+    }
+
     /// Warm at most one already opened index for a pending blob boundary.
     /// This is only a read-ahead hint: every edge still needs a checked lookup.
     pub fn prepare_boundary(&self, ids: &[Id<H>]) -> Result<Option<usize>> {
@@ -1349,8 +1521,8 @@ impl<H: HashKind> Reader<'_, H> {
             };
             let result = self.store.resolve::<VERIFY, false, _>(
                 (idx, opened, slot),
-                (offset, id),
-                (self.pin && i < PINNED && output.is_none()).then_some(&mut self.headers),
+                (offset, id, self.links_only),
+                (self.pin && i < PINNED && (output.is_none() || self.links_only)).then_some(&mut self.headers),
                 output.as_deref_mut(),
                 &mut emit,
                 &mut self.scratch,
@@ -1371,7 +1543,7 @@ impl<H: HashKind> Reader<'_, H> {
             if excluded.is_none() && !self.scratch.seen.is_empty() {
                 let result = self.store.resolve::<true, true, _>(
                     (idx, opened, slot),
-                    (offset, id),
+                    (offset, id, self.links_only),
                     None,
                     output.as_deref_mut(),
                     |out: &mut (dyn Sink + 'o), kind: ObjectKind, size: u64| {
@@ -1417,7 +1589,7 @@ impl<H: HashKind> ObjectStore<H> {
     fn resolve<const VERIFY: bool, const RECOVER: bool, W: Write + ?Sized>(
         &self,
         (idx, opened, slot): (&Index<H>, &OpenedPack, usize),
-        (mut pos, id): (u64, &Id<H>),
+        (mut pos, id, links_only): (u64, &Id<H>, bool),
         mut headers: Option<&mut headers::Headers>,
         output: Option<&mut W>,
         prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
@@ -1480,10 +1652,10 @@ impl<H: HashKind> ObjectStore<H> {
                     break 'chain (kind, Arc::new(bytes));
                 }
             }
-            // A backwards walk often requests the previous delta's base next.
-            // Only probe direct display reads once this reader has seen a delta.
+            // A previously decoded base can serve a direct visit as well.
+            // Retention still verifies the requested ID before exposing links.
             if !RECOVER
-                && (!stack.is_empty() || !VERIFY && output.is_some() && !scratch.delta.is_empty())
+                && (!stack.is_empty() || (!VERIFY || links_only) && output.is_some() && !scratch.delta.is_empty())
                 && let Some(hit) =
                     self.packs.cache.lock().map_err(|_| invalid())?.get((idx.checksum, pos), &opened.stamp)
             {
@@ -1492,8 +1664,14 @@ impl<H: HashKind> ObjectStore<H> {
             // A cached edge is usable only after reading the target's own size.
             // Follow one hop at a time so cycles and depth limits still apply.
             match headers.as_ref().and_then(|cache| cache.get(slot, pos)) {
-                Some(Header::Whole(kind, size)) => return Ok((kind, target.unwrap_or(size))),
-                Some(Header::Base(next)) if target.is_some() => {
+                Some(Header::Blob | Header::Whole(ObjectKind::Blob, _)) if links_only => {
+                    if let Some(cache) = &mut headers {
+                        cache.remember_blob(slot, pos, stack);
+                    }
+                    return Ok((ObjectKind::Blob, 0));
+                }
+                Some(Header::Whole(kind, size)) if output.is_none() => return Ok((kind, target.unwrap_or(size))),
+                Some(Header::Base(next)) if output.is_none() && target.is_some() => {
                     if !seen.insert(pos) {
                         return Err(invalid());
                     }
@@ -1506,6 +1684,12 @@ impl<H: HashKind> ObjectStore<H> {
             let (entry, size) = buffered_header(&mut input, pos)?;
             let next = match entry {
                 Entry::Whole(kind) => {
+                    if links_only && kind == ObjectKind::Blob {
+                        if let Some(cache) = headers {
+                            cache.remember_blob(slot, pos, stack);
+                        }
+                        return Ok((kind, 0));
+                    }
                     if output.is_none() {
                         if let Some(cache) = headers {
                             cache.remember(slot, pos, Header::Whole(kind, size));
@@ -1612,7 +1796,7 @@ impl<H: HashKind> ObjectStore<H> {
             if !seen.insert(pos) {
                 return Err(invalid());
             }
-            if output.is_none() {
+            if output.is_none() && !links_only {
                 if target.is_none() {
                     target = Some(delta_size(input, size, &mut scratch.state)?);
                 } else if let Some(cache) = headers.as_mut() {
@@ -1623,26 +1807,48 @@ impl<H: HashKind> ObjectStore<H> {
             }
             pos = next;
         };
+        if links_only && kind == ObjectKind::Blob {
+            if let Some(cache) = headers {
+                cache.remember_blob(slot, pos, stack);
+            }
+            return Ok((kind, 0));
+        }
         if stack.is_empty() {
             let out = output.ok_or_else(invalid)?;
             let size = data.len() as u64;
+            if VERIFY {
+                verify_id(hash_object::<H>(kind, &data)?, kind, Some(&data))?;
+            }
             prefix(out, kind, size)?;
             out.write_all(&data).map_err(|e| Error::io("write object", &idx.path, e))?;
             return Ok((kind, size));
         }
         while let Some((offset, start, size)) = stack.pop() {
-            expand(
-                window.cursor(idx.checksum, Region { file, pos: start, end }),
-                size,
-                &mut scratch.state,
-                &mut scratch.delta,
-            )?;
+            let input = window.cursor(idx.checksum, Region { file, pos: start, end });
+            let delta = if links_only && size <= 32 << 10 {
+                // Small delta programs need output headroom to enter the
+                // inflater's fast loop, even though their declared size is tiny.
+                let mut decoder = match scratch.state.take() {
+                    Some(z) => Decoder::reuse(input, z),
+                    None => Decoder::new(input),
+                };
+                let capacity = super::loose::body_capacity(size);
+                if scratch.delta.len() < capacity {
+                    scratch.delta.resize(capacity, 0);
+                }
+                let delta = decoder.body(&mut scratch.delta[..capacity], size as usize).map_err(|_| invalid())?;
+                scratch.state = Some(decoder.state());
+                delta
+            } else {
+                expand(input, size, &mut scratch.state, &mut scratch.delta)?;
+                &scratch.delta
+            };
             // A result that will be cached as a base must not keep the room of
             // a larger one before it, which the cache would be charged for.
             if !stack.is_empty() {
                 scratch.result = Vec::new();
             }
-            delta::apply(&data, &scratch.delta, &mut scratch.result)?;
+            delta::apply(&data, delta, &mut scratch.result)?;
             if !RECOVER {
                 let base = Base { pack: idx.checksum, stamp: opened.stamp.clone(), offset: pos, kind, data, used: 0 };
                 self.packs

@@ -4326,6 +4326,137 @@ not proved. A child-process test exercises visibility before and after
 controls bypass exclusion, read a stale generation, skip the comparison or
 expose a partial draft. A production control skips the final draft check.
 
+### F225 — supply every observed retention root, or refuse the batch
+
+`fori_roots.rs` imports `commands/src/prune/root_set.rs`. `record` adds
+exactly one named source without losing an earlier root; `into_all`
+concatenates the two sequences; `finish` does not return a partially read
+batch when the scan failed. Controls drop each of the nine sources or
+ignore the final scan error. `read_roots` enumerates the main and linked
+registrations, collecting shared refs once, private refs and HEAD per
+registration, both non-null reflog endpoints, checked index entries (also
+undo and cache trees), and operation files/refs. Gitlink targets belong to
+another object database and are not local roots. A broken reference does
+not silently vanish from the retention walk: a readable dangling symref
+has no object ID, a readable direct target is retained, and a failed or
+inconsistent read refuses the scan. Sparse reconstruction errors are not
+ignored by retention.
+
+Status: `partial` (V). The batch decision is proved for observations
+supplied by the adapter, not the completeness of filesystem enumeration,
+ref pagination, reflog/index decoding or operation-file formats. Those
+inputs must describe a stable readable repository; unrelated metadata
+formats and concurrent root insertion are outside this proof. As in
+`reachable.c`, reflogs protect both values and recent objects are roots
+when expiration asks for them; hook IDs that do not exist are not roots.
+GC can project log expiration for placement, checks the recent-hook closure
+before retiring packs, and rereads surviving roots before loose expiration.
+`repack -ad` selects a deleting `All` plan. It collects configured recent
+hook roots before inventory, rejecting a failed or malformed response. Both
+ordinary and shallow walks combine those observations with the shared root
+batch. This intentionally retains hook-only packed objects that Git's
+standalone `-ad` can remove. Kept dependencies are checked separately. Operation-only roots are
+walked but not promoted for placement. Pack retirement still needs separate
+verified replacements (F03).
+
+### F226 — refuse an invalid object before trusting its links
+
+`fori_object_admission.rs` imports `walk::checked_kind`. A failed read
+preserves the error, and a type mismatch cannot be admitted. Controls
+replace errors with successful reads or accept one direction of mismatch.
+Prune's destructive `Walked` and retiring full/shallow repack use this
+gate to compare each claimed edge kind with the stored kind. Commits,
+trees and tags are decoded, hashed and parsed. A blob with a readable
+stored header is kept without reading or reporting its body, as in Git;
+a damaged blob body cannot shorten the mark set because a blob has no
+links. For packed deltas the stored kind is the terminal base kind, not
+the tree mode or a decoded size. The large single-pack fast path classifies
+headers in offset order using the existing range workers, memoizes delta
+base kinds, and checks the same pack and index generations after the walk.
+Other layouts resolve headers on demand. Index records and cache trees also
+check their declared kinds. GC uses the same walk for recent-hook roots.
+Explicit shallow/promisor edges whose object is absent are outside the
+local graph; other missing objects, wrong kinds, or invalid link-bearing
+bodies prevent expiration. No bitmap or placement hint constructs
+`Walked`. Regressions exercise wrong kinds, missing objects and damaged
+commits, trees and tags, and confirm a damaged reachable blob is kept
+when prune expires an unrelated object.
+
+Status: `partial` (V). The gate and the F220 worklist error propagation
+are checked. Content verification and parsing are assumed to report
+failures from the object reader; directory and pack changes during a walk
+are not modeled. Header-only listing and incremental placement authorize no
+expiration. The no-expiry and empty-candidate paths can only remove verified
+duplicates (F02). Incremental GC uses its header-only walk for placement;
+its later loose expiration uses `Horizon::prune` and `Walked`. Full GC can
+seed that walk with a closed pack only when the previous walk checked all
+its members without an off-pack read or fallback. The pack and index must
+still be the exact checked generations, including at unlink. GC still
+collects fresh roots and walks everything outside that closed set. The marked-only
+promisor repack path does not delete anything. Candidate bodies are still
+verified before loose unlink, and their links are reused to order removals.
+Pack retirement additionally checks replacement coverage (F03) for old
+members outside the retention closure. An incomplete storage
+inventory during GC keeps the remaining loose files.
+
+Object reads that differ from Git's normal reachability walk:
+
+* Prune checks stored blob headers on typed edges instead of relying on
+  the declared mode, hashes link-bearing bodies, and inventories every
+  retained pack so a loose dependency of a packed object cannot be lost.
+  It also verifies loose candidates, reads their links for deletion order,
+  and rereads roots and generations before unlink. The ordered header scan
+  reads through nearby compressed bytes to avoid per-entry I/O; it does
+  not inflate blob payloads or delta prefixes.
+* Repack checks source digests and CRCs and verifies replacement bytes and
+  index rows before retiring a pack. An already checked identical inode
+  does not need a second digest. Where an omitted member needs a loose
+  replacement, it is materialized and verified before the old copy goes.
+  Configured recent hooks are read before selection; the no-hook path does
+  not launch a child.
+* GC additionally projects reflog expiry, checks recent roots, and runs a
+  fresh loose-expiration plan after repack. It can skip rereading link
+  bodies from the same previously checked closed pack, not a replaced pack.
+
+### F227–F228 — multi-lock reference publication and compaction
+
+Status: `partial` (V). `fori_files_transactions.rs` models two writers
+and a point reader over two loose refs and a packed-refs lock. A final
+check with all reservations records the generations being changed. A
+packed rewrite clears the fallback before a loose unlink; a packed-only
+ref is deleted at that rewrite. Each name is published at most once
+from the checked version; the reader sees only the values published for
+that name. A crash can leave locks held and a prefix of a batch visible.
+Production `Prepared::commit` calls `order::after` for the check barrier,
+and `Prepared::finish` uses it again to require packed publication before
+loose deletion. Controls bypass the barrier, packed removal, or the
+one-publication rule, or omit the lock for an early read. Ordinary atomic
+multi-ref writes record old values under each lock and check them
+only after holding all loose reservations and any required packed reservation,
+before staging a packed rewrite. The model proves that these observations
+still match at that barrier. Partial batches, verify-only commands and
+relocation-specific preparation keep their early checks. Name and path validation is not deferred.
+The proof does not imply atomic visibility of a batch.
+
+`fori_table_transactions.rs` models a list reservation, two writers and a
+reader pinned to one manifest, for an arbitrary reference. The last row
+(including a tombstone) determines the value. Compaction replaces an
+unchanged segment by an equivalent row and retains the latest prefix and
+suffix, including appends since selection. The reader is coherent for
+its pinned manifest. Production `compact_prefix` calls `order::segment`
+for the located range and passes the checked splice to the existing
+`publication::finish` (F06). Controls move the base, drop a suffix or
+compacted row, or bypass final validation. The base rule and splice bounds
+are proved, not name lookup, reftable encoding, or table reclamation.
+
+Both models assume cooperative exclusive reservations, exact fresh
+observations and atomic individual publications. They model process stops,
+not disk loss: a machine can lose unsynchronized successful writes. An
+in-flight deletion can become visible before the command returns, and a
+reader of loose and packed refs across separate reads has no global
+snapshot guarantee. Raw I/O, lock recovery, paired stacks, and full
+refinement of the production backends are not proved.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
@@ -4545,6 +4676,8 @@ Until then these are covered by what phase 1 has: the comparison with upstream, 
 
 * F220–F224: added object closure, stale-temporary eligibility, branch deletion,
   worktree registration eligibility and one-file replacement with two writers.
+* F225–F228: added root admission, object-read acceptance, files publication
+  ordering and reftable compaction preservation.
 
 * E05, E06: the offset was encoded and decoded within larger functions, and decoded
   in four places. The arithmetic is now in `encode_ofs_delta` and

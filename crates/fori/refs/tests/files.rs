@@ -118,6 +118,42 @@ fn fixture(algo: &str, tables: bool, suffix: &str) -> std::io::Result<Repo> {
     Ok(repo)
 }
 
+#[test]
+fn atomic_delete_checks_old_values_after_all_reservations() -> Test {
+    let repo = fixture("sha1", false, "old-value-barrier")?;
+    let dir = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&dir, &dir);
+    let side = RefName::new(b"refs/heads/side")?;
+    let main = RefName::new(b"refs/heads/main")?;
+    let old = store.resolve(side)?.id.ok_or("missing side")?;
+    let new = store.resolve(main)?.id.ok_or("missing main")?;
+    let edits = [
+        Edit { name: side, expected: Expected::Id(new), change: Change::Delete, follow: Follow::NoDeref, message: b"" },
+        Edit { name: main, expected: Expected::Id(new), change: Change::Verify, follow: Follow::NoDeref, message: b"" },
+    ];
+    let prepare = || {
+        store.prepare(Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Existing,
+            hook: None,
+        })
+    };
+    for path in ["refs/heads/main.lock", "packed-refs.lock"] {
+        let peer = dir.join(path);
+        fs::write(&peer, b"peer")?;
+        let Err(error) = prepare() else { panic!("accepted a busy reservation") };
+        assert!(matches!(error.reason(), fori_core::Reason::Locked(path) if path == &peer));
+        assert_eq!(fs::read(&peer)?, b"peer");
+        fs::remove_file(peer)?;
+    }
+    let Err(error) = prepare() else { panic!("accepted a stale expectation") };
+    assert!(error.to_string().contains("but expected"));
+    assert_eq!(store.resolve(side)?.id, Some(old));
+    assert_eq!(store.resolve(main)?.id, Some(new));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn raw_descendants_include_dangling_names_and_skip_only_exact_removals() -> Test {

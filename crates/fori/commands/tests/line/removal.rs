@@ -2,8 +2,7 @@ use super::{Fixture, Test, fs};
 use std::os::unix::fs::symlink;
 
 impl Fixture {
-    /// One tree names another both as a blob and as a tree. Whatever prune
-    /// makes of that, the objects inside must survive.
+    /// A tree with conflicting edge types must not authorize deletion.
     pub(super) fn prune_blob_mode_tree(&self) -> Test {
         let id = |args: &[&str]| -> Test<String> { Ok(String::from_utf8(self.setup(args)?.stdout)?.trim().into()) };
         self.write("inner", b"only inside the tree\n")?;
@@ -19,8 +18,77 @@ impl Fixture {
         let outer = id(&["hash-object", "-t", "tree", "--literally", "-w", "outer"])?;
         let commit = id(&["commit-tree", &outer, "-m", "mixed modes"])?;
         self.setup(&["update-ref", "refs/heads/mixed", &commit])?;
-        self.command(true)?.args(["prune", "--expire=now"]).output()?;
-        self.setup(&["cat-file", "-e", &blob])?;
+        for args in [["prune", "--expire=now"], ["repack", "-ad"], ["gc", "--prune=now"]] {
+            let result = self.command(true)?.args(args).output()?;
+            assert!(!result.status.success(), "{args:?} accepted a tree declared as a blob");
+            self.setup(&["cat-file", "-e", &blob])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prune_validates_links_but_not_reachable_blob_bodies(&self) -> Test {
+        let id = |args: &[&str]| -> Test<String> { Ok(String::from_utf8(self.setup(args)?.stdout)?.trim().into()) };
+        self.setup(&["repack", "-ad"])?;
+        let pack_dir = self.dir.join(".git/objects/pack");
+        let pack_names = || -> Test<Vec<_>> {
+            let mut names =
+                fs::read_dir(&pack_dir)?.map(|entry| entry.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>()?;
+            names.sort();
+            Ok(names)
+        };
+        let before = pack_names()?;
+        self.write("root", &b"reachable leaf with a readable header\n".repeat(80))?;
+        self.write("victim", b"otherwise unreachable\n")?;
+        let root = id(&["hash-object", "-w", "root"])?;
+        let victim = id(&["hash-object", "-w", "victim"])?;
+        self.setup(&["update-index", "--add", "--cacheinfo", &format!("100644,{root},root")])?;
+        let tree = id(&["write-tree"])?;
+        let commit = id(&["commit-tree", &tree, "-m", "retained chain"])?;
+        self.setup(&["tag", "-am", "retained chain", "guard", &commit])?;
+        let tag = id(&["rev-parse", "refs/tags/guard"])?;
+        let loose = |id: &str| self.dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let replace = |path: &std::path::Path, bytes: &[u8]| -> Test {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+            fs::write(path, bytes)?;
+            Ok(())
+        };
+        for (object, missing) in [(&tag, false), (&commit, false), (&tree, false), (&root, true)] {
+            let path = loose(object);
+            let clean = fs::read(&path)?;
+            let mut damaged = clean.clone();
+            *damaged.last_mut().ok_or("empty object file")? ^= 1;
+            if missing {
+                fs::remove_file(&path)?;
+            } else {
+                replace(&path, &damaged)?;
+            }
+            for args in [["prune", "--expire=now"], ["repack", "-ad"], ["gc", "--prune=now"]] {
+                let result = self.command(true)?.args(args).output()?;
+                assert!(!result.status.success(), "{args:?} accepted damaged or missing {object}");
+                assert!(loose(&victim).is_file());
+                assert_eq!(pack_names()?, before);
+            }
+            replace(&path, &clean)?;
+        }
+        let path = loose(&root);
+        let clean = fs::read(&path)?;
+        let mut damaged = clean.clone();
+        *damaged.last_mut().ok_or("empty object file")? ^= 1;
+        replace(&path, &damaged)?;
+        let result = self.command(true)?.args(["prune", "--expire=now"]).output()?;
+        assert!(result.status.success() && result.stderr.is_empty(), "{result:?}");
+        assert_eq!(fs::read(&path)?, damaged);
+        assert!(!loose(&victim).exists());
+        replace(&path, &clean)?;
+        self.setup(&["hash-object", "-w", "victim"])?;
+        self.setup(&["config", "gc.recentObjectsHook", &format!("printf '%s\\n' {victim}")])?;
+        self.driver(&["repack", "-ad"])?;
+        if loose(&victim).exists() {
+            fs::remove_file(loose(&victim))?;
+        }
+        self.setup(&["cat-file", "-e", &victim])?;
         Ok(())
     }
 

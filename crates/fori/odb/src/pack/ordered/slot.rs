@@ -38,13 +38,17 @@ impl Slot {
 
     // Roots run in offset order. A previous owner has already proved the
     // rest of this chain; seeing our own mark again means a cycle.
+    pub(in crate::pack) fn link(self) -> ControlFlow<u64, Link> {
+        match self {
+            Self::Whole(kind) => Continue(Link::Whole(kind)),
+            Self::Ofs(base) => Continue(Link::Ofs(u64::from_ne_bytes(base))),
+            Self::Ref(base) => Continue(Link::Ref(u64::from_ne_bytes(base))),
+            Self::Visited(owner) => Break(u64::from_ne_bytes(owner)),
+        }
+    }
+
     pub(in crate::pack) fn visit(&mut self, start: u64, root: bool) -> ControlFlow<u64, Link> {
-        let link = match *self {
-            Self::Whole(kind) => Link::Whole(kind),
-            Self::Ofs(base) => Link::Ofs(u64::from_ne_bytes(base)),
-            Self::Ref(base) => Link::Ref(u64::from_ne_bytes(base)),
-            Self::Visited(owner) => return Break(u64::from_ne_bytes(owner)),
-        };
+        let link = self.link()?;
         // An OFS-only chain can never return to its root. Defer that
         // write until a REF actually crosses the frontier.
         if !root {

@@ -226,13 +226,15 @@ fn compact_prefix<H: HashKind>(
         }
         live.push(meta);
     }
-    let Some(start) = current.windows(selected.len()).position(|window| window == selected) else {
-        return if background { lock.close().map(drop) } else { Err(Error::invalid("compaction input changed")) };
+    use crate::publish::order::{SegmentError, segment};
+    let matched = current.windows(selected.len()).position(|window| window == selected);
+    let Range { start, end } = match segment(matched, selected.len(), current.len(), range.start == 0) {
+        Ok(range) => range,
+        Err(SegmentError::Bounds) => return Err(invalid()),
+        Err(_) if background => return lock.close().map(drop),
+        Err(SegmentError::Missing) => return Err(Error::invalid("compaction input changed")),
+        Err(SegmentError::MovedBase) => return Err(Error::invalid("compaction base changed")),
     };
-    if range.start == 0 && start != 0 {
-        return if background { lock.close().map(drop) } else { Err(Error::invalid("compaction base changed")) };
-    }
-    let end = start.checked_add(selected.len()).ok_or_else(invalid)?;
     for (expected, now) in inputs.iter().zip(live.get(start..end).ok_or_else(invalid)?) {
         if !same_generation(expected, now) {
             return Err(Error::invalid("compaction input changed"));

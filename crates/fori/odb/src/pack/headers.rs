@@ -11,6 +11,7 @@ pub(super) struct Headers {
 pub(super) enum Header {
     Whole(ObjectKind, u64),
     Base(u64),
+    Blob,
 }
 
 fn bucket(offset: u64) -> usize {
@@ -21,6 +22,13 @@ impl Headers {
     pub(super) fn get(&self, slot: usize, offset: u64) -> Option<Header> {
         let &(pack, pos, header) = self.entries.get(bucket(offset))?.as_ref()?;
         (pack == slot && pos == offset).then_some(header)
+    }
+
+    pub(super) fn remember_blob(&mut self, slot: usize, base: u64, stack: &[(u64, u64, u64)]) {
+        self.remember(slot, base, Header::Blob);
+        for &(offset, _, _) in stack.iter().rev() {
+            self.remember(slot, offset, Header::Blob);
+        }
     }
 
     pub(super) fn remember(&mut self, slot: usize, offset: u64, header: Header) {

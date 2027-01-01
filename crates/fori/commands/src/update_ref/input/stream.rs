@@ -14,6 +14,10 @@ struct InputHook<'a, H: HashKind> {
 }
 
 impl<H: HashKind> TransactionHook for InputHook<'_, H> {
+    fn allows_rejections(&self) -> bool {
+        self.inner.allows_rejections()
+    }
+
     fn check_target(&self, slot: usize, name: &[u8]) -> Result<()> {
         self.inner.check_target(slot, name)
     }

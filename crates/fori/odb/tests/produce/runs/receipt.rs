@@ -100,6 +100,9 @@ fn receipt<H: HashKind>(ofs: bool) -> Test {
         forged.verify_checksum()?;
         assert!(forged.verify_repack_output(&receipt).is_err());
     }
+    // A repeat verification may reuse the earlier source digest only for
+    // the same generation; replacement below must still read the bytes.
+    dest.verify_repack_output(&receipt)?;
     let mut damaged = pack.clone();
     *damaged.get_mut(pack.len() / 2).ok_or("short pack")? ^= 1;
     fs::remove_file(&new)?;

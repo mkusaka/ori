@@ -981,7 +981,7 @@ impl Prepared<'_> {
         }
         Ok(())
     }
-    pub fn commit(mut self) -> Result<()> {
+    fn check_before_publication(&mut self) -> Result<()> {
         // A hook or interactive pause may outlive any of the reservations.
         // Check even verification-only rows before the first sibling is visible.
         for item in &self.updates {
@@ -1012,6 +1012,14 @@ impl Prepared<'_> {
         if let Some(packed) = &self.packed {
             packed.guard.check(packed.replacement.as_ref())?;
         }
+        Ok(())
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        order::after(self.check_before_publication(), || self.publish_checked())
+    }
+
+    fn publish_checked(&mut self) -> Result<()> {
         let mut hook = self.hook.take();
         let deletion = self.destination.as_mut().and_then(|dest| dest.deletion.take());
         let result = self.finish(&mut hook);
@@ -1104,33 +1112,21 @@ impl Prepared<'_> {
                 prune(&item.log, depth);
             }
         }
-        if let Some(packed) = &mut self.packed
-            && let Some(file) = packed.replacement.take()
-        {
-            for (log, _) in &hidden {
-                check_draft(&log.saved, &log.stamp)?;
-                expect_absent(&log.original)?;
-            }
-            packed.guard.install(file)?;
-            for (mut log, depth) in hidden {
-                log.restore = false;
-                let path = log.original.clone();
-                drop(log);
-                prune(&path, depth);
-            }
-            let _ = notify(hook, Phase::Committed, &packed.lines);
-        }
-        for item in &self.updates {
-            if matches!(item.action, Action::Delete(_)) {
-                // A packed transaction's committed hook can run before loose removal.
-                item.check_lock()?;
-                if let Some(dest) = &self.destination {
-                    dest.check_locks()?;
+        let packed = self.publish_packed_deletion(&mut hidden, hook);
+        order::after(packed, || {
+            for item in &self.updates {
+                if matches!(item.action, Action::Delete(_)) {
+                    // A packed transaction's committed hook can run before loose removal.
+                    item.check_lock()?;
+                    if let Some(dest) = &self.destination {
+                        dest.check_locks()?;
+                    }
+                    unlink(&item.path)?;
+                    crate::published();
                 }
-                unlink(&item.path)?;
-                crate::published();
             }
-        }
+            Ok(())
+        })?;
         // Keep x.lock until x/y is installed or x is restored. In the reverse
         // direction x/y.lock must disappear before x can become a file.
         let mut source_guard = None;
@@ -1164,7 +1160,33 @@ impl Prepared<'_> {
         self.created.0.clear();
         Ok(())
     }
+
+    fn publish_packed_deletion(
+        &mut self,
+        hidden: &mut Vec<(SavedLog, usize)>,
+        hook: &mut Option<&mut dyn TransactionHook>,
+    ) -> Result<()> {
+        if let Some(packed) = &mut self.packed
+            && let Some(file) = packed.replacement.take()
+        {
+            for (log, _) in hidden.iter() {
+                check_draft(&log.saved, &log.stamp)?;
+                expect_absent(&log.original)?;
+            }
+            packed.guard.install(file)?;
+            for (mut log, depth) in hidden.drain(..) {
+                log.restore = false;
+                let path = log.original.clone();
+                drop(log);
+                prune(&path, depth);
+            }
+            let _ = notify(hook, Phase::Committed, &packed.lines);
+        }
+        Ok(())
+    }
 }
+
+pub(crate) mod order;
 
 pub(crate) fn creates(policy: LogPolicy, name: &[u8]) -> bool {
     match policy {
@@ -1669,6 +1691,17 @@ impl<H: HashKind> Files<H> {
         let mut destinations = Vec::new();
         let mut blocked = BTreeMap::new();
         let symbolic = tx.edits.iter().any(|edit| matches!(edit.change, Change::Symbolic(_)));
+        // Partial batches must release rejected probes during acquisition. An
+        // ordinary atomic batch has no such dependency on early comparisons.
+        let defer_expected = tx.edits.len() > 1
+            && tx.edits.iter().any(|edit| edit.change != Change::Verify)
+            && hook_count == tx.edits.len()
+            && rejected.is_none()
+            && recreate.is_none()
+            && source_lock.is_none()
+            && prepared.rewrite.is_none()
+            && tx.hook.as_ref().is_none_or(|hook| !hook.allows_rejections());
+        let mut observed = Vec::new();
         let mut steps = Vec::new();
         'edits: for (slot, edit) in tx.edits.iter().enumerate() {
             future.remove(edit.name.as_bytes());
@@ -1813,7 +1846,11 @@ impl<H: HashKind> Files<H> {
             if slot < hook_count {
                 rows.push(chain.len(), edit, &current);
             }
-            if !edit.expected.matches(raw.as_ref(), old) {
+            if defer_expected {
+                if edit.expected != Expected::Any {
+                    observed.push((slot, edit, current.clone(), old, raw.clone(), delete_lines.len()));
+                }
+            } else if !edit.expected.matches(raw.as_ref(), old) {
                 if edit.expected == Expected::Missing && old.is_none() && matches!(raw, Some(Target::Symbolic(_))) {
                     return Err(crate::transaction::locked_mismatch(edit, &current, old, raw.as_ref()));
                 }
@@ -1995,7 +2032,7 @@ impl<H: HashKind> Files<H> {
                 pending_sets.push((index..prepared.updates.len(), edit.name));
             }
         }
-        // Check packed names once after all loose locks and expected values.
+        // Check packed names once after all loose locks.
         // A later child lock also occupies its parent's destination.
         let data = (!candidates.is_empty()).then(|| self.packed()).transpose()?;
         let packed = PackedRefs::<H>::parse(data.as_deref().unwrap_or_default())?;
@@ -2075,13 +2112,25 @@ impl<H: HashKind> Files<H> {
             .into_iter()
             .filter_map(|(i, name)| matches!(prepared.updates[i].action, Action::Delete(_)).then_some(name))
             .collect();
-        if !deletes.is_empty() {
+        let packed_guard = (!deletes.is_empty()).then(|| self.lock_packed()).transpose()?;
+        for (slot, edit, name, old, raw, delete_prefix) in observed {
+            if !edit.expected.matches(raw.as_ref(), old) {
+                let raw = raw.as_ref();
+                if !(edit.expected == Expected::Missing && old.is_none() && matches!(raw, Some(Target::Symbolic(_)))) {
+                    let rejection = crate::transaction::mismatch(&mut tx.hook, slot, edit, &name, old, raw);
+                    abort_deletes(&mut tx.hook, &delete_lines[..delete_prefix]);
+                    rejection?;
+                }
+                return Err(crate::transaction::locked_mismatch(edit, &name, old, raw));
+            }
+        }
+        if let Some(guard) = packed_guard {
             let mut payload = tx.hook.as_mut().map(|hook| (&mut **hook as &mut dyn TransactionHook, delete_lines));
             let shadow = match tx.edits {
                 [_, dest] if hook_count == 1 && matches!(dest.change, Change::Set(_)) => Some(dest.name),
                 _ => None,
             };
-            prepared.packed = Some(Box::new(self.stage_deletes(&deletes, &mut payload, shadow)?));
+            prepared.packed = Some(Box::new(self.stage_locked_deletes(guard, &deletes, &mut payload, shadow)?));
         } else {
             abort_deletes(&mut tx.hook, &delete_lines);
         }
@@ -2316,10 +2365,19 @@ impl<H: HashKind> Files<H> {
         payload: &mut Option<(&mut dyn TransactionHook, Vec<u8>)>,
         destination: Option<RefName<'_>>,
     ) -> Result<PackedDelete> {
+        self.stage_locked_deletes(self.lock_packed()?, deletes, payload, destination)
+    }
+
+    fn stage_locked_deletes(
+        &self,
+        guard: PackedGuard,
+        deletes: &[Vec<u8>],
+        payload: &mut Option<(&mut dyn TransactionHook, Vec<u8>)>,
+        destination: Option<RefName<'_>>,
+    ) -> Result<PackedDelete> {
         let (mut hook, lines) = payload.take().unzip();
         let hook = &mut hook;
         let lines = lines.unwrap_or_default();
-        let guard = self.lock_packed()?;
         let path = guard.path.clone();
         let bytes = Self::packed_at(&path)?;
         let packed = PackedRefs::<H>::parse(&bytes)?;
