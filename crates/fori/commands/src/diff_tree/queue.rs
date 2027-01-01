@@ -95,7 +95,7 @@ impl<H: HashKind> Queue<H> {
             rev.splitn(2, |&c| c == b':').nth(1).unwrap_or(rev)
         }
         let (from, path) = (label(from), label(to));
-        self.add(Change { path, before: Some(old), after: Some(new), unmerged: false }, false);
+        self.add(Change { path, before: Some(old), after: (new.mode != 0).then_some(new), unmerged: false }, false);
         if from != path
             && let Some(pair) = self.pairs.last_mut()
         {

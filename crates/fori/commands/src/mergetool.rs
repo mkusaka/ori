@@ -234,7 +234,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[OsString]) -
         args.extend(tool.order.clone());
         args.push(OsString::from("--"));
         let mut raw = Vec::new();
-        let status = crate::diff_tree::capture_diff(ctx, &args, &mut raw)?;
+        let status = crate::diff_tree::verify_diff(ctx, &args, &mut raw)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }

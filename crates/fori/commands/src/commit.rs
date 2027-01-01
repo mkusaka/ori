@@ -171,7 +171,7 @@ fn prepare_with_blobs<H: HashKind>(
         watch.apply(&ctx.repo, base, &scan, crate::monitor::Pass::Refresh, &mut updates)?;
         (reservation.bind(snapshot)?, updates)
     };
-    let mut checked = locked.check(ctx, updates)?;
+    let mut checked = if all { locked.check(ctx, updates)? } else { locked.check_observed(ctx, updates)? };
     let tree = checked.tree(ctx, objects)?;
     let held = if all {
         Some(checked.close(ctx)?)

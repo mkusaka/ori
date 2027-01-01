@@ -25,6 +25,27 @@ fn a_linked_parent_hides_its_files() -> std::result::Result<(), Box<dyn std::err
         assert_eq!(parents.stat(&fd, path.as_bytes())?.map(|s| s.mode & 0o170000), kind, "{path}");
     }
     assert!(parents.stat(&fd, b"dir/../dir/sub/file").is_err());
+    #[cfg(target_os = "macos")]
+    if let Some(flags) = crate::scan::nofollow_any() {
+        for replace_at in [16, 40] {
+            let mut stats = [parents.stat(&fd, b"dir/sub/file")?; 41];
+            let mut reads = [0; 41];
+            let fresh = [b'x'; 40];
+            super::probe_anchored(&fd, &mut stats, flags, |i| {
+                reads[i] += 1;
+                if i == replace_at && reads[i] == 1 {
+                    fs::rename(root.join("dir"), root.join(format!("moved-{i}"))).expect("move parent");
+                    fs::create_dir_all(root.join("dir/sub")).expect("replace parent");
+                    fs::write(root.join("dir/sub/file"), &fresh[..i]).expect("replace file");
+                }
+                Ok((i < 40).then_some(b"dir/sub/file"))
+            })?;
+            assert!(stats[..40].iter().all(|stat| stat.is_some_and(|s| s.stat.size as usize == replace_at)));
+            assert!(stats[40].is_none());
+            assert_eq!(reads[..40], [2; 40]);
+            assert_eq!(reads[40], 1);
+        }
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }

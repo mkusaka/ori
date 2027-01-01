@@ -20,7 +20,9 @@ impl<H: HashKind> Strategy<H> {
         let mut dirty = false;
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
         let updates =
-            crate::status::refresh(ctx, &base, objects, &scan, fori_work::Untracked::No, |_, _, _, _| dirty = true)?;
+            crate::status::refresh(ctx, &base, objects, &scan, fori_work::Untracked::No, false, |_, _, _, _| {
+                dirty = true
+            })?;
         Ok(Self { base, updates, dirty })
     }
     pub(crate) fn publish(self, ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<()> {
@@ -42,7 +44,8 @@ impl<H: HashKind> Strategy<H> {
         let lock = super::index::LockedIndex::<H>::take(ctx)?;
         let base = lock.base();
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
-        let mut updates = crate::status::refresh(ctx, base, objects, &scan, fori_work::Untracked::No, |_, _, _, _| {})?;
+        let mut updates =
+            crate::status::refresh(ctx, base, objects, &scan, fori_work::Untracked::No, false, |_, _, _, _| {})?;
         updates.force_write |= parent_racy;
         // The merge parent cleared resolve-undo before saving the backup.
         // Its refresh must not revive the stash child's stale conflict stages.

@@ -177,7 +177,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, all: bool, base: &Snapshot<H>) -> R
     let head = if all { checkout_tree::<H>(ctx, &ctx.objects()?)?.to_string() } else { "HEAD".to_owned() };
     let mut changed = |args: &[&str]| -> Result<bool> {
         let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-        Ok(diff_tree::capture_diff(ctx, &args, &mut Vec::new())? != ExitStatus::Success)
+        Ok(diff_tree::verify_diff(ctx, &args, &mut Vec::new())? != ExitStatus::Success)
     };
     let unstaged = changed(&["--quiet", "--ignore-submodules", "--"])?;
     let staged = changed(&["--cached", "--quiet", "--ignore-submodules", &head, "--"])?;

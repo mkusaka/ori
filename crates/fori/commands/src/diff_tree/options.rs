@@ -219,6 +219,7 @@ pub(super) struct Options {
     pub submodule: Submodule,
     pub submodule_prefix: Vec<u8>,
     pub refresh_children: bool,
+    pub verify_worktree: bool,
     pub reverse: bool,
     pub abbrev: Option<usize>,
     pub full_raw: bool,

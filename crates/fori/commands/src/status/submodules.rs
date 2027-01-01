@@ -37,6 +37,10 @@ impl Ignore {
 }
 
 pub(crate) fn manifest<H: HashKind>(ctx: &Context<'_>, index: &fori_index::Image<H>) -> Result<Config> {
+    manifest_mode(ctx, index, false)
+}
+
+fn manifest_mode<H: HashKind>(ctx: &Context<'_>, index: &fori_index::Image<H>, observing: bool) -> Result<Config> {
     let mut modules = Config::default();
     let mut data = Vec::new();
     // An unmerged .gitmodules can contain conflict markers, not config.
@@ -49,8 +53,16 @@ pub(crate) fn manifest<H: HashKind>(ctx: &Context<'_>, index: &fori_index::Image
         }
         break;
     }
-    if !unmerged && fori_work::Cleaner::new(&ctx.repo, index)?.read_raw(b".gitmodules", &mut data)? {
-        modules.parse(Source { scope: Scope::Local, file: Some(ctx.root()?.join(".gitmodules")) }, &data)?;
+    if !unmerged {
+        let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
+        let regular = if observing {
+            cleaner.read_raw_observed(b".gitmodules", &mut data)?.is_some_and(|stat| stat.mode & 0o170000 == 0o100000)
+        } else {
+            cleaner.read_raw(b".gitmodules", &mut data)?
+        };
+        if regular {
+            modules.parse(Source { scope: Scope::Local, file: Some(ctx.root()?.join(".gitmodules")) }, &data)?;
+        }
     }
     Ok(modules)
 }
@@ -60,11 +72,12 @@ pub(super) fn policy<H: HashKind>(
     index: &fori_index::Image<H>,
     path: &[u8],
     explicit: Option<Ignore>,
+    observing: bool,
 ) -> Result<Ignore> {
     if let Some(ignore) = explicit {
         return Ok(ignore);
     }
-    let modules = manifest(ctx, index)?;
+    let modules = manifest_mode(ctx, index, observing)?;
     let config = &ctx.repo.config;
     let name = config
         .entries()
@@ -94,6 +107,7 @@ pub(super) fn conflict<H: HashKind>(
     disk: u32,
 ) -> Result<(u32, [u8; 4])> {
     let path = first.path;
+    let observing = !opts.removing_worktree;
     let mut gitlink = directory && first.mode == 0o160000;
     if directory && !gitlink {
         let cwd = ctx.root()?.join(OsStr::from_bytes(path));
@@ -103,7 +117,10 @@ pub(super) fn conflict<H: HashKind>(
         }
     }
     if !gitlink {
-        let sub = if !directory && ours.mode == 0o160000 && policy(ctx, index, path, opts.ignore)? != Ignore::All {
+        let sub = if !directory
+            && ours.mode == 0o160000
+            && policy(ctx, index, path, opts.ignore, observing)? != Ignore::All
+        {
             *b"S..."
         } else {
             *b"N..."
@@ -115,11 +132,18 @@ pub(super) fn conflict<H: HashKind>(
     } else if ours.mode != 0o160000 {
         *b"SC.."
     } else {
-        let ignore = policy(ctx, index, path, opts.ignore)?;
+        let ignore = policy(ctx, index, path, opts.ignore, observing)?;
         if ignore == Ignore::All {
             *b"S..."
         } else {
-            super::submodule(ctx, path, ours.id, ignore.listing(opts.untracked, opts.ignore), ignore == Ignore::Dirty)?
+            super::submodule(
+                ctx,
+                path,
+                ours.id,
+                ignore.listing(opts.untracked, opts.ignore),
+                ignore == Ignore::Dirty,
+                observing,
+            )?
         }
     };
     Ok((0o160000, sub))
@@ -151,7 +175,7 @@ pub(super) fn summaries<H: HashKind>(
                 continue;
             }
             let path = names.get(r.name.clone()).ok_or_else(|| Error::corrupt("gitlink path"))?;
-            if policy(ctx, index, path, opts.ignore)? == Ignore::All {
+            if policy(ctx, index, path, opts.ignore, !opts.removing_worktree)? == Ignore::All {
                 continue;
             }
             let cwd = ctx.root()?.join(OsStr::from_bytes(path));

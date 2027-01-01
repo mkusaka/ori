@@ -255,7 +255,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
     // staging object names not present in this repository.
     if ctx.repo.layout.worktree.is_some() && !base.index.racy().is_empty() {
         let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
-        crate::working::preflight_racy(&base, &mut cleaner)?;
+        if matches!(opts.op, Operation::Refresh(_)) {
+            crate::working::preflight_observed(&base, &mut cleaner)?;
+        } else {
+            crate::working::preflight_racy(&base, &mut cleaner)?;
+        }
     }
     let input = if opts.stdin { input::input()? } else { Vec::new() };
     let mut paths = Vec::new();
@@ -485,7 +489,7 @@ fn work<H: HashKind>(
             status = ExitStatus::Failure;
         }
         if !updates.is_empty() {
-            held?.bind(base)?.check(ctx, updates)?.publish(ctx)?;
+            held?.bind(base)?.check_observed(ctx, updates)?.publish(ctx)?;
         }
         return Ok(status);
     }

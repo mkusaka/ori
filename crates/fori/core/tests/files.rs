@@ -163,12 +163,15 @@ fn publication() -> Test {
     let alias = dir.join("alias");
     std::os::unix::fs::symlink("index", &alias)?;
     let held = Lock::take(&target, FileMode::Normal)?;
-    assert!(matches!(Lock::take_index(&alias,FileMode::Normal),Err(e) if matches!(e.reason(),Reason::Locked(_))));
+    let actual = Lock::take_index(&alias, FileMode::Normal).err().ok_or("expected held index lock")?;
+    let early = Lock::index_lock_conflict(&alias).ok_or("expected early index lock conflict")?;
+    assert_eq!(early.to_string(), actual.to_string());
     let mut cmd = Command::new("sh");
     cmd.args(["-c", "exec 0<&-; echo ok"]);
     let output = fori_core::child::capture(cmd, &vec![1; 1 << 20])?;
     assert_eq!(output.stdout, b"ok\n");
     drop(held);
+    assert!(Lock::index_lock_conflict(&alias).is_none());
     Lock::take_index(&alias, FileMode::Normal)?.commit()?;
     assert!(alias.is_symlink());
     fs::remove_dir_all(dir)?;

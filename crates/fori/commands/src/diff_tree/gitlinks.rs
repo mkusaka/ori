@@ -10,6 +10,7 @@ pub(super) struct ChildRefresh<H: HashKind> {
     cwd: std::path::PathBuf,
     base: crate::stage::Snapshot<H>,
     updates: crate::working::Updates<H>,
+    verify: bool,
 }
 
 impl<H: HashKind> ChildRefresh<H> {
@@ -19,7 +20,9 @@ impl<H: HashKind> ChildRefresh<H> {
         ctx.optional_locks = true;
         ctx.repo.optional_locks = true;
         if let Some(lock) = crate::working::LockedIndex::optional(&ctx, self.base) {
-            lock.check(&ctx, self.updates)?.refresh(&ctx)?;
+            let checked =
+                if self.verify { lock.check(&ctx, self.updates)? } else { lock.check_observed(&ctx, self.updates)? };
+            checked.refresh(&ctx)?;
         }
         Ok(())
     }
@@ -173,7 +176,9 @@ impl<'a> Links<'a> {
         } else {
             fori_work::scan(&ctx.repo, &base.index, listing)?
         };
-        let updates = crate::status::refresh(&ctx, &base, &store, &scan, listing, |_, _, _, _| modified = b'M')?;
+        let verify = opts.verify_worktree;
+        let updates =
+            crate::status::refresh(&ctx, &base, &store, &scan, listing, !verify, |_, _, _, _| modified = b'M')?;
         let untracked = if scan.untracked.iter().next().is_some() { b'U' } else { b'.' };
         // The child status invoked by diff also refreshes its index, including
         // marking stat-identical dirty files racy. Do not lock during inspection.
@@ -181,7 +186,7 @@ impl<'a> Links<'a> {
             if let Some(err) = denied {
                 return Err(err);
             }
-            pending.push(ChildRefresh { repo: ctx.repo, cwd: ctx.cwd, base, updates });
+            pending.push(ChildRefresh { repo: ctx.repo, cwd: ctx.cwd, base, updates, verify });
         }
         Ok(Some((head, [modified, untracked])))
     }

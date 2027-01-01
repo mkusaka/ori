@@ -123,14 +123,33 @@ impl IndexBase {
     }
 }
 
-fn same(a: &Metadata, b: &Metadata) -> bool {
+fn same_bytes(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev()
         && a.ino() == b.ino()
         && a.size() == b.size()
         && a.mtime() == b.mtime()
         && a.mtime_nsec() == b.mtime_nsec()
-        && a.ctime() == b.ctime()
-        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+fn same(a: &Metadata, b: &Metadata) -> bool {
+    same_bytes(a, b) && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
+}
+
+fn read_open_index(path: &Path, mut file: File, before: &Metadata) -> Result<Option<Vec<u8>>> {
+    let err = |e| Error::io("read index", path, e);
+    if !before.is_file() {
+        return Err(Error::invalid("index is not a regular file"));
+    }
+    // Bound the read to the size of the opened image, not the current name.
+    let len = usize::try_from(before.len()).map_err(|_| Error::invalid("index too large"))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| Error::invalid("index too large"))?;
+    (&mut file).take(before.len()).read_to_end(&mut bytes).map_err(err)?;
+    let after = file.metadata().map_err(err)?;
+    // Unlinking the old index can change ctime without changing its bytes.
+    // Only readers accept the detached image; IndexBase still checks ctime and the name.
+    let detached = before.nlink() != 0 && after.nlink() == 0 && same_bytes(before, &after);
+    Ok((bytes.len() == len && (detached || same(before, &after))).then_some(bytes))
 }
 
 impl<H: HashKind> Snapshot<H> {
@@ -233,7 +252,7 @@ impl<H: HashKind> Snapshot<H> {
         let _region = fori_core::trace::region_path("index", "do_read_index", Some(path));
         let err = |e| Error::io("read index", path, e);
         for _ in 0..3 {
-            let mut file = match open_index(path) {
+            let file = match open_index(path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     return Ok(Self {
@@ -246,18 +265,7 @@ impl<H: HashKind> Snapshot<H> {
                 Err(e) => return Err(err(e)),
             };
             let before = file.metadata().map_err(err)?;
-            if !before.is_file() {
-                return Err(Error::invalid("index is not a regular file"));
-            }
-            // We already have the size and recheck it below. A bounded read
-            // avoids another fstat and EOF probe as well as following growth.
-            let len = usize::try_from(before.len()).map_err(|_| Error::invalid("index too large"))?;
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(len).map_err(|_| Error::invalid("index too large"))?;
-            (&mut file).take(before.len()).read_to_end(&mut bytes).map_err(err)?;
-            if bytes.len() != len || !same(&before, &file.metadata().map_err(err)?) {
-                continue;
-            }
+            let Some(bytes) = read_open_index(path, file, &before)? else { continue };
             let index = open(bytes, &before)?;
             fori_core::trace::number("index", "read/version", index.version());
             fori_core::trace::number("index", "read/cache_nr", index.len());
@@ -268,6 +276,25 @@ impl<H: HashKind> Snapshot<H> {
         }
         Err(Error::invalid("index changed while reading"))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn opened_index_survives_atomic_replacement() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("fori-open-index-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let index = dir.join("index");
+    let peer = dir.join("peer");
+    fs::write(&index, b"old")?;
+    fs::write(&peer, b"replacement")?;
+    let open = open_index(&index)?;
+    let before = open.metadata()?;
+    fs::rename(&peer, &index)?;
+    assert_eq!(read_open_index(&index, open, &before)?.as_deref(), Some(b"old".as_slice()));
+    assert!(IndexBase::verify(&index, &before, b"old").is_err());
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 pub(super) struct Store<'a, H: HashKind>(pub &'a ObjectStore<H>);

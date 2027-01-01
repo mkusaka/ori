@@ -718,6 +718,13 @@ impl Lock {
         Self::take(&Self::index_target(path)?, mode)
     }
 
+    /// Check only for a present lock. The writer must still acquire its own.
+    pub fn index_lock_conflict(path: &Path) -> Option<Error> {
+        let lock = Self::lock_path(&Self::index_target(path).ok()?);
+        lock.symlink_metadata().ok()?;
+        Some(Reason::Locked(lock).into())
+    }
+
     fn index_target(path: &Path) -> Result<PathBuf> {
         let mut target = path.to_owned();
         for _ in 0..=5 {
@@ -732,11 +739,15 @@ impl Lock {
         Err(Error::invalid("too many symlinks in index path"))
     }
 
-    pub fn take(path: &Path, mode: impl Into<FileMode>) -> Result<Self> {
-        let target = std::path::absolute(path).map_err(|e| Error::io("resolve", path, e))?;
+    fn lock_path(target: &Path) -> PathBuf {
         let mut name = target.as_os_str().to_owned();
         name.push(".lock");
-        let temp = TempFile::create(name.into(), mode.into()).map_err(|e| match e.reason() {
+        name.into()
+    }
+
+    pub fn take(path: &Path, mode: impl Into<FileMode>) -> Result<Self> {
+        let target = std::path::absolute(path).map_err(|e| Error::io("resolve", path, e))?;
+        let temp = TempFile::create(Self::lock_path(&target), mode.into()).map_err(|e| match e.reason() {
             Reason::Io { path, source, .. } if source.kind() == io::ErrorKind::AlreadyExists => {
                 Reason::Locked(path.clone()).into()
             }

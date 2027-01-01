@@ -104,6 +104,7 @@ impl<H: HashKind> Updates<H> {
         ctx: &Context<'_>,
         base: &Snapshot<H>,
         filters: Option<fori_work::SmudgeFilters>,
+        observing: bool,
     ) -> Result<()> {
         if base.index.racy().is_empty() || ctx.repo.layout.worktree.is_none() {
             return Ok(());
@@ -142,7 +143,7 @@ impl<H: HashKind> Updates<H> {
             let (written, untouched): (Vec<_>, Vec<_>) =
                 pending.iter().partition(|&&slot| base.index.path(slot).is_ok_and(|path| edited.contains(path)));
             if let Some(matches) =
-                fori_work::compare_racy(&ctx.repo, &base.index, opts, &untouched, |slot| (*slot, None))
+                fori_work::compare_racy(&ctx.repo, &base.index, opts, &untouched, |slot| (*slot, None), observing)
             {
                 for (slot, matched) in untouched.into_iter().zip(matches) {
                     if !matched {
@@ -193,8 +194,20 @@ impl<H: HashKind> Updates<H> {
             {
                 continue;
             }
-            reopen |= cleaner.read(entry.path, &file, &mut data)?.filter_ran;
-            if fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id {
+            let read = if observing {
+                match cleaner.read_observed(entry.path, &file, &mut data)? {
+                    fori_work::ObservedRead::Content(read) => read,
+                    _ => {
+                        dirty.push(entry.path);
+                        continue;
+                    }
+                }
+            } else {
+                cleaner.read(entry.path, &file, &mut data)?
+            };
+            reopen |= read.filter_ran;
+            if observing && read.stat != file || fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id
+            {
                 dirty.push(entry.path);
             }
         }
@@ -205,7 +218,11 @@ impl<H: HashKind> Updates<H> {
         for (slot, (stat, raw)) in std::mem::take(&mut self.filter_inputs) {
             let path = base.index.entry(slot)?.path;
             if cleaner.stat(path)? != Some(stat)
-                || cleaner.read_raw_stat(path, &mut data)? != Some(stat)
+                || (if observing {
+                    cleaner.read_raw_observed(path, &mut data)?
+                } else {
+                    cleaner.read_raw_stat(path, &mut data)?
+                }) != Some(stat)
                 || fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != raw
             {
                 self.push(path, Action::Racy);
@@ -417,6 +434,21 @@ pub(crate) fn preflight_racy<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Resu
     base: &Snapshot<H>,
     cleaner: &mut fori_work::Cleaner<'_, H, F>,
 ) -> Result<()> {
+    preflight_racy_with(base, cleaner, false)
+}
+
+pub(crate) fn preflight_observed<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+    base: &Snapshot<H>,
+    cleaner: &mut fori_work::Cleaner<'_, H, F>,
+) -> Result<()> {
+    preflight_racy_with(base, cleaner, true)
+}
+
+fn preflight_racy_with<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+    base: &Snapshot<H>,
+    cleaner: &mut fori_work::Cleaner<'_, H, F>,
+    observing: bool,
+) -> Result<()> {
     // The caller may have run filters. None runs here, so siblings share their parent.
     let mut reopen = true;
     for &slot in base.index.racy() {
@@ -426,7 +458,11 @@ pub(crate) fn preflight_racy<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Resu
         }
         let file = if std::mem::take(&mut reopen) { cleaner.stat(e.path)? } else { cleaner.stat_cached(e.path)? };
         if file.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
-            cleaner.preflight(e.path)?;
+            if observing {
+                cleaner.preflight_input(e.path)?;
+            } else {
+                cleaner.preflight(e.path)?;
+            }
         }
     }
     Ok(())
@@ -539,11 +575,25 @@ impl<H: HashKind> LockedIndex<H> {
         self.check_with_filters(ctx, updates, None)
     }
 
+    pub(crate) fn check_observed(self, ctx: &Context<'_>, updates: Updates<H>) -> Result<CheckedIndex<H>> {
+        self.check_mode(ctx, updates, None, true)
+    }
+
     pub(crate) fn check_with_filters(
+        self,
+        ctx: &Context<'_>,
+        updates: Updates<H>,
+        filters: Option<fori_work::SmudgeFilters>,
+    ) -> Result<CheckedIndex<H>> {
+        self.check_mode(ctx, updates, filters, false)
+    }
+
+    fn check_mode(
         self,
         ctx: &Context<'_>,
         mut updates: Updates<H>,
         filters: Option<fori_work::SmudgeFilters>,
+        observing: bool,
     ) -> Result<CheckedIndex<H>> {
         match &updates.image {
             Some(image) if std::rc::Rc::ptr_eq(image, &self.base.identity()) => (),
@@ -553,7 +603,7 @@ impl<H: HashKind> LockedIndex<H> {
         if updates.compared.iter().any(|slot| !self.base.index.owns(*slot)) {
             return Err(Error::invalid("foreign comparison slot"));
         }
-        updates.check_racy(ctx, &self.base, filters)?;
+        updates.check_racy(ctx, &self.base, filters, observing)?;
         Ok(CheckedIndex { lock: self.lock, original: self.original, base: self.base, updates, encoded: None })
     }
 }

@@ -387,7 +387,16 @@ fn diff_inner(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
 }
 
 pub(crate) fn capture_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut Vec<u8>) -> Result<ExitStatus> {
-    let (opts, revs, paths) = Options::parse(ctx, args, Command::Diff)?;
+    capture(ctx, args, dest, false)
+}
+
+pub(crate) fn verify_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut Vec<u8>) -> Result<ExitStatus> {
+    capture(ctx, args, dest, true)
+}
+
+fn capture(ctx: &mut Context<'_>, args: &[OsString], dest: &mut Vec<u8>, verify_worktree: bool) -> Result<ExitStatus> {
+    let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Diff)?;
+    opts.verify_worktree = verify_worktree;
     match ctx.repo.layout.format {
         Format::Sha1 => compare::<Sha1>(ctx, Command::Diff, &opts, &revs, &paths, Some(dest)),
         Format::Sha256 => compare::<Sha256>(ctx, Command::Diff, &opts, &revs, &paths, Some(dest)),
@@ -1385,13 +1394,14 @@ fn compare_with_ancestry<H: HashKind>(
                 if files.next().is_some() || paths.only_negative() || paths.needs_attributes() || opts.harder {
                     return Err(Error::unsupported("blob comparison needs one worktree file"));
                 }
-                let (new, bytes) = worktree::blob(ctx, &store, path)?;
-                let item = fori_diff::Item { id: left.id, mode: left.mode.unwrap_or(new.mode) };
+                let (new, bytes, initial_mode) = worktree::blob(ctx, &store, path)?;
+                let mode = if new.mode == 0 { initial_mode } else { new.mode };
+                let item = fori_diff::Item { id: left.id, mode: left.mode.unwrap_or(mode) };
                 if item == new {
                     return Ok(ExitStatus::Success);
                 }
                 let from = if left.mode.is_some() { *old } else { path };
-                work_blob = Some((new.id, bytes));
+                work_blob = (new.mode != 0).then_some((new.id, bytes));
                 blobs = Some(((from, item), (path, new)));
                 (None, None)
             } else {
@@ -1573,7 +1583,12 @@ fn compare_with_ancestry<H: HashKind>(
         // Unlike status, diff attempts the refresh even with GIT_OPTIONAL_LOCKS=0.
         && let Ok(locked) = crate::working::LockedIndex::after_preflight(ctx, plan.base)
     {
-        locked.check(ctx, plan.updates)?.refresh(ctx)?;
+        let checked = if opts.verify_worktree {
+            locked.check(ctx, plan.updates)?
+        } else {
+            locked.check_observed(ctx, plan.updates)?
+        };
+        checked.refresh(ctx)?;
     }
     if let Some(drivers) = &opts.drivers {
         drivers.publish(ctx);

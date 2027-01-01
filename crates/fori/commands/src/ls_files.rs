@@ -276,7 +276,9 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         } else {
             ""
         };
-        let work = if !path.ends_with(b"/") && source.read_raw(path, &mut self.content)? {
+        let work = if !path.ends_with(b"/")
+            && source.read_raw_observed(path, &mut self.content)?.is_some_and(|stat| stat.mode & 0o170000 == 0o100000)
+        {
             fori_work::eol_info(&self.content)
         } else {
             ""

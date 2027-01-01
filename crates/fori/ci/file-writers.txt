@@ -77,6 +77,7 @@ commands/src/repack/cruft.rs .persist_new .set_modified TempFile::new temp.write
 commands/src/repack/rollup.rs Lock::take*4 fs::remove_file lock.commit writeln!
 commands/src/repack/tests.rs fs::copy fs::create_dir*5 fs::remove_dir_all*4 fs::rename fs::write*3
 commands/src/signature.rs TempFile::new*2 fs::remove_file temp.write_all
+commands/src/stage.rs fs::create_dir fs::remove_dir_all fs::rename fs::write*2
 commands/src/trace.rs TempFile::new file.write_all
 commands/src/transfer/helper.rs TempFile::new
 commands/src/transfer/helper/batch.rs TempFile::new
@@ -135,4 +136,5 @@ watch/src/tests.rs fs::create_dir*2 fs::create_dir_all*4 fs::hard_link fs::remov
 work/src/checkout/execute.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::mkdirat*2 fs::symlinkat fs::unlinkat*4
 work/src/checkout/preimages.rs fs::linkat fs::mkdirat fs::renameat_with*3 fs::unlinkat*3
 work/src/checkout/tests.rs fs::create_dir*3 fs::create_dir_all fs::remove_dir fs::remove_dir_all fs::remove_file*3 fs::write*6 import:symlink symlink*2
-work/src/tracked/tests.rs fs::create_dir_all fs::remove_dir_all fs::symlink fs::write symlink*3
+work/src/clean.rs .set_len TempFile::new temp.write_all
+work/src/tracked/tests.rs fs::create_dir_all*2 fs::remove_dir_all fs::rename fs::symlink fs::write*2 symlink*3

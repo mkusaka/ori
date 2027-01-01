@@ -2,7 +2,7 @@ use super::Output;
 use crate::{Context, revision, stage::Snapshot, working};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use fori_index::Comparison;
-use fori_work::{Cleaner, Observation, Selection, Untracked, scan_pages};
+use fori_work::{Cleaner, Observation, ObservedRead, Selection, Untracked, scan_pages};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -147,9 +147,15 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
                 Comparison::ModeChanged | Comparison::TypeChanged => true,
                 Comparison::DataChanged if entry.stat.size != 0 || entry.mode == 0o160000 => true,
                 _ => {
-                    data.clear();
-                    cleaner.read(entry.path, &file, &mut data)?;
-                    hash_object::<H>(ObjectKind::Blob, &data)? != entry.id
+                    match cleaner.read_observed(entry.path, &file, &mut data)? {
+                        ObservedRead::Content(read) => {
+                            working::mode(&read.stat, Some(entry.mode), policy)? != entry.mode
+                                || hash_object::<H>(ObjectKind::Blob, &data)? != entry.id
+                        }
+                        ObservedRead::Changed(_) => true,
+                        // The lstat already succeeded; Git's content check treats a later read failure as modified.
+                        ObservedRead::Missing => true,
+                    }
                 }
             };
             if modified {

@@ -54,6 +54,14 @@ fn probe<H: HashKind>(
         split(|| probe(image, root, a, x, left), || probe(image, root, b, y, jobs - left))?;
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    if let Some(flags) = scan::nofollow_any() {
+        let sparse = image.extension(b"sdir").is_some();
+        return crate::tracked::probe_anchored(root, stats, flags, |n| {
+            let name = image.path(slots[n])?;
+            Ok((!sparse || !name.ends_with(b"/")).then_some(name))
+        });
+    }
     let mut parents = Parents::default();
     for (&slot, dst) in slots.iter().zip(stats) {
         let name = image.path(slot)?;

@@ -453,7 +453,7 @@ fn collect<H: HashKind>(
         }
         if !base.index.racy().is_empty() {
             let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
-            working::preflight_racy(&base, &mut cleaner)?;
+            working::preflight_observed(&base, &mut cleaner)?;
         }
     }
     // Commit previews and sparse refresh can write trees. Restrict optional
@@ -555,7 +555,12 @@ fn collect<H: HashKind>(
             &base,
             &store,
             &observed,
-            Some(Refresh::Status(opts.untracked, opts.ignore, if opts.preview { None } else { opts.paths.as_ref() })),
+            Some(Refresh::Status {
+                untracked: opts.untracked,
+                ignore: opts.ignore,
+                paths: if opts.preview { None } else { opts.paths.as_ref() },
+                observing: !opts.removing_worktree,
+            }),
             |slot, y, disk, sub| dirty.push((slot, y, disk, sub)),
             || Ok(()),
         )?;
@@ -698,7 +703,7 @@ fn collect<H: HashKind>(
         }
         records.retain(|r| r.x != b'.' || r.y != b'.' || r.stages.is_some());
     }
-    updates.filter_ran |= opts.renames.detect(ctx, &base, &store, &mut records, &names)?;
+    updates.filter_ran |= opts.renames.detect(ctx, &base, &store, &mut records, &names, !opts.removing_worktree)?;
     // Refresh filters can create files or stage paths. Collect untracked paths against
     // the original index after these effects, without replaying any conversion.
     if updates.filter_ran && opts.untracked != Untracked::No {
@@ -819,7 +824,7 @@ fn collect<H: HashKind>(
         } else {
             updates.force_write = false;
             let locked = working::LockedIndex::after_preflight(ctx, base)?;
-            let mut checked = locked.check(ctx, updates)?;
+            let mut checked = locked.check_observed(ctx, updates)?;
             checked.tree(ctx, &store)?;
             checked.publish(ctx)?;
         }
@@ -828,7 +833,8 @@ fn collect<H: HashKind>(
         && !updates.is_empty()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
     {
-        let mut checked = locked.check(ctx, updates)?;
+        let mut checked =
+            if opts.removing_worktree { locked.check(ctx, updates)? } else { locked.check_observed(ctx, updates)? };
         if let Some(rules) = sparse_rules {
             checked.recollapse(ctx, &rules)?;
         } else if expanded {
@@ -879,7 +885,7 @@ pub(super) fn refresh_unmerged<H: HashKind>(ctx: &Context<'_>, base: Snapshot<H>
     if !updates.is_empty()
         && let Some(held) = working::LockedIndex::optional(ctx, base)
     {
-        held.check(ctx, updates)?.refresh(ctx)?;
+        held.check_observed(ctx, updates)?.refresh(ctx)?;
     }
     Ok(())
 }
@@ -890,16 +896,17 @@ pub(super) fn refresh<H: HashKind>(
     store: &fori_odb::ObjectStore<H>,
     scan: &fori_work::Scan,
     untracked: Untracked,
+    observing: bool,
     changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
 ) -> Result<Updates<H>> {
-    refresh_after(ctx, base, store, scan, Some(Refresh::Status(untracked, None, None)), changed, || Ok(()))
-        .map(|(_, updates)| updates)
+    let refresh = Refresh::Status { untracked, ignore: None, paths: None, observing };
+    refresh_after(ctx, base, store, scan, Some(refresh), changed, || Ok(())).map(|(_, updates)| updates)
 }
 
 // Plain commit refreshes stat data only. It must not run a nested status
 // (or a submodule's filters) while holding the superproject index lock.
 pub(super) enum Refresh<'a> {
-    Status(Untracked, Option<Ignore>, Option<&'a fori_repo::Pathspec>),
+    Status { untracked: Untracked, ignore: Option<Ignore>, paths: Option<&'a fori_repo::Pathspec>, observing: bool },
     Commit,
     Checkout,
     UpdateIndex { really: bool, ignore_submodules: bool },
@@ -915,6 +922,11 @@ pub(super) fn refresh_after<H: HashKind, T>(
     reserve: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Updates<H>)> {
     let mut policy = working::policy(ctx)?;
+    // Unspecified refreshes are clean-worktree guards in the sequencer and pull.
+    let observing = matches!(
+        refresh,
+        Some(Refresh::Status { observing: true, .. } | Refresh::Commit | Refresh::UpdateIndex { .. })
+    );
     if matches!(refresh, Some(Refresh::Checkout)) {
         // Record the exact post-rename stat even when later comparisons ignore subsecond changes.
         policy.nanoseconds = true;
@@ -929,14 +941,14 @@ pub(super) fn refresh_after<H: HashKind, T>(
     if scan.tracked.len() != base.index.len() {
         return Err(Error::corrupt("worktree scan length"));
     }
-    let sparse = matches!(refresh, Some(Refresh::Status(..) | Refresh::Commit | Refresh::Checkout))
+    let sparse = matches!(refresh, Some(Refresh::Status { .. } | Refresh::Commit | Refresh::Checkout))
         && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let mut checks = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     // builtin/commit.c passes the status pathspec to refresh_index itself.
     // Filtering only the output would run clean filters on excluded paths.
     let mut selected = match refresh {
-        Some(Refresh::Status(_, _, Some(paths))) => Some(path_filter(ctx, base, store, Some(paths))?),
+        Some(Refresh::Status { paths: Some(paths), .. }) => Some(path_filter(ctx, base, store, Some(paths))?),
         _ => None,
     };
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
@@ -968,19 +980,19 @@ pub(super) fn refresh_after<H: HashKind, T>(
         {
             materialize(&mut updates, &entry, entry.stat);
             if matches!(refresh, Some(Refresh::UpdateIndex { .. })) {
-                let sub = submodule(ctx, entry.path, entry.id, Untracked::No, true)?;
+                let sub = submodule(ctx, entry.path, entry.id, Untracked::No, true, observing)?;
                 if sub != *b"S..." {
                     changed(slot, b'M', entry.mode, sub);
                 }
                 continue;
             }
-            let Some(Refresh::Status(untracked, explicit, _)) = refresh else { continue };
-            let ignore = submodules::policy(ctx, &base.index, entry.path, explicit)?;
+            let Some(Refresh::Status { untracked, ignore: explicit, .. }) = refresh else { continue };
+            let ignore = submodules::policy(ctx, &base.index, entry.path, explicit, observing)?;
             if ignore == Ignore::All {
                 continue;
             }
             let listing = ignore.listing(untracked, explicit);
-            let sub = submodule(ctx, entry.path, entry.id, listing, ignore == Ignore::Dirty)?;
+            let sub = submodule(ctx, entry.path, entry.id, listing, ignore == Ignore::Dirty, observing)?;
             if sub != *b"S..." {
                 changed(slot, b'M', entry.mode, sub);
             }
@@ -1010,16 +1022,24 @@ pub(super) fn refresh_after<H: HashKind, T>(
                         };
                         if entry.stat.size != 0
                             && entry.stat.size != file.stat.size
-                            && !cleaner.would_convert(entry.path)?
+                            && !(if observing {
+                                cleaner.would_convert_observed(entry.path)?
+                            } else {
+                                cleaner.would_convert(entry.path)?
+                            })
                         {
                             materialize(&mut updates, &entry, entry.stat);
                             changed(slot, b'M', disk, *b"N...");
                             continue;
                         }
                         if file.mode & 0o170000 == 0o100000 {
-                            cleaner.preflight(entry.path)?;
+                            if observing {
+                                cleaner.preflight_input(entry.path)?;
+                            } else {
+                                cleaner.preflight(entry.path)?;
+                            }
                         }
-                        checks.push((slot, file, disk, cmp, racy));
+                        checks.push((slot, file, cmp, racy));
                         continue;
                     }
                 }
@@ -1033,30 +1053,55 @@ pub(super) fn refresh_after<H: HashKind, T>(
     let Some(mut cleaner) = cleaner else {
         return Ok((held, updates));
     };
-    if checks.iter().all(|(_, _, _, cmp, racy)| *racy && *cmp == Comparison::Clean)
-        && let Some(matches) =
-            fori_work::compare_racy(&ctx.repo, &base.index, policy, &checks, |(slot, file, ..)| (*slot, Some(**file)))
+    if checks.iter().all(|(_, _, cmp, racy)| *racy && *cmp == Comparison::Clean)
+        && let Some(matches) = fori_work::compare_racy(
+            &ctx.repo,
+            &base.index,
+            policy,
+            &checks,
+            |(slot, file, ..)| (*slot, Some(**file)),
+            observing,
+        )
     {
-        for ((slot, _, disk, _, _), matched) in checks.into_iter().zip(matches) {
+        for ((slot, file, _, _), matched) in checks.into_iter().zip(matches) {
             updates.compared(slot);
             if !matched {
-                updates.push(base.index.entry(slot)?.path, Action::Racy);
-                changed(slot, b'M', disk, *b"N...");
+                let entry = base.index.entry(slot)?;
+                updates.push(entry.path, Action::Racy);
+                changed(slot, b'M', working::mode(file, Some(entry.mode), policy)?, *b"N...");
             }
         }
         return Ok((held, updates));
     }
+    use fori_work::ObservedRead;
     let mut data = Vec::new();
-    for (slot, file, disk, cmp, racy) in checks {
+    for (slot, file, cmp, racy) in checks {
         let entry = base.index.entry(slot)?;
-        data.clear();
         let prove = racy && cmp == Comparison::Clean && matches!(refresh, Some(Refresh::Commit));
-        let (read, raw) = cleaner.read_for_refresh(entry.path, file, &mut data, prove)?;
-        updates.filter_ran |= read.filter_ran;
+        let (read, raw) = if observing {
+            cleaner.read_observed_for_refresh(entry.path, file, &mut data, prove)?
+        } else {
+            let (read, raw) = cleaner.read_for_refresh(entry.path, file, &mut data, prove)?;
+            (ObservedRead::Content(read), raw)
+        };
         if racy {
             updates.compared(slot);
         }
-        if hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
+        let (read, disk) = match read {
+            ObservedRead::Content(read) => {
+                let disk = working::mode(&read.stat, Some(entry.mode), policy)?;
+                (Some(read), disk)
+            }
+            ObservedRead::Changed(actual) => (None, working::mode(&actual, Some(entry.mode), policy)?),
+            ObservedRead::Missing => (None, 0),
+        };
+        if let Some(read) = &read {
+            updates.filter_ran |= read.filter_ran;
+        }
+        if let Some(read) = read
+            && disk == entry.mode
+            && hash_object::<H>(ObjectKind::Blob, &data)? == entry.id
+        {
             if entry.flags.skip_worktree {
                 materialize(&mut updates, &entry, read.stat.stat);
             } else if cmp != Comparison::Clean {
@@ -1073,7 +1118,15 @@ pub(super) fn refresh_after<H: HashKind, T>(
         if racy && cmp == Comparison::Clean {
             updates.push(entry.path, Action::Racy);
         }
-        changed(slot, b'M', disk, *b"N...");
+        let code = if disk == 0 {
+            // Refresh already saw the stat; a failed content comparison is not an ignored initial ENOENT.
+            if matches!(refresh, Some(Refresh::UpdateIndex { .. })) { b'M' } else { b'D' }
+        } else if disk & 0o170000 != entry.mode & 0o170000 {
+            b'T'
+        } else {
+            b'M'
+        };
+        changed(slot, code, disk, *b"N...");
     }
     Ok((held, updates))
 }
@@ -1094,6 +1147,7 @@ fn submodule<H: HashKind>(
     id: Id<H>,
     listing: Untracked,
     ignore_dirty: bool,
+    observing: bool,
 ) -> Result<[u8; 4]> {
     let cwd = ctx.root()?.join(std::ffi::OsStr::from_bytes(path));
     let mut state = *b"S...";
@@ -1128,7 +1182,7 @@ fn submodule<H: HashKind>(
         if watch.active { watch.scan(&child.repo, &base, listing)? } else { scan(&child.repo, &base.index, listing)? };
     // A nested S..U is untracked all the way up, not a content change.
     let mut nested_untracked = false;
-    refresh(&child, &base, &store, &seen, listing, |_, _, _, sub| {
+    refresh(&child, &base, &store, &seen, listing, observing, |_, _, _, sub| {
         nested_untracked |= sub[3] == b'U';
         modified |= sub != *b"S..U";
     })?;

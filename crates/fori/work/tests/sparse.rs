@@ -72,7 +72,7 @@ fn collapsed() {
     // resolution. Reusing this slot also tests ordering across partitions.
     let slots = vec![image.slot(0).unwrap(); 512];
     let policy = repo.policies().unwrap().stat;
-    let compare = || fori_work::compare_racy(&repo, &image, policy, &slots, |slot| (*slot, None));
+    let compare = || fori_work::compare_racy(&repo, &image, policy, &slots, |slot| (*slot, None), true);
     assert_eq!(compare(), Some(vec![true; slots.len()]));
     fs::write("keep/.gitattributes", b"file filter=custom\n").unwrap();
     assert!(compare().is_none());

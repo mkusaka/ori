@@ -6,7 +6,7 @@ use crate::{
 use fori_core::{Error, HashKind, ObjectKind, Result, hash_object};
 use fori_diff::{Change, Item, text::rename::MAX_SCORE};
 use fori_odb::ObjectStore;
-use fori_work::Cleaner;
+use fori_work::{Cleaner, ObservedRead};
 
 // Unlike diff's option parser, status uses just the numeric prefix (diff.c:6316).
 pub(super) fn score(value: &[u8]) -> u16 {
@@ -62,6 +62,7 @@ impl Renames {
         store: &ObjectStore<H>,
         records: &mut Vec<Record<H>>,
         names: &[u8],
+        observing: bool,
     ) -> Result<bool> {
         if self.mode == Detection::Off {
             return Ok(false);
@@ -102,12 +103,30 @@ impl Renames {
                         })?);
                     }
                     let cleaner = cleaner.as_mut().ok_or_else(bad)?;
-                    let stat = cleaner.stat(path)?.ok_or_else(|| Error::invalid("rename destination disappeared"))?;
-                    data.clear();
-                    filtered |= cleaner.read(path, &stat, &mut data)?.filter_ran;
-                    let id = hash_object(ObjectKind::Blob, &data)?;
-                    queue.remember(id, &data);
-                    Item { mode: r.disk, id }
+                    let stat = cleaner.stat(path)?;
+                    let read = if observing {
+                        match stat {
+                            Some(stat) => cleaner.read_observed(path, &stat, &mut data)?,
+                            None => ObservedRead::Missing,
+                        }
+                    } else {
+                        let stat = stat.ok_or_else(|| Error::invalid("rename destination disappeared"))?;
+                        ObservedRead::Content(cleaner.read(path, &stat, &mut data)?)
+                    };
+                    match read {
+                        ObservedRead::Content(read) => {
+                            filtered |= read.filter_ran;
+                            let id = hash_object(ObjectKind::Blob, &data)?;
+                            queue.remember(id, &data);
+                            Item { mode: r.disk, id }
+                        }
+                        ObservedRead::Missing => {
+                            records[i].y = b'D';
+                            records[i].disk = 0;
+                            continue;
+                        }
+                        ObservedRead::Changed(_) => continue,
+                    }
                 } else {
                     Item { mode: r.disk, id: r.index.id }
                 };

@@ -517,6 +517,15 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     for (path, original) in specs.iter().zip(&opts.paths) {
         guard_gitlinks(&base, path, Some(original))?;
     }
+    // Reject a busy index before a full scan, without changing its directory
+    // timestamp before conversion preflight. Absence is not a reservation.
+    if specs.is_empty()
+        && let Some(locked) = fori_core::Lock::index_lock_conflict(&ctx.repo.layout.index_file)
+    {
+        working::check_write_config(ctx)?;
+        ctx.storage()?;
+        return Err(locked);
+    }
     if ctx.repo.config.raw("core.fsmonitor").is_some() {
         crate::effects::index::check_write_config(ctx)?;
     }

@@ -108,8 +108,19 @@ pub(crate) fn tracked_only<H: HashKind>(
     }
     let mut cursor = index.cursor();
     cursor.seek(start)?;
-    let mut stack = Parents::default();
     let sparse = index.extension(b"sdir").is_some();
+    #[cfg(target_os = "macos")]
+    if let Some(flags) = crate::scan::nofollow_any() {
+        return probe_anchored(root, out, flags, |n| {
+            let n = start + n;
+            if cursor.position() != n {
+                cursor.seek(n)?;
+            }
+            let name = cursor.advance_path()?.ok_or_else(|| Error::corrupt("short index"))?;
+            Ok((!sparse || !name.ends_with(b"/")).then_some(name))
+        });
+    }
+    let mut stack = Parents::default();
     for slot in out {
         let name = cursor.advance_path()?.ok_or_else(|| Error::corrupt("short index"))?;
         // sparse() validated collapsed directories before starting workers.
@@ -119,6 +130,105 @@ pub(crate) fn tracked_only<H: HashKind>(
     }
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct ProbeGroup<'a> {
+    head: Option<&'a [u8]>,
+    start: usize,
+    initial: Option<rustix::fs::Stat>,
+    anchor: Option<crate::scan::StatAnchor>,
+    retry: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl ProbeGroup<'_> {
+    fn finish<'a>(
+        self,
+        root: &OwnedFd,
+        out: &mut [Option<FileStat>],
+        end: usize,
+        path_at: &mut impl FnMut(usize) -> Result<Option<&'a [u8]>>,
+    ) -> Result<()> {
+        let Some((anchor, name)) = self.anchor.zip(self.head) else { return Ok(()) };
+        if !self.retry && anchor.recheck(root, name).is_some() {
+            return Ok(());
+        }
+        // Do not expose any of the stale group's observations. One ordinary
+        // lookup per slot is enough, even when the parent keeps changing.
+        drop(anchor);
+        let mut fresh = Parents::default();
+        for (i, dst) in out[self.start..end].iter_mut().enumerate() {
+            *dst = match path_at(self.start + i)? {
+                Some(path) => fresh.stat(root, path)?,
+                None => None,
+            };
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn probe_anchored<'a>(
+    root: &OwnedFd,
+    out: &mut [Option<FileStat>],
+    flags: AtFlags,
+    mut path_at: impl FnMut(usize) -> Result<Option<&'a [u8]>>,
+) -> Result<()> {
+    let mut direct = Parents::default();
+    let mut group = ProbeGroup::default();
+    let len = out.len();
+    for i in 0..len {
+        let path = path_at(i)?;
+        let head = path.and_then(|p| memchr::memchr(b'/', p).map(|slash| &p[..slash]));
+        if head != group.head {
+            group.finish(root, out, i, &mut path_at)?;
+            group = ProbeGroup { head, start: i, ..ProbeGroup::default() };
+            if let Some((head, path)) = head.zip(path) {
+                RepoPath::new(path)?;
+                group.initial = statat(root, head, flags).ok();
+            }
+            direct = Parents::default();
+        }
+        let Some(path) = path else {
+            out[i] = None;
+            continue;
+        };
+        // Tiny groups cost less to probe directly than to open.
+        if let Some(head) = head
+            && i - group.start == 31
+        {
+            RepoPath::new(path)?;
+            group.anchor = crate::scan::StatAnchor::open(root, head).ok();
+            // The direct observations before promotion must belong to the same parent.
+            if let Some(anchor) = &group.anchor {
+                group.retry = !group.initial.is_some_and(|initial| {
+                    (initial.st_dev, initial.st_ino) == (anchor.stat.st_dev, anchor.stat.st_ino)
+                });
+            }
+        }
+        if let Some((anchor, head)) = group.anchor.as_ref().zip(head) {
+            if group.retry {
+                continue;
+            }
+            RepoPath::new(path)?;
+            let name = path.get(head.len() + 1..).ok_or_else(bad)?;
+            match statat(&anchor.fd, name, flags) {
+                Ok(s) => out[i] = Some(s.into()),
+                Err(Errno::NOENT | Errno::NOTDIR) => out[i] = None,
+                Err(Errno::LOOP) => match direct.stat(root, path) {
+                    Ok(stat) => out[i] = stat,
+                    Err(_) => group.retry = true,
+                },
+                Err(_) => group.retry = true,
+            }
+        } else {
+            out[i] = direct.stat(root, path)?;
+        }
+    }
+    group.finish(root, out, len, &mut path_at)
+}
+
 #[derive(Default)]
 pub(crate) struct Parents {
     prefix: Vec<u8>,

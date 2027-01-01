@@ -7,7 +7,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use fori_diff::{Change, Intent, Item, staged};
 use fori_index::{Comparison, StatOptions};
 use fori_repo::Repository;
-use fori_work::{Cleaner, Observation, Selection, Untracked, scan_pages};
+use fori_work::{Cleaned, Cleaner, FileStat, Observation, ObservedRead, Selection, Untracked, scan_pages};
 
 // Revision counts are parsed first; named stages in the remaining arguments win.
 pub(super) fn stage_args(args: &mut std::borrow::Cow<'_, [std::ffi::OsString]>) -> Result<(Option<u8>, bool)> {
@@ -77,13 +77,14 @@ pub(super) fn blob<H: HashKind>(
     ctx: &crate::Context<'_>,
     store: &fori_odb::ObjectStore<H>,
     path: &[u8],
-) -> Result<(Item<H>, Vec<u8>)> {
+) -> Result<(Item<H>, Vec<u8>, u32)> {
     let base = crate::ls_files::snapshot::<H>(&ctx.repo)?;
     let stat = match fori_work::literal(&ctx.repo, &base.index, path, Untracked::Unfiltered)? {
         fori_work::Literal::Tracked { stat: Some(file), .. } | fori_work::Literal::Untracked(file) => file,
         _ => return Err(Error::invalid("expected a worktree file")),
     };
-    let mode = working::mode(&stat, None, working::policy(ctx)?)?;
+    let policy = working::policy(ctx)?;
+    let initial_mode = working::mode(&stat, None, policy)?;
     let mut reader = store.reader();
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
         if reader.read(id, buf)? != ObjectKind::Blob {
@@ -92,8 +93,30 @@ pub(super) fn blob<H: HashKind>(
         Ok(())
     })?;
     let mut bytes = Vec::new();
-    cleaner.read(path, &stat, &mut bytes)?;
-    Ok((Item { id: hash_object(ObjectKind::Blob, &bytes)?, mode }, bytes))
+    let (item, read) = read_side(&mut cleaner, path, &stat, (initial_mode, policy, false), &mut bytes)?;
+    let item = if read.is_some() { item } else { None };
+    Ok((item.unwrap_or(Item { id: Id::null(), mode: 0 }), bytes, initial_mode))
+}
+
+fn read_side<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+    cleaner: &mut Cleaner<'_, H, F>,
+    path: &[u8],
+    file: &FileStat,
+    (prior, policy, verify): (u32, StatOptions, bool),
+    bytes: &mut Vec<u8>,
+) -> Result<(Option<Item<H>>, Option<Cleaned>)> {
+    let read = if verify {
+        ObservedRead::Content(cleaner.read(path, file, bytes)?)
+    } else {
+        cleaner.read_observed(path, file, bytes)?
+    };
+    let (stat, read) = match read {
+        ObservedRead::Content(read) => (read.stat, Some(read)),
+        ObservedRead::Changed(stat) => (stat, None),
+        ObservedRead::Missing => return Ok((None, None)),
+    };
+    let mode = working::mode(&stat, Some(prior), policy)?;
+    Ok((Some(Item { mode, id: hash_object(ObjectKind::Blob, bytes)? }), read))
 }
 
 pub(super) struct Plans<H: HashKind> {
@@ -117,6 +140,7 @@ pub(super) fn compare<H: HashKind>(
     tree: Option<Id<H>>,
     base: stage::Snapshot<H>,
 ) -> Result<Plans<H>> {
+    let verify = output.opts.verify_worktree;
     let plumbing_selection = matches!(command, Command::Files | Command::Index)
         && (output.opts.rotate.is_some() || !output.opts.find_objects.is_empty());
     let mut plans = Plans { parent: None, children: Vec::new() };
@@ -244,7 +268,7 @@ pub(super) fn compare<H: HashKind>(
                         && matches!(obs, Observation::Present(_))
                         && (output.opts.bodies() || output.opts.detection != super::Detection::Off)
                         && matches!(
-                            source.cleaner.attributes(path, false)?.get(b"filter"),
+                            source.cleaner.indexed_attributes(path)?.get(b"filter"),
                             fori_repo::Attribute::Value(_)
                         )
                     {
@@ -277,8 +301,9 @@ pub(super) fn compare<H: HashKind>(
                                 bytes.push(b'\n');
                                 0o160000
                             } else {
-                                source.cleaner.read(path, &f, &mut bytes)?;
-                                working::mode(&f, Some(e.mode), policy)?
+                                read_side(&mut source.cleaner, path, &f, (e.mode, policy, verify), &mut bytes)?
+                                    .0
+                                    .map_or(0, |item| item.mode)
                             }
                         } else {
                             0
@@ -337,27 +362,27 @@ pub(super) fn compare<H: HashKind>(
                         };
                         let search = output.opts.pickaxe.is_some();
                         if (side.is_some() || search)
-                            && let Some(item) = &mut change.after
-                            && item.mode != 0o160000
+                            && change.after.is_some_and(|item| item.mode != 0o160000)
                             && let Observation::Present(file) = obs
                         {
-                            bytes.clear();
-                            source.cleaner.read(path, &file, &mut bytes)?;
-                            item.id = hash_object(ObjectKind::Blob, &bytes)?;
-                            output.queue.remember(item.id, &bytes);
-                            conflict_item = Some(*item);
-                            if let Some(side) = side {
-                                let equal = item.id == side.id && item.mode == side.mode;
-                                if equal && auto && !search {
-                                    item.id = Id::null();
-                                } else if output.opts.reverse || equal {
-                                    change.before = Some(*item);
+                            change.after =
+                                read_side(&mut source.cleaner, path, &file, (e.mode, policy, verify), &mut bytes)?.0;
+                            if let Some(item) = &mut change.after {
+                                output.queue.remember(item.id, &bytes);
+                                conflict_item = Some(*item);
+                                if let Some(side) = side {
+                                    let equal = item.id == side.id && item.mode == side.mode;
+                                    if equal && auto && !search {
+                                        item.id = Id::null();
+                                    } else if output.opts.reverse || equal {
+                                        change.before = Some(*item);
+                                    }
                                 }
                             }
                         }
                         if output.opts.detection != super::Detection::Off
                             && conflict_item.is_none()
-                            && after.is_some_and(|item| item.mode != 0o160000)
+                            && change.after.is_some_and(|item| item.mode != 0o160000)
                             && let Observation::Present(file) = obs
                         {
                             candidates.push((output.queue.pairs.len(), slot, file));
@@ -383,6 +408,7 @@ pub(super) fn compare<H: HashKind>(
                 }
             }
             let mut unknown = false;
+            let mut raced = false;
             let mut dirty = *b"..";
             let mut ignore = crate::status::submodules::Ignore::Untracked;
             if e.mode == 0o160000 || before.is_some_and(|i| i.mode == 0o160000) {
@@ -439,7 +465,7 @@ pub(super) fn compare<H: HashKind>(
                     if plumbing_selection
                         && (detection || opts.bodies() || raw_id || cmp == Comparison::Clean)
                         && matches!(
-                            source.cleaner.attributes(path, false)?.get(b"filter"),
+                            source.cleaner.indexed_attributes(path)?.get(b"filter"),
                             fori_repo::Attribute::Value(_)
                         )
                     {
@@ -471,29 +497,38 @@ pub(super) fn compare<H: HashKind>(
                         )?;
                         continue;
                     }
-                    bytes.clear();
-                    let read = source.cleaner.read(path, &f, &mut bytes)?;
-                    let id = hash_object::<H>(ObjectKind::Blob, &bytes)?;
-                    if refresh && auto && e.stage == 0 && !e.flags.intent_to_add {
-                        updates.filter_ran |= read.filter_ran;
-                        if cmp == Comparison::Clean {
-                            updates.compared(slot);
-                        } else if id == e.id && mode == e.mode && before == Some(Item { mode, id }) {
-                            updates.push(path, working::Action::Refresh(read.stat.stat));
+                    let (after, read) = read_side(&mut source.cleaner, path, &f, (e.mode, policy, verify), &mut bytes)?;
+                    if let Some(item) = after {
+                        raced = read.is_none();
+                        if refresh
+                            && auto
+                            && e.stage == 0
+                            && !e.flags.intent_to_add
+                            && let Some(read) = read
+                        {
+                            updates.filter_ran |= read.filter_ran;
+                            if cmp == Comparison::Clean {
+                                updates.compared(slot);
+                            } else if item.id == e.id && item.mode == e.mode && before == after {
+                                updates.push(path, working::Action::Refresh(read.stat.stat));
+                            }
+                        }
+                        if !auto && e.stage != 0 && before == after && opts.names != super::Names::None {
+                            output.selected(Change { path, before, after, unmerged: false }, true)?;
+                            continue;
+                        }
+                        unknown = raced
+                            || item.id != e.id
+                            || item.mode != e.mode
+                            || e.flags.intent_to_add
+                            || !auto && cmp != Comparison::Clean;
+                        if (before != after || raced)
+                            && (output.opts.bodies() || output.opts.detection != super::Detection::Off)
+                        {
+                            output.queue.remember(item.id, &bytes);
                         }
                     }
-                    if !auto && e.stage != 0 && before == Some(Item { mode, id }) && opts.names != super::Names::None {
-                        output.selected(Change { path, before, after: before, unmerged: false }, true)?;
-                        continue;
-                    }
-                    unknown =
-                        id != e.id || mode != e.mode || e.flags.intent_to_add || !auto && cmp != Comparison::Clean;
-                    if before != Some(Item { mode, id })
-                        && (output.opts.bodies() || output.opts.detection != super::Detection::Off)
-                    {
-                        output.queue.remember(id, &bytes);
-                    }
-                    Some(Item { mode, id })
+                    after
                 }
             } else {
                 None
@@ -501,7 +536,7 @@ pub(super) fn compare<H: HashKind>(
             // diff-index -m compares missing paths as if their indexed
             // content were checked out. Staged edits still produce pairs.
             let after = after.or_else(|| output.opts.match_missing.then_some(Item { mode: e.mode, id: e.id }));
-            if before != after || dirty != *b".." {
+            if before != after || raced || dirty != *b".." {
                 output.with_dirty(Change { path, before, after, unmerged: false }, unknown, dirty)?;
             }
         }
@@ -558,20 +593,32 @@ pub(super) fn compare<H: HashKind>(
             }
         }
         for (i, slot, file) in candidates {
-            bytes.clear();
-            let read = source.cleaner.read(base.index.path(slot)?, &file, &mut bytes)?;
-            updates.filter_ran |= read.filter_ran;
-            let id = hash_object(ObjectKind::Blob, &bytes)?;
+            let entry = base.index.entry(slot)?;
+            let (item, read) =
+                read_side(&mut source.cleaner, entry.path, &file, (entry.mode, policy, verify), &mut bytes)?;
+            let raced = item.is_some() && read.is_none();
+            updates.filter_ran |= read.is_some_and(|read| read.filter_ran);
             let pair = output.queue.pairs.get_mut(i).ok_or_else(|| Error::corrupt("missing worktree candidate"))?;
+            let side = item.unwrap_or(Item { mode: 0, id: Id::null() });
             if output.opts.reverse && pair.status != b'U' {
-                pair.old.id = id;
+                pair.old = side;
             } else {
-                pair.new.id = id;
+                pair.new = side;
             }
-            if pair.old == pair.new {
+            if pair.status != b'U' && pair.old == pair.new && !raced {
                 pair.status = b'=';
             } else {
-                output.queue.remember(id, &bytes);
+                if pair.status != b'U' {
+                    pair.status = stage::letter(Change {
+                        path: entry.path,
+                        before: (pair.old.mode != 0).then_some(pair.old),
+                        after: (pair.new.mode != 0).then_some(pair.new),
+                        unmerged: false,
+                    });
+                }
+                if let Some(item) = item {
+                    output.queue.remember(item.id, &bytes);
+                }
             }
         }
     }
@@ -580,15 +627,25 @@ pub(super) fn compare<H: HashKind>(
     }
     for (slot, file) in outside {
         let entry = base.index.entry(slot)?;
-        bytes.clear();
-        if let Ok(read) = source.cleaner.read(entry.path, &file, &mut bytes) {
+        let read = if verify {
+            source.cleaner.read(entry.path, &file, &mut bytes).map(ObservedRead::Content)
+        } else {
+            source.cleaner.read_observed(entry.path, &file, &mut bytes)
+        };
+        if let Ok(ObservedRead::Content(read)) = read {
             updates.filter_ran |= read.filter_ran;
-            if hash_object::<H>(ObjectKind::Blob, &bytes)? == entry.id {
+            if working::mode(&read.stat, Some(entry.mode), policy)? == entry.mode
+                && hash_object::<H>(ObjectKind::Blob, &bytes)? == entry.id
+            {
                 updates.push(entry.path, working::Action::Refresh(read.stat.stat));
             }
         }
     }
-    working::preflight_racy(&base, &mut source.cleaner)?;
+    if verify {
+        working::preflight_racy(&base, &mut source.cleaner)?;
+    } else {
+        working::preflight_observed(&base, &mut source.cleaner)?;
+    }
     drop(source);
     plans.parent = Some(Refresh { base, updates });
     Ok(plans)

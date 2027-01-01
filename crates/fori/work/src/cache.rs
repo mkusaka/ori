@@ -227,6 +227,20 @@ impl Stats {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct CachedProbe<'a> {
+    fd: rustix::fd::BorrowedFd<'a>,
+    flags: fs::AtFlags,
+    anchored: Option<&'a mut bool>,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) enum Subtree {
+    Hit,
+    Miss,
+    Replay,
+}
+
 pub(crate) struct Recorder<'a, H: HashKind> {
     stats: Stats,
     image: &'a Image<H>,
@@ -308,16 +322,20 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         slots: &mut [Option<FileStat>],
         scratch: &mut Vec<u8>,
         flags: fs::AtFlags,
-    ) -> bool {
-        let Some(parent) = self.parent.filter(|_| self.old.is_some() && !self.invalid) else { return false };
+        anchor: bool,
+    ) -> Subtree {
+        let Some(parent) = self.parent.filter(|_| self.old.is_some() && !self.invalid) else { return Subtree::Miss };
         scratch.clear();
-        if let Some(row) = self.cached_subtree(parent, fd, dir, slots, scratch, flags) {
+        let mut anchored = false;
+        let probe =
+            CachedProbe { fd, flags, anchored: (anchor && dir.end - dir.start >= 1024).then_some(&mut anchored) };
+        if let Some(row) = self.cached_subtree(parent, probe, dir, slots, scratch) {
             self.rows.push(row);
-            true
+            Subtree::Hit
         } else {
             // The ordinary walk may find a directory gone after an earlier probe.
             slots.fill(None);
-            false
+            if anchored { Subtree::Replay } else { Subtree::Miss }
         }
     }
 
@@ -325,11 +343,10 @@ impl<'a, H: HashKind> Recorder<'a, H> {
     fn cached_subtree(
         &self,
         parent: usize,
-        fd: rustix::fd::BorrowedFd<'_>,
+        probe: CachedProbe<'_>,
         dir: &crate::tracked::Directory<'_>,
         slots: &mut [Option<FileStat>],
         scratch: &mut Vec<u8>,
-        flags: fs::AtFlags,
     ) -> Option<Row<H>> {
         let cache = self.old?;
         let pos = cache.child(parent, dir.name)?;
@@ -344,20 +361,40 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         {
             return None;
         }
+        let CachedProbe { fd, flags, anchored } = probe;
         let base = scratch.len();
-        scratch.extend_from_slice(dir.name);
-        let s = fs::statat(fd, scratch.as_slice(), flags).ok()?;
+        // Many concurrent lookups contend on the starting vnode. Pin wide
+        // subtrees once to avoid walking their common prefix for every file.
+        let bound = anchored.and_then(|used| {
+            let bound = scan::StatAnchor::open(fd, dir.name).ok()?;
+            *used = true;
+            Some(bound)
+        });
+        let s = if let Some(bound) = &bound {
+            bound.stat
+        } else {
+            scratch.extend_from_slice(dir.name);
+            let s = fs::statat(fd, scratch.as_slice(), flags).ok()?;
+            scratch.push(b'/');
+            s
+        };
         if fs::FileType::from_raw_mode(s.st_mode) != fs::FileType::Directory || FileStat::from(s).stat != stat {
             return None;
         }
-        scratch.push(b'/');
-        if !dir.cached_files(fd, slots, scratch, flags) {
+        let child_fd = bound.as_ref().map_or(fd, |bound| bound.fd.as_fd());
+        if !dir.cached_files(child_fd, slots, scratch, flags) {
             return None;
         }
         let mut children = Vec::with_capacity(dir.children.len());
         for child in &dir.children {
             let range = child.start - dir.start..child.end - dir.start;
-            children.push(self.cached_subtree(pos, fd, child, &mut slots[range], scratch, flags)?);
+            let probe = CachedProbe { fd: child_fd, flags, anchored: None };
+            children.push(self.cached_subtree(pos, probe, child, &mut slots[range], scratch)?);
+        }
+        if let Some(bound) = bound
+            && FileStat::from(bound.recheck(fd, dir.name)?).stat != stat
+        {
+            return None;
         }
         scratch.truncate(base);
         Some(Row { name: dir.name.into(), stat, ignore: None, check_only: false, files: Vec::new(), children })

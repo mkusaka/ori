@@ -72,6 +72,26 @@ pub fn open_beneath(root: impl AsFd, name: &[u8]) -> Option<rustix::io::Result<O
         Err(_) => None,
     }
 }
+#[cfg(target_os = "macos")]
+pub(crate) struct StatAnchor {
+    pub(crate) fd: OwnedFd,
+    pub(crate) stat: fs::Stat,
+}
+
+#[cfg(target_os = "macos")]
+impl StatAnchor {
+    pub(crate) fn open(parent: impl AsFd, name: &[u8]) -> rustix::io::Result<Self> {
+        let fd = fs::openat(parent, name, flags() | OFlags::DIRECTORY, Mode::empty())?;
+        let stat = fs::fstat(&fd)?;
+        Ok(Self { fd, stat })
+    }
+
+    pub(crate) fn recheck(&self, parent: impl AsFd, name: &[u8]) -> Option<fs::Stat> {
+        let now = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        ((now.st_dev, now.st_ino) == (self.stat.st_dev, self.stat.st_ino)).then_some(now)
+    }
+}
+
 pub(crate) fn path(name: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(name))
 }
@@ -217,6 +237,8 @@ struct Walk<'r, 'a, H: HashKind> {
     unicode: fori_repo::Precompose,
     #[cfg(target_os = "macos")]
     composed: String,
+    #[cfg(target_os = "macos")]
+    anchors: bool,
     prefix: Vec<u8>,
     scratch: Vec<u8>,
     #[cfg(target_os = "linux")]
@@ -255,6 +277,8 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 unicode: self.unicode,
                 #[cfg(target_os = "macos")]
                 composed: String::new(),
+                #[cfg(target_os = "macos")]
+                anchors: self.anchors,
                 prefix: self.prefix.clone(),
                 scratch: Vec::new(),
                 #[cfg(target_os = "linux")]
@@ -279,22 +303,39 @@ impl<H: HashKind> Walk<'_, '_, H> {
         let len = self.prefix.len();
         for sub in dirs {
             #[cfg(target_os = "macos")]
-            if let Some(cache) = &mut self.cache
+            let replay = if let Some(cache) = &mut self.cache
                 && let Some(flags) = nofollow_any()
-                && cache.clean_subtree(
+            {
+                match cache.clean_subtree(
                     fd,
                     sub,
                     &mut slots[sub.start - start..sub.end - start],
                     &mut self.scratch,
                     flags,
-                )
-            {
-                continue;
-            }
+                    self.anchors,
+                ) {
+                    crate::cache::Subtree::Hit => continue,
+                    crate::cache::Subtree::Miss => false,
+                    crate::cache::Subtree::Replay => true,
+                }
+            } else {
+                false
+            };
             if let Some(child) = child(fd, sub.name)? {
                 self.prefix.extend_from_slice(sub.name);
                 let range = sub.start - start..sub.end - start;
-                self.visit(child, sub, &mut slots[range], depth, budget)?;
+                #[cfg(target_os = "macos")]
+                let anchors = {
+                    let previous = self.anchors;
+                    self.anchors &= !replay;
+                    previous
+                };
+                let visited = self.visit(child, sub, &mut slots[range], depth, budget);
+                #[cfg(target_os = "macos")]
+                {
+                    self.anchors = anchors;
+                }
+                visited?;
                 self.prefix.truncate(len)
             }
         }
@@ -780,6 +821,8 @@ impl<'r, 'a, H: HashKind> Walk<'r, 'a, H> {
             unicode: fori_repo::Precompose::new(&repo.config)?,
             #[cfg(target_os = "macos")]
             composed: String::new(),
+            #[cfg(target_os = "macos")]
+            anchors: true,
             prefix: Vec::new(),
             scratch: Vec::new(),
             #[cfg(target_os = "linux")]

@@ -23,6 +23,13 @@ pub struct Cleaned {
     pub filter_ran: bool,
     pub stat: FileStat,
 }
+
+pub enum ObservedRead {
+    Content(Cleaned),
+    Missing,
+    Changed(FileStat),
+}
+
 type Previous<'a> = (&'a crate::checkout::Worktree, &'a HashSet<Vec<u8>>);
 type Reader<H> = fn(&Id<H>, &mut Vec<u8>) -> Result<()>;
 type ObjectReader<'a, H> = &'a (dyn Fn(&Id<H>, &mut Vec<u8>) -> Result<fori_core::ObjectKind> + Sync);
@@ -257,6 +264,20 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     /// Like `read_raw`, but report the observed type even when the file was
     /// skipped. Callers can diagnose a symlink without a second lookup.
     pub fn read_raw_stat(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<Option<FileStat>> {
+        Ok(self.read_raw_inner(name, out)?)
+    }
+    /// A raw read used only to decide whether an index stat still describes the input.
+    pub fn read_raw_observed(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<Option<FileStat>> {
+        match self.read_raw_inner(name, out) {
+            Ok(Some(stat)) if self.rooted(name, stat)? => Ok(Some(stat)),
+            Ok(_) | Err(ReadError::Raced(_)) => {
+                out.clear();
+                Ok(None)
+            }
+            Err(ReadError::Other(e)) => Err(e),
+        }
+    }
+    fn read_raw_inner(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<Option<FileStat>, ReadError> {
         out.clear();
         let Some(leaf) = self.find_parent(name)? else { return Ok(None) };
         let fd = self.fd()?;
@@ -307,25 +328,30 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         crate::encoding::Encoding::select(&self.checkout_attributes(name)?).map(|_| ())
     }
     pub fn would_convert(&mut self, name: &[u8]) -> Result<bool> {
-        use fori_repo::Attribute;
         self.parent(name)?;
+        Ok(self.converts(name))
+    }
+    pub fn would_convert_observed(&mut self, name: &[u8]) -> Result<bool> {
+        self.indexed_parents(name)?;
+        Ok(self.converts(name))
+    }
+    fn converts(&mut self, name: &[u8]) -> bool {
+        use fori_repo::Attribute;
         let attrs = self.attrs.query(name, false);
         if attrs.get(b"ident") == Attribute::Set
             || matches!(attrs.get(b"filter"), Attribute::Value(_))
             || attrs.get(b"working-tree-encoding") != Attribute::Unspecified
         {
-            return Ok(true);
+            return true;
         }
         for key in [b"text".as_slice(), b"crlf"] {
             match attrs.get(key) {
-                Attribute::Unset => return Ok(false),
-                Attribute::Set | Attribute::Value(b"auto" | b"input") => return Ok(true),
+                Attribute::Unset => return false,
+                Attribute::Set | Attribute::Value(b"auto" | b"input") => return true,
                 _ => (),
             }
         }
-        Ok(matches!(attrs.get(b"eol"), Attribute::Value(b"lf" | b"crlf"))
-            || self.conversion.input
-            || self.conversion.auto)
+        matches!(attrs.get(b"eol"), Attribute::Value(b"lf" | b"crlf")) || self.conversion.input || self.conversion.auto
     }
     /// For a sorted pass with no intervening filters or worktree edits.
     /// A sibling can reuse both the open directory and its attributes.
@@ -418,7 +444,65 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     ) -> Result<(Cleaned, Option<Id<H>>)> {
         let leaf = self.parent(name)?;
         let accept = |file: &FileStat| self.writing || file.mode == expected.mode;
-        let mut stat = stable_read(self.fd()?, leaf, name, expected.mode, accept, out)?;
+        let stat = stable_read(self.fd()?, leaf, name, expected.mode, accept, out)?;
+        self.convert_read(name, stat, out, prove)
+    }
+
+    // A cached parent descriptor may still lead into a renamed directory.
+    fn rooted(&self, name: &[u8], stat: FileStat) -> Result<bool> {
+        if self.base.is_empty() {
+            return Ok(true);
+        }
+        let (_, root) = self.dirs.first().ok_or_else(|| Error::invalid("missing worktree directory"))?;
+        Ok(crate::tracked::Parents::default().stat(root, name)? == Some(stat))
+    }
+
+    /// Observe a file for comparison, not as proof for a destructive write.
+    /// Reopen from the root once when the scan no longer describes the path.
+    pub fn read_observed(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<ObservedRead> {
+        self.read_observed_for_refresh(name, expected, out, false).map(|(read, _)| read)
+    }
+
+    pub fn read_observed_for_refresh(
+        &mut self,
+        name: &[u8],
+        expected: &FileStat,
+        out: &mut Vec<u8>,
+        prove: bool,
+    ) -> Result<(ObservedRead, Option<Id<H>>)> {
+        let mut expected = *expected;
+        let mut retry = true;
+        loop {
+            if matches!(expected.mode & 0o170000, 0o100000 | 0o120000)
+                && let Some(leaf) = self.find_parent(name)?
+            {
+                match stable_read(self.fd()?, leaf, name, expected.mode, |f| f.mode == expected.mode, out) {
+                    Ok(stat) if self.rooted(name, stat)? => {
+                        let (read, raw) = self.convert_read(name, stat, out, prove)?;
+                        return Ok((ObservedRead::Content(read), raw));
+                    }
+                    Ok(_) | Err(ReadError::Raced(_)) => (),
+                    Err(ReadError::Other(e)) => return Err(e),
+                }
+            }
+            out.clear();
+            let Some(now) = self.stat(name)?.filter(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000)) else {
+                return Ok((ObservedRead::Missing, None));
+            };
+            if !std::mem::take(&mut retry) {
+                return Ok((ObservedRead::Changed(now), None));
+            }
+            expected = now;
+        }
+    }
+
+    fn convert_read(
+        &mut self,
+        name: &[u8],
+        mut stat: FileStat,
+        out: &mut Vec<u8>,
+        prove: bool,
+    ) -> Result<(Cleaned, Option<Id<H>>)> {
         let raw = prove.then(|| fori_core::hash_object(fori_core::ObjectKind::Blob, out)).transpose()?;
         let filter_ran = stat.mode & 0o170000 == 0o100000 && self.convert(name, out)?;
         // A filter can rewrite its own input and restore its mtime. Compare
@@ -433,6 +517,36 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
 fn changed() -> Error {
     Error::invalid("worktree file changed during read")
 }
+enum ReadError {
+    Raced(Error),
+    Other(Error),
+}
+impl From<ReadError> for Error {
+    fn from(value: ReadError) -> Self {
+        match value {
+            ReadError::Raced(e) | ReadError::Other(e) => e,
+        }
+    }
+}
+impl From<Error> for ReadError {
+    fn from(value: Error) -> Self {
+        Self::Other(value)
+    }
+}
+impl ReadError {
+    fn lookup(op: &'static str, name: &[u8], cause: Errno) -> Self {
+        let err = Error::io(op, path(name), cause.into());
+        if matches!(cause, Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::ISDIR)
+            || op == "readlink" && cause == Errno::INVAL
+            || op == "open" && matches!(cause, Errno::NXIO | Errno::NODEV)
+        {
+            Self::Raced(err)
+        } else {
+            Self::Other(err)
+        }
+    }
+}
+
 // Retry only before a filter can observe the input. Add takes executable
 // permissions from the stable descriptor, not the earlier scan.
 fn stable_read(
@@ -442,19 +556,18 @@ fn stable_read(
     mode: u32,
     accept: impl Fn(&FileStat) -> bool,
     out: &mut Vec<u8>,
-) -> Result<FileStat> {
-    let current =
-        || fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", path(name), e.into()));
+) -> Result<FileStat, ReadError> {
+    let current = || fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| ReadError::lookup("stat", name, e));
     for _ in 0..3 {
         out.clear();
         match mode & 0o170000 {
             0o120000 => {
                 let before = current()?;
                 if FileStat::from(before).mode != mode {
-                    return Err(changed());
+                    return Err(ReadError::Raced(changed()));
                 }
                 *out = fs::readlinkat(fd, leaf, std::mem::take(out))
-                    .map_err(|e| Error::io("readlink", path(name), e.into()))?
+                    .map_err(|e| ReadError::lookup("readlink", name, e))?
                     .into_bytes();
                 if unchanged(before, current()?) {
                     return Ok(before.into());
@@ -462,12 +575,12 @@ fn stable_read(
             }
             0o100000 => {
                 let file = fs::openat(fd, leaf, flags() | OFlags::NONBLOCK, Mode::empty())
-                    .map_err(|e| Error::io("open", path(name), e.into()))?;
+                    .map_err(|e| ReadError::lookup("open", name, e))?;
                 let raw = fs::fstat(&file).map_err(|e| Error::io("stat", path(name), e.into()))?;
                 let size = usize::try_from(raw.st_size).map_err(|_| Error::invalid("invalid worktree file size"))?;
                 let before = FileStat::from(raw);
                 if before.mode & 0o170000 != 0o100000 || !accept(&before) {
-                    return Err(changed());
+                    return Err(ReadError::Raced(changed()));
                 }
                 // File::read_to_end queries metadata again. The descriptor's
                 // size is already known, and is verified again after the read.
@@ -479,7 +592,7 @@ fn stable_read(
                     match rustix::io::read(&file, rustix::buffer::spare_capacity(out)) {
                         Ok(0) => break,
                         Ok(_) | Err(Errno::INTR) => (),
-                        Err(e) => return Err(Error::io("read", path(name), e.into())),
+                        Err(e) => return Err(ReadError::lookup("read", name, e)),
                     }
                 }
                 // Keep the descriptor open until the nofollow pathname stat.
@@ -489,11 +602,40 @@ fn stable_read(
                     return Ok(before);
                 }
             }
-            _ => return Err(Error::invalid("not a regular file or symlink")),
+            _ => return Err(Error::invalid("not a regular file or symlink").into()),
         }
     }
-    Err(changed())
+    Err(ReadError::Raced(changed()))
 }
+#[cfg(test)]
+#[test]
+fn shortening_after_fstat_retries_the_read() -> Result<()> {
+    let dir = std::env::temp_dir();
+    let mut temp = fori_core::TempFile::new(&dir, fori_core::FileMode::Private)?;
+    temp.write_all(b"original").map_err(|e| Error::io("write fixture", temp.path(), e))?;
+    let root = fs::open(&dir, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+        .map_err(|e| Error::io("open fixture", &dir, e.into()))?;
+    let leaf = temp.path().file_name().ok_or_else(changed)?.as_encoded_bytes();
+    let first = std::cell::Cell::new(true);
+    let mut bytes = Vec::new();
+    let stat = stable_read(
+        &root,
+        leaf,
+        leaf,
+        0o100000,
+        |_| {
+            if first.replace(false) {
+                temp.file().set_len(3).expect("shorten after fstat");
+            }
+            true
+        },
+        &mut bytes,
+    )?;
+    assert_eq!(stat.stat.size, 3);
+    assert_eq!(bytes, b"ori");
+    Ok(())
+}
+
 fn unchanged(a: fs::Stat, b: fs::Stat) -> bool {
     a.st_dev == b.st_dev
         && a.st_ino == b.st_ino

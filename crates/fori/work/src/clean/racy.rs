@@ -14,6 +14,7 @@ pub fn compare_racy<H: HashKind, T: Sync>(
     policy: StatOptions,
     checks: &[T],
     known: fn(&T) -> (Slot, Option<FileStat>),
+    observing: bool,
 ) -> Option<Vec<bool>> {
     // One metadata probe and one full file read per candidate. Limit the
     // fan-out even for very large checkouts, since these reads also hash.
@@ -51,7 +52,10 @@ pub fn compare_racy<H: HashKind, T: Sync>(
                 return Ok(false);
             }
             let leaf = cleaner.parent(entry.path)?;
-            stable_read(cleaner.fd()?, leaf, entry.path, entry.mode, clean, &mut data)?;
+            let stat = stable_read(cleaner.fd()?, leaf, entry.path, entry.mode, clean, &mut data)?;
+            if observing && !cleaner.rooted(entry.path, stat)? {
+                return Ok(false);
+            }
             *matched = hash_object::<H>(ObjectKind::Blob, &data)? == entry.id;
         }
         Ok(true)
