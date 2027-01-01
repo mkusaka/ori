@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from many_worktrees import ROUNDS
-from sweep import ROWS
+from sweep import GRAPHS, ROWS, row_name
 
 ARCHES = ('X64', 'ARM64')
 SHARDS = 5
@@ -35,7 +35,7 @@ def joined(root):
                 errors.append(f'Invalid compatibility counts: {folder}')
             else:
                 comparisons.append((arch, shard + 1, CALLS, *(counts[k] for k in keys)))
-            groups = [('commands.json', ROWS[shard::SHARDS])]
+            groups = [('commands.json', [row_name(graph, row) for graph in GRAPHS for row in ROWS[shard::SHARDS]])]
             if shard < 2:
                 trees = (20, 50)[shard]
                 groups.append(('worktrees.json', [f'{trees} worktrees, cache={cache}: {label}'

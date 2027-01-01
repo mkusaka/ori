@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from many_worktrees import ROUNDS
-from sweep import ROWS
+from sweep import GRAPHS, ROWS, row_name
 from sweep_summary import ARCHES, CALLS, SHARDS, joined
 
 
@@ -21,9 +21,9 @@ class SweepResults(unittest.TestCase):
                     folder.mkdir()
                     counts = dict(seed=shard + 1, start=0, calls=CALLS, different=3, refused=2, timeout=1)
                     (folder / 'real.json').write_text(json.dumps(counts))
-                    rows = dict.fromkeys(ROWS[shard::SHARDS], normal)
+                    rows = dict.fromkeys((row_name(g, row) for g in GRAPHS for row in ROWS[shard::SHARDS]), normal)
                     if arch == ARCHES[0] and shard == 0:
-                        rows[ROWS[0]] = dict(normal, fori=[2.0, 0.8, 0.4])
+                        rows[row_name(GRAPHS[0], ROWS[0])] = dict(normal, fori=[2.0, 0.8, 0.4])
                     (folder / 'commands.json').write_text(json.dumps(rows))
                     if shard < 2:
                         trees = (20, 50)[shard]
@@ -32,8 +32,8 @@ class SweepResults(unittest.TestCase):
                         (folder / 'worktrees.json').write_text(json.dumps(worktrees))
             timings, counts, errors = joined(root)
             self.assertFalse(errors)
-            self.assertEqual(timings[0][:3], (0.5, ARCHES[0], ROWS[0]))
-            self.assertEqual(len(timings), len(ARCHES) * (106 + 4 * len(ROUNDS)))
+            self.assertEqual(timings[0][:3], (0.5, ARCHES[0], row_name(GRAPHS[0], ROWS[0])))
+            self.assertEqual(len(timings), len(ARCHES) * (len(GRAPHS) * 106 + 4 * len(ROUNDS)))
             self.assertEqual(sum(row[2] for row in counts), 10000)
             (folder / 'commands.json').unlink()
             self.assertTrue(joined(root)[2])

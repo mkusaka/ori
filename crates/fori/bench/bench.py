@@ -93,7 +93,7 @@ def environment(root):
             os.environ[f"GIT_{role}_{k}"] = v
 
 
-def clone_checkout(upstream, source, root):
+def clone_checkout(upstream, source, root, *, no_local=False):
     # An inherited index, config or object directory must not escape the clone.
     for key in tuple(os.environ):
         if key.startswith(('GIT_', 'FORI_')):
@@ -102,7 +102,8 @@ def clone_checkout(upstream, source, root):
     A = upstream
     environment(root)
     repo = root / 'repo'
-    git('clone', '--quiet', '--no-hardlinks', '--dissociate', '--', source, repo)
+    sharing = ['--no-local'] if no_local else ['--no-hardlinks', '--dissociate']
+    git('clone', '--quiet', *sharing, '--', source, repo)
     git('-C', repo, 'config', 'maintenance.auto', 'false')
     git('-C', repo, 'config', 'gc.auto', '0')
     return repo

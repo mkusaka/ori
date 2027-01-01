@@ -127,11 +127,26 @@ fetch -q . HEAD
 '''.strip().splitlines()
 
 
+GRAPHS = ('without', 'with')
+
+
+def row_name(graph, row):
+    return f'{graph} commit-graph: {row}'
+
+
 def measure(args, selected, root):
-    repo = bench.clone_checkout(args.git, args.source, root)
+    repo = bench.clone_checkout(args.git, args.source, root, no_local=True)
     os.chdir(repo)
-    bench.git('repack', '-adq')
-    bench.git('update-index', '--refresh')
+    if any(Path('.git/objects/info').glob('commit-graph*')):
+        raise ValueError('unexpected commit-graph in fresh clone')
+    for graph in GRAPHS if args.graph == 'both' else (args.graph,):
+        if graph == 'with':
+            bench.git('commit-graph', 'write', '--reachable')
+        bench.git('update-index', '--refresh')
+        yield from measure_rows(args, selected, root, repo, graph)
+
+
+def measure_rows(args, selected, root, repo, graph):
     pack, = sorted(Path('.git/objects/pack').glob('*.idx'))
     restore = bench.snapshot(root, 'base')
     clients = [args.git, args.fori]
@@ -163,9 +178,12 @@ def measure(args, selected, root):
                     samples[arm].append(sample)
                     statuses[arm].add(proc.returncode)
         a, b = [tuple(map(median, zip(*arm))) for arm in samples]
+        label = row_name(graph, row)
         print(f'{a[0]/b[0]:6.2f}x  ' + '  '.join(f'{v:9.3f}' for v in (*a, *b)) +
-              f'  {sorted(statuses[0])}/{sorted(statuses[1])}  {row}', flush=True)
-        yield row, dict(git=a, fori=b, exits=list(map(sorted, statuses)))
+              f'  {sorted(statuses[0])}/{sorted(statuses[1])}  {label}', flush=True)
+        yield label, dict(git=a, fori=b, exits=list(map(sorted, statuses)))
+    # Start the next graph mode from the fixture, not the final timed arm.
+    restore()
 
 
 def main():
@@ -173,6 +191,7 @@ def main():
     for name in ('git', 'fori', 'source'):
         parser.add_argument(name, type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument('--rounds', type=int, default=5)
+    parser.add_argument('--graph', choices=(*GRAPHS, 'both'), default='both', help='fixture commit-graph mode')
     parser.add_argument('--filter', default='', help='regular expression on command lines')
     parser.add_argument('--shard', type=int, default=0, help='zero-based shard index')
     parser.add_argument('--shards', type=int, default=1)
