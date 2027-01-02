@@ -1004,6 +1004,30 @@ fn a_foreign_lock_pin_stops_both_finish_and_cleanup() -> std::result::Result<(),
     Ok(())
 }
 
+// A failed `worktree add` takes its registration back only while it is still
+// all its own and nobody is at work in it.
+#[test]
+fn rollback_keeps_a_registration_that_a_peer_uses() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    for peer in ["none", "file", "index.lock", "gitdir"] {
+        let stage = super::claim::Claimed::scratch(None)?;
+        let mut pending = Pending::begin(stage.path(), OsStr::new("linked"), b"")?;
+        let path = stage.path().join("checkout");
+        let root = pending.prepare(stage.path(), &path, None)?;
+        pending.connect(root.join(".git"), b"backlink", b"target")?;
+        let admin = pending.dir.clone();
+        match peer {
+            "file" => fs::write(root.join("peer"), b"peer")?,
+            "index.lock" => fs::write(admin.join("index.lock"), b"")?,
+            "gitdir" => fs::write(admin.join("gitdir"), b"elsewhere\n")?,
+            _ => (),
+        }
+        drop(pending);
+        assert_eq!(admin.exists(), peer != "none", "{peer}");
+        assert_eq!(root.join(".git").exists(), peer != "none", "{peer}");
+    }
+    Ok(())
+}
+
 #[test]
 fn repair_preserves_a_draft_edited_before_sealing() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let stage = super::claim::Claimed::scratch(None)?;

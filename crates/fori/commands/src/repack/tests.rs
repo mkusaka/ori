@@ -43,7 +43,7 @@ fn command(root: &Path) -> Command {
     cmd
 }
 
-fn git(root: &Path, args: &[&str]) -> Vec<u8> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Vec<u8> {
     let output = command(root).args(args).output().expect("run upstream git");
     assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
     output.stdout
@@ -133,6 +133,22 @@ pub(super) fn after_index(path: &Path) {
     match action {
         "keep" => std::fs::write(path.with_extension("keep"), b"late").expect("mark old pack"),
         "catalog" => std::fs::write(dir.join("multi-pack-index.lock"), b"pending").expect("lock MIDX"),
+        "source" => {
+            let copy = dir.join("copy");
+            std::fs::copy(path, &copy).expect("copy source");
+            std::fs::rename(copy, path).expect("replace source");
+        }
+        "ages" => {
+            let table = path.with_extension("mtimes");
+            // Another pack is retired first: wait for the one with ages.
+            let Ok(bytes) = std::fs::read(&table) else { return AFTER_INDEX.set(Some("ages")) };
+            let copy = dir.join("copy");
+            std::fs::write(&copy, bytes).expect("copy ages");
+            std::fs::rename(copy, table).expect("replace ages");
+        }
+        "time" => std::fs::File::open(path)
+            .and_then(|pack| pack.set_modified(std::time::SystemTime::now()))
+            .expect("refresh source"),
         _ => {
             let index = std::fs::read_dir(dir)
                 .expect("packs")
@@ -422,6 +438,196 @@ fn a_refreshed_pack_is_the_same_only_with_the_same_bytes() -> Result<(), Box<dyn
     Ok(())
 }
 
+// An expiry walks nothing, so a pack that a writer has just used again has to stay.
+#[test]
+fn multi_pack_index_expiry_keeps_a_refreshed_pack() -> Result<(), Box<dyn std::error::Error>> {
+    for refresh in [false, true] {
+        let fixture = crate::effects::claim::Claimed::scratch(None)?;
+        let root = fixture.path();
+        git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+        git(root, &["commit", "-qm", "initial", "--allow-empty"]);
+        git(root, &["repack", "-adq"]);
+        let old = super::catalogs::<fori_core::Sha1>(&root.join(".git/objects/pack"))?.pop().expect("first").path;
+        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(OLD_TIME);
+        std::fs::File::open(&old)?.set_modified(past)?;
+        git(root, &["commit", "-qm", "later", "--allow-empty"]);
+        git(root, &["repack", "-aq"]);
+        git(root, &["multi-pack-index", "write"]);
+        AFTER_INDEX.set(refresh.then_some("time"));
+        crate::options::dispatch(
+            &["-C".into(), root.as_os_str().to_owned(), "multi-pack-index".into(), "expire".into()],
+            &mut std::io::sink(),
+        )?;
+        assert!(AFTER_INDEX.take().is_none(), "nothing was retired");
+        assert_eq!(old.exists(), refresh);
+        git(root, &["fsck", "--full", "--strict"]);
+    }
+    Ok(())
+}
+
+// A writer can use the pack again while gc writes the loose copies.
+#[test]
+fn gc_copies_again_when_the_pack_is_refreshed_meanwhile() -> Result<(), Box<dyn std::error::Error>> {
+    let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(OLD_TIME);
+    let (fixture, pack, id) = packed_unreachable(past)?;
+    let root = fixture.path();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1000);
+    PAUSE.set(Some((Phase::Retiring, &["-c", REUSE, "peer"])));
+    crate::prune::PEERS.with_borrow_mut(|peers| {
+        let refresh = move || std::fs::File::open(pack).and_then(|file| file.set_modified(later)).expect("refresh");
+        peers.push(("copied", Box::new(refresh)));
+    });
+    assert_eq!(gc(root)?, crate::ExitStatus::Success);
+    assert!(PAUSE.take().is_none() && crate::prune::PEERS.with_borrow(Vec::is_empty));
+    let seconds = |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).map(|age| age.as_secs());
+    assert_eq!(seconds(std::fs::metadata(loose(root, &id))?.modified()?)?, seconds(later)?);
+    Ok(())
+}
+
+// A read that drops a victim shows that writers are at work: read once more.
+#[test]
+fn prune_reads_again_after_a_read_that_dropped_a_victim() -> Result<(), Box<dyn std::error::Error>> {
+    let r = Expired::new()?;
+    let (commit, entry) = (r.commit.clone(), format!("100644,{},file", r.other));
+    let both = move |root: &Path| {
+        drop(git(root, &["update-index", "--add", "--cacheinfo", &entry]));
+        drop(git(root, &["update-ref", "refs/tags/peer", &commit]));
+    };
+    assert_eq!(r.prune("read", both)?, crate::ExitStatus::Success);
+    assert!(r.has(&r.other) && r.has(&r.commit) && r.has(&r.tree) && r.has(&r.blob));
+    Ok(())
+}
+
+// The loose copy is the last good one: a packed copy has to decode before it goes.
+#[test]
+fn prune_packed_needs_a_good_replacement_and_no_marker() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::{FileExt, PermissionsExt};
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    std::fs::write(root.join("payload"), "kept twice\n".repeat(20))?;
+    let id = String::from_utf8(git(root, &["hash-object", "-w", "payload"]))?.trim_end().to_owned();
+    const PACK: &str = "alias.pack-one=!git hash-object payload | git pack-objects -q .git/objects/pack/pack";
+    let name = String::from_utf8(git(root, &["-c", PACK, "pack-one"]))?;
+    let pack = root.join(format!(".git/objects/pack/pack-{}.pack", name.trim_end()));
+    let run = || {
+        crate::options::dispatch(
+            &["-C".into(), root.as_os_str().to_owned(), "prune-packed".into()],
+            &mut std::io::sink(),
+        )
+    };
+    let copy = loose(root, &id);
+    // Old enough that no reachability decides about it.
+    set_modified(root, &id, std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(OLD_TIME))?;
+    let marker = copy.with_extension("keep");
+    std::fs::write(&marker, "")?;
+    run()?;
+    assert!(copy.exists(), "marked");
+    std::fs::remove_file(marker)?;
+
+    std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o644))?;
+    let file = std::fs::File::options().read(true).write(true).open(&pack)?;
+    let at = file.metadata()?.len() - 22;
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, at)?;
+    file.write_all_at(&[!byte[0]], at)?;
+    assert!(run().is_err(), "corrupt packed copy");
+    assert!(copy.exists());
+    file.write_all_at(&byte, at)?;
+    run()?;
+    assert!(!copy.exists(), "good packed copy");
+    Ok(())
+}
+
+// A source is inspected twice before its pack goes: both must see one file.
+#[test]
+fn a_replaced_source_is_not_the_inspected_one() -> Result<(), Box<dyn std::error::Error>> {
+    let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(OLD_TIME);
+    let (fixture, path, _) = packed_unreachable(past)?;
+    let pack = super::catalogs::<fori_core::Sha1>(&fixture.path().join(".git/objects/pack"))?
+        .into_iter()
+        .find(|pack| pack.path == path)
+        .expect("pack");
+    pack.catalog.prepare_repack_source()?;
+    let copy = path.with_extension("copy");
+    std::fs::copy(&path, &copy)?;
+    std::fs::rename(copy, &path)?;
+    assert!(pack.catalog.verify_repack_source().is_err(), "second inspection");
+    pack.catalog.verify_contents()?;
+    assert!(!pack.catalog.repack_source_checked(), "check of another file");
+    Ok(())
+}
+
+// Between the proof and the unlink a peer can take the replacement away, say
+// that it is a cruft pack, or use the loose copy again.
+#[test]
+fn prune_packed_looks_again_right_before_the_unlink() -> Result<(), Box<dyn std::error::Error>> {
+    let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(OLD_TIME);
+    for peer in ["none", "pack", "cruft", "copy"] {
+        let fixture = crate::effects::claim::Claimed::scratch(None)?;
+        let root = fixture.path();
+        git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+        std::fs::write(root.join("payload"), "packed\n")?;
+        let id = String::from_utf8(git(root, &["hash-object", "-w", "payload"]))?.trim_end().to_owned();
+        const PACK: &str = "alias.pack-one=!git hash-object payload | git pack-objects -q .git/objects/pack/pack";
+        let name = String::from_utf8(git(root, &["-c", PACK, "pack-one"]))?;
+        let pack = root.join(format!(".git/objects/pack/pack-{}.pack", name.trim_end()));
+        set_modified(root, &id, past)?;
+        let copy = loose(root, &id);
+        let (gone, used) = (pack.clone(), copy.clone());
+        crate::prune::PEERS.with_borrow_mut(|peers| {
+            let act = move || {
+                let done = match peer {
+                    "pack" => std::fs::remove_file(gone),
+                    "cruft" => std::fs::write(gone.with_extension("mtimes"), b""),
+                    "copy" => {
+                        std::fs::File::open(used).and_then(|file| file.set_modified(std::time::SystemTime::now()))
+                    }
+                    _ => Ok(()),
+                };
+                done.expect("peer");
+            };
+            peers.push(("proved", Box::new(act)));
+        });
+        crate::options::dispatch(
+            &["-C".into(), root.as_os_str().to_owned(), "prune-packed".into()],
+            &mut std::io::sink(),
+        )?;
+        assert!(crate::prune::PEERS.with_borrow(Vec::is_empty));
+        assert_eq!(copy.exists(), peer != "none", "{peer}");
+    }
+    Ok(())
+}
+
+// A peer that rewrote the ages of a cruft pack knows more than this plan.
+#[test]
+fn gc_keeps_a_cruft_pack_whose_ages_a_peer_rewrote() -> Result<(), Box<dyn std::error::Error>> {
+    let now = std::time::SystemTime::now() - std::time::Duration::from_secs(86400);
+    let (fixture, _, _) = packed_unreachable(now)?;
+    let root = fixture.path();
+    assert_eq!(gc(root)?, crate::ExitStatus::Success);
+    let dir = root.join(".git/objects/pack");
+    let find = || -> std::io::Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "mtimes") {
+                found.push(path.with_extension("pack"));
+            }
+        }
+        Ok(found)
+    };
+    let cruft = find()?.pop().expect("cruft pack");
+    // One more unreachable object makes the next cruft pack another one.
+    std::fs::write(root.join("payload"), "second\n")?;
+    git(root, &["hash-object", "-w", "payload"]);
+    AFTER_INDEX.set(Some("ages"));
+    assert_eq!(gc(root)?, crate::ExitStatus::Success);
+    assert!(AFTER_INDEX.take().is_none(), "the cruft pack was not retired");
+    assert!(cruft.exists() && cruft.with_extension("mtimes").exists() && cruft.with_extension("idx").exists());
+    Ok(())
+}
+
 #[test]
 fn prune_replans_around_what_a_peer_makes_reachable() -> Result<(), Box<dyn std::error::Error>> {
     let r = Expired::new()?;
@@ -692,7 +898,7 @@ fn verify_coverage(cruft: bool) -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn recheck_between_unlinks() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-retire-test-{}", std::process::id()));
-    for action in ["keep", "catalog", "replacement"] {
+    for action in ["keep", "catalog", "replacement", "source"] {
         std::fs::create_dir(&root)?;
         git(&root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
         git(&root, &["commit", "--allow-empty", "-qm", "base"]);

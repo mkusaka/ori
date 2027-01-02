@@ -1590,6 +1590,47 @@ fn pause() {
 }
 
 #[cfg(test)]
+// A failed checkout writes an old blob back only where it took the file from.
+#[test]
+fn rollback_restores_only_what_it_removed() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp = std::env::temp_dir().join(format!("fori-restore-{}", std::process::id()));
+    let missing = || "missing test path";
+    for tracked in [true, false] {
+        std::fs::create_dir_all(temp.join("dir"))?;
+        std::fs::write(temp.join("dir/file"), b"planned")?;
+        let mut tree = Worktree::open(&temp, &Config::default())?;
+        let name = RepoPath::new(b"dir/file")?;
+        let planned = tree.stat(name)?.ok_or_else(missing)?;
+        if tracked {
+            tree.track_clean_replacements(1);
+        } else {
+            let plan = Plan::<fori_core::Sha1> {
+                removals: vec![name],
+                expected: vec![Some(planned)],
+                prune_only: Vec::new(),
+                directories: Vec::new(),
+                files: Vec::new(),
+                edits: Vec::new(),
+            };
+            tree.save_checkout_inputs(None, &plan, &[], &[true]);
+        }
+        let record = tree.clean_replacements.first();
+        std::fs::write(temp.join("dir/file"), b"editor change")?;
+        let (mut parent, mut id) = (None, None);
+        assert!(!tree.remove_cached(b"dir/file", &mut parent, &mut id, Some(planned), 0, record)?);
+        assert_eq!(std::fs::read(temp.join("dir/file"))?, b"editor change");
+        let planned = tree.stat(name)?.ok_or_else(missing)?;
+        assert!(tree.remove_cached(b"dir/file", &mut parent, &mut id, Some(planned), 0, record)?);
+        // A peer replaces the directory: the blob does not belong in the new one.
+        std::fs::rename(temp.join("dir"), temp.join("moved"))?;
+        std::fs::create_dir(temp.join("dir"))?;
+        assert!(tree.restore_retired_blob(0, name, || Ok((0o100644, b"old".to_vec()))).is_err());
+        assert!(!temp.join("dir/file").exists());
+        std::fs::remove_dir_all(&temp)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn removals_keep_the_startup_directory_and_changed_files() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-removals-{}", std::process::id()));

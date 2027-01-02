@@ -364,6 +364,19 @@ fn keeps_what_changed_after_the_inventory() -> std::result::Result<(), Box<dyn s
     assert!(remove(&contents).is_err());
     assert_eq!(std::fs::read(sub.join("file"))?, b"peer");
 
+    // Directory times are too coarse on some file systems to show a change, so
+    // each recorded part has to count by itself. Alter the record, not the tree.
+    let (mut contents, dir) = plan()?;
+    contents.verify_linked(&dir, &registration)?;
+    contents.names[0] ^= 1;
+    assert!(contents.verify_linked(&dir, &registration).is_err(), "another name");
+    contents.names[0] ^= 1;
+    contents.entries.push(None);
+    assert!(contents.verify_linked(&dir, &registration).is_err(), "a recorded entry is gone");
+    contents.entries.pop();
+    contents.root = Identity::of(fs::stat(root.join("admin"))?);
+    assert!(contents.verify_linked(&dir, &registration).is_err(), "another root");
+
     // A new name in a directory: nothing in it may go.
     let (contents, _) = plan()?;
     std::fs::write(sub.join("late"), b"peer")?;

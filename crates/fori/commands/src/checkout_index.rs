@@ -1811,3 +1811,58 @@ pub(super) fn materialize_paths<H: HashKind>(
     };
     Ok((stats, status, plan.files.len().saturating_sub(failures)))
 }
+
+// Only a file that is certainly the indexed blob may be written back from it,
+// and only such a file is then removed without another backup.
+#[cfg(test)]
+#[test]
+fn only_certainly_clean_files_are_backed_by_their_blobs() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::repack::tests::git;
+    use std::time::{Duration, SystemTime};
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    let names = ["assumed", "clean", "converted", "linked", "racy", "skipped", "stale"];
+    std::fs::write(root.join(".gitattributes"), "converted text eol=crlf\n")?;
+    let touch = |name: &str, time| std::fs::File::open(root.join(name)).and_then(|file| file.set_modified(time));
+    for name in names {
+        std::fs::write(root.join(name), "one\r\n")?;
+        touch(name, SystemTime::now() - Duration::from_secs(100))?;
+    }
+    // Written no earlier than the index: its stat proves nothing.
+    touch("racy", SystemTime::now() + Duration::from_secs(1000))?;
+    std::fs::hard_link(root.join("linked"), root.join("other"))?;
+    git(root, &["add", "--", ".gitattributes", "assumed", "clean", "converted", "linked", "racy", "skipped", "stale"]);
+    git(root, &["update-index", "--assume-unchanged", "assumed"]);
+    git(root, &["update-index", "--skip-worktree", "skipped"]);
+    std::fs::write(root.join("stale"), "two\r\n")?;
+    let mut out = std::io::sink();
+    let ctx = crate::Context {
+        repo: fori_repo::Repository::discover(root, &[])?,
+        out: &mut out,
+        cwd: root.to_owned(),
+        optional_locks: false,
+        overrides: Vec::new(),
+        git_dir: None,
+        storage: Default::default(),
+        author_env: None,
+        paging: false,
+    };
+    let objects = ctx.objects::<fori_core::Sha1>()?;
+    let base = Snapshot::<fori_core::Sha1>::read(&ctx.repo.layout.index_file)?;
+    let tree = fori_work::checkout::Worktree::open(root, &ctx.repo.config)?;
+    let removals = names.iter().map(|name| RepoPath::new(name.as_bytes())).collect::<Result<Vec<_>>>()?;
+    let expected = removals.iter().map(|&name| tree.stat(name)).collect::<Result<Vec<_>>>()?;
+    let plan = Plan {
+        removals,
+        expected,
+        prune_only: Vec::new(),
+        directories: Vec::new(),
+        files: Vec::new(),
+        edits: Vec::new(),
+    };
+    let backed = rollback_blobs(&ctx, &objects, &base, &plan, false)?;
+    let clean: Vec<_> = names.iter().zip(&backed.mask).filter(|(_, backed)| **backed).map(|(name, _)| *name).collect();
+    assert_eq!(clean, ["clean"]);
+    Ok(())
+}

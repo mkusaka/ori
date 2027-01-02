@@ -724,3 +724,33 @@ impl Pause {
         write(ctx, "stopped-sha", format!("{id}\n").as_bytes())
     }
 }
+
+// A journal that only its creator may enter would lock out a shared repository.
+#[cfg(test)]
+#[test]
+fn a_stopped_rebase_leaves_a_journal_of_the_usual_mode() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::repack::tests::git;
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    let commit = |text: &str| -> std::io::Result<()> {
+        std::fs::write(root.join("file"), text)?;
+        git(root, &["add", "file"]);
+        git(root, &["commit", "-qm", text]);
+        Ok(())
+    };
+    commit("base")?;
+    git(root, &["branch", "topic"]);
+    commit("ours")?;
+    git(root, &["checkout", "-q", "topic"]);
+    commit("theirs")?;
+    let args = ["-c", "user.name=Test", "-c", "user.email=t@example.org", "rebase", "--merge", "main"];
+    let mut words = vec!["-C".into(), root.as_os_str().to_owned()];
+    words.extend(args.map(std::ffi::OsString::from));
+    assert_ne!(crate::options::dispatch(&words, &mut std::io::sink())?, crate::ExitStatus::Success);
+    std::fs::create_dir(root.join("usual"))?;
+    let mode = |name: &str| std::fs::metadata(root.join(name)).map(|meta| meta.permissions().mode() & 0o777);
+    assert_eq!(mode(".git/rebase-merge")?, mode("usual")?);
+    Ok(())
+}

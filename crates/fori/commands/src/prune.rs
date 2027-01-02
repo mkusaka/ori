@@ -2029,7 +2029,7 @@ type Peer = (&'static str, Box<dyn FnOnce()>);
 thread_local! {
     pub(super) static PEERS: std::cell::RefCell<Vec<Peer>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-fn at(_point: &str) {
+pub(super) fn at(_point: &str) {
     #[cfg(test)]
     {
         let peer =

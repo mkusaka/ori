@@ -437,6 +437,8 @@ pub(super) fn duplicates_with<H: HashKind>(
         }
         candidates.retain(|(id, stamp, _)| decision::candidate(stamp.seconds(), expiry, || live.contains(id)));
     }
+    #[cfg(test)]
+    prune::at("proved");
     let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
     let mut path = PathBuf::new();
     let mut marker = PathBuf::new();

@@ -2211,6 +2211,8 @@ impl<H: HashKind> Old<H> {
                 }
             }
             kept = now.seconds();
+            #[cfg(test)]
+            prune::at("copied");
         }
         Ok(())
     }
