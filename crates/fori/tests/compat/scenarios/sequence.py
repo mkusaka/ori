@@ -3240,6 +3240,14 @@ def rebase_custom_reflog(backend, control):
     return run
 
 
+def apply_stale_head(r):
+    divergence(r, False)
+    r.setup('update-ref', 'REBASE_HEAD', 'HEAD')
+    yield step('rebase', '--apply', 'topic')
+    assert not (r.root / '.git/rebase-apply').exists()
+    yield step('rev-parse', '--verify', 'REBASE_HEAD')
+
+
 def apply_add_conflict(r):
     divergence(r, False)
     r.write('topic', b'different\n')
@@ -7861,6 +7869,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.apply-redundant-modify': apply_redundant('modify'),
          'sequence.apply-redundant-delete': apply_redundant('delete'),
          'sequence.apply-add-conflict': apply_add_conflict,
+         'sequence.apply-stale-head': apply_stale_head,
          **{'sequence.apply-next-' + c: apply_second_conflict('--' + c) for c in ('skip', 'continue')},
          **{'sequence.apply-stop-' + c: rebase_apply_recover('--' + c, True)
             for c in ('abort', 'quit', 'skip', 'continue')},

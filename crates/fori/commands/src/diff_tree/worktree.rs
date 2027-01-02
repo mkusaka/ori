@@ -190,9 +190,10 @@ pub(super) fn compare<H: HashKind>(
     let mut combined = false;
     let mut patch_width = output.opts.default_abbrev;
     let mut stages = base.index.cursor();
-    // Combined conflicts are printed before any ordinary queued changes.
-    let combine =
-        tree.is_none() && (output.opts.combined_tree || output.opts.patch && output.opts.worktree_stage.is_none());
+    // Quiet mode drops the default combined patch, not an explicit --cc.
+    let combine = tree.is_none()
+        && (output.opts.combined_tree
+            || output.opts.patch && !output.opts.quiet && output.opts.worktree_stage.is_none());
     output.batches.defer |= combine && base.index.conflicts().len() != 0;
     let mut conflict_item = None;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;

@@ -529,6 +529,7 @@ def unmerged(r):
     yield step('diff-files')
     yield step('diff-files', '--name-status')
     yield step('diff', '--raw')
+    yield step('diff', '--quiet', '--', 'conflict')
     yield step('diff-index', '--cached', 'HEAD')
     yield step('diff', '--cached', '-p')
     for args in [('-u',), ('-sz',), ('-tv',), ('-m',), ('--format=%(stage) %(path)',)]:

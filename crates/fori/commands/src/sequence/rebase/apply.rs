@@ -44,7 +44,7 @@ pub(super) fn signing(ctx: &Context<'_>, option: Option<Vec<u8>>) -> Result<Opti
     })
 }
 
-fn active_mail<H: HashKind>(refs: &dyn RefStore<H>) -> Result<Option<Id<H>>> {
+pub(super) fn active_mail<H: HashKind>(refs: &dyn RefStore<H>) -> Result<Option<Id<H>>> {
     match refs.read(RefName::new(b"REBASE_HEAD")?)? {
         Some(fori_refs::Target::Direct(id, _)) => Ok(Some(id)),
         None => Ok(None),

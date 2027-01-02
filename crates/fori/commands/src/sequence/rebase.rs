@@ -1650,6 +1650,7 @@ fn start<H: HashKind>(
     // Refresh, pre-rebase and detach can all run hooks before the first pick.
     let draft = if request.apply { None } else { chain.capture_draft(ctx, &request)? };
     let _apply_lock = mails.as_ref().map(|_| state::Apply::lock(ctx)).transpose()?;
+    let prior_mail = if mails.is_some() { apply::active_mail(&*refs)? } else { None };
     // Keep the validated chain and mails, but install their objects in the real repository.
     let installed;
     if let Some(fetch) = deferred {
@@ -1738,12 +1739,29 @@ fn start<H: HashKind>(
         }
         if let Some((_, journal)) = &mails {
             journal.verify()?;
-            if refs.read(RefName::new(b"REBASE_HEAD")?)?.is_some() {
-                return Err(Error::invalid("REBASE_HEAD appeared during rebase"));
+            if apply::active_mail(&*refs)? != prior_mail {
+                return Err(Error::invalid("REBASE_HEAD changed during rebase"));
             }
         }
         detach(ctx, &*refs, &request, (previous_orig, before), checkout, onto, onto)?;
         if let Some(mails) = mails {
+            if let Some(id) = prior_mail {
+                // Starting am retires a stale operation ref. Do not retire a hook's replacement.
+                let edit = Edit {
+                    name: RefName::new(b"REBASE_HEAD")?,
+                    expected: Expected::Direct(id),
+                    change: Change::Delete,
+                    follow: Follow::NoDeref,
+                    message: b"",
+                };
+                refs::publish_with(ctx, &*refs, &[edit], false, || {
+                    if apply::active_mail(&*refs)? == Some(id) {
+                        Ok(())
+                    } else {
+                        Err(Error::invalid("REBASE_HEAD changed during rebase"))
+                    }
+                })?;
+            }
             let session = apply::Session {
                 dir: &dir,
                 branch,
