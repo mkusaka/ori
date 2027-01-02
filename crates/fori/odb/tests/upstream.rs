@@ -975,6 +975,36 @@ fn intermediate_delta_links_never_supply_target_headers() -> Test {
 }
 
 #[test]
+fn prepared_links_only_use_a_disjoint_large_pack() -> Test {
+    let repo = Repo::new::<Sha1>("disjoint-links")?;
+    repo.git(&["config", "core.ignorecase", "false"], &[]);
+    let mut blobs = Vec::new();
+    for n in 0..8192u32 {
+        blobs.extend_from_slice(b"blob\ndata 4\n");
+        blobs.extend_from_slice(&n.to_be_bytes());
+        blobs.push(b'\n');
+    }
+    repo.git(&["fast-import", "--quiet"], &blobs);
+    let store = ObjectStore::<Sha1>::open(repo.objects(), &Default::default())?;
+    let pack = |ids: &[u8]| repo.git(&["pack-objects", "--window=0", ".git/objects/pack/pack"], ids);
+    let first = fori_core::hash_object::<Sha1>(ObjectKind::Blob, &[0; 4])?;
+    let other = store.write(ObjectKind::Blob, b"other pack")?;
+    pack(format!("{other}\n").as_bytes());
+    let mut reader = store.reader();
+    reader.prepare_links(false)?;
+    assert_eq!(reader.packed_link_kind(&first), Some(ObjectKind::Blob));
+    assert!(reader.packed_link_kind(&other).is_none());
+    assert!(reader.completed_link_pack().is_none());
+    let overlapping = store.write(ObjectKind::Blob, b"overlapping pack")?;
+    pack(format!("{first}\n{overlapping}\n").as_bytes());
+    assert!(reader.check_link_pack().is_err());
+    let mut reader = store.reader();
+    reader.prepare_links(false)?;
+    assert!(reader.packed_link_kind(&first).is_none());
+    Ok(())
+}
+
+#[test]
 fn forward_ref_can_return_to_an_earlier_delta() -> Test {
     fn check<H: HashKind>() -> Test {
         use fori_core::{FileDigest, hash_object};

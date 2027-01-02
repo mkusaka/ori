@@ -57,11 +57,22 @@ impl<H: HashKind> crate::Reader<'_, H> {
         &mut self,
         pack: &std::path::Path,
         index: &crate::PackIndex<H>,
-        found: impl FnMut(fori_core::Id<H>, fori_core::ObjectKind),
+        mut found: impl FnMut(fori_core::Id<H>, fori_core::ObjectKind),
     ) -> Result<Option<Error>> {
+        let indexes = self.fsck_indexes()?;
+        let isolated = || Ok(!indexes.changed() && !self.store.fanout()?.contains(&true));
+        if indexes.indexes.len() == 1
+            && indexes.iter().any(|idx| idx.path == pack)
+            && isolated().unwrap_or(false)
+            && let Ok(report) = index.fsck_isolated(isolated, &mut found)
+        {
+            return Ok(report);
+        }
+        // Damaged tables, multiple copies, and racing pack installs need the
+        // physical scan and the usual collision and recovery diagnostics.
         let options = ReceiveOptions { pack_path: Some(pack.to_owned()), ..Default::default() };
         let received = self.store.receive_file(&options)?;
-        received.inspect_with(self.fsck_indexes()?, false, |verified, _, _| verified.fsck_index(index, found))
+        received.inspect_with(indexes, false, |verified, _, _| verified.fsck_index(index, found))
     }
 }
 

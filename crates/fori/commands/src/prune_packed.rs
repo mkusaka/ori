@@ -323,13 +323,14 @@ pub(super) fn unlink_loose(path: &Path, checked: Option<&fs::Metadata>) -> io::R
 }
 
 pub(super) fn duplicates<H: HashKind>(ctx: &mut Context<'_>, dry: bool) -> Result<ExitStatus> {
-    duplicates_with(ctx, dry, Vec::<Pack<H>>::new())
+    duplicates_with(ctx, dry, Vec::<Pack<H>>::new(), None)
 }
 
 pub(super) fn duplicates_with<H: HashKind>(
     ctx: &mut Context<'_>,
     dry: bool,
     mut replacements: Vec<Pack<H>>,
+    proof: Option<(&prune::CheckedRoots<H>, Id<H>)>,
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
@@ -393,7 +394,18 @@ pub(super) fn duplicates_with<H: HashKind>(
     // A concurrent full repack may drop a pack containing a writer's
     // not-yet-referenced object. Keep its fresh loose copy through publication.
     let expiry = prune::expiry(ctx.repo.config.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago")).unwrap_or(0);
-    if candidates.iter().any(|(_, stamp, _)| !stamp.older_than_or_equal(expiry)) {
+    let young = || candidates.iter().filter(|(_, stamp, _)| !stamp.older_than_or_equal(expiry));
+    if young().next().is_some()
+        && !proof.is_some_and(|(roots, output)| {
+            // Every young copy must be from this run's fully covered ordinary
+            // output. Reads for root collection are still fresh and checked.
+            young().all(|(_, _, slot)| {
+                packs.get(*slot).is_some_and(|pack| {
+                    pack.verification == Verification::RepackOutput && pack.catalog.checksum() == output
+                })
+            }) && roots.current(ctx, &store).unwrap_or(false)
+        })
+    {
         let mut live = std::collections::HashSet::new();
         if prune::mark_for_pack(&store, ctx, false, &mut live, !dry, &[], None).is_err() {
             // An incomplete walk cannot prove any young copy redundant.

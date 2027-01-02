@@ -88,6 +88,33 @@ pub(super) fn roots<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> R
     Ok(plan_roots(ctx, store, false, &[], None)?.into_all())
 }
 
+/// A successful stored-link walk can be reused only with the same roots.
+/// The caller must also prove that its entire ordinary closure was published.
+pub(super) struct CheckedRoots<H: HashKind>(Vec<Id<H>>, Vec<Id<H>>);
+impl<H: HashKind> CheckedRoots<H> {
+    fn from_roots(roots: &Roots<Id<H>>) -> Self {
+        let normalize = |mut ids: Vec<_>| {
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        Self(normalize(roots.ordinary.clone()), normalize(roots.operations.clone()))
+    }
+
+    pub(super) fn current(&self, ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<bool> {
+        if store.dirs().nth(1).is_some() || Stamp::get(&ctx.repo.layout.common_dir.join("shallow"))?.is_some() {
+            return Ok(false);
+        }
+        let current = Self::from_roots(&plan_roots(ctx, store, false, &[], None)?);
+        Ok(current.0 == self.0 && current.1 == self.1)
+    }
+}
+
+pub(super) struct RepackCheck<'a, H: HashKind> {
+    pub(super) roots: &'a mut Option<CheckedRoots<H>>,
+    pub(super) pack: Option<&'a mut Option<ReadPack<H>>>,
+}
+
 /// Placement is not permission to expire. Git leaves operation-only objects
 /// loose or records them with their actual ages in cruft. Check the entire
 /// closure here, but don't promote it into a fresh ordinary pack. Retirement
@@ -99,18 +126,27 @@ pub(super) fn mark_for_pack<H: HashKind>(
     seen: &mut HashSet<Id<H>>,
     deleting: bool,
     recent: &[Id<H>],
-    receipt: Option<&mut Option<ReadPack<H>>>,
+    proof: Option<RepackCheck<'_, H>>,
 ) -> Result<Vec<Id<H>>> {
-    let Roots { ordinary: roots, operations } = {
+    let roots = {
         let _phase = fori_core::trace::region("fori-repack", "roots");
         plan_roots(ctx, store, expire_logs, recent, None)?
     };
     let _phase = fori_core::trace::region("fori-repack", "walk");
+    let (checked, receipt) = match proof {
+        Some(proof) if deleting && seen.is_empty() => {
+            (Some((proof.roots, CheckedRoots::from_roots(&roots))), proof.pack)
+        }
+        _ => (None, None),
+    };
     let mode = if deleting { Bodies::Verified } else { Bodies::Headers };
     let walk = if deleting { Bodies::VerifiedPack } else { mode };
-    let ids = expand_with_receipt(store, roots, seen, walk, None, None, receipt)?;
-    for id in expand(store, operations, seen, mode, None, None)? {
+    let ids = expand_with_receipt(store, roots.ordinary, seen, walk, None, None, receipt)?;
+    for id in expand(store, roots.operations, seen, mode, None, None)? {
         seen.remove(&id);
+    }
+    if let Some((slot, checked)) = checked {
+        *slot = Some(checked);
     }
     Ok(ids)
 }

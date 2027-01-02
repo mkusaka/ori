@@ -874,13 +874,18 @@ struct LinkPack<H: HashKind> {
     path: std::path::PathBuf,
     opened: OpenedPack,
     index: PackStamp,
+    slot: usize,
+    peers: Vec<(std::path::PathBuf, PackStamp)>,
     entries: HashMap<Id<H>, (u64, ordered::Reach, bool)>,
     unread: Option<usize>,
 }
 
 impl<H: HashKind> LinkPack<H> {
     fn check(&self) -> Result<()> {
-        if self.catalog.changed() || !same_pack(&self.path, &self.opened.stamp, &self.index) {
+        if self.catalog.changed()
+            || !same_pack(&self.path, &self.opened.stamp, &self.index)
+            || self.peers.iter().any(|(path, stamp)| !fs::metadata(path).is_ok_and(|m| *stamp == m.into()))
+        {
             return Err(Error::invalid("pack inventory changed during retention walk"));
         }
         Ok(())
@@ -1223,26 +1228,61 @@ impl<H: HashKind> Reader<'_, H> {
         Ok(())
     }
 
-    /// Classify a large single pack in physical order. Only stored blob
-    /// kinds can bypass a body read, and only for this pack generation.
+    /// Classify a large pack in physical order. Only stored blob kinds can
+    /// bypass a body read, and only for this pack generation.
     pub fn prepare_links(&mut self, track: bool) -> Result<()> {
         let catalog = self.store.catalog(false)?;
-        let catalog = if catalog.changed() { self.store.catalog(true)? } else { catalog };
-        let [slot] = catalog.indexes.as_slice() else { return Ok(()) };
-        if catalog.has_temporary || !catalog.multi.is_empty() {
+        let multiple = catalog.indexes.len() > 1;
+        if multiple && (track || catalog.indexes.len() > PINNED) {
             return Ok(());
         }
-        // Use the same catalog and index for REF bases and lookups during the walk.
-        let path = slot.path.clone();
-        let index_path = path.with_extension("idx");
-        let stat = |e| Error::io("stat pack index", &index_path, e);
-        let index_stamp = PackStamp::from(fs::metadata(&index_path).map_err(stat)?);
-        let Some(index) = slot.open(catalog.report)? else { return Ok(()) };
+        let catalog = if catalog.changed() || multiple { self.store.catalog(true)? } else { catalog };
+        if catalog.has_temporary || !catalog.multi.is_empty() || catalog.indexes.len() > PINNED {
+            return Ok(());
+        }
+        if catalog.indexes.len() != 1 && (track || self.store.dirs().nth(1).is_some()) {
+            return Ok(());
+        }
+        let mut checked = Vec::new();
+        for slot in &catalog.indexes {
+            let path = slot.path.with_extension("idx");
+            let stamp = PackStamp::from(fs::metadata(&path).map_err(|e| Error::io("stat pack index", &path, e))?);
+            let Some(index) = slot.open(catalog.report)? else { return Ok(()) };
+            checked.push((index, path, stamp));
+        }
+        let Some((number, &(index, _, ref index_stamp))) = checked.iter().enumerate().max_by_key(|(_, r)| r.0.count)
+        else {
+            return Ok(());
+        };
         if index.count == 0 || !track && index.count < 8192 {
             return Ok(());
         }
+        // Only the usual large history pack with a handful of new entries
+        // pays for this scan. Don't alter duplicate pack lookup priority.
+        let peer_rows = checked
+            .iter()
+            .filter(|(peer, _, _)| !std::ptr::eq(index, *peer))
+            .map(|r| r.0.count)
+            .fold(0usize, usize::saturating_add);
+        if peer_rows > 4096 {
+            return Ok(());
+        }
+        let mut peers = Vec::new();
         index.verify_checksum()?;
         index.verify_names()?;
+        for (peer, path, stamp) in &checked {
+            if std::ptr::eq(index, *peer) {
+                continue;
+            }
+            peer.verify_checksum()?;
+            for row in 0..peer.count {
+                if index.lower_bound(&peer.id(row)?)?.1 {
+                    return Ok(());
+                }
+            }
+            peers.push((path.clone(), stamp.clone()));
+        }
+        let path = index.path.clone();
         let order = index.reverse().or_else(|_| index.order(true))?;
         let offsets = order.iter().map(|&(pos, _)| pos).collect::<Vec<_>>();
         let (file, meta) = super::open_pack_file(&path).map_err(|e| Error::io("open pack", &path, e))?;
@@ -1257,7 +1297,9 @@ impl<H: HashKind> Reader<'_, H> {
             catalog: catalog.clone(),
             path,
             opened: OpenedPack { file, end, stamp },
-            index: index_stamp,
+            index: index_stamp.clone(),
+            slot: number,
+            peers,
             unread: (track && local).then_some(entries.len()),
             entries,
         };
@@ -1292,11 +1334,11 @@ impl<H: HashKind> Reader<'_, H> {
         if role == ordered::Reach::Blob {
             return Some(Ok(ObjectKind::Blob));
         }
-        let index = proof.catalog.indexes.first()?.loaded()?;
+        let index = proof.catalog.indexes.get(proof.slot)?.loaded()?;
         Some(
             self.store
                 .resolve::<true, false, _>(
-                    (index, &proof.opened, 0),
+                    (index, &proof.opened, proof.slot),
                     (offset, id, true),
                     Some(&mut self.headers),
                     Some(out),

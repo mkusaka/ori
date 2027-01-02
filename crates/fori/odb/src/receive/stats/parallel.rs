@@ -17,12 +17,12 @@ use std::{
     thread,
 };
 
-const PAGE: u64 = 256 << 10;
+const PAGE: u64 = 512 << 10;
 const MAX: u64 = 1 << 20;
 
 // Keep only bodies referenced by OFS entries on this page. At the
 // limit forget the entire generation; unresolved edges use Resolver.
-const LOCAL: u64 = 256 << 10;
+const LOCAL: u64 = 1 << 20;
 #[derive(Clone, Copy, Default)]
 struct Slot {
     needed: bool,

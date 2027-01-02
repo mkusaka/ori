@@ -14,6 +14,14 @@ fn is_git(name: &[u8]) -> bool {
 }
 
 pub(super) fn classify<H: HashKind>(name: &[u8], symlink: bool, policy: &Report<'_, H>) -> Result<Option<Special>> {
+    // Every ASCII alias starts with a dot, g, m or tilde, or follows a
+    // backslash. Non-ASCII names still need all HFS and NTFS rules.
+    if !matches!(name.first(), Some(b'.' | b'g' | b'G' | b'm' | b'M' | b'~'))
+        && name.is_ascii()
+        && memchr::memchr(b'\\', name).is_none()
+    {
+        return Ok(None);
+    }
     let mut git = is_git(name) || hfs(name, b".git");
     let mut modules = alias(name, b".gitmodules", b"gi7eba") || hfs(name, b".gitmodules");
     if let Some(i) = memchr::memrchr(b'\\', name) {
@@ -45,4 +53,15 @@ pub(super) fn classify<H: HashKind>(name: &[u8], symlink: bool, policy: &Report<
     } else {
         Ok(None)
     }
+}
+
+#[test]
+fn ordinary_ascii_filter_keeps_alias_checks() -> Result<()> {
+    let fsck = super::Fsck::default();
+    let report = Report::<fori_core::Sha1> { policy: &fsck, object: None, received: false };
+    assert!(classify(b"t-ordinary.c", true, &report)?.is_none());
+    assert!(classify(b"x\\.GiT:stream", false, &report).is_err());
+    assert!(classify(b"~1234567", true, &report).is_err());
+    assert!(classify(".\u{200d}GitModules".as_bytes(), true, &report).is_err());
+    Ok(())
 }

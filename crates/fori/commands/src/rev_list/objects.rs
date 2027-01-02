@@ -78,6 +78,7 @@ pub(super) struct Objects<'p, H: HashKind> {
     pending: Vec<Pending<H>>,
     names_buf: Vec<u8>,
     runs: fori_diff::TreeRuns<H>,
+    settled: Vec<Option<(Id<H>, ObjectKind)>>,
     seen: HashMap<Id<H>, ObjectKind>,
     pub(super) packs: Vec<fori_odb::PackIndex<H>>,
     pub(super) roots: Vec<Id<H>>,
@@ -122,6 +123,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
             pending: Vec::new(),
             names_buf: Vec::new(),
             runs: fori_diff::TreeRuns::default(),
+            settled: Vec::new(),
             seen: HashMap::new(),
             roots: Vec::new(),
             edges: Vec::new(),
@@ -666,10 +668,25 @@ impl<'p, H: HashKind> Objects<'p, H> {
         let upper = component.filter(|_| self.validated_literal_trees.contains(&id));
         let unfiltered = self.selection.is_none();
         let seen = &self.seen;
+        let settled = &mut self.settled;
         let mut entry = |e: fori_diff::TreeEntry<'_, H>| {
             let kind = if e.item.mode == 0o040000 { ObjectKind::Tree } else { ObjectKind::Blob };
-            if e.item.mode == 0o160000 || unfiltered && seen.get(&e.item.id) == Some(&kind) {
+            if e.item.mode == 0o160000 {
                 return Ok(true);
+            }
+            if unfiltered {
+                let id = e.item.id;
+                let byte = id.as_bytes().first_chunk().copied().map_or(0, u16::from_ne_bytes);
+                let slot = settled.get_mut(usize::from(byte) & ((1 << 14) - 1));
+                if slot.as_deref().is_some_and(|entry| *entry == Some((id, kind))) {
+                    return Ok(true);
+                }
+                if seen.get(&id) == Some(&kind) {
+                    if let Some(slot) = slot {
+                        *slot = Some((id, kind));
+                    }
+                    return Ok(true);
+                }
             }
             let start = self.names_buf.len();
             self.names_buf.extend_from_slice(e.name);
@@ -842,6 +859,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
     ) -> Result<usize> {
         let mut buf = Vec::new();
         let mut reader = store.sequential_reader();
+        self.settled.clear();
         if self.selection.is_some() {
             // Commit trees lose their explicit-root exemption before the
             // pending list is drained, even if also named by a tag.
@@ -891,6 +909,11 @@ impl<'p, H: HashKind> Objects<'p, H> {
                     break;
                 }
             }
+        }
+        // The ordered output walk never changes an already seen object's kind.
+        // Only memoize exact seen edges after direct tags have been processed.
+        if !self.count && self.selection.is_none() && self.paths.is_empty() && self.roots.len() >= 128 {
+            self.settled.resize(1 << 14, None);
         }
         // A count needs neither Git's order nor names, so trees are read in pack order.
         // A lowered depth limit depends on the path by which Git first meets a tree.

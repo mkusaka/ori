@@ -27,7 +27,18 @@ fn command(root: &Path) -> Command {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
     let mut cmd = Command::new(git);
     cmd.current_dir(root).env("HOME", root).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").args(
-        ["-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "maintenance.auto=false", "-c", "gc.auto=0"],
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.org",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "core.ignorecase=false",
+        ],
     );
     cmd
 }
@@ -446,6 +457,36 @@ fn prune_packed_leaves_the_shared_fanout() -> Result<(), Box<dyn std::error::Err
     assert_eq!(status, crate::ExitStatus::Success);
     assert!(!fanout.join(suffix).exists() && fanout.is_dir());
     git(root, &["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+#[test]
+
+fn duplicate_receipt_requires_unchanged_roots() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = crate::effects::claim::Claimed::scratch(None)?;
+    for changed in [false, true] {
+        let root = temp.path().join(if changed { "changed" } else { "unchanged" });
+        std::fs::create_dir(&root)?;
+        git(&root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+        git(&root, &["config", "core.ignorecase", "false"]);
+        git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+        git(&root, &["repack", "-adn"]);
+        std::fs::write(root.join("payload"), b"young packed duplicate")?;
+        let blob = String::from_utf8(git(&root, &["hash-object", "-w", "payload"]))?;
+        let blob = blob.trim();
+        git(&root, &["-c", "core.logAllRefUpdates=false", "update-ref", "refs/tags/young", blob]);
+        let loose = root.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        assert!(loose.is_file());
+        if changed {
+            PAUSE.set(Some((Phase::Verified, &["update-ref", "-d", "refs/tags/young"])));
+        }
+        crate::options::dispatch(
+            &["-C".into(), root.clone().into_os_string(), "repack".into(), "-adn".into()],
+            &mut std::io::sink(),
+        )?;
+        assert_eq!(loose.is_file(), changed);
+        git(&root, &["cat-file", "-e", blob]);
+    }
     Ok(())
 }
 

@@ -20,7 +20,7 @@ impl<H: HashKind> PackStat<H> {
     /// Never treat the caller's working directory as an object store.
     pub fn verify_file(index: &PackIndex<H>, diagnostic: Option<&mut Option<Vec<Self>>>) -> Result<Vec<Self>> {
         // Diagnostics need the physical scan even if the index is corrupt.
-        let batch = index.scan_file(&index.open_for_scan()?, false)?;
+        let batch = index.scan_file(&index.open_for_scan()?, false, 4)?;
         let result = batch.verify_index(index);
         if result.is_err()
             && let Some(out) = diagnostic
@@ -37,6 +37,26 @@ impl<H: HashKind> PackIndex<H> {
     /// existing object to itself or allocate per-object display statistics.
     pub fn verify_contents(&self) -> Result<()> {
         self.check_file(&self.open_for_scan()?, false)
+    }
+
+    /// The indexed scan checks the same bodies, hashes, offsets and CRCs as
+    /// receive. The caller must establish that there is no other copy to compare.
+    pub(super) fn fsck_isolated(
+        &self,
+        isolated: impl FnOnce() -> Result<bool>,
+        mut found: impl FnMut(Id<H>, ObjectKind),
+    ) -> Result<Option<Error>> {
+        let file = self.open_for_scan()?;
+        let stamp = PackStamp::from(file.metadata().map_err(super::io_error)?);
+        // Page-local workers already do the parallel part. Remaining
+        // chains contend on the shared base cache and often revisit nearby bases.
+        let batch = self.scan_file(&file, true, 1)?;
+        let sidecar = batch.fsck_sidecar(self)?;
+        if !self.path.metadata().is_ok_and(|m| PackStamp::from(m) == stamp) || !isolated()? {
+            return Err(Error::invalid("pack inventory changed during fsck"));
+        }
+        batch.fsck_found(&mut found)?;
+        Ok(sidecar)
     }
 
     fn open_for_scan(&self) -> Result<File> {
@@ -57,7 +77,7 @@ impl<H: HashKind> PackIndex<H> {
         if reuse && self.verified.get().is_some_and(|(stamp, _)| *stamp == before) {
             return Ok(());
         }
-        let batch = self.scan_file(file, true)?;
+        let batch = self.scan_file(file, true, 4)?;
         let mut blobs = vec![0; batch.items.len().div_ceil(64)];
         batch.check_index(self, Some(&mut blobs), Err)?;
         if before != stamp()? {
@@ -73,7 +93,7 @@ impl<H: HashKind> PackIndex<H> {
         Ok(())
     }
 
-    fn scan_file(&self, file: &File, indexed: bool) -> Result<Batch<H>> {
+    fn scan_file(&self, file: &File, indexed: bool, fallback_workers: usize) -> Result<Batch<H>> {
         let end = file.metadata().map_err(|e| Error::io("stat", &self.path, e))?.len();
         let mut batch = if indexed && let Some(batch) = parallel::scan(self, file, end)? {
             batch
@@ -92,7 +112,7 @@ impl<H: HashKind> PackIndex<H> {
             cache: Default::default(),
             limit: 8 << 20,
         };
-        if !resolver.resolve(&mut batch.items, 4)? {
+        if !resolver.resolve(&mut batch.items, fallback_workers)? {
             return Err(Error::corrupt("unresolved pack delta"));
         }
         Ok(batch)
@@ -108,15 +128,8 @@ impl<H: HashKind> Verified<'_, H> {
     /// Inventory only fully checked objects, reporting a damaged optional
     /// sidecar separately so fsck can still check their references.
     pub fn fsck_index(&self, index: &PackIndex<H>, mut found: impl FnMut(Id<H>, ObjectKind)) -> Result<Option<Error>> {
-        let mut sidecar = None;
-        self.0.batch.check_index(index, None, |err| {
-            sidecar = Some(index.fsck_reverse_error(err));
-            Ok(())
-        })?;
-        for item in &self.0.batch.items {
-            let (id, kind) = item.resolved.ok_or_else(invalid)?;
-            found(id, kind);
-        }
+        let sidecar = self.0.batch.fsck_sidecar(index)?;
+        self.0.batch.fsck_found(&mut found)?;
         Ok(sidecar)
     }
 
@@ -127,6 +140,23 @@ impl<H: HashKind> Verified<'_, H> {
 }
 
 impl<H: HashKind> Batch<H> {
+    fn fsck_sidecar(&self, index: &PackIndex<H>) -> Result<Option<Error>> {
+        let mut sidecar = None;
+        self.check_index(index, None, |err| {
+            sidecar = Some(index.fsck_reverse_error(err));
+            Ok(())
+        })?;
+        Ok(sidecar)
+    }
+
+    fn fsck_found(&self, found: &mut impl FnMut(Id<H>, ObjectKind)) -> Result<()> {
+        for item in &self.items {
+            let (id, kind) = item.resolved.ok_or_else(invalid)?;
+            found(id, kind);
+        }
+        Ok(())
+    }
+
     fn verify_index(&self, index: &PackIndex<H>) -> Result<Vec<PackStat<H>>> {
         self.check_index(index, None, Err)?;
         self.with_offsets(|base| index.find(base)?.ok_or_else(invalid))

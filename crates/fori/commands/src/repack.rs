@@ -947,6 +947,7 @@ struct Plan<H: HashKind> {
     cruft: Vec<cruft::Cruft<H>>,
     blobs: Option<fori_odb::RepackBlobs<H>>,
     expiry_pack: Option<fori_odb::ReadPack<H>>,
+    duplicate_roots: Option<prune::CheckedRoots<H>>,
     midx: Option<Writer>,
     midx_ids: Option<(Vec<Id<H>>, bool)>,
     tip: Option<rollup::Tip<H>>,
@@ -1120,6 +1121,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let bases = opts.bases.select(&packs)?;
     let mut seen = HashSet::new();
     let mut expiry_pack = None;
+    let mut duplicate_roots = None;
     // Reserve the largest retiring source early for the pack producer.
     let single = packs.len() == 1;
     let aged = packs.iter().any(|p| p.path.with_extension("mtimes").exists());
@@ -1151,7 +1153,10 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             &mut seen,
             retire,
             &recent,
-            (opts.full_gc && opts.expiry != 0 && single).then_some(&mut expiry_pack),
+            Some(prune::RepackCheck {
+                roots: &mut duplicate_roots,
+                pack: (opts.full_gc && opts.expiry != 0 && single).then_some(&mut expiry_pack),
+            }),
         )?;
         if !pack.planned_unchanged() {
             let stale = io::Error::new(io::ErrorKind::Interrupted, "source pack changed during walk");
@@ -1297,6 +1302,16 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     if !omit.is_empty() {
         ids.retain(|id| !omit.contains(id));
     }
+    // The duplicate proof applies only to the exact ordinary closure,
+    // not packs augmented by keep-unreachable, filtering, or a MIDX bitmap.
+    if ids.len() != marked_count
+        || opts.selection == Selection::Keep
+        || opts.filter.is_some()
+        || opts.midx
+        || store.dirs().nth(1).is_some()
+    {
+        duplicate_roots = None;
+    }
     // A kept pack outside the walk does not make its bitmap incomplete.
     let write_bitmap = opts.bitmap && (opts.midx || ids.len() == marked_count);
     if skip.is_empty() {
@@ -1426,6 +1441,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         bitmap,
         stale_bitmaps,
         expiry_pack,
+        duplicate_roots,
         server_before: None,
         promisor: None,
         tip: None,
@@ -2064,7 +2080,11 @@ fn apply<H: HashKind>(
     if opts.delete {
         check_retention()?;
         let _phase = fori_core::trace::region("fori-repack", "prune-packed");
-        prune_packed::duplicates_with(ctx, false, replacements)?;
+        let proof = match (&plan.duplicate_roots, installed.as_slice()) {
+            (Some(roots), [(receipt, _)]) => Some((roots, receipt.checksum)),
+            _ => None,
+        };
+        prune_packed::duplicates_with(ctx, false, replacements, proof)?;
     }
     if opts.server {
         server_info::<H>(ctx, plan.server_before).map_err(|err| match err.reason() {

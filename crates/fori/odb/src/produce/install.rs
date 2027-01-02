@@ -183,6 +183,16 @@ impl<H: HashKind> ObjectStore<H> {
                 &mut DraftWriter::with_capacity(65536, &mut temp),
                 Some(sources),
             )?;
+            let stats = &result.stats;
+            for (key, count) in [
+                ("written", stats.objects as u64),
+                ("written/delta", stats.deltas as u64),
+                ("reused", stats.reused as u64),
+                ("reused/delta", stats.reused_deltas as u64),
+                ("range_bytes", stats.range_bytes),
+            ] {
+                fori_core::trace::number("fori-repack-copy", key, count);
+            }
             let rows = result.rows.filter(|rows| rows.len() == ids.len()).ok_or_else(invalid)?;
             let before = temp.file().metadata().map_err(|e| Error::io("stat", temp.path(), e))?;
             if limit != 0 && count > 1 && before.len() > limit {
