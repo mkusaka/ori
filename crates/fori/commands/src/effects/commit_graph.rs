@@ -77,7 +77,7 @@ impl<'a, H: HashKind> Prepared<'a, H> {
         if old_single != Stamp::get(&single)?
             || old_chain != Stamp::get(&chain)?
             || (old_single.is_some() && marked(&single))
-            || retiring.is_some_and(|path| marked(path))
+            || (!split && old_chain.is_some() && marked(&chain))
         {
             return Err(changed_graph());
         }
@@ -132,10 +132,12 @@ impl<'a, H: HashKind> Prepared<'a, H> {
         if let Some(method) = sync {
             fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync graph", target, e))?;
         }
-        let installed = lock.file().metadata().map_err(|e| Error::io("stat graph lock", target, e))?;
-        lock.commit()?;
         let retiring = if split { old_single.map(|s| (&single, s)) } else { old_chain.map(|s| (&chain, s)) };
-        if let Some((path, stamp)) = retiring {
+        let installed = retiring
+            .map(|_| lock.file().metadata().map_err(|e| Error::io("stat graph lock", target, e)))
+            .transpose()?;
+        lock.commit()?;
+        if let Some(((path, stamp), installed)) = retiring.zip(installed) {
             let replacement = Lock::take(target, FileMode::ReadOnly)?;
             let current = Stamp::get(target)?.ok_or_else(changed_graph)?;
             if current.device != installed.dev()
