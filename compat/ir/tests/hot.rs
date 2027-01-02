@@ -21,7 +21,8 @@ fn from_hex<H: HashKind>(digits: &[u8]) -> Option<Id<H>> {
 #[test]
 fn object_names_need_no_calls_and_cannot_panic() {
     assert_ir!(no_panic & calls.len().eq(0) & instructions.len().le(30), same::<Sha1>, same::<Sha256>);
-    assert_ir!(no_panic & calls.len().eq(0) & instructions.len().le(45), order::<Sha1>, order::<Sha256>);
+    // One call: x86-64 keeps the memcmp that other targets open-code at this stage.
+    assert_ir!(no_panic & calls.len().le(1) & instructions.len().le(45), order::<Sha1>, order::<Sha256>);
     assert_ir!(no_panic & calls.len().eq(0) & instructions.len().le(12), from_bytes::<Sha1>, from_bytes::<Sha256>);
     assert_ir!(no_panic & calls.len().eq(0), from_hex::<Sha1>, from_hex::<Sha256>);
 }
