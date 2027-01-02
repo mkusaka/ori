@@ -999,8 +999,9 @@ def prune_moved(r):
         else:
             os.utime(second, (1100000000, 1100000000))
 
+    # A moved shallow boundary changes what is reachable; a touched candidate only leaves the candidates.
     r.overlap('prune --expire=now', 'after-unlink ' + str(first.relative_to(r.dot)), 'rev-parse HEAD',
-              pause_candidate=True, receipt=peer, success=(r.exe == GIT, True))
+              pause_candidate=True, receipt=peer, success=(r.exe == GIT or r.name == 'prune-candidate-moved', True))
     if r.exe != GIT:
         check(second.read_bytes() == content, 'pruned after its basis changed')
         r.run('prune --expire=now', exe=r.exe).check_returncode()
@@ -2101,16 +2102,14 @@ def tip_split(r):
 
     point = 'after-link midx' if before else 'after-rename multi-pack-index-chain'
     if late:
-        point = 'after-unlink .idx'
+        point = 'after-rename .idx-retiring'
     r.overlap(cmd, point, 'branch peer', pause_candidate=True, receipt=peer,
               success=(not native, True), expected_status=128 if native else 0)
     if native:
         path, ino, data = saved[0]
         check((path.stat().st_ino, path.read_bytes()) == (ino, data), 'lost peer replacement')
-        if late:
-            gone, = removed
-            check(not gone.exists(), 'restored over unpublished index')
-            del sources[gone]
+        # The index set aside first is back beside its pack, also in the late case.
+        check(len(removed) == late, 'missed retirement')
         check(all((p.stat().st_ino, p.read_bytes()) == old for p, old in sources.items()), 'lost donor')
         check((chain.read_bytes() == prior) == before, 'unexpected chain change')
     if bases:
@@ -3346,7 +3345,7 @@ def promisor_split(r):
     if r.exe == GIT:
         r.overlap(cmd, 'after-rename .idx', 'branch peer', pause_candidate=True)
     elif late:
-        r.overlap(cmd, 'after-unlink .idx', 'branch peer', pause_candidate=True, receipt=intervene,
+        r.overlap(cmd, 'after-rename .idx-retiring', 'branch peer', pause_candidate=True, receipt=intervene,
                   success=(False, True), expected_status=128)
     else:
         r.overlap(cmd, 'after-link .idx', 'branch peer', pause_candidate=True, next_gate=('.idx', intervene),
@@ -3358,14 +3357,11 @@ def promisor_split(r):
         check(set(r.packs.glob('*.keep')) == ({peer} if peer.suffix == '.keep' else set()), 'wrong keep set')
         disputed = {peer} if source_edit else set(sources)
         check(markers.intersection(sources) == disputed, 'wrong marked retirement')
-        lost = []
+        # An index set aside before the change was noticed is back beside its pack.
         for marker in disputed:
             for p, old in sources[marker].items():
-                if p.suffix == '.idx' and not p.exists():
-                    lost.append(p)
-                elif p != peer:
+                if p != peer:
                     check((p.stat().st_ino, p.read_bytes()) == old, 'retired past changed marker')
-        check(len(lost) == int(late), 'unexpected source index retirement')
         markers -= disputed
     check(len(markers) > 1, 'missing marked replacements')
     rows = []
@@ -3416,7 +3412,7 @@ def promisor_retirement(r):
 
     point = 'after-rename .idx' if r.exe == GIT else 'after-link .idx'
     if removed and r.exe != GIT:
-        point = 'after-unlink ' + removed
+        point = 'after-rename .idx-retiring' if removed == '.idx' else 'after-unlink ' + removed
     r.overlap('repack --geometric=2 -d', point, 'branch peer', pause_candidate=True,
               receipt=intervene, success=(r.exe == GIT or not output, True))
     if r.exe != GIT:
@@ -3721,7 +3717,7 @@ def cruft_age(r):
     point = 'link .mtimes' if publish and r.exe != GIT else 'after-create gc.pid.lock'
     cmd = 'repack --cruft -dn' if point == 'link .mtimes' else 'gc --no-detach --prune=never'
     r.overlap(cmd, point, 'hash-object -w --stdin', pause_candidate=True, other_input=data,
-              receipt=freshened, success=(r.exe == GIT or not peer, True))
+              receipt=freshened, success=(r.exe == GIT or not publish, True))
     check((r.base / 'hit').is_dir(), 'missing stop at ' + point)
     if peer:
         (path, expected), = receipt
@@ -3920,7 +3916,7 @@ def gc_late_retention(r):
 
     control = r.exe == GIT
     point = 'after-rename .idx' if control else 'after-link .idx'
-    status, _ = r.overlap('gc --quiet --no-detach', 'after-unlink .idx' if between else point,
+    status, _ = r.overlap('gc --quiet --no-detach', 'after-rename .idx-retiring' if between and not control else point,
                           'branch peer', pause_candidate=True, receipt=protect, success=(control, True))
     r.expect(marker.exists(), 'late protection removed')
     if not control:

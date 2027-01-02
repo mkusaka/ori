@@ -954,7 +954,10 @@ def late_operation(base, trace, algorithm, writer):
                     check((r.root / r.env['SWAP']).samefile(r.base / 'peer'), trial)
                     check((r.root / 'two').read_bytes() == b'resolved\n', trial)
                 elif writer == 'merge-pending':
-                    check((r.root / 'three').read_bytes() == b'three\n' and r.oid('AUTO_MERGE:three') == r.oid('side:three'), site)
+                    # Candidate rollback also removes the file that this merge added; its bytes stay in AUTO_MERGE.
+                    added = r.root / 'three'
+                    check(not added.exists() if exe != GIT and trial == 'late' else added.read_bytes() == b'three\n', site)
+                    check(r.oid('AUTO_MERGE:three') == r.oid('side:three'), site)
                 else:
                     # A failed reset must not truncate the checked-out driver output.
                     expected = b'resolved\n' if trial == 'full' else b'main\n'
@@ -2937,7 +2940,8 @@ def cleanup_error(base, trace):
     lock = r.dot / 'refs/heads/main.lock'
     log, hit = base / 'log', base / 'hit'
     log.touch()
-    r.env.update(trace, OV_IO_LOG=str(log), OV_IO_OP='unlink', OV_IO_LEAF=str(lock), OV_IO_NTH='1',
+    # One failed removal is retried; only a lasting failure leaves the lock.
+    r.env.update(trace, OV_IO_LOG=str(log), OV_IO_OP='unlink', OV_IO_LEAF=str(lock), OV_IO_NTH='1', OV_IO_FULL='1',
                  OV_IO_UNLINK='1', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit))
     result = r.run(f'update-ref refs/heads/main {r.a} {r.a}', exe=FORI)
     check(hit.is_dir() and lock.is_file() and result.returncode == 128, result)

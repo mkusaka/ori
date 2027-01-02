@@ -723,6 +723,11 @@ impl TempFile {
     pub fn persist_new(self, to: &Path) -> Result<()> {
         self.seal_and_close("expected a private draft", |_| true)?.0.publish(to, Publish::PrivateLink)
     }
+
+    /// Like `persist_new`, in one step that never leaves a second name behind.
+    pub fn rename_new(self, to: &Path) -> Result<()> {
+        self.seal_and_close("expected a private draft", |_| true)?.0.publish(to, Publish::Exclusive)
+    }
 }
 
 impl Write for TempFile {

@@ -639,7 +639,7 @@ def run(base, trace, number, pair, first_candidate, reverse, original, incoming)
             held = not first_candidate
     gate = 'after-create index.lock' if held else 'create lock'
     if first == 'worktree':
-        gate = 'create worktrees/linked/locked' if not first_candidate else 'link worktrees/linked/locked'
+        gate = 'create worktrees/linked/locked' if not first_candidate else 'before-exclusive worktrees/linked/locked'
     receipt = None
     if first_candidate and first == 'rebase' and second in ('pull', 'merge'):
         receipt = RebaseReceipt(r, number, incoming if second == 'pull' else None)

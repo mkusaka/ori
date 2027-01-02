@@ -127,9 +127,10 @@ impl Drop for Pending {
 }
 
 fn put(file: &Path, bytes: &[u8]) -> Result<()> {
-    let mut lock = Lock::take(file, FileMode::Normal)?;
-    lock.write_all(bytes).map_err(|e| Error::io("write worktree metadata", file, e))?;
-    lock.close()?.commit_new()
+    let parent = file.parent().ok_or_else(|| Error::invalid("invalid worktree metadata path"))?;
+    let mut tmp = TempFile::new(parent, FileMode::Normal)?;
+    tmp.write_all(bytes).map_err(|e| Error::io("write worktree metadata", file, e))?;
+    tmp.rename_new(file)
 }
 fn mkdir(dir: &Path) -> Result<()> {
     fs::create_dir(dir).map_err(|e| Error::io("create worktree directory", dir, e))
