@@ -3,6 +3,9 @@
 #include <sys/socket.h>
 #include <limits.h>
 #include <fnmatch.h>
+#ifdef __GLIBC__
+#include <stdio_ext.h>
+#endif
 #ifdef __APPLE__
 #include <pthread.h>
 #endif
@@ -57,18 +60,19 @@ static int event_size(const char *op, const char *path, off_t bytes) {
     if (REAL(close)(fd) || end <= 0) _exit(125);
     if (follow) {
         // A separate operation after failed compensation, not a third rename.
-        if (mkdir(getenv("OV_IO_FOLLOW_HIT"),0700)) _exit(125);
+        if (REAL(mkdir)(getenv("OV_IO_FOLLOW_HIT"),0700)) _exit(125);
         errno = atoi(getenv("OV_IO_FOLLOW_ERR"));
         return 1;
     }
     if (wanted) {
         unsigned long nth = strtoul(getenv("OV_IO_NTH"),NULL,10);
         unsigned long current = end / sizeof row;
-        if (current == nth && mkdir(getenv("OV_IO_HIT"),0700)) _exit(125);
+        if (current == nth && REAL(mkdir)(getenv("OV_IO_HIT"),0700)) _exit(125);
         if (current == nth || (current > nth && getenv("OV_IO_FULL"))) {
             const char *again = getenv("OV_IO_AGAIN");
-            if (again && current == nth + 1 && mkdir(again,0700)) _exit(125);
+            if (again && current == nth + 1 && REAL(mkdir)(again,0700)) _exit(125);
             if (getenv("OV_IO_KILL")) { raise(SIGKILL); _exit(125); }
+            if (!strcmp(op,"write") && bytes > 1 && getenv("OV_IO_SHORT")) { errno = saved; return 2; }
             errno = atoi(getenv("OV_IO_ERR"));
             return 1;
         }
@@ -254,7 +258,8 @@ static int descriptor_size(const char *op, int fd, off_t bytes) {
     /* The driver rewrites the same temporary the parent just prepared. */
     const char *output = getenv("OV_IO_DRIVER_OUTPUT");
     errno = saved;
-    return event(op,output && !strcmp(output,path) ? "driver-output" : path);
+    return event_size(op,output && !strcmp(output,path) ? "driver-output" : path,
+                      getenv("OV_IO_DISK") ? bytes : -1);
 }
 
 static int descriptor(const char *op, int fd) {
@@ -290,6 +295,23 @@ size_t fwrite
     return REAL(fwrite)(data,size,count,stream);
 } RECORD(fwrite)
 
+/* Buffered output can reach the disk through libc without calling write. */
+static int pending_write(FILE *stream) {
+    if (!stream || !getenv("OV_IO_DISK")) return 0;
+    int fd = fileno(stream);
+#ifdef __GLIBC__
+    int pending = __fpending(stream) != 0;
+#else
+    int saved = errno;
+    off_t at = lseek(fd,0,SEEK_CUR);
+    int pending = at >= 0 && ftello(stream) > at;
+    errno = saved;
+#endif
+    /* The byte count of libc's internal write is unknown. Short writes
+     * are injected only where the wrapper can perform the actual prefix. */
+    return pending && descriptor("write",fd);
+}
+
 /* Persistent ENOSPC also reaches fast-import's buffered marks flush. */
 WRAP(fclose)(FILE *stream) {
     if (getenv("OV_IO_MARKS") && descriptor("marks",fileno(stream))) {
@@ -298,6 +320,20 @@ WRAP(fclose)(FILE *stream) {
         errno = saved;
         return EOF;
     }
+    int fail = pending_write(stream);
+    if (fail) {
+        int saved = errno;
+#ifdef __GLIBC__
+        __fpurge(stream);
+#else
+        fpurge(stream);
+#endif
+        REAL(fclose)(stream);
+        errno = saved;
+        return EOF;
+    }
+    fail = getenv("OV_IO_DISK") && descriptor("close",fileno(stream));
+    int error = errno;
     int fd = -1;
 #ifdef DURABILITY
     if (getenv("OV_POWER") && (fcntl(fileno(stream),F_GETFL) & O_ACCMODE) != O_RDONLY)
@@ -308,6 +344,7 @@ WRAP(fclose)(FILE *stream) {
         if (!result) power_fd("image",fd);
         REAL(close)(fd);
     }
+    if (fail) { errno = error; return EOF; }
     return result;
 } RECORD(fclose)
 
@@ -316,26 +353,52 @@ WRAP(fclose)(FILE *stream) {
 #else
 #define BYTES(f) ssize_t f
 #endif
+/* Return a real successful prefix, not a fictitious count after a full write. */
+#define SCALAR(f,off,at) BYTES(f)(int fd, const void *data, size_t n off) { \
+    int action = descriptor_size("write",fd,(off_t)n); \
+    if (action == 1) return -1; \
+    if (action == 2) n /= 2; \
+    ssize_t r = REAL(f)(fd,data,n at); \
+    if (r > 0) power_write(fd,r,pos); return r; } RECORD(f)
+#define POSITION(off) , off pos
+#define AT_POSITION , pos
+#define NOTHING
 BYTES(write)(int fd, const void *data, size_t n) {
-    if (descriptor_size("write",fd,(off_t)n)) return -1;
+    int action = descriptor_size("write",fd,(off_t)n);
+    if (action == 1) return -1;
+    if (action == 2) n /= 2;
     ssize_t r = REAL(write)(fd,data,n);
     if (r > 0) power_write(fd,r,-1);
     return r;
 } RECORD(write)
-BYTES(writev)(int fd, const struct iovec *data, int n) {
-    if (descriptor("write",fd)) return -1;
-    ssize_t r = REAL(writev)(fd,data,n);
-    if (r > 0) power_write(fd,r,-1);
-    return r;
-} RECORD(writev)
-#define POSITIONED(f,type,size,offset) BYTES(f)(int fd, type data, size n, offset at) { \
-    if (descriptor("write",fd)) return -1; ssize_t r = REAL(f)(fd,data,n,at); \
-    if (r > 0) power_write(fd,r,at); return r; } RECORD(f)
-POSITIONED(pwrite,const void *,size_t,off_t)
-POSITIONED(pwritev,const struct iovec *,int,off_t)
+static int vector_action(int fd, const struct iovec **data, int *n, struct iovec *prefix) {
+    if (!getenv("OV_IO_DISK")) return descriptor("write",fd);
+    size_t bytes = 0;
+    for (int i=0; i<*n; ++i) {
+        if ((*data)[i].iov_len > (size_t)SSIZE_MAX - bytes) return 0;
+        bytes += (*data)[i].iov_len;
+    }
+    int action = descriptor_size("write",fd,(off_t)bytes);
+    if (action == 2) {
+        const struct iovec *first = *data;
+        while (!first->iov_len) ++first;
+        *prefix = *first;
+        if (prefix->iov_len == bytes) prefix->iov_len /= 2;
+        *data = prefix;
+        *n = 1;
+    }
+    return action == 1;
+}
+#define VECTOR(f,off,at,position) BYTES(f)(int fd, const struct iovec *data, int n off) { \
+    struct iovec prefix; if (vector_action(fd,&data,&n,&prefix)) return -1; \
+    ssize_t r = REAL(f)(fd,data,n at); \
+    if (r > 0) power_write(fd,r,position); return r; } RECORD(f)
+VECTOR(writev,NOTHING,NOTHING,-1)
+SCALAR(pwrite,POSITION(off_t),AT_POSITION)
+VECTOR(pwritev,POSITION(off_t),AT_POSITION,pos)
 #ifndef __APPLE__
-POSITIONED(pwrite64,const void *,size_t,off64_t)
-POSITIONED(pwritev64,const struct iovec *,int,off64_t)
+SCALAR(pwrite64,POSITION(off64_t),AT_POSITION)
+VECTOR(pwritev64,POSITION(off64_t),AT_POSITION,pos)
 #endif
 #define SYNC(f) WRAP(f)(int fd) { if (descriptor("fsync",fd)) return -1; int r = REAL(f)(fd); \
     if (!r) power_fd("sync",fd); return r; } RECORD(f)
@@ -344,6 +407,7 @@ SYNC(fsync)
 /* The packed-refs writer flushes stdio before syncing the draft. libc's
  * internal write need not pass through the interposed write function. */
 WRAP(fflush)(FILE *stream) {
+    if (pending_write(stream)) return EOF;
     int result = REAL(fflush)(stream);
     if (!result && stream) {
         int saved = errno;
@@ -358,7 +422,7 @@ WRAP(fflush)(FILE *stream) {
  * variadic argument type of an unfamiliar operation. */
 WRAP(fcntl)(int fd, int cmd, ...) {
     if (cmd == F_FULLFSYNC) {
-        if (descriptor("fullfsync",fd)) return -1;
+        if (descriptor(getenv("OV_IO_DISK") ? "fsync" : "fullfsync",fd)) return -1;
         int r = REAL(fcntl)(fd,cmd);
         if (!r) power_fd("sync",fd);
         return r;

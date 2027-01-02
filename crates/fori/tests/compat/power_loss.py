@@ -159,6 +159,7 @@ def fixture(root, env, kind, operation):
     git('init', '-q', '-b', 'main', f'--ref-format={kind}', f'--object-format={algorithm}')
     git('config', 'user.name', 'Fixture')
     git('config', 'user.email', 'fixture@example.invalid')
+    git('config', 'core.ignorecase', 'false')
     git('config', 'gc.auto', '0')
     git('config', 'maintenance.auto', 'false')
     (root/'base').write_text('base\n')
@@ -442,6 +443,8 @@ def main():
     self_test()
     env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', LC_ALL='C',
                GIT_TEST_FSYNC='1', GIT_AUTHOR_DATE='1700000000 +0000', GIT_COMMITTER_DATE='1700000000 +0000')
+    # Local transport starts the installed upload-pack, not the system version.
+    env['PATH'] = os.pathsep.join((str(overlap.GIT.parent), os.environ.get('PATH', os.defpath)))
     failures = 0
     with tempfile.TemporaryDirectory(dir=options.scratch.resolve()) as trace_dir:
         trace = overlap.build_trace(Path(trace_dir), durability=True)

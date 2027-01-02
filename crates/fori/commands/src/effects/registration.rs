@@ -85,8 +85,23 @@ impl Pending {
             return Err(Error::invalid("worktree registration changed"));
         }
         if !locked {
+            use rustix::io::Errno;
             let lock = self.dir.join("locked");
-            fs::remove_file(&lock).map_err(|e| Error::io("unlock worktree", lock, e))?;
+            let removed = fs::remove_file(&lock);
+            let removed = if removed.as_ref().is_err_and(|e| {
+                e.raw_os_error().is_some_and(|n| {
+                    matches!(
+                        Errno::from_raw_os_error(n),
+                        Errno::IO | Errno::NOSPC | Errno::DQUOT | Errno::ACCESS | Errno::INTR
+                    )
+                })
+            }) && self.owned()
+            {
+                fs::remove_file(&lock)
+            } else {
+                removed
+            };
+            removed.map_err(|e| Error::io("unlock worktree", lock, e))?;
         }
         Ok(())
     }
@@ -112,10 +127,9 @@ impl Drop for Pending {
 }
 
 fn put(file: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = file.parent().ok_or_else(|| Error::invalid("invalid worktree metadata path"))?;
-    let mut tmp = TempFile::new(parent, FileMode::Normal)?;
-    tmp.write_all(bytes).map_err(|e| Error::io("write worktree metadata", file, e))?;
-    tmp.persist_new(file)
+    let mut lock = Lock::take(file, FileMode::Normal)?;
+    lock.write_all(bytes).map_err(|e| Error::io("write worktree metadata", file, e))?;
+    lock.close()?.commit_new()
 }
 fn mkdir(dir: &Path) -> Result<()> {
     fs::create_dir(dir).map_err(|e| Error::io("create worktree directory", dir, e))
@@ -188,7 +202,7 @@ impl Pending {
         Ok(root)
     }
     // Finish the index and HEAD writes before any checked-out name becomes visible.
-    pub(crate) fn publish_checkout(&mut self, staged: super::claim::Claimed) -> Result<()> {
+    pub(crate) fn publish_checkout(&mut self, mut staged: super::claim::Claimed) -> Result<()> {
         let (root, handle, created) = self.root.as_ref().ok_or_else(|| Error::invalid("missing worktree root"))?;
         let inspect = |e| Error::io("inspect worktree", root, e);
         if !self.owned() || linked_dir(root)? != self.dir {
@@ -200,19 +214,61 @@ impl Pending {
             // Publish the whole tree so renames don't invalidate the index's file ctimes.
             let dot = Path::new(".git");
             let new_root = source.try_clone().map_err(inspect)?;
-            super::claim::move_new_at(handle, dot, source, dot).map_err(|e| inspect(e.into()))?;
-            let link = self.link.take().ok_or_else(|| Error::invalid("missing worktree link"))?;
-            if !unchanged(root, handle) || !unchanged(&staged.path().join(dot), &link.1) {
-                staged.retain();
-                self.active = false;
-                return Err(Error::invalid("worktree changed during publication"));
-            }
-            fs::remove_dir(root).map_err(inspect)?;
             let destination = root.clone();
-            self.root = None;
-            staged.publish(&destination)?;
+            let (gitfile, link) = self.link.as_ref().ok_or_else(|| Error::invalid("missing worktree link"))?;
+            let (_, meta, bytes) = self
+                .fixed
+                .iter()
+                .find(|(name, _, _)| name == gitfile)
+                .ok_or_else(|| Error::invalid("missing worktree link receipt"))?;
+            let staged_link = staged.path().join(dot);
+            super::claim::move_new_at(handle, dot, source, dot).map_err(|e| inspect(e.into()))?;
+            let publish = (|| {
+                fori_core::verify_file(&staged_link, meta, bytes)?;
+                if !unchanged(root, handle) || !unchanged(&staged_link, link) {
+                    return Err(Error::invalid("worktree changed during publication"));
+                }
+                fs::remove_dir(root).map_err(inspect)?;
+                staged.move_to(root)
+            })();
+            if let Err(error) = publish {
+                let restore = (|| {
+                    let source = staged.directory_handle()?;
+                    fori_core::verify_file(&staged_link, meta, bytes)?;
+                    let replacement;
+                    let handle = if unchanged(&destination, handle) {
+                        handle
+                    } else {
+                        // Claim and publish an empty directory exclusively, not
+                        // a path that a peer might have created in the gap.
+                        let parent = destination.parent().ok_or_else(|| Error::invalid("missing worktree parent"))?;
+                        let empty = super::claim::Claimed::create(parent)?;
+                        replacement = empty.directory_handle()?.try_clone().map_err(inspect)?;
+                        empty.publish(&destination)?;
+                        &replacement
+                    };
+                    if !unchanged(&destination, handle) || !unchanged(&staged_link, link) {
+                        return Err(Error::invalid("worktree changed during rollback"));
+                    }
+                    super::claim::move_new_at(source, dot, handle, dot).map_err(|e| inspect(e.into()))?;
+                    handle.try_clone().map_err(inspect)
+                })();
+                match restore {
+                    Ok(root) => self.root = Some((destination, root, true)),
+                    Err(cleanup) => {
+                        self.active = false;
+                        let location = staged.path().to_owned();
+                        staged.retain();
+                        return Err(Error::invalid(format!(
+                            "{error}; {cleanup}; worktree staging retained at {}",
+                            location.display()
+                        )));
+                    }
+                }
+                return Err(error);
+            }
+            staged.retain();
             self.active = false;
-            self.link = Some(link);
             self.root = Some((destination, new_root, true));
             return Ok(());
         }

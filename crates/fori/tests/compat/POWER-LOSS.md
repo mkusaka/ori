@@ -132,6 +132,30 @@ edits and only flushed data must leave that repository readable. Layer
 adoption uses the same policy to check exact graph and multi-pack-index
 layer bytes, independently of the chain's durability.
 
+## Disk-call faults
+
+Run `disk_faults.py --scratch DIRECTORY --backend files OPERATION` (or
+`reftable`) with interposable clients. Each fixture traces successful calls
+once per class, then injects each selected fault at every observed ordinal in
+that class. Use `--errors`, `--call`, `--offset` and `--limit` to select a batch.
+Successful positive short writes modify only a prefix, and a simulated late
+close error still consumes the descriptor. The runner reports missed sites,
+publication differences, retained locks and the outcome of a fault-free
+retry. It pairs client results by class, not raw ordinal. `--reject OUTCOME`
+turns a named native outcome into a regression assertion. An interrupted
+operation can already have published, or legitimately require continue or
+abort; the runner does not mutate that state to make the retry pass.
+
+On Linux the hosted quick replay uses `--cuts 1 --samples 1`: both backends,
+both policies, starts/returns and barrier-adjacent cuts, with deterministic
+additional masks. Use a dynamic client so the interposer can see its calls.
+The fixtures disable case folding on both systems.
+
+`directory_cost.py` alternates recording commands with and without one
+post-command parent-directory `fsync`, using fresh copies and excluding
+setup. This measures a syscall cost, not a proposed ordering or hardware
+power guarantee.
+
 Verify `odb/tests/pack_replacement_proof.rs` as a library. In separate copies,
 retain the replacement `Result` without `?` and return it after discard,
 or change `!same_path && verified()` to `!same_path || verified()`. Both

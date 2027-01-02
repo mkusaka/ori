@@ -457,12 +457,14 @@ impl Preimages {
                             && order::release(self.local, published, slot.opened.get().is_some(), slot.deletion))
                         && let Some(&held) = slot.moved.get() =>
                 {
-                    self.change_link(slot, held, true, |current| {
-                        // The editor may have changed the saved inode during the object read.
-                        if blocked && (!backed(slot.proof) || self.stat(slot)? != current) {
-                            return Err(Errno::AGAIN);
-                        }
-                        fs::unlinkat(&self.directory, slot.leaf.as_str(), AtFlags::empty())
+                    retry_cleanup(|| {
+                        self.change_link(slot, held, true, |current| {
+                            // The editor may have changed the saved inode during the object read.
+                            if blocked && (!backed(slot.proof) || self.stat(slot)? != current) {
+                                return Err(Errno::AGAIN);
+                            }
+                            fs::unlinkat(&self.directory, slot.leaf.as_str(), AtFlags::empty())
+                        })
                     })
                 }
                 (Some(Err(e)), Ok(_)) => Err(*e),
@@ -495,9 +497,32 @@ impl Preimages {
             fs::unlinkat(fs::CWD, &self.location, AtFlags::REMOVEDIR)
         };
         let action = if self.local { "remove checkout staging directory" } else { "remove merge staging directory" };
-        let removed = remove();
+        let removed = retry_cleanup(remove);
         error.map_or_else(|| removed.map_err(|e| Error::io(action, self.location, e.into())), Err)
     }
+}
+
+fn retry_cleanup(mut checked: impl FnMut() -> rustix::io::Result<()>) -> rustix::io::Result<()> {
+    match checked() {
+        // Retry the identity check as well as the removal. A peer might occupy
+        // the name if a failing syscall already removed its predecessor.
+        Err(Errno::IO | Errno::NOSPC | Errno::DQUOT | Errno::ACCESS | Errno::INTR) => checked(),
+        result => result,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retry_cleanup_rechecks_ownership() {
+    let mut checks = 0;
+    assert_eq!(
+        retry_cleanup(|| {
+            checks += 1;
+            if checks == 1 { Err(Errno::DQUOT) } else { Err(Errno::AGAIN) }
+        }),
+        Err(Errno::AGAIN)
+    );
+    assert_eq!(checks, 2);
 }
 
 #[cfg(test)]

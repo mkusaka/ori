@@ -929,9 +929,39 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         }
         _ => Err(Error::invalid("worktree HEAD changed during checkout")),
     };
+    let check_initial = || {
+        check_head()?;
+        initial()
+    };
     if let Err(error) = refs::publish_as(ctx, &*child_store, &[edit], &committer) {
-        // A rejected transaction can still have run a hook in the visible registration.
+        // Automatic compaction can fail after installing just the expected
+        // HEAD in this empty, private registration. Prove that no hook or
+        // peer added state before allowing the pending registration to drop.
         pending.check_checkout(true, || {
+            if error.is_ref_published()
+                && !error.is_required_compaction_failure()
+                && storage == RefStorage::Reftable
+                && refs_dir == dir
+                && !orphan
+            {
+                check_initial()?;
+                let log = child_store.reflog(edit.name)?;
+                let mut entries = log.checked_entries();
+                if let Some(row) = entries.next().transpose()? {
+                    let mut identity = committer.rsplitn(3, |&b| b == b' ');
+                    if !row.old.is_null()
+                        || row.new != id
+                        || !row.message.is_empty()
+                        || identity.next() != Some(row.timezone)
+                        || identity.next() != Some(row.timestamp.to_string().as_bytes())
+                        || identity.next() != Some(row.committer)
+                        || entries.next().is_some()
+                    {
+                        return Err(Error::invalid("new worktree HEAD log changed"));
+                    }
+                }
+                return Ok(());
+            }
             if error.is_ref_published() || child_store.read(edit.name)?.is_some() {
                 return Err(Error::invalid(format!("worktree HEAD published despite failure: {error}")));
             }
@@ -943,10 +973,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         })?;
         return Err(error);
     }
-    let check_initial = || {
-        check_head()?;
-        initial()
-    };
     pending.check_checkout(true, check_initial)?;
     if orphan {
         let before =

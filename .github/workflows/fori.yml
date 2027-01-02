@@ -536,6 +536,10 @@ jobs:
         env:
           FORI_CLIENT_SHA256: ${{ join(needs.*.outputs.dynamic, '') }}
         id: dynamic
+      - name: Replay fixed-seed writeback failures
+        if: runner.os == 'Linux' && steps.dynamic.outcome == 'success'
+        timeout-minutes: 3
+        run: timeout 165s python3 -Bu crates/fori/tests/compat/power_loss.py --scratch "$RUNNER_TEMP" --cuts 1 --samples 1
       - name: Stop writers during directory pruning and expiry
         run: python3 -B crates/fori/refs/tests/stopped.py
       - name: Stop fetch writers

@@ -355,11 +355,7 @@ impl OwnedFile {
         self.sealed = Some(Box::new(stamp));
         self.check_at(&dir, leaf)?;
         let first = unlink(&dir, leaf);
-        if let Err(err) = &first
-            && matches!(
-                err.raw_os_error(),
-                Some(nix::libc::EIO | nix::libc::ENOSPC | nix::libc::EACCES | nix::libc::EINTR)
-            )
+        if first.as_ref().is_err_and(retryable_unlink)
             && fs::metadata(parent).is_ok_and(|m| identity(m) == id)
             && self.check_at(&dir, leaf).is_ok()
         {
@@ -370,12 +366,26 @@ impl OwnedFile {
     }
 
     fn cleanup(&self) {
-        if let Err(e) = self.unlink()
+        let result = self.unlink();
+        let result = if result.as_ref().is_err_and(retryable_unlink) {
+            // Revalidate the name and directory; never retry a bare unlink.
+            self.unlink()
+        } else {
+            result
+        };
+        if let Err(e) = result
             && (e.kind() != io::ErrorKind::NotFound || self.moved())
         {
             let _ = writeln!(io::stderr(), "warning: unable to remove '{}': {e}", self.path.display());
         }
     }
+}
+
+fn retryable_unlink(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(nix::libc::EIO | nix::libc::ENOSPC | nix::libc::EDQUOT | nix::libc::EACCES | nix::libc::EINTR)
+    )
 }
 
 fn live() -> MutexGuard<'static, HashMap<u64, OwnedFile>> {

@@ -123,6 +123,35 @@ static void gate(const char *kind, const char *path) {
     }
     errno = saved;
 }
+#ifdef IO_ERRORS
+#define disk_event(op,path) (getenv("OV_IO_DISK") && event(op,path))
+#else
+#define disk_event(op,path) 0
+#endif
+/* mkdtemp can create a directory inside libc without calling mkdir. */
+#ifdef __APPLE__
+static char *watch_mkdtemp(char *template)
+#else
+char *mkdtemp(char *template)
+#endif
+{
+    if (disk_event("mkdir",template)) return NULL;
+    char *path = REAL(mkdtemp)(template);
+    if (path) power("image",AT_FDCWD,path,0,NULL);
+    return path;
+} RECORD(mkdtemp)
+WRAP(mkdir)(const char *path, mode_t mode) {
+    if (disk_event("mkdir",path)) return -1;
+    int r = REAL(mkdir)(path,mode);
+    if (!r) power("image",AT_FDCWD,path,0,NULL);
+    return r;
+} RECORD(mkdir)
+WRAP(mkdirat)(int dir,const char *path, mode_t mode) {
+    if (disk_event("mkdir",path)) return -1;
+    int r = REAL(mkdirat)(dir,path,mode);
+    if (!r) power("image",dir,path,0,NULL);
+    return r;
+} RECORD(mkdirat)
 static void deletion(const char *, const char *, const char *);
 static void boundary(const char *op, const char *phase, const char *path) {
     const char *dir = getenv("OV_MOVE_DIR");
@@ -210,7 +239,7 @@ WRAP(unlinkat)(int fd, const char *p, int flags) {
 }
 RECORD(unlinkat)
 WRAP(rmdir)(const char *p) {
-    if (getenv("OV_IO_UNLINK") && event("rmdir",p)) return -1;
+    if (disk_event("unlink",p) || (getenv("OV_IO_UNLINK") && !getenv("OV_IO_DISK") && event("rmdir",p))) return -1;
     const char *dir = getenv("OV_MOVE_DIR");
     if (dir) deletion(dir,"rmdir-before",p);
     int r = REAL(rmdir)(p);
@@ -373,6 +402,7 @@ class Repo:
         else:
             init = 'init -q -b main --ref-format=' + ('reftable' if table else 'files')
             self.git(init + (' --object-format=' + algorithm if algorithm else ''))
+            self.git('config core.ignorecase false')
             self.a = self.commit('one')
             self.b = self.commit('two')
         self.refusal = None

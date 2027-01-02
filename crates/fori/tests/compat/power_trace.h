@@ -79,16 +79,6 @@ static void power_write(int fd, ssize_t count, off_t at) {
     errno = saved;
 }
 
-WRAP(mkdir)(const char *path, mode_t mode) {
-    int r = REAL(mkdir)(path,mode);
-    if (!r) power("image",AT_FDCWD,path,0,NULL);
-    return r;
-} RECORD(mkdir)
-WRAP(mkdirat)(int dir,const char *path, mode_t mode) {
-    int r = REAL(mkdirat)(dir,path,mode);
-    if (!r) power("image",dir,path,0,NULL);
-    return r;
-} RECORD(mkdirat)
 WRAP(symlink)(const char *target,const char *path) {
     int r = REAL(symlink)(target,path);
     if (!r) power("image",AT_FDCWD,path,0,NULL);
