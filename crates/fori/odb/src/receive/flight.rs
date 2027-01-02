@@ -79,8 +79,8 @@ impl<H: HashKind> Drop for Pending<H> {
     }
 }
 
-pub(super) struct Producer<H: HashKind> {
-    file: File,
+pub(super) struct Producer<'a, H: HashKind> {
+    file: &'a File,
     pub(super) workers: usize,
     limit: usize,
     // Disconnect before joining, including when scanning aborts early.
@@ -89,23 +89,26 @@ pub(super) struct Producer<H: HashKind> {
     #[cfg(test)]
     pub(super) observed: Option<std::sync::mpsc::Sender<usize>>,
 }
-impl<H: HashKind> Producer<H> {
-    pub(super) fn new(file: &File, workers: usize, limit: usize) -> Result<Self> {
-        Ok(Self {
-            file: file.try_clone().map_err(io_error)?,
+impl<'a, H: HashKind> Producer<'a, H> {
+    pub(super) fn new(file: &'a File, workers: usize, limit: usize) -> Self {
+        Self {
+            file,
             workers,
             limit,
             sender: None,
             pending: Pending::default(),
             #[cfg(test)]
             observed: None,
-        })
+        }
+    }
+    pub(super) fn started(&self) -> bool {
+        self.sender.is_some() || self.pending.inline.is_some()
     }
     pub(super) fn send(&mut self, page: Vec<Item<H>>, loose: &super::LooseBodies) -> Result<()> {
         if self.workers <= 1 {
             let work = self.pending.inline.get_or_insert_with(Default::default);
             work.waiting.loose = loose.clone();
-            return work.advance(&self.file, self.limit, 1, page);
+            return work.advance(self.file, self.limit, 1, page);
         }
         if self.sender.is_none() {
             let (send, recv) = sync_channel(2);
@@ -152,8 +155,7 @@ impl<H: HashKind> Producer<H> {
         }
         Ok(())
     }
-    pub(super) fn close(self) -> Result<Pending<H>> {
-        fori_core::close(self.file).map_err(io_error)?;
-        Ok(self.pending)
+    pub(super) fn close(self) -> Pending<H> {
+        self.pending
     }
 }

@@ -178,8 +178,8 @@ fn promisor_clone_requires_wire_tips_and_an_empty_local_store() -> Result<()> {
 #[test]
 fn small_leaf_inherits_reconstruction_peak() -> Result<()> {
     use fori_core::{FileMode, TempFile};
-    let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
-    let mut sender = super::flight::Producer::<Sha1>::new(file.file(), 3, 8)?;
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let mut sender = super::flight::Producer::<Sha1>::new(file.file(), 3, 8);
     let mut pack = b"PACK\0\0\0\x02\0\0\0\x03\x3c".to_vec();
     pack.extend(compressed(b"large parent")?);
     for (base, byte) in [(b"large parent".as_slice(), b'a'), (b"a", b'b')] {
@@ -188,9 +188,17 @@ fn small_leaf_inherits_reconstruction_peak() -> Result<()> {
         pack.extend(compressed(&[base.len() as u8, 1, 1, byte])?);
     }
     checksum::<Sha1>(&mut pack);
-    super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender), false, None)?;
-    let work = sender.close()?.finish()?.ok_or_else(super::invalid)?;
-    assert_eq!(work.items.last().map(|item| item.work), Some(12 + 4 + 1));
+    let mut batch = super::scan_pages(pack.as_slice(), file.file(), false, Some(&mut sender), false, None)?;
+    assert!(sender.close().finish()?.is_none());
+    let mut resolver = super::Resolver {
+        file: file.file(),
+        limit: 8,
+        offsets: Default::default(),
+        ids: Default::default(),
+        cache: Default::default(),
+    };
+    assert!(resolver.resolve(&mut batch.items, 3)?);
+    assert_eq!(batch.items.last().map(|item| item.work), Some(12 + 4 + 1));
     Ok(())
 }
 
@@ -218,29 +226,33 @@ fn loose_bodies_respect_both_limits() -> Result<()> {
     Ok(())
 }
 
-fn delta_spool(workers: usize) -> Result<(fori_core::TempFile, super::flight::Producer<Sha1>)> {
-    let file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
-    let producer = super::flight::Producer::new(file.file(), workers, 512)?;
-    Ok((file, producer))
-}
-
 #[test]
 fn loose_delta_uses_resolved_body_in_wire_order() -> Result<()> {
+    use crate::{ObjectStore, ReceiveOptions};
+    use fori_core::{FileMode, TempFile};
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    std::fs::create_dir(&root).map_err(|e| fori_core::Error::io("create", &root, e))?;
     let mut pack = b"PACK\0\0\0\x02\0\0\0\x02\x74".to_vec();
     pack.extend_from_slice(hash_object::<Sha1>(ObjectKind::Blob, b"a")?.as_bytes());
     pack.extend(compressed(&[1, 1, 1, b'b'])?);
     pack.push(0x31);
     pack.extend(compressed(b"a")?);
     checksum::<Sha1>(&mut pack);
-    for workers in [1, 4] {
-        let (mut file, mut sender) = delta_spool(workers)?;
-        let batch = super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender), true, None)?;
-        sender.close()?.finish()?;
-        let slots = batch.loose.ok_or_else(super::invalid)?;
-        assert_eq!(slots.first().and_then(|s| s.get()).map(Vec::as_slice), Some(b"b".as_slice()));
-        assert_eq!(slots.last().and_then(|s| s.get()).map(Vec::as_slice), Some(b"a".as_slice()));
-    }
-    Ok(())
+    let store = ObjectStore::<Sha1>::open(&root, &Default::default())?;
+    let options = ReceiveOptions { retain_loose: true, ..Default::default() };
+    let result = (|| {
+        store.receive(pack.as_slice(), &options)?.verify(&mut &store)?.install_loose()?;
+        let mut data = Vec::new();
+        for byte in [b'a', b'b'] {
+            let id = hash_object::<Sha1>(ObjectKind::Blob, &[byte])?;
+            assert_eq!(store.reader().read(&id, &mut data)?, ObjectKind::Blob);
+            assert_eq!(data, [byte]);
+        }
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root).map_err(|e| fori_core::Error::io("remove", &root, e))?;
+    result
 }
 
 #[test]
@@ -267,20 +279,21 @@ fn failed_last_consume_stops_before_delta_page_flush() -> Result<()> {
     compress(&mut z, &[], &mut pack)?;
     checksum::<Sha1>(&mut pack);
     scan::<Sha1>(&pack[..], io::sink(), false)?;
-    let (_file, mut sender) = delta_spool(2)?;
+    let file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
+    let mut sender = super::flight::Producer::<Sha1>::new(file.file(), 2, 512);
     let mut target = RejectWrite(0);
     let result = super::scan_pages(&pack[..], &mut target, false, Some(&mut sender), false, None);
     assert_eq!(target.0, 1);
     let Err(error) = result else { panic!("accepted failed spill") };
     assert!(matches!(error.reason(), Reason::Io { source, .. } if source.kind() == io::ErrorKind::StorageFull));
-    assert!(sender.close()?.finish()?.is_none());
+    assert!(sender.close().finish()?.is_none());
     Ok(())
 }
 
 #[test]
 fn whole_prefix_registered_before_the_last_page() -> Result<()> {
-    let mut file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
-    let mut producer = super::flight::Producer::<Sha1>::new(file.file(), 2, 512)?;
+    let file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
+    let mut producer = super::flight::Producer::<Sha1>::new(file.file(), 2, 512);
     let (signal, ready) = std::sync::mpsc::channel();
     producer.observed = Some(signal);
     let mut pack = b"PACK\0\0\0\x02\0\0\x01\0".to_vec();
@@ -289,8 +302,8 @@ fn whole_prefix_registered_before_the_last_page() -> Result<()> {
         pack.extend(compressed(&[byte])?);
     }
     checksum::<Sha1>(&mut pack);
-    super::scan_pages(&pack[..], &mut file, false, Some(&mut producer), false, None)?;
-    let work = producer.close()?.finish()?.ok_or_else(super::invalid)?;
+    super::scan_pages(&pack[..], file.file(), false, Some(&mut producer), false, None)?;
+    let work = producer.close().finish()?.ok_or_else(super::invalid)?;
     assert_eq!(ready.into_iter().collect::<Vec<_>>(), [128, 256]);
     assert_eq!(work.items.len(), 256);
     Ok(())
@@ -318,8 +331,8 @@ fn deltas_finish_while_the_sender_is_paused() -> Result<()> {
             self.data.read(out)
         }
     }
-    let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
-    let mut sender = super::flight::Producer::<Sha1>::new(file.file(), 3, 512)?;
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let mut sender = super::flight::Producer::<Sha1>::new(file.file(), 3, 512);
     let (signal, ready) = mpsc::channel();
     sender.observed = Some(signal);
     let mut pack = b"PACK\0\0\0\x02\0\0\0\x81\x31".to_vec();
@@ -342,8 +355,8 @@ fn deltas_finish_while_the_sender_is_paused() -> Result<()> {
         expected: 129,
         data: &pack[second..],
     });
-    super::scan_pages(input, &mut file, false, Some(&mut sender), false, None)?;
-    let work = sender.close()?.finish()?.ok_or_else(|| Error::invalid("missing resolver"))?;
+    super::scan_pages(input, file.file(), false, Some(&mut sender), false, None)?;
+    let work = sender.close().finish()?.ok_or_else(|| Error::invalid("missing resolver"))?;
     assert!(work.items.iter().all(|item| item.resolved.is_some()));
     assert!(work.cache.into_inner().map_err(|_| super::invalid())?.bytes <= 512);
     Ok(())

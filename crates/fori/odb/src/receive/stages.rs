@@ -180,7 +180,11 @@ impl<'a, H: HashKind> Received<'a, H> {
     ) -> Result<Verified<'a, H>> {
         let _verify = fori_core::trace::region("odb", "verify_received");
         let resolve = fori_core::trace::region("odb", "resolve_received");
-        let mut progress = self.pending.finish()?.unwrap_or_default();
+        let mut progress = self.pending.finish()?.unwrap_or_else(|| {
+            let mut progress = super::flight::Progress::default();
+            progress.waiting.loose = self.batch.loose.clone();
+            progress
+        });
         if !progress.items.is_empty() {
             self.batch.items = progress.items;
         }
@@ -476,34 +480,35 @@ impl<H: HashKind> ObjectStore<H> {
         if !(-1..=9).contains(&options.compression.or(self.options.compression).unwrap_or(1)) {
             return Err(Error::invalid("invalid pack compression"));
         }
-        let mut temp = self.pack_temp()?;
+        let temp = self.pack_temp()?;
         let mut producer = super::flight::Producer::new(
             temp.file(),
             options.workers.unwrap_or(4),
             self.options.delta_cache_bytes.unwrap_or(DEFAULT_DELTA_BASE_CACHE),
-        )?;
+        );
         let limit = options.max_input_size;
         let progress = options.progress.map(|report| (report, ReceivePhase::Receiving));
         let batch = if limit == 0 {
-            scan_pages(input, &mut temp, options.pipe, Some(&mut producer), options.retain_loose, progress)?
+            scan_pages(input, temp.file(), options.pipe, Some(&mut producer), options.retain_loose, progress)?
         } else {
             // Read at most one byte past the boundary. Buffered protocol
             // bytes following the pack do not count against the limit.
             let mut bounded = input.take(limit.saturating_add(1));
-            let result =
-                scan_pages(&mut bounded, &mut temp, options.pipe, Some(&mut producer), options.retain_loose, progress);
+            let result = scan_pages(
+                &mut bounded,
+                temp.file(),
+                options.pipe,
+                Some(&mut producer),
+                options.retain_loose,
+                progress,
+            );
             if bounded.limit() == 0 && limit != u64::MAX && !matches!(&result, Ok(batch) if !batch.tail.is_empty()) {
                 return Err(too_large(limit));
             }
             result?
         };
-        Ok(Received {
-            source: Source::Incoming(temp),
-            batch,
-            pending: producer.close()?,
-            options: options.clone(),
-            store: self,
-        })
+        let pending = producer.close();
+        Ok(Received { source: Source::Incoming(temp), batch, pending, options: options.clone(), store: self })
     }
     pub fn index_file(&self, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
         self.receive_file(options)?.verify(&mut &*self)?.install()

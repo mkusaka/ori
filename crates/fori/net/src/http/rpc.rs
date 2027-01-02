@@ -239,12 +239,10 @@ impl Rpc {
 
     pub fn exchange(&mut self, op: Operation, verbose_read: bool) -> io::Result<()> {
         self.end_response()?;
-        let probe = match &op {
-            Operation::Rpc(bytes) => self.client.needs_probe(bytes),
-            Operation::Pack(..) => true,
-            _ => return Err(invalid("expected HTTP RPC")),
-        };
-        if probe {
+        if !op.rpc() {
+            return Err(invalid("expected HTTP RPC"));
+        }
+        if self.client.needs_probe(&op) {
             // Git remote-curl.c:probe_rpc authenticates a flush, never a push body.
             self.client.verbose_read = false;
             let probe = Operation::Rpc(Bytes::from_static(b"0000"));

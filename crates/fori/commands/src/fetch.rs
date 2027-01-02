@@ -735,7 +735,9 @@ impl Options {
                 return Ok(None);
             }
         }
-        self.open_fetch(ctx, remote)?.list::<H>(|_| Ok(())).map(Some).map_err(transfer::transport_error)
+        // The first advertisement already selected these IDs. Legacy peers
+        // still need to drain theirs before accepting a fetch request.
+        self.open_fetch(ctx, remote)?.download_ids::<H>().map(Some).map_err(transfer::transport_error)
     }
 
     fn service<'a>(&'a self, config: &'a fori_repo::Config, remote: &Remote<'_>) -> Result<Option<&'a OsStr>> {

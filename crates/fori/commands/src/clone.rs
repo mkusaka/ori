@@ -1123,6 +1123,7 @@ fn create<H: HashKind>(
         return Ok(ExitStatus::Success);
     };
     let Checkout { mut ctx, store, refs, branch, id, url } = *checkout;
+    let first_checkout = fori_core::trace::region("clone", "first_checkout");
     let verify = || verify_head(&*refs, branch.as_deref(), Some(id)).inspect_err(|_| disputed.set(true));
     let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
     let checked_out = switch::clone_checkout(&ctx, &store, tree, &verify).inspect_err(|error| {
@@ -1140,6 +1141,7 @@ fn create<H: HashKind>(
     let old = Id::<H>::null().hex();
     let (_, code) =
         ctx.hook_status(crate::effects::hooks::Hook::PostCheckout(old.as_str(), id.hex().as_str(), true))?;
+    drop(first_checkout);
     if code != 0 {
         return Ok(ExitStatus::Code(code));
     }
@@ -1660,6 +1662,7 @@ fn download<'a, H: HashKind>(
         }
     }
     let mut publish = || -> Result<()> {
+        let _region = fori_core::trace::region("clone", "publish_refs");
         let (initial, followed) =
             edits.split_at_checked(plan.rows.len()).ok_or_else(|| Error::invalid("incomplete clone mapping"))?;
         let branch_name = branch.as_deref().map(RefName::qualified).transpose()?;

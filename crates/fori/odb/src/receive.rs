@@ -228,7 +228,7 @@ fn scan_pages<H: HashKind>(
     input: impl Read,
     temp: impl Write,
     pipe: bool,
-    mut flight: Option<&mut flight::Producer<H>>,
+    mut flight: Option<&mut flight::Producer<'_, H>>,
     retain_loose: bool,
     progress: Option<(ReceiveProgress, ReceivePhase)>,
 ) -> Result<Batch<H>> {
@@ -325,7 +325,12 @@ fn scan_pages<H: HashKind>(
         // writer. Only hand off complete records from a flushed prefix.
         if (deltas || overlap)
             && let Some(sender) = flight.as_deref_mut()
-            && (remaining == 0 || items.len() >= 128 || stream.pos.saturating_sub(page_start) >= 128 * 1024)
+            && if remaining == 0 {
+                // With no worker yet, the verifier can resolve this page in place.
+                sender.started()
+            } else {
+                items.len() >= 128 || stream.pos.saturating_sub(page_start) >= 128 * 1024
+            }
         {
             if deltas {
                 stream.file.flush().map_err(io_error)?;

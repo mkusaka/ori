@@ -99,6 +99,10 @@ def profile(args, server, label, peer, reset, command, verify):
                    env=dict(os.environ, FORI_TRACE_RECEIVE='1') if trace else None)
             end = time.monotonic_ns()
             events = server.events
+            # None of these fixtures needs a second connection or an auth probe.
+            turns = {'fetch-none': 2, 'fetch-little': 3, 'push-one': 2}.get(label)
+            if turns is not None and (len(events) != turns or len({e['port'] for e in events}) != 1):
+                raise ValueError(f'{label} {name}: expected {turns} requests on one connection: {events}')
             verify(i < 0)
             if i < 0:
                 if not args.smoke:

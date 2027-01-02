@@ -436,6 +436,9 @@ esac
         r.extra = False
         yield step('-c', 'credential.helper=!f() { test "$1" != get || printf "username=user\\npassword=pass\\n"; }; f',
                    'ls-remote', url)
+        r.setup('commit', '--allow-empty', '-qm', 'authenticated update')
+        yield step('push', '-q', url, 'main')
+        assert r.setup('-C', '../peer/.git', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
 
 
 def cookies(r):

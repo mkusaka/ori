@@ -61,7 +61,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    fn rpc(&self) -> bool {
+    pub(crate) fn rpc(&self) -> bool {
         matches!(self, Self::Rpc(_) | Self::Pack(..))
     }
 
@@ -111,6 +111,8 @@ struct Authentication {
 }
 
 const LARGE_PACKET: usize = 65520;
+// The connection window bounds queued response data across all streams.
+const H2_RECEIVE_WINDOW: u32 = 32 << 20;
 
 fn gzip(input: &[u8]) -> io::Result<Bytes> {
     use zlib_rs::{Deflate, DeflateFlush, Status};
@@ -526,6 +528,54 @@ fn empty_probe_retires_closing_connection() -> io::Result<()> {
     })
 }
 
+#[test]
+fn h2_advertises_bounded_bulk_receive_credit() -> io::Result<()> {
+    use smol::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+    };
+    smol::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let url = format!("http://{addr}/").parse().map_err(io::Error::other)?;
+        let client = Client::new(|_| async { Ok((TcpStream::connect(addr).await?, Version::HTTP_2)) }, Follow::Never);
+        let peer = async {
+            let (mut socket, _) = listener.accept().await?;
+            let mut preface = [0; 24];
+            socket.read_exact(&mut preface).await?;
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            let mut stream = None;
+            let mut connection = None;
+            for _ in 0..2 {
+                let mut header = [0; 9];
+                socket.read_exact(&mut header).await?;
+                let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                assert_eq!(&header[5..], &[0; 4]);
+                assert!(length <= 128);
+                let mut data = vec![0; length];
+                socket.read_exact(&mut data).await?;
+                match header[3] {
+                    4 => {
+                        stream = data.chunks_exact(6).find_map(|entry| {
+                            (entry[..2] == [0, 4]).then(|| u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]))
+                        })
+                    }
+                    8 => connection = <[u8; 4]>::try_from(data.as_slice()).ok().map(u32::from_be_bytes),
+                    _ => return Err(invalid("unexpected initial HTTP/2 frame")),
+                }
+            }
+            assert_eq!(stream, Some(32 << 20));
+            assert_eq!(connection, Some((32 << 20) - 65535));
+            Ok(())
+        };
+        or(peer, async {
+            client.request(url, Operation::Download, Duration::from_secs(5)).await?;
+            Err(invalid("unexpected HTTP response"))
+        })
+        .await
+    })
+}
+
 fn same(a: &Uri, b: &Uri) -> bool {
     a.scheme() == b.scheme() && a.authority() == b.authority()
 }
@@ -788,7 +838,12 @@ where
     ) -> io::Result<Sender> {
         match version {
             Version::HTTP_2 => {
-                let (send, conn) = http2::handshake(Spawn, Io::new(socket)).await.map_err(io::Error::other)?;
+                let (send, conn) = http2::Builder::new(Spawn)
+                    .initial_connection_window_size(H2_RECEIVE_WINDOW)
+                    .initial_stream_window_size(H2_RECEIVE_WINDOW)
+                    .handshake(Io::new(socket))
+                    .await
+                    .map_err(io::Error::other)?;
                 smol::spawn(conn).detach();
                 Ok(Sender::Two(send))
             }
@@ -812,12 +867,13 @@ where
             transfer.await
         }
     }
-    /// A server can protect only the POST. Authenticate before sending any update.
-    pub fn needs_probe(&self, bytes: &[u8]) -> bool {
-        self.large_post(bytes) || (matches!(self.service, Service::Receive) && bytes != b"0000")
-    }
-    fn large_post(&self, bytes: &[u8]) -> bool {
-        self.strict && bytes != b"0000" && bytes.len().saturating_add(LARGE_PACKET) > self.post_buffer
+    pub(crate) fn needs_probe(&self, op: &Operation) -> bool {
+        let length = match op {
+            Operation::Rpc(bytes) if !op.probe() => bytes.len() as u64,
+            Operation::Pack(_, size) => *size,
+            _ => return false,
+        };
+        self.strict && length.saturating_add(LARGE_PACKET as u64) > self.post_buffer as u64
     }
     async fn exchange(&self, url: &Uri, op: &Operation, fresh: bool) -> io::Result<Response<Incoming>> {
         if let Some(response) = self.attempt(url, op, fresh).await? {
@@ -891,13 +947,11 @@ where
         }
         let bytes = match op {
             Operation::Discovery | Operation::Download => Bytes::new(),
-            Operation::Pack(_, size) => {
+            Operation::Pack(..) => {
                 if !matches!(self.service, Service::Receive) {
                     return Err(invalid("unexpected receive pack"));
                 }
-                if matches!(sender, Sender::One(..))
-                    && size.saturating_add(LARGE_PACKET as u64) > self.post_buffer as u64
-                {
+                if matches!(sender, Sender::One(..)) && self.needs_probe(op) {
                     builder = builder.header("transfer-encoding", "chunked");
                 }
                 Bytes::new()
@@ -906,7 +960,7 @@ where
                 let service = self.service.name();
                 let length = bytes.len();
                 let report = self.verbose_read && !fresh;
-                if self.large_post(bytes) {
+                if self.needs_probe(op) {
                     if report {
                         eprintln!("POST {service} (chunked)");
                     }
@@ -1143,7 +1197,9 @@ where
                         }
                         continue;
                     }
-                    if (!push || op.probe())
+                    // A buffered request can be sent with credentials after a 401.
+                    // Never resend a streaming push or retry an ambiguous I/O failure.
+                    if (!push || !self.needs_probe(&op))
                         && status == 401
                         && let Some(auth) = &self.auth
                         && self.origin.as_ref().is_some_and(|origin| same(origin, &url))
