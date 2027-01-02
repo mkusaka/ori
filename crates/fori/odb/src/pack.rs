@@ -882,8 +882,12 @@ struct LinkPack<H: HashKind> {
 
 impl<H: HashKind> LinkPack<H> {
     fn check(&self) -> Result<()> {
+        // A writer that reuses an object refreshes the pack's time, not its bytes.
+        let same_bytes = |index: &Index<H>| index.same_bytes(&self.opened.stamp, &self.opened.file).unwrap_or(false);
         if self.catalog.changed()
-            || !same_pack(&self.path, &self.opened.stamp, &self.index)
+            || !fs::metadata(&self.path).is_ok_and(|m| self.opened.stamp.same_file(&m.into()))
+            || !self.catalog.indexes.get(self.slot).and_then(Slot::loaded).is_some_and(same_bytes)
+            || !fs::metadata(self.path.with_extension("idx")).is_ok_and(|m| self.index == m.into())
             || self.peers.iter().any(|(path, stamp)| !fs::metadata(path).is_ok_and(|m| *stamp == m.into()))
         {
             return Err(Error::invalid("pack inventory changed during retention walk"));

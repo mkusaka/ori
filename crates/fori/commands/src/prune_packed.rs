@@ -405,7 +405,7 @@ pub(super) fn duplicates_with<H: HashKind>(
             let result = reader.verify_pack_entries(
                 &pack.catalog,
                 batch.iter().map(|&(_, offset, id)| (offset, id)),
-                |metadata| Stamp::from_metadata(metadata) == pack.pack,
+                |metadata| Stamp::from_metadata(metadata).same_file(pack.pack),
             );
             if !pack.unchanged() {
                 continue;

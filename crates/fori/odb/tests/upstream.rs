@@ -995,6 +995,13 @@ fn prepared_links_only_use_a_disjoint_large_pack() -> Test {
     assert_eq!(reader.packed_link_kind(&first), Some(ObjectKind::Blob));
     assert!(reader.packed_link_kind(&other).is_none());
     assert!(reader.completed_link_pack().is_none());
+    // A writer that uses an object again refreshes the time of its pack only.
+    let largest = fs::read_dir(repo.objects().join("pack"))?
+        .filter_map(|entry| Some(entry.ok()?.path()).filter(|path| path.extension().is_some_and(|ext| ext == "pack")))
+        .max_by_key(|path| fs::metadata(path).map_or(0, |m| m.len()))
+        .ok_or("missing large pack")?;
+    fs::File::open(&largest)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    reader.check_link_pack()?;
     let overlapping = store.write(ObjectKind::Blob, b"overlapping pack")?;
     pack(format!("{first}\n{overlapping}\n").as_bytes());
     assert!(reader.check_link_pack().is_err());
