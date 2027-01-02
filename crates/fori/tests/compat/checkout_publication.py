@@ -4539,8 +4539,15 @@ def merge_compensation(base, trace, table, delete_first):
         r.overlap(cmd, phase + ' one', 'rev-parse HEAD', pause_candidate=True,
                   held=['index.lock'], receipt=replace, success=(False, True))
         check(not r.errors and hit.is_dir() and list(io_errors.sites(log, r.root))[-3:] == moves, r.errors)
-        saved, = r.dot.glob('.fori-stage-*/*')
-        check(saved.name == first[2] and saved.read_bytes() == b'one\n', 'lost original')
+        # The original is a blob of the index. Its spare copy goes only after that
+        # blob was read back; a link that appeared meanwhile leaves it disputed.
+        saved = list(r.dot.glob('.fori-stage-*/*'))
+        if phase == 'link':
+            check(not saved and not list(r.dot.glob('.fori-stage-*')), saved)
+        else:
+            check([p.name for p in saved] == [first[2]] and saved[0].read_bytes() == b'one\n'
+                  and os.fsencode(saved[0]) in r.gated_stderr, (saved, r.gated_stderr))
+        check(r.git('cat-file blob :one') == b'one', 'lost original')
         check((r.root/'one').read_bytes() == b'peer\n', 'lost replacement')
         writers.check_locks(r)
         r.git('fsck --strict')
@@ -4607,8 +4614,10 @@ def merge_deletions(base, trace, mixed):
               held=['index.lock'], receipt=replace, success=(False, True))
     check(not r.errors and (r.root/'one').read_bytes() == b'peer\n', r.errors)
     check(not list((r.root/'gone').iterdir()), 'populated a peer directory')
+    # 'one' was read back from the index's blob; below the replaced directory nothing could be proved.
     check(sorted(p.read_bytes() for p in r.dot.glob('.fori-stage-*/*')) ==
-          sorted((seed.root/name).read_bytes() for name in paths), 'lost disputed deletions')
+          sorted((seed.root/name).read_bytes() for name in paths[1:]), 'lost disputed deletions')
+    check(r.git('cat-file blob :one') == b'one', 'lost original')
     check((r.dot/'AUTO_MERGE.lock').read_bytes() == b'held', 'lost peer lock')
     (r.dot/'AUTO_MERGE.lock').unlink()
     r.git('fsck --strict')
