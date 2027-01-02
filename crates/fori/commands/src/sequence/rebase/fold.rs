@@ -47,11 +47,18 @@ pub(super) fn order<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], autosq
     if !autosquash {
         return Ok(ids.iter().map(|&id| Step { id, mode: Mode::Pick }).collect());
     }
-    let mut groups: Vec<Vec<Step<H>>> = Vec::new();
-    let mut subjects = BTreeMap::<Vec<u8>, usize>::new();
+    // Git sequencer.c:todo_list_rearrange_squash. One chain per target: each
+    // fixup goes behind the one moved there before it, or right behind the
+    // target, and the target may be a fixup that was moved itself.
+    let mut steps = Vec::<Step<H>>::with_capacity(ids.len());
+    let mut titles = Vec::<Vec<u8>>::with_capacity(ids.len());
+    let mut heads = BTreeMap::<Vec<u8>, usize>::new();
     let mut targets = BTreeMap::<Id<H>, usize>::new();
+    let mut next = vec![None::<usize>; ids.len()];
+    let mut tail = vec![None::<usize>; ids.len()];
+    let broken = || Error::corrupt("invalid fixup chain");
     let mut raw = Vec::new();
-    for &id in ids {
+    for (i, &id) in ids.iter().enumerate() {
         objects.read(&id, &mut raw)?;
         let commit = Commit::<H>::parse(&raw)?;
         let mut title = Vec::new();
@@ -65,8 +72,9 @@ pub(super) fn order<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], autosq
         {
             key = rest.trim_ascii_start();
         }
+        let mut mode = Mode::Pick;
         if key != subject && !key.is_empty() {
-            let dest = subjects.get(key).copied().or_else(|| {
+            let dest = heads.get(key).copied().or_else(|| {
                 if key.len() >= 4 && key.iter().all(u8::is_ascii_hexdigit) {
                     let mut matching = targets.iter().filter(|(oid, _)| oid.hex().as_bytes().starts_with(key));
                     let (_, idx) = matching.next()?;
@@ -74,26 +82,39 @@ pub(super) fn order<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], autosq
                         return Some(*idx);
                     }
                 }
-                subjects.iter().filter_map(|(s, &i)| s.starts_with(key).then_some(i)).min()
+                titles.iter().position(|s| s.starts_with(key))
             });
-            if let Some(idx) = dest {
-                let mode = if subject.starts_with(b"amend! ") {
+            if let Some(to) = dest {
+                mode = if subject.starts_with(b"amend! ") {
                     Mode::Replace
                 } else if subject.starts_with(b"squash! ") {
                     Mode::Squash
                 } else {
                     Mode::Fixup
                 };
-                groups.get_mut(idx).ok_or_else(|| Error::corrupt("invalid fixup group"))?.push(Step { id, mode });
-                targets.insert(id, idx);
-                continue;
+                let moved = tail.get_mut(to).ok_or_else(broken)?;
+                let after = moved.replace(i).unwrap_or(to);
+                let following = next.get_mut(after).ok_or_else(broken)?.replace(i);
+                *next.get_mut(i).ok_or_else(broken)? = following;
             }
         }
-        subjects.entry(title).or_insert(groups.len());
-        targets.insert(id, groups.len());
-        groups.push(vec![Step { id, mode: Mode::Pick }]);
+        if matches!(mode, Mode::Pick) {
+            heads.entry(title.clone()).or_insert(i);
+        }
+        targets.insert(id, i);
+        titles.push(title);
+        steps.push(Step { id, mode });
     }
-    Ok(groups.into_iter().flatten().collect())
+    let mut ordered = Vec::with_capacity(steps.len());
+    for (head, _) in steps.iter().enumerate().filter(|(_, step)| matches!(step.mode, Mode::Pick)) {
+        let mut at = Some(head);
+        while let Some(i) = at {
+            let step = steps.get(i).ok_or_else(broken)?;
+            ordered.push(Step { id: step.id, mode: step.mode });
+            at = *next.get(i).ok_or_else(broken)?;
+        }
+    }
+    Ok(ordered)
 }
 
 // Git sequencer.c:squash_subject_comment_len keeps the marker visible only to the editor.

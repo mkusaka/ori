@@ -4447,6 +4447,32 @@ def read_tree_unsafe_names(r):
         yield step('ls-files', '--stage')
 
 
+
+def big_file_threshold(r):
+    """A configured threshold does not stop index writes."""
+    seed(r)
+    r.setup('config', 'core.bigFileThreshold', '4')
+    r.write('a', b'second\n')
+    yield step('add', 'a')
+    yield step('commit', '-qm', 'second')
+    yield step('status', '--porcelain=v2', '-z')
+
+
+def ls_files_unknown_option(r):
+    seed(r)
+    yield step('ls-files', '--nonsense')
+
+
+
+def stash_file_to_directory(r):
+    """A deleted file replaced by a directory of untracked files is stashed whole."""
+    seed(r)
+    r.setup('rm', '-q', 'a')
+    r.write('a/file', b'contents\n')
+    yield step('stash', 'push', '-q', '--include-untracked')
+    yield step('stash', 'apply', '-q', '--index')
+
+
 cases = {'options.end-of-options': end_of_options,
          'options.read-tree-unsafe-names': read_tree_unsafe_names,
          'options.magic-operands': magic_operands,
@@ -4756,6 +4782,9 @@ cases = {'options.end-of-options': end_of_options,
          'ordinary.add-gitlink-directory': add_gitlink_directory,
          'ordinary.mv-incomplete-directory': mv_rejects_incomplete_directory,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,
+         'ordinary.big-file-threshold': big_file_threshold,
+         'ordinary.ls-files-unknown': ls_files_unknown_option,
+         'ordinary.stash-file-to-directory': stash_file_to_directory,
          'ordinary.reset-pick': operation('cherry-pick', False),
          'ordinary.reset-revert': operation('revert', False),
          'ordinary.reset-sequence': operation('cherry-pick', True),

@@ -552,7 +552,7 @@ pub(crate) fn check_write_config(ctx: &Context<'_>) -> Result<()> {
     fori_repo::Hooks::new(&ctx.repo)?;
     config.integer("index.version", 2)?;
     split::preflight(ctx)?;
-    if config.boolean("core.ignorestat", false)? || config.raw("core.bigfilethreshold").is_some() {
+    if config.boolean("core.ignorestat", false)? {
         return Err(Error::unsupported("index write configuration"));
     }
     Ok(())

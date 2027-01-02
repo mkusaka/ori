@@ -1564,8 +1564,14 @@ fn create_inner<H: HashKind>(
             return Err(Error::invalid("index changed after saving stash"));
         }
         let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
-        let check = |name: &[u8], mut expected| {
-            if removed.contains(name) {
+        let check = |name: &[u8], mut expected: Option<fori_work::FileStat>| {
+            // A saved file may have left, or a deleted file's name may have
+            // been a directory that held only saved untracked files.
+            let emptied = || {
+                expected.is_some_and(|stat| stat.mode & 0o170000 == 0o040000)
+                    && removed.iter().any(|other| other.strip_prefix(name).is_some_and(|rest| rest.starts_with(b"/")))
+            };
+            if removed.contains(name) || emptied() {
                 expected = None;
             }
             let path = fori_core::RepoPath::new(name)?;

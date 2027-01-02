@@ -243,8 +243,9 @@ check other command effects separately.
   ordinary checkout.
 
 - Index writes through the shared index writer refuse explicit
-  `core.bigFileThreshold` and `core.ignoreStat=true`. A 64-bit file size in
-  the worktree does not imply support for streaming every conversion.
+  `core.ignoreStat=true`. `core.bigFileThreshold` is accepted, but large
+  blobs are still written loose, not streamed into a pack. A 64-bit file size
+  in the worktree does not imply support for streaming every conversion.
 - Shared repositories: `init` adjusts template and repository permissions;
   ordinary commits, nested references, reflogs, incremental repacks and new
   server advertisements honor `core.sharedRepository`. Shared repacks with

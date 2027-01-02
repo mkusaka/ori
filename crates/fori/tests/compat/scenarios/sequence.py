@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from . import step
+from . import cat, seed, step
 
 
 def merge_file(r):
@@ -8036,6 +8036,21 @@ def range_nil_reset(r):
     assert (r.root/'extra').read_bytes() == b'next\n' and not (r.root/'.git/sequencer').exists()
 
 
+
+def fixup_of_fixup(r):
+    """A fixup that names a moved fixup follows it, ahead of later ones of the same target."""
+    seed(r)
+    r.write('a', b'to fixup\n')
+    r.setup('commit', '-qam', 'to-fixup')
+    r.setup('commit', '-q', '--allow-empty', '--squash', 'HEAD', '-m', 'X')
+    r.setup('commit', '-q', '--allow-empty', '--squash', 'HEAD^', '-m', 'Y')
+    for back, body in (('HEAD^', 'Z'), ('HEAD^^', 'W')):
+        target = r.setup('rev-parse', back).strip().decode()
+        r.setup('commit', '-q', '--allow-empty', '-m', 'squash! '+target, '-m', body)
+    yield step('rebase', '-ki', '--autosquash', 'HEAD~5')
+    yield cat
+
+
 cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
             ('ff', 'ffstash', 'ffkeep', 'div', 'divstash', 'divkeep', 'pick', 'revert', 'rebase', 'rebasestash')},
          **{'merge.squash-autostash-' + mode: squash_autostash(mode) for mode in ('ff', 'div', 'conflict')},
@@ -8722,7 +8737,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.promised-pick': promised_replay('cherry-pick'),
          'sequence.promised-revert': promised_replay('revert'),
          'merge.blocked-cache': merge_blocked_cache,
-         'merge.unborn': unborn_merge,
+         'merge.unborn': unborn_merge, 'sequence.fixup-of-fixup': fixup_of_fixup,
          **{'sequence.restore-conflict-' + action: restore_conflict(action) for action in ('ff', 'merge', 'rebase')},
          'merge.pending': pending, 'merge.conflict': conflict, 'merge.quit': quit_merge,
          'merge.driver-failure': driver_failure, 'merge-tree.rename-collision': rename_collision,

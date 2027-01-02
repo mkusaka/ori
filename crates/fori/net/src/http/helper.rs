@@ -153,6 +153,18 @@ fn run(optional: &mut bool) -> io::Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    // The connection futures need more stack than a small `ulimit -s` leaves
+    // the main thread, so the exchange runs on a thread with a stack of its own.
+    match std::thread::Builder::new().stack_size(2 << 20).spawn(serve) {
+        Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(error) => {
+            eprintln!("fatal: HTTP transport: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve() -> std::process::ExitCode {
     let mut optional = false;
     match run(&mut optional) {
         Ok(()) => std::process::ExitCode::SUCCESS,

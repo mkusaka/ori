@@ -277,7 +277,7 @@ impl<H: HashKind> OpenPack<'_, H> {
         let offset = self.begin()?;
         self.out.entry(kind, None, usize::try_from(size).map_err(|_| invalid())?, &[], &self.options)?;
         let mut hash = ObjectHasher::<H>::new(kind, size);
-        let mut buf = [0; 65536];
+        let mut buf = vec![0; 65536];
         let mut remaining = size;
         self.z.reset();
         while remaining != 0 {

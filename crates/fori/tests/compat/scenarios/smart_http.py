@@ -208,6 +208,15 @@ def smart(r):
         assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
 
 
+def small_stack(r):
+    """The HTTP helper works under a stack limit well below the 128 KiB Git's test suite allows."""
+    peer(r)
+    # An alias shell asks for the client it was started by, not whichever git is on PATH.
+    low = '!f() { g=$(ps -o command= -p $PPID); ulimit -s 80 && "${g%% *}" "$@"; }; f'
+    with backend(r) as url:
+        yield step('-c', 'alias.low='+low, 'low', 'remote-http', url, data=b'list\n\n')
+
+
 RESOURCE = b'fixture bytes\x00\n'
 
 
@@ -674,7 +683,7 @@ def bad_refs(r):
         assert b'oth' not in r.setup('-C', '../copy', 'branch', '-r')
 
 
-cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow, 'http.revisions': revisions,
+cases = {'http.smart': smart, 'http.small-stack': small_stack, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow, 'http.revisions': revisions,
          'http.cache-filter': lambda r: filtered_reference(r, '2'),
          'http.cache-filter-legacy': lambda r: filtered_reference(r, '0'),
          'http.cache-filter-keep': lambda r: filtered_reference(r, '0', 1),

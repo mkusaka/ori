@@ -41,6 +41,7 @@ struct Options {
     abbrev: Option<Option<usize>>,
     paths: Vec<OsString>,
     with_tree: Option<OsString>,
+    unknown: Option<OsString>,
 }
 
 const LONG: &[&[u8]] = &[
@@ -158,6 +159,10 @@ impl Options {
                 _ if bytes.starts_with(b"--abbrev=") => {
                     opts.abbrev = Some(Some(revision::number(bytes.strip_prefix(b"--abbrev=").unwrap_or_default())?))
                 }
+                _ if bytes.starts_with(b"--") => {
+                    opts.unknown = Some(arg.clone());
+                    break;
+                }
                 [b'-', flags @ ..] if !flags.is_empty() => {
                     let mut flags = flags.iter();
                     while let Some(flag) = flags.next() {
@@ -196,6 +201,12 @@ impl Options {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::parse(args)?;
+    if let Some(option) = &opts.unknown {
+        let name = option.to_string_lossy();
+        eprintln!("error: unknown option `{}'", name.strip_prefix("--").unwrap_or(&name));
+        eprintln!("usage: git ls-files [<options>] [<file>...]");
+        return Ok(ExitStatus::Usage);
+    }
     if opts.format.is_some()
         && (opts.stage || opts.others || opts.killed || opts.tags || opts.undo || opts.deduplicate || opts.eol)
     {

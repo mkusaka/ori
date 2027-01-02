@@ -112,8 +112,8 @@ fn compare(file: &fs::File, path: &Path, sync: Option<fori_core::FsyncMethod>) -
     if before.len() != len {
         return Err(conflict());
     }
-    let mut a = [0; 32768];
-    let mut b = [0; 32768];
+    let mut a = vec![0; 32768];
+    let mut b = vec![0; 32768];
     let mut pos = 0;
     while pos < len {
         let n = (len - pos).min(a.len() as u64) as usize;
