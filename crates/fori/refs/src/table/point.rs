@@ -22,23 +22,25 @@ impl<H: HashKind> Stack<H> {
     pub(super) fn open(dir: &Path, cached: Option<&Arc<Self>>) -> Result<Arc<Self>> {
         let path = dir.join("tables.list");
         super::reload(|| {
-            let Some((list, stamp)) = super::list_generation(&path)? else { return Ok(None) };
-            let still_listed = || match path.symlink_metadata() {
-                Ok(live) => Ok(crate::files::same_generation(&stamp, &live)),
+            let still_listed = |stamp: &std::fs::Metadata| match path.symlink_metadata() {
+                Ok(live) => Ok(crate::files::same_generation(stamp, &live)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(Error::io("inspect tables.list", &path, e)),
             };
             if let Some(previous) = cached
-                && previous.meta.list == list
-                && crate::files::same_generation(&previous.manifest, &stamp)
                 && previous.meta.members.iter().all(|(path, old)| {
                     path.symlink_metadata().is_ok_and(|live| crate::files::same_generation(old, &live))
                 })
             {
-                // A compaction can unlink an opened immutable member; only the
-                // still-published generation authorizes returning the pinned view.
-                return Ok(still_listed()?.then(|| Arc::clone(previous)));
+                #[cfg(test)]
+                super::mutations::after_list_open(&path);
+                // Check the manifest after its members: an unlinked member
+                // still readable through a descriptor is not a live ref.
+                if still_listed(&previous.manifest)? {
+                    return Ok(Some(Arc::clone(previous)));
+                }
             }
+            let Some((list, stamp)) = super::list_generation(&path)? else { return Ok(None) };
             let mut meta = Snapshot::<H>::default();
             let mut tables = Vec::new();
             let mut previous = None;
@@ -63,7 +65,7 @@ impl<H: HashKind> Stack<H> {
                 meta.members.push((file, generation));
                 tables.push(table);
             }
-            if !still_listed()? {
+            if !still_listed(&stamp)? {
                 return Ok(None);
             }
             meta.max = previous.unwrap_or(0);

@@ -65,20 +65,25 @@ impl<H: HashKind> crate::ObjectStore<H> {
     pub fn read_all(&self, ids: &[Id<H>]) -> Result<Vec<Read>> {
         let mut order = Vec::new();
         pack_order(self.indexes(false).ok().as_ref(), ids, &mut order);
-        let reuse = self.shows() && !self.packs.display.is_empty();
         let mut reader = self.reader();
-        let mut read = Vec::with_capacity(ids.len());
+        let mut read: Vec<(usize, Read)> = Vec::with_capacity(ids.len());
         for (_, _, at) in order {
             if let Some(id) = ids.get(at) {
                 let mut data = Vec::new();
-                let kind = if reuse {
-                    reader
-                        .display_bytes(id, &mut data, |out, _, size| {
-                            // Avoid geometric capacity overhead while retaining all these bodies.
-                            out.reserve_exact(size.min(1 << 20) as usize);
-                            Ok(())
-                        })
-                        .map(|(kind, _)| kind)
+                let kind = if self.shows() {
+                    match read.last() {
+                        Some((last, (Ok(kind), bytes))) if ids.get(*last) == Some(id) => {
+                            data = bytes.clone();
+                            Ok(*kind)
+                        }
+                        _ => reader
+                            .get::<false, _>(id, Some(&mut data), |out, _, size| {
+                                // The batch already owns every body; don't copy into the display cache.
+                                out.reserve_exact(size.min(1 << 20) as usize);
+                                Ok(())
+                            })
+                            .map(|(kind, _)| kind),
+                    }
                 } else {
                     reader.read(id, &mut data)
                 };

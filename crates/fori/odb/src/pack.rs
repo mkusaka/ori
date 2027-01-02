@@ -171,11 +171,21 @@ impl<H: HashKind> Scratch<H> {
 }
 
 fn expand(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflate>, out: &mut Vec<u8>) -> Result<()> {
-    let decoder = match state.take() {
+    let mut decoder = match state.take() {
         Some(z) => Decoder::reuse(input, z),
         None => Decoder::new(input),
     };
     out.clear();
+    if size <= 128 << 10 {
+        let size = size as usize;
+        let capacity = size + super::loose::BODY_SPARE;
+        out.try_reserve_exact(capacity).map_err(|_| invalid())?;
+        out.resize(capacity, 0);
+        decoder.body(out, size).map_err(|_| invalid())?;
+        out.truncate(size);
+        *state = Some(decoder.state());
+        return Ok(());
+    }
     // Exactly the body, so the base cache is not charged for doubled buffers.
     reserve_body(out, size)?;
     let mut limited = decoder.take(size.saturating_add(1));

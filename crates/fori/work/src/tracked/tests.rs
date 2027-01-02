@@ -34,10 +34,10 @@ fn a_linked_parent_hides_its_files() -> std::result::Result<(), Box<dyn std::err
     assert!(parents.stat(&fd, b"dir/../dir/sub/file").is_err());
     #[cfg(target_os = "macos")]
     if let Some(flags) = crate::scan::nofollow_any() {
-        for replace_at in [16, 40] {
-            let mut stats = [parents.stat(&fd, b"dir/sub/file")?; 41];
-            let mut reads = [0; 41];
-            let fresh = [b'x'; 40];
+        for replace_at in [16, 160] {
+            let mut stats = [parents.stat(&fd, b"dir/sub/file")?; 161];
+            let mut reads = [0; 161];
+            let fresh = [b'x'; 160];
             super::probe_anchored(&fd, &mut stats, flags, |i| {
                 reads[i] += 1;
                 if i == replace_at && reads[i] == 1 {
@@ -45,14 +45,14 @@ fn a_linked_parent_hides_its_files() -> std::result::Result<(), Box<dyn std::err
                     fs::create_dir_all(root.join("dir/sub")).expect("replace parent");
                     fs::write(root.join("dir/sub/file"), &fresh[..i]).expect("replace file");
                 }
-                Ok((i < 40).then_some(b"dir/sub/file"))
+                Ok((i < 160).then_some(b"dir/sub/file"))
             })?;
-            assert!(stats[..40].iter().all(|stat| stat.is_some_and(|s| s.stat.size as usize == replace_at)));
-            assert!(stats[40].is_none());
-            let mut expected = [2; 40];
-            expected[31] += 1; // The wide-parent lookahead does not make an observation.
-            assert_eq!(reads[..40], expected);
-            assert_eq!(reads[40], 1);
+            assert!(stats[..160].iter().all(|stat| stat.is_some_and(|s| s.stat.size as usize == replace_at)));
+            assert!(stats[160].is_none());
+            let mut expected = [2; 160];
+            expected[127] += 1; // The wide-parent lookahead does not make an observation.
+            assert_eq!(reads[..160], expected);
+            assert_eq!(reads[160], 1);
         }
     }
     fs::remove_dir_all(root)?;

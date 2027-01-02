@@ -175,13 +175,8 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
     }
     dirty.resize(base.index.len(), Change::Clean);
     let policy = working::policy(ctx)?;
-    let mut reader = output.store.reader();
-    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
-        if reader.read(id, buf)? != ObjectKind::Blob {
-            return Err(Error::corrupt("expected blob"));
-        }
-        Ok(())
-    })?;
+    let mut cleaner = None;
+    let timestamp = base.timestamp();
     let mut data = Vec::new();
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let plan = fori_work::ScanPlan::paths(&ctx.repo, &base.index, &output.paths)?;
@@ -217,10 +212,22 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
             let comparison = entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty, sub);
             let modified = match comparison {
                 _ if entry.flags.intent_to_add => true,
-                Comparison::Clean if !entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) => false,
+                Comparison::Clean if !entry.stat.is_racy(entry.mode, timestamp, policy.nanoseconds) => false,
                 Comparison::ModeChanged | Comparison::TypeChanged => true,
                 Comparison::DataChanged if entry.stat.size != 0 || entry.mode == 0o160000 => true,
                 _ => {
+                    let cleaner = match &mut cleaner {
+                        Some(cleaner) => cleaner,
+                        None => {
+                            let mut reader = output.store.reader();
+                            cleaner.insert(Cleaner::with_blobs(&ctx.repo, &base.index, move |id, buf| {
+                                if reader.read(id, buf)? != ObjectKind::Blob {
+                                    return Err(Error::corrupt("expected blob"));
+                                }
+                                Ok(())
+                            })?)
+                        }
+                    };
                     match cleaner.read_observed(entry.path, &file, &mut data)? {
                         ObservedRead::Content(read) => {
                             working::mode(&read.stat, Some(entry.mode), policy)? != entry.mode

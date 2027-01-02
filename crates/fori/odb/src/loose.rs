@@ -47,7 +47,7 @@ impl<R: Read> Read for Input<'_, R> {
 }
 
 // zlib-rs needs 260 output bytes to enter its fast loop.
-const BODY_SPARE: usize = 260;
+pub(super) const BODY_SPARE: usize = 260;
 
 // Keep the old decode limit even when the first commit only needs 1 KiB.
 pub(super) fn body_capacity(size: u64) -> usize {

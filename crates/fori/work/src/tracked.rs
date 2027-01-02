@@ -221,12 +221,11 @@ pub(crate) fn probe_anchored<'a>(
         if head != group.head {
             group.finish(root, out, i, flags, &mut path_at)?;
             group = ProbeGroup { head, start: i, ..ProbeGroup::default() };
-            // Index paths are ordered. A short lookahead establishes a wide
-            // group before probing its first file, rather than walking the
-            // same long prefix many times before buying a descriptor.
+            // Only wide sibling runs amortize opening, pinning and rechecking
+            // a directory on APFS. Short runs use one rooted stat per path.
             if let Some((head, path)) = head.zip(path)
-                && i + 31 < len
-                && path_at(i + 31)?.and_then(parent) == Some(head)
+                && i + 127 < len
+                && path_at(i + 127)?.and_then(parent) == Some(head)
             {
                 RepoPath::new(path)?;
                 group.anchor = crate::scan::open_beneath(root, head)

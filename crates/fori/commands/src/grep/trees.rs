@@ -280,7 +280,8 @@ impl<H: HashKind> Search<'_, H> {
         let mut large = Vec::new();
         let mut name = Vec::new();
         let mut scratch = Vec::new();
-        for chunk in ids.chunks(512) {
+        // Keep more requests inside the byte cap so they use pack order.
+        for chunk in ids.chunks(128) {
             for result in reader.read_into(chunk, &mut page) {
                 let path = paths.next().ok_or_else(|| Error::corrupt("missing grep path"))?;
                 let data = match result.map_err(|e| {

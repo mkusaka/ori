@@ -258,8 +258,7 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     // As in Git, an archive does not hash packed bodies again.
     let mut objects = ctx.display_objects::<H>()?;
     // The archive already retains all selected bodies until preflight succeeds.
-    objects.limit_delta_cache(8 << 20);
-    objects.reuse_display_bodies();
+    objects.limit_delta_cache(32 << 20);
     let rev = revision::resolve::<H>(ctx, name).map_err(|error| {
         if revision::is_missing(&error) {
             Error::invalid(format!("not a valid object name: {}", String::from_utf8_lossy(name)))
