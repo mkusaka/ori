@@ -992,7 +992,13 @@ def check_shallow_repack(repo, tool):
     marker = repo.base/'copy/.git/shallow'
     assert sorted(marker.read_bytes().splitlines()) == sorted([live.strip(), old.strip()])
     git(*prefix, 'update-ref', '-d', 'refs/remotes/origin/old')
+    tree = git(*prefix, 'rev-parse', 'HEAD^{tree}').strip().decode()
+    body = git(*prefix, 'cat-file', 'tree', tree)
+    duplicate = marker.parent / 'objects' / tree[:2] / tree[2:]
+    duplicate.parent.mkdir(exist_ok=True)
+    duplicate.write_bytes(zlib.compress(f'tree {len(body)}\0'.encode() + body))
     candidate(repo, tool, *prefix, 'repack', '-adfl')
+    assert not duplicate.exists()
     assert marker.read_bytes() == live
     assert repo.call(repo.git, [*prefix, 'cat-file', '-e', old.strip().decode()])[0] != 0
     git(*prefix, 'fsck', '--full')

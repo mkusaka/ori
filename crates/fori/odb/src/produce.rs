@@ -2,6 +2,7 @@ mod check;
 pub use check::RepackReceipt;
 mod families;
 mod install;
+mod loose_batch;
 mod matches;
 mod open;
 pub use open::OpenPack;
@@ -541,7 +542,19 @@ impl<H: HashKind> ObjectStore<H> {
         let mut header = |id: &Id<H>| reader.get_or_insert_with(|| self.reader()).header(id);
         // Keep tiny verified bodies from the loose header pass, bounded across the whole repack.
         let remaining = wanted.len().saturating_sub(blobs.map_or(0, |b| b.0.len()));
-        let mut arena = vec![0u8; if indexed { remaining.saturating_mul(32).min(128 * 1024) } else { 0 }];
+        let prefetched = if indexed && remaining >= 256 && catalog.iter().next().is_none() {
+            let mut loose: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|id| wanted.contains(id) && blobs.is_none_or(|b| b.get(id).is_none()))
+                .collect();
+            loose.sort_unstable();
+            loose_batch::read(&self.root, loose, options.threads)?
+        } else {
+            Vec::new()
+        };
+        let mut arena =
+            vec![0u8; if indexed && prefetched.is_empty() { remaining.saturating_mul(32).min(128 * 1024) } else { 0 }];
         let mut space = arena.as_mut_slice();
         let mut inflate = None;
         let mut plan = Vec::new();
@@ -554,6 +567,11 @@ impl<H: HashKind> ObjectStore<H> {
                 let mut data = blobs.and_then(|b| b.get(&id));
                 let (kind, size) = if let Some(body) = data {
                     (ObjectKind::Blob, body.len() as u64)
+                } else if let Ok(slot) = prefetched.binary_search_by_key(&id, |row| row.0)
+                    && let Some((kind, size, body)) = &prefetched[slot].1
+                {
+                    data = body.as_deref();
+                    (*kind, *size)
                 } else if !space.is_empty()
                     && let path = crate::loose_path(&self.root, &id)
                     && let Ok(file) = std::fs::File::open(&path)

@@ -90,22 +90,27 @@ pub(super) fn roots<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> R
 
 /// A successful stored-link walk can be reused only with the same roots.
 /// The caller must also prove that its entire ordinary closure was published.
-pub(super) struct CheckedRoots<H: HashKind>(Vec<Id<H>>, Vec<Id<H>>);
+pub(super) struct CheckedRoots<H: HashKind>(Vec<Id<H>>, Vec<Id<H>>, Option<Stamp>);
 impl<H: HashKind> CheckedRoots<H> {
-    fn from_roots(roots: &Roots<Id<H>>) -> Self {
+    fn from_roots(roots: &Roots<Id<H>>, shallow: Option<Stamp>) -> Self {
         let normalize = |mut ids: Vec<_>| {
             ids.sort_unstable();
             ids.dedup();
             ids
         };
-        Self(normalize(roots.ordinary.clone()), normalize(roots.operations.clone()))
+        Self(normalize(roots.ordinary.clone()), normalize(roots.operations.clone()), shallow)
+    }
+
+    pub(super) fn shallow(&self) -> Option<Stamp> {
+        self.2
     }
 
     pub(super) fn current(&self, ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<bool> {
-        if store.dirs().nth(1).is_some() || Stamp::get(&ctx.repo.layout.common_dir.join("shallow"))?.is_some() {
+        let shallow = ctx.repo.layout.common_dir.join("shallow");
+        if store.dirs().nth(1).is_some() || Stamp::get(&shallow)? != self.2 {
             return Ok(false);
         }
-        let current = Self::from_roots(&plan_roots(ctx, store, false, &[], None)?);
+        let current = Self::from_roots(&plan_roots(ctx, store, false, &[], None)?, self.2);
         Ok(current.0 == self.0 && current.1 == self.1)
     }
 }
@@ -135,7 +140,7 @@ pub(super) fn mark_for_pack<H: HashKind>(
     let _phase = fori_core::trace::region("fori-repack", "walk");
     let (checked, receipt) = match proof {
         Some(proof) if deleting && seen.is_empty() => {
-            (Some((proof.roots, CheckedRoots::from_roots(&roots))), proof.pack)
+            (Some((proof.roots, CheckedRoots::from_roots(&roots, None))), proof.pack)
         }
         _ => (None, None),
     };
@@ -179,13 +184,17 @@ pub(super) fn mark_shallow<H: HashKind>(
     seen: &mut HashSet<Id<H>>,
     stamp: Stamp,
     recent: &[Id<H>],
+    proof: &mut Option<CheckedRoots<H>>,
 ) -> Result<Vec<Id<H>>> {
+    let _phase = fori_core::trace::region("fori-repack", "shallow-walk");
     let boundaries = repack_boundaries(ctx, stamp)?;
-    let Roots { ordinary: roots, operations } = plan_roots(ctx, store, false, recent, None)?;
-    let ids = expand(store, roots, seen, Bodies::VerifiedPack, Some(&boundaries), None)?;
-    for id in expand(store, operations, seen, Bodies::Verified, Some(&boundaries), None)? {
+    let roots = plan_roots(ctx, store, false, recent, None)?;
+    let checked = seen.is_empty().then(|| CheckedRoots::from_roots(&roots, Some(stamp)));
+    let ids = expand(store, roots.ordinary, seen, Bodies::VerifiedPack, Some(&boundaries), None)?;
+    for id in expand(store, roots.operations, seen, Bodies::Verified, Some(&boundaries), None)? {
         seen.remove(&id);
     }
+    *proof = checked;
     Ok(ids)
 }
 

@@ -419,17 +419,21 @@ pub(super) fn duplicates_with<H: HashKind>(
     // not-yet-referenced object. Keep its fresh loose copy through publication.
     let expiry = prune::expiry(ctx.repo.config.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago")).unwrap_or(0);
     let young = || candidates.iter().filter(|(_, stamp, _)| !stamp.older_than_or_equal(expiry));
-    if young().next().is_some()
-        && !proof.is_some_and(|(roots, output)| {
-            // Every young copy must be from this run's fully covered ordinary
-            // output. Reads for root collection are still fresh and checked.
-            young().all(|(_, _, slot)| {
+    let has_young = young().next().is_some();
+    let reused = proof.filter(|&(roots, output)| {
+        // Every young copy must be from this run's fully covered ordinary
+        // output. Reads for root collection are still fresh and checked.
+        has_young
+            && young().all(|(_, _, slot)| {
                 packs.get(*slot).is_some_and(|pack| {
                     pack.verification == Verification::RepackOutput && pack.catalog.checksum() == output
                 })
-            }) && roots.current(ctx, &store).unwrap_or(false)
-        })
-    {
+            })
+            && roots.current(ctx, &store).unwrap_or(false)
+    });
+    let shallow =
+        reused.and_then(|(roots, _)| roots.shallow()).map(|stamp| (ctx.repo.layout.common_dir.join("shallow"), stamp));
+    if has_young && reused.is_none() {
         let mut live = std::collections::HashSet::new();
         if prune::mark_for_pack(&store, ctx, false, &mut live, !dry, &[], None).is_err() {
             // An incomplete walk cannot prove any young copy redundant.
@@ -463,12 +467,13 @@ pub(super) fn duplicates_with<H: HashKind>(
         marker.set_extension("keep");
         let Some(pack) = packs.get(slot) else { continue };
         if directory(&pack_dir)
-            && path.parent().is_some_and(directory)
             && Stamp::get(&marker).is_ok_and(|m| m.is_none())
             && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none()
             && stamp.matches(&path)
             && pack.unchanged()
-            && let Err(err) = unlink_loose(&path, None)
+            && (stamp.older_than_or_equal(expiry) || shallow.as_ref().is_none_or(|(path, stamp)| stamp.matches(path)))
+            && let Some(parent) = path.parent().and_then(|p| p.symlink_metadata().ok()).filter(fs::Metadata::is_dir)
+            && let Err(err) = unlink_loose(&path, Some(&parent))
         {
             crate::maintenance::report(format_args!("warning: cannot remove {}: {err}", path.display()))?;
         }

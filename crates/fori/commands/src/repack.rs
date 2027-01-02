@@ -1140,7 +1140,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         && opts.filter.is_none()
         && !aged;
     let mut ids = if let Some(stamp) = opts.shallow {
-        prune::mark_shallow(store, ctx, &mut seen, stamp, &recent)?
+        prune::mark_shallow(store, ctx, &mut seen, stamp, &recent, &mut duplicate_roots)?
     } else if incremental_walk {
         prune::mark_unpacked(store, ctx, opts.expire_logs, &mut seen)?
     } else if let Some(pack) = candidate {
