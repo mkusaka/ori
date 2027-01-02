@@ -36,6 +36,10 @@ pub(super) fn plan<H: HashKind>(
     mut options: fori_history::Options,
     reverse: bool,
 ) -> Result<Todo<H>> {
+    if names.contains(&b"".as_slice()) {
+        ctx.root()?;
+        return Err(Error::invalid("bad revision ''"));
+    }
     let mut persist = names.iter().any(|name| {
         !name.starts_with(b"--")
             && (name.ends_with(b"^!") || name.ends_with(b"^@") || name.windows(2).any(|s| matches!(s, b"^-" | b"..")))

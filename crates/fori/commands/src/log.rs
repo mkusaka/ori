@@ -25,6 +25,7 @@ pub(crate) use reflog::{show as show_reflog, show_stash};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
+    io::Write,
     os::unix::ffi::{OsStrExt, OsStringExt},
 };
 
@@ -534,6 +535,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             b"--exit-code" | b"--no-exit-code" => exit_code = arg == b"--exit-code",
             b"-q" | b"--quiet" | b"--no-quiet" => quiet = arg != b"--no-quiet",
             b"-p"
+            | b"-u"
             | b"--patch"
             | b"--patch-with-stat"
             | b"--patch-with-raw"
@@ -568,6 +570,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 formats.push(diff.len());
                 diff.push(OsString::from_vec([b"-U".as_slice(), lines].concat()));
             }
+            b"--output" => {
+                destination = Some(iter.next().ok_or_else(|| Error::invalid("missing output path"))?.as_bytes());
+            }
             _ if let Some(path) = arg.strip_prefix(b"--output=") => destination = Some(path),
             b"--output-indicator-new" | b"--output-indicator-old" | b"--output-indicator-context" => {
                 diff.push(a.clone());
@@ -590,7 +595,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"--diff-algorithm"
             | b"--src-prefix"
             | b"--dst-prefix"
-            | b"--inter-hunk-context" => {
+            | b"--inter-hunk-context"
+            | b"--rotate-to"
+            | b"--skip-to" => {
                 let Some(value) = iter.next() else {
                     return crate::diff_tree::option_error(Error::invalid(format!(
                         "option `{}' requires a value",
@@ -690,6 +697,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                     return Err(Error::invalid("incompatible side options"));
                 }
             }
+            b"--date" => {
+                fmt.date = iter.next().ok_or_else(|| Error::invalid("missing date mode"))?.as_bytes().to_vec();
+            }
             _ if arg.starts_with(b"--date=") => fmt.date = arg.strip_prefix(b"--date=").unwrap_or_default().to_vec(),
             b"--relative-date" => fmt.date = b"relative".to_vec(),
             // History is compared between commits, so the index never takes part.
@@ -711,9 +721,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         return Err(Error::invalid(
             "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
         ));
-    }
-    if destination.is_some() && (line_specs.is_empty() || show) {
-        return Err(Error::unsupported("log output outside line history"));
     }
     let destination =
         destination.map(|name| crate::diff_tree::Destination::prepare(Some(ctx), &ctx.cwd, name)).transpose()?;
@@ -1010,7 +1017,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     }
     let notes = notes.finish(&mut fmt);
     let opts = Options {
-        destination,
         line_specs,
         no_patch: no_patch || pickaxe && quiet_search || status_only,
         exit_code,
@@ -1051,9 +1057,20 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         fmt,
         term: if zero { 0 } else { b'\n' },
     };
-    match ctx.repo.layout.format {
-        fori_core::Format::Sha1 => print::<Sha1>(ctx, list, opts),
-        fori_core::Format::Sha256 => print::<Sha256>(ctx, list, opts),
+    let run = |ctx: &mut Context<'_>, output: Option<&mut dyn Write>| match ctx.repo.layout.format {
+        fori_core::Format::Sha1 => print::<Sha1>(ctx, list, opts, output),
+        fori_core::Format::Sha256 => print::<Sha256>(ctx, list, opts, output),
+    };
+    if let Some(destination) = destination {
+        let mut status = ExitStatus::Success;
+        destination.publish_with(|file| {
+            let mut buffered = std::io::BufWriter::new(file);
+            status = run(ctx, Some(&mut buffered))?;
+            buffered.flush().map_err(output_error)
+        })?;
+        Ok(status)
+    } else {
+        run(ctx, None)
     }
 }
 fn merge_option<'a>(
@@ -1080,7 +1097,6 @@ fn merge_option<'a>(
 }
 
 struct Options {
-    destination: Option<crate::diff_tree::Destination>,
     line_specs: Vec<Vec<u8>>,
     no_patch: bool,
     exit_code: bool,
@@ -1383,7 +1399,19 @@ pub(crate) fn diff_parents<'a, H: HashKind>(
     Ok(Some(scratch))
 }
 
-fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Options) -> Result<ExitStatus> {
+fn history_output<'a>(file: &'a mut Option<&mut dyn Write>, stdout: &'a mut dyn Write) -> &'a mut dyn Write {
+    match file {
+        Some(writer) => *writer,
+        None => stdout,
+    }
+}
+
+fn print<H: HashKind>(
+    ctx: &mut Context<'_>,
+    mut list: Listing<'_>,
+    mut opts: Options,
+    mut output: Option<&mut dyn Write>,
+) -> Result<ExitStatus> {
     let mut store = ctx.display_objects::<H>()?;
     // show has already read the named object to distinguish tags, blobs,
     // trees and commits. A plain single-object request needs no revision
@@ -1570,8 +1598,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         if crate::submodule::children::partial(&ctx.repo) && crate::transfer::promisor::ensure(ctx, &store, vec![id])? {
             trees.take_reader()?;
         }
+        let write = |blob, data: &[u8]| {
+            if blob { ctx.out.write_all(data) } else { history_output(&mut output, ctx.out).write_all(data) }
+        };
         let Some((commit, bytes)) =
-            crate::show::object(ctx.out, &trees, id, arg, &opts.fmt, replacements.as_ref(), &mut first)?
+            crate::show::object(write, &trees, id, arg, &opts.fmt, replacements.as_ref(), &mut first)?
         else {
             return Ok(ExitStatus::Success);
         };
@@ -1886,8 +1917,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         || opts.fmt.custom().is_some_and(|s| s.windows(2).any(|p| p == b"%h"));
     // Nested patch generation can refuse a later child. Do not emit an
     // earlier page in that case; keep the normal history walk streaming.
-    let defer =
-        reverse_selected || opts.destination.is_some() || opts.diff.as_ref().is_some_and(LogDiff::child_patches);
+    let defer = reverse_selected || output.is_none() && opts.diff.as_ref().is_some_and(LogDiff::child_patches);
     let mut selected = Vec::new();
     let line_rows = lines.is_some() && comparison.is_none() && opts.only_left.is_none() && walk.is_some();
     let follow_rows = follow.is_some()
@@ -1918,8 +1948,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             }
             let Some((index, id)) = objects.next() else { break };
             let arg = headings.get(&index).map_or(&[][..], Vec::as_slice);
+            let write = |blob, data: &[u8]| {
+                if blob { ctx.out.write_all(data) } else { history_output(&mut output, ctx.out).write_all(data) }
+            };
             let Some((commit, bytes)) =
-                crate::show::object(ctx.out, &trees, id, arg, &opts.fmt, replacements.as_ref(), &mut first)?
+                crate::show::object(write, &trees, id, arg, &opts.fmt, replacements.as_ref(), &mut first)?
             else {
                 continue;
             };
@@ -2452,7 +2485,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 Err(error) => {
                     // Git has already emitted the separator and any built-in heading.
                     if !defer {
-                        ctx.out.write_all(&out[..emitted_prefix]).map_err(output_error)?;
+                        history_output(&mut output, ctx.out).write_all(&out[..emitted_prefix]).map_err(output_error)?;
                     }
                     return Err(error);
                 }
@@ -2722,9 +2755,10 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             }
         }
         if !defer {
-            ctx.out.write_all(&out).map_err(output_error)?;
+            let writer = history_output(&mut output, ctx.out);
+            writer.write_all(&out).map_err(output_error)?;
             if initial {
-                ctx.out.flush().map_err(output_error)?;
+                writer.flush().map_err(output_error)?;
             }
         }
         if single {
@@ -2743,10 +2777,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             out.extend_from_slice(&row);
         }
     }
-    if let Some(destination) = &opts.destination {
-        destination.publish(&out)?;
-    } else if defer {
-        ctx.out.write_all(&out).map_err(output_error)?;
+    if defer {
+        history_output(&mut output, ctx.out).write_all(&out).map_err(output_error)?;
     }
     if let Some(diff) = &opts.diff {
         diff.report_rename_limit();

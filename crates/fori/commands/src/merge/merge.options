@@ -4,19 +4,20 @@
 --squash --no-squash|combine changes without a merge commit
 --autostash --no-autostash|save and reapply local changes
 --allow-unrelated-histories --no-allow-unrelated-histories|allow histories without a common base
--s --strategy <name>|select a merge strategy
+-s --strategy <name> --no-strategy|select or clear a merge strategy
 -X --strategy-option <value>|configure the strategy
 --rerere-autoupdate --no-rerere-autoupdate|stage reused conflict resolutions
 --overwrite-ignore --no-overwrite-ignore|control replacement of ignored paths
--m --message <text> -F --file <file>|supply the merge message
---into-name <branch>|name the target in the message
+-m --message <text> --no-message -F --file <file>|supply the merge message
+--into-name <branch> --no-into-name|name the target in the message
 --log[=<n>] --no-log|include a short commit list
 -e --edit --no-edit|edit the merge message
---cleanup=<mode>|choose message cleanup rules
+--cleanup=<mode> --no-cleanup|choose message cleanup rules
 --signoff --no-signoff|control the sign-off trailer
 -S --gpg-sign[=<key>] --no-gpg-sign|control commit signing
 --verify --no-verify|control merge hooks
 --verify-signatures --no-verify-signatures|control tip signature checks
 -n --stat --no-stat --summary --no-summary|control the change summary
 --compact-summary --no-compact-summary|show mode changes in the summary
--q --quiet --no-quiet -v --verbose|adjust reporting detail
+-q --quiet --no-quiet -v --verbose --no-verbose|adjust reporting detail
+--progress --no-progress|accepted for compatibility; no checkout meter is displayed

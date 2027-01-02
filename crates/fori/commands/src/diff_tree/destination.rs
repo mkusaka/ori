@@ -1,7 +1,7 @@
 //! Bind output before reading stdin or running drivers. Publish only complete output.
 use super::Context;
 use crate::prune_packed::Stamp;
-use fori_core::{Error, FileDigest, FileMode, HashKind, Id, RepoPath, Result, Sha256, TempFile};
+use fori_core::{Error, FileMode, RepoPath, Result, TempFile};
 use fori_repo::Repository;
 use rustix::fs::OFlags;
 use std::{
@@ -17,7 +17,7 @@ pub(crate) struct Destination {
     path: PathBuf,
     requested_dir: PathBuf,
     parent: (u64, u64),
-    original: Option<(Metadata, Id<Sha256>)>,
+    original: Option<Metadata>,
 }
 
 fn identity(meta: &Metadata) -> (u64, u64) {
@@ -32,41 +32,28 @@ fn directory(path: &Path) -> Result<(u64, u64)> {
     Ok(identity(&meta))
 }
 
-// Timestamps alone can miss an in-place edit on a coarse filesystem. Open without
-// truncation and check write access, even when the directory allows replacement.
-fn fingerprint(path: &Path, meta: &Metadata, mut capture: Option<&mut Vec<u8>>) -> Result<Id<Sha256>> {
-    let stamp = Stamp::from_metadata(meta);
-    if !stamp.matches(path) {
-        return Err(Error::invalid("output changed during comparison"));
-    }
+// A writable parent does not grant permission to overwrite a read-only leaf.
+// Only in-place editing needs to read the old contents.
+fn open_original(path: &Path, meta: &Metadata, capture: Option<&mut Vec<u8>>) -> Result<()> {
+    let access = if capture.is_some() { OFlags::RDWR } else { OFlags::WRONLY };
     let fd = rustix::fs::open(
         path,
-        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        access | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         rustix::fs::Mode::empty(),
     )
     .map_err(|e| Error::io("open output", path, e.into()))?;
     let file = fs::File::from(fd);
+    let stamp = Stamp::from_metadata(meta);
     if stamp != Stamp::from_metadata(&file.metadata().map_err(crate::output_error)?) {
         return Err(Error::invalid("output changed during comparison"));
     }
-    let mut digest = <Sha256 as HashKind>::File::default();
-    let mut input = (&file).take(meta.len());
-    let mut buf = [0; 16384];
-    while input.limit() != 0 {
-        let n = input.read(&mut buf).map_err(|e| Error::io("read output", path, e))?;
-        if n == 0 {
-            return Err(Error::invalid("output shortened during comparison"));
-        }
-        digest.update(&buf[..n]);
-        if let Some(bytes) = &mut capture {
-            bytes.extend_from_slice(&buf[..n]);
+    if let Some(bytes) = capture {
+        let read = (&file).take(meta.len()).read_to_end(bytes).map_err(|e| Error::io("read output", path, e))?;
+        if read as u64 != meta.len() || stamp != Stamp::from_metadata(&file.metadata().map_err(crate::output_error)?) {
+            return Err(Error::invalid("output changed during comparison"));
         }
     }
-    fori_core::close(file).map_err(|e| Error::io("close output", path, e))?;
-    if !stamp.matches(path) {
-        return Err(Error::invalid("output changed during comparison"));
-    }
-    Ok(digest.finish())
+    fori_core::close(file).map_err(|e| Error::io("close output", path, e))
 }
 
 fn protect(repo: Option<&Repository>, path: &Path) -> Result<()> {
@@ -289,8 +276,8 @@ impl Destination {
                         _ => (),
                     }
                 }
-                let digest = fingerprint(&path, &meta, edit.map(|(_, data)| data))?;
-                Some((meta, digest))
+                open_original(&path, &meta, edit.map(|(_, data)| data))?;
+                Some(meta)
             }
             Ok(_) => return Err(Error::invalid("expected unshared regular output file")),
             Err(e) if edit.is_none() && e.kind() == std::io::ErrorKind::NotFound => None,
@@ -302,7 +289,7 @@ impl Destination {
     pub(crate) fn distinct(&self, other: &Self) -> Result<()> {
         if self.path == other.path
             || matches!((&self.original, &other.original),
-            (Some((a, _)), Some((b, _))) if identity(a) == identity(b))
+            (Some(a), Some(b)) if identity(a) == identity(b))
         {
             return Err(Error::invalid("output files must be distinct"));
         }
@@ -311,7 +298,7 @@ impl Destination {
 
     pub(super) fn check_input(&self, input: &Path) -> Result<()> {
         let meta = input.symlink_metadata().map_err(|e| Error::io("stat diff input", input, e))?;
-        if self.original.as_ref().is_some_and(|(old, _)| identity(old) == identity(&meta)) {
+        if self.original.as_ref().is_some_and(|old| identity(old) == identity(&meta)) {
             return Err(Error::invalid("diff output is an input"));
         }
         if meta.is_dir() {
@@ -325,7 +312,8 @@ impl Destination {
 
     fn checked_dir(&self) -> Result<&Path> {
         let dir = self.path.parent().ok_or_else(|| Error::invalid("missing output directory"))?;
-        if directory(dir)? != self.parent || directory(&self.requested_dir)? != self.parent {
+        if directory(dir)? != self.parent || dir != self.requested_dir && directory(&self.requested_dir)? != self.parent
+        {
             return Err(Error::invalid("output directory changed"));
         }
         Ok(dir)
@@ -333,7 +321,7 @@ impl Destination {
 
     fn check(&self) -> Result<&Path> {
         let dir = self.checked_dir()?;
-        let expected = self.original.as_ref().map(|(meta, _)| Stamp::from_metadata(meta));
+        let expected = self.original.as_ref().map(Stamp::from_metadata);
         if Stamp::get(&self.path)? != expected {
             return Err(Error::invalid("output changed during comparison"));
         }
@@ -341,15 +329,14 @@ impl Destination {
     }
 
     fn stage(&self, write: impl FnOnce(&mut TempFile) -> Result<()>) -> Result<(TempFile, Stamp)> {
-        let dir = self.check()?;
+        let dir = self.checked_dir()?;
         let mode = if self.original.is_some() { FileMode::Private } else { FileMode::Normal };
         let mut temp = TempFile::new(dir, mode)?;
         write(&mut temp)?;
-        if let Some((meta, _)) = &self.original {
+        if let Some(meta) = &self.original {
             temp.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod output", &self.path, e))?;
         }
         let written = temp.file().metadata().map_err(crate::output_error)?;
-        self.verify()?;
         if written.nlink() != 1 {
             temp.into_closed_path()?;
             return Err(Error::invalid("shared staged output"));
@@ -358,13 +345,7 @@ impl Destination {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
-        self.check()?;
-        if let Some((meta, digest)) = &self.original
-            && fingerprint(&self.path, meta, None)? != *digest
-        {
-            return Err(Error::invalid("output contents changed during comparison"));
-        }
-        Ok(())
+        self.check().map(drop)
     }
 
     fn install(&self, (temp, written): (TempFile, Stamp)) -> Result<()> {
@@ -397,7 +378,6 @@ impl Destination {
         write: impl FnOnce(&mut TempFile) -> Result<()>,
     ) -> Result<()> {
         // A known conflict or failed write on either side must not expose the first file.
-        other.check()?;
         let first = self.draft(bytes)?;
         let last = other.stage(write)?;
         other.check()?;

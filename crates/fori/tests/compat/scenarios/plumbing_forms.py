@@ -152,7 +152,14 @@ def legacy_merge_tree(r):
     yield step('merge-tree', '--trivial-merge', 'main^', 'main', 'other')
 
 
-cases = {'plumbing.read-tree': read_tree, 'plumbing.checkout-index': checkout_index,
+def read_tree_options(r):
+    seed(r)
+    yield step('read-tree', '--no-sparse-checkout', '--trivial', '-v', 'HEAD')
+    yield step('read-tree', '--prefix=discarded', '--p=bound/', '--aggressive', 'HEAD')
+    yield step('ls-files', '--stage')
+
+
+cases = {'plumbing.read-tree-options': read_tree_options, 'plumbing.read-tree': read_tree, 'plumbing.checkout-index': checkout_index,
          'plumbing.update-index': update_index, 'plumbing.merge-tree': legacy_merge_tree,
          'plumbing.sparse-index': sparse_index, 'plumbing.sparse-merge': sparse_merge,
          'plumbing.obstructions': read_tree_obstructions,

@@ -71,7 +71,7 @@ pub(crate) fn apply(path: &Path, request: Request<'_>) -> Result<Outcome> {
 }
 
 pub(super) fn apply_with(path: &Path, request: Request<'_>, timeout: i64, display: &Path) -> Result<Outcome> {
-    effects::config::apply(path, request, timeout, display, None)
+    effects::config::apply_locked(path, request, timeout, display, None, None)
 }
 
 struct Section {

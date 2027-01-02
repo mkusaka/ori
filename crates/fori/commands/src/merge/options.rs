@@ -40,6 +40,38 @@ pub(super) struct Options<'a> {
     pub strategy: fori_diff::merge::Options<'a>,
 }
 
+const LONG: &[&[u8]] = &[
+    b"--abort",
+    b"--allow-unrelated-histories",
+    b"--autostash",
+    b"--cleanup",
+    b"--commit",
+    b"--compact-summary",
+    b"--continue",
+    b"--edit",
+    b"--ff",
+    b"--ff-only",
+    b"--file",
+    b"--gpg-sign",
+    b"--into-name",
+    b"--log",
+    b"--message",
+    b"--overwrite-ignore",
+    b"--progress",
+    b"--quiet",
+    b"--quit",
+    b"--rerere-autoupdate",
+    b"--signoff",
+    b"--squash",
+    b"--stat",
+    b"--strategy",
+    b"--strategy-option",
+    b"--summary",
+    b"--verbose",
+    b"--verify",
+    b"--verify-signatures",
+];
+
 pub(super) fn branch(ctx: &Context<'_>, head: &[u8]) -> Result<Vec<OsString>> {
     let Some(name) = head.strip_prefix(b"refs/heads/") else { return Ok(Vec::new()) };
     let key = [b"branch.".as_slice(), name, b".mergeoptions"].concat();
@@ -53,11 +85,15 @@ pub(super) fn branch(ctx: &Context<'_>, head: &[u8]) -> Result<Vec<OsString>> {
     // setting consume a positional argument from the command line.
     let mut words = defaults.iter();
     while let Some(arg) = words.next() {
-        match arg.as_bytes() {
-            b"-m" | b"--message" | b"-F" | b"--file" | b"--into-name" | b"-s" | b"--strategy" | b"-X" => {
+        let (name, value) = crate::options::long_spelling(arg.as_bytes(), LONG)?;
+        match name {
+            b"-m" | b"--message" | b"-F" | b"--file" | b"--into-name" | b"-s" | b"--strategy" | b"-X"
+            | b"--strategy-option" | b"--cleanup"
+                if value.is_none() =>
+            {
                 words.next().ok_or_else(|| Error::invalid("missing branch merge option value"))?;
             }
-            b"--" => return Err(Error::unsupported("branch merge option delimiter")),
+            b"--" | b"--end-of-options" => return Err(Error::unsupported("branch merge option delimiter")),
             s if !s.starts_with(b"-") => return Err(Error::unsupported("branch merge operand")),
             _ => (),
         }
@@ -187,7 +223,23 @@ pub(super) fn parse<'a>(
             }
             continue;
         }
-        let mut next = || args.next().ok_or_else(|| Error::invalid("missing option value"));
+        let (arg, value) = crate::options::long_spelling(arg, LONG)?;
+        if value.is_some()
+            && !matches!(
+                arg,
+                b"--cleanup"
+                    | b"--file"
+                    | b"--gpg-sign"
+                    | b"--into-name"
+                    | b"--log"
+                    | b"--message"
+                    | b"--strategy"
+                    | b"--strategy-option"
+            )
+        {
+            return Err(Error::unsupported("merge option value"));
+        }
+        let mut next = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing option value"));
         match arg {
             b"--" | b"--end-of-options" => options = false,
             b"--ff-only" => ff = FastForward::Only,
@@ -200,11 +252,8 @@ pub(super) fn parse<'a>(
                 stat = true;
                 compact = arg == b"--compact-summary";
             }
-            b"--log" => log = 20,
+            b"--log" => log = value.map(crate::revision::number).transpose()?.unwrap_or(20),
             b"--no-log" => log = 0,
-            _ if arg.starts_with(b"--log=") => {
-                log = crate::revision::number(arg.strip_prefix(b"--log=").unwrap_or_default())?
-            }
             b"--allow-unrelated-histories" | b"--no-allow-unrelated-histories" => {
                 unrelated = arg == b"--allow-unrelated-histories";
             }
@@ -219,21 +268,25 @@ pub(super) fn parse<'a>(
             b"--no-edit" => edit = Some(false),
             b"--edit" | b"-e" => edit = Some(true),
             b"--signoff" | b"--no-signoff" => signoff = arg == b"--signoff",
+            b"--gpg-sign" => signing = Some(value.unwrap_or_default().to_vec()),
             _ if let Some(value) = crate::sequence::signing_option(arg) => signing = value,
             b"--cleanup" => cleanup = next()?,
-            _ if let Some(mode) = arg.strip_prefix(b"--cleanup=") => cleanup = mode,
+            b"--no-cleanup" => cleanup = b"default",
             b"--no-verify" => verify = false,
             b"--verify" => verify = true,
             b"--verify-signatures" => verify_signatures = true,
             b"--rerere-autoupdate" => rerere_auto = Some(true),
             b"--no-rerere-autoupdate" => rerere_auto = Some(false),
             b"--no-verify-signatures" => verify_signatures = false,
-            b"-v" | b"--verbose" => quiet = false,
+            b"-v" | b"--verbose" | b"--no-verbose" => quiet = false,
+            b"--progress" | b"--no-progress" => (),
             b"--into-name" => into = Some(next()?),
-            _ if matches!(arg, b"-m" | b"--message") || arg.starts_with(b"--message=") => {
-                let value = match arg.strip_prefix(b"--message=") {
-                    Some(value) => value,
-                    None => next()?,
+            b"--no-into-name" => into = None,
+            b"--no-message" => message = None,
+            b"-m" | b"--message" | [b'-', b'm', ..] => {
+                let value = match arg.strip_prefix(b"-m") {
+                    Some(tail) if !tail.is_empty() => tail,
+                    _ => next()?,
                 };
                 let text = message.get_or_insert_with(Vec::new);
                 if !text.is_empty() {
@@ -241,24 +294,22 @@ pub(super) fn parse<'a>(
                 }
                 text.extend_from_slice(value);
             }
-            _ if matches!(arg, b"-F" | b"--file") || arg.starts_with(b"--file=") => {
+            b"--file" | [b'-', b'F', ..] => {
                 if message.is_some() {
                     return Err(Error::unsupported("combined merge message sources"));
                 }
-                let value = match arg.strip_prefix(b"--file=") {
-                    Some(value) => value,
-                    None => next()?,
+                let value = match arg.strip_prefix(b"-F") {
+                    Some(tail) if !tail.is_empty() => tail,
+                    _ => next()?,
                 };
                 let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(value));
                 message = Some(std::fs::read(&path).map_err(|e| Error::io("read", path, e))?);
             }
             b"--strategy" | b"-s" => methods.push(next()?),
-            _ if arg.starts_with(b"--strategy=") || arg.starts_with(b"-s") => {
-                methods.push(arg.strip_prefix(b"--strategy=").or_else(|| arg.strip_prefix(b"-s")).unwrap_or_default());
-            }
-            _ if arg.starts_with(b"--into-name=") => into = arg.strip_prefix(b"--into-name="),
-            _ if arg.starts_with(b"-X") || arg == b"--strategy-option" || arg.starts_with(b"--strategy-option=") => {
-                let value = match arg.strip_prefix(b"-X").or_else(|| arg.strip_prefix(b"--strategy-option=")) {
+            b"--no-strategy" => methods.clear(),
+            [b'-', b's', tail @ ..] => methods.push(tail),
+            b"--strategy-option" | [b'-', b'X', ..] => {
+                let value = match arg.strip_prefix(b"-X") {
                     Some(b"") | None => next()?,
                     Some(v) => v,
                 };

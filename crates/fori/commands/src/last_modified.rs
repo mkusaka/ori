@@ -158,7 +158,13 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     range.tips.retain(|tip| !range.negative.contains(tip));
     let tip = match range.tips.as_slice() {
         [] if had_tip => return Ok(ExitStatus::Success),
-        [] => ranges::commit(ctx, &objects, b"HEAD")?,
+        [] => {
+            let head = ranges::commit(ctx, &objects, b"HEAD")?;
+            if range.negative.contains(&head) {
+                return Ok(ExitStatus::Success);
+            }
+            head
+        }
         [tip] => *tip,
         _ => {
             eprintln!("error: last-modified can only operate on one commit at a time");
@@ -372,6 +378,9 @@ impl Options {
             let selected = match &self.specs {
                 None => true,
                 Some(spec) if directory => spec.matches_tree_directory(path, true),
+                Some(spec) if entry.item.mode == 0o160000 && !spec.needs_attributes() => {
+                    spec.matches_directory(path, false)?
+                }
                 Some(spec) => matches(spec, path)?,
             };
             let recurse = directory

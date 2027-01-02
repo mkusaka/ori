@@ -138,6 +138,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     iter.next();
                 }
             }
+            b"-e" | b"-p" | b"-s" | b"-t" if mode == Some(option) => {
+                remaining.extend_from_slice(&args[start..i]);
+                start = i + 1;
+            }
             _ if !option.starts_with(b"-") => operands += 1,
             _ => (),
         }

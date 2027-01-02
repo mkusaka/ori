@@ -48,7 +48,11 @@ pub(super) fn group<'a, H: HashKind>(
                 {
                     b"commit '"
                 }
-                _ => return Err(Error::unsupported("octopus source description")),
+                // An integrated or redundant head never contributes a title.
+                _ => {
+                    tips.push((source.id, Vec::new()));
+                    continue;
+                }
             };
             tips.push((source.id, [label, name, b"'"].concat()));
         }
@@ -169,6 +173,9 @@ pub(super) fn group<'a, H: HashKind>(
     let title = if let Some(message) = &opts.message {
         message.clone()
     } else {
+        if explicit && labels.iter().any(|label| label.is_empty()) {
+            return Err(Error::unsupported("octopus source description"));
+        }
         let mut title = describe(&labels)?;
         merge::append_destination(
             &ctx.repo.config,

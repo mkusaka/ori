@@ -50,7 +50,7 @@
 --parents --children --source --no-source|include relatives and source refs
 --graph --no-graph --graph-lane-limit=<n>|draw the commit graph
 --graph-indent --no-graph-indent --show-linear-break|control graph layout
--p --patch -s --no-patch --full-diff|select patch output
+-p -u --patch -s --no-patch --full-diff|select patch output
 --raw --patch-with-raw --patch-with-stat|add raw records or statistics
 --root --no-root|control initial commit diffs
 -m -c --cc --dd --remerge-diff|choose a merge diff style

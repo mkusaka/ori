@@ -273,7 +273,7 @@ pub(crate) fn apply(
     display: &Path,
     comment: Option<&[u8]>,
 ) -> Result<Outcome> {
-    apply_locked(path, request, timeout, display, comment, None)
+    update(path, request, timeout, display, comment, Expected::Command)
 }
 
 fn resolve(path: &Path) -> Result<PathBuf> {
@@ -319,19 +319,26 @@ fn image(path: &Path, limit: Option<u64>) -> Result<(Vec<u8>, Option<fs::Metadat
 }
 
 fn verify(path: &Path, alias: &Path, bytes: &[u8], original: Option<&fs::Metadata>) -> Result<()> {
-    let identity = |m: &fs::Metadata| (m.dev(), m.ino(), m.mode(), m.ctime(), m.ctime_nsec());
     if let Some(original) = original {
         let (current, found) = image(path, Some(bytes.len() as u64))?;
-        if current != bytes || found.as_ref().map(identity) != Some(identity(original)) {
+        if current != bytes || found.as_ref().map(config_stamp) != Some(config_stamp(original)) {
             return Err(Error::invalid("config changed during update"));
         }
     }
+    verify_name(path, alias, original)
+}
+
+fn config_stamp(meta: &fs::Metadata) -> (super::Stamp, u32) {
+    (super::Stamp::from_metadata(meta), meta.mode())
+}
+
+fn verify_name(path: &Path, alias: &Path, original: Option<&fs::Metadata>) -> Result<()> {
     let found = match path.symlink_metadata() {
         Ok(meta) => Some(meta),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(Error::io("inspect config", path, e)),
     };
-    if found.as_ref().map(identity) != original.map(identity) || resolve(alias)? != path {
+    if found.as_ref().map(config_stamp) != original.map(config_stamp) || alias != path && resolve(alias)? != path {
         return Err(Error::invalid("config changed during update"));
     }
     Ok(())
@@ -356,6 +363,7 @@ pub(crate) fn apply_absent(path: &Path, request: Request<'_>, timeout: i64) -> R
 
 enum Expected<'a> {
     Any,
+    Command,
     Existing(&'a [u8]),
     Absent,
 }
@@ -377,12 +385,12 @@ fn update(
     expected: Expected<'_>,
 ) -> Result<Outcome> {
     use rustix::fs::{Mode, OFlags, open};
-    let target = if matches!(expected, Expected::Any) { resolve(alias)? } else { alias.to_owned() };
+    let target = if matches!(expected, Expected::Any | Expected::Command) { resolve(alias)? } else { alias.to_owned() };
     let path = target.as_path();
     let lock = fori_refs::LockTimeout::from_millis(timeout)?.take(path)?;
     lock.protect_empty()?;
     let (bytes, original) = match expected {
-        Expected::Any => image(path, None)?,
+        Expected::Any | Expected::Command => image(path, None)?,
         Expected::Existing(prior) => {
             let (bytes, original) = image(path, Some(16 << 20))?;
             if prior != bytes {
@@ -412,12 +420,17 @@ fn update(
         )));
     }
     let mut output = Vec::with_capacity(bytes.len());
+    let create_empty =
+        matches!(expected, Expected::Command) && original.is_none() && matches!(request, Request::Section { .. });
     let result = edit::rewrite_annotated(&bytes, request, &mut output, comment)?;
-    if result == Outcome::Changed {
-        fori_repo::parse(&output, |_, _| Ok(()))?;
+    // Git publishes the empty lockfile before reporting a missing section.
+    if result == Outcome::Changed || create_empty && result == Outcome::Missing {
+        if result == Outcome::Changed {
+            fori_repo::parse(&output, |_, _| Ok(()))?;
+        }
         let (lock, owner) = write_draft(lock, path, original.as_ref(), &output)?;
         check_draft(&lock, &owner, &output)?;
-        verify(path, alias, &bytes, original.as_ref())?;
+        verify_name(path, alias, original.as_ref())?;
         if original.is_none() {
             lock.commit_new()?;
         } else {

@@ -64,6 +64,24 @@ def log_order(r):
     yield step('log', '--graph', '-1', '--', ':(glob)*')
 
 
+def log_output(r):
+    seed(r)
+    r.write('old.out', b'old data\n')
+    yield step('log', '--date', 'iso', '-u', '--output', 'old.out', 'HEAD')
+    yield step('show', '--output=blob.out', 'HEAD:a')
+    yield step('log', '--reverse', '--output=reverse.out', 'HEAD')
+
+
+def last_modified_gitlink(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--add', '--cacheinfo', f'160000,{oid},sub')
+    r.setup('commit', '-qm', 'gitlink')
+    yield step('last-modified', '^HEAD')
+    yield step('last-modified', 'HEAD', '--', ':(icase)SUB/')
+    yield step('last-modified', 'HEAD', '--', 'sub/child')
+
+
 def revision_paths(r):
     seed(r)
     yield step('rev-parse', 'HEAD^2...HEAD')
@@ -81,12 +99,18 @@ def list_formats(r):
     yield step('ls-files', '--format=%(objectname:short)', '-u')
     yield step('ls-tree', '--name-only', '--name-status', 'HEAD')
     yield step('ls-tree', '--format=%(path)', '-l', 'HEAD')
+    r.write('dir/child', b'child\n')
+    r.setup('add', 'dir/child')
+    r.setup('commit', '-qm', 'directory')
+    yield step('-C', 'dir', 'ls-tree', 'HEAD', '--', '..')
 
 
 def batch_lookup(r):
     seed(r)
     yield step('cat-file', '--batch', '--follow-symlinks', data=b':/first\n')
     yield step('cat-file', '--batch', '--textconv', data=b'HEAD:a a\nHEAD:a\n')
+    for mode in ('-e', '-p', '-s', '-t'):
+        yield step('cat-file', mode, mode, mode, 'HEAD:a')
 
 
 def blame_parents(r):
@@ -131,6 +155,8 @@ cases = {
     'diff.raw-null': diff_raw_null,
     'diff-tree.stream-options': diff_tree_stream,
     'log.walk-options': log_order,
+    'log.output-file': log_output,
+    'look.last-modified-gitlink-paths': last_modified_gitlink,
     'look.revision-paths': revision_paths,
     'look.list-formats': list_formats,
     'look.batch-lookup': batch_lookup,

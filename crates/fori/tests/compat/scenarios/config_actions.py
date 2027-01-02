@@ -69,6 +69,13 @@ def short(r):
     yield step('config', 'get', '-fcfg', '-t=bool', 'demo.key')
 
 
+def missing_sections(r):
+    r.write('existing', DATA)
+    yield step('config', '--file=remove.cfg', '--remove-section', 'demo')
+    yield step('config', 'rename-section', '--file=rename.cfg', 'demo', 'next')
+    yield step('config', 'remove-section', '--file=existing', 'missing')
+
+
 def required(r):
     for flag in ('-f', '--file', '--blob', '-t', '--type', '--default', '--comment'):
         yield step('config', flag)
@@ -117,6 +124,7 @@ cases = {
     'config.action-fixed': fixed,
     'config.action-valid': valid,
     'config.action-required': required,
+    'config.action-missing-section-file': missing_sections,
     'config.action-short': short,
     'config.action-priority': priority,
     'config.action-help': lambda r: usage(r, '-h'),

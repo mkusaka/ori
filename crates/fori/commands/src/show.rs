@@ -54,7 +54,7 @@ impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
 }
 
 pub(crate) fn object<H: HashKind>(
-    output: &mut dyn std::io::Write,
+    mut write: impl FnMut(bool, &[u8]) -> std::io::Result<()>,
     store: &Trees<'_, H>,
     mut id: Id<H>,
     arg: &[u8],
@@ -80,7 +80,8 @@ pub(crate) fn object<H: HashKind>(
         match store.read(&source, &mut buf)? {
             ObjectKind::Commit => return Ok(Some((id, buf))),
             ObjectKind::Blob => {
-                output.write_all(&buf).map_err(output_error)?;
+                // Git sends raw blob contents to stdout even with --output.
+                write(true, &buf).map_err(output_error)?;
                 return Ok(None);
             }
             ObjectKind::Tree => {
@@ -94,7 +95,7 @@ pub(crate) fn object<H: HashKind>(
                     }
                     out.push(b'\n');
                 }
-                output.write_all(&out).map_err(output_error)?;
+                write(false, &out).map_err(output_error)?;
                 return Ok(None);
             }
             ObjectKind::Tag => {
@@ -130,7 +131,7 @@ pub(crate) fn object<H: HashKind>(
                 }
                 out.push(b'\n');
                 out.extend_from_slice(tag.message());
-                output.write_all(&out).map_err(output_error)?;
+                write(false, &out).map_err(output_error)?;
                 id = tag.target;
             }
         }

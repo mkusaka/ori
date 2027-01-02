@@ -349,6 +349,9 @@ impl<H: HashKind> Listing<'_, H> {
 }
 
 fn relative<'a>(mut path: &'a [u8], prefix: &[u8], buf: &'a mut Vec<u8>) -> &'a [u8] {
+    if prefix.strip_suffix(b"/") == Some(path) {
+        return b"./";
+    }
     if let Some(tail) = path.strip_prefix(prefix) {
         return tail;
     }

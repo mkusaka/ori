@@ -214,6 +214,15 @@ def unborn(r):
     yield step('merge', 'main')
 
 
-cases = {'names.far-date': far_date, 'names.merge-cache': cache, 'names.merge-driver': driver, 'names.merge-compact': compact, 'names.merge-recursive': recursive, 'names.merge-divergent': divergent,
+def integrated_options(r):
+    seed(r)
+    yield step('merge', '--no-progress', '--no-edit', '@{0}', 'HEAD')
+    yield step('merge', '--ff-', '--no-message', '--message=unused', 'HEAD')
+    yield step('merge', '-mattached', '--no-strategy', '--no-cleanup', 'HEAD')
+    for command in ('cherry-pick', 'revert'):
+        yield step(command, '--no-edit', 'HEAD', '--', '')
+
+
+cases = {'names.merge-integrated-options': integrated_options, 'names.far-date': far_date, 'names.merge-cache': cache, 'names.merge-driver': driver, 'names.merge-compact': compact, 'names.merge-recursive': recursive, 'names.merge-divergent': divergent,
          'names.merge-fetched-tag': fetched_tag, 'names.merge-verify': verify, 'names.merge-scissors': scissors,
          'names.merge-early': early, 'names.merge-unborn': unborn}

@@ -35,13 +35,39 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
     let mut empty = false;
     let mut index_only = false;
+    let mut skip_sparse = false;
+    let mut trivial = false;
+    let mut verbose = false;
     let mut literal = false;
+    const LONG: &[&[u8]] = &[
+        b"--aggressive",
+        b"--debug-unpack",
+        b"--dry-run",
+        b"--empty",
+        b"--exclude-per-directory",
+        b"--index-output",
+        b"--no-sparse-checkout",
+        b"--prefix",
+        b"--quiet",
+        b"--recurse-submodules",
+        b"--reset",
+        b"--trivial",
+        b"--verbose",
+    ];
     let mut args = args.iter().map(|arg| arg.as_bytes());
     while let Some(arg) = args.next() {
         if !literal && arg.starts_with(b"-") {
-            match arg {
+            let (name, value) = crate::options::long_spelling(arg, LONG)?;
+            match name {
+                b"--prefix" => {
+                    opts.prefix =
+                        Some(value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing read-tree prefix"))?);
+                }
+                _ if value.is_some() && arg != b"--exclude-per-directory=.gitignore" => {
+                    return Err(Error::unsupported("read-tree option value"));
+                }
                 b"--" | b"--end-of-options" => literal = true,
-                b"--empty" | b"--no-empty" => empty = arg == b"--empty",
+                b"--empty" | b"--no-empty" => empty = name == b"--empty",
                 b"--quiet" | b"--no-quiet" | b"-q" => (),
                 flags if flags.len() > 2 && flags[1..].iter().all(|b| matches!(b, b'm' | b'i' | b'u' | b'n')) => {
                     opts.merge |= flags.contains(&b'm');
@@ -49,22 +75,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     opts.update |= flags.contains(&b'u');
                     opts.dry_run |= flags.contains(&b'n');
                 }
-                b"--prefix" if opts.prefix.is_none() => {
-                    opts.prefix = Some(args.next().ok_or_else(|| Error::invalid("missing read-tree prefix"))?);
-                }
-                value if value.starts_with(b"--prefix=") && opts.prefix.is_none() => {
-                    opts.prefix = value.strip_prefix(b"--prefix=")
-                }
+                b"--no-sparse-checkout" => skip_sparse = true,
+                b"--sparse-checkout" => skip_sparse = false,
+                b"--trivial" | b"--no-trivial" => trivial = name == b"--trivial",
+                b"--verbose" | b"--no-verbose" | b"-v" => verbose = name != b"--no-verbose",
                 b"--no-recurse-submodules" => recurse = false,
                 b"--recurse-submodules" => recurse = true,
-                b"--reset" | b"--no-reset" => opts.reset = arg == b"--reset",
+                b"--reset" | b"--no-reset" => opts.reset = name == b"--reset",
                 b"-i" => index_only = true,
                 b"-m" => opts.merge = true,
-                b"--aggressive" | b"--no-aggressive" => opts.aggressive = arg == b"--aggressive",
+                b"--aggressive" | b"--no-aggressive" => opts.aggressive = name == b"--aggressive",
                 b"-u" => opts.update = true,
                 // Ignored files are already replaceable under -u.
-                b"--exclude-per-directory=.gitignore" if opts.update => (),
-                b"--dry-run" | b"--no-dry-run" | b"-n" => opts.dry_run = arg != b"--no-dry-run",
+                b"--exclude-per-directory" if opts.update && value == Some(b".gitignore") => (),
+                b"--dry-run" | b"--no-dry-run" | b"-n" => opts.dry_run = name != b"--no-dry-run",
                 _ => return Err(Error::unsupported("read-tree option")),
             }
         } else if let Some(previous) = opts.tree.replace(arg) {
@@ -75,9 +99,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::invalid("passing trees as arguments contradicts --empty"));
     }
     opts.recurse = recurse;
-    let sparse = opts.update && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let sparse = (opts.update || skip_sparse) && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    if skip_sparse && sparse
+        || trivial && (opts.merge || opts.reset) && opts.earlier.len() >= 2
+        || verbose && opts.update
+    {
+        return Err(Error::unsupported("read-tree worktree options"));
+    }
     if opts.prefix.is_some() {
-        if opts.merge || opts.reset || opts.recurse || opts.aggressive || !opts.earlier.is_empty() {
+        if opts.merge || opts.reset || opts.recurse || !opts.earlier.is_empty() {
             return Err(Error::unsupported("read-tree prefix combination"));
         }
         opts.merge = true;
