@@ -2439,7 +2439,9 @@ def restore_link(r):
         r.git('prune-packed')
         check(not path.exists(), 'peer did not consume loose name')
 
-    point = 'rename /index' if blob and r.exe == GIT else 'after-link ' + oid[2:]
+    # fori moves a commit object into place; Git links it.
+    moved = not blob and not importing and r.exe != GIT
+    point = 'rename /index' if blob and r.exe == GIT else ('after-exclusive ' if moved else 'after-link ') + oid[2:]
     if importing and r.exe == GIT:
         point = 'rename refs/heads/imported'
     r.overlap(cmd, point, 'rev-parse HEAD', pause_candidate=True, receipt=pack, stdin=data)
@@ -2498,7 +2500,8 @@ def pending_object(r):
         r.git('repack -ad')
         check(not pack.exists(), 'repack did not retire loose-object pack')
 
-    point = 'rename /index' if action == 'add' else 'after-link ' + oid[2:]
+    gate = 'after-exclusive ' if action == 'commit' and r.exe != GIT else 'after-link '
+    point = 'rename /index' if action == 'add' else gate + oid[2:]
     r.overlap(cmd, point, 'rev-parse HEAD', pause_candidate=True, receipt=collect)
     name = {'stash': 'refs/stash^2', 'add': ':one'}.get(action, 'HEAD')
     check(r.oid(name) == oid, 'writer published unexpected ID')
