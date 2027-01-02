@@ -181,6 +181,7 @@ fn verify_with<H: HashKind>(ctx: &Context<'_>, verbose: bool, bad_name: Severity
 
 fn loose<H: HashKind>(common: &Path, root: &Path, verbose: bool, report: &mut Report) -> Result<()> {
     let mut pending = vec![root.to_owned(), root.join("refs")];
+    let mut raw = Vec::new();
     while let Some(dir) = pending.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -224,7 +225,7 @@ fn loose<H: HashKind>(common: &Path, root: &Path, verbose: bool, report: &mut Re
                 let relative = normalized.strip_prefix(common).unwrap_or(&normalized);
                 symbolic(report, &label, name, relative.as_os_str().as_bytes());
             } else if kind.is_file() {
-                check::<H>(report, &label, name, &path)?;
+                check::<H>(report, &label, name, &path, &mut raw)?;
             } else {
                 report.error(format!("{label}: badRefFiletype: not a regular file or symlink"));
             }
@@ -245,9 +246,9 @@ fn symbolic(report: &mut Report, label: &str, name: &[u8], dest: &[u8]) {
     }
 }
 
-fn check<H: HashKind>(report: &mut Report, label: &str, name: &[u8], path: &Path) -> Result<()> {
-    let mut raw = Vec::new();
-    match fs::File::open(path).and_then(|f| f.take(65537).read_to_end(&mut raw)) {
+fn check<H: HashKind>(report: &mut Report, label: &str, name: &[u8], path: &Path, raw: &mut Vec<u8>) -> Result<()> {
+    raw.clear();
+    match fs::File::open(path).and_then(|f| f.take(65537).read_to_end(raw)) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read ref", path, e)),
         Ok(_) => (),

@@ -556,7 +556,7 @@ fn h2_advertises_bounded_bulk_receive_credit() -> io::Result<()> {
                 socket.read_exact(&mut data).await?;
                 match header[3] {
                     4 => {
-                        stream = data.chunks_exact(6).find_map(|entry| {
+                        stream = data.as_chunks::<6>().0.iter().find_map(|entry| {
                             (entry[..2] == [0, 4]).then(|| u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]))
                         })
                     }

@@ -41,7 +41,7 @@ impl Group {
         linked: bool,
         mut visit: impl FnMut(&[u8], Id<H>, Option<RefRow<'_, H>>) -> Result<()>,
     ) -> Result<()> {
-        super::ref_pages(refs, self.prefix, |page| {
+        let mut collect = |page: &mut fori_refs::RefPage<H>| {
             for row in page.rows() {
                 if self.pattern.as_ref().is_some_and(|p| !p.matches(row.name))
                     || exclusions.excludes(ref_name(row.name, self.prefix))
@@ -51,7 +51,13 @@ impl Group {
                 visit(row.name, row.id, Some(row))?;
             }
             Ok(())
-        })?;
+        };
+        // Display ranges include linked heads and can reuse one listing.
+        if linked {
+            refs.display_pages(self.prefix, &mut collect)?;
+        } else {
+            super::ref_pages(refs, self.prefix, collect)?;
+        }
         if self.prefix == b"refs/" && self.pattern.is_none() {
             if !exclusions.excludes(b"HEAD")
                 && let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id

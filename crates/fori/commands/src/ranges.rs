@@ -614,13 +614,24 @@ impl<H: HashKind> Range<H> {
         if arg.starts_with(b"-") {
             let mut tips = Vec::new();
             let mut buf = Vec::new();
+            let mut last = None;
             if !self.group(ctx, arg, |range, named, row| {
                 let Some((name, prefix, id)) = row else {
                     range.label(named, b"HEAD");
                     tips.push(named);
                     return Ok(());
                 };
-                if let Some(commit) = peel(store, id, &mut buf)? {
+                let commit = match last {
+                    Some((previous, commit)) if previous == id => commit,
+                    _ => {
+                        let commit = peel(store, id, &mut buf)?;
+                        if matches!(range.access, Access::Display) {
+                            last = Some((id, commit));
+                        }
+                        commit
+                    }
+                };
+                if let Some(commit) = commit {
                     range.label(commit, groups::ref_name(name, prefix));
                     tips.push(commit);
                 } else if matches!(range.access, Access::Replay) {

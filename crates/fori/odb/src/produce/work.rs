@@ -18,6 +18,20 @@ fn encode<H: HashKind>(
     out: &mut Output<H, impl Write>,
 ) -> Result<()> {
     for &req in plan {
+        if out.rows.is_some()
+            && !req.external
+            && req.kind == fori_core::ObjectKind::Blob
+            && req.size > 32 << 20
+            && req.data.is_none()
+        {
+            // These blobs are too large for the delta window anyway.
+            let start = out.pos;
+            out.stream_entry(reader, req, options, &mut window.z)?;
+            if let Some(family) = families.get(&req.id) {
+                family.emit(req.id, start, options, out)?;
+            }
+            continue;
+        }
         let ready = prepare(reader, req, options, std::mem::take(&mut window.spare))?;
         if let Some(family) = families.get(&req.id) {
             let start = out.pos;

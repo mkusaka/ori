@@ -465,6 +465,27 @@ fn repack_split_counts_trailers_and_bounds_live_pins_before_install() -> Test {
 }
 
 #[test]
+fn repack_streams_a_large_loose_blob_and_checks_its_input() -> Test {
+    let repo = Repo::new::<Sha1>("repack-large-loose")?;
+    let store = ObjectStore::<Sha1>::open(repo.objects(), &Default::default())?;
+    let data = vec![b'x'; (32 << 20) + 1];
+    let id = store.write(ObjectKind::Blob, &data)?;
+    let hex = id.to_string();
+    let path = repo.objects().join(&hex[..2]).join(&hex[2..]);
+    let compressed = fs::read(&path)?;
+    fs::remove_file(&path)?;
+    fs::write(&path, &compressed[..compressed.len() - 1])?;
+    let install = || store.install_repack(&[id], &Default::default(), &Default::default());
+    assert!(install().is_err());
+    assert_eq!(fs::read_dir(repo.objects().join("pack"))?.count(), 0);
+    fs::write(&path, compressed)?;
+    let _pack = install()?;
+    fs::remove_file(path)?;
+    assert_eq!(repo.git(&["cat-file", "blob", &hex], b""), data);
+    Ok(())
+}
+
+#[test]
 fn protection_rechecks_the_verified_source_before_publishing() -> Test {
     fn check<H: HashKind>() -> Test {
         use fori_odb::ReceiveOptions;

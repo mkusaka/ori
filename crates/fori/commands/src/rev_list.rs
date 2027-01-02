@@ -1381,6 +1381,7 @@ fn show<H: HashKind>(
         && list.progress.is_none()
         && list.unrestricted_count(index.is_some())
     {
+        let history = if !checking && !list.verify { history.for_display() } else { history };
         let total = history.count_reachable(&range.tips, &range.negative)?;
         ctx.line(total.to_string().as_bytes())?;
         return Ok(ExitStatus::Success);

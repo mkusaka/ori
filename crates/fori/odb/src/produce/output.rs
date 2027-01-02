@@ -122,6 +122,69 @@ impl<H: HashKind, W: Write> Output<H, W> {
             self.row(id, offset, crc.finalize());
         }
     }
+    pub(super) fn stream_entry(
+        &mut self,
+        reader: &mut crate::Reader<'_, H>,
+        req: super::Request<'_, H>,
+        options: &PackOptions,
+        z: &mut zlib_rs::Deflate,
+    ) -> Result<()> {
+        struct Payload<'a, H: HashKind, W> {
+            out: &'a mut Output<H, W>,
+            crc: Option<crc32fast::Hasher>,
+            error: Option<Error>,
+        }
+        impl<H: HashKind, W: Write> Write for Payload<'_, H, W> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Err(e) = self.out.send(bytes) {
+                    self.error = Some(e);
+                    return Err(std::io::Error::other("write pack payload"));
+                }
+                if let Some(crc) = &mut self.crc {
+                    crc.update(bytes);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Body<'a, 'z, H: HashKind, W> {
+            payload: Payload<'a, H, W>,
+            z: &'z mut zlib_rs::Deflate,
+        }
+        impl<H: HashKind, W: Write> Write for Body<'_, '_, H, W> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !bytes.is_empty() {
+                    crate::write::compress(self.z, bytes, &mut self.payload).map_err(std::io::Error::other)?;
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let offset = self.pos;
+        z.reset();
+        let mut body = Body { payload: Payload { out: self, crc: None, error: None }, z };
+        let read = reader.get::<true, _>(&req.id, Some(&mut body), |body, kind, size| {
+            if (kind, size) != (req.kind, req.size) {
+                return Err(invalid());
+            }
+            body.payload.out.entry(kind, None, usize::try_from(size).map_err(|_| invalid())?, &[], options)?;
+            body.payload.crc = body.payload.out.header_crc();
+            Ok(())
+        });
+        let result = read.and_then(|_| crate::write::compress(body.z, &[], &mut body.payload));
+        if let Some(error) = body.payload.error {
+            return Err(error);
+        }
+        result?;
+        if let Some(crc) = body.payload.crc {
+            self.row(req.id, offset, crc.finalize());
+        }
+        Ok(())
+    }
     pub(super) fn finish(mut self) -> Result<Finished<H>> {
         let id = self.hash.ok_or_else(invalid)?.finish();
         self.sink.write_all(id.as_bytes()).map_err(io)?;

@@ -162,6 +162,7 @@ impl<H: HashKind> Files<H> {
         packed_image: impl FnOnce(bool) -> Result<B>,
         mut advance: impl FnMut(&mut RefPage<H>) -> Result<()>,
     ) -> Result<Next> {
+        fori_core::trace::count("refs", "files_prefix_scans");
         let mut names = Vec::new();
         let mut rows = Vec::new();
         let mut unresolved = false;

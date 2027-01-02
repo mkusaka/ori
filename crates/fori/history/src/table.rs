@@ -770,6 +770,16 @@ impl<'a, H: HashKind> History<'a, H> {
         if !self.names.ids.is_empty() || self.stops.is_some() {
             return self.excluding(tips, negative, Default::default())?.try_fold(0, |n, id| id.map(|_| n + 1));
         }
+        if self.display_only
+            && self.missing_parent.is_none()
+            && negative.is_empty()
+            && let Some(graph) = self.graph.take()
+        {
+            if let Some(total) = self.count_with_graph(tips, &graph)? {
+                return Ok(total);
+            }
+            self.graph = Some(graph);
+        }
         let mut queue = CountQueue::default();
         let mut excluded = 0;
         for roots in [negative, tips] {
@@ -782,6 +792,31 @@ impl<'a, H: HashKind> History<'a, H> {
             }
         }
         Ok(queue.len() - excluded)
+    }
+
+    fn count_with_graph(&mut self, tips: &[Id<H>], graph: &Graph<H>) -> Result<Option<usize>> {
+        let mut queue = CountQueue::default();
+        for &id in tips {
+            queue.push(id)?;
+        }
+        let mut count = 0;
+        let mut graph_rows = 0;
+        let mut seen = Vec::new();
+        let mut stack = Vec::new();
+        while let Some(id) = queue.pop() {
+            if let Some(entry) = graph.find(id)? {
+                let Some(rows) = graph.count_from(entry.position, &mut seen, &mut stack) else {
+                    return Ok(None);
+                };
+                graph_rows += rows;
+            } else {
+                self.read_row(id, Some(&mut queue))?;
+                count += 1;
+            }
+        }
+        fori_core::trace::number("commit-graph", "count/graph_rows", graph_rows);
+        fori_core::trace::number("commit-graph", "count/object_rows", count);
+        Ok(Some(count + graph_rows))
     }
 
     pub(crate) fn loaded(&self, pos: Position) -> bool {

@@ -244,7 +244,7 @@ fn loose_delta_uses_resolved_body_in_wire_order() -> Result<()> {
     let result = (|| {
         store.receive(pack.as_slice(), &options)?.verify(&mut &store)?.install_loose()?;
         let mut data = Vec::new();
-        for byte in [b'a', b'b'] {
+        for byte in *b"ab" {
             let id = hash_object::<Sha1>(ObjectKind::Blob, &[byte])?;
             assert_eq!(store.reader().read(&id, &mut data)?, ObjectKind::Blob);
             assert_eq!(data, [byte]);

@@ -621,6 +621,28 @@ impl<H: HashKind> Graph<H> {
         Ok(None)
     }
 
+    /// Count newly reached graph rows without resolving parents back to IDs.
+    pub(crate) fn count_from(&self, pos: usize, seen: &mut Vec<u64>, stack: &mut Vec<usize>) -> Option<usize> {
+        if seen.is_empty() {
+            seen.resize(self.layers.last()?.end.div_ceil(64), 0);
+        }
+        stack.push(pos);
+        let mut count = 0;
+        while let Some(pos) = stack.pop() {
+            let (layer, local) = self.resolve_parent(pos)?;
+            let visited = &mut seen[pos / 64];
+            let bit = 1 << (pos % 64);
+            if *visited & bit != 0 {
+                continue;
+            }
+            *visited |= bit;
+            let entry = layer.entry(local, self.corrected)?;
+            stack.extend(entry.parents());
+            count += 1;
+        }
+        Some(count)
+    }
+
     /// Follow graph positions for display only; the caller still checks the endpoint.
     pub fn nth_first_parent(&self, id: Id<H>, mut depth: usize) -> Option<Id<H>> {
         let last = self.layers.last()?;

@@ -1522,7 +1522,7 @@ fn collect_roots<H: HashKind>(
         let prefixes: &[&[u8]] =
             if i == 0 { &[b"refs/"] } else { &[b"refs/bisect/", b"refs/worktree/", b"refs/rewritten/"] };
         for prefix in prefixes {
-            ranges::ref_pages(refs.as_ref(), prefix, |page| {
+            let mut collect = |page: &mut fori_refs::RefPage<H>| {
                 for row in page.rows() {
                     visit(row.id, Root::Reference(record(row.name)), Source::Reference);
                 }
@@ -1542,7 +1542,12 @@ fn collect_roots<H: HashKind>(
                     }
                 }
                 Ok(())
-            })?;
+            };
+            if diagnose && !strict {
+                refs.display_pages(prefix, &mut collect)?;
+            } else {
+                ranges::ref_pages(refs.as_ref(), prefix, collect)?;
+            }
         }
         Ok(())
     };

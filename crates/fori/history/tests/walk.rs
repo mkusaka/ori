@@ -264,8 +264,11 @@ fn count_frontiers_match_git_and_cached_walks() -> Test {
         repo.git(&["commit-graph", "write", "--reachable"], "")?;
         let graph = || Graph::<H>::open(&repo.0.join(".git/objects")).ok_or("missing graph");
         let plain = || History::new(&store, Overrides::default());
+        let uncovered = commit(&[tip], b'u')?;
         for (tips, negative) in [
             (vec![tip], vec![]),
+            (vec![tip, tip, left], vec![]),
+            (vec![uncovered, right], vec![]),
             (vec![tip, tip, left], vec![left, left]),
             (vec![tip], vec![left, right]),
             (vec![right, left, root], vec![sides[6], sides[8]]),
@@ -282,6 +285,8 @@ fn count_frontiers_match_git_and_cached_walks() -> Test {
             assert_eq!(cached.get(pos)?.parents.len(), 8);
             assert_eq!(cached.count_reachable(&tips, &negative)?, expected);
             assert_eq!(plain().count_reachable(&tips, &negative)?, expected);
+            let display = History::with_graph(&store, Overrides::default(), Some(graph()?)).for_display();
+            assert_eq!(display.count_reachable(&tips, &negative)?, expected);
             let mut indexed = History::with_graph(&store, Overrides::default(), Some(graph()?));
             indexed.check_graph_parents(|_, _| Error::invalid("missing graph parent"));
             assert_eq!(indexed.count_reachable(&tips, &negative)?, expected);
