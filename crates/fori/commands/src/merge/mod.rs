@@ -242,6 +242,16 @@ pub(super) fn integrate<H: HashKind>(
     input: Input<H>,
     options: &Options<'_>,
 ) -> Result<(Merged<H>, Vec<u8>)> {
+    integrate_with_source(ctx, objects, input, options, None)
+}
+
+pub(super) fn integrate_with_source<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    input: Input<H>,
+    options: &Options<'_>,
+    attribute_tree: Option<Id<H>>,
+) -> Result<(Merged<H>, Vec<u8>)> {
     // Only a real worktree merge may download inputs. Never request a blob made by the merge.
     let refreshed;
     let objects = if let Input::Resolved([left, right], bases) = &input
@@ -262,14 +272,19 @@ pub(super) fn integrate<H: HashKind>(
     // Like ort's private attr_index, do not substitute a staged rules
     // file when the worktree copy has been removed.
     let index = fori_index::Image::<H>::empty();
+    let mut supplied = attribute_tree
+        .map(|tree| fori_work::SnapshotAttributes::from_tree(&ctx.repo, tree, |id, buf| objects.read(id, buf)))
+        .transpose()?;
     let mut cleaner = ctx
         .repo
         .layout
         .worktree
         .as_ref()
+        .filter(|_| supplied.is_none())
         .map(|_| fori_work::Cleaner::with_blobs(&ctx.repo, &index, |id, buf| objects.read(id, buf).map(|_| ())))
         .transpose()?;
-    let mut bare = if cleaner.is_none() { Some(fori_repo::Attributes::open(&ctx.repo)?) } else { None };
+    let mut bare =
+        if cleaner.is_none() && supplied.is_none() { Some(fori_repo::Attributes::open(&ctx.repo)?) } else { None };
     // Only actual two-head merges with a worktree can run a driver.
     // In-memory tree queries and replay planning must remain effect free.
     let driver_root = match input {
@@ -283,11 +298,12 @@ pub(super) fn integrate<H: HashKind>(
         pending: None,
         children: Some(children::Children::new(ctx)),
         attrs: RefCell::new(|path: &[u8]| {
-            let attrs = match (&mut cleaner, &mut bare) {
+            let attrs = match (&mut supplied, &mut cleaner, &mut bare) {
+                (Some(a), _, _) => a.query(path, false)?,
                 // The merged path can live only in a tree, including a
                 // destination inferred by a directory rename.
-                (Some(c), _) => c.checkout_attributes(path)?,
-                (_, Some(a)) => a.query(path, false),
+                (_, Some(c), _) => c.checkout_attributes(path)?,
+                (_, _, Some(a)) => a.query(path, false),
                 _ => return Err(Error::invalid("missing attribute source")),
             };
             selection(&attrs, &ctx.repo.config, driver_root.map(|_| &ctx.repo.config))

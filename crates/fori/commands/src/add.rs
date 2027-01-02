@@ -25,6 +25,9 @@ use std::{
 };
 
 pub(super) type Chmods = std::collections::BTreeMap<Vec<u8>, Option<bool>>;
+/// A checked index refresh already planned, with the lock it holds.
+pub(super) type Refreshed<H> = (working::Reservation, Updates<H>);
+pub(super) type IndexReview<'a, H> = &'a mut dyn FnMut(&Context<'_>, &Snapshot<H>, &mut Updates<H>) -> Result<()>;
 
 #[derive(Default)]
 struct Options<'a> {
@@ -539,7 +542,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     // An ordinary status never proves the absence of ignored files.
     watch.reuse &=
         opts.listing() != Untracked::Unfiltered && opts.chmod.is_none() && !opts.renormalize && !opts.refresh;
-    let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, None, watch, None, None)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, None, watch, None, None, None)?;
     let locked = reservation.bind(base)?;
     if !opts.dry && !updates.is_empty() {
         let mut checked = locked.check(ctx, updates)?;
@@ -726,7 +729,7 @@ fn patterned<H: HashKind>(
     crate::effects::index::check_write_config(ctx)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
-    let (reservation, updates, status) = plan(ctx, &base, &opts, &[], Some(listing), watch, None, None)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, &[], Some(listing), watch, None, None, None)?;
     if !opts.dry && !updates.is_empty() {
         let mut checked = reservation.bind(base)?.check(ctx, updates)?;
         if let Some(rules) = recollapse {
@@ -813,7 +816,7 @@ pub(super) fn selected_with_blobs<H: HashKind>(
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse &= removed.is_empty();
     let opts = Options { update: true, removed, ..Options::default() };
-    let (reservation, updates, status) = plan(ctx, &base, &opts, specs, None, watch, blobs, None)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, specs, None, watch, blobs, None, None)?;
     if status != ExitStatus::Success {
         return Err(Error::invalid("cannot stage selected paths"));
     }
@@ -827,7 +830,7 @@ pub(super) fn update_paths<H: HashKind>(
     add: bool,
     skip_removals: &[Vec<u8>],
     (chmod, info_only, chmod_each): (Option<bool>, bool, Option<&Chmods>),
-    refresh: Option<(working::Reservation, Updates<H>)>,
+    (refresh, review): (Option<Refreshed<H>>, Option<IndexReview<'_, H>>),
 ) -> Result<ExitStatus> {
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
@@ -842,13 +845,25 @@ pub(super) fn update_paths<H: HashKind>(
         ..Default::default()
     };
     let (held, refresh) = refresh.map_or((None, None), |(held, updates)| (Some(held), Some(updates)));
-    let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch, None, held)?;
+    let reviewed = review.is_some();
+    let mut review = review.map(|review| {
+        move |ctx: &Context<'_>, base: &Snapshot<H>, updates: &mut Updates<H>| {
+            for path in skip_removals {
+                updates.push(path, Action::Remove);
+            }
+            review(ctx, base, updates)
+        }
+    });
+    let review = review.as_mut().map(|review| review as IndexReview<'_, H>);
+    let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch, None, held, review)?;
     if let Some(refresh) = refresh {
         updates.merge_refresh(refresh, &base)?;
     }
     updates.updated_skipworktree = true;
-    for path in skip_removals {
-        updates.push(path, Action::Remove);
+    if !reviewed {
+        for path in skip_removals {
+            updates.push(path, Action::Remove);
+        }
     }
     if !updates.is_empty() {
         reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
@@ -956,6 +971,7 @@ fn plan<H: HashKind>(
     mut watch: crate::monitor::Observation,
     mut blobs: Option<&mut crate::commit::summary::Blobs<H>>,
     held: Option<working::Reservation>,
+    review: Option<IndexReview<'_, H>>,
 ) -> Result<(working::Reservation, Updates<H>, ExitStatus)> {
     if watch.reuse && specs.is_empty() {
         return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Success));
@@ -1644,6 +1660,12 @@ fn plan<H: HashKind>(
     }
     page.flush(&mut transaction, |m, id, _| stage(&mut updates, m, id))?;
     watch.apply(&ctx.repo, base, &scan, crate::monitor::Pass::Stage { start }, &mut updates)?;
+    if let Some(review) = review {
+        if status != ExitStatus::Success {
+            return Err(Error::invalid("cannot complete ordered index edits"));
+        }
+        review(ctx, base, &mut updates)?;
+    }
     updates.check_paths(ctx)?;
     transaction.commit()?;
     Ok((reservation, updates, status))

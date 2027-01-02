@@ -875,7 +875,21 @@ pub(super) fn output_check<H: HashKind>(
             if slot.is_some() && tree.superseded(name)? {
                 continue;
             }
-            let current = probe(RepoPath::new(name)?)?;
+            let path = RepoPath::new(name)?;
+            let current = match probe(path) {
+                // A deleted index child may already have been absent behind
+                // an untracked file. The blocker is not a checkout output.
+                Err(err)
+                    if slot.is_none()
+                        && matches!(err.reason(), fori_core::Reason::Io { source, .. }
+                        if source.kind() == std::io::ErrorKind::NotADirectory
+                            || source.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()))
+                        && tree.blocker(path)?.is_some() =>
+                {
+                    None
+                }
+                other => other?,
+            };
             let valid = match slot {
                 // An omitted filter response or missing blob left this slot unwritten.
                 Some(i) if partial && stats.get(i) == Some(&StatData::default()) => current.is_none(),

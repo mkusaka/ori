@@ -62,6 +62,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"-m" => opts.merge = true,
                 b"--aggressive" | b"--no-aggressive" => opts.aggressive = arg == b"--aggressive",
                 b"-u" => opts.update = true,
+                // Ignored files are already replaceable under -u.
+                b"--exclude-per-directory=.gitignore" if opts.update => (),
                 b"--dry-run" | b"--no-dry-run" | b"-n" => opts.dry_run = arg != b"--no-dry-run",
                 _ => return Err(Error::unsupported("read-tree option")),
             }
@@ -89,12 +91,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.update && (index_only || !(opts.merge || opts.reset)) {
         return Err(Error::invalid("invalid read-tree -u combination"));
     }
-    if !opts.earlier.is_empty() && (!(opts.merge || opts.reset) || opts.earlier.len() > 2) {
+    if opts.earlier.len() > if opts.merge || opts.reset { 2 } else { 7 } {
         return Err(Error::unsupported("read-tree combination"));
     }
     if opts.update
         && (opts.dry_run && opts.recurse
-            || sparse && (opts.recurse || opts.aggressive)
+            || sparse && (opts.recurse || opts.aggressive && opts.earlier.len() == 2)
             || (opts.earlier.len() > 1 || opts.reset && !opts.earlier.is_empty()) && opts.recurse)
     {
         return Err(Error::unsupported("read-tree worktree options"));
@@ -207,7 +209,11 @@ fn apply<H: HashKind>(
             Operation::UnpackTwo
         };
         let to = root.ok_or_else(|| Error::invalid("missing checkout tree"))?;
-        if !opts.reset && config.boolean("core.sparsecheckout", false)? && config.boolean("index.sparse", false)? {
+        if !opts.reset
+            && (!opts.dry_run || earlier.is_empty())
+            && config.boolean("core.sparsecheckout", false)?
+            && config.boolean("index.sparse", false)?
+        {
             return sparse_update(ctx, &objects, &earlier, to, &opts, verify);
         }
         if earlier.len() == 2 || !earlier.is_empty() && (opts.reset || config.boolean("core.sparsecheckout", false)?) {
@@ -219,7 +225,8 @@ fn apply<H: HashKind>(
         return if applied { Ok(ExitStatus::Success) } else { Ok(ExitStatus::Fatal) };
     }
     let root = root.filter(|id| *id != empty);
-    if !earlier.is_empty() {
+    let plain = !opts.merge && !opts.reset;
+    if !plain && !earlier.is_empty() {
         let ours = earlier.pop().flatten();
         return multi(ctx, &objects, earlier.pop(), ours, root, &opts);
     }
@@ -227,10 +234,13 @@ fn apply<H: HashKind>(
         return multi(ctx, &objects, None, None, root, &opts);
     }
     let store = Store(&objects).materialize(ctx)?;
-    let snapshot =
-        crate::stage::Snapshot::<H>::read_for_replacement(&ctx.repo.layout.index_file, !opts.merge && !opts.reset)?;
+    let snapshot = crate::stage::Snapshot::<H>::read_for_replacement(&ctx.repo.layout.index_file, plain)?;
+    let snapshot = if snapshot.index.has_sparse_directories() && (plain || opts.reset) {
+        crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0
+    } else {
+        snapshot
+    };
     let base = &snapshot;
-    let plain = !opts.merge && !opts.reset;
     // Those extensions can depend on which old paths survived.
     let replace = plain
         && !opts.dry_run
@@ -240,7 +250,7 @@ fn apply<H: HashKind>(
     let mut updates = Updates::for_image(base);
     let mut cursor = base.index.cursor();
     let mut current = if replace { None } else { cursor.advance()? };
-    let payload = unpack(&store, root, |path, item| {
+    let mut stage = |path: &[u8], item: Item<H>| {
         let checked = RepoPath::checked(path, hfs, ntfs)?;
         if item.mode == 0o120000 {
             checked.check_symlink(hfs, ntfs)?;
@@ -264,7 +274,36 @@ fn apply<H: HashKind>(
         }
         updates.push(path, Action::Stage(0, item.id, item.mode, StatData::default(), Default::default()));
         Ok(())
-    })?;
+    };
+    let payload = if earlier.is_empty() {
+        Some(unpack(&store, root, &mut stage)?)
+    } else {
+        let mut entries = std::collections::BTreeMap::new();
+        let mut directories = std::collections::BTreeSet::new();
+        for tree in earlier.into_iter().chain([root]) {
+            unpack_except(
+                &store,
+                tree,
+                |path, item| {
+                    entries.insert(path.to_vec(), item);
+                    Ok(())
+                },
+                |path, _| {
+                    directories
+                        .insert(path.strip_suffix(b"/").ok_or_else(|| Error::corrupt("unpack directory"))?.to_vec());
+                    Ok(false)
+                },
+            )?;
+        }
+        // A later tree supplies an exact duplicate; a directory in any tree
+        // supplies the children instead of a competing file at that name.
+        for (path, item) in entries {
+            if !directories.contains(&path) {
+                stage(&path, item)?;
+            }
+        }
+        None
+    };
     if !replace {
         remove_until(&mut cursor, &mut current, None, &mut updates, opts.merge)?;
     }
@@ -280,6 +319,12 @@ fn apply<H: HashKind>(
             let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
             crate::effects::index::preflight_racy(base, &mut cleaner)?;
         }
+        let payload = if let Some(payload) = payload {
+            payload
+        } else {
+            let image = updates.project(ctx, &snapshot)?;
+            crate::switch::repair_cache(&Store(&objects), &image.splice(&[], &Default::default())?, None)?
+        };
         let mut checked = LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?;
         checked.prime(ctx, &payload)?;
         checked.publish(ctx)?;
@@ -305,13 +350,16 @@ fn prefix_update<H: HashKind>(
     let prefix = prefix.strip_suffix(b"/").unwrap_or(prefix);
     let path = (!prefix.is_empty()).then(|| RepoPath::checked(prefix, hfs, true)).transpose()?;
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let snapshot = if !opts.update { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
     if path.is_none() && (opts.update || !snapshot.index.is_empty()) {
         return Err(Error::unsupported("read-tree empty prefix with existing destinations"));
     }
     if !opts.update && opts.verify_worktree {
         ctx.root()?;
     }
-    crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
+    if opts.update {
+        crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
+    }
     if !ctx.repo.layout.prefix.is_empty()
         || snapshot.index.extension(b"sdir").is_some()
         || snapshot.index.conflicts().len() != 0
@@ -721,6 +769,11 @@ fn multi<H: HashKind>(
     use fori_work::checkout::{Change, Decision, Disk, Mode, PathState, Trees, Worktree, plan};
     let store = &Store(objects).materialize(ctx)?;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let snapshot = if opts.dry_run || !opts.update && !opts.verify_worktree {
+        crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0
+    } else {
+        snapshot
+    };
     if snapshot.index.conflicts().len() != 0 && !opts.reset {
         return Err(Error::invalid("you need to resolve your current index first"));
     }
@@ -789,7 +842,7 @@ fn multi<H: HashKind>(
         }
         let conflicted = cached.is_some_and(|e| e.stage != 0);
         let excluded = sparse.as_ref().is_some_and(|(rules, _)| !rules.includes(path));
-        if cached.is_some_and(|e| e.flags.skip_worktree != excluded || e.flags.intent_to_add) {
+        if cached.is_some_and(|e| e.flags.intent_to_add || opts.update && e.flags.skip_worktree != excluded) {
             return Err(Error::unsupported("read-tree special flags"));
         }
         let index = cached.map(|e| Item { id: e.id, mode: e.mode });
@@ -914,7 +967,11 @@ fn multi<H: HashKind>(
                 })
                 .ok_or_else(|| Error::invalid("missing read-tree path"))?;
             let path = RepoPath::new(name)?;
-            if index.is_none()
+            // Gone on our side, in the result and in the index: an untracked
+            // file of that name is neither written nor removed.
+            let unrelated = index.is_none() && next.is_none() && old.is_none();
+            if !unrelated
+                && index.is_none()
                 && let Some(file) = work.stat(path)?
             {
                 if !opts.reset || file.mode & 0o170000 != 0o100000 {
@@ -924,7 +981,9 @@ fn multi<H: HashKind>(
                 disk = Disk::Clean;
                 observed.insert(name.to_vec(), file);
             }
-            paths.push(PathState { path, trees: Trees::One, index, target: next, disk });
+            if !unrelated {
+                paths.push(PathState { path, trees: Trees::One, index, target: next, disk });
+            }
         }
         match change {
             Change::Keep => exact &= index == target,

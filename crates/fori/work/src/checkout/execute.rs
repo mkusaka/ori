@@ -284,7 +284,17 @@ impl Worktree {
     }
 
     pub fn open(root: &Path, config: &Config) -> Result<Self> {
-        let root = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
+        Self::open_root(root, config, flags())
+    }
+
+    /// Follow the caller's directory operand, then address all entries relative
+    /// to the pinned directory with the usual no-follow checks.
+    pub fn open_prefix(root: &Path, config: &Config) -> Result<Self> {
+        Self::open_root(root, config, flags() - OFlags::NOFOLLOW)
+    }
+
+    fn open_root(root: &Path, config: &Config, flags: OFlags) -> Result<Self> {
+        let root = fs::open(root, flags | OFlags::DIRECTORY, Mode::empty())
             .map_err(|e| Error::io("open worktree", root, e.into()))?;
         let count = config.integer("checkout.workers", 1)?;
         let workers =

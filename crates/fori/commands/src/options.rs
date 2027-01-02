@@ -647,8 +647,8 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             fori_core::trace::builtin(command, words);
         }
     };
-    if attr_source.is_some() && !matches!(name, b"check-attr" | b"grep" | b"diff") {
-        return Err(Error::refused("--attr-source outside check-attr or diff"));
+    if attr_source.is_some() && !matches!(name, b"check-attr" | b"grep" | b"diff" | b"merge-tree") {
+        return Err(Error::refused("--attr-source outside check-attr, diff or merge-tree"));
     }
     if name == b"rev-parse" {
         if let [flag, rest @ ..] = args.as_slice()
@@ -873,6 +873,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     let mut sourced;
     let mut attr_source = attached_source.or(attr_source);
     let diff_source = if name == b"diff" { attr_source.take() } else { None };
+    let merge_source = if name == b"merge-tree" { attr_source.take() } else { None };
     let words = if let Some(source) = attr_source {
         if name != b"check-attr" {
             return Err(Error::refused("grep with --attr-source"));
@@ -912,6 +913,9 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
         };
         if name == b"help" && exec_path.is_some() {
             return crate::help::run_with(&mut ctx, &args, exec_path.as_deref());
+        }
+        if let Some(source) = &merge_source {
+            return crate::merge_tree::sourced(&mut ctx, &args, source.as_bytes());
         }
         if let Some(source) = &diff_source {
             return crate::diff_tree::sourced_diff(&mut ctx, &args, source.as_bytes());

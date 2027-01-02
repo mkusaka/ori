@@ -103,6 +103,15 @@ impl<H: HashKind> Updates<H> {
         self.compared.binary_search(&slot).is_ok()
     }
 
+    pub(crate) fn replace_path_edits(&mut self, edits: std::collections::BTreeMap<Vec<u8>, Action<H>>) {
+        self.items.retain(|(name, action)| {
+            matches!(action, Action::Racy) || self.names.get(name.clone()).is_none_or(|path| !edits.contains_key(path))
+        });
+        for (path, action) in edits {
+            self.push(&path, action);
+        }
+    }
+
     pub(crate) fn refreshed_paths(&self) -> std::collections::HashMap<&[u8], StatData> {
         self.items
             .iter()

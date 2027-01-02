@@ -439,11 +439,11 @@ fn checkout<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exi
     let mut destinations = Vec::new();
     if let Some(output) = opts.prefix {
         let (root, prefix) = prefix_root(ctx, output)?;
-        tree = Worktree::open(root, &ctx.repo.config)?;
+        tree = root;
         let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
         let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
         for (_, entry) in &entries {
-            let name = [prefix, entry.path].concat();
+            let name = [prefix.as_slice(), entry.path].concat();
             let path = RepoPath::checked(&name, hfs, ntfs)?;
             if entry.mode == 0o120000 {
                 path.check_symlink(hfs, ntfs)?;
@@ -596,7 +596,7 @@ fn checkout<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exi
         incoming: first.into_iter().filter_map(|(dir, (_, id))| Some((dir.to_vec(), id?))).collect(),
         endings: Vec::new(),
     };
-    let mut prepared = if let Some(prefix) = destination_prefix {
+    let mut prepared = if let Some(prefix) = destination_prefix.as_deref() {
         let source = plan
             .files
             .iter()
@@ -741,15 +741,32 @@ fn checkout<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exi
     Ok(status)
 }
 
-fn prefix_root<'a, 'b>(ctx: &'b Context<'_>, raw: &'a [u8]) -> Result<(&'b std::path::Path, &'a [u8])> {
-    if let Some(name) = raw.strip_prefix(b"/") {
-        return Ok((std::path::Path::new("/"), name));
+fn prefix_root(ctx: &Context<'_>, raw: &[u8]) -> Result<(Worktree, Vec<u8>)> {
+    use std::ffi::OsStr;
+    use std::io::ErrorKind;
+    let slash = raw.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let (directory, fragment) = raw.split_at(slash);
+    let dir = ctx.root()?.join(OsStr::from_bytes(directory));
+    let mut root = dir.as_path();
+    let work = loop {
+        match Worktree::open_prefix(root, &ctx.repo.config) {
+            Ok(work) => break work,
+            Err(err) if matches!(err.reason(), fori_core::Reason::Io { source, .. } if source.kind() == ErrorKind::NotFound) =>
+            {
+                root = root.parent().ok_or(err)?;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    // Missing directories belong to the checkout plan, not its preflight.
+    // Existing links were resolved only while opening the trusted operand.
+    let missing = dir.strip_prefix(root).map_err(|_| Error::invalid("invalid checkout prefix"))?;
+    let mut prefix = missing.as_os_str().as_bytes().to_vec();
+    if !prefix.is_empty() && !prefix.ends_with(b"/") {
+        prefix.push(b'/');
     }
-    let mut name = raw;
-    while let Some(rest) = name.strip_prefix(b"./") {
-        name = rest;
-    }
-    Ok((ctx.root()?, name))
+    prefix.extend_from_slice(fragment);
+    Ok((work, prefix))
 }
 
 fn temporary<H: HashKind>(

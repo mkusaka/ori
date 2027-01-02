@@ -2492,35 +2492,61 @@ fn install_checked<H: HashKind>(
         if !discard && matches!(state.decide(Mode::IndexOnly), Ok(Change::Keep)) {
             // A staged deletion can leave an untracked file behind, even
             // beneath a gitlink that the destination is about to introduce.
-            if operation == Operation::Switch
+            if matches!(operation, Operation::Switch | Operation::ReadTree)
                 && prior.is_some_and(|item| item.mode != 0o160000)
                 && index.is_none()
                 && next.is_none()
-                && work.blocker(state.path)?.is_none()
-                && let Some(file) = work.stat(state.path)?
             {
-                if file.mode & 0o170000 == 0o040000 {
-                    let mut cursor = base.index.cursor();
-                    let mut failure = None;
-                    let vacant = work.vacant_after(state.path, |leaf| {
-                        let mut allowed = || -> Result<bool> {
-                            Ok(cursor.get(leaf, 0)?.is_some()
-                                || !preserve_ignored && is_ignored(RepoPath::checked(leaf, hfs, ntfs)?, false)?)
-                        };
-                        allowed().unwrap_or_else(|err| {
-                            failure = Some(err);
-                            false
-                        })
-                    })?;
-                    if let Some(err) = failure {
-                        return Err(err);
-                    }
-                    if !vacant {
-                        directories.insert(path);
+                let parent = work.blocker(state.path)?;
+                let candidate = if operation == Operation::ReadTree && !below_removal(path, &paths) {
+                    Some(parent.unwrap_or(state.path))
+                } else if parent.is_none() && operation == Operation::Switch {
+                    Some(state.path)
+                } else {
+                    None
+                };
+                if let Some(candidate) = candidate
+                    && let Some(file) = work.stat(candidate)?
+                {
+                    let directory = file.mode & 0o170000 == 0o040000;
+                    let indexed_alias = operation == Operation::ReadTree
+                        && ignore_case
+                        && base.index.cursor().get(candidate.as_bytes(), 0)?.is_some_and(|e| {
+                            e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false)
+                                == Comparison::Clean
+                        });
+                    let obstructed = if indexed_alias {
+                        false
+                    } else if directory {
+                        let mut cursor = base.index.cursor();
+                        let mut failure = None;
+                        let vacant = work.vacant_after(candidate, |leaf| {
+                            let mut allowed = || -> Result<bool> {
+                                Ok(cursor.get(leaf, 0)?.is_some()
+                                    || !preserve_ignored && is_ignored(RepoPath::checked(leaf, hfs, ntfs)?, false)?)
+                            };
+                            allowed().unwrap_or_else(|err| {
+                                failure = Some(err);
+                                false
+                            })
+                        })?;
+                        if let Some(err) = failure {
+                            return Err(err);
+                        }
+                        !vacant
+                    } else {
+                        preserve_ignored || !is_ignored(candidate, false)?
+                    };
+                    if obstructed {
+                        if operation == Operation::ReadTree {
+                            report_untracked_removal(candidate);
+                            return Ok(false);
+                        }
+                        if directory {
+                            directories.insert(path);
+                        }
                         untracked_removals.push(path);
                     }
-                } else if preserve_ignored || !is_ignored(state.path, false)? {
-                    untracked_removals.push(path);
                 }
             }
             // A staged addition survives a two-tree checkout. If an incoming
@@ -3466,6 +3492,13 @@ pub(super) fn below_removal<H: HashKind>(name: &[u8], earlier: &[PathState<'_, H
             .and_then(|pos| earlier.get(pos))
             .is_some_and(|s| s.index.is_some() && s.target.is_none())
     })
+}
+
+pub(super) fn report_untracked_removal(path: RepoPath<'_>) {
+    eprintln!(
+        "error: Untracked working tree file '{}' would be removed by merge.",
+        String::from_utf8_lossy(path.as_bytes())
+    );
 }
 
 pub(super) fn report_untracked(name: &[u8], directory: bool) {

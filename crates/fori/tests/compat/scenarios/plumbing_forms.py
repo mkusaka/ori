@@ -27,6 +27,44 @@ def checkout_index(r):
     yield step('checkout-index', '-fu', '--prefix=export/', '-z', '--stdin', data=b'a\0')
     assert (r.root/'a').read_bytes() == b'keep local contents\n'
     assert (r.root/'export/a').read_bytes() == b'first\n'
+    yield step('checkout-index', '--prefix=../new/export/', 'a')
+    assert (r.base/'new/export/a').read_bytes() == b'first\n'
+    (r.root/'link').symlink_to('../new')
+    yield step('checkout-index', '--prefix=' + str(r.root/'link/fresh') + '/', 'a')
+    assert (r.base/'new/fresh/a').read_bytes() == b'first\n'
+
+
+def read_tree_obstructions(r):
+    seed(r)
+    r.setup('config', 'core.ignorecase', 'false')
+    r.setup('branch', 'flat')
+    r.setup('rm', '-q', 'a')
+    r.write('a/under', b'child\n')
+    r.setup('add', 'a/under')
+    r.setup('commit', '-qm', 'nested')
+    r.setup('branch', 'nested')
+    r.setup('reset', '-q', '--hard', 'flat')
+    yield step('read-tree', '-mu', 'nested', 'flat')
+    assert (r.root/'a').read_bytes() == b'first\n'
+    r.setup('update-index', '--force-remove', 'a')
+    tree = r.setup('mktree').strip().decode()
+    yield step('read-tree', '-mu', 'flat', tree)
+    assert (r.root/'a').read_bytes() == b'first\n'
+    # Plain reads unite the trees in the index without touching the file.
+    yield step('read-tree', 'nested', 'flat')
+    yield step('ls-files', '--stage')
+    yield step('read-tree', '--reset', '-u', tree)
+    assert (r.root/'a').read_bytes() == b'first\n'
+    # An untracked file that only the ancestor still names is left alone.
+    r.setup('reset', '-q', '--hard', 'flat')
+    r.write('only', b'tracked\n')
+    r.setup('add', 'only')
+    r.setup('commit', '-qm', 'with')
+    r.setup('rm', '-q', 'only')
+    r.setup('commit', '-qm', 'without')
+    r.write('only', b'untracked\n')
+    yield step('read-tree', '-m', '-u', '--exclude-per-directory=.gitignore', 'HEAD~1', 'HEAD', 'HEAD')
+    assert (r.root/'only').read_bytes() == b'untracked\n'
 
 
 def update_index(r):
@@ -42,7 +80,9 @@ def update_index(r):
     yield step('update-index', '--add', 'z', '--force-remove', 'local')
     (r.root/'z').chmod(0o755)
     yield step('update-index', '--chmod=+x', 'a', '--chmod=-x', 'z')
+    yield step('update-index', '--chmod=+x', 'z', '--assume-unchanged', 'z')
     yield step('ls-files', '-v', '--stage', 'a', 'entry', 'local', 'z')
+    yield step('update-index', 'missing/leaf', '--remove')
 
 
 def sparse_index(r):
@@ -90,4 +130,5 @@ def legacy_merge_tree(r):
 
 cases = {'plumbing.read-tree': read_tree, 'plumbing.checkout-index': checkout_index,
          'plumbing.update-index': update_index, 'plumbing.merge-tree': legacy_merge_tree,
-         'plumbing.sparse-index': sparse_index, 'plumbing.sparse-merge': sparse_merge}
+         'plumbing.sparse-index': sparse_index, 'plumbing.sparse-merge': sparse_merge,
+         'plumbing.obstructions': read_tree_obstructions}

@@ -626,7 +626,7 @@ fn round<H: HashKind>(
         let mut watch = crate::monitor::query(&ctx.repo, &base)?;
         watch.reuse = false;
         let opts = super::Options { picked: true, ..Default::default() };
-        let (held, updates, status) = super::plan(ctx, &base, &opts, &paths, Some(scan), watch, None, None)?;
+        let (held, updates, status) = super::plan(ctx, &base, &opts, &paths, Some(scan), watch, None, None, None)?;
         if status != crate::ExitStatus::Success {
             return Err(Error::invalid("interactive update failed"));
         }
