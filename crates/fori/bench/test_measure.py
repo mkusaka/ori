@@ -394,6 +394,12 @@ class Measurement(unittest.TestCase):
             linked.pop().unlink()
             with self.assertRaisesRegex(RuntimeError, "found 19"):
                 count.stabilize_indexes("status-20")
+            for index in linked[1:]:
+                index.unlink()
+            count.reset_remove_index(racy=True)
+            self.assertLess(linked[0].stat().st_mtime_ns, original)
+            count.reset_remove_index(racy=False)
+            self.assertGreater(linked[0].stat().st_mtime_ns, original)
 
     def test_candidate_identity(self):
         import hashlib

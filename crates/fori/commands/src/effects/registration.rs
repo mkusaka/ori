@@ -826,12 +826,28 @@ impl Reserved<'_> {
         pins.check(wt)?;
         let dir = pins.root.try_clone().map_err(|e| Error::io("pin", &wt.root, e))?.into();
         check()?;
-        // A refresh hook or a peer can change the checkout while we reserve its metadata.
+        // Refuse a changed inventory before deleting any approved siblings,
+        // including ignored or forced files that the index cannot restore.
         contents.verify_linked(&dir, &self.source.directory)?;
         self.check()?;
         pins.check(wt)?;
         // Keep the gitfile until every inventoried checkout entry is gone.
         let clear = || -> Result<()> {
+            #[cfg(target_os = "macos")]
+            {
+                contents.clear_linked(&dir)?;
+                // A new root entry was never on the approved list. Leave the
+                // gitfile in place if the checkout is already known to remain.
+                for entry in
+                    rustix::fs::Dir::read_from(&dir).map_err(|e| Error::io("read worktree", &wt.root, e.into()))?
+                {
+                    let entry = entry.map_err(|e| Error::io("read worktree", &wt.root, e.into()))?;
+                    if !matches!(entry.file_name().to_bytes(), b"." | b".." | b".git") {
+                        return Err(Error::invalid("worktree contents changed during removal"));
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             contents.clear_submodule(&dir, &mut |_, _| Err(Error::invalid("unexpected nested repository")))?;
             self.check()?;
             pins.check(wt)?;

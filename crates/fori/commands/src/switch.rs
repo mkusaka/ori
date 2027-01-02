@@ -1147,6 +1147,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         overlay: None,
         changes: report.then_some(&mut changes),
         destination: Some((target.id, target.branch.as_deref())),
+        clone_from: None,
         verify: if (opts.create.is_none() && verify.is_some()) || opts.reconnected.is_some() || squash.is_some() {
             Some(&check)
         } else {
@@ -1583,12 +1584,30 @@ pub(super) fn transition_to_commit<H: HashKind>(
     objects: &ObjectStore<H>,
     from: Option<Id<H>>,
     tree: Id<H>,
-    (operation, ignored): (Operation, Ignored),
+    policy: (Operation, Ignored),
     commit: Id<H>,
     branch: Option<&[u8]>,
 ) -> Result<bool> {
-    let extras =
-        Extras { destination: Some((commit, branch)), preserve_ignored: ignored == Ignored::Preserve, ..Extras::EMPTY };
+    transition_with_clone(ctx, objects, from, tree, policy, commit, (branch, None))
+}
+
+type CloneSource<'a> = (&'a fori_repo::Repository, &'a crate::effects::claim::Claimed);
+
+pub(super) fn transition_with_clone<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Option<Id<H>>,
+    tree: Id<H>,
+    (operation, ignored): (Operation, Ignored),
+    commit: Id<H>,
+    (branch, clone_from): (Option<&[u8]>, Option<CloneSource<'_>>),
+) -> Result<bool> {
+    let extras = Extras {
+        destination: Some((commit, branch)),
+        preserve_ignored: ignored == Ignored::Preserve,
+        clone_from,
+        ..Extras::EMPTY
+    };
     install(ctx, objects, from, tree, operation, true, extras)
 }
 
@@ -1701,6 +1720,7 @@ struct Extras<'a, H: HashKind> {
     changes: Option<&'a mut Vec<u8>>,
     unresolved: Option<&'a mut Option<fori_index::Image<H>>>,
     destination: Option<(Id<H>, Option<&'a [u8]>)>,
+    clone_from: Option<CloneSource<'a>>,
     verify: Option<&'a dyn Fn() -> Result<()>>,
     retry: Option<&'a mut Retry>,
     preserve_ignored: bool,
@@ -1716,6 +1736,7 @@ impl<H: HashKind> Extras<'_, H> {
         changes: None,
         unresolved: None,
         destination: None,
+        clone_from: None,
         verify: None,
         retry: None,
         preserve_ignored: false,
@@ -1788,6 +1809,7 @@ fn install_checked<H: HashKind>(
         mut changes,
         unresolved,
         destination: branch,
+        clone_from,
         verify,
         retry,
         preserve_ignored,
@@ -3145,13 +3167,14 @@ fn install_checked<H: HashKind>(
     }
     let mut work = if fresh && !prepared.has_filters() {
         let layout = &ctx.repo.layout;
+        let mac_bulk = cfg!(target_os = "macos") && plan.files.len() >= 8_192;
         let workers = if layout.git_dir == layout.common_dir {
-            4
+            if mac_bulk { 8 } else { 4 }
         } else if ctx.repo.config.get("checkout.workers").is_none()
             && layout.git_dir.parent() == Some(layout.common_dir.join("worktrees").as_path())
             && !crate::effects::registration::sibling_checkout_busy(&layout.git_dir)
         {
-            2
+            if mac_bulk { 8 } else { 2 }
         } else {
             1
         };
@@ -3375,6 +3398,15 @@ fn install_checked<H: HashKind>(
     let result = (|| {
         let stats = nested::materialize(ctx, &mut nested, &plan, || {
             verify_recursive_patterns()?;
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let _ = clone_from;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let stats = if let Some(source) = clone_from.filter(|_| fresh && !sparse_checkout && prepared.is_raw()) {
+                crate::worktree::cow::materialize(ctx, objects, prepared, &work, &plan, source)?
+            } else {
+                checkout_index::materialize(ctx, objects, prepared, &work, &plan)?
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
             for path in retained_gitlinks {
                 eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
@@ -3434,6 +3466,7 @@ fn install_checked<H: HashKind>(
             });
         }
         (|| {
+            let _phase = clone_from.is_some().then(|| fori_core::trace::region("worktree", "checkout_index"));
             if let Some(clean) = staged? {
                 prime &= clean;
             }

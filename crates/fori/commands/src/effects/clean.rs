@@ -1,5 +1,8 @@
 //! Only a selected, wholly untracked child may cross the usual `.git`
 //! boundary. Never follow a gitfile, symlink or new name during removal.
+#[cfg(target_os = "macos")]
+mod parallel;
+
 use fori_core::{Error, Result};
 use fori_repo::Layout;
 use rustix::{

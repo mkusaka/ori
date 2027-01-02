@@ -94,7 +94,7 @@ WRITERS = dict(line.split(' ', 1) for line in Path('ci/file-writers.txt').read_t
 NON_CODE = re.compile(r'''//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])'|\b(?:b|c)?r(#*)".*?"\1|"(?:\\.|[^"\\])*"''', re.S)
 FS_OP = (r'create_dir(?:_all)?|remove_(?:dir(?:_all)?|file)|write|copy|rename|hard_link|symlink|'
          r'set_permissions|chown|lchown|mkdirat|unlinkat|renameat(?:_with)?|linkat|symlinkat|'
-         r'fchmod(?:at)?|fchown(?:at)?|utimensat|ftruncate|fallocate|mknodat')
+         r'fchmod(?:at)?|fchown(?:at)?|utimensat|ftruncate|fallocate|mknodat|fclonefileat|ioctl_ficlone')
 # Also match imports, including grouped imports and aliases. Don't count
 # stdout, sockets or arbitrary Write implementations as filesystem handles.
 WRITER = re.compile(

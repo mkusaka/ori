@@ -308,12 +308,17 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
     checked::<H>(ctx, args, None, None, switch::Operation::HardReset, None)
 }
 
+pub(super) struct WorktreeAdd<'a> {
+    pub(super) check: &'a mut dyn FnMut(bool) -> Result<()>,
+    pub(super) clone_from: Option<(&'a fori_repo::Repository, &'a crate::effects::claim::Claimed)>,
+}
+
 pub(super) fn worktree<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
-    check: &mut dyn FnMut(bool) -> Result<()>,
+    worktree: WorktreeAdd<'_>,
 ) -> Result<ExitStatus> {
-    checked::<H>(ctx, args, None, None, switch::Operation::HardReset, Some(check))
+    checked::<H>(ctx, args, None, None, switch::Operation::HardReset, Some(worktree))
 }
 
 pub(super) fn after_stash<H: HashKind>(
@@ -345,7 +350,7 @@ fn checked<H: HashKind>(
     replay: Option<(Id<H>, Option<&[u8]>)>,
     stash: Option<switch::StashReset<'_, H>>,
     hard_reset: switch::Operation,
-    mut worktree: Option<&mut dyn FnMut(bool) -> Result<()>>,
+    mut worktree: Option<WorktreeAdd<'_>>,
 ) -> Result<ExitStatus> {
     // Consume detached filenames before reordering, even if they look like flags.
     let mut input = PathInput::default();
@@ -515,14 +520,17 @@ fn checked<H: HashKind>(
                     let branch = reference.as_deref().filter(|name| name.starts_with(b"refs/"));
                     switch::discard_stash(ctx, &objects, tree, s, next.map(|id| (id, branch)))?
                 }
-                None if let Some(commit) = next => switch::transition_to_commit(
+                None if let Some(commit) = next => switch::transition_with_clone(
                     ctx,
                     &objects,
                     from,
                     tree,
                     (op, switch::Ignored::Overwrite),
                     commit,
-                    reference.as_deref().filter(|name| name.starts_with(b"refs/")),
+                    (
+                        reference.as_deref().filter(|name| name.starts_with(b"refs/")),
+                        worktree.as_ref().and_then(|add| add.clone_from),
+                    ),
                 )?,
                 None => switch::transition(ctx, &objects, from, tree, (op, switch::Ignored::Overwrite), true)?,
             };
@@ -539,6 +547,7 @@ fn checked<H: HashKind>(
     }
     let mut status = ExitStatus::Success;
     if let Some(id) = next {
+        let _phase = worktree.is_some().then(|| fori_core::trace::region("worktree", "checkout_refs"));
         let orig = RefName::new(b"ORIG_HEAD")?;
         let action = std::env::var_os("GIT_REFLOG_ACTION");
         let reason = |label: &[u8], fallback: &[u8]| {
@@ -547,7 +556,7 @@ fn checked<H: HashKind>(
         if let Some(before) = old {
             let (expected, follow) = if let Some(check) = &mut worktree {
                 // The index hook can install a symbolic ORIG_HEAD pointing at another branch.
-                check(true)?;
+                (check.check)(true)?;
                 (Expected::Missing, Follow::NoDeref)
             } else {
                 (store.resolve(orig)?.id.map_or(Expected::Missing, Expected::Id), Follow::Dereference)
@@ -609,8 +618,8 @@ fn checked<H: HashKind>(
             saved.save(ctx)?;
         }
         if let Some(check) = worktree {
-            check(false)?;
-            switch::clear_after_switch(ctx, &*store, &committer, false, || check(false))?;
+            (check.check)(false)?;
+            switch::clear_after_switch(ctx, &*store, &committer, false, || (check.check)(false))?;
         } else {
             switch::clear_state(ctx, &*store, &committer)?;
         }

@@ -229,6 +229,19 @@ check other command effects separately.
   barrier for `writeout-only` because the pinned rustix lacks `sync_file_range`.
   Storage writers refuse unknown methods and `core.fsync` components.
 
+- `fori.worktreeClone` (default: false) tries copy-on-write population in a
+  new nonsparse `worktree add` when the current worktree is on the same volume
+  and the paths are lowercase ASCII with unconverted, matching regular files.
+  On macOS, eligible directories retain file modification times and may copy
+  file extended attributes, including quarantine and application metadata.
+  Source stat information is checked before and after each clone; file contents
+  are not read. Delayed timestamps on writes through a shared mapping can hide
+  a change from both this check and ordinary status. A file that already evades
+  the source worktree's status check can likewise be cloned unnoticed.
+  Linux verifies blob bytes, uses normal file creation, and currently tries
+  top-level directories of files from 16 KiB to 8 MiB. Failed candidates use
+  ordinary checkout.
+
 - Index writes through the shared index writer refuse explicit
   `core.bigFileThreshold` and `core.ignoreStat=true`. A 64-bit file size in
   the worktree does not imply support for streaming every conversion.

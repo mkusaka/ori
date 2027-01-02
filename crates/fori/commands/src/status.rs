@@ -485,6 +485,7 @@ fn collect<H: HashKind>(
     // Commit previews and sparse refresh can write trees. Restrict optional
     // MIDX recovery to a display that cannot publish even an index refresh.
     let display_only = !ctx.optional_locks
+        && !opts.removing_worktree
         && !opts.preview
         && draft.is_none()
         && partial.is_none()

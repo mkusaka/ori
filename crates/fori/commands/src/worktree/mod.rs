@@ -12,6 +12,8 @@ use std::{
 };
 
 mod add;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) mod cow;
 mod expiry;
 mod manage;
 mod selection;

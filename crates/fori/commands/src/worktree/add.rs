@@ -1080,9 +1080,18 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             let status: Result<_> = (|| {
                 let staged = private.checkout()?;
                 child.repo.layout.worktree = Some(staged.path().to_owned());
-                let status = reset::worktree::<H>(&mut child, &options, &mut |before_orig| {
-                    before_cleanup(&mut pending, before_orig)
-                });
+                let clone_from = (cfg!(any(target_os = "macos", target_os = "linux"))
+                    && !reuse_root
+                    && ctx.repo.config.boolean("fori.worktreeclone", false).unwrap_or(false))
+                .then_some((&ctx.repo, &private));
+                let status = reset::worktree::<H>(
+                    &mut child,
+                    &options,
+                    reset::WorktreeAdd {
+                        check: &mut |before_orig| before_cleanup(&mut pending, before_orig),
+                        clone_from,
+                    },
+                );
                 child.repo.layout.worktree = Some(child.cwd.clone());
                 // Even a failed reset may have published its index and run post-index-change.
                 check_after(&mut pending, &child, !matches!(status, Ok(ExitStatus::Success)))?;

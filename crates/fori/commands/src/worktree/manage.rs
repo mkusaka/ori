@@ -345,11 +345,10 @@ pub(crate) fn check_gitlinks<H: HashKind>(root: &Path, index: &fori_index::Image
 fn status_runs_programs(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
     let mut output = std::io::sink();
     let child = checkout(ctx, wt, false, &mut output)?;
-    Ok(child
-        .repo
-        .config
-        .entries()
-        .any(|(_, key, _)| matches!(key, b"core.fsmonitor" | b"fori.watch") || key.starts_with(b"filter."))
+    let config = &child.repo.config;
+    Ok(!matches!(config.boolean("core.fsmonitor", false), Ok(false))
+        || !matches!(config.boolean("fori.watch", false), Ok(false))
+        || config.entries().any(|(_, key, _)| key.starts_with(b"filter."))
         || crate::sequence::rebase::has_hook(&child, "post-index-change")?)
 }
 pub(super) fn prune(ctx: &Context<'_>, dry: bool, verbose: bool, expiry: u64) -> Result<ExitStatus> {

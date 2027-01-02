@@ -1340,6 +1340,17 @@ impl<H: HashKind> Prepared<H> {
         Ok(bodies)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn is_raw(&self) -> bool {
+        self.filtered.is_none() && self.recipes.iter().all(|(recipe, driver)| recipe.is_none() && driver.is_none())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn omit_clones(&mut self, stats: &[StatData]) {
+        let mut stats = stats.iter();
+        self.recipes.retain(|_| stats.next() == Some(&StatData::default()));
+    }
+
     pub(super) fn has_filters(&self) -> bool {
         self.recipes.iter().any(|(_, driver)| driver.is_some())
     }

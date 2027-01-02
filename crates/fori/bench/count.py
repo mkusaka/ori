@@ -239,6 +239,15 @@ def stabilize_indexes(label):
             os.utime(index, (future, future))
 
 
+def reset_remove_index(racy):
+    # Rewind creates the linked checkout after restoring the saved main index.
+    indexes = list(Path('.git/worktrees').glob('*/index'))
+    if len(indexes) != 1:
+        raise RuntimeError(f'expected one linked index, found {len(indexes)}')
+    stamp = 1 if racy else time.time() + 2
+    os.utime(indexes[0], (stamp, stamp))
+
+
 def check_template(repo):
     # Git v2.98.0 templates/info/exclude is read once per linked status or add in fori.
     exclude = repo / '.git/info/exclude'
@@ -272,22 +281,28 @@ def generate(args, root, current):
         for _, label, _, data, command, save in bench.workloads(repo, root, args.ops):
             stabilize_indexes(label)
             restore = save("base")
-            arms = {}
-            for side, binary in [("git", bench.A), ("fori", args.b)]:
-                cmd = command(binary)
-                if bench.LINUX:
-                    arms[side] = linux(
-                        cmd, data, restore, root, static=static and side == "fori"
-                    )
-                else:
-                    arms[side] = darwin(cmd, data, restore, root)
-                if label in ("grep", "blame") and "error" not in arms[side]:
-                    probe = (
-                        command(args.probe) if side == "fori" and args.probe else cmd
-                    )
-                    arms[side].update(inflated(probe, data, restore, root, side))
-            restore()
-            yield size + "/" + label, arms
+            for racy in (False, True) if label == 'worktree-remove' else (False,):
+                def rewind():
+                    restore()
+                    if label == 'worktree-remove':
+                        reset_remove_index(racy)
+
+                arms = {}
+                for side, binary in [("git", bench.A), ("fori", args.b)]:
+                    cmd = command(binary)
+                    if bench.LINUX:
+                        arms[side] = linux(
+                            cmd, data, rewind, root, static=static and side == "fori"
+                        )
+                    else:
+                        arms[side] = darwin(cmd, data, rewind, root)
+                    if label in ("grep", "blame") and "error" not in arms[side]:
+                        probe = (
+                            command(args.probe) if side == "fori" and args.probe else cmd
+                        )
+                        arms[side].update(inflated(probe, data, rewind, root, side))
+                rewind()
+                yield size + "/" + label + ('-racy' if racy else ''), arms
 
 
 def flatten(row):
