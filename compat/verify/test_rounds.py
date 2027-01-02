@@ -29,10 +29,10 @@ class ProofSelection(unittest.TestCase):
             git.side_effect = ['compat/verify/proofs.py\0', 'PROOFS = []']
             self.assertEqual(run.affected(items, 'base'), items)
 
-    def test_only_verus_shares_skip_build_libraries(self):
+    def test_only_workspace_kani_needs_build_libraries(self):
         # Source the same shell code as CI without calling the package manager.
         command = ['sh', '-ec', 'sudo() { echo stub; }; . "$0"', 'compat/verify/ci.sh', 'libraries']
-        for ids, calls in [('F01', 0), ('E01', 2), ('F01 E01', 2)]:
+        for ids, calls in [('F01 F233 F241', 0), ('E01', 2), ('F01 E01', 2)]:
             env = dict(os.environ, BEFORE='', SHARE='1/1', IDS=ids)
             output = subprocess.check_output(command, env=env, cwd=run.ROOT, text=True)
             self.assertEqual(output.splitlines(), ['stub'] * calls, ids)
@@ -60,6 +60,12 @@ class KaniSelection(unittest.TestCase):
               patch.object(sys, 'stdout', new_callable=io.StringIO) as output):
             run.main()
         return output.getvalue().splitlines()
+
+    def test_fori_standalone_checks_select_their_production_inputs(self):
+        with patch.object(run, 'costs', return_value={}):
+            names = self.selected('crates/fori/net/src/error/invalid.rs', 'F233', 'F241')
+            self.assertEqual([name.split()[0] for name in names], ['F233', 'F233-control1', 'F241', 'F241-control1'])
+            self.assertEqual(self.selected('crates/gitcore/src/lib.rs', 'F233', 'F241'), [])
 
     def test_delta_edit_runs_the_original_even_without_controls(self):
         # CBMC reported checks in patch_delta.rs, but apply moved to a child file.

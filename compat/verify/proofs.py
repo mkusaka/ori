@@ -2408,6 +2408,35 @@ PROOFS = [
         ("next", "compat/verify/fori_prune_freshen.rs", "s.scanned && !s.marked && s.present", "s.scanned && s.present",
          "postcondition not satisfied"),
     ]),
+    *((ident, "kani-file", f"compat/verify/fori_packet.rs::{harness}", set(), [
+        (harness, "crates/fori/net/src/packet/frame.rs", before, after, diagnostic),
+    ]) for ident, harness, before, after, diagnostic in (
+        ("F233", "hex_header", "3 | 65521.. =>", "65521.. =>", "invalid header"),
+        ("F234", "short_header", "first_chunk::<4>().ok_or_else(short)",
+         'first_chunk::<4>().ok_or_else(|| invalid("short"))', "short header"),
+        ("F235", "data_partition", "size.saturating_sub(4)", "size.saturating_sub(5)", "data partition|truncated data"),
+        ("F236", "control_packet", "1 => Packet::Delimiter,", "1 => Packet::Flush,", "control packet"),
+        ("F237", "sideband_partition", "[3, body @ ..]", "[4, body @ ..]", "sideband partition"),
+    )),
+    ("F238", "verus", "compat/verify/fori_packed_window.rs", set(), [
+        ("page_start", "crates/fori/refs/src/packed/window/search.rs",
+         "pos / WINDOW as u64 * WINDOW as u64", "pos / WINDOW as u64 * WINDOW as u64 + 1",
+         "postcondition not satisfied"),
+    ]),
+    ("F239", "verus", "compat/verify/fori_packed_window.rs", set(), [
+        ("search", "crates/fori/refs/src/packed/window/search.rs", "lo = at;", "lo = mid;",
+         "decreases not satisfied at end of loop"),
+    ]),
+    ("F240", "verus", "compat/verify/fori_checkout_protect.rs", set(), [
+        ("protect", "crates/fori/work/src/checkout/order.rs", "Disk::Ignored if !overwrite_ignored",
+         "Disk::Ignored if overwrite_ignored", "postcondition not satisfied"),
+    ]),
+    ("F241", "miri", "fori_in_memory_tests", set(), [
+        ("checked", "crates/fori/core/src/path.rs",
+         'if matches!(part, b"" | b"." | b"..") || git || (protect_hfs && hfs_alias(part, b".git"))',
+         'if matches!(part, b"" | b".") || git || (protect_hfs && hfs_alias(part, b".git"))',
+         "path component assertion failed"),
+    ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
         ("prune", DECISION, "mtime > expire", "mtime < expire", "postcondition not satisfied"),

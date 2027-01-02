@@ -8,7 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const WINDOW: usize = 8192;
+mod search;
+use search::{WINDOW, page_start, search};
 const LONG_LINE: &str = "long packed reference line";
 
 type Found<H> = (Vec<u8>, Id<H>, Peel<H>);
@@ -52,7 +53,7 @@ impl View {
     }
 
     fn page(&mut self, pos: u64) -> Result<&[u8]> {
-        let at = pos / WINDOW as u64 * WINDOW as u64;
+        let at = page_start(pos);
         if self.page.as_ref().is_none_or(|(prior, _)| *prior != at) {
             let (_, mut bytes) = self.page.take().unwrap_or_default();
             bytes.resize((self.end.checked_sub(at).ok_or_else(malformed)?.min(WINDOW as u64)) as usize, 0);
@@ -86,7 +87,7 @@ impl View {
     fn line_start(&mut self, mut pos: u64, floor: u64) -> Result<u64> {
         let initial = pos;
         while pos > floor {
-            let at = ((pos - 1) / WINDOW as u64 * WINDOW as u64).max(floor);
+            let at = page_start(pos - 1).max(floor);
             let block = self.page(at)?.get(..(pos - at) as usize).ok_or_else(malformed)?;
             if let Some(i) = memchr::memrchr(b'\n', block) {
                 return Ok(at + i as u64 + 1);
@@ -100,46 +101,43 @@ impl View {
     }
 
     fn lower_bound<H: HashKind>(&mut self, key: &[u8], exclusive: bool) -> Result<Option<Found<H>>> {
-        let (mut lo, mut hi) = (self.start, self.end);
-        let mut buf = Vec::new();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let mut start = self.line_start(mid, lo)?;
-            if self.page(start)?.starts_with(b"^") {
+        let mut state = (self, Vec::new());
+        let lo = search(state.0.start, state.0.end, &mut state, |(view, buf), lo, mid| {
+            let mut start = view.line_start(mid, lo)?;
+            if view.page(start)?.starts_with(b"^") {
                 if start == lo {
                     return Err(malformed());
                 }
-                start = self.line_start(start - 1, lo)?;
+                start = view.line_start(start - 1, lo)?;
             }
             buf.clear();
-            let next = self.line_at(start, &mut buf)?;
-            let (row, _) = self.traits.record::<H>(&buf, malformed)?;
+            let next = view.line_at(start, buf)?;
+            let (row, _) = view.traits.record::<H>(buf, malformed)?;
             let cmp = row.name.as_bytes().cmp(key);
             if cmp.is_lt() || exclusive && cmp.is_eq() {
-                lo = if next < self.end && self.page(next)?.starts_with(b"^") {
-                    let after = self.line_at(next, &mut buf)?;
-                    self.traits.record::<H>(&buf, malformed)?;
+                let after = if next < view.end && view.page(next)?.starts_with(b"^") {
+                    let after = view.line_at(next, buf)?;
+                    view.traits.record::<H>(buf, malformed)?;
                     after
                 } else {
                     next
                 };
-                // An inconsistent search interval isn't proof of absence.
-                if lo > hi {
-                    return Err(malformed());
-                }
+                Ok((true, after))
             } else {
-                hi = start;
+                Ok((false, start))
             }
-        }
-        if lo == self.end {
+        })?
+        .ok_or_else(malformed)?;
+        let (view, mut buf) = state;
+        if lo == view.end {
             return Ok(None);
         }
         buf.clear();
-        let next = self.line_at(lo, &mut buf)?;
-        if next < self.end && self.page(next)?.starts_with(b"^") {
-            self.line_at(next, &mut buf)?;
+        let next = view.line_at(lo, &mut buf)?;
+        if next < view.end && view.page(next)?.starts_with(b"^") {
+            view.line_at(next, &mut buf)?;
         }
-        let (row, _) = self.traits.record::<H>(&buf, malformed)?;
+        let (row, _) = view.traits.record::<H>(&buf, malformed)?;
         let name = row.name.as_bytes();
         if name < key || exclusive && name == key {
             return Err(malformed());

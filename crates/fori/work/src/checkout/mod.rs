@@ -9,19 +9,9 @@ pub use delay::Delayed;
 pub use execute::{BatchWriter, Worktree, Written};
 use fori_core::{HashKind, RepoPath};
 use fori_diff::Item;
+pub use order::{Disk, Refusal};
 pub use plan::{Decision, Plan, plan};
 pub use smudge::Smudge;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Disk {
-    Missing,
-    Clean,
-    Modified,
-    Untracked,
-    Ignored,
-    /// All children have their own removal decisions; no other contents remain.
-    VacatedDirectory,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -53,13 +43,6 @@ pub struct PathState<'a, H: HashKind> {
     pub index: Option<Item<H>>,
     pub target: Option<Item<H>>,
     pub disk: Disk,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Refusal {
-    Staged,
-    Modified,
-    Untracked,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,12 +105,7 @@ impl<H: HashKind> PathState<'_, H> {
             _ => {}
         }
         if let Mode::Protect { overwrite_ignored } = mode {
-            match self.disk {
-                Disk::Modified => return Err(Refusal::Modified),
-                Disk::Untracked => return Err(Refusal::Untracked),
-                Disk::Ignored if !overwrite_ignored => return Err(Refusal::Untracked),
-                _ => {}
-            }
+            order::protect(self.disk, overwrite_ignored)?;
         }
         Ok(change)
     }

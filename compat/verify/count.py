@@ -36,14 +36,14 @@ def accepted(item, rest):
     if not status.startswith('ok '):
         return False
     _, tool, _, _, control = item
-    if tool == 'kani':
+    if tool in ('kani', 'kani-file'):
         # Kani messages can contain the delimiter. Leave diagnostic matching
         # to the runner, which has the individual CBMC checks.
         if control:
             return status == 'ok failed'
         return status == 'ok proved' and not text
     messages = text.split('; ') if text else []
-    return (not control or run.refuted(messages)) and run.expected(status[3:], messages, control)
+    return (not control or tool == 'miri' or run.refuted(messages)) and run.expected(status[3:], messages, control, tool)
 
 
 def main():
@@ -65,7 +65,10 @@ def main():
             bad += [f'{name}: {names[name]} results' for name in want if names[name] != 1]
             bad += [f'{name}: not asked for' for name in sorted(names.keys() - set(want))]
             controls = sum("-control" in name for name in want)
-            print(f"{len(want)} items: {len(want) - controls} proofs, {controls} controls; {len(bad)} without the expected result")
+            tests = sum(plan[name][1] == 'miri' and not plan[name][4] for name in want if name in plan)
+            tested = f", {tests} test run{'s' if tests != 1 else ''}" if tests else ""
+            print(f"{len(want)} items: {len(want) - controls - tests} proofs{tested}, {controls} controls; "
+                  f"{len(bad)} without the expected result")
         case ["--compare", a, b]:
             a, b = dict(rows(a)), dict(rows(b))
             bad = [f"{name}: only in one of them" for name in sorted(a.keys() ^ b.keys())]

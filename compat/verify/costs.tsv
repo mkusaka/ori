@@ -218,6 +218,24 @@ E28-control3 compat/verify/decimal.rs	1	0.0	compat/verify/decimal.rs crates/gitc
 E30 proofs::delta::e30_patch_delta_is_total	195	4.7	crates/gitcore/src/lib.rs crates/gitcore/src/patch_delta.rs crates/gitcore/src/proofs.rs crates/gitcore/src/proofs/delta.rs crates/gitcore/src/usage.rs
 E30-control1 proofs::delta::e30_patch_delta_is_total	147	4.7	crates/gitcore/src/lib.rs crates/gitcore/src/patch_delta.rs crates/gitcore/src/proofs.rs crates/gitcore/src/proofs/delta.rs crates/gitcore/src/usage.rs
 E30-control2 proofs::delta::e30_patch_delta_is_total	193	0.0	crates/gitcore/src/lib.rs crates/gitcore/src/patch_delta.rs crates/gitcore/src/proofs.rs crates/gitcore/src/proofs/delta.rs crates/gitcore/src/usage.rs
+F233 compat/verify/fori_packet.rs::hex_header	26	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F233-control1 compat/verify/fori_packet.rs::hex_header	44	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F234 compat/verify/fori_packet.rs::short_header	76	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F234-control1 compat/verify/fori_packet.rs::short_header	71	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F235 compat/verify/fori_packet.rs::data_partition	93	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F235-control1 compat/verify/fori_packet.rs::data_partition	107	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F236 compat/verify/fori_packet.rs::control_packet	98	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F236-control1 compat/verify/fori_packet.rs::control_packet	115	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F237 compat/verify/fori_packet.rs::sideband_partition	29	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F237-control1 compat/verify/fori_packet.rs::sideband_partition	17	0.0	compat/verify/fori_packet.rs crates/fori/net/src/error/invalid.rs crates/fori/net/src/packet/frame.rs
+F238 compat/verify/fori_packed_window.rs	2	0.0	compat/verify/fori_packed_window.rs crates/fori/refs/src/packed/window/search.rs
+F238-control1 compat/verify/fori_packed_window.rs	1	0.0	compat/verify/fori_packed_window.rs crates/fori/refs/src/packed/window/search.rs
+F239 compat/verify/fori_packed_window.rs	0	0.0	compat/verify/fori_packed_window.rs crates/fori/refs/src/packed/window/search.rs
+F239-control1 compat/verify/fori_packed_window.rs	1	0.0	compat/verify/fori_packed_window.rs crates/fori/refs/src/packed/window/search.rs
+F240 compat/verify/fori_checkout_protect.rs	2	0.0	compat/verify/fori_checkout_protect.rs crates/fori/work/src/checkout/order.rs
+F240-control1 compat/verify/fori_checkout_protect.rs	2	0.0	compat/verify/fori_checkout_protect.rs crates/fori/work/src/checkout/order.rs
+F241 fori_in_memory_tests	36	0.0	crates/fori/Cargo.lock crates/fori/Cargo.toml
+F241-control1 fori_in_memory_tests	13	0.0	crates/fori/Cargo.lock crates/fori/Cargo.toml
 I02 hash_lookup::proofs::i02_fanout	103	5.0	crates/gitcore/src/bswap.rs crates/gitcore/src/hash_lookup.rs
 I02 hash_lookup::proofs::i02_search_in_names	61	1.4	crates/gitcore/src/bswap.rs crates/gitcore/src/hash.rs crates/gitcore/src/hash_lookup.rs crates/gitcore/src/lib.rs crates/gitcore/src/read_cache/order.rs
 I02 hash_lookup::proofs::i02_search_in_names_from_the_first	48	1.4	crates/gitcore/src/bswap.rs crates/gitcore/src/hash.rs crates/gitcore/src/hash_lookup.rs crates/gitcore/src/lib.rs crates/gitcore/src/read_cache/order.rs

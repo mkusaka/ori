@@ -48,6 +48,17 @@ MACHINE = "aarch64" if platform.machine() in ("arm64", "aarch64") else "x86_64"
 LINUX = sys.platform == "linux"
 VERUS = TOOLS / f"verus/verus-{'arm64' if MACHINE == 'aarch64' else 'x86'}-{'linux' if LINUX else 'macos'}/verus"
 VERUS_TOOLCHAIN = f"1.100.1-{MACHINE}-{'unknown-linux-gnu' if LINUX else 'apple-darwin'}"
+MIRI_TESTS = (
+    'path::components',
+    'tree_modes_match_exact_spellings_and_normalize_historical_modes',
+    'tree_names_stop_at_nul_and_reject_slashes',
+    'parse::tests::count_still_validates_all_complete_parent_fields',
+    'varint::biased_groups_preserve_following_bytes_and_reject_overflow',
+    'pack::header_tests::a_contiguous_header_needs_one_cursor_access',
+    'pack::header_tests::invalid_headers_preserve_the_streaming_failure_position',
+    'pack::header_tests::ofs_at_the_first_object_keeps_the_exact_cursor_at_both_width_limits',
+    'pack::header_tests::only_interrupted_fills_retry',
+)
 # Time for an item that has none in costs.tsv.
 UNKNOWN = 60
 RESULT_HEADER = 'item\tresult\tmessages\tseconds\tGB\tfiles'
@@ -152,11 +163,14 @@ def affected(items, commit, *, plan=None):
     for name, item in items.items():
         ident, tool, harness, _, control = item
         positive = f'{ident} {harness}'
-        if tool == "verus":
+        if tool == 'miri':
+            files = {path for path in changed if path.startswith('crates/fori/')}
+        elif tool in ("verus", "kani-file"):
             files = set(known.get(name, (0, []))[1]) | set(known.get(positive, (0, []))[1])
-            if harness not in imports:
-                imports[harness] = verus_files(ROOT, harness)
-            current, complete = imports[harness]
+            path = harness.split('::', 1)[0]
+            if path not in imports:
+                imports[path] = verus_files(ROOT, path)
+            current, complete = imports[path]
             if not complete:
                 result[name] = item
                 continue
@@ -170,7 +184,7 @@ def affected(items, commit, *, plan=None):
                 result[name] = item
                 continue
         # Exercise Verus input discovery and the smallest Kani proof when the runner changes.
-        if before.get(name) != item or files & changed or HERE + "run.py" in changed and (tool == 'verus' or ident == 'E01'):
+        if before.get(name) != item or files & changed or HERE + "run.py" in changed and (tool != 'kani' or ident == 'E01'):
             result[name] = item
     return result
 
@@ -242,10 +256,10 @@ class Watch(threading.Thread):
                         pass
 
 
-def finish(argv, extra, log, timeout):
+def finish(argv, extra, log, timeout, cwd=None):
     """Runs a command; returns its exit code, or None after the timeout, and what it printed."""
     with open(log, "wb") as out:
-        proc = subprocess.Popen(argv, cwd=LOGS, env=environment() | extra, stdin=subprocess.DEVNULL, stdout=out,
+        proc = subprocess.Popen(argv, cwd=cwd or LOGS, env=environment() | extra, stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=subprocess.STDOUT, start_new_session=True)
         try:
             code = proc.wait(timeout)
@@ -315,6 +329,25 @@ def kani(tree, target, harnesses, log, args):
     return results
 
 
+def kani_file(harness, control, log, args):
+    """Run a standalone root with direct production imports, without building a workspace."""
+    path, name = harness.rsplit('::', 1)
+    files, complete = verus_files(ROOT, path)
+    if not complete or control and control[1] not in files:
+        sys.exit(f"{harness}: expected only direct source inputs, including the mutation target")
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=log.parent) as directory:
+        tree = Path(directory)
+        broken_copy(tree, [control[1:4]] if control else [], files)
+        argv = ["kani", "--exact", "--harness", name, path]
+        code, text = finish(argv, {}, log, args.timeout, cwd=tree)
+    status, messages = judge(text, log)
+    if not (code == 0 and status == 'proved' or code == 1 and status == 'failed' and control
+            and all(re.fullmatch(control[4], msg) for msg in messages)):
+        status = f"no result: see {log.name}"
+    return status, messages, time.monotonic() - start, 0, files
+
+
 # A single Verus invocation can refute one obligation and exhaust the solver
 # on another. Only proof diagnostics from the pinned verifier count, even
 # when one of several messages matches the mutation's expected expression.
@@ -362,10 +395,10 @@ def verus_result(code, text, log):
     return missing, messages
 
 
-def expected(status, messages, control):
+def expected(status, messages, control, tool='verus'):
     if control:
         return status == 'failed' and any(re.fullmatch(control[4], msg) for msg in messages)
-    return status == 'proved' and not messages
+    return status == ('tested' if tool == 'miri' else 'proved') and not messages
 
 
 def verus(tree, path, log, args, cache=None):
@@ -398,6 +431,31 @@ def verus_control(path, control, log, args):
         tree = Path(directory)
         broken_copy(tree, [control[1:4]], files if complete else None)
         return verus(tree, path, log, args)
+
+
+def miri(control, log, args):
+    workspace = 'crates/fori'
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=log.parent) as directory:
+        tree = Path(directory) if control else ROOT
+        if control:
+            files = filter(None, git('ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', workspace).split('\0'))
+            broken_copy(tree, [control[1:4]], files)
+        crates = ('core',) if control else ('core', 'diff', 'history', 'index', 'odb')
+        tests = MIRI_TESTS[:1] if control else MIRI_TESTS
+        target = tree / 'miri-target' if control else WORK / 'verify/miri-target'
+        argv = ['cargo', '+nightly-2026-12-27', 'miri', 'test', '--locked', '--lib', '--target-dir', str(target)]
+        argv += [arg for crate in crates for arg in ('-p', f'fori-{crate}')]
+        argv += ['--', '--exact', '--test-threads=1', *tests]
+        code, text = finish(argv, {}, log, min(1200, args.timeout), cwd=tree / workspace)
+    passed = re.findall(r'^test (\S+) \.\.\. ok$', text, re.M)
+    status, found = f'no result: see {log.name}', []
+    if code == 0 and sorted(passed) == sorted(tests):
+        status = 'tested'
+    elif code == 101 and control and re.search(r'^test path::components \.\.\. FAILED$', text, re.M):
+        if re.search(r"^thread 'path::components'.*panicked at core/src/path.rs:", text, re.M):
+            status, found = 'failed', ['path component assertion failed']
+    return status, found, time.monotonic() - start, 0, {f'{workspace}/Cargo.lock', f'{workspace}/Cargo.toml'}
 
 
 def broken_copy(tree, changes, files=None):
@@ -494,7 +552,7 @@ def main():
         status, found, seconds, size, files = result
         control = items[name][4]
         found = list(dict.fromkeys(found))
-        ok = expected(status, found, control)
+        ok = expected(status, found, control, items[name][1])
         bad += not ok
         print(f"{'ok ' if ok else 'BAD'} {name:60} {': '.join([status, *filter(None, ['; '.join(found)])])}"
               f" ({seconds:.0f} s, {size:.1f} GB)", flush=True)
@@ -516,10 +574,13 @@ def main():
             report(name, results[harness])
     cache = {}
     for name, (_, tool, path, _, control) in items.items():
-        if tool != "verus":
-            continue
         log = LOGS / f"{name.split()[0]}.log"
-        report(name, verus_control(path, control, log, args) if control else verus(ROOT, path, log, args, cache))
+        if tool == 'kani-file':
+            report(name, kani_file(path, control, log, args))
+        elif tool == 'verus':
+            report(name, verus_control(path, control, log, args) if control else verus(ROOT, path, log, args, cache))
+        elif tool == 'miri':
+            report(name, miri(control, log, args))
     print(f"{len(items)} items, {bad} without the expected result")
     sys.exit(bool(bad))
 

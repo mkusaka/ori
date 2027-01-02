@@ -27,13 +27,17 @@ shares)
 	run --shares 1200 ;;
 # As for the build. Kani makes no program, but the build scripts look for them.
 libraries)
-	# Verus reads the source modules directly, without Cargo or build scripts.
+	# Standalone roots read source modules directly, without Cargo or build scripts.
 	if test -n "${SHARE-}"; then
 		tools=$(run --share "$SHARE" --list-tools)
-		if test "$tools" = verus; then exit 0; fi
+		case " $tools " in *" kani "*) ;; *) exit 0 ;; esac
 	fi
 	sudo apt-get update -q
 	sudo apt-get install -q -y --no-install-recommends pkg-config libcurl4-openssl-dev libexpat1-dev libpcre2-dev zlib1g-dev ;;
 # One hour for each harness, and what the machine has without the system.
-run) run --timeout 3600 --memory 14.5 --share "$2" --results "results-${2%/*}.tsv" ;;
+run)
+	case " $(run --share "$2" --list-tools) " in
+		*" miri "*) sh compat/verify/tools.sh --miri ;;
+	esac
+	run --timeout 3600 --memory 14.5 --share "$2" --results "results-${2%/*}.tsv" ;;
 esac

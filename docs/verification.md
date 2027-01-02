@@ -53,6 +53,10 @@ used or changed, except for the `rustup` command itself. The same versions are u
 
 The releases are those of `model-checking/kani` and `verus-lang/verus` on
 GitHub. The script compares the checksums before it unpacks anything.
+For Miri, `tools.sh --miri` installs the `miri` and `rust-src` components from
+`nightly-2026-12-27` (Rust `1.103.0-nightly`, `087137af9`); rustup checks the
+component digests from the dated distribution manifest. Only shares containing
+Miri items install this nightly.
 `compat/verify/tools.sh --check-releases` checks for newer stable releases without
 installing them. The workflow runs this advisory check even on a tool cache hit.
 
@@ -72,7 +76,10 @@ For a local comparison, `BEFORE=<commit> sh compat/verify/ci.sh list` selects ne
 proof rows and items whose recorded inputs in `compat/verify/costs.tsv` changed. For Verus the runner also reads
 each current harness's direct `#[path]` and sibling modules, so adding a module does not require
 refreshing the timing table. Keep those imports at the root: the runner selects the harness on
-every comparison if it finds nested file imports or an unsupported include. Kani builds `gitcore`.
+every comparison if it finds nested file imports or an unsupported include. Workspace Kani
+builds `gitcore`; `kani-file` checks direct fori imports in its own temporary tree
+and uses the same import discovery as Verus. Miri selects on any fori change,
+builds only the named library tests and reports `tested`, not `proved`.
 
 For Kani, CBMC reports locations of checks, not a complete list of called functions.
 For example, E30 can report the check in `patch_delta.rs` without naming the
@@ -91,9 +98,10 @@ miss undeclared calls, types and constants. Run everything for each candidate.
 
 Each proof and each control has its own result. The planner divides them among machines
 by the recorded times. IDs verified by the same unmodified Verus root stay on one machine;
-the planner charges the largest recorded time in the group, not their sum. Verus-only shares
-skip the system libraries needed by Cargo build scripts. The last job checks that each item
-has exactly one result. Kani runs one harness at a time with limits of 14.5 GB and one hour.
+the planner charges the largest recorded time in the group, not their sum. Shares without workspace Kani
+skip the system libraries needed by its Cargo build scripts. The last job checks that each item
+has exactly one result. Workspace Kani runs one harness at a time with limits of 14.5 GB and one hour.
+Standalone Kani also runs sequentially with the time cap; it does not sample per-harness memory.
 
 Kani controls can share a compilation only if they have distinct harnesses and
 neither changes a function or file the other is known to use. The check works in
@@ -4558,6 +4566,66 @@ same-second immediate expiry even without a late stamp change. Immediate
 expiry and stopped-operation roots are unchanged. Pack retirement,
 multiple objects, filesystem refinement and durable reference publication
 are outside this model.
+
+### F233–F237 — packet framing and sideband parsing
+
+`compat/verify/fori_packet.rs` imports `net/src/packet/frame.rs` and the
+production invalid-data constructor. Kani checks these bounded properties with
+overflow, bounds and unwind checks on. Each harness covers its end; F235 also
+covers both results. The Kani assumptions only select the slice lengths and
+control-code domain listed below, not any property of the production result.
+
+| ID | Bounds and property | Broken control |
+|---|---|---|
+| F233 | Every four-byte header: exactly four ASCII hex digits, upper or lower case, interpreted in base 16, with 3 and values above 65520 rejected. | Allow 3. |
+| F234 | Any slice of length 0–3: return unexpected EOF. | Report invalid data instead. |
+| F235 | Header `0006`, input length 4–8, arbitrary trailing bytes: report unexpected EOF or split exactly at byte 6 and borrow the two payload bytes. | Subtract 5 rather than 4. |
+| F236 | Headers `0000`–`0002`, input length 4–8, arbitrary trailing bytes: return the right control packet and consume only the header. | Decode delimiter as flush. |
+| F237 | Every slice of length 0–8: distinguish sideband channels 1, 2 and 3, borrow exactly the tail, and report invalid data otherwise. | Change channel 3 to 4. |
+
+The harness does not check every wire length, streaming `Read`, retries,
+tracing, encoding, session negotiation or transport. Local confirmation only.
+
+### F238–F239 — packed reference page and search bounds
+
+`compat/verify/fori_packed_window.rs` imports `refs/src/packed/window/search.rs`.
+F238 proves floor alignment and an in-page offset for every `u64` byte position.
+Its control shifts the page by one byte. F239 proves that the production interval
+search terminates and returns the full-parse cut on success if each probe either
+returns an error or brackets that cut: the next boundary is strictly after the
+pivot and at most the cut, or the current boundary is between the cut and the
+pivot. For an ordered sequence of parsed record boundaries, the harness derives
+these inequalities from which side of the cut the record belongs to. Changing
+advancement to the pivot fails termination.
+
+`View::lower_bound` supplies the probe; this proof does not establish that its
+I/O, record parsing, name comparison, peel handling or fallback implements that
+probe contract for every valid file. It does not check unsorted input, descriptor
+generation, or the final record decode. Local confirmation only.
+
+### F240 — checkout protection gate
+
+`compat/verify/fori_checkout_protect.rs` imports `work/src/checkout/order.rs`.
+Verus proves the protect-mode decision for every disk classification. Modified
+and untracked paths refuse; an ignored path requires explicit permission;
+missing, clean and separately vacated directories pass. Reversing ignored
+permission fails. This proves the gate used by `PathState::decide`, not observation
+accuracy, the three-way decision, planning over multiple paths, or effect-time
+revalidation and publication. Index-only and discard are outside the gate.
+Local confirmation only.
+
+### F241 — in-memory unit tests under Miri
+
+Status: `partial` (M). Nine explicitly named tests in `run.py` exercise repository
+path components, tree mode/name decoding, incomplete commit parent fields, index
+varints and in-memory pack header cursors. The runner requires each exact test to
+pass under Miri. Accepting a parent traversal component makes the same path test
+fail against a fresh build of the broken production source. The control checks
+that the selected test exercises the implementation; it is not a demonstration
+of undefined behaviour. These executions exclude file and process I/O and do not
+cover other inputs, concurrency or unexecuted dependency paths. The experimental
+broader selection hit an unsupported hardware-specific intrinsic; it is not part
+of this result. Local confirmation only.
 
 ## Properties
 
