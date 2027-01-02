@@ -18,7 +18,7 @@ mod storage;
 mod uncompressed;
 mod validate;
 use stack::Directory;
-use storage::Span;
+pub(super) use storage::Span;
 
 fn component_error(failure: validate::Failure) -> Error {
     match failure {
@@ -150,7 +150,9 @@ impl Layout {
         let size = bytes.len();
         let limit = storage::budget(size).ok_or_else(|| Error::unsupported("index exceeds 4 GiB"))?;
         let total = scan::admit(data.len(), H::LEN, count).ok_or_else(bad)?;
-        let mut layout = Self { owner: super::image::identity()?, rows: Vec::with_capacity(count), ..Self::default() };
+        let mut rows = super::buffers::take_rows();
+        rows.reserve_exact(count);
+        let mut layout = Self { owner: super::image::identity()?, rows, ..Self::default() };
         let mut active = Vec::new();
         let mut prefix = 0;
         let mut depth = 0;

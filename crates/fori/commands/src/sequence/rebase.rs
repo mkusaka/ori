@@ -20,9 +20,11 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let result = crate::commit::Auto::settings(ctx).and_then(|upkeep| match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, args, b"", None, upkeep),
-        Format::Sha256 => execute::<Sha256>(ctx, args, b"", None, upkeep),
+    let result = fori_index::buffers::reuse(|| {
+        crate::commit::Auto::settings(ctx).and_then(|upkeep| match ctx.repo.layout.format {
+            Format::Sha1 => execute::<Sha1>(ctx, args, b"", None, upkeep),
+            Format::Sha256 => execute::<Sha256>(ctx, args, b"", None, upkeep),
+        })
     });
     crate::pull::autostash::report_rebase(ctx, result).inspect_err(|e| super::recovery(e, "rebase", args))
 }

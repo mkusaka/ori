@@ -106,7 +106,7 @@ impl<H: HashKind> Image<H> {
         if let Some(id) = index.shared_id()? {
             let base = Index::parse(shared(id)?)?;
             let (expanded, deleted) = index.expand_at(&base, timestamp, nanoseconds)?;
-            Ok(Self { index: expanded, delta: Some(index.bytes), shared: Some(Box::new((base, deleted))) })
+            Ok(Self { index: expanded, delta: Some(index.into_bytes()), shared: Some(Box::new((base, deleted))) })
         } else {
             Ok(Self { index, delta: None, shared: None })
         }
@@ -159,7 +159,7 @@ impl<H: HashKind> Image<H> {
             }
         }
         let index = Index::parse_at(writer.finish(None, false)?, timestamp, nanoseconds)?;
-        Ok(Self { index, delta: Some(self.index.bytes), shared: None })
+        Ok(Self { index, delta: Some(self.index.into_bytes()), shared: None })
     }
     /// Bytes read from the index path, not the materialized logical index.
     pub fn original_bytes(&self) -> &[u8] {

@@ -152,7 +152,7 @@ fn read_open_index(path: &Path, mut file: File, before: &Metadata) -> Result<Opt
     }
     // Bound the read to the size of the opened image, not the current name.
     let len = usize::try_from(before.len()).map_err(|_| Error::invalid("index too large"))?;
-    let mut bytes = Vec::new();
+    let mut bytes = fori_index::buffers::take_bytes();
     bytes.try_reserve_exact(len).map_err(|_| Error::invalid("index too large"))?;
     (&mut file).take(before.len()).read_to_end(&mut bytes).map_err(err)?;
     let after = file.metadata().map_err(err)?;

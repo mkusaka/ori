@@ -155,6 +155,9 @@ pub(super) fn write<H: HashKind>(
     let enabled = requested.or(configured(ctx)?).unwrap_or(base.is_some());
     if !enabled {
         super::write(ctx, lock, bytes.as_deref().unwrap_or_else(|| image.as_bytes()))?;
+        if let Some(bytes) = bytes {
+            fori_index::buffers::give_bytes(bytes);
+        }
         return Ok(None);
     }
     let parsed = bytes.map(Index::<H>::parse).transpose()?;

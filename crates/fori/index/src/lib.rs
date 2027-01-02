@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod bitmap;
+pub mod buffers;
 mod cache;
 pub use cache::CacheTree;
 pub mod changes;
@@ -71,7 +72,17 @@ pub struct Index<H: HashKind> {
     extensions: Vec<Extension>,
     monitor: Option<bitmap::Monitor>,
 }
+impl<H: HashKind> Drop for Index<H> {
+    fn drop(&mut self) {
+        buffers::give_bytes(std::mem::take(&mut self.bytes));
+        buffers::give_rows(std::mem::take(&mut self.layout.rows));
+    }
+}
 impl<H: HashKind> Index<H> {
+    fn into_bytes(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+
     pub fn empty() -> Self {
         let mut bytes = b"DIRC\0\0\0\x02\0\0\0\0".to_vec();
         let mut digest = H::File::default();

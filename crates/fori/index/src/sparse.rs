@@ -185,7 +185,7 @@ impl<H: HashKind> SparseWriter<H> {
         encode::finish::<H>(&mut self.bytes, 0, skip_hash)?;
         // Never publish an invalid order, a file/directory collision, or a
         // row below a collapsed directory, even for a malformed input tree.
-        Ok(Index::<H>::parse(self.bytes)?.bytes)
+        Ok(Index::<H>::parse(self.bytes)?.into_bytes())
     }
 }
 

@@ -65,7 +65,7 @@ fn apply_arg(arg: &[u8]) -> bool {
     ) || [b"--whitespace=".as_slice(), b"--directory=", b"--include=", b"--exclude="].iter().any(|s| arg.starts_with(s))
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    dispatch(ctx, args).inspect_err(|e| crate::sequence::recovery(e, "am", args))
+    fori_index::buffers::reuse(|| dispatch(ctx, args)).inspect_err(|e| crate::sequence::recovery(e, "am", args))
 }
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {

@@ -695,11 +695,13 @@ pub(crate) struct CheckedIndex<H: HashKind> {
 
 impl<H: HashKind> CheckedIndex<H> {
     pub(crate) fn tree(&mut self, ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<Id<H>> {
+        let previous = self.encoded.take();
         let (tree, encoded) = self.updates.splice(ctx, &self.base, |plan| {
             let (tree, payload) = crate::stage::build_trees(objects, plan)?;
             let encoded = if !self.updates.is_empty() || self.base.index.extension(b"TREE") != Some(payload.as_slice())
             {
-                let mut bytes = Vec::new();
+                let mut bytes = previous.unwrap_or_else(fori_index::buffers::take_bytes);
+                bytes.clear();
                 plan.write(Some(&payload), &mut bytes)?;
                 Some(bytes)
             } else {
@@ -791,7 +793,8 @@ impl<H: HashKind> CheckedIndex<H> {
     }
 
     fn encode(&mut self, ctx: &Context<'_>, tree: Option<&[u8]>) -> Result<()> {
-        let mut bytes = Vec::new();
+        let mut bytes = self.encoded.take().unwrap_or_else(fori_index::buffers::take_bytes);
+        bytes.clear();
         self.updates.splice(ctx, &self.base, |plan| plan.write(tree, &mut bytes))?;
         self.encoded = Some(bytes);
         Ok(())
