@@ -2,7 +2,7 @@ mod parallel;
 use super::{Batch, Entry, Resolver, Verified, invalid, scan};
 use crate::{PackIndex, index::PackStamp, pack::Region};
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
-use std::{collections::HashMap, fs::File, io};
+use std::{collections::HashMap, fs::File};
 
 #[derive(Debug)]
 pub struct PackStat<H: HashKind> {
@@ -80,14 +80,8 @@ impl<H: HashKind> PackIndex<H> {
         let batch = self.scan_file(file, true, 4)?;
         let mut blobs = vec![0; batch.items.len().div_ceil(64)];
         batch.check_index(self, Some(&mut blobs), Err)?;
-        if before != stamp()? {
-            // The bytes were just checked, so only the stamp moved, as when a
-            // writer refreshes the pack's time.
-            return Err(Error::io(
-                "verify pack",
-                &self.path,
-                io::Error::new(io::ErrorKind::Interrupted, "pack changed during verification"),
-            ));
+        if !self.same_bytes(&before, file)? {
+            return Err(Error::corrupt("pack changed during verification"));
         }
         let _ = self.verified.set((before, blobs));
         Ok(())

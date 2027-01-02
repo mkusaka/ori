@@ -114,7 +114,10 @@ pub(crate) fn pause(phase: Phase, root: Option<&Path>) {
             .count();
         // A repack which reproduces its input installs no pack, and so holds no keep there.
         let unpublished = matches!(at, Phase::Refresh | Phase::Planned);
-        assert!(matches!(at, Phase::Bitmap | Phase::Archived) || keeps == usize::from(!unpublished));
+        // A later attempt reproduces the output of an earlier one and installs none.
+        let replayed = REPEATS.get() > 0 && at == Phase::Verified;
+        let keeps = if at == Phase::Planned && REPEATS.get() > 0 { 0 } else { keeps };
+        assert!(matches!(at, Phase::Bitmap | Phase::Archived) || replayed || keeps == usize::from(!unpublished));
         git(root, args);
         git(root, &["fsck", "--full"]);
         if let Some(left) = REPEATS.get().checked_sub(1) {
@@ -276,6 +279,147 @@ fn loose(root: &Path, id: &str) -> PathBuf {
 
 fn set_modified(root: &Path, id: &str, time: std::time::SystemTime) -> std::io::Result<()> {
     std::fs::File::open(loose(root, id))?.set_times(std::fs::FileTimes::new().set_modified(time))
+}
+
+const OLD_TIME: u64 = 946_684_800;
+
+/// A collected repository with one more object, unreachable, in a pack of its
+/// own that was last used at `time`. The later commit makes gc write a new pack.
+fn packed_unreachable(
+    time: std::time::SystemTime,
+) -> Result<(crate::effects::claim::Claimed, PathBuf, String), Box<dyn std::error::Error>> {
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(root, &["commit", "-qm", "initial", "--allow-empty"]);
+    git(root, &["repack", "-adq"]);
+    git(root, &["commit", "-qm", "later", "--allow-empty"]);
+    std::fs::write(root.join("payload"), "reused\n")?;
+    let id = String::from_utf8(git(root, &["hash-object", "-w", "payload"]))?.trim_end().to_owned();
+    const PACK: &str =
+        "alias.pack-one=!git hash-object payload | git pack-objects -q .git/objects/pack/pack && git prune-packed";
+    let name = String::from_utf8(git(root, &["-c", PACK, "pack-one"]))?;
+    let pack = root.join(format!(".git/objects/pack/pack-{}.pack", name.trim_end()));
+    assert!(pack.exists() && !loose(root, &id).exists());
+    std::fs::File::open(&pack)?.set_times(std::fs::FileTimes::new().set_modified(time))?;
+    Ok((fixture, pack, id))
+}
+
+const REUSE: &str = "alias.peer=!git hash-object -w payload >/dev/null";
+
+#[test]
+fn gc_retires_a_refreshed_pack_that_drops_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    // Before the sources are copied, and after the replacements are checked.
+    for phase in [Phase::Planned, Phase::Verified] {
+        gc_retires_a_pack_refreshed_at(phase)?;
+    }
+    Ok(())
+}
+
+fn gc_retires_a_pack_refreshed_at(phase: Phase) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(root, &["commit", "-qm", "initial", "--allow-empty"]);
+    git(root, &["repack", "-adq"]);
+    let old = super::catalogs::<fori_core::Sha1>(&root.join(".git/objects/pack"))?.pop().expect("source pack");
+    git(root, &["commit", "-qm", "later", "--allow-empty"]);
+    // Every pack is refreshed, and again on each further attempt.
+    const TOUCH: &str = "alias.peer=!sleep 1 && touch .git/objects/pack/*.pack";
+    PAUSE.set(Some((phase, &["-c", TOUCH, "peer"])));
+    REPEATS.set(9);
+    assert_eq!(gc(root)?, crate::ExitStatus::Success);
+    PAUSE.set(None);
+    assert!(REPEATS.replace(0) < 9, "gc did not reach the refresh");
+    assert!(!old.path.exists(), "refreshed source was kept");
+    git(root, &["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+#[test]
+fn gc_keeps_an_expired_object_that_a_writer_uses_again() -> Result<(), Box<dyn std::error::Error>> {
+    let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(OLD_TIME);
+    // Before the sources are checked, after the replacements are, and last of all.
+    for phase in [Phase::Planned, Phase::Verified, Phase::Retiring] {
+        let (fixture, _, id) = packed_unreachable(past)?;
+        let root = fixture.path();
+        PAUSE.set(Some((phase, &["-c", REUSE, "peer"])));
+        assert_eq!(gc(root)?, crate::ExitStatus::Success);
+        assert!(PAUSE.take().is_none(), "gc did not reach {phase:?}");
+        git(root, &["cat-file", "-e", &id]);
+        git(root, &["fsck", "--full", "--strict"]);
+    }
+    // Nobody asks for it: it goes.
+    let (fixture, pack, id) = packed_unreachable(past)?;
+    let root = fixture.path();
+    assert_eq!(gc(root)?, crate::ExitStatus::Success);
+    assert!(!pack.exists() && !command(root).args(["cat-file", "-e", &id]).status()?.success());
+    Ok(())
+}
+
+#[test]
+fn gc_carries_a_younger_age_into_the_cruft_pack() -> Result<(), Box<dyn std::error::Error>> {
+    let now = std::time::SystemTime::now();
+    let (fixture, _, id) = packed_unreachable(now - std::time::Duration::from_secs(3 * 86400))?;
+    let root = fixture.path();
+    let reused = now.duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    PAUSE.set(Some((Phase::Verified, &["-c", REUSE, "peer"])));
+    assert_eq!(gc(root)?, crate::ExitStatus::Success);
+    assert_eq!(gc(root)?, crate::ExitStatus::Success);
+    let age = || -> Result<u64, Box<dyn std::error::Error>> {
+        let table = std::fs::read_dir(root.join(".git/objects/pack"))?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "mtimes"))
+            .expect("cruft ages");
+        let bytes = std::fs::read(table)?;
+        Ok(u32::from_be_bytes(bytes[12..16].try_into()?).into())
+    };
+    assert!(PAUSE.take().is_none());
+    git(root, &["cat-file", "-e", &id]);
+    assert!(age()? >= reused, "the cruft pack kept the age from before the reuse");
+    Ok(())
+}
+
+#[test]
+fn a_refreshed_pack_is_the_same_only_with_the_same_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::{FileExt, PermissionsExt};
+    let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(OLD_TIME);
+    let (fixture, path, _) = packed_unreachable(past)?;
+    let dir = fixture.path().join(".git/objects/pack");
+    let open = || -> Result<_, Box<dyn std::error::Error>> {
+        Ok(super::catalogs::<fori_core::Sha1>(&dir)?.into_iter().find(|pack| pack.path == path).expect("pack"))
+    };
+    let pack = open()?;
+    std::fs::File::open(&path)?.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))?;
+    assert!(pack.unchanged() && !pack.same_age(), "refreshed");
+
+    // The same file and length, other bytes.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    let pack = open()?;
+    let file = std::fs::File::options().write(true).open(&path)?;
+    let len = file.metadata()?.len();
+    file.write_all_at(&[0; 20], len - 20)?;
+    assert!(!pack.unchanged(), "other bytes");
+
+    let (_other, path, _) = packed_unreachable(past)?;
+    let dir = path.parent().expect("pack directory").to_owned();
+    let open = || -> Result<_, Box<dyn std::error::Error>> {
+        Ok(super::catalogs::<fori_core::Sha1>(&dir)?.into_iter().find(|pack| pack.path == path).expect("pack"))
+    };
+    let pack = open()?;
+    let bytes = std::fs::read(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::write(&path, [bytes.as_slice(), b"x"].concat())?;
+    assert!(!pack.unchanged(), "longer");
+
+    std::fs::write(&path, &bytes)?;
+    let pack = open()?;
+    let copy = path.with_extension("copy");
+    std::fs::write(&copy, &bytes)?;
+    std::fs::rename(copy, &path)?;
+    assert!(!pack.unchanged(), "another inode");
+    Ok(())
 }
 
 #[test]

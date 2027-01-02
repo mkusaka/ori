@@ -123,9 +123,25 @@ impl<H: HashKind> PackIndex<H> {
     fn stamp(&self, file: &File) -> Result<PackStamp> {
         file.metadata().map(PackStamp::from).map_err(|e| Error::io("stat", &self.path, e))
     }
+    /// The bytes checked at `before` are still there. A writer refreshes a
+    /// pack's times when it reuses an object in it, which changes no content.
+    pub(crate) fn same_bytes(&self, before: &PackStamp, file: &File) -> Result<bool> {
+        let now = self.stamp(file)?;
+        if now == *before {
+            return Ok(true);
+        }
+        let planned = self.checksum();
+        let planned = planned.as_bytes();
+        let mut end = H::Bytes::default();
+        let Some(at) = before.size.checked_sub(planned.len() as u64).filter(|_| now.same_file(before)) else {
+            return Ok(false);
+        };
+        file.read_exact_at(end.as_mut(), at).map_err(|e| Error::io("read", &self.path, e))?;
+        Ok(end.as_ref() == planned)
+    }
     pub(super) fn check_pinned(&self, file: &File) -> Result<()> {
         if let Some(source) = self.repack.get() {
-            if source.stamp != self.stamp(file)? {
+            if !self.same_bytes(&source.stamp, file)? {
                 return Err(Error::io(
                     "verify pack",
                     &self.path,
@@ -148,7 +164,7 @@ impl<H: HashKind> PackIndex<H> {
             || self
                 .verified
                 .get()
-                .is_some_and(|(stamp, _)| self.repack.get().is_none_or(|source| source.stamp == *stamp))
+                .is_some_and(|(stamp, _)| self.repack.get().is_none_or(|source| source.stamp.same_file(stamp)))
     }
 
     /// Check every source member, even ones that will not be copied. The
@@ -241,12 +257,12 @@ impl<H: HashKind> PackIndex<H> {
         file.read_exact_at(trailer.as_mut(), end).map_err(io)?;
         if verify && digest.finish() != self.checksum()
             || trailer.as_ref() != self.checksum().as_bytes()
-            || before != self.stamp(&file)?
+            || !self.same_bytes(&before, &file)?
         {
             return Err(invalid());
         }
         let source = self.repack.get_or_init(|| RepackSource { stamp: before, kinds, max_depth, deltas });
-        if source.stamp != self.stamp(&file)? {
+        if !self.same_bytes(&source.stamp, &file)? {
             return Err(invalid());
         }
         if verify {
@@ -300,7 +316,7 @@ impl<H: HashKind> PackIndex<H> {
         if digest.finish() != receipt.checksum || trailer.as_ref() != receipt.checksum.as_bytes() {
             return Err(Error::corrupt("replacement pack changed"));
         }
-        if before != self.stamp(&file)? {
+        if !self.same_bytes(&before, &file)? {
             return Err(Error::io(
                 "verify pack",
                 &self.path,

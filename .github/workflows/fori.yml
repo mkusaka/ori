@@ -246,6 +246,11 @@ jobs:
         timeout-minutes: 5
         name: Refuse compatibility-format writers before touching state or stdin
         run: python3 -B crates/fori/tests/compat/revision_writers.py --upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}'
+      - name: Run upkeep beside busy worktrees
+        if: runner.os == 'Linux' && matrix.kind == 'sha1-files' && matrix.part <= 1
+        timeout-minutes: 6
+        # A minute for each ref backend, Git and this client committing side by side.
+        run: python3 -B crates/fori/tests/compat/busy_upkeep.py "$FORI_GIT" "$FORI" 60 --mode mixed --limit 5 --writer-limit 5
       - name: Compare fixed-seed revision and path operands
         if: runner.os == 'Linux' && matrix.kind == 'sha1-files' && matrix.part <= 1
         timeout-minutes: 2

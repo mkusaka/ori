@@ -932,6 +932,9 @@ fn unmarked(path: &Path) -> bool {
 
 pub(super) struct Old<H: HashKind> {
     pub(super) pack: Pack<H>,
+    /// What the plan does not reach and so ages by this pack's time. Unknown
+    /// where nothing was walked: then a refreshed pack is not retired.
+    unreached: Option<Vec<Id<H>>>,
     reverse: Option<Stamp>,
     ages: Option<Stamp>,
     bitmap: Option<Stamp>,
@@ -1245,7 +1248,15 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
                 if !pack.prepared() {
                     pack.verify_source()?;
                 }
-                old.push(Old { pack, reverse, ages: times, bitmap });
+                // A cruft pack records its ages itself and writers do not refresh it.
+                let mut unreached = Vec::new();
+                for row in 0..pack.catalog.count() {
+                    let id = pack.catalog.id(row)?;
+                    if times.is_none() && !seen.contains(&id) {
+                        unreached.push(id);
+                    }
+                }
+                old.push(Old { pack, unreached: Some(unreached), reverse, ages: times, bitmap });
             }
         }
     }
@@ -2066,6 +2077,7 @@ fn apply<H: HashKind>(
                 continue;
             }
             check_retention()?;
+            prior.keep_refreshed(store, &ctx.repo.layout.objects_dir)?;
             prior.retire(ReplacementProof::Repacked {
                 packs: &replacements,
                 copies: &copies,
@@ -2171,7 +2183,39 @@ impl<H: HashKind> ReplacementProof<'_, H> {
 impl<H: HashKind> Old<H> {
     pub(super) fn for_expiry(pack: Pack<H>) -> Result<Self> {
         let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
-        Ok(Self { pack, reverse, ages: None, bitmap: None })
+        Ok(Self { pack, unreached: None, reverse, ages: None, bitmap: None })
+    }
+    /// A writer refreshes a pack's time to say that it uses an object in it.
+    /// Read the time again before retirement and give it to loose copies of
+    /// what the plan does not reach: neither an expired object that is in use
+    /// again nor a younger age is lost with the pack.
+    fn keep_refreshed(&self, store: &ObjectStore<H>, root: &Path) -> Result<()> {
+        let Some(unreached) = self.unreached.as_ref().filter(|ids| !ids.is_empty()) else { return Ok(()) };
+        let mut reader = store.reader();
+        let mut data = Vec::new();
+        let mut path = PathBuf::new();
+        let mut kept = self.pack.seconds();
+        // Writing the copies takes time. Look again until nothing came in meanwhile.
+        while let Some(now) = Stamp::get(&self.pack.path)?.filter(|now| now.seconds() > kept) {
+            let age = u32::try_from(now.seconds()).map_err(|_| Error::invalid("mtime outside cruft format"))?;
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(age.into());
+            for &id in unreached {
+                let kind = reader.read(&id, &mut data)?;
+                store.write_loose_copy(id, kind, &data, Some(age))?;
+                prune::loose_path(root, id, &mut path)?;
+                // A copy that was already there may be older.
+                if Stamp::get(&path)?.is_some_and(|copy| copy.seconds() < now.seconds()) {
+                    fs::File::open(&path)
+                        .and_then(|file| file.set_modified(time))
+                        .map_err(|e| Error::io("refresh loose copy", &path, e))?;
+                }
+            }
+            kept = now.seconds();
+        }
+        Ok(())
+    }
+    fn age_current(&self) -> bool {
+        self.unreached.is_some() || self.pack.same_age()
     }
     pub(super) fn retire(self, proof: ReplacementProof<'_, H>) -> Result<()> {
         let path = &self.pack.path;
@@ -2183,7 +2227,8 @@ impl<H: HashKind> Old<H> {
                 && Stamp::get(&rev)? == self.reverse
                 && Stamp::get(&ages)? == self.ages
                 && Stamp::get(&bitmap)? == expected_bitmap
-                && self.pack.source_unchanged())
+                && self.pack.source_unchanged()
+                && self.age_current())
         };
         if self.bitmap.is_some() {
             if !ready(self.bitmap)? {
@@ -2217,6 +2262,7 @@ impl<H: HashKind> Old<H> {
                 && Stamp::get(&ages)? == self.ages
                 && Stamp::get(&rev)? == self.reverse
                 && self.pack.same_pack()
+                && self.age_current()
             {
                 let removal = fs::remove_file(path);
                 if removal.is_ok()

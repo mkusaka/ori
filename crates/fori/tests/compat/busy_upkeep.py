@@ -5,6 +5,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from random import random
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Lock
@@ -21,11 +23,12 @@ def exercise(reference, client, seconds, backend, workers, mode, base, garbage):
     attempted, errors, background = Counter(), Counter(), Counter()
     written, planted = Counter(), Counter()
     guard = Lock()
+    pooled, reused = SimpleQueue(), []
 
-    def run(cwd, args, exe=client):
+    def run(cwd, args, exe=client, stdin=None):
         with slots:
             return subprocess.run([exe, '-c', 'maintenance.auto=false', '-c', 'gc.autoDetach=false', *args],
-                                  cwd=cwd, env=env, capture_output=True, timeout=60)
+                                  cwd=cwd, env=env, input=stdin, capture_output=True, timeout=60)
 
     def setup(cwd, *args):
         run(cwd, args, reference).check_returncode()
@@ -61,6 +64,15 @@ def exercise(reference, client, seconds, backend, workers, mode, base, garbage):
         os.utime(path, (946684800, 946684800))
         return oid, path
 
+    def pool(content):
+        """An expired unreachable blob in a pack of its own, for a writer to use again."""
+        oid, path = old_blob(content)
+        name = run(root, ['pack-objects', '-q', '.git/objects/pack/pack'], reference, oid.encode() + b'\n')
+        name.check_returncode()
+        path.unlink()
+        os.utime(root / f'.git/objects/pack/pack-{name.stdout.decode().strip()}.pack', (946684800, 946684800))
+        pooled.put((oid, content))
+
     # Old but referenced: upkeep must never lose it.
     live, _ = old_blob('old and live\n')
     setup(root, 'update-ref', 'refs/tags/old-live', live)
@@ -77,6 +89,23 @@ def exercise(reference, client, seconds, backend, workers, mode, base, garbage):
             (path / 'payload').write_text(f'{k}\n')
             if drive(path, ['add', 'payload'], exe):
                 drive(path, ['commit', '-qm', 'update'], exe)
+
+    def reuser():
+        """Write an old packed object again while gc runs, then refer to it."""
+        k = 0
+        while monotonic() < stop:
+            try:
+                oid, content = pooled.get(timeout=.1)
+            except Empty:
+                continue
+            k += 1
+            exe = reference if mode == 'upkeep' or mode == 'mixed' and k % 2 == 0 else client
+            sleep(random())
+            source = base / 'reused'
+            source.write_text(content)
+            if (drive(root, ['hash-object', '-w', str(source)], exe)
+                    and drive(root, ['update-ref', f'refs/tags/reused-{k}', oid], exe)):
+                reused.append(oid)
 
     def churn():
         exe = reference if mode == 'upkeep' else client
@@ -98,20 +127,24 @@ def exercise(reference, client, seconds, backend, workers, mode, base, garbage):
             for args in (['reflog', 'expire', '--all'], ['gc', '-q', '--no-detach'], ['prune', '--expire=2.weeks.ago']):
                 # Without something old to delete, prune never reaches its removal checks.
                 victim = old_blob(f'garbage {k} {args[0]}\n')[1] if garbage and args[0] != 'reflog' else None
+                if garbage and args[0] == 'gc':
+                    pool(f'pooled {k}\n')
                 if drive(root, args, upkeep=True) and victim:
-                    planted['left' if victim.exists() else 'removed'] += 1
+                    planted[args[0], 'left' if victim.exists() else 'removed'] += 1
 
-    with ThreadPoolExecutor(max_workers=workers + 2) as pool:
-        jobs = [pool.submit(writer, i) for i in range(workers)]
-        jobs += [pool.submit(churn), pool.submit(maintain)]
+    with ThreadPoolExecutor(max_workers=workers + 3) as threads:
+        jobs = [threads.submit(writer, i) for i in range(workers)]
+        jobs += [threads.submit(churn), threads.submit(maintain), threads.submit(reuser)]
         for job in jobs:
             job.result()
     fsck = run(root, ['fsck', '--strict', '--full', '--no-dangling'], reference)
-    lost = run(root, ['cat-file', '-e', live], reference).returncode != 0
+    missing = [oid for oid in [live, *reused] if run(root, ['cat-file', '-e', oid], reference).returncode]
+    lost = bool(missing)
     count, failed = sum(attempted.values()), sum(errors.values())
     writes, refused = sum(written.values()), written['failed']
     print(f'{backend} {mode} {workers} worktrees: {failed}/{count} upkeep failures, {refused}/{writes} writer failures, '
-          f'fsck {fsck.returncode}{", LOST a live object" if lost else ""}', flush=True)
+          f'fsck {fsck.returncode}{f", LOST live objects {missing}" if lost else ""}', flush=True)
+    print('  reused objects checked by name:', len(reused))
     print('  attempted:', dict(attempted), 'old garbage after successful gc or prune:', dict(planted))
     packs = root / '.git/objects/pack'
     print('  packs without an index:', sum(not p.with_suffix('.idx').exists() for p in packs.glob('*.pack')))

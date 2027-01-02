@@ -476,7 +476,16 @@ fn verify_pinned_pack_ignores_path_replacement_and_cursor() -> Test {
     assert_eq!(file.file_mut().stream_position()?, before);
     assert!(index.verify_file(replacement.file()).is_err());
     assert!(index.verify_contents().is_err());
+    // A refreshed time leaves the checked bytes in place; other bytes do not.
+    let checked = PackStamp::from(file.file().metadata()?);
+    file.file().set_modified(std::time::UNIX_EPOCH)?;
+    assert!(index.same_bytes(&checked, file.file())?);
+    let end = checked.size - 32;
+    std::os::unix::fs::FileExt::write_all_at(file.file(), &[0; 32], end)?;
+    assert!(!index.same_bytes(&checked, file.file())?);
+    std::os::unix::fs::FileExt::write_all_at(file.file(), id.as_bytes(), end)?;
     file.write_all(b"unexpected trailing byte")?;
+    assert!(!index.same_bytes(&checked, file.file())?);
     assert!(index.verify_file(file.file()).is_err());
     Ok(())
 }

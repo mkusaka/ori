@@ -73,10 +73,10 @@ commands/src/mv/sparse/outgoing.rs fs::unlinkat
 commands/src/pack_objects/named.rs TempFile::new
 commands/src/prune.rs Lock::take*2 fs::remove_file lock.commit writeln!
 commands/src/prune_packed.rs fs::create_dir*4 fs::remove_dir_all*2 fs::remove_file*3 fs::rename fs::symlink fs::write*3
-commands/src/repack.rs .persist*2 .persist_new .set_permissions TempFile::new*2 fs::create_dir fs::create_dir_all fs::hard_link fs::remove_file*7 fs::rename tmp.write_all
+commands/src/repack.rs .persist*2 .persist_new .set_modified .set_permissions TempFile::new*2 fs::create_dir fs::create_dir_all fs::hard_link fs::remove_file*7 fs::rename tmp.write_all
 commands/src/repack/cruft.rs .persist_new .set_modified TempFile::new temp.write_all
 commands/src/repack/rollup.rs Lock::take*4 fs::remove_file lock.commit writeln!
-commands/src/repack/tests.rs .set_modified*3 .set_times*2 fs::copy fs::create_dir*10 fs::remove_dir_all*7 fs::rename*7 fs::write*13
+commands/src/repack/tests.rs .set_modified*5 .set_times*4 .write .write_all_at fs::copy fs::create_dir*10 fs::remove_dir_all*7 fs::rename*8 fs::set_permissions*2 fs::write*17
 commands/src/signature.rs TempFile::new*2 fs::remove_file temp.write_all
 commands/src/stage.rs fs::create_dir fs::remove_dir_all fs::rename fs::write*2
 commands/src/trace.rs TempFile::new file.write_all
@@ -98,7 +98,7 @@ net/src/http/cookies.rs Lock::take*2 TempFile::new writeln!*3
 net/src/http/helper.rs TempFile::new file.write_all
 net/src/http/stale.rs TempFile::new file.write_all
 odb/src/bitmap/mod.rs TempFile::new file.write_all*3
-odb/src/index/tests.rs .set_len .truncate .write TempFile::new*5 file.write_all*3 fs::create_dir*2 fs::remove_dir_all*2 fs::remove_file fs::write*11
+odb/src/index/tests.rs .set_len .set_modified .truncate .write TempFile::new*5 file.write_all*3 fs::create_dir*2 fs::remove_dir_all*2 fs::remove_file fs::write*11
 odb/src/index/tests/inline.rs TempFile::new*3 fs::write*3
 odb/src/index/tests/physical.rs TempFile::new fs::write
 odb/src/loose.rs .append .create writeln!

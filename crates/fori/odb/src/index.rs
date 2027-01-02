@@ -50,9 +50,15 @@ pub(super) struct OpenedPack {
 pub(super) struct PackStamp {
     device: u64,
     inode: u64,
-    size: u64,
+    pub(super) size: u64,
     modified: (i64, i64),
     changed: (i64, i64),
+}
+impl PackStamp {
+    /// The same file at the same length, whatever its times.
+    pub(super) fn same_file(&self, other: &Self) -> bool {
+        (self.device, self.inode, self.size) == (other.device, other.inode, other.size)
+    }
 }
 impl From<std::fs::Metadata> for PackStamp {
     fn from(meta: std::fs::Metadata) -> Self {

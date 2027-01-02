@@ -68,6 +68,10 @@ impl Stamp {
             Err(e) => Err(Error::io("stat", path, e)),
         }
     }
+    /// The same file at the same length, whatever its times.
+    pub(super) fn same_file(self, other: Self) -> bool {
+        (self.device, self.inode, self.len) == (other.device, other.inode, other.len)
+    }
     pub(super) fn matches(self, path: &Path) -> bool {
         Self::get(path).is_ok_and(|now| now == Some(self))
     }
@@ -125,8 +129,28 @@ impl<H: HashKind> Pack<H> {
     pub(super) fn seconds(&self) -> i64 {
         self.pack.seconds()
     }
+    /// The planned bytes are still there. A writer refreshes a pack's time
+    /// when it reuses an object in it, which changes no content.
     pub(super) fn same_pack(&self) -> bool {
+        Stamp::get(&self.path).is_ok_and(|now| {
+            now.is_some_and(|now| now == self.pack || now.same_file(self.pack) && self.ends_as_planned())
+        })
+    }
+    /// The time is unchanged too. It is the age of whatever in this pack
+    /// nothing else reaches.
+    pub(super) fn same_age(&self) -> bool {
         self.pack.matches(&self.path)
+    }
+    fn ends_as_planned(&self) -> bool {
+        use std::os::unix::fs::FileExt;
+        let planned = self.catalog.checksum();
+        let planned = planned.as_bytes();
+        let mut end = H::Bytes::default();
+        self.pack
+            .len
+            .checked_sub(planned.len() as u64)
+            .is_some_and(|at| fs::File::open(&self.path).is_ok_and(|file| file.read_exact_at(end.as_mut(), at).is_ok()))
+            && end.as_ref() == planned
     }
     pub(super) fn unchanged(&self) -> bool {
         self.same_pack() && self.index.matches(&self.index_path)
