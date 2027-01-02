@@ -20,7 +20,7 @@ impl<H: HashKind> PackStat<H> {
     /// Never treat the caller's working directory as an object store.
     pub fn verify_file(index: &PackIndex<H>, diagnostic: Option<&mut Option<Vec<Self>>>) -> Result<Vec<Self>> {
         // Diagnostics need the physical scan even if the index is corrupt.
-        let batch = index.scan_file(&index.open_for_scan()?, false, 4)?;
+        let batch = index.scan_file(&index.open_for_scan()?, false, 4, 8 << 20)?;
         let result = batch.verify_index(index);
         if result.is_err()
             && let Some(out) = diagnostic
@@ -39,18 +39,23 @@ impl<H: HashKind> PackIndex<H> {
         self.check_file(&self.open_for_scan()?, false)
     }
 
-    /// The indexed scan checks the same bodies, hashes, offsets and CRCs as
-    /// receive. The caller must establish that there is no other copy to compare.
+    /// Verify the bodies, hashes, offsets and CRCs before reporting the pack.
+    /// The caller must establish that there is no other copy to compare.
     pub(super) fn fsck_isolated(
         &self,
+        receive_cache: usize,
         isolated: impl FnOnce() -> Result<bool>,
         mut found: impl FnMut(Id<H>, ObjectKind),
     ) -> Result<Option<Error>> {
         let file = self.open_for_scan()?;
         let stamp = PackStamp::from(file.metadata().map_err(super::io_error)?);
-        // Page-local workers already do the parallel part. Remaining
-        // chains contend on the shared base cache and often revisit nearby bases.
-        let batch = self.scan_file(&file, true, 1)?;
+        let batch = if cfg!(target_os = "macos") {
+            // A physical scan keeps widely shared delta bases in one cache.
+            self.scan_file(&file, false, 4, receive_cache)?
+        } else {
+            // Page-local workers already do the parallel part.
+            self.scan_file(&file, true, 1, 8 << 20)?
+        };
         let sidecar = batch.fsck_sidecar(self)?;
         if !self.path.metadata().is_ok_and(|m| PackStamp::from(m) == stamp) || !isolated()? {
             return Err(Error::invalid("pack inventory changed during fsck"));
@@ -77,7 +82,7 @@ impl<H: HashKind> PackIndex<H> {
         if reuse && self.verified.get().is_some_and(|(stamp, _)| *stamp == before) {
             return Ok(());
         }
-        let batch = self.scan_file(file, true, 4)?;
+        let batch = self.scan_file(file, true, 4, 8 << 20)?;
         let mut blobs = vec![0; batch.items.len().div_ceil(64)];
         batch.check_index(self, Some(&mut blobs), Err)?;
         if !self.same_bytes(&before, file)? {
@@ -87,7 +92,7 @@ impl<H: HashKind> PackIndex<H> {
         Ok(())
     }
 
-    fn scan_file(&self, file: &File, indexed: bool, fallback_workers: usize) -> Result<Batch<H>> {
+    fn scan_file(&self, file: &File, indexed: bool, fallback_workers: usize, cache_limit: usize) -> Result<Batch<H>> {
         let end = file.metadata().map_err(|e| Error::io("stat", &self.path, e))?.len();
         let mut batch = if indexed && let Some(batch) = parallel::scan(self, file, end)? {
             batch
@@ -104,7 +109,7 @@ impl<H: HashKind> PackIndex<H> {
             offsets: HashMap::with_capacity(batch.items.len()),
             ids: HashMap::with_capacity(batch.items.len()),
             cache: Default::default(),
-            limit: 8 << 20,
+            limit: cache_limit,
         };
         if !resolver.resolve(&mut batch.items, fallback_workers)? {
             return Err(Error::corrupt("unresolved pack delta"));

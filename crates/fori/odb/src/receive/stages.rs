@@ -64,7 +64,8 @@ impl<H: HashKind> crate::Reader<'_, H> {
         if indexes.indexes.len() == 1
             && indexes.iter().any(|idx| idx.path == pack)
             && isolated().unwrap_or(false)
-            && let Ok(report) = index.fsck_isolated(isolated, &mut found)
+            && let Ok(report) =
+                index.fsck_isolated(self.store.options.delta_cache_bytes.unwrap_or(96 << 20), isolated, &mut found)
         {
             return Ok(report);
         }
