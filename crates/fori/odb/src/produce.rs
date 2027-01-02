@@ -383,13 +383,14 @@ impl<H: HashKind> ObjectStore<H> {
     pub fn pack_membership(&self) -> Result<impl Fn(&Id<H>) -> Result<bool>> {
         let catalog = self.indexes(false)?;
         Ok(move |id: &Id<H>| {
+            let installed = |path: &std::path::Path| !catalog.has_temporary || !crate::temporary_pack(path);
             if let Some((slot, _)) = catalog.preferred(id)?
-                && catalog.indexes.get(slot).is_some_and(|index| !crate::temporary_pack(&index.path))
+                && catalog.indexes.get(slot).is_some_and(|index| installed(&index.path))
             {
                 return Ok(true);
             }
             for index in catalog.iter() {
-                if index.find(id)?.is_some() && !crate::temporary_pack(&index.path) {
+                if index.find(id)?.is_some() && installed(&index.path) {
                     return Ok(true);
                 }
             }

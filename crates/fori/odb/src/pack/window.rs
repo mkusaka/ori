@@ -18,6 +18,7 @@ pub(super) struct Window<H: HashKind> {
     bytes: Span,
     previous: Option<(u64, Span)>,
     blocks: Blocks,
+    pub(super) display_bodies: bool,
 }
 
 /// Initialized storage may outlive a clipped read; only `used` bytes are current.
@@ -99,13 +100,13 @@ impl Blocks {
     // ponytail: first in, first out, 64 MiB for each pack and reader.
     const LIMIT: usize = 1024;
 
-    fn load<H: HashKind>(&mut self, region: &Region<'_>, pack: Option<Id<H>>) -> bool {
+    fn load<H: HashKind>(&mut self, region: &Region<'_>, pack: Option<Id<H>>, limit: usize) -> bool {
         let block = region.pos / Self::SIZE;
         if self.kept.contains_key(&block) {
             return true;
         }
         let mut bytes = Span::default();
-        if self.order.len() == Self::LIMIT
+        if self.order.len() >= limit
             && let Some(old) = self.order.pop_front()
         {
             bytes = self.kept.remove(&old).unwrap_or_default();
@@ -357,7 +358,13 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         }
         let w = &mut self.window;
         w.blocks.misses += usize::from(pos.abs_diff(w.start) > 2 * Blocks::SIZE);
-        if w.blocks.misses > Blocks::PATIENCE && w.blocks.load(&self.region, w.pack) {
+        let block = pos / Blocks::SIZE;
+        let wide = w.blocks.misses > Blocks::PATIENCE;
+        // A second probe outside a small page in the same block justifies
+        // reading that block. Keep it for later subtrees and delta bases.
+        let nearby = w.display_bodies && w.bytes.len() == PAGE && w.start / Blocks::SIZE == block;
+        let cached = !wide && w.display_bodies && w.blocks.kept.contains_key(&block);
+        if (wide || nearby || cached) && w.blocks.load(&self.region, w.pack, if wide { Blocks::LIMIT } else { 128 }) {
             return Ok(w.blocks.span(&self.region));
         }
         // Consecutive reads are a scan or a large object. A jump is often
@@ -528,6 +535,29 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
     }
 }
 #[test]
+fn nearby_display_probes_keep_an_aligned_block_across_cursors() -> std::io::Result<()> {
+    use fori_core::Sha1;
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = 4 * Blocks::SIZE;
+    let nearby = 6 * PAGE as u64;
+    let mut expected = [0];
+    file.read_exact_at(&mut expected, nearby)?;
+    let mut window = Window::<Sha1> { display_bodies: true, ..Default::default() };
+    let id = Id::null();
+    let probe = |window: &mut Window<Sha1>, pos| -> std::io::Result<u8> {
+        Ok(window.cursor(id, Region { file: &file, pos, end }).fill_buf()?[0])
+    };
+    probe(&mut window, 12)?;
+    assert!(window.blocks.kept.is_empty());
+    assert_eq!(probe(&mut window, nearby)?, expected[0]);
+    assert_eq!(window.blocks.kept.get(&0).map(|b| b.len()), Some(Blocks::SIZE as usize));
+    probe(&mut window, 3 * Blocks::SIZE)?;
+    assert_eq!(probe(&mut window, nearby)?, expected[0]);
+    assert_eq!(window.blocks.kept.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn opening_only_joins_the_requested_page_to_adjacent_frames() {
     fn check<H: HashKind>() {
         let hash = H::LEN as u64;
@@ -570,7 +600,7 @@ fn measuring_the_current_span_never_loads_or_switches_windows() -> io::Result<()
         start: 100,
         bytes: vec![1, 2, 3, 4].into(),
         previous: Some((104, vec![5, 6].into())),
-        blocks: Blocks::default(),
+        ..Window::default()
     };
     for (pos, end, expected) in [(99, 110, &[][..]), (101, 103, &[2, 3]), (102, 110, &[3, 4]), (104, 110, &[])] {
         let cursor = window.cursor(Id::null(), Region { file: &file, pos, end });

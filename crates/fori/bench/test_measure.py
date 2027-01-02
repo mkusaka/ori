@@ -3693,6 +3693,24 @@ class Measurement(unittest.TestCase):
                 else:
                     count.report(new, {}, limits)
 
+    def test_platform_git_ceiling_only_tightens(self):
+        limits = {
+            "git_instructions_percent": {"default": 105},
+            "git_instructions_percent_by_platform": {"Linux aarch64": {"fetch": 99, "push": 120}},
+        }
+        row = lambda n: dict(instructions=n, allocations=1, bytes_read=1, syscalls={})
+        for platform, name, ours, cap in (
+            ("Linux aarch64", "fetch", 100, 99),
+            ("Linux aarch64", "push", 106, 105),
+            ("Linux x86_64", "fetch", 100, None),
+        ):
+            current = dict(limits="new", platform=platform, rows={name: dict(fori=row(ours), git=row(100))})
+            with self.subTest(platform=platform, name=name), contextlib.redirect_stdout(io.StringIO()):
+                if cap is None:
+                    count.report(current, {}, limits)
+                else:
+                    self.assertRaisesRegex(SystemExit, f"limit {cap}%", count.report, current, {}, limits)
+
 
 def repeat(first, second):
     a, b = [json.loads(Path(path).read_text())["rows"] for path in (first, second)]

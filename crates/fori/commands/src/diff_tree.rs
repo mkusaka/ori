@@ -1291,7 +1291,10 @@ fn compare_with_ancestry<H: HashKind>(
     destination: Option<&mut Vec<u8>>,
     ancestry: Option<&fori_history::Overrides<H>>,
 ) -> Result<ExitStatus> {
-    let store = if destination.is_some() { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
+    let mut store = if destination.is_some() { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
+    if command == Command::Tree && destination.is_none() {
+        store.prefer_nearby_tree_blocks();
+    }
     let mut buf = Vec::new();
     let resolve = |name: &[u8]| revision::resolve_in(ctx, name, &store).map(|r| r.id);
     let mut tree = |id, map: &fori_history::Overrides<H>| {

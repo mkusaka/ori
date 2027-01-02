@@ -3145,13 +3145,15 @@ def hidden_head(r, detached=False):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
-def fetch_ref_connectivity(r, missing):
+def fetch_ref_connectivity(r, missing, direct=False):
+    r.setup('config', 'core.ignorecase', 'false')
     seed(r)
     r.write('old', b'old content\n')
     r.setup('add', 'old')
     r.setup('commit', '-qm', 'base')
     base = r.setup('rev-parse', 'HEAD').strip()
-    r.setup('commit', '--allow-empty', '-qm', 'local descendant')
+    if not direct:
+        r.setup('commit', '--allow-empty', '-qm', 'local descendant')
     client = ('-C', '../client')
     if missing == 'alternate':
         r.setup('clone', '-q', '--bare', '--no-hardlinks', '.', '../donor')
@@ -3164,6 +3166,7 @@ def fetch_ref_connectivity(r, missing):
     else:
         r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
         r.setup(*client, 'commit-graph', 'write', '--reachable')
+    r.setup(*client, 'config', 'core.ignorecase', 'false')
     r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
     r.setup('checkout', '-q', '-b', 'incoming', base)
     oid = r.setup('rev-parse', 'HEAD:old').decode().strip()
@@ -3175,10 +3178,12 @@ def fetch_ref_connectivity(r, missing):
     r.write('newdir/file', b'new content\n')
     r.setup('add', 'newdir')
     r.setup('commit', '-qm', 'new tree')
-    r.setup('commit', '--allow-empty', '-qm', 'new tip')
+    if not direct:
+        r.setup('commit', '--allow-empty', '-qm', 'new tip')
     chosen = {name: r.setup('rev-parse', spec).strip()
               for name, spec in [('tip','HEAD'), ('commit','HEAD^'), ('root','HEAD:'),
-                                 ('tree','HEAD:newdir'), ('blob','HEAD:newdir/file')]}
+                                 ('tree','HEAD:newdir'), ('blob','HEAD:newdir/file')]
+              if name != 'commit' or not direct}
     source = 'refs/heads/incoming'
     if missing == 'tag':
         r.setup('tag', '-a', '-m', 'inner', 'inner')
@@ -19658,6 +19663,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.unrelated-boundary': unrelated_boundary,
          **{f'fetch.ref-connectivity-{kind}': (lambda r, k=kind: fetch_ref_connectivity(r, k))
             for kind in ('commit', 'tree', 'blob', 'tag', 'trusted', 'alternate')},
+         'fetch.ref-connectivity-direct-blob': lambda r: fetch_ref_connectivity(r, 'blob', direct=True),
+         'fetch.ref-connectivity-direct-trusted': lambda r: fetch_ref_connectivity(r, 'trusted', direct=True),
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
          'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
          'fetch.depth-external-tree': lambda r: external_tree(r, shallow=True),

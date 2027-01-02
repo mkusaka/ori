@@ -394,7 +394,7 @@ pub(super) struct Snapshot<H: HashKind> {
     pub(super) indexes: Vec<Slot<H>>,
     report: Option<fn(&str)>,
     complete: OnceLock<()>,
-    has_temporary: bool,
+    pub(super) has_temporary: bool,
     multi: Vec<super::midx::MultiIndex>,
     directories: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
 }
@@ -473,11 +473,17 @@ pub(super) struct Packs<H: HashKind> {
     catalog: RwLock<Option<Catalog<H>>>,
     cache: Mutex<Cache<H>>,
     pub(super) display: Vec<Mutex<Option<super::page::Cached<H>>>>,
+    nearby_tree_blocks: bool,
     scratch: Mutex<Option<Scratch<H>>>,
     /// Loose directory names already listed by a command that only shows.
     pub(super) listed: Mutex<super::probe::Loose<H>>,
 }
 impl<H: HashKind> ObjectStore<H> {
+    /// Retain nearby blocks for comparisons that alternate between two trees.
+    pub fn prefer_nearby_tree_blocks(&mut self) {
+        self.packs.nearby_tree_blocks = true;
+    }
+
     /// Configure a read-only command's MIDX diagnostics before its first
     /// lookup. Never reuse a snapshot built under another policy.
     pub fn configure_midx_reader(&mut self, enabled: bool, report: fn(&str)) -> Result<()> {
@@ -1751,6 +1757,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
         };
         let window = scratch.windows.slot(slot)?;
+        window.display_bodies = !VERIFY && self.packs.nearby_tree_blocks && output.is_some();
         if window.bind(&opened.stamp)
             && let Some(cache) = headers.as_mut()
         {

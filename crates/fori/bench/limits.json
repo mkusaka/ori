@@ -25,5 +25,37 @@
     "small/push-local-200": 109,
     "small/push-ssh-200": 110,
     "small/revert": 137
+  },
+  "git_instructions_percent_by_platform": {
+    "Linux aarch64": {
+      "middle/fetch-local-little": 100,
+      "middle/fetch-local-much": 81,
+      "middle/fetch-local-none": 81,
+      "middle/fetch-ssh-little": 100,
+      "middle/fetch-ssh-much": 81,
+      "middle/fetch-ssh-none": 91,
+      "middle/push-local-200": 102,
+      "middle/push-local-new": 108,
+      "middle/push-local-one": 108,
+      "middle/push-local-uptodate": 69,
+      "middle/push-ssh-200": 103,
+      "middle/push-ssh-new": 109,
+      "middle/push-ssh-one": 109,
+      "middle/push-ssh-uptodate": 81,
+      "small/fetch-local-little": 65,
+      "small/fetch-local-much": 71,
+      "small/fetch-local-none": 81,
+      "small/fetch-ssh-little": 66,
+      "small/fetch-ssh-much": 71,
+      "small/fetch-ssh-none": 91,
+      "small/push-local-200": 98,
+      "small/push-local-new": 87,
+      "small/push-local-one": 86,
+      "small/push-local-uptodate": 69,
+      "small/push-ssh-200": 98,
+      "small/push-ssh-new": 89,
+      "small/push-ssh-one": 89,
+      "small/push-ssh-uptodate": 81
+    }
   }
 }

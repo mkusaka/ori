@@ -127,7 +127,7 @@ fn repository<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<Exit
         o.paths = false;
         o.files.extend(decoded.split_inclusive(|b| *b == 0).filter_map(|s| s.strip_suffix(&[0])));
     }
-    let base = Snapshot::<H>::read(&layout.index_file)?;
+    let base = Snapshot::<H>::read_for_lookup(&layout.index_file)?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
     if o.write {
         cleaner = cleaner.for_add();

@@ -38,6 +38,16 @@ impl<'a> RepoPath<'a> {
 
     pub fn checked(bytes: &'a [u8], protect_hfs: bool, protect_ntfs: bool) -> Result<Self> {
         let invalid = || Error::invalid("invalid repository path");
+        // Tracked scans check one leaf at a time. Prove all three absent
+        // delimiters together instead of starting three searches per leaf.
+        if memchr::memchr3(0, b'/', b'\\', bytes).is_none() {
+            let git = if protect_ntfs { ntfs_git(bytes) } else { bytes.eq_ignore_ascii_case(b".git") };
+            return if matches!(bytes, b"" | b"." | b"..") || git || (protect_hfs && hfs_alias(bytes, b".git")) {
+                Err(invalid())
+            } else {
+                Ok(Self(bytes))
+            };
+        }
         if memchr::memchr(0, bytes).is_some() {
             return Err(invalid());
         }
@@ -160,21 +170,24 @@ fn component_checks_agree_with_the_unspecialized_walk() {
         ".\u{200d}git".as_bytes(),
         b"\xff",
     ];
-    for &a in parts {
-        for &b in parts {
-            let path = [a, b"/", b].concat();
-            for protect_hfs in [false, true] {
-                for protect_ntfs in [false, true] {
-                    let invalid = [a, b].into_iter().any(|part| {
-                        matches!(part, b"" | b"." | b"..")
-                            || part.contains(&0)
-                            || part.eq_ignore_ascii_case(b".git")
-                            || protect_ntfs && part.split(|&c| c == b'\\').any(ntfs_git)
-                            || protect_hfs && hfs_alias(part, b".git")
-                    });
-                    assert_eq!(RepoPath::checked(&path, protect_hfs, protect_ntfs).is_err(), invalid, "{path:?}");
-                }
+    let check = |path: &[u8]| {
+        for protect_hfs in [false, true] {
+            for protect_ntfs in [false, true] {
+                let invalid = path.split(|&c| c == b'/').any(|part| {
+                    matches!(part, b"" | b"." | b"..")
+                        || part.contains(&0)
+                        || part.eq_ignore_ascii_case(b".git")
+                        || protect_ntfs && part.split(|&c| c == b'\\').any(ntfs_git)
+                        || protect_hfs && hfs_alias(part, b".git")
+                });
+                assert_eq!(RepoPath::checked(path, protect_hfs, protect_ntfs).is_err(), invalid, "{path:?}");
             }
+        }
+    };
+    for &a in parts {
+        check(a);
+        for &b in parts {
+            check(&[a, b"/", b].concat());
         }
     }
 }

@@ -125,17 +125,22 @@ pub fn append_entry<H: HashKind>(out: &mut Vec<u8>, entry: TreeEntry<'_, H>) -> 
 fn tree_mode(data: &[u8]) -> Option<(u32, &[u8])> {
     #[cfg(test)]
     walk::PARSES.set(walk::PARSES.get() + 1);
-    if let Some((digits, rest)) = data.split_first_chunk::<7>() {
-        match digits {
-            b"100644 " => return Some((0o100644, rest)),
-            b"100755 " => return Some((0o100755, rest)),
-            b"120000 " => return Some((0o120000, rest)),
-            b"160000 " => return Some((0o160000, rest)),
+    if let Some(digits) = data.first_chunk::<8>() {
+        const REGULAR: u64 = u64::from_le_bytes(*b"100644 \0");
+        const EXEC: u64 = u64::from_le_bytes(*b"100755 \0");
+        const LINK: u64 = u64::from_le_bytes(*b"120000 \0");
+        const GITLINK: u64 = u64::from_le_bytes(*b"160000 \0");
+        let word = u64::from_le_bytes(*digits);
+        match word & 0x00ff_ffff_ffff_ffff {
+            REGULAR => return Some((0o100644, &data[7..])),
+            EXEC => return Some((0o100755, &data[7..])),
+            LINK => return Some((0o120000, &data[7..])),
+            GITLINK => return Some((0o160000, &data[7..])),
             _ => (),
         }
-    }
-    if let Some(rest) = data.strip_prefix(b"40000 ") {
-        return Some((DIRECTORY, rest));
+        if word & 0x0000_ffff_ffff_ffff == u64::from_le_bytes(*b"40000 \0\0") {
+            return Some((DIRECTORY, &data[6..]));
+        }
     }
     // Preserve checked normalization of historical modes and leading zeros.
     let mut raw = 0u32;
@@ -158,6 +163,28 @@ fn tree_mode(data: &[u8]) -> Option<(u32, &[u8])> {
         _ => return None,
     };
     Some((mode, bytes.as_slice()))
+}
+
+#[test]
+fn tree_modes_match_exact_spellings_and_normalize_historical_modes() {
+    for (wire, mode) in [
+        (b"100644 ".as_slice(), 0o100644),
+        (b"100755 ", 0o100755),
+        (b"120000 ", 0o120000),
+        (b"160000 ", 0o160000),
+        (b"40000 ", DIRECTORY),
+        (b"040000 ", DIRECTORY),
+        (b"100600 ", 0o100644),
+    ] {
+        assert_eq!(tree_mode(wire), Some((mode, b"".as_slice())));
+        for end in [0, b'a', 255] {
+            let data = [wire, &[end, b'/']].concat();
+            assert_eq!(tree_mode(&data), Some((mode, &[end, b'/'][..])));
+        }
+    }
+    for wire in [b"1006440 name".as_slice(), b"1006448 name", b"400000 name", b"7777777777777777 name"] {
+        assert!(tree_mode(wire).is_none(), "{wire:?}");
+    }
 }
 
 fn tree_name_end(data: &[u8]) -> Option<usize> {

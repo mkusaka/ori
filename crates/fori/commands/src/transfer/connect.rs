@@ -1,7 +1,7 @@
 //! Check fetched closures against refs captured before any objects arrive.
 use crate::{Context, ranges};
 use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
-use fori_history::{History, Overrides, Peel, peel};
+use fori_history::{Commit, History, Overrides, Peel, peel};
 use fori_odb::{ObjectStore, Reader};
 use fori_refs::{RefName, RefStore};
 use std::collections::{BTreeSet, HashSet};
@@ -104,7 +104,18 @@ impl<H: HashKind> Snapshot<H> {
         }
         let mut trees = self.trees.clone();
         let mut seen = self.other.clone();
-        if !self.commits.is_empty() && !positives.is_empty() {
+        if let ([base], [tip]) = (self.commits.as_slice(), positives.as_slice())
+            && tips == positives
+            && cut.is_empty()
+            && deferred.as_ref().is_some_and(|links| links.contains(&(*base, ObjectKind::Commit)))
+            && let Some(tree) = direct_boundary(&mut reader, *tip, *base, &mut data)
+        {
+            // An exact local-ref parent already proves the commit boundary.
+            // Its tree and every incoming/deferred link still go through the same checks.
+            seen.insert((*base, ObjectKind::Commit));
+            trees.push(tree);
+            fori_core::trace::number("fetch", "direct_ref_boundary", 1);
+        } else if !self.commits.is_empty() && !positives.is_empty() {
             let graph = ranges::commit_graph(ctx, &overrides)?;
             let (_, edges) = History::with_graph(store, overrides, graph).transfer_range(&positives, &self.commits)?;
             for edge in edges {
@@ -158,6 +169,25 @@ impl<H: HashKind> Snapshot<H> {
         }
         Ok(())
     }
+}
+
+// Use only verified stored commits: tags, merges, other refs, graph hints
+// and shallow cuts cannot establish this one-edge proof.
+fn direct_boundary<H: HashKind>(
+    reader: &mut Reader<'_, H>,
+    tip: Id<H>,
+    base: Id<H>,
+    data: &mut Vec<u8>,
+) -> Option<Id<H>> {
+    if tip == base || reader.stored_body(&tip, data).ok()? != ObjectKind::Commit {
+        return None;
+    }
+    if !Commit::<H>::parse(data).ok()?.parents().eq([base])
+        || reader.stored_body(&base, data).ok()? != ObjectKind::Commit
+    {
+        return None;
+    }
+    Some(Commit::<H>::parse(data).ok()?.tree)
 }
 
 /// A missing excluded tree still marks its own ID, but proves nothing about its children.

@@ -36,7 +36,9 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
     let objects = ctx.objects::<H>()?;
     let store = Store(&objects);
     let path = &ctx.repo.layout.index_file;
-    let snapshot = Snapshot::<H>::read(path)?;
+    // Keep racy slots for a possible write-back, but directory ranges are
+    // only needed on demand for a directory/file conflict.
+    let snapshot = Snapshot::<H>::read_for_scan(path)?;
     verify(&snapshot.index)?;
     let id = if let Some(lock) = LockedIndex::optional(ctx, snapshot) {
         if let Some(root) = cached_root(&lock.base().index, &objects)? {
@@ -52,7 +54,7 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
             id
         }
     } else {
-        let index = Snapshot::<H>::read(path)?;
+        let index = Snapshot::<H>::read_for_lookup(path)?;
         verify(&index.index)?;
         subtree(&store, crate::stage::index_tree(&objects, &index.index)?, prefix)?
     };

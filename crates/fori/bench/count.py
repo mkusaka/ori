@@ -377,10 +377,12 @@ def report(current, previous, limits):
     # Cachegrind follows child processes on Linux; Darwin time -l does not.
     # The same Linux run counts Git too, so no earlier artifact is needed.
     ceilings = limits["git_instructions_percent"]
+    local_ceilings = limits.get("git_instructions_percent_by_platform", {}).get(current["platform"], {})
     for name, arms in (current["rows"].items() if linux else ()):
         ours, git = (arms.get(s, {}).get("instructions") for s in ("fori", "git"))
         if ours and git:
             limit = ceilings.get(name, ceilings["default"])
+            limit = min(limit, local_ceilings.get(name, limit))
             if 100 * ours > limit * git:
                 failures.append(
                     f"{name} instructions: {100 * ours / git:.0f}% of Git, limit {limit}%"
