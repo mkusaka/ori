@@ -27,6 +27,7 @@ struct Options<'a> {
     merge: bool,
     reset: bool,
     dry_run: bool,
+    preserve_staged: bool,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -35,13 +36,22 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut empty = false;
     let mut index_only = false;
     let mut literal = false;
-    for arg in args {
-        let arg = arg.as_bytes();
+    let mut args = args.iter().map(|arg| arg.as_bytes());
+    while let Some(arg) = args.next() {
         if !literal && arg.starts_with(b"-") {
             match arg {
                 b"--" | b"--end-of-options" => literal = true,
                 b"--empty" | b"--no-empty" => empty = arg == b"--empty",
                 b"--quiet" | b"--no-quiet" | b"-q" => (),
+                flags if flags.len() > 2 && flags[1..].iter().all(|b| matches!(b, b'm' | b'i' | b'u' | b'n')) => {
+                    opts.merge |= flags.contains(&b'm');
+                    index_only |= flags.contains(&b'i');
+                    opts.update |= flags.contains(&b'u');
+                    opts.dry_run |= flags.contains(&b'n');
+                }
+                b"--prefix" if opts.prefix.is_none() => {
+                    opts.prefix = Some(args.next().ok_or_else(|| Error::invalid("missing read-tree prefix"))?);
+                }
                 value if value.starts_with(b"--prefix=") && opts.prefix.is_none() => {
                     opts.prefix = value.strip_prefix(b"--prefix=")
                 }
@@ -52,14 +62,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"-m" => opts.merge = true,
                 b"--aggressive" | b"--no-aggressive" => opts.aggressive = arg == b"--aggressive",
                 b"-u" => opts.update = true,
-                b"-mu" | b"-um" => {
-                    opts.update = true;
-                    opts.merge = true;
-                }
-                b"-mi" | b"-im" => {
-                    opts.merge = true;
-                    index_only = true;
-                }
                 b"--dry-run" | b"--no-dry-run" | b"-n" => opts.dry_run = arg != b"--no-dry-run",
                 _ => return Err(Error::unsupported("read-tree option")),
             }
@@ -73,8 +75,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     opts.recurse = recurse;
     let sparse = opts.update && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     if opts.prefix.is_some() {
-        if !opts.update
-            || opts.merge
+        if opts.merge
             || opts.reset
             || opts.recurse
             || opts.aggressive
@@ -88,13 +89,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.update && (index_only || !(opts.merge || opts.reset)) {
         return Err(Error::invalid("invalid read-tree -u combination"));
     }
-    if !opts.earlier.is_empty() && (!opts.merge || opts.earlier.len() > 2) {
+    if !opts.earlier.is_empty() && (!(opts.merge || opts.reset) || opts.earlier.len() > 2) {
         return Err(Error::unsupported("read-tree combination"));
     }
     if opts.update
-        && (opts.dry_run
-            || sparse && (opts.reset || opts.recurse || opts.aggressive)
-            || opts.earlier.len() > 1 && opts.recurse)
+        && (opts.dry_run && opts.recurse
+            || sparse && (opts.recurse || opts.aggressive)
+            || (opts.earlier.len() > 1 || opts.reset && !opts.earlier.is_empty()) && opts.recurse)
     {
         return Err(Error::unsupported("read-tree worktree options"));
     }
@@ -139,10 +140,7 @@ fn command<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStat
         }
         Ok(())
     };
-    if opts.reset || opts.recurse != ctx.repo.config.boolean("submodule.recurse", false)? {
-        return apply::<H>(ctx, opts, Some(&verify));
-    }
-    guarded_update(ctx, OsStr::from_bytes(target), &verify)
+    apply::<H>(ctx, opts, Some(&verify))
 }
 
 /// One-tree `-u -m` for callers that observed the checkout before running callbacks.
@@ -151,7 +149,14 @@ pub(crate) fn guarded_update(ctx: &Context<'_>, target: &OsStr, verify: &dyn Fn(
     if recurse && ctx.repo.config.boolean("core.sparsecheckout", false)? {
         return Err(Error::unsupported("read-tree worktree options"));
     }
-    let opts = Options { tree: Some(target.as_bytes()), update: true, merge: true, recurse, ..Options::default() };
+    let opts = Options {
+        tree: Some(target.as_bytes()),
+        update: true,
+        merge: true,
+        recurse,
+        preserve_staged: true,
+        ..Options::default()
+    };
     match ctx.repo.layout.format {
         Format::Sha1 => apply::<Sha1>(ctx, opts, Some(verify)),
         Format::Sha256 => apply::<Sha256>(ctx, opts, Some(verify)),
@@ -178,36 +183,48 @@ fn apply<H: HashKind>(
     let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
     let mut earlier =
         opts.earlier.iter().map(|name| tree(name).map(|id| (id != empty).then_some(id))).collect::<Result<Vec<_>>>()?;
+    if let Some(prefix) = opts.prefix
+        && !(opts.update && config.boolean("core.sparsecheckout", false)? && config.boolean("index.sparse", false)?)
+    {
+        return prefix_update(
+            ctx,
+            &objects,
+            root.ok_or_else(|| Error::invalid("missing checkout tree"))?,
+            prefix,
+            hfs,
+            &opts,
+        );
+    }
     if opts.update {
         use crate::switch::{Operation, unpack_transition};
         let op = if opts.reset {
             Operation::UnpackReset
         } else if earlier.is_empty() && config.boolean("core.sparsecheckout", false)? {
-            Operation::Reapply
+            if opts.preserve_staged { Operation::Reapply } else { Operation::UnpackSparseUpdate }
         } else if earlier.is_empty() {
             Operation::UnpackOne
         } else {
             Operation::UnpackTwo
         };
         let to = root.ok_or_else(|| Error::invalid("missing checkout tree"))?;
-        if config.boolean("core.sparsecheckout", false)? && config.boolean("index.sparse", false)? {
-            return sparse_update(ctx, &objects, &earlier, to, opts.prefix, verify);
+        if !opts.reset && config.boolean("core.sparsecheckout", false)? && config.boolean("index.sparse", false)? {
+            return sparse_update(ctx, &objects, &earlier, to, &opts, verify);
         }
-        if let Some(prefix) = opts.prefix {
-            return prefix_update(ctx, &objects, to, prefix, hfs);
-        }
-        if earlier.len() == 2 || !earlier.is_empty() && config.boolean("core.sparsecheckout", false)? {
+        if earlier.len() == 2 || !earlier.is_empty() && (opts.reset || config.boolean("core.sparsecheckout", false)?) {
             let ours = earlier.pop().flatten();
             return multi(ctx, &objects, earlier.pop(), ours, root.filter(|id| *id != empty), &opts);
         }
         let from = earlier.pop().flatten();
-        let applied = unpack_transition(ctx, &objects, from, to, op, opts.recurse, verify)?;
+        let applied = unpack_transition(ctx, &objects, from, to, op, (opts.recurse, opts.dry_run), verify)?;
         return if applied { Ok(ExitStatus::Success) } else { Ok(ExitStatus::Fatal) };
     }
     let root = root.filter(|id| *id != empty);
     if !earlier.is_empty() {
         let ours = earlier.pop().flatten();
         return multi(ctx, &objects, earlier.pop(), ours, root, &opts);
+    }
+    if opts.verify_worktree {
+        return multi(ctx, &objects, None, None, root, &opts);
     }
     let store = Store(&objects).materialize(ctx)?;
     let snapshot =
@@ -251,11 +268,6 @@ fn apply<H: HashKind>(
     if !replace {
         remove_until(&mut cursor, &mut current, None, &mut updates, opts.merge)?;
     }
-    // Unchanged entries survive one-tree merges even with local edits.
-    // Only replacements and removals need worktree verification.
-    if opts.verify_worktree && !updates.is_empty() {
-        return Err(Error::unsupported("read-tree worktree verification"));
-    }
     updates.force_write = true;
     updates.discard_undo = true;
     updates.updated_workdir = true;
@@ -283,37 +295,40 @@ fn prefix_update<H: HashKind>(
     root: Id<H>,
     prefix: &[u8],
     hfs: bool,
+    opts: &Options<'_>,
 ) -> Result<ExitStatus> {
     use crate::checkout_index;
     use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
+    if prefix.starts_with(b"/") {
+        return Err(Error::invalid("read-tree prefix cannot start with '/'"));
+    }
     let prefix = prefix.strip_suffix(b"/").unwrap_or(prefix);
-    let path = RepoPath::checked(prefix, hfs, true)?;
+    let path = (!prefix.is_empty()).then(|| RepoPath::checked(prefix, hfs, true)).transpose()?;
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if path.is_none() && (opts.update || !snapshot.index.is_empty()) {
+        return Err(Error::unsupported("read-tree empty prefix with existing destinations"));
+    }
+    if !opts.update && opts.verify_worktree {
+        ctx.root()?;
+    }
     crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
-    let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     if !ctx.repo.layout.prefix.is_empty()
         || snapshot.index.extension(b"sdir").is_some()
         || snapshot.index.conflicts().len() != 0
         || !snapshot.index.directory(prefix).is_empty()
-        || work.blocker(path)?.is_some()
     {
         return Err(Error::unsupported("occupied or unsafe read-tree prefix"));
     }
-    // Failed publication can leave empty parent directories. Reuse them,
-    // but never delete a file or directory to make room for an addition.
-    let present = work.stat(path)?;
-    if let Some(file) = present
-        && (file.mode & 0o170000 != DIRECTORY || !work.vacant_after(path, |_| false)?)
-    {
-        return Err(Error::unsupported("occupied read-tree prefix"));
-    }
     let mut cursor = snapshot.index.cursor();
-    for end in prefix.iter().enumerate().filter_map(|(i, &b)| (b == b'/').then_some(i)).chain([prefix.len()]) {
+    for end in
+        prefix.iter().enumerate().filter_map(|(i, &b)| (b == b'/').then_some(i)).chain(path.map(|_| prefix.len()))
+    {
         if cursor.get(&prefix[..end], 0)?.is_some() {
             return Err(Error::unsupported("tracked read-tree prefix"));
         }
     }
-    let refreshed = checkout_index::promised(ctx, objects, || Ok(vec![root]))?;
+    let refreshed =
+        if opts.update && !opts.dry_run { checkout_index::promised(ctx, objects, || Ok(vec![root]))? } else { None };
     let objects = refreshed.as_ref().unwrap_or(objects);
     let trees = Store(objects).materialize(ctx)?;
     if !trees.can_skip_subtrees() {
@@ -321,17 +336,61 @@ fn prefix_update<H: HashKind>(
     }
     let mut rows = crate::restore::Leaves::default();
     let mut prefixed = prefix.to_vec();
-    prefixed.push(b'/');
+    if path.is_some() {
+        prefixed.push(b'/');
+    }
     let base_len = prefixed.len();
     unpack(&trees, Some(root), |name, item| {
-        if !matches!(item.mode, 0o100644 | 0o100755) || name.rsplit(|&b| b == b'/').next() == Some(b".gitattributes") {
+        if opts.update
+            && (!matches!(item.mode, 0o100644 | 0o100755)
+                || name.rsplit(|&b| b == b'/').next() == Some(b".gitattributes"))
+        {
             return Err(Error::unsupported("unsafe prefixed read-tree entry"));
         }
         prefixed.truncate(base_len);
         prefixed.extend_from_slice(name);
+        let path = RepoPath::checked(&prefixed, hfs, true)?;
+        if item.mode == 0o120000 {
+            path.check_symlink(hfs, true)?;
+        }
         rows.push(&prefixed, item);
         Ok(())
     })?;
+    if !opts.update {
+        if !opts.dry_run {
+            let mut updates = Updates::for_image(&snapshot);
+            updates.force_write = true;
+            updates.discard_undo = true;
+            for i in 0.. {
+                let Some((name, item)) = rows.get(i)? else { break };
+                updates.push(name, Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
+            }
+            if !snapshot.index.racy().is_empty() && ctx.repo.layout.worktree.is_some() {
+                let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
+                crate::effects::index::preflight_racy(&snapshot, &mut cleaner)?;
+            }
+            let projected = updates.project(ctx, &snapshot)?;
+            let cache =
+                crate::switch::repair_cache(&Store(objects), &projected.splice(&[], &Default::default())?, None)?;
+            let mut checked = LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?;
+            checked.prime(ctx, &cache)?;
+            checked.publish(ctx)?;
+        }
+        return Ok(ExitStatus::Success);
+    }
+    let path = path.ok_or_else(|| Error::invalid("missing read-tree working prefix"))?;
+    let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    // Failed publication can leave empty parent directories. Reuse them,
+    // but never delete a file or directory to make room for an addition.
+    if work.blocker(path)?.is_some() {
+        return Err(Error::unsupported("occupied read-tree prefix"));
+    }
+    let present = work.stat(path)?;
+    if present.is_some_and(|file| file.mode & 0o170000 != DIRECTORY)
+        || present.is_some() && !work.vacant_after(path, |_| false)?
+    {
+        return Err(Error::unsupported("occupied read-tree prefix"));
+    }
     let mut paths = Vec::new();
     while let Some((name, item)) = rows.get(paths.len())? {
         let path = RepoPath::checked(name, hfs, true)?;
@@ -341,6 +400,9 @@ fn prefix_update<H: HashKind>(
         return Err(Error::unsupported("unsafe prefixed read-tree addition"));
     };
     crate::effects::index::check_checkout(ctx, &plan)?;
+    if opts.dry_run {
+        return Ok(ExitStatus::Success);
+    }
     let mut attrs = fori_work::Cleaner::prefix_attributes(
         &ctx.repo,
         &snapshot.index,
@@ -421,9 +483,10 @@ fn sparse_update<H: HashKind>(
     objects: &fori_odb::ObjectStore<H>,
     earlier: &[Option<Id<H>>],
     theirs: Id<H>,
-    prefix: Option<&[u8]>,
+    opts: &Options<'_>,
     verify: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<ExitStatus> {
+    let prefix = opts.prefix;
     use crate::merge::preflight;
     use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
     let head =
@@ -437,7 +500,7 @@ fn sparse_update<H: HashKind>(
             None,
             theirs,
             crate::switch::Operation::Reapply,
-            false,
+            (false, opts.dry_run),
             verify,
         )?;
         return Ok(if applied { ExitStatus::Success } else { ExitStatus::Fatal });
@@ -573,6 +636,9 @@ fn sparse_update<H: HashKind>(
         return Err(Error::unsupported("unsafe sparse read-tree addition"));
     };
     crate::effects::index::check_checkout(ctx, &plan)?;
+    if opts.dry_run {
+        return Ok(ExitStatus::Success);
+    }
     let prepared = crate::checkout_index::prepare_paths(ctx, objects, &snapshot, None, &plan, true)?;
     if prepared.has_filters() {
         return Err(Error::unsupported("filtered sparse read-tree"));
@@ -655,8 +721,17 @@ fn multi<H: HashKind>(
     use fori_work::checkout::{Change, Decision, Disk, Mode, PathState, Trees, Worktree, plan};
     let store = &Store(objects).materialize(ctx)?;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if snapshot.index.conflicts().len() != 0 {
+    if snapshot.index.conflicts().len() != 0 && !opts.reset {
         return Err(Error::invalid("you need to resolve your current index first"));
+    }
+    let mut entry_names = Vec::new();
+    // The lock consumes the snapshot. Keep names of conflict rows that might
+    // need removal even when none of the input trees mentions them.
+    for slot in snapshot.index.conflicts() {
+        let name = snapshot.index.entry(slot)?.path;
+        if entry_names.last().is_none_or(|prev: &Vec<u8>| prev.as_slice() != name) {
+            entry_names.push(name.to_vec());
+        }
     }
     let mut paths = Vec::new();
     let mut observed = std::collections::BTreeMap::new();
@@ -709,9 +784,10 @@ fn multi<H: HashKind>(
         let old = take(b, &mut j);
         let target = take(c, &mut k);
         let cached = entry.filter(|e| e.path == path);
-        if cached.is_some() {
+        while entry.is_some_and(|e| e.path == path) {
             entry = cursor.advance()?;
         }
+        let conflicted = cached.is_some_and(|e| e.stage != 0);
         let excluded = sparse.as_ref().is_some_and(|(rules, _)| !rules.includes(path));
         if cached.is_some_and(|e| e.flags.skip_worktree != excluded || e.flags.intent_to_add) {
             return Err(Error::unsupported("read-tree special flags"));
@@ -736,6 +812,8 @@ fn multi<H: HashKind>(
                 theirs_directory: target.is_none() && old.is_some() && directory(&right, c, k)?,
                 aggressive: opts.aggressive,
             }
+        } else if opts.earlier.is_empty() {
+            Trees::One
         } else {
             Trees::Two { old, initial: snapshot.metadata.is_none() }
         };
@@ -752,7 +830,7 @@ fn multi<H: HashKind>(
                 fori_index::Flags { skip_worktree: excluded, ..Default::default() },
             )
         };
-        let change = match state.decide(Mode::IndexOnly) {
+        let change = match if conflicted { Ok(Change::Replace(target)) } else { state.decide(Mode::IndexOnly) } {
             Ok(change) => change,
             Err(_) if opts.update => {
                 eprintln!(
@@ -792,15 +870,18 @@ fn multi<H: HashKind>(
                 return Err(Error::unsupported("read-tree special worktree entry"));
             }
             if let Some(file) = cleaner.stat(path)? {
+                if opts.reset && file.mode & 0o170000 != 0o100000 {
+                    return Err(Error::unsupported("obstructed read-tree reset"));
+                }
                 if opts.update && matches!(change, Change::Replace(_)) {
-                    disk = Disk::Clean;
+                    disk = if conflicted { Disk::Modified } else { Disk::Clean };
                     observed.insert(path.to_vec(), file);
                 }
                 let status = e.stat.compare(e.mode, &file.stat, file.mode, *policy, e.id == empty, false);
                 // Unlike a refresh, verify_uptodate rejects even a pure
                 // stat change. Only a racy match needs a content check.
                 let mut clean = status == fori_index::Comparison::Clean;
-                if clean && e.stat.is_racy(e.mode, snapshot.timestamp(), policy.nanoseconds) {
+                if !opts.reset && clean && e.stat.is_racy(e.mode, snapshot.timestamp(), policy.nanoseconds) {
                     if cleaner.would_convert(path)? {
                         return Err(Error::unsupported("read-tree racy conversion"));
                     }
@@ -808,7 +889,7 @@ fn multi<H: HashKind>(
                     cleaner.read(path, &file, &mut contents)?;
                     clean = fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, &contents)? == e.id;
                 }
-                if !clean {
+                if !opts.reset && !clean {
                     eprintln!("error: Entry '{}' not uptodate. Cannot merge.", String::from_utf8_lossy(path));
                     return Ok(ExitStatus::Fatal);
                 }
@@ -823,12 +904,25 @@ fn multi<H: HashKind>(
                 .into_iter()
                 .flatten()
                 .find(|e| e.0 == path)
-                .ok_or_else(|| Error::invalid("missing read-tree path"))?
-                .0;
+                .map(|e| e.0)
+                .or_else(|| {
+                    entry_names
+                        .binary_search_by(|name| name.as_slice().cmp(path))
+                        .ok()
+                        .and_then(|i| entry_names.get(i))
+                        .map(Vec::as_slice)
+                })
+                .ok_or_else(|| Error::invalid("missing read-tree path"))?;
             let path = RepoPath::new(name)?;
-            if index.is_none() && work.stat(path)?.is_some() {
-                crate::switch::report_untracked(name, false);
-                return Ok(ExitStatus::Fatal);
+            if index.is_none()
+                && let Some(file) = work.stat(path)?
+            {
+                if !opts.reset || file.mode & 0o170000 != 0o100000 {
+                    crate::switch::report_untracked(name, false);
+                    return Ok(ExitStatus::Fatal);
+                }
+                disk = Disk::Clean;
+                observed.insert(name.to_vec(), file);
             }
             paths.push(PathState { path, trees: Trees::One, index, target: next, disk });
         }
@@ -851,7 +945,8 @@ fn multi<H: HashKind>(
         }
     }
     if let Some(mut work) = work {
-        let Decision::Ready(mut plan) = plan(paths, Mode::Protect { overwrite_ignored: false })? else {
+        let mode = if opts.reset { Mode::Discard } else { Mode::Protect { overwrite_ignored: false } };
+        let Decision::Ready(mut plan) = plan(paths, mode)? else {
             return Err(Error::unsupported("unsafe read-tree checkout"));
         };
         for name in &plan.removals {
@@ -859,6 +954,9 @@ fn multi<H: HashKind>(
             plan.expected.push(Some(*stat));
         }
         crate::effects::index::check_checkout(ctx, &plan)?;
+        if opts.dry_run {
+            return Ok(ExitStatus::Success);
+        }
         let blobs =
             checkout_index::promised(ctx, objects, || Ok(plan.files.iter().map(|(_, item)| item.id).collect()))?;
         let objects = blobs.as_ref().unwrap_or(objects);

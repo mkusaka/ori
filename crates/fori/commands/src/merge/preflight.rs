@@ -190,7 +190,7 @@ pub(crate) fn sparse_pull<H: HashKind>(
     }
     let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
     if snapshot.index.extension(b"sdir").is_some()
-        && crate::switch::sparse_target(ctx, objects, &work, &snapshot, new)?.is_none()
+        && crate::switch::sparse_target(ctx, objects, &work, &snapshot, new, None)?.is_none()
     {
         return Err(Error::unsupported("pull changes a sparse boundary"));
     }

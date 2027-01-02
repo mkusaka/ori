@@ -26,15 +26,16 @@ struct Options<'a> {
     nul: bool,
     ignore_skip: bool,
     stage: u8,
+    all_stages: bool,
+    temp: bool,
+    prefix: Option<&'a [u8]>,
     paths: Vec<&'a [u8]>,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut args = Flags::with_dash_operand(args);
-    let mut prefix = false;
     let mut temp = None;
-    let mut all_stages = false;
     while let Some(arg) = args.next_with_end_of_options() {
         match arg {
             Argument::Operand(path) => opts.paths.push(path.as_bytes()),
@@ -76,10 +77,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         return Ok(ExitStatus::Usage);
                     };
                     if name == b"prefix" {
-                        prefix = !value.is_empty();
+                        opts.prefix = (!value.is_empty()).then_some(value);
                     } else {
-                        all_stages = value == b"all";
-                        if !all_stages {
+                        opts.all_stages = value == b"all";
+                        if !opts.all_stages {
                             opts.stage = stage(value)?;
                         }
                     }
@@ -100,7 +101,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     b"index" => opts.update = enabled,
                     b"stdin" => opts.stdin = enabled,
                     b"temp" => temp = Some(enabled),
-                    b"prefix" => prefix = false,
+                    b"prefix" => opts.prefix = None,
                     _ => return Err(Error::unsupported("checkout-index option")),
                 }
             }
@@ -111,12 +112,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     // Only the final option values select the output mode.
-    if all_stages && temp == Some(false) {
+    if opts.all_stages && temp == Some(false) {
         return Err(Error::invalid("options '--stage=all' and '--no-temp' cannot be used together"));
     }
-    if all_stages || temp == Some(true) || prefix {
-        return Err(Error::unsupported("checkout-index temporary or prefixed output"));
-    }
+    opts.temp = opts.all_stages || temp == Some(true);
+    opts.update &= !opts.temp && opts.prefix.is_none();
     if opts.all && !opts.paths.is_empty() {
         return Err(Error::invalid("git checkout-index: don't mix '--all' and explicit filenames"));
     }
@@ -278,7 +278,7 @@ impl Problem {
     }
 }
 
-fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+fn checkout<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let mut tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let names = if opts.stdin {
         stdin_paths(ctx, opts.nul)?
@@ -370,13 +370,34 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     if opts.all {
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
-            if entry.stage == opts.stage && entry.path.starts_with(prefix) && selected(entry)? {
+            if (if opts.all_stages { entry.stage != 0 } else { entry.stage == opts.stage })
+                && entry.path.starts_with(prefix)
+                && selected(entry)?
+            {
                 entries.push((entries.len(), entry));
             }
         }
     } else {
         let mut cursor = base.index.cursor();
         for (i, path) in names.iter().enumerate() {
+            if opts.all_stages {
+                let mut found = false;
+                for stage in 0..=3 {
+                    if let Some(e) = cursor.get(path, stage)? {
+                        found = true;
+                        if stage != 0 && selected(e)? {
+                            entries.push((i, e));
+                        }
+                    }
+                }
+                if !found {
+                    status = ExitStatus::Failure;
+                    if !opts.quiet {
+                        problems[i] = Some(Problem::Missing);
+                    }
+                }
+                continue;
+            }
             let entry = cursor.get(path, opts.stage)?;
             if let Some(e) = entry
                 && selected(e)?
@@ -404,6 +425,35 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             }
         }
         entries.sort_unstable_by_key(|(i, entry)| (entry.path, *i));
+    }
+    if opts.temp {
+        for (name, problem) in names.iter().zip(problems) {
+            if let Some(problem) = problem {
+                problem.report(name)?;
+            }
+        }
+        entries.sort_by_key(|(position, entry)| (*position, entry.stage));
+        return temporary(ctx, base, entries, &opts, status);
+    }
+    let mut destination_prefix = None;
+    let mut destinations = Vec::new();
+    if let Some(output) = opts.prefix {
+        let (root, prefix) = prefix_root(ctx, output)?;
+        tree = Worktree::open(root, &ctx.repo.config)?;
+        let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+        let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
+        for (_, entry) in &entries {
+            let name = [prefix, entry.path].concat();
+            let path = RepoPath::checked(&name, hfs, ntfs)?;
+            if entry.mode == 0o120000 {
+                path.check_symlink(hfs, ntfs)?;
+            }
+            if tree.blocker(path)?.is_some() {
+                return Err(Error::invalid("checkout-index prefix crosses a non-directory"));
+            }
+            destinations.push(name);
+        }
+        destination_prefix = Some(prefix);
     }
     if opts.force && (cfg!(target_os = "macos") || ctx.repo.config.boolean("core.ignorecase", false)?) {
         check_link_aliases(&entries)?;
@@ -456,8 +506,8 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         }
         Ok(())
     };
-    for (i, entry) in entries {
-        let path = RepoPath::new(entry.path)?;
+    for (pos, (i, entry)) in entries.into_iter().enumerate() {
+        let path = RepoPath::new(destinations.get(pos).map_or(entry.path, Vec::as_slice))?;
         // An earlier occurrence creates the leaf. Only -u refreshes the cached
         // stat for the next occurrence to recognize it as already up to date.
         if paths.last().is_some_and(|prior| prior.path == path) {
@@ -467,7 +517,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             continue;
         }
         let actual = match probe(path) {
-            Err(error) if opts.force => {
+            Err(error) if opts.force && destination_prefix.is_none() => {
                 let Some(parent) = tree.blocker(path)? else { return Err(error) };
                 if !opts.existing && !blockers.contains_key(&parent) {
                     let Some(file) = tree.stat(parent)? else { return Err(error) };
@@ -485,8 +535,9 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             None if opts.existing => continue,
             None => Disk::Missing,
             Some(actual) => {
-                if entry.stat.compare(entry.mode, &actual.stat, actual.mode, policy, entry.id == empty, false)
-                    == Comparison::Clean
+                if destination_prefix.is_none()
+                    && entry.stat.compare(entry.mode, &actual.stat, actual.mode, policy, entry.id == empty, false)
+                        == Comparison::Clean
                 {
                     if !entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) {
                         continue;
@@ -505,6 +556,9 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
                 if actual.mode & 0o170000 == 0o040000 {
                     if entry.mode == 0o160000 {
                         continue;
+                    }
+                    if destination_prefix.is_some() {
+                        return Err(Error::unsupported("checkout-index prefix would replace a directory"));
                     }
                     tree.displace(path, &mut displaced)?;
                 }
@@ -542,8 +596,30 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         incoming: first.into_iter().filter_map(|(dir, (_, id))| Some((dir.to_vec(), id?))).collect(),
         endings: Vec::new(),
     };
-    let rules_for_paths = Rules::Paths(&inputs.incoming, &mut inputs.endings);
-    let mut prepared = prepare_planned(ctx, &store, base, None, &plan, rules_for_paths)?;
+    let mut prepared = if let Some(prefix) = destination_prefix {
+        let source = plan
+            .files
+            .iter()
+            .map(|(path, item)| {
+                let name =
+                    path.as_bytes().strip_prefix(prefix).ok_or_else(|| Error::invalid("missing output prefix"))?;
+                Ok((RepoPath::new(name)?, *item))
+            })
+            .collect::<Result<_>>()?;
+        let output = std::mem::replace(&mut plan.files, source);
+        let mut prepared = prepare_planned(ctx, &store, base, None, &plan, Rules::Indexed)?;
+        prepared.check_blobs(&store, &plan)?;
+        let objects = prepared.refreshed.take();
+        prepared.prefilter(ctx, base, &plan, |id, data| {
+            crate::merge::read_blob(objects.as_ref().unwrap_or(&store), id, data)
+        })?;
+        prepared.refreshed = objects;
+        plan.files = output;
+        prepared
+    } else {
+        let rules = Rules::Paths(&inputs.incoming, &mut inputs.endings);
+        prepare_planned(ctx, &store, base, None, &plan, rules)?
+    };
     prepared.delay = false;
     if opts.update {
         crate::effects::index::preflight_racy(base, &mut cleaner)?;
@@ -572,6 +648,9 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     }
     let local = crate::restore::can_save_inputs(&plan);
     let guarded = local || plan.removals.is_empty();
+    if destination_prefix.is_some() && !guarded {
+        return Err(Error::unsupported("checkout-index prefix cannot retain the preimage"));
+    }
     let mut check = guarded.then(|| {
         prepared.remember_outputs();
         crate::restore::output_check(&plan, &[], false)
@@ -659,6 +738,125 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         cleanup(ctx, &tree, &stats);
     }
     crate::restore::finish_inputs(&mut tree, publish, result)?;
+    Ok(status)
+}
+
+fn prefix_root<'a, 'b>(ctx: &'b Context<'_>, raw: &'a [u8]) -> Result<(&'b std::path::Path, &'a [u8])> {
+    if let Some(name) = raw.strip_prefix(b"/") {
+        return Ok((std::path::Path::new("/"), name));
+    }
+    let mut name = raw;
+    while let Some(rest) = name.strip_prefix(b"./") {
+        name = rest;
+    }
+    Ok((ctx.root()?, name))
+}
+
+fn temporary<H: HashKind>(
+    ctx: &mut Context<'_>,
+    base: &Snapshot<H>,
+    entries: Vec<(usize, fori_index::Entry<'_, H>)>,
+    opts: &Options<'_>,
+    status: ExitStatus,
+) -> Result<ExitStatus> {
+    let store = ctx.objects::<H>()?;
+    let mut failed = false;
+    for (_, entry) in &entries {
+        let name = String::from_utf8_lossy(entry.path);
+        if entry.mode == 0o160000 {
+            eprintln!("error: cannot create temporary submodule {name}");
+            failed = true;
+        } else if let Err(err) = store.header(&entry.id) {
+            if !matches!(err.reason(), fori_core::Reason::Missing(_)) {
+                return Err(err);
+            }
+            let id = entry.id;
+            eprintln!("error: unable to read sha1 file of {name} ({id})");
+            failed = true;
+        }
+    }
+    if failed {
+        return Ok(ExitStatus::Failure);
+    }
+    // A path may have several stages. Prepare the source conversions in output
+    // order, without sending these duplicate names to the worktree planner.
+    let plan = Plan {
+        files: entries
+            .iter()
+            .map(|(_, e)| Ok((RepoPath::new(e.path)?, Item { mode: e.mode, id: e.id })))
+            .collect::<Result<_>>()?,
+        removals: Vec::new(),
+        expected: Vec::new(),
+        prune_only: Vec::new(),
+        directories: Vec::new(),
+        edits: Vec::new(),
+    };
+    let prepared = prepare_planned(ctx, &store, base, None, &plan, Rules::Indexed)?;
+    let objects = prepared.store(&store);
+    let mut filtered = prepared
+        .has_filters()
+        .then(|| prepared.preconvert(ctx, base, &plan, |id, data| crate::merge::read_blob(objects, id, data)))
+        .transpose()?
+        .map(Vec::into_iter);
+    let mut reader = objects.reader();
+    let (mut plain, mut scratch) = (Vec::new(), Vec::new());
+    let mut recipes = prepared.recipes().iter();
+    let mut out = Vec::new();
+    let mut guards = Vec::new();
+    let quote = ctx.repo.config.boolean("core.quotepath", true)?;
+    let root = ctx.root()?;
+    for group in entries.chunk_by(|(a, left), (b, right)| (opts.all || a == b) && left.path == right.path) {
+        let Some((_, head)) = group.first() else { continue };
+        let mut names = [const { None }; 4];
+        for (_, entry) in group {
+            let buffered;
+            let data = if let Some(filtered) = &mut filtered {
+                buffered = filtered.next().ok_or_else(|| Error::invalid("missing checkout temporary body"))?;
+                &*buffered
+            } else {
+                if reader.read(&entry.id, &mut plain)? != ObjectKind::Blob {
+                    return Err(Error::corrupt("invalid checkout temporary blob"));
+                }
+                if let Some((Some((smudge, eol)), _)) = recipes.next() {
+                    let crlf = eol.convert(&plain);
+                    smudge.apply(entry.id, &mut plain, &mut scratch, crlf)?;
+                }
+                plain.as_slice()
+            };
+            let file = crate::effects::checkout_index::temporary(root, entry.mode == 0o120000, data)?.close()?;
+            let leaf = file.path().file_name().ok_or_else(|| Error::invalid("missing checkout temporary name"))?;
+            *names.get_mut(usize::from(entry.stage)).ok_or_else(|| Error::corrupt("invalid checkout stage"))? =
+                Some(leaf.as_bytes().to_vec());
+            guards.push(file);
+        }
+        if opts.all_stages {
+            for (i, temp) in names[1..].iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(temp.as_deref().unwrap_or(b"."));
+            }
+        } else {
+            let name = names
+                .get(usize::from(opts.stage))
+                .and_then(Option::as_deref)
+                .ok_or_else(|| Error::invalid("missing checkout temporary stage"))?;
+            out.extend_from_slice(name);
+        }
+        out.push(b'\t');
+        let name = head.path.strip_prefix(ctx.repo.layout.prefix.as_slice()).unwrap_or(head.path);
+        if opts.nul {
+            out.extend_from_slice(name);
+            out.push(0);
+        } else {
+            fori_diff::quote_path(&mut out, name, quote);
+            out.push(b'\n');
+        }
+    }
+    ctx.out.write_all(&out).and_then(|()| ctx.out.flush()).map_err(crate::output_error)?;
+    for guard in guards {
+        guard.keep();
+    }
     Ok(status)
 }
 

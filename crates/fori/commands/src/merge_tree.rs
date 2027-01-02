@@ -1,3 +1,4 @@
+mod legacy;
 use crate::{Context, ExitStatus, merge, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_diff::{
@@ -56,6 +57,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         b"--merge-base",
         b"--strategy-option",
     ];
+    let (mut trivial, mut write_tree, mut other_option) = (false, false, false);
     while let Some(arg) = args.next() {
         let (word, value) = crate::options::long_spelling(arg, LONG)?;
         if value.is_some() && !matches!(word, b"--merge-base" | b"--strategy-option") && LONG.contains(&word) {
@@ -64,8 +66,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         if value.is_some() && word == b"--no-merge-base" {
             return crate::options::no_value(b"merge-base", false);
         }
+        other_option |= word.starts_with(b"-")
+            && !matches!(word, b"--trivial-merge" | b"--write-tree" | b"--" | b"--end-of-options");
         match word {
-            b"--write-tree" => (),
+            b"--write-tree" => write_tree = true,
+            b"--trivial-merge" => trivial = true,
             b"--stdin" => {
                 req.stdin = true;
                 req.nul = true;
@@ -116,6 +121,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 break;
             }
         }
+    }
+    if trivial || !req.stdin && !write_tree && names.len() == 3 {
+        if other_option || write_tree {
+            return Err(Error::invalid("--trivial-merge is incompatible with all other options"));
+        }
+        let [base, ours, theirs] = names.as_slice() else { return crate::help::usage_error(b"merge-tree") };
+        return legacy::report::<H>(ctx, [base, ours, theirs]);
     }
     if req.quiet {
         if base.is_some() {

@@ -38,8 +38,12 @@ pub(crate) fn target<H: HashKind>(
     work: &Worktree,
     base: &crate::stage::Snapshot<H>,
     to: Id<H>,
+    expected_patterns: Option<&[u8]>,
 ) -> Result<Option<(Leaves<H>, Updates<H>)>> {
-    let Some(rules) = base.sparse_rules(ctx, true)? else { return Ok(None) };
+    let Some((rules, patterns)) = base.sparse_rules_with_patterns(ctx)? else { return Ok(None) };
+    if expected_patterns.is_some_and(|expected| patterns != expected) {
+        return Err(Error::invalid("sparse settings changed during read-tree"));
+    }
     if to == fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")? {
         return Ok(None);
     }

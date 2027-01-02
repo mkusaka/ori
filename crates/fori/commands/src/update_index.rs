@@ -24,10 +24,17 @@ enum Operation {
     Refresh(bool),
     Again,
 }
-#[derive(Default)]
+#[derive(Clone, Copy)]
+enum Edit<'a> {
+    Path(Operation, &'a [u8], Option<bool>),
+    Cache((&'a [u8], &'a [u8], &'a [u8]), bool, bool),
+}
+
+#[derive(Clone, Default)]
 struct Options<'a> {
     op: Operation,
     add: bool,
+    info_only: bool,
     chmod: Option<bool>,
     remove: bool,
     replace: bool,
@@ -60,26 +67,44 @@ impl Options<'_> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
+    let mut edits = Vec::new();
+    let mut marks = [None; 3];
+    let mut force_remove = false;
+    let mut saw_work = false;
+    let mut late_work_option = false;
     let mut args = args.iter().map(|a| a.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
             b"--" | b"--end-of-options" => {
-                opts.paths.extend(args);
+                for path in args {
+                    opts.paths.push(path);
+                    edits.push(Edit::Path(opts.op, path, opts.chmod));
+                }
                 break;
             }
-            b"--add" => opts.add = true,
+            b"--add" => {
+                late_work_option |= saw_work;
+                opts.add = true;
+            }
+            b"--info-only" => {
+                late_work_option |= saw_work;
+                opts.info_only = true;
+            }
             value if value == b"--chmod" || value.starts_with(b"--chmod=") => {
-                if !opts.paths.is_empty() {
-                    return Err(Error::unsupported("per-path chmod"));
-                }
                 opts.chmod = Some(match value.strip_prefix(b"--chmod=").or_else(|| args.next()) {
                     Some(b"+x") => true,
                     Some(b"-x") => false,
                     _ => return Ok(ExitStatus::Usage),
                 });
             }
-            b"--remove" => opts.remove = true,
-            b"--replace" => opts.replace = true,
+            b"--remove" => {
+                late_work_option |= saw_work;
+                opts.remove = true;
+            }
+            b"--replace" => {
+                late_work_option |= saw_work;
+                opts.replace = true;
+            }
             // Upstream runs the refresh callback immediately. Flags later
             // on the command line cannot change its diagnostics or status.
             b"-q" | b"--quiet" | b"--ignore-missing" | b"--unmerged" | b"--ignore-submodules"
@@ -92,13 +117,38 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--unmerged" => opts.unmerged = true,
             b"-z" => opts.nul = true,
-            b"--force-remove" => opts.set(Operation::Remove)?,
-            b"--assume-unchanged" | b"--no-assume-unchanged" => {
-                opts.set(Operation::Assume(arg == b"--assume-unchanged"))?
-            }
-            b"--skip-worktree" | b"--no-skip-worktree" => opts.set(Operation::Skip(arg == b"--skip-worktree"))?,
-            b"--fsmonitor-valid" | b"--no-fsmonitor-valid" => {
-                opts.set(Operation::Monitor(arg == b"--fsmonitor-valid"))?
+            b"--force-remove"
+            | b"--assume-unchanged"
+            | b"--no-assume-unchanged"
+            | b"--skip-worktree"
+            | b"--no-skip-worktree"
+            | b"--fsmonitor-valid"
+            | b"--no-fsmonitor-valid" => {
+                if !matches!(
+                    opts.op,
+                    Operation::Work
+                        | Operation::Assume(_)
+                        | Operation::Skip(_)
+                        | Operation::Monitor(_)
+                        | Operation::Remove
+                ) {
+                    return Err(Error::unsupported("mixed update-index operations"));
+                }
+                match arg {
+                    b"--force-remove" => force_remove = true,
+                    b"--assume-unchanged" | b"--no-assume-unchanged" => {
+                        marks[0] = Some(Operation::Assume(arg == b"--assume-unchanged"))
+                    }
+                    b"--skip-worktree" | b"--no-skip-worktree" => {
+                        marks[1] = Some(Operation::Skip(arg == b"--skip-worktree"))
+                    }
+                    _ => marks[2] = Some(Operation::Monitor(arg == b"--fsmonitor-valid")),
+                }
+                opts.op = marks.into_iter().flatten().next().unwrap_or(if force_remove {
+                    Operation::Remove
+                } else {
+                    Operation::Work
+                });
             }
             b"--unresolve" => opts.set(Operation::Unresolve)?,
             b"--clear-resolve-undo" => opts.clear = true,
@@ -145,28 +195,60 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.stdin = true;
             }
             b"--cacheinfo" => {
-                opts.set(Operation::Cache)?;
+                if !matches!(
+                    opts.op,
+                    Operation::Work
+                        | Operation::Assume(_)
+                        | Operation::Skip(_)
+                        | Operation::Monitor(_)
+                        | Operation::Remove
+                ) {
+                    return Err(Error::unsupported("mixed update-index operations"));
+                }
                 let Some(first) = args.next() else { return Ok(ExitStatus::Usage) };
                 let mut parts = first.splitn(3, |&b| b == b',');
                 let mode = parts.next().unwrap_or_default();
                 let pair =
                     if first.contains(&b',') { (parts.next(), parts.next()) } else { (args.next(), args.next()) };
                 let (Some(id), Some(name)) = pair else { return Ok(ExitStatus::Usage) };
-                opts.cache.push((mode, id, name));
+                let row = (mode, id, name);
+                opts.cache.push(row);
+                edits.push(Edit::Cache(row, opts.add, opts.replace));
             }
             word if word.starts_with(b"-") => return Err(Error::unsupported("update-index option")),
-            path => opts.paths.push(path),
+            path => {
+                saw_work |= opts.op == Operation::Work;
+                opts.paths.push(path);
+                edits.push(Edit::Path(opts.op, path, opts.chmod));
+            }
         }
     }
     if opts.chmod.is_some() && opts.op != Operation::Work {
         return Err(Error::unsupported("combined update-index chmod"));
     }
-    if opts.op == Operation::Cache && (!opts.paths.is_empty() || opts.stdin) {
-        return Err(Error::unsupported("mixed cacheinfo and paths"));
+    if opts.cache.len() == 1 && opts.paths.is_empty() && !opts.stdin && opts.op == Operation::Work {
+        opts.op = Operation::Cache;
     }
+    let ordered = edits.iter().any(|e| match e {
+        Edit::Path(op, _, chmod) => *op != opts.op || *chmod != opts.chmod,
+        Edit::Cache(_, add, replace) => opts.op != Operation::Cache || (*add, *replace) != (opts.add, opts.replace),
+    });
+    if ordered
+        && (opts.stdin
+            || late_work_option
+            || opts.clear
+            || opts.split.is_some()
+            || opts.show_version
+            || opts.version.is_some()
+            || opts.cache_enabled.is_some()
+            || opts.monitor_enabled.is_some())
+    {
+        return Err(Error::unsupported("mixed update-index operations"));
+    }
+    let edits = if ordered { &edits[..] } else { &[] };
     match ctx.repo.layout.format {
-        Format::Sha1 => apply::<Sha1>(ctx, &opts),
-        Format::Sha256 => apply::<Sha256>(ctx, &opts),
+        Format::Sha1 => apply::<Sha1>(ctx, &opts, edits),
+        Format::Sha256 => apply::<Sha256>(ctx, &opts, edits),
     }
 }
 
@@ -180,7 +262,7 @@ fn args_for_version_only(opts: &Options<'_>) -> bool {
         && opts.monitor_enabled.is_none()
 }
 
-fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
+fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>, ordered: &[Edit<'_>]) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     if opts.monitor_enabled == Some(true) && layout.worktree.is_none() {
         return Err(Error::invalid(format!(
@@ -239,8 +321,15 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
     }
     let sparse = base.index.extension(b"sdir").is_some();
     if sparse
-        && (!matches!(opts.op, Operation::Work | Operation::Cache | Operation::Remove)
-            || opts.version.is_some()
+        && (!matches!(
+            opts.op,
+            Operation::Work
+                | Operation::Cache
+                | Operation::Remove
+                | Operation::Assume(_)
+                | Operation::Skip(_)
+                | Operation::Monitor(_)
+        ) || opts.version.is_some()
             || opts.clear
             || opts.cache_enabled.is_some()
             || opts.monitor_enabled.is_some())
@@ -289,28 +378,42 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
         paths.sort_unstable();
         paths.dedup();
     }
+    let mut recollapse = None;
     if sparse {
-        for path in paths.iter().map(Vec::as_slice).chain(opts.cache.iter().map(|&(_, _, path)| path)) {
-            if !base.materialized(path)? {
-                return Err(Error::unsupported("update-index path needs sparse index expansion"));
+        let mut cursor = base.index.cursor();
+        for &(_, _, path) in &opts.cache {
+            for slash in memchr::memchr_iter(b'/', path) {
+                if cursor.get(&path[..=slash], 0)?.is_some_and(|entry| entry.mode == 0o040000) {
+                    let name = String::from_utf8_lossy(path);
+                    if !opts.add {
+                        eprintln!("error: {name}: cannot add to the index - missing --add option?");
+                        return Err(Error::invalid(format!("git update-index: --cacheinfo cannot add {name}")));
+                    }
+                    return Err(Error::unsupported("cacheinfo entry overlaps a sparse directory"));
+                }
             }
         }
+        for path in &paths {
+            if !base.materialized(path)? {
+                if opts.op == Operation::Remove && ordered.is_empty() {
+                    recollapse = base.sparse_rules_with_patterns(ctx)?;
+                }
+                base = crate::sparse_checkout::expand_snapshot(ctx, base)?.0;
+                if crate::sparse_checkout::advise_expansion(ctx)? {
+                    crate::sparse_checkout::expansion_advice(ctx);
+                }
+                break;
+            }
+        }
+    }
+    if !ordered.is_empty() {
+        return apply_ordered(ctx, base, updates, opts, ordered);
     }
     match opts.op {
         Operation::Info => input::info(&input, opts.nul, &mut updates, &ctx.repo.config)?,
         Operation::Cache => {
             for &(mode, id, path) in &opts.cache {
-                let checked = RepoPath::new(path)?;
-                let mode = input::mode(mode)?;
-                if mode == 0o120000 && !input::valid_link(checked, &ctx.repo.config)? {
-                    let path = String::from_utf8_lossy(path);
-                    eprintln!("error: Invalid path '{path}'");
-                    return Err(Error::invalid(format!("git update-index: --cacheinfo cannot add {path}")));
-                }
-                if mode == 0 {
-                    return Err(Error::invalid("invalid cacheinfo mode"));
-                }
-                let id = Id::from_hex(id).ok_or_else(|| Error::invalid("invalid cacheinfo object"))?;
+                let (id, mode) = cache_entry(ctx, (mode, id, path))?;
                 if !opts.add && base.index.cursor().get(path, 0)?.is_none() {
                     return Err(Error::invalid("missing --add option"));
                 }
@@ -346,14 +449,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
                     continue;
                 }
                 let entry = cursor.get(path, 0)?.ok_or_else(|| Error::invalid("Unable to mark file"))?;
-                let mut flags = entry.flags;
-                match opts.op {
-                    Operation::Assume(value) => flags.assume_valid = value,
-                    Operation::Skip(value) => flags.skip_worktree = value,
-                    Operation::Monitor(value) => flags.fsmonitor_valid = value,
-                    _ => return Err(Error::invalid("index flags")),
-                }
-                updates.push(path, Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
+                updates.push(path, mark_entry(opts.op, entry.id, entry.mode, entry.stat, entry.flags)?);
             }
         }
         Operation::Work if paths.is_empty() => (),
@@ -366,7 +462,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
             {
                 return Err(Error::unsupported("combined index rewrite"));
             }
-            return work(ctx, base, paths, opts);
+            return work(ctx, base, paths, opts, (&[], None));
         }
     }
     if let Some(enabled) = opts.cache_enabled {
@@ -410,6 +506,137 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
         updates.force_write = true;
     }
     if !updates.is_empty() {
+        let mut checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+        if let Some((rules, patterns)) = recollapse {
+            crate::read_tree::verify_rules(ctx, Some(&patterns))?;
+            checked.recollapse(ctx, &rules)?;
+            checked.publish_after(ctx, || crate::read_tree::verify_rules(ctx, Some(&patterns)))?;
+        } else {
+            checked.publish(ctx)?;
+        }
+    }
+    Ok(ExitStatus::Success)
+}
+
+fn cache_entry<H: HashKind>(ctx: &Context<'_>, (mode, id, path): (&[u8], &[u8], &[u8])) -> Result<(Id<H>, u32)> {
+    let checked = RepoPath::new(path)?;
+    let mode = input::mode(mode)?;
+    if mode == 0o120000 && !input::valid_link(checked, &ctx.repo.config)? {
+        let path = String::from_utf8_lossy(path);
+        eprintln!("error: Invalid path '{path}'");
+        return Err(Error::invalid(format!("git update-index: --cacheinfo cannot add {path}")));
+    }
+    if mode == 0 {
+        return Err(Error::invalid("invalid cacheinfo mode"));
+    }
+    let id = Id::from_hex(id).ok_or_else(|| Error::invalid("invalid cacheinfo object"))?;
+    Ok((id, mode))
+}
+
+fn mark_entry<H: HashKind>(
+    op: Operation,
+    id: Id<H>,
+    mode: u32,
+    stat: fori_index::StatData,
+    mut flags: fori_index::Flags,
+) -> Result<Action<H>> {
+    match op {
+        Operation::Assume(value) => flags.assume_valid = value,
+        Operation::Skip(value) => flags.skip_worktree = value,
+        Operation::Monitor(value) => flags.fsmonitor_valid = value,
+        _ => return Err(Error::unsupported("mixed update-index worktree operation")),
+    }
+    Ok(Action::Stage(0, id, mode, stat, flags))
+}
+
+fn apply_ordered<H: HashKind>(
+    ctx: &mut Context<'_>,
+    base: Snapshot<H>,
+    mut updates: Updates<H>,
+    opts: &Options<'_>,
+    edits: &[Edit<'_>],
+) -> Result<ExitStatus> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let boundary = edits.iter().take_while(|edit| matches!(edit, Edit::Path(Operation::Work, ..))).count();
+    if boundary != 0 && edits[boundary..].iter().all(|edit| matches!(edit, Edit::Path(Operation::Remove, ..))) {
+        let gather = |group: &[Edit<'_>]| -> Result<add::Chmods> {
+            group
+                .iter()
+                .map(|edit| match edit {
+                    Edit::Path(_, name, chmod) => {
+                        Ok((crate::revision::prefix_path(&ctx.repo.layout.prefix, name)?, *chmod))
+                    }
+                    _ => Err(Error::invalid("unexpected index path operation")),
+                })
+                .collect()
+        };
+        let paths = gather(&edits[..boundary])?;
+        let removed = gather(&edits[boundary..])?;
+        // The shared worktree stage planner can carry disjoint forced removals
+        // into the same publication. Overlap needs sequential worktree planning.
+        let covers = |set: &add::Chmods, name: &[u8]| {
+            set.contains_key(name) || memchr::memchr_iter(b'/', name).any(|i| set.contains_key(&name[..i]))
+        };
+        if paths.keys().any(|p| covers(&removed, p)) || removed.keys().any(|p| covers(&paths, p)) {
+            return Err(Error::unsupported("overlapping mixed update-index paths"));
+        }
+        let opts = Options { op: Operation::Work, ..opts.clone() };
+        return work(
+            ctx,
+            base,
+            paths.keys().cloned().collect(),
+            &opts,
+            (&removed.into_keys().collect::<Vec<_>>(), Some(&paths)),
+        );
+    }
+    // Keep a single final edit per path. Subsequent operations consult the
+    // in-memory changes, not a freshly published index or the initial row.
+    let mut changed = BTreeMap::new();
+    let mut additions = BTreeSet::new();
+    let mut cursor = base.index.cursor();
+    for &edit in edits {
+        let path = match edit {
+            Edit::Cache((_, _, path), ..) => path.to_vec(),
+            Edit::Path(_, path, _) => crate::revision::prefix_path(&ctx.repo.layout.prefix, path)?,
+        };
+        RepoPath::new(&path)?;
+        let current = match changed.get(&path).copied() {
+            Some(Action::Stage(0, id, mode, stat, flags)) => Some((id, mode, stat, flags)),
+            Some(Action::Remove) => None,
+            Some(_) => return Err(Error::invalid("invalid ordered index edit")),
+            None => cursor.get(&path, 0)?.map(|e| (e.id, e.mode, e.stat, e.flags)),
+        };
+        let action = match edit {
+            Edit::Path(Operation::Remove, _, _) => {
+                additions.remove(&path);
+                Action::Remove
+            }
+            Edit::Path(op, _, _) => {
+                let (id, mode, stat, flags) = current.ok_or_else(|| Error::invalid("Unable to mark file"))?;
+                mark_entry(op, id, mode, stat, flags)?
+            }
+            Edit::Cache(row, add, _) => {
+                let (id, mode) = cache_entry(ctx, row)?;
+                if !add && current.is_none() {
+                    return Err(Error::invalid("missing --add option"));
+                }
+                check_collision(&base, &path, Operation::Cache)?;
+                let dir = [path.as_slice(), b"/"].concat();
+                if additions.range(dir.clone()..).next().is_some_and(|name: &Vec<u8>| name.starts_with(&dir))
+                    || memchr::memchr_iter(b'/', &path).any(|i| additions.contains(&path[..i]))
+                {
+                    return Err(Error::unsupported("file and directory overlap in mixed index edits"));
+                }
+                additions.insert(path.clone());
+                Action::Stage(0, id, mode, Default::default(), Default::default())
+            }
+        };
+        changed.insert(path, action);
+    }
+    for (name, action) in changed {
+        updates.push(&name, action);
+    }
+    if !updates.is_empty() {
         LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish(ctx)?;
     }
     Ok(ExitStatus::Success)
@@ -444,6 +671,7 @@ fn work<H: HashKind>(
     base: Snapshot<H>,
     mut paths: Vec<Vec<u8>>,
     opts: &Options<'_>,
+    (forced_removals, chmod_each): (&[Vec<u8>], Option<&add::Chmods>),
 ) -> Result<ExitStatus> {
     if let Operation::Refresh(really) = opts.op {
         let combined = !paths.is_empty();
@@ -529,7 +757,15 @@ fn work<H: HashKind>(
                 remaining.push(path);
             }
             if !remaining.is_empty() {
-                let staged = add::update_paths(ctx, base, &remaining, false, &[], None, Some((held?, updates)))?;
+                let staged = add::update_paths(
+                    ctx,
+                    base,
+                    &remaining,
+                    false,
+                    &[],
+                    (None, opts.info_only, None),
+                    Some((held?, updates)),
+                )?;
                 return Ok(if status == ExitStatus::Success { staged } else { status });
             }
         }
@@ -562,12 +798,13 @@ fn work<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     let root = ctx.root()?;
-    let mut skip_removals = Vec::new();
+    let mut skip_removals = forced_removals.to_vec();
     let mut selected = Vec::new();
     let mut cursor = base.index.cursor();
     for path in paths {
         let entry = cursor.get(&path, 0)?;
-        if opts.chmod.is_some() && entry.is_some_and(|e| e.flags.skip_worktree || e.flags.assume_valid) {
+        let chmod = chmod_each.and_then(|modes| modes.get(&path)).copied().unwrap_or(opts.chmod);
+        if chmod.is_some() && entry.is_some_and(|e| e.flags.skip_worktree || e.flags.assume_valid) {
             return Err(Error::unsupported("chmod on skipped entry"));
         }
         if entry.is_some_and(|e| e.flags.skip_worktree) {
@@ -591,7 +828,7 @@ fn work<H: HashKind>(
         match std::fs::symlink_metadata(&file) {
             Ok(m) if m.is_dir() => {
                 let existing_link = entry.is_some_and(|e| e.mode == 0o160000);
-                if (!existing_link && (!opts.add || tracked)) || opts.chmod.is_some() {
+                if (!existing_link && (!opts.add || tracked)) || chmod.is_some() {
                     return Err(Error::unsupported("update-index directory"));
                 }
                 if !file.join(".git").try_exists().map_err(|e| Error::io("inspect", &file, e))? {
@@ -607,15 +844,15 @@ fn work<H: HashKind>(
                 continue;
             }
             Ok(_) if !tracked && !opts.add => return Err(Error::invalid("missing --add option")),
-            Ok(m) if !m.is_file() && opts.chmod.is_some() => {
+            Ok(m) if !m.is_file() && chmod.is_some() => {
                 return Err(Error::invalid(format!(
                     "git update-index: cannot chmod {}x '{}'",
-                    if opts.chmod == Some(true) { '+' } else { '-' },
+                    if chmod == Some(true) { '+' } else { '-' },
                     String::from_utf8_lossy(&path)
                 )));
             }
             Ok(_) if !tracked && !opts.replace => check_collision(&base, &path, Operation::Work)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && opts.chmod.is_some() && opts.remove => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && chmod.is_some() && opts.remove => {
                 return Err(Error::unsupported("chmod of missing path"));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !opts.remove => {
@@ -638,5 +875,5 @@ fn work<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    add::update_paths(ctx, base, &selected, opts.add, &skip_removals, opts.chmod, None)
+    add::update_paths(ctx, base, &selected, opts.add, &skip_removals, (opts.chmod, opts.info_only, chmod_each), None)
 }

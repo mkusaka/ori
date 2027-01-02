@@ -2633,11 +2633,43 @@ def index_output_preflight(base, trace):
     for opts in ('--no-prefix --prefix=out/', '--prefix out/', '--pre=out/', '--no-temp --temp',
                  '--te', '--stage=2 --stage=all', '--stage=all --temp'):
         p = r.run('checkout-index -fu one ' + opts, exe=FORI)
-        check(p.returncode == 128 and b'not supported' in p.stderr and not p.stdout, (opts, p.stderr))
+        check(p.returncode == 0 and not p.stderr, (opts, p.stderr))
+        expected = r.run('cat-file blob :one').stdout
+        if 'prefix' in opts or '--pre=' in opts:
+            exported = r.root/'out/one'
+            check(exported.read_bytes() == expected and not p.stdout, opts)
+            exported.unlink()
+            exported.parent.rmdir()
+        elif 'stage=all' in opts:
+            check(not p.stdout, opts)
+        else:
+            filename, name = p.stdout.rstrip(b'\n').split(b'\t')
+            temporary = r.root/os.fsdecode(filename)
+            check(name == b'one' and temporary.read_bytes() == expected, opts)
+            temporary.unlink()
         check(set(r.root.iterdir()) == names and index.read_bytes() == before, opts)
         check(os.path.samestat(original, one.stat()) and one.read_bytes() == b'local edits\n', opts)
         check(not list(r.dot.glob('.fori-stage-*')), opts)
         writers.check_locks(r)
+    outside = base/'outside'
+    outside.mkdir()
+    (outside/'one').write_bytes(b'untouched\n')
+    (r.root/'out').symlink_to(outside)
+    p = r.run('checkout-index -f --prefix=out/ one', exe=FORI)
+    check(p.returncode and (r.root/'out').is_symlink() and (outside/'one').read_bytes() == b'untouched\n', p.stderr)
+    check(index.read_bytes() == before and one.read_bytes() == b'local edits\n', p.stderr)
+    writers.check_locks(r)
+    blob = r.git('rev-parse :one')
+    r.git('update-index --force-remove one')
+    r.git('update-index --index-info', b'100644 ' + blob + b' 2\tone\n100644 ' + blob + b' 3\tone\n')
+    before = index.read_bytes()
+    p = r.run('checkout-index -uz --stage=all one', exe=FORI)
+    p.check_returncode()
+    slots, name = p.stdout.split(b'\t')
+    missing, ours, theirs = slots.split(b' ')
+    check(missing == b'.' and name == b'one\0' and ours != theirs, p.stdout)
+    check(all((r.root/os.fsdecode(leaf)).read_bytes() == expected for leaf in (ours, theirs)), p.stdout)
+    check(index.read_bytes() == before and one.read_bytes() == b'local edits\n', p.stderr)
 
 
 def index_stdin_preflight(base, trace):
@@ -3996,7 +4028,7 @@ def patch_siblings(base, trace):
     check(not old.exists() and (r.root/'dir/new').read_bytes() == b'new\n', 'sibling retry')
     r.git('fsck --strict')
 
-    # Once the index was installed, a failed cleanup must not undo the patch.
+    # Once the index was installed, a persistent cleanup failure must not undo the patch.
     site = next(s for s in sites if s[0] == 'unlink' and s[2] == '.git/.fori-stage-#/1')
     r = Repo(base/'installed', FORI, trace, False, seed=seed)
     p, _ = io_errors.run(trace, r.base, r.root, args, dict(r.env, **watch, OV_IO_FULL='1'), answers,

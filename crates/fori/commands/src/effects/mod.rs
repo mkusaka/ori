@@ -2,6 +2,7 @@
 pub(crate) mod absorb;
 pub(crate) mod bitmap;
 pub(crate) mod bootstrap;
+pub(crate) mod checkout_index;
 pub(crate) mod claim;
 pub(crate) mod clean;
 pub(crate) mod commit_graph;

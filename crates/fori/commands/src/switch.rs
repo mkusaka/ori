@@ -1132,6 +1132,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         retry: opts.merge.then_some(&mut retry),
         preserve_ignored: opts.preserve_ignored && !opts.force,
         recover_inputs: opts.reconnected.is_some(),
+        dry_run: false,
     };
     if do_merge && !install(ctx, &objects, from, to, operation, true, extra)? {
         if let Some(index) = unresolved {
@@ -1321,6 +1322,7 @@ pub(super) enum Operation {
     ApplyPatch,
     ReadTree,
     UnpackOne,
+    UnpackSparseUpdate,
     UnpackTwo,
     UnpackReset,
     Reapply,
@@ -1534,11 +1536,11 @@ pub(super) fn unpack_transition<H: HashKind>(
     from: Option<Id<H>>,
     to: Id<H>,
     operation: Operation,
-    recurse: bool,
+    (recurse, dry_run): (bool, bool),
     verify: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<bool> {
     let recursion = recurse.then_some(nested::Phase::Root);
-    install(ctx, objects, from, to, operation, true, Extras { recursion, verify, ..Extras::EMPTY })
+    install(ctx, objects, from, to, operation, true, Extras { recursion, verify, dry_run, ..Extras::EMPTY })
 }
 
 pub(super) fn recursive_transition<H: HashKind>(
@@ -1680,6 +1682,7 @@ struct Extras<'a, H: HashKind> {
     retry: Option<&'a mut Retry>,
     preserve_ignored: bool,
     recover_inputs: bool,
+    dry_run: bool,
 }
 
 impl<H: HashKind> Extras<'_, H> {
@@ -1694,6 +1697,7 @@ impl<H: HashKind> Extras<'_, H> {
         retry: None,
         preserve_ignored: false,
         recover_inputs: false,
+        dry_run: false,
     };
 }
 
@@ -1766,6 +1770,7 @@ fn install_checked<H: HashKind>(
         preserve_ignored,
         recover_inputs,
         stash,
+        dry_run,
     }: Extras<'_, H>,
     forward: Option<Forward<'_>>,
 ) -> Result<bool> {
@@ -1777,8 +1782,12 @@ fn install_checked<H: HashKind>(
         None => (None, None, None),
     };
     // Internal replay and nested checkouts have separate recovery receipts.
-    let read_tree =
-        matches!(operation, Operation::UnpackOne | Operation::UnpackTwo | Operation::UnpackReset | Operation::Reapply);
+    let sparse_update = operation == Operation::UnpackSparseUpdate;
+    let read_tree = sparse_update
+        || matches!(
+            operation,
+            Operation::UnpackOne | Operation::UnpackTwo | Operation::UnpackReset | Operation::Reapply
+        );
     let unpack = recursion.is_none() && read_tree;
     let standalone = unpack
         || stash_check.is_some()
@@ -1792,7 +1801,7 @@ fn install_checked<H: HashKind>(
         standalone && matches!(operation, Operation::Checkout | Operation::ForceCheckout | Operation::DiscardChanges);
     let hard_reset = matches!(operation, Operation::HardReset | Operation::StashReset);
     let restore_saved = operation == Operation::RestoreSaved;
-    let read_patterns = operation == Operation::Reapply || restore_saved;
+    let read_patterns = operation == Operation::Reapply || sparse_update || restore_saved;
     let retain_restored = hard_reset || observed.is_some();
     let operation = match operation {
         Operation::ApplyPatch => Operation::Integrate,
@@ -1802,7 +1811,9 @@ fn install_checked<H: HashKind>(
         Operation::UnpackTwo => Operation::ReadTree,
         Operation::Checkout => Operation::Switch,
         Operation::DiscardChanges => Operation::DiscardTracked,
-        Operation::UnpackOne | Operation::Reapply | Operation::RestoreSaved => Operation::Merge,
+        Operation::UnpackOne | Operation::UnpackSparseUpdate | Operation::Reapply | Operation::RestoreSaved => {
+            Operation::Merge
+        }
         other => other,
     };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
@@ -1814,6 +1825,11 @@ fn install_checked<H: HashKind>(
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let work = if operation == Operation::Clone { work.for_clone() } else { work };
     let sparse_checkout = ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let unpack_rules = if unpack && sparse_checkout && !read_patterns {
+        Some(crate::sparse_checkout::Rules::load(&ctx.repo)?)
+    } else {
+        None
+    };
     if sparse_checkout
         && forward.is_none()
         && (observed.is_some()
@@ -1846,7 +1862,7 @@ fn install_checked<H: HashKind>(
     } else {
         false
     };
-    let refreshed = if !local_child && overlay.is_none() && operation != Operation::Integrate {
+    let refreshed = if !dry_run && !local_child && overlay.is_none() && operation != Operation::Integrate {
         checkout_index::promised(ctx, objects, || Ok(destination.into_iter().collect()))?
     } else {
         None
@@ -1875,7 +1891,8 @@ fn install_checked<H: HashKind>(
                     || operation == Operation::Integrate
                     || operation == Operation::Merge && branch.is_some() && physical.index.conflicts().len() == 0
                 {
-                    physical_target = sparse::target(ctx, objects, &work, &physical, to)?;
+                    let patterns = unpack_rules.as_ref().map(|(_, patterns)| patterns.as_slice());
+                    physical_target = sparse::target(ctx, objects, &work, &physical, to, patterns)?;
                 }
                 if forward.is_some() && physical_target.is_none() {
                     return Err(Error::unsupported("fast-forward changes sparse index boundaries"));
@@ -1925,7 +1942,8 @@ fn install_checked<H: HashKind>(
     // A one-tree read can reapply changed patterns to the same staged
     // tree. Replacing staged paths also needs unpack-trees conflict checks.
     let trees = Store(objects).materialize(ctx)?;
-    if reapply {
+    let sparse_unpack_update = sparse_update && base.index.extension(b"sdir").is_none();
+    if reapply && !sparse_unpack_update {
         fori_diff::staged(&trees, Some(to), &base.index, fori_diff::Intent::Show, |_| {
             Err(Error::unsupported("sparse read-tree with index changes"))
         })?;
@@ -1972,6 +1990,8 @@ fn install_checked<H: HashKind>(
         (Some(rules), Some(patterns))
     } else if reapply && base.index.extension(b"sdir").is_some() {
         return Err(Error::unsupported("read-tree update with collapsed sparse directories"));
+    } else if let Some((rules, patterns)) = unpack_rules {
+        (Some(rules), Some(patterns))
     } else if recursion.is_some() {
         crate::sparse_checkout::Rules::snapshot(&ctx.repo)?.unzip()
     } else {
@@ -2308,7 +2328,7 @@ fn install_checked<H: HashKind>(
                 continue;
             }
             if !excluded && entry.is_some_and(|e| e.flags.skip_worktree) {
-                if force && !gitlink && next.is_none() && work.stat(state.path)?.is_none() {
+                if (force || sparse_unpack_update) && !gitlink && next.is_none() && work.stat(state.path)?.is_none() {
                     updates.push(path, Action::Remove);
                     continue;
                 }
@@ -2325,7 +2345,7 @@ fn install_checked<H: HashKind>(
                     updates.updated_skipworktree = true;
                     continue;
                 }
-                if gitlink || !conflict && index != next || actual.is_some() {
+                if gitlink || !conflict && index != next && !sparse_unpack_update || actual.is_some() {
                     return Err(Error::unsupported("sparse checkout with stale skip bits"));
                 }
                 if read_patterns {
@@ -2365,7 +2385,18 @@ fn install_checked<H: HashKind>(
                 if let Some(file) = actual.filter(|f| {
                     entry.is_some() || f.mode & 0o170000 != 0o040000 || base.index.directory(path).is_empty()
                 }) {
-                    let Some(e) = entry else { return Err(Error::unsupported("materialized sparse path")) };
+                    let Some(e) = entry else {
+                        if sparse_unpack_update
+                            && file.mode & 0o170000 == 0o100000
+                            && let Some(item) = next.filter(|item| item.mode & 0o170000 == 0o100000)
+                        {
+                            // Record the excluded row, but leave its private worktree file in place.
+                            let flags = fori_index::Flags { skip_worktree: true, ..Default::default() };
+                            updates.push(path, Action::Stage(0, item.id, item.mode, Default::default(), flags));
+                            continue;
+                        }
+                        return Err(Error::unsupported("materialized sparse path"));
+                    };
                     if read_patterns
                         && !gitlink
                         && index == next
@@ -2391,15 +2422,23 @@ fn install_checked<H: HashKind>(
                         || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
                         || !force
                             && operation != Operation::Switch
-                            && !(reapply && index == next && !e.flags.skip_worktree)
+                            && !(reapply && (index == next || sparse_unpack_update) && !e.flags.skip_worktree)
                     {
                         return Err(Error::unsupported("sparse checkout with materialized or stale skip bits"));
+                    }
+                    if sparse_unpack_update
+                        && index != next
+                        && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false)
+                            != Comparison::Clean
+                    {
+                        eprintln!("error: Entry '{}' not uptodate. Cannot merge.", String::from_utf8_lossy(path));
+                        return Ok(false);
                     }
                     if (!force || e.flags.skip_worktree && !hard_reset)
                         && (crate::effects::index::mode(&file, Some(e.mode), policy)? != e.mode
                             || content_id(path, &file, true)? != Some(e.id))
                     {
-                        if read_patterns {
+                        if read_patterns && (!sparse_unpack_update || index == next) {
                             warn_removed.push(path.to_vec());
                             continue;
                         }
@@ -2909,6 +2948,9 @@ fn install_checked<H: HashKind>(
     }
     plan.displace(displaced.iter().chain(obstructions.iter().map(|(p, _)| p)))?;
     plan.expect_removals(observed_files)?;
+    if dry_run {
+        return Ok(true);
+    }
     // Pruning and recovery must use the same spelling as the outgoing children.
     // Keep the observed directory identity and the target's spelling for installation.
     if !directory_aliases.is_empty() {

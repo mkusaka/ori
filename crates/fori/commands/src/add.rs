@@ -24,12 +24,15 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
 };
 
+pub(super) type Chmods = std::collections::BTreeMap<Vec<u8>, Option<bool>>;
+
 #[derive(Default)]
 struct Options<'a> {
     update: bool,
     resolved: bool,
     picked: bool,
     update_index: bool,
+    info_only: bool,
     sparse: bool,
     rules: Option<crate::sparse_checkout::Rules>,
     all: bool,
@@ -38,6 +41,7 @@ struct Options<'a> {
     force: bool,
     intent: bool,
     chmod: Option<bool>,
+    chmod_each: Option<&'a Chmods>,
     refresh: bool,
     renormalize: bool,
     no_warn_embedded: bool,
@@ -56,8 +60,11 @@ enum Patterns {
 }
 
 impl Options<'_> {
+    fn chmod_at(&self, path: &[u8]) -> Option<bool> {
+        self.chmod_each.and_then(|choices| choices.get(path)).copied().unwrap_or(self.chmod)
+    }
     fn check_chmod(&self, path: &[u8], status: &mut ExitStatus) {
-        if let Some(on) = self.chmod {
+        if let Some(on) = self.chmod_at(path) {
             use std::io::Write;
             let _ = writeln!(
                 std::io::stderr(),
@@ -68,8 +75,8 @@ impl Options<'_> {
             *status = ExitStatus::Failure;
         }
     }
-    fn mode(&self, mode: u32) -> u32 {
-        match (self.chmod, mode & 0o170000) {
+    fn mode(&self, path: &[u8], mode: u32) -> u32 {
+        match (self.chmod_at(path), mode & 0o170000) {
             (Some(true), 0o100000) => 0o100755,
             (Some(false), 0o100000) => 0o100644,
             _ => mode,
@@ -819,13 +826,21 @@ pub(super) fn update_paths<H: HashKind>(
     specs: &[Vec<u8>],
     add: bool,
     skip_removals: &[Vec<u8>],
-    chmod: Option<bool>,
+    (chmod, info_only, chmod_each): (Option<bool>, bool, Option<&Chmods>),
     refresh: Option<(working::Reservation, Updates<H>)>,
 ) -> Result<ExitStatus> {
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
-    let opts =
-        Options { update: !add, update_index: true, no_warn_embedded: true, force: add, chmod, ..Default::default() };
+    let opts = Options {
+        update: !add,
+        update_index: true,
+        info_only,
+        no_warn_embedded: true,
+        force: add,
+        chmod,
+        chmod_each,
+        ..Default::default()
+    };
     let (held, refresh) = refresh.map_or((None, None), |(held, updates)| (Some(held), Some(updates)));
     let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch, None, held)?;
     if let Some(refresh) = refresh {
@@ -1260,7 +1275,7 @@ fn plan<H: HashKind>(
                     if !entry.flags.skip_worktree
                         && entry.stage == 0
                         && !opts.renormalize
-                        && opts.mode(entry.mode) == entry.mode
+                        && opts.mode(entry.path, entry.mode) == entry.mode
                         && !entry.flags.intent_to_add
                         && entry.stat.compare(
                             entry.mode,
@@ -1406,6 +1421,7 @@ fn plan<H: HashKind>(
     let mut previous_conflict = Vec::new();
     let mut tracked_links = tracked_links.into_iter().peekable();
     let batch = !opts.dry
+        && !opts.info_only
         && !opts.refresh
         && !opts.verbose
         && !opts.ignore_errors
@@ -1534,7 +1550,7 @@ fn plan<H: HashKind>(
         } else {
             Some(entry.mode)
         };
-        let mode = opts.mode(working::mode(&read.stat, prior, policy)?);
+        let mode = opts.mode(entry.path, working::mode(&read.stat, prior, policy)?);
         if mode == 0o120000 {
             check_link(entry.path)?;
         }
@@ -1549,7 +1565,7 @@ fn plan<H: HashKind>(
                 page.flush(&mut transaction, |m, id, bytes| record(&mut updates, ctx.out, m, id, bytes))?;
             }
         } else {
-            let id = if opts.dry || opts.refresh {
+            let id = if opts.dry || opts.refresh || opts.info_only {
                 hash_object(ObjectKind::Blob, &data)?
             } else {
                 transaction.write(ObjectKind::Blob, &data)?
@@ -1591,7 +1607,7 @@ fn plan<H: HashKind>(
             }
             if !opts.dry {
                 let id = transaction.write(ObjectKind::Blob, b"")?;
-                let mode = opts.mode(working::mode(&file, None, policy)?);
+                let mode = opts.mode(path, working::mode(&file, None, policy)?);
                 let flags = fori_index::Flags { intent_to_add: true, ..Default::default() };
                 updates.push(staged, Action::Stage(0, id, mode, StatData::default(), flags));
             }
@@ -1607,7 +1623,7 @@ fn plan<H: HashKind>(
             }
             Err(e) => return Err(e),
         };
-        let mode = opts.mode(working::mode(&read.stat, None, policy)?);
+        let mode = opts.mode(path, working::mode(&read.stat, None, policy)?);
         updates.filter_ran |= read.filter_ran;
         if opts.dry || opts.verbose {
             show(ctx.out, path, false)?;
@@ -1617,7 +1633,11 @@ fn plan<H: HashKind>(
                 page.flush(&mut transaction, |m, id, _| stage(&mut updates, m, id))?;
             }
         } else if !opts.dry {
-            let id = transaction.write(ObjectKind::Blob, &data)?;
+            let id = if opts.info_only {
+                hash_object(ObjectKind::Blob, &data)?
+            } else {
+                transaction.write(ObjectKind::Blob, &data)?
+            };
             let flags = fori_index::Flags { fsmonitor_valid: mode & 0o170000 == 0o100000, ..Default::default() };
             updates.push(staged, Action::Stage(0, id, mode, read.stat.stat, flags));
         }
