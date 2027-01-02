@@ -2646,12 +2646,12 @@ def stopped_peer(trial, trace, r, cmd, gate, lock, edit):
             while not hit.exists():
                 assert p.poll() is None and time.monotonic() < deadline, gate
                 time.sleep(.003)
-            assert lock.exists()
+            assert lock.exists() or lock.suffix != '.lock'
             edit()
         finally:
             go.touch()
             _, err = p.communicate(timeout=15)
-    assert p.returncode == 128 and not lock.exists(), err
+    assert p.returncode == 128 and (lock.suffix != '.lock' or not lock.exists()), err
 
 
 def check_rebase_opening(base, trace, kind):
@@ -2672,34 +2672,54 @@ def check_rebase_opening(base, trace, kind):
     clean = shutil.copytree(r.root, probe/'repo')
     p, events = io_errors.run(trace, probe, clean, cmd, r.env, data, None, 'rebase')
     assert p.returncode == 1, p
-    for key in ('orig-head', 'onto', 'git-rebase-todo.backup', 'git-rebase-todo'):
-        unchanged(opening_peer(base/key, trace, r, r.root, cmd, 'before-exclusive', key, key))
-        path = '.git/rebase-merge/'+key
-        for op in ('write', 'close', 'rename'):
-            trial = base/(op+'-'+key)
-            root = shutil.copytree(r.root, trial/'repo')
-            leaf = path if op == 'rename' else path+'.lock'
-            site = next(e for e in events if e[0] == op and e[2] == leaf)
-            p, _ = io_errors.run(trace, trial, root, cmd, r.env, data, (*site, errno.EIO), 'rebase')
-            assert p.returncode == 128 and not (root/path).exists() and not (root/(path+'.lock')).exists(), p
-            unchanged(root)
-            if op != 'write' or key not in ('orig-head', 'onto'):
-                continue
-            for i, tool in enumerate(TOOLS):
-                code, state, err = recover(trial/str(i), root, r, 'rebase', 'skip', tool)
-                assert code == 1, err
-                if not i:
-                    expected = state
-                else:
-                    assert not difference(expected, state), difference(expected, state)
-            # An older interrupted checkout or subsequent user edit is not a clean start.
-            for staged in (False, True):
-                (root/'file').write_bytes(b'peer\n')
-                if staged:
-                    subprocess.run([r.git, 'add', 'file'], cwd=root, env=r.env, check=True)
-                before = snapshot(r.git, trial, r.env, r.algo, raw=True)
-                p = subprocess.run([TOOLS[1], 'rebase', '--skip'], cwd=root, env=r.env, capture_output=True, timeout=15)
-                assert p.returncode == 1 and snapshot(r.git, trial, r.env, r.algo, raw=True) == before, p
+    # The journal is built in private and appears in one rename, or not at all.
+    private = '.git/.fori-stage-#/.fori-stage-#/'
+    sites = [e for e in events if e[2].startswith(private) or e[0] == 'rename' and e[2] == '.git/rebase-merge']
+    assert {op for op, _, _ in sites} == {'write', 'close', 'rename'} and sites[-1][2] == '.git/rebase-merge', sites
+    for i, site in enumerate(sites):
+        trial = base/str(i)
+        root = shutil.copytree(r.root, trial/'repo')
+        p, _ = io_errors.run(trace, trial, root, cmd, r.env, data, (*site, errno.EIO), 'rebase')
+        assert p.returncode == 128 and not (root/'.git/rebase-merge').exists(), (site, p)
+        assert not list((root/'.git').glob('.fori-stage-*')), site
+        unchanged(root)
+        assert subprocess.run(cmd, cwd=root, env=r.env, input=data, capture_output=True).returncode == 1, site
+
+    # A journal that a peer publishes first stays as it is.
+    trial = base/'peer'
+    root = shutil.copytree(r.root, trial/'repo')
+    journal = root/'.git/rebase-merge'
+
+    def publish():
+        journal.mkdir()
+        (journal/'onto').write_bytes(b'peer\n')
+
+    stopped_peer(trial, trace, r, cmd, 'before-exclusive', journal, publish)
+    assert [(f.name, f.read_bytes()) for f in journal.iterdir()] == [('onto', b'peer\n')]
+    unchanged(root)
+
+    # Older releases and Git create the files in place and can stop between them.
+    for key, files in (('orig-head', ['head-name']), ('onto', ['head-name', 'orig-head'])):
+        trial = base/('partial-'+key)
+        root = shutil.copytree(r.root, trial/'repo')
+        (root/'.git/rebase-merge').mkdir()
+        for name in files:
+            shutil.copyfile(clean/'.git/rebase-merge'/name, root/'.git/rebase-merge'/name)
+        for i, tool in enumerate(TOOLS):
+            code, state, err = recover(trial/str(i), root, r, 'rebase', 'skip', tool)
+            assert code == 1, err
+            if not i:
+                expected = state
+            else:
+                assert not difference(expected, state), difference(expected, state)
+        # An older interrupted checkout or subsequent user edit is not a clean start.
+        for staged in (False, True):
+            (root/'file').write_bytes(b'peer\n')
+            if staged:
+                subprocess.run([r.git, 'add', 'file'], cwd=root, env=r.env, check=True)
+            before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+            p = subprocess.run([TOOLS[1], 'rebase', '--skip'], cwd=root, env=r.env, capture_output=True, timeout=15)
+            assert p.returncode == 1 and snapshot(r.git, trial, r.env, r.algo, raw=True) == before, p
 
     r.write('.git/info/attributes', b'file filter=peer\n')
     r.setup('config', 'filter.peer.smudge', 'if test -f .git/rebase-merge/onto; then echo peer >.git/rebase-merge/onto; fi; cat')
@@ -4241,7 +4261,7 @@ def check_apply_peers(base, kind):
     r.write('.git/info/attributes', b'file filter=peer\n')
     r.setup('config', 'filter.peer.smudge', 'if test -d .git/rebase-apply; then git update-ref REBASE_HEAD main; fi; cat')
     code, _, err = r.call(TOOLS[1], args, data)
-    assert code == 128 and b'REBASE_HEAD appeared' in err, err
+    assert code == 128 and b'REBASE_HEAD changed during rebase' in err, err
     assert r.setup('rev-parse', 'REBASE_HEAD') == r.setup('rev-parse', 'main')
     assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/topic\n'
 
