@@ -380,12 +380,12 @@ impl Request<'_> {
 pub(super) fn headers<H: HashKind>(
     commit: &Commit<'_, H>,
     tree: Id<H>,
-    parent: Option<Id<H>>,
+    parents: impl IntoIterator<Item = Id<H>>,
     author: Option<&[u8]>,
     committer: &[u8],
 ) -> Result<Vec<u8>> {
     let mut bytes = format!("tree {tree}\n").into_bytes();
-    if let Some(id) = parent {
+    for id in parents {
         bytes.extend_from_slice(b"parent ");
         bytes.extend_from_slice(id.hex().as_bytes());
         bytes.push(b'\n');

@@ -107,6 +107,7 @@ pub(crate) struct Pieces {
     mode_prompt: &'static str,
     prompt: &'static str,
     editable: bool,
+    index_prompt: bool,
     paint: Paint,
     manual_files: usize,
     backwards: bool,
@@ -147,6 +148,7 @@ impl Pieces {
             mode_prompt: "Stage mode change",
             prompt,
             editable: editable && !header_only,
+            index_prompt: false,
             paint: Paint::default(),
             manual_files: 0,
             backwards: false,
@@ -176,6 +178,11 @@ impl Pieces {
         }
         Ok(())
     }
+    /// Git's private-index prompt omits the navigation keys from its display.
+    pub(crate) fn for_private_index(&mut self) {
+        self.index_prompt = true;
+    }
+
     pub(crate) fn render(&mut self, paint: &Paint, header: &[u8], rendered: &mut Vec<u8>) {
         self.paint = paint.clone();
         rendered.extend_from_slice(&paint.render(header));
@@ -477,7 +484,8 @@ impl Pieces {
             }
             let colours = &self.paint.interactive;
             out.write_all(colours.slot("prompt", b"\x1b[1;34m")).map_err(output_error)?;
-            write!(out, "({ordinal}/{n}) {prompt}{was} [{options}?]? ").map_err(output_error)?;
+            let shown = if self.index_prompt { "y,n,q,a,d," } else { &options };
+            write!(out, "({ordinal}/{n}) {prompt}{was} [{shown}?]? ").map_err(output_error)?;
             out.write_all(colours.reset()).map_err(output_error)?;
             let Some(line) = read(out, input)? else { return Ok(Step::Quit) };
             print = true;

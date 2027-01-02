@@ -1,11 +1,12 @@
-//! Rewrite staged changes into an existing commit, replaying its descendants
-//! in memory before installing objects and applying a single ref transaction.
+//! Plan rewritten history before installing objects and updating references.
+mod rewrite;
+mod split;
 use crate::{Context, ExitStatus, effects::refs, merge, output_error, ranges, revision, stage};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256, hash_object};
-use fori_diff::{PublishTrees, ReadTrees, merge::Plan};
+use fori_diff::merge::Plan;
 use fori_history::{Commit, Options, Order};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
-use std::{cell::RefCell, collections::BTreeMap, ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{collections::BTreeMap, ffi::OsString, os::unix::ffi::OsStrExt};
 
 #[derive(PartialEq)]
 enum Empty {
@@ -13,8 +14,20 @@ enum Empty {
     Keep,
     Abort,
 }
-struct Fixup<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Fixup,
+    Reword,
+    Squash,
+    Split,
+    Drop,
+}
+
+struct Request<'a> {
+    action: Action,
+    edit: bool,
     name: &'a [u8],
+    operands: &'a [&'a [u8]],
     head_only: bool,
     dry: bool,
     empty: Empty,
@@ -27,9 +40,15 @@ fn failure(message: &str) -> Result<ExitStatus> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let [action, args @ ..] = args else { return Err(Error::unsupported("history usage")) };
-    if action != "fixup" {
-        return Err(Error::unsupported("history operation"));
-    }
+    let action = match action.as_bytes() {
+        b"fixup" => Action::Fixup,
+        b"reword" => Action::Reword,
+        b"squash" => Action::Squash,
+        b"split" => Action::Split,
+        b"drop" => Action::Drop,
+        _ => return Err(Error::unsupported("history operation")),
+    };
+    let mut edit = true;
     let mut head_only = false;
     let mut dry = false;
     let mut sign = ctx.repo.config.boolean("commit.gpgsign", false)?;
@@ -44,70 +63,89 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-gpg-sign" if flags => sign = false,
             b"--update-refs=head" if flags => head_only = true,
             b"--update-refs=branches" if flags => head_only = false,
-            b"--empty=keep" if flags => empty = Empty::Keep,
-            b"--empty=drop" if flags => empty = Empty::Drop,
-            b"--empty=abort" if flags => empty = Empty::Abort,
-            word if flags && word.starts_with(b"-") => return Err(Error::unsupported("history fixup option")),
+            b"-e" | b"--edit" if flags && action == Action::Squash => edit = true,
+            b"--no-edit" if flags && action == Action::Squash => edit = false,
+            b"--empty=keep" if flags && matches!(action, Action::Fixup | Action::Drop) => empty = Empty::Keep,
+            b"--empty=drop" if flags && matches!(action, Action::Fixup | Action::Drop) => empty = Empty::Drop,
+            b"--empty=abort" if flags && matches!(action, Action::Fixup | Action::Drop) => empty = Empty::Abort,
+            word if flags && word.starts_with(b"--empty=") && matches!(action, Action::Fixup | Action::Drop) => {
+                return failure(&format!("unrecognized --empty value: {}", String::from_utf8_lossy(&word[8..])));
+            }
+            word if flags && word.starts_with(b"-") => return Err(Error::unsupported("history option")),
             word => operands.push(word),
         }
     }
-    let [name] = operands.as_slice() else { return failure("command expects a single revision") };
-    if ctx.repo.layout.worktree.is_none() {
+    let Some(&name) = operands.first() else {
+        return failure(match action {
+            Action::Squash => "command expects a revision range",
+            Action::Split => "command expects a committish",
+            _ => "command expects a single revision",
+        });
+    };
+    if !matches!(action, Action::Squash | Action::Split) && operands.len() != 1 {
+        return failure("command expects a single revision");
+    }
+    if action == Action::Fixup && ctx.repo.layout.worktree.is_none() {
         return failure("cannot run fixup in a bare repository");
     }
     if sign || ctx.repo.config.get("i18n.commitencoding").is_some() {
         return Err(Error::unsupported("signed or encoded history rewrite"));
     }
-    let req = Fixup { name, head_only, dry, empty };
+    let req = Request { action, edit, name, operands: &operands, head_only, dry, empty };
     match ctx.repo.layout.format {
         Format::Sha1 => req.execute::<Sha1>(ctx),
         Format::Sha256 => req.execute::<Sha256>(ctx),
     }
 }
 
-// The staged side has to be readable by the merge without making loose
-// trees visible if a later descendant requires an unsupported operation.
-struct Staged<'a, H: HashKind> {
-    store: stage::Store<'a, H>,
-    trees: RefCell<BTreeMap<Id<H>, Vec<u8>>>,
-}
-impl<H: HashKind> ReadTrees<H> for Staged<'_, H> {
-    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
-        self.store.read_tree(id, out)
-    }
-}
-impl<H: HashKind> PublishTrees<H> for Staged<'_, H> {
-    fn verify(&self, ids: &[Id<H>]) -> Result<()> {
-        self.store.verify(ids)
-    }
-    fn store(&self, data: &[u8]) -> Result<Id<H>> {
-        let id = hash_object::<H>(ObjectKind::Tree, data)?;
-        self.trees.borrow_mut().entry(id).or_insert_with(|| data.to_vec());
-        Ok(id)
-    }
+fn queue<H: HashKind>(
+    commits: &mut Vec<(Id<H>, Vec<u8>)>,
+    author: &Commit<'_, H>,
+    tree: Id<H>,
+    parents: impl IntoIterator<Item = Id<H>>,
+    text: &[u8],
+    committer: &[u8],
+) -> Result<Id<H>> {
+    let mut body = crate::replay::headers(author, tree, parents, None, committer)?;
+    body.extend_from_slice(text);
+    let id = hash_object(ObjectKind::Commit, &body)?;
+    commits.push((id, body));
+    Ok(id)
 }
 
-impl Fixup<'_> {
+impl Request<'_> {
     fn execute<H: HashKind>(&self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
         let store = ctx.objects::<H>()?;
-        let original = match ranges::commit(ctx, &store, self.name) {
-            Ok(id) => id,
-            Err(e) if matches!(e.reason(), Reason::Unsupported(_)) => return Err(e),
-            Err(_) => return failure(&format!("commit cannot be found: {}", String::from_utf8_lossy(self.name))),
+        let (original, range) = if self.action == Action::Squash {
+            match rewrite::squash_range(ctx, &store, self.operands) {
+                Err(error) if matches!(error.reason(), Reason::Invalid(_)) => return failure(&error.to_string()),
+                result => result?,
+            }
+        } else {
+            match ranges::commit(ctx, &store, self.name) {
+                Ok(id) => (id, Vec::new()),
+                Err(e) if matches!(e.reason(), Reason::Unsupported(_)) => return Err(e),
+                Err(_) => return failure(&format!("commit cannot be found: {}", String::from_utf8_lossy(self.name))),
+            }
         };
         let head = revision::head::<H>(&ctx.repo.layout)?;
         let Some(tip) = head.id else { return failure("cannot look up HEAD") };
         let mut scratch = Vec::new();
         let disk = revision::tree(&store, tip, &mut scratch)?;
         let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        if image.index.conflicts().next().is_some() || image.index.extension(b"sdir").is_some() {
-            return Err(Error::unsupported("history with unmerged or sparse index"));
-        }
-        let staged = Staged { store: stage::Store(&store), trees: RefCell::default() };
-        let index_tree = fori_diff::trees_from_index(&staged, &image.index)?;
-        if index_tree == disk {
-            return failure("nothing to fixup: no staged changes");
-        }
+        let staged = stage::PrivateTrees { store: stage::Store(&store), trees: Default::default(), blobs: None };
+        let index_tree = if self.action == Action::Fixup {
+            if image.index.conflicts().next().is_some() || image.index.extension(b"sdir").is_some() {
+                return Err(Error::unsupported("history fixup with unmerged or sparse index"));
+            }
+            let tree = fori_diff::trees_from_index(&staged, &image.index)?;
+            if tree == disk {
+                return failure("nothing to fixup: no staged changes");
+            }
+            tree
+        } else {
+            disk
+        };
         let mut history = ranges::history(ctx, &store)?;
         let mut branches = BTreeMap::new();
         if self.head_only {
@@ -116,7 +154,7 @@ impl Fixup<'_> {
             }
             // Replay resolves the descendant HEAD to its branch. A direct
             // rewrite at the selected commit queues HEAD itself instead.
-            branches.insert(if tip == original { b"HEAD".to_vec() } else { head.name }, tip);
+            branches.insert(if tip == original { b"HEAD".to_vec() } else { head.name.clone() }, tip);
         } else {
             ranges::ref_pages(&*revision::refs::<H>(&ctx.repo.layout)?, b"refs/heads/", |page| {
                 for row in page.rows() {
@@ -125,7 +163,31 @@ impl Fixup<'_> {
                 Ok(())
             })?;
             if head.name == b"HEAD" {
-                branches.insert(head.name, tip);
+                branches.insert(head.name.clone(), tip);
+            }
+        }
+        if self.action == Action::Squash && !self.head_only {
+            let mut blocked = Vec::new();
+            for (name, &id) in &branches {
+                if name != b"HEAD"
+                    && id != original
+                    && history.is_ancestor(range[0], id)?
+                    && !history.is_ancestor(original, id)?
+                {
+                    blocked.push(String::from_utf8_lossy(name.strip_prefix(b"refs/heads/").unwrap_or(name)));
+                }
+            }
+            if !blocked.is_empty() {
+                let result = failure(&format!(
+                    "the following branches cannot be rewritten as descendants of the squashed commit:\n  {}",
+                    blocked.join("\n  ")
+                ));
+                if ctx.repo.config.boolean("advice.historyupdaterefs", true)? {
+                    eprintln!(
+                        "hint: Use --update-refs=head to rewrite only the current branch and leave such branches untouched."
+                    );
+                }
+                return result;
             }
         }
         let mut tips = Vec::new();
@@ -135,26 +197,120 @@ impl Fixup<'_> {
             }
         }
         if tips.is_empty() {
-            return Err(Error::unsupported("history fixup without descendant branches"));
+            return Err(Error::unsupported("history rewrite without descendant branches"));
         }
         let opts = Options { order: Order::Topo, reverse: true, full_history: true, ..Default::default() };
         let mut pending = Plan::<H> { trees: staged.trees.into_inner(), ..Default::default() };
-        let settings = merge::settings(&ctx.repo.config)?;
-        let mut integrate = merge::replay_trees(&ctx.repo, &store, &image.index, disk)?;
+        let changes_trees = matches!(self.action, Action::Fixup | Action::Drop);
+        let settings = changes_trees.then(|| merge::settings(&ctx.repo.config)).transpose()?;
         let mut raw = Vec::new();
         let mut rewritten = BTreeMap::new();
         let mut commits = Vec::new();
         let mut order = Vec::new();
         let committer = ctx.repo.config.committer()?;
-        let descendants = history.excluding(&tips, &[original], opts)?;
-        for item in std::iter::once(Ok(original)).chain(descendants) {
-            let id = item?;
+        let descendants = history.excluding(&tips, &[original], opts)?.collect::<Result<Vec<_>>>()?;
+        if !changes_trees {
+            // Refuse an unsupported descendant before the editor can see a draft.
+            for &id in &descendants {
+                raw.clear();
+                store.read(&id, &mut raw)?;
+                let commit = Commit::<H>::parse(&raw)?;
+                if commit.parents().count() != 1 {
+                    return failure("replaying merge commits is not supported yet!");
+                }
+                if commit.encoding().is_some() {
+                    return Err(Error::unsupported("encoded descendant in history rewrite"));
+                }
+            }
+        }
+        if !changes_trees {
+            let mut first = Vec::new();
+            store.read(range.first().unwrap_or(&original), &mut first)?;
+            store.read(&original, &mut raw)?;
+            let author = Commit::<H>::parse(&first)?;
+            let tree = Commit::<H>::parse(&raw)?.tree;
+            if author.encoding().is_some() {
+                return Err(Error::unsupported("encoded history commit"));
+            }
+            let parent = author.parents().next();
+            let text = author.message().trim_ascii_start();
+            let new = match self.action {
+                Action::Reword => {
+                    let message = rewrite::edit_message(ctx, &store, "reworded", parent, tree, text.to_vec())?;
+                    queue(&mut commits, &author, tree, author.parents(), &message, &committer)?
+                }
+                Action::Squash => {
+                    let text = rewrite::squash_message(ctx, &store, &range, self.edit)?;
+                    let message = if self.edit {
+                        rewrite::edit_message(ctx, &store, "squash", parent, tree, text)?
+                    } else {
+                        text
+                    };
+                    queue(&mut commits, &author, tree, author.parents(), &message, &committer)?
+                }
+                Action::Split => {
+                    if author.parents().count() > 1 {
+                        return failure("cannot split up merge commit");
+                    }
+                    let base = parent.map(|p| revision::tree(&store, p, &mut scratch)).transpose()?;
+                    let part = split::select(ctx, &store, (base, tree), &self.operands[1..], &mut pending)?;
+                    let materialized = stage::Store(&store).materialize(ctx)?;
+                    let source = merge::preflight::Proposed { trees: &materialized, plan: Some(&pending) };
+                    let mut parent = None;
+                    for (old, new) in [(base, part), (Some(part), tree)] {
+                        let message = rewrite::edit_trees(ctx, &source, "split-out", old, new, text.to_vec())?;
+                        let parents = parent.map_or_else(|| author.parents().collect::<Vec<_>>(), |p| vec![p]);
+                        parent = Some(queue(&mut commits, &author, new, parents, &message, &committer)?);
+                    }
+                    parent.ok_or_else(|| Error::invalid("missing split result"))?
+                }
+                _ => return Err(Error::invalid("unexpected history rewrite action")),
+            };
+            rewritten.insert(original, (new, tree));
+        }
+        let mut integrate =
+            changes_trees.then(|| merge::replay_trees(&ctx.repo, &store, &image.index, disk)).transpose()?;
+        for id in changes_trees.then_some(original).into_iter().chain(descendants) {
+            raw.clear();
             store.read(&id, &mut raw)?;
             let commit = Commit::<H>::parse(&raw)?;
             let mut parents = commit.parents();
             let parent = parents.next();
-            if parents.next().is_some() || commit.encoding().is_some() {
-                return Err(Error::unsupported("merge or encoded commit in history fixup"));
+            if commit.encoding().is_some() {
+                return Err(Error::unsupported("encoded commit in history rewrite"));
+            }
+            if (id != original || changes_trees) && parents.next().is_some() {
+                if id == original && self.action == Action::Drop {
+                    return failure(&format!("cannot drop merge commit: {}", String::from_utf8_lossy(self.name)));
+                }
+                return failure("replaying merge commits is not supported yet!");
+            }
+            if id == original && self.action == Action::Drop {
+                let Some(parent) = parent else {
+                    return failure(&format!(
+                        "cannot drop root commit {}: it has no parent to replay onto",
+                        String::from_utf8_lossy(self.name)
+                    ));
+                };
+                let tree = revision::tree(&store, parent, &mut scratch)?;
+                rewritten.insert(id, (parent, tree));
+                continue;
+            }
+            if !changes_trees {
+                let Some(&(new, _)) = parent.as_ref().and_then(|p| rewritten.get(p)) else {
+                    return Err(Error::unsupported("nonlinear history rewrite"));
+                };
+                let new = queue(
+                    &mut commits,
+                    &commit,
+                    commit.tree,
+                    Some(new),
+                    commit.message().trim_ascii_start(),
+                    &committer,
+                )?;
+                rewritten.insert(id, (new, commit.tree));
+                order.push(id);
+                continue;
             }
             let before = match parent {
                 Some(p) => revision::tree(&store, p, &mut scratch)?,
@@ -168,19 +324,23 @@ impl Fixup<'_> {
                 };
                 (Some(new), tree, [before, tree, commit.tree])
             };
-            let merged = integrate(trees, &settings, &pending)?;
+            let (merge, settings) = integrate
+                .as_mut()
+                .zip(settings.as_ref())
+                .ok_or_else(|| Error::invalid("missing history replay planner"))?;
+            let merged = merge(trees, settings, &pending)?;
             if !merged.plan.clean() {
                 if id == original {
                     return failure("fixup would produce conflicts; aborting");
                 }
-                return Err(Error::unsupported("history descendant conflict"));
+                return failure("failed replaying descendants: history descendant conflict");
             }
             let tree = merged.root;
             let becomes_empty = tree == ours && (id == original || before != commit.tree);
             let new = if becomes_empty && self.empty != Empty::Keep {
                 if self.empty == Empty::Abort {
                     if id != original {
-                        return Err(Error::unsupported("history empty descendant"));
+                        return failure(&format!("commit {id} became empty after replay"));
                     }
                     return failure(&format!("fixup makes commit {} empty", String::from_utf8_lossy(self.name)));
                 }
@@ -192,10 +352,7 @@ impl Fixup<'_> {
                 };
                 parent
             } else {
-                let mut body = crate::replay::headers(&commit, tree, onto, None, &committer)?;
-                body.extend_from_slice(commit.message().trim_ascii_start());
-                let new = hash_object(ObjectKind::Commit, &body)?;
-                commits.push((new, body));
+                let new = queue(&mut commits, &commit, tree, onto, commit.message().trim_ascii_start(), &committer)?;
                 pending.trees.extend(merged.plan.trees);
                 pending.blobs.extend(merged.plan.blobs);
                 new
@@ -207,7 +364,28 @@ impl Fixup<'_> {
         }
         drop(integrate);
         order.push(original);
-        let message = [b"fixup: updating ".as_slice(), self.name].concat();
+        let checkout = if self.action == Action::Drop && ctx.repo.layout.worktree.is_some() {
+            rewritten.get(&tip).copied().filter(|&(_, tree)| tree != disk)
+        } else {
+            None
+        };
+        if let Some((_, tree)) = checkout
+            && !rewrite::drop_safe(ctx, &store, &image, [disk, tree], &pending)?
+        {
+            return failure("dropping this commit would overwrite local changes; aborting");
+        }
+        let prefix = match self.action {
+            Action::Fixup => b"fixup: updating ".as_slice(),
+            Action::Reword => b"reword: updating ",
+            Action::Squash => b"squash: updating ",
+            Action::Split => b"split: updating ",
+            Action::Drop => b"drop: dropping ",
+        };
+        let message = if self.action == Action::Squash {
+            [prefix, &self.operands.join(&b' ')].concat()
+        } else {
+            [prefix, self.name].concat()
+        };
         let mut edits = Vec::new();
         for old in order {
             let &(new, _) = rewritten.get(&old).ok_or_else(|| Error::corrupt("missing rewritten commit"))?;
@@ -241,7 +419,43 @@ impl Fixup<'_> {
                 }
             }
         } else {
-            refs::publish(ctx, &*refs, &edits, false)?;
+            refs::publish_with(ctx, &*refs, &edits, false, || {
+                if self.action != Action::Fixup && revision::head::<H>(&ctx.repo.layout)? != head {
+                    return Err(Error::invalid("HEAD changed during history rewrite"));
+                }
+                if let Some((_, tree)) = checkout
+                    && !rewrite::drop_safe(ctx, &store, &image, [disk, tree], &pending)?
+                {
+                    return Err(Error::invalid("dropping this commit would overwrite local changes; aborting"));
+                }
+                Ok(())
+            })?;
+            if let Some((new, tree)) = checkout {
+                let verify = || {
+                    let current = revision::head::<H>(&ctx.repo.layout)?;
+                    if current.name != head.name
+                        || current.id != Some(new)
+                        || !image.unchanged(&ctx.repo.layout.index_file)
+                    {
+                        return Err(Error::invalid("HEAD or index changed during history drop"));
+                    }
+                    Ok(())
+                };
+                use crate::switch::{self, Ignored, Operation};
+                let status = switch::protected_transition(
+                    ctx,
+                    &store,
+                    [disk, tree],
+                    (Operation::Checkout, Ignored::Preserve),
+                    Some(&verify),
+                )
+                .inspect_err(|_| {
+                    eprintln!("hint: History drop updated refs; inspect the worktree before retrying.");
+                })?;
+                if !status {
+                    return failure(&format!("could not update working tree to new commit {new}"));
+                }
+            }
         }
         Ok(ExitStatus::Success)
     }

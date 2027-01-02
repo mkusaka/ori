@@ -5766,6 +5766,47 @@ def merge_octopus_progress(r):
     assert len(r.setup('rev-list', '--parents', '-1', 'HEAD').split()) == 4
 
 
+def octopus_crisscross(mode):
+    def run(r):
+        def record(path, message):
+            r.write(path, message.encode() + b'\n')
+            r.setup('add', path)
+            r.setup('commit', '-qm', message)
+        record('root', 'root')
+        r.setup('tag', 'base')
+        record('left', 'A')
+        r.setup('branch', 'a')
+        r.setup('switch', '-qc', 'side', 'base')
+        record('right', 'B')
+        r.setup('branch', 'b')
+        r.setup('merge', '--no-edit', 'a')
+        record('right', 'side')
+        r.setup('switch', '-q', 'main')
+        r.setup('merge', '--no-edit', 'b')
+        record('left', 'main')
+        r.setup('switch', '-qc', 'third', 'base')
+        record('extra', 'third')
+        r.setup('switch', '-q', 'main')
+        assert len(r.setup('merge-base', '--all', 'main', 'side').split()) == 2
+        before = r.setup('rev-parse', 'HEAD')
+        options = {'stop': ('--no-ff', '--no-commit'), 'squash': ('--squash',), 'only': ('--ff-only',)}
+        if mode == 'pull':
+            yield step('pull', '--no-rebase', '--no-edit', '.', 'side', 'third')
+        else:
+            yield step('merge', '-m', 'join', *options.get(mode, ()), 'side', 'third', 'base')
+        if mode == 'only':
+            assert r.setup('rev-parse', 'HEAD') == before and not r.setup('status', '--porcelain')
+            return
+        assert r.setup('show', ':left') == b'main\n' and r.setup('show', ':right') == b'side\n'
+        assert r.setup('show', ':extra') == b'third\n'
+        if mode in ('stop', 'squash'):
+            assert r.setup('rev-parse', 'HEAD') == before
+            assert (r.root/'.git/MERGE_HEAD').exists() == (mode == 'stop')
+        else:
+            assert r.setup('rev-parse', 'HEAD^2', 'HEAD^3') == r.setup('rev-parse', 'side', 'third')
+    return run
+
+
 def revert_to_empty(r):
     for name in ('one', 'two'):
         r.write(name, b'x\n')
@@ -8166,6 +8207,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-cousin': rebase_cousin,
          'sequence.rebase-shared-fork': lambda r: rebase_cousin(r, True),
          'sequence.merge-octopus-progress': merge_octopus_progress,
+         **{f'sequence.merge-octopus-crisscross-{mode}': octopus_crisscross(mode)
+            for mode in ('merge', 'stop', 'squash', 'only', 'pull')},
          'sequence.revert-to-empty': revert_to_empty,
          'sequence.am-stale-next': am_stale_next,
          'sequence.octopus-continue': octopus_pending('continue'),

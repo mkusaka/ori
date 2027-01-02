@@ -20,26 +20,15 @@ pub(super) fn message<H: HashKind>(
     let mut page = Page::default();
     let mut out = b"Squashed commit of the following:\n".to_vec();
     let format = pretty::Format { date: b"default".to_vec(), ..Default::default() };
+    let minimum = crate::revision::minimum(&ctx.repo.config, store)?;
     while walk.read_page(Need::Bodies, 256, &mut page)? {
         for (id, raw) in page.bodies() {
             let commit = Commit::<H>::parse(raw)?;
-            if commit.parents().nth(1).is_some() {
-                continue;
-            }
             if commit.headers().any(|h| h.value(b"encoding").is_some()) {
                 return Err(Error::unsupported("encoded squash message"));
             }
-            let entry = pretty::Entry {
-                id,
-                commit,
-                raw,
-                encoding: None,
-                store,
-                minimum: 0,
-                width: None,
-                refs: &[],
-                notes: &[],
-            };
+            let entry =
+                pretty::Entry { id, commit, raw, encoding: None, store, minimum, width: None, refs: &[], notes: &[] };
             out.push(b'\n');
             entry.render(&format, &mut out)?;
         }

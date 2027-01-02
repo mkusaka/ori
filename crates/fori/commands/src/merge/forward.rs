@@ -660,7 +660,7 @@ fn execute<H: HashKind>(
         }
         // A known lock must not leave a checked-out merge without its recovery files.
         // Publication still takes each lock in case another writer arrives later.
-        if staged.is_empty() && !automatic.failed && !opts.squash && (!clean || !opts.commit) {
+        if staged.is_empty() && automatic.failed.is_empty() && !opts.squash && (!clean || !opts.commit) {
             let layout = &ctx.repo.layout;
             let ort = !opts.ours && !octopus && !resolve;
             let names = ["MERGE_HEAD.lock", "MERGE_MODE.lock", "MERGE_MSG.lock"]
@@ -701,11 +701,19 @@ fn execute<H: HashKind>(
             }
             return failed_strategy(ctx, &objects, backup, &opts, octopus);
         }
-        if automatic.failed {
+        if !automatic.failed.is_empty() {
             super::install(&objects, &merged.plan)?;
             original(ctx, &*store, before)?;
             ctx.out.write_all(&output).map_err(crate::output_error)?;
-            eprintln!("fatal: merge program failed");
+            use std::io::Write;
+            let mut stderr = std::io::stderr().lock();
+            for path in &automatic.failed {
+                for part in [b"ERROR: content conflict in ".as_slice(), path, b"\n"] {
+                    stderr.write_all(part).map_err(crate::output_error)?;
+                }
+            }
+            writeln!(stderr, "fatal: merge program failed").map_err(crate::output_error)?;
+            drop(stderr);
             return failed_strategy(ctx, &objects, backup, &opts, true);
         }
         if !automatic.paths.is_empty() && !clean {
@@ -738,13 +746,12 @@ fn execute<H: HashKind>(
             std::mem::swap(&mut automatic.paths, &mut merged.plan.conflicts);
             installed
         } else if (octopus || resolve) && !opts.ours {
-            crate::switch::transition(
+            switch::protected_transition(
                 ctx,
                 &objects,
-                Some(old),
-                merged.root,
-                (crate::switch::Operation::Integrate, crate::switch::Ignored::Overwrite),
-                true,
+                [old, merged.root],
+                (switch::Operation::Integrate, switch::Ignored::Overwrite),
+                None,
             )?
         } else {
             let strategy = clean && backup.is_none() && !autostash && !octopus && !resolve;

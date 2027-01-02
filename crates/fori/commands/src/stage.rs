@@ -392,6 +392,35 @@ impl<H: HashKind> PublishTrees<H> for Store<'_, H> {
     }
 }
 
+/// Tree construction for plans that must not publish objects on refusal.
+pub(super) struct PrivateTrees<'a, H: HashKind> {
+    pub(super) store: Store<'a, H>,
+    pub(super) trees: std::cell::RefCell<std::collections::BTreeMap<Id<H>, Vec<u8>>>,
+    pub(super) blobs: Option<&'a std::collections::BTreeMap<Id<H>, Vec<u8>>>,
+}
+
+impl<H: HashKind> ReadTrees<H> for PrivateTrees<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        self.store.read_tree(id, out)
+    }
+}
+
+impl<H: HashKind> PublishTrees<H> for PrivateTrees<'_, H> {
+    fn verify(&self, ids: &[Id<H>]) -> Result<()> {
+        match self.blobs {
+            None => self.store.verify(ids),
+            Some(blobs) => {
+                self.store.verify(&ids.iter().copied().filter(|id| !blobs.contains_key(id)).collect::<Vec<_>>())
+            }
+        }
+    }
+    fn store(&self, data: &[u8]) -> Result<Id<H>> {
+        let id = fori_core::hash_object::<H>(ObjectKind::Tree, data)?;
+        self.trees.borrow_mut().entry(id).or_insert_with(|| data.to_vec());
+        Ok(id)
+    }
+}
+
 // cache-tree.c builds all missing subtrees in one object transaction. The
 // builder reads only pre-existing cached trees and leaves, never a pending
 // subtree. Publish the batch before a hook or a prefix lookup can see its ID.

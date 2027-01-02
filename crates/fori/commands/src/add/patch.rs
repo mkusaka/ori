@@ -716,7 +716,7 @@ pub(crate) enum Edit<'a, H: HashKind> {
     Manual(&'a fori_odb::ObjectStore<H>, Option<fori_core::Id<H>>, &'a mut Vec<u8>, Stage<'a>),
 }
 
-fn file_header(path: &[u8], high: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+pub(crate) fn file_header(path: &[u8], high: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let [a, b] = [b"a/", b"b/"].map(|prefix| patch_name(prefix, path, high));
     ([b"diff --git ".as_slice(), &a, b" ", &b, b"\n"].concat(), a, b)
 }

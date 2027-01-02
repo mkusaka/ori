@@ -1,7 +1,7 @@
 //! Reduce the requested parents before building the message. Keep intermediate
 //! trees private until every leg has been checked.
 use super::Options;
-use crate::{Context, merge, ranges};
+use crate::{Context, merge, ranges, stage};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::merge::Merged;
 use fori_odb::ObjectStore;
@@ -87,11 +87,6 @@ pub(super) fn group<'a, H: HashKind>(
         if !redundant {
             if history.is_ancestor(before, *id)? && opts.ff != super::FastForward::Never {
                 keep_head = false;
-            }
-            if heads.is_empty() && !keep_head {
-                progress.extend_from_slice(b"Fast-forwarding to: ");
-            } else {
-                progress.extend_from_slice(b"Trying simple merge with ");
             }
             if explicit && let Some(name) = name {
                 names.push(name);
@@ -230,10 +225,60 @@ fn describe(labels: &[&[u8]]) -> Result<Vec<u8>> {
     Ok(title)
 }
 
+/// Octopus uses the ancestor entries independently, not ort's recursive
+/// merge of the ancestors. Pick the stage-one entry path by path.
+fn effective_base<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    bases: &[Id<H>],
+    sides: [Id<H>; 2],
+    plan: &fori_diff::merge::Plan<H>,
+) -> Result<Merged<H>> {
+    use fori_index::{Edit, Entry, Index};
+    let materialized = stage::Store(objects).materialize(ctx)?;
+    let source = merge::preflight::Proposed { trees: &materialized, plan: Some(plan) };
+    let mut paths = std::collections::BTreeMap::<Vec<u8>, [Option<fori_diff::Item<H>>; 8]>::new();
+    for (slot, &tree) in sides.iter().chain(bases).enumerate() {
+        crate::read_tree::unpack(&source, Some(tree), |path, item| {
+            paths.entry(path.to_vec()).or_default()[slot] = Some(item);
+            Ok(())
+        })?;
+    }
+    let mut entries = Vec::new();
+    for (path, rows) in &paths {
+        if memchr::memchr_iter(b'/', path).any(|i| paths.contains_key(&path[..i])) {
+            return Err(Error::unsupported("directory/file collision with multiple octopus bases"));
+        }
+        let ancestors = &rows[2..2 + bases.len()];
+        let [ours, theirs] = [rows[0], rows[1]];
+        let ancestor = match (ancestors.contains(&ours), ancestors.contains(&theirs)) {
+            (true, false) => ours,
+            (false, true) => theirs,
+            (true, true) if ours != theirs && ours.is_some() && theirs.is_some() => None,
+            (true, true) if ours != theirs => ours.or(theirs),
+            _ => ancestors.iter().copied().flatten().next(),
+        };
+        if let Some(item) = ancestor {
+            entries.push(Edit::Put(Entry {
+                path,
+                stage: 0,
+                id: item.id,
+                mode: item.mode,
+                flags: Default::default(),
+                stat: Default::default(),
+            }));
+        }
+    }
+    let scratch = stage::PrivateTrees { store: stage::Store(objects), trees: Default::default(), blobs: None };
+    let empty = Index::empty();
+    let (root, _) = fori_diff::trees_for_splice(&scratch, &empty.splice(&entries, &Default::default())?)?;
+    Ok(Merged { root, plan: fori_diff::merge::Plan { trees: scratch.trees.into_inner(), ..Default::default() } })
+}
+
 #[derive(Default)]
 pub(super) struct Automatic<H: HashKind> {
     pub paths: std::collections::BTreeMap<Vec<u8>, fori_diff::merge::Stages<H>>,
-    pub failed: bool,
+    pub failed: Vec<Vec<u8>>,
     pub prior: fori_diff::merge::Plan<H>,
 }
 
@@ -256,21 +301,52 @@ pub(super) fn fold<H: HashKind>(
     let mut scratch = Vec::new();
     let strategy = fori_diff::merge::Options { renames: None, ..opts.strategy };
     let mut lines = lines.split_inclusive(|b| *b == b'\n');
+    let mut non_ff = false;
     for &head in heads {
-        progress.extend_from_slice(lines.next().ok_or_else(|| Error::invalid("missing octopus description"))?);
+        let pretty = lines.next().ok_or_else(|| Error::invalid("missing octopus description"))?;
         let bases = history.merge_bases(head, &parents)?;
-        let [base] = bases.as_slice() else {
-            return Err(Error::unsupported("octopus needs one merge base per leg"));
-        };
-        let base = history.position(*base)?;
-        let base = history.get(base)?.tree;
+        if bases.is_empty() || bases.len() > 6 {
+            return Err(Error::unsupported("octopus requires one to six merge bases per leg"));
+        }
+        if bases.contains(&head) {
+            progress.extend_from_slice(&[b"Already up to date with ".as_slice(), pretty].concat());
+            continue;
+        }
         let pos = history.position(head)?;
         let tree = history.get(pos)?.tree;
+        if !non_ff && bases == parents {
+            progress.extend_from_slice(&[b"Fast-forwarding to: ".as_slice(), pretty].concat());
+            parents[0] = head;
+            result.root = tree;
+            continue;
+        }
+        non_ff = true;
+        progress.extend_from_slice(&[b"Trying simple merge with ".as_slice(), pretty].concat());
+        let trees = bases
+            .into_iter()
+            .map(|id| {
+                let pos = history.position(id)?;
+                Ok(history.get(pos)?.tree)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Merged { root: base, plan: synthetic } = if let [base] = trees.as_slice() {
+            Merged { root: *base, plan: Default::default() }
+        } else {
+            effective_base(ctx, objects, &trees, [result.root, tree], &result.plan)?
+        };
+        let mut temporary = Vec::new();
+        for (id, data) in synthetic.trees {
+            if let std::collections::btree_map::Entry::Vacant(slot) = result.plan.trees.entry(id) {
+                slot.insert(data);
+                temporary.push(id);
+            }
+        }
         let next = merge([base, result.root, tree], &strategy, &result.plan)?;
         if !next.plan.gitlink_forwards.is_empty() {
             return Err(Error::unsupported("octopus submodule update"));
         }
-        if !next.plan.messages.is_empty() || !next.plan.clean() {
+        let needs_auto = !next.plan.messages.is_empty() || !next.plan.clean();
+        if needs_auto {
             progress.extend_from_slice(b"Simple merge did not work, trying automatic merge.\n");
             for message in &next.plan.messages {
                 let [path] = message.paths.as_slice() else {
@@ -322,6 +398,11 @@ pub(super) fn fold<H: HashKind>(
                     }
                 }
             }
+        }
+        for id in temporary {
+            result.plan.trees.remove(&id);
+        }
+        if needs_auto {
             if heads.last() == Some(&head) {
                 if !next.plan.clean() {
                     automatic.prior = std::mem::take(&mut result.plan);
@@ -334,7 +415,7 @@ pub(super) fn fold<H: HashKind>(
                 }
                 automatic.paths.clear();
                 if !next.plan.clean() {
-                    automatic.failed = true;
+                    automatic.failed = next.plan.conflicts.into_keys().collect();
                     progress.extend_from_slice(b"Automated merge did not work.\nShould not be doing an octopus.\n");
                     break;
                 }

@@ -19,7 +19,7 @@ import io_errors
 import overlap
 import power_loss
 
-OPS = ('add', 'commit', 'checkout', 'switch', 'merge', 'rebase', 'stash push', 'stash pop', 'restore',
+OPS = ('add', 'commit', 'checkout', 'switch', 'merge', 'octopus', 'rebase', 'stash push', 'stash pop', 'restore',
        'fetch', 'gc', 'repack -ad', 'commit-graph', 'multi-pack-index', 'worktree add', 'pack-refs')
 CLASSES = ('write', 'close', 'fsync', 'rename', 'link', 'unlink', 'mkdir')
 FAILURES = ('ENOSPC', 'EIO', 'EDQUOT', 'EACCES', 'EINTR', 'short')
@@ -66,6 +66,15 @@ def seed(root, env, backend, operation, plain=False):
         if not plain:
             (root/'converted').write_bytes(b'old\r\n')
         args = [operation, 'other']
+    elif operation == 'octopus':
+        for branch, path in (('left', 'base'), ('right', 'other'), ('main', 'local')):
+            checked(root, env, 'switch', '-c' if branch != 'main' else '-q', branch)
+            (root/path).write_bytes(branch.encode() + b'\n')
+            checked(root, env, 'add', '--', path)
+            checked(root, env, 'commit', '-qm', branch)
+            if branch != 'main':
+                checked(root, env, 'switch', '-q', 'main')
+        args = ['merge', '--no-edit', 'left', 'right']
     elif operation == 'restore':
         (root/'base').write_bytes(b'uncommitted edit\n')
         args = ['restore', '--worktree', '--', 'base']
@@ -137,6 +146,8 @@ def assess(root, env, before, after, live, result, operation):
         tool, link = root/'out'/'tool', root/'link'
         if files != old_files or ('link' in old_files and not link.is_symlink()) or not tool.is_file() or not tool.stat().st_mode & 0o100:
             problems.add('checkout did not restore old worktree')
+    if operation == 'octopus' and result.returncode and index == old_index and files != old_files:
+        problems.add('octopus did not restore old worktree')
     transitional = operation == 'rebase' and any((root/'.git'/p).exists() for p in ('rebase-merge', 'rebase-apply'))
     for path in old_index.keys() | new_index.keys():
         if index.get(path) in (old_index.get(path), new_index.get(path)):
@@ -278,14 +289,15 @@ def sweep(base, tracer, exe, backend, operation, env, modes, classes, limit, off
                 problems.add('retry lost protected edit')
             if retry.returncode and recovered[:5] == after[:5]:
                 problems.add('retry found result already applied')
-            if recover and retry.returncode and operation in ('merge', 'rebase'):
+            if recover and retry.returncode and operation in ('merge', 'octopus', 'rebase'):
+                command = 'rebase' if operation == 'rebase' else 'merge'
                 applied = 'retry found result already applied' in problems
                 dot = root/'.git'
-                live_journal = ((dot/'MERGE_HEAD').is_file() if operation == 'merge' else
+                live_journal = ((dot/'MERGE_HEAD').is_file() if command == 'merge' else
                                 any((dot/p).is_dir() for p in ('rebase-merge', 'rebase-apply')))
                 action = 'quit' if applied and live_journal else 'abort'
                 if not applied or action == 'quit':
-                    recovery.append(run(root, [exe, operation, '--'+action], env))
+                    recovery.append(run(root, [exe, command, '--'+action], env))
                     if not recovery[0].returncode:
                         recovery.append(run(root, [exe, '-c', 'core.fsync=all', *args], env))
                         if not recovery[1].returncode and inspect(root, env)[:5] == after[:5]:

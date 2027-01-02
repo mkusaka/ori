@@ -45,6 +45,10 @@ impl<H: HashKind> Overlay<'_, H> {
     pub(crate) fn attributes(&self, destination: Option<Id<H>>) -> Option<Id<H>> {
         if self.labels.is_none() { Some(self.ours) } else { destination }
     }
+    pub(crate) fn needs_local_inputs(&self) -> bool {
+        self.stage_two
+    }
+
     pub(crate) fn installed(&self) -> bool {
         self.labels.is_some()
     }

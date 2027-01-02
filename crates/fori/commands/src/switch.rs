@@ -1576,6 +1576,7 @@ pub(super) fn transition_with<H: HashKind>(
     force_write: bool,
     overlay: Option<crate::merge::Overlay<'_, H>>,
 ) -> Result<bool> {
+    let recover_inputs = overlay.as_ref().is_some_and(crate::merge::Overlay::needs_local_inputs);
     install(
         ctx,
         objects,
@@ -1583,7 +1584,7 @@ pub(super) fn transition_with<H: HashKind>(
         to,
         operation,
         force_write,
-        Extras { overlay, preserve_ignored: ignored == Ignored::Preserve, ..Extras::EMPTY },
+        Extras { overlay, recover_inputs, preserve_ignored: ignored == Ignored::Preserve, ..Extras::EMPTY },
     )
 }
 
@@ -1596,6 +1597,24 @@ pub(super) struct StashReset<'a, H: HashKind> {
     pub(super) scanned: Option<Scanned<H>>,
     pub(super) verify: crate::stash::VerifyCleanup<'a>,
     pub(super) verify_inputs: Option<crate::stash::VerifyCleanup<'a>>,
+}
+
+pub(super) fn protected_transition<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    [from, to]: [Id<H>; 2],
+    (operation, ignored): (Operation, Ignored),
+    verify: Option<&dyn Fn() -> Result<()>>,
+) -> Result<bool> {
+    install(
+        ctx,
+        objects,
+        Some(from),
+        to,
+        operation,
+        true,
+        Extras { verify, recover_inputs: true, preserve_ignored: ignored == Ignored::Preserve, ..Extras::EMPTY },
+    )
 }
 
 pub(super) fn discard_captured<H: HashKind>(

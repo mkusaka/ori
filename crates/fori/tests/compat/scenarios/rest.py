@@ -84,6 +84,39 @@ def history_fixup(r):
     yield step('history', 'fixup', '--empty=drop', 'HEAD')
 
 
+def history_rewrite(action):
+    def run(r):
+        seed(r)
+        r.setup('tag', 'start')
+        original = b''.join(f'line {i}\n'.encode() for i in range(24))
+        r.write('b', original)
+        r.setup('add', 'b')
+        r.setup('commit', '-qm', 'first')
+        changed = original.replace(b'line 0\n', b'first change\n').replace(b'line 23\n', b'last change\n')
+        r.write('b', changed)
+        r.setup('commit', '-qam', 'second')
+        r.env['GIT_EDITOR'] = 'printf "edited message\\n" > "$1"'
+        before = r.setup('rev-parse', 'HEAD^{tree}')
+        if action == 'split':
+            yield step('history', 'split', 'HEAD', '--', 'b', data=b'n\ny\n')
+            assert r.setup('show', 'HEAD^:b') == original.replace(b'line 23\n', b'last change\n')
+        elif action == 'reword':
+            yield step('history', 'reword', 'HEAD^')
+            assert r.setup('log', '-1', '--format=%s', 'HEAD^') == b'edited message\n'
+        elif action == 'squash':
+            yield step('history', 'squash', '--no-edit', 'start..')
+            assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'start')
+        else:
+            r.write('a', b'unrelated staged edit\n')
+            r.setup('add', 'a')
+            yield step('history', 'drop', 'HEAD')
+            assert r.setup('show', ':a') == b'unrelated staged edit\n'
+            assert (r.root/'b').read_bytes() == original
+            return
+        assert r.setup('rev-parse', 'HEAD^{tree}') == before
+    return run
+
+
 def aliases(r):
     seed(r)
     yield step('version')
@@ -1270,3 +1303,4 @@ cases = {'rest.submodule-unmerged': submodule_unmerged, 'rest.read-tree-director
          'rest.sparse-conflicts': sparse_conflicts, 'rest.sparse-child': sparse_child,
          'rest.sparse-index': sparse_index, 'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,
          'rest.sparse-modify': sparse_modify, 'rest.sparse-cleanup': sparse_cleanup, 'rest.sparse-clean': sparse_clean}
+cases.update({f'rest.history-{action}': history_rewrite(action) for action in ('reword', 'split', 'drop', 'squash')})
