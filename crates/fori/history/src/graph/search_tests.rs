@@ -87,6 +87,9 @@ fn clipped_buckets_preserve_midpoints_for_hits_misses_and_duplicate_rows() -> Te
                     assert_eq!(layer.locate(name(wanted)), expected);
                     let actual = graph.filter(name(wanted)).and_then(|f| f.bytes().first().copied());
                     assert_eq!(actual, expected.map(|i| i as u8));
+                    let by_position =
+                        expected.and_then(|i| graph.filter_at(i)).and_then(|f| f.bytes().first().copied());
+                    assert_eq!(by_position, actual);
                 }
             }
         }

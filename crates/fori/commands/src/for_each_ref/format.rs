@@ -384,10 +384,6 @@ impl<'a> Format<'a> {
         self.tokens.iter().filter_map(|t| if let Token::Field(atom) = t { Some(*atom) } else { None })
     }
 
-    pub(super) fn has(&self, key: &[u8]) -> bool {
-        self.tokens.iter().any(|t| matches!(t,Token::Field(a) if a.key==key))
-    }
-
     pub(super) fn parse(
         mut s: &'a [u8],
         colour: Option<bool>,

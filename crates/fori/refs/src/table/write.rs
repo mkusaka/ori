@@ -599,7 +599,7 @@ impl<H: HashKind> View<'_, H> {
                     if !matches!(raw, Some(Target::Symbolic(_)))
                         && let Some(entries) = self.stack(name).logs.get(name)
                     {
-                        for i in entries.keys() {
+                        for (i, _) in entries.iter() {
                             delta.logs.insert((name.to_vec(), Reverse(*i)), None);
                         }
                     }
@@ -749,7 +749,7 @@ impl<H: HashKind> Reftable<H> {
         };
         let next = snapshot.max.checked_add(1).ok_or_else(|| Error::corrupt("reftable index overflow"))?;
         let mut delta = Delta::<H>::default();
-        let visible = records.values().filter_map(|line| {
+        let visible = records.iter().filter_map(|(_, line)| {
             let entry = crate::log::parse::<H>(line)?;
             (!entry.old.is_null() || !entry.new.is_null()).then_some(line.as_slice())
         });
@@ -773,7 +773,7 @@ impl<H: HashKind> Reftable<H> {
         })?;
         let mut position = 0usize;
         let mut previous: Option<Id<H>> = None;
-        for (&index, line) in records {
+        for (&index, line) in records.iter() {
             let entry = crate::log::parse::<H>(line).ok_or_else(|| Error::corrupt("invalid table log"))?;
             if entry.old.is_null() && entry.new.is_null() {
                 if cleanup || matches!(cut, crate::LogCut::Drop) {
@@ -894,7 +894,7 @@ impl<H: HashKind> Reftable<H> {
             if mode == crate::Relocation::Transaction {
                 delta.logs.remove(&(new.to_vec(), Reverse(min)));
                 let Some(records) = snapshot.logs.get(old).filter(|r| !r.is_empty()) else { continue };
-                for record in records.values() {
+                for (_, record) in records.iter() {
                     let entry = crate::log::parse::<H>(record).ok_or_else(|| Error::corrupt("invalid log"))?;
                     if entry.old.is_null() && entry.new.is_null() {
                         continue;
@@ -930,7 +930,7 @@ impl<H: HashKind> Reftable<H> {
             }
             delta.logs.insert((new.to_vec(), Reverse(max)), Some(line(Id::null(), id)));
             if let Some(log) = snapshot.logs.get(old) {
-                for (&index, record) in log {
+                for (&index, record) in log.iter() {
                     delta.logs.insert((new.to_vec(), Reverse(index)), Some(record.clone()));
                 }
             }

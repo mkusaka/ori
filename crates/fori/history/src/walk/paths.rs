@@ -63,14 +63,16 @@ impl<H: HashKind> Paths<H> {
         Ok(paths)
     }
 
-    fn probe(&mut self, history: &History<'_, H>, id: Id<H>, path: &[u8]) -> Option<bool> {
+    fn probe(&mut self, history: &History<'_, H>, id: Id<H>, pos: Option<Position>, path: &[u8]) -> Option<bool> {
         if history.changed_paths == 0 || path.is_empty() {
             return None;
         }
-        let filter = history
-            .graph()?
-            .filter(id)
-            .filter(|f| history.changed_paths == -1 || i64::from(f.version()) == history.changed_paths);
+        let graph = history.graph()?;
+        let filter = match pos {
+            Some(pos) => history.filter_at(pos),
+            None => graph.filter(id),
+        }
+        .filter(|f| history.changed_paths == -1 || i64::from(f.version()) == history.changed_paths);
         let result = filter.map(|filter| {
             // Retain just the first probed name, even across renames or many pathspecs.
             let fixed = self.bloom_path.get_or_insert_with(|| Box::new(crate::graph::BloomPath::new(path.to_vec())));
@@ -123,7 +125,7 @@ impl<H: HashKind> Paths<H> {
         // for empty commits. Otherwise trace statistics miss those probes.
         if probe_first
             && !history.filter_prefixes.is_empty()
-            && history.filter_prefixes.iter().all(|prefix| self.probe(history, id, prefix) == Some(false))
+            && history.filter_prefixes.iter().all(|prefix| self.probe(history, id, Some(pos), prefix) == Some(false))
         {
             return Ok(true);
         }
@@ -137,7 +139,7 @@ impl<H: HashKind> Paths<H> {
                     None => tree == fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?,
                 });
             }
-            let probe = if probe_first { self.probe(history, id, path) } else { None };
+            let probe = if probe_first { self.probe(history, id, Some(pos), path) } else { None };
             if probe == Some(false) {
                 continue;
             }
@@ -330,7 +332,7 @@ impl<H: HashKind> super::Walk<'_, '_, H> {
 
     /// A literal may change after a rename; cache its route only while it is current.
     pub fn literal_changed(&mut self, id: Id<H>, path: &[u8], before: Option<Id<H>>, after: Id<H>) -> Result<bool> {
-        let probe = self.paths.probe(self.history, id, path);
+        let probe = self.paths.probe(self.history, id, None, path);
         if probe == Some(false) {
             return Ok(false);
         }
@@ -351,7 +353,7 @@ impl<H: HashKind> super::Walk<'_, '_, H> {
     }
 
     pub fn path_unchanged(&mut self, id: Id<H>, path: &[u8]) -> bool {
-        self.paths.probe(self.history, id, path) == Some(false)
+        self.paths.probe(self.history, id, None, path) == Some(false)
     }
 
     /// A rename changes the literal path for the next commit, so probe it
@@ -362,7 +364,7 @@ impl<H: HashKind> super::Walk<'_, '_, H> {
         path: &mut Vec<u8>,
         compare: impl FnOnce(&mut Vec<u8>) -> Result<bool>,
     ) -> Result<bool> {
-        let probe = self.paths.probe(self.history, id, path);
+        let probe = self.paths.probe(self.history, id, None, path);
         if probe == Some(false) {
             return Ok(false);
         }

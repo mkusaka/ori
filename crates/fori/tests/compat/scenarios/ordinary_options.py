@@ -2459,6 +2459,26 @@ def attached_switch(r):
     yield step('symbolic-ref', 'HEAD')
 
 
+def switch_large_packed(r):
+    seed(r)
+    r.write('large-a', b'a' * (9 << 20))
+    r.write('middle', b'old\n')
+    r.write('z-large', b'x' * (10 << 20))
+    r.setup('add', 'large-a', 'middle', 'z-large')
+    r.setup('commit', '-qm', 'old files')
+    r.setup('branch', 'previous')
+    r.write('large-a', b'b' * (9 << 20))
+    r.write('middle', b'new\n')
+    r.write('z-large', b'y' * (10 << 20))
+    r.setup('commit', '-qam', 'new files')
+    r.setup('repack', '-ad')
+    yield step('switch', 'previous')
+    assert (r.cwd / 'large-a').read_bytes() == b'a' * (9 << 20)
+    assert (r.cwd / 'middle').read_bytes() == b'old\n'
+    assert (r.cwd / 'z-large').read_bytes() == b'x' * (10 << 20)
+    yield step('status', '--porcelain')
+
+
 def attached_tag(r):
     seed(r)
     yield step('tag', '-mrelease', 'v1')
@@ -4462,6 +4482,7 @@ cases = {'options.end-of-options': end_of_options,
          'ordinary.filter-refs': filter_refs,
          'ordinary.init-branch': init_branch,
          'ordinary.attached-switch': attached_switch,
+         'ordinary.switch-large-packed': switch_large_packed,
          'ordinary.update-untracked': update_untracked,
          'ordinary.tracking-config': tracking_config,
          'ordinary.merged-tracking': merged_tracking,

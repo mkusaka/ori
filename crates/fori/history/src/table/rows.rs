@@ -57,7 +57,15 @@ mod tests {
     use fori_core::{Id, Sha1, Sha256};
 
     fn row<H: HashKind>(n: u32) -> Row<H> {
-        Row { tree: Id::null(), time: n.into(), author: None, generation: 1, edges: n..n + 1, display_offset: None }
+        Row {
+            tree: Id::null(),
+            time: n.into(),
+            author: None,
+            generation: 1,
+            edges: n..n + 1,
+            display_offset: None,
+            graph_position: None,
+        }
     }
 
     #[test]

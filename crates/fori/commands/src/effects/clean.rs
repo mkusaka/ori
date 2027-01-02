@@ -37,7 +37,6 @@ impl Identity {
     }
 }
 
-#[derive(PartialEq, Eq)]
 struct Entry {
     name: Range<usize>,
     id: Identity,
@@ -47,7 +46,6 @@ struct Entry {
 
 /// Preorder, with a terminator for each directory. Names are single
 /// components from readdir, not paths supplied by the user.
-#[derive(PartialEq, Eq)]
 pub(crate) struct Contents {
     root: Identity,
     names: Vec<u8>,
@@ -91,28 +89,83 @@ impl Contents {
 
     fn inventory(dir: &OwnedFd, root: Identity, scope: Scope<'_>, git: fs::Stat) -> Result<Option<Self>> {
         let mut plan = Self { root, names: Vec::new(), entries: Vec::new() };
-        let cwd = fs::stat(".").map_err(|e| Error::io("stat", ".", e.into()))?;
-        let protected = [(i128::from(cwd.st_dev), cwd.st_ino), (i128::from(git.st_dev), git.st_ino)];
-        let entries = Dir::read_from(dir).map_err(|e| Error::io("read directory", ".", e.into()))?;
-        if !plan.collect(entries, root, scope, &protected, 0, &mut Vec::new())?
-            || plan.entries.len() <= 1 && !matches!(scope, Scope::Submodule(_) | Scope::Linked)
-        {
-            return Ok(None);
-        }
-        root.check(dir)?;
-        Ok(Some(plan))
+        let safe = scan(dir, root, scope, git, |entry| {
+            plan.entries.push(entry.map(|(bytes, id, directory, nested)| {
+                let start = plan.names.len();
+                plan.names.extend_from_slice(bytes);
+                Entry { name: start..plan.names.len(), id, directory, nested }
+            }));
+        })?;
+        Ok(safe.then_some(plan))
     }
 
+    pub(super) fn verify_linked(&self, dir: &OwnedFd, registration: &std::fs::File) -> Result<()> {
+        let root = Identity::of(fs::fstat(dir).map_err(|e| Error::io("stat", ".", e.into()))?);
+        let git = fs::fstat(registration).map_err(|e| Error::io("stat", "worktree registration", e.into()))?;
+        let mut expected = self.entries.iter();
+        let mut unchanged = self.root == root;
+        let safe = scan(dir, root, Scope::Linked, git, |entry| {
+            unchanged &= match (expected.next(), entry) {
+                (Some(None), None) => true,
+                (Some(Some(before)), Some((name, id, directory, nested))) => {
+                    self.names.get(before.name.clone()) == Some(name)
+                        && before.id == id
+                        && before.directory == directory
+                        && before.nested == nested
+                }
+                _ => false,
+            };
+        })?;
+        if !safe {
+            return Err(Error::invalid("unsafe or busy worktree contents"));
+        }
+        if !unchanged || expected.next().is_some() {
+            return Err(Error::invalid("worktree contents changed during removal"));
+        }
+        Ok(())
+    }
+}
+
+type Observed<'a> = Option<(&'a [u8], Identity, bool, Option<usize>)>;
+
+fn scan(
+    dir: &OwnedFd,
+    root: Identity,
+    scope: Scope<'_>,
+    git: fs::Stat,
+    mut record: impl FnMut(Observed<'_>),
+) -> Result<bool> {
+    let cwd = fs::stat(".").map_err(|e| Error::io("stat", ".", e.into()))?;
+    let protected = [(i128::from(cwd.st_dev), cwd.st_ino), (i128::from(git.st_dev), git.st_ino)];
+    let entries = Dir::read_from(dir).map_err(|e| Error::io("read directory", ".", e.into()))?;
+    let mut scan = Scan { device: root.device, scope, protected, count: 0 };
+    if !scan.collect(entries, root, 0, &mut Vec::new(), &mut record)?
+        || scan.count <= 1 && !matches!(scope, Scope::Submodule(_) | Scope::Linked)
+    {
+        return Ok(false);
+    }
+    root.check(dir)?;
+    Ok(true)
+}
+
+struct Scan<'a> {
+    device: i128,
+    scope: Scope<'a>,
+    protected: [(i128, u64); 2],
+    count: usize,
+}
+
+impl Scan<'_> {
     fn collect(
         &mut self,
         mut entries: Dir,
         id: Identity,
-        scope: Scope<'_>,
-        protected: &[(i128, u64)],
         depth: usize,
         prefix: &mut Vec<u8>,
+        record: &mut impl FnMut(Observed<'_>),
     ) -> Result<bool> {
-        if depth > 128 || protected.contains(&(id.device, id.inode)) || id.device != self.root.device {
+        let scope = self.scope;
+        if depth > 128 || self.protected.contains(&(id.device, id.inode)) || id.device != self.device {
             return Ok(false);
         }
         let mut marker = depth != 0;
@@ -127,7 +180,7 @@ impl Contents {
             }
             // A lock of a repository means that Git is at work there. Elsewhere
             // it is an ordinary file, such as Cargo.lock.
-            if self.entries.len() >= 10_000_000 || git && bytes.ends_with(b".lock") {
+            if self.count >= 10_000_000 || git && bytes.ends_with(b".lock") {
                 return Ok(false);
             }
             // Only a nonempty directory needs write access to unlink its children.
@@ -188,8 +241,6 @@ impl Contents {
                     }
                 }
             }
-            let start = self.names.len();
-            self.names.extend_from_slice(bytes);
             let nested = match scope {
                 Scope::Submodule(paths) => {
                     paths.iter().position(|path| path.strip_prefix(prefix.as_slice()) == Some(bytes))
@@ -199,7 +250,8 @@ impl Contents {
             if nested.is_some() && !directory {
                 return Ok(false);
             }
-            self.entries.push(Some(Entry { name: start..self.names.len(), id: child, directory, nested }));
+            record(Some((bytes, child, directory, nested)));
+            self.count += 1;
             if directory && nested.is_none() {
                 let sub = child.open(dir, name, OFlags::DIRECTORY)?;
                 let len = prefix.len();
@@ -207,16 +259,19 @@ impl Contents {
                 prefix.push(b'/');
                 // The checked child is a fresh descriptor with its own cursor.
                 let children = Dir::new(sub).map_err(|e| Error::io("read directory", name, e.into()))?;
-                if !self.collect(children, child, scope, protected, depth + 1, prefix)? {
+                if !self.collect(children, child, depth + 1, prefix, record)? {
                     return Ok(false);
                 }
                 prefix.truncate(len);
             }
         }
-        self.entries.push(None);
+        record(None);
+        self.count += 1;
         Ok(marker)
     }
+}
 
+impl Contents {
     // A local clone may share object files with its source. Removing one
     // name is safe; removing two would invalidate our ctime observation.
     pub(crate) fn links(&self) -> impl Iterator<Item = (i128, u64)> + '_ {
@@ -300,9 +355,12 @@ fn keeps_what_changed_after_the_inventory() -> std::result::Result<(), Box<dyn s
     assert!(empty.clear_submodule(&wrong, &mut |_, _| unreachable!()).is_err());
 
     // A replaced file.
-    let (contents, _) = plan()?;
+    let (contents, dir) = plan()?;
+    let registration = File::open(root.join("admin"))?;
+    contents.verify_linked(&dir, &registration)?;
     std::fs::write(root.join("peer"), b"peer")?;
     std::fs::rename(root.join("peer"), sub.join("file"))?;
+    assert!(contents.verify_linked(&dir, &registration).is_err());
     assert!(remove(&contents).is_err());
     assert_eq!(std::fs::read(sub.join("file"))?, b"peer");
 

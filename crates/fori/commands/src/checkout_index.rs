@@ -1374,7 +1374,7 @@ fn populate_range<H: HashKind>(
     mut writer: fori_work::checkout::BatchWriter<'_, H>,
 ) -> Result<fori_work::checkout::Written> {
     let mut reader = store.reader();
-    let mut page = Batch::filling(4 * 1024 * 1024);
+    let mut page = Batch::filling(4 * 1024 * 1024).check_packed_size();
     let mut ids = Vec::new();
     let mut large = Vec::new();
     for chunk in files.chunks(512) {
@@ -1476,9 +1476,10 @@ pub(super) fn materialize_paths<H: HashKind>(
         fori_work::checkout::Delayed::with_filters(session.as_deref_mut().map(std::mem::take).unwrap_or_default());
     let mut slot = 0;
     let treeish = source.map(|id| id.hex());
-    let mut page = Batch::filling(8 * 1024 * 1024);
+    let mut page = Batch::filling(8 * 1024 * 1024).check_packed_size();
     let mut ids = Vec::new();
     let mut scratch = Vec::new();
+    let mut large = Vec::new();
     let mut stats = tree.execute_pages(plan, failed_write, |files, mut writer| {
         let mut retained = 0usize;
         let mut delayed = Vec::new();
@@ -1487,21 +1488,41 @@ pub(super) fn materialize_paths<H: HashKind>(
         let mut objects = reader.read_into(&ids, &mut page);
         let mut bodies = Vec::with_capacity(files.len());
         for (path, item) in files {
+            let (recipe, driver) = recipes.get(slot).ok_or_else(|| Error::invalid("missing checkout recipe"))?;
             let mut data = if item.mode == 0o160000 {
                 Cow::Borrowed(b"".as_slice())
             } else {
-                let body =
-                    objects.next().ok_or_else(|| Error::corrupt("checkout batch"))?.and_then(|body| match body {
-                        Body::Bytes(ObjectKind::Blob, bytes) => Ok(Cow::Borrowed(bytes)),
-                        Body::Stream(id) => {
-                            let mut data = Vec::new();
-                            if reader.read(&id, &mut data)? != ObjectKind::Blob {
-                                return Err(Error::corrupt("expected blob"));
-                            }
-                            Ok(Cow::Owned(data))
+                let body = objects.next().ok_or_else(|| Error::corrupt("checkout batch"))?;
+                if let Ok(Body::Stream(id)) = &body
+                    && session.is_none()
+                    && delayed.is_empty()
+                    && recipe.is_none()
+                    && driver.is_none()
+                    && matches!(item.mode, 0o100644 | 0o100755)
+                {
+                    if !bodies.is_empty() {
+                        writer = writer.write_prefix(&bodies)?;
+                        bodies.clear();
+                        retained = 0;
+                    }
+                    if reader.read(id, &mut large)? != ObjectKind::Blob {
+                        return Err(Error::corrupt("expected blob"));
+                    }
+                    writer = writer.write_prefix(std::slice::from_ref(&large))?;
+                    slot += 1;
+                    continue;
+                }
+                let body = body.and_then(|body| match body {
+                    Body::Bytes(ObjectKind::Blob, bytes) => Ok(Cow::Borrowed(bytes)),
+                    Body::Stream(id) => {
+                        let mut data = Vec::new();
+                        if reader.read(&id, &mut data)? != ObjectKind::Blob {
+                            return Err(Error::corrupt("expected blob"));
                         }
-                        _ => Err(Error::corrupt("expected blob")),
-                    });
+                        Ok(Cow::Owned(data))
+                    }
+                    _ => Err(Error::corrupt("expected blob")),
+                });
                 match body {
                     Ok(data) => data,
                     Err(err) if session.is_some() && matches!(err.reason(), fori_core::Reason::Missing(_)) => {
@@ -1521,7 +1542,6 @@ pub(super) fn materialize_paths<H: HashKind>(
                     Err(err) => return Err(err),
                 }
             };
-            let (recipe, driver) = recipes.get(slot).ok_or_else(|| Error::invalid("missing checkout recipe"))?;
             if let Some((recipe, eol)) = recipe {
                 let crlf = eol.convert(&data);
                 recipe.apply(item.id, data.to_mut(), &mut scratch, crlf)?;

@@ -22,10 +22,24 @@ pub struct Batch<H: HashKind> {
     slots: Vec<Result<Slot<H>>>,
     order: Vec<(usize, u64, usize)>,
     filling: bool,
+    check_packed_size: bool,
 }
 impl<H: HashKind> Batch<H> {
     pub fn new(byte_limit: usize) -> Self {
-        Self { limit: byte_limit, bytes: Vec::new(), slots: Vec::new(), order: Vec::new(), filling: false }
+        Self {
+            limit: byte_limit,
+            bytes: Vec::new(),
+            slots: Vec::new(),
+            order: Vec::new(),
+            filling: false,
+            check_packed_size: false,
+        }
+    }
+
+    /// Skip decoding oversize packed bodies that the caller will read separately.
+    pub fn check_packed_size(mut self) -> Self {
+        self.check_packed_size = true;
+        self
     }
     /// Decodes nothing only to drop it, for a caller that reads what is left
     /// one by one anyway: the last body may pass the limit by at most as much,
@@ -279,7 +293,7 @@ impl<H: HashKind> Reader<'_, H> {
         pack_order(catalog.as_ref(), ids, &mut batch.order);
         // Pack order groups repeated blobs. A single show needs only one page span per run.
         let mut previous = None;
-        for &(_, _, ordinal) in &batch.order {
+        for &(pack, _, ordinal) in &batch.order {
             let Some(id) = ids.get(ordinal) else { continue };
             if display
                 && let Some((last, pos)) = previous
@@ -298,6 +312,12 @@ impl<H: HashKind> Reader<'_, H> {
                 continue;
             }
             let available = if batch.filling { batch.limit } else { batch.limit.saturating_sub(start) };
+            if batch.check_packed_size
+                && pack != usize::MAX
+                && self.header(id).is_ok_and(|(_, size)| size > available as u64)
+            {
+                continue;
+            }
             let mut stream = false;
             let fit = |_: &mut Vec<u8>, _, size| {
                 if size > available as u64 {

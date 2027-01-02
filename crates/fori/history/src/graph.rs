@@ -158,6 +158,7 @@ pub(crate) struct Entry<'a, H: HashKind> {
     pub tree: Id<H>,
     pub time: u64,
     pub generation: u64,
+    pub position: usize,
     first: u32,
     second: u32,
     extra: &'a [u8],
@@ -379,7 +380,15 @@ impl<H: HashKind> Layer<H> {
         let (time, generation) = self.dates(local, data, corrected)?;
         let second = word(data, 1)?;
         let extra = if second >= HIGH { self.extra_parents(parents::position(second) as usize)? } else { &[] };
-        let entry = Entry { tree: Id::from_bytes(tree)?, time, generation, first: word(data, 0)?, second, extra };
+        let entry = Entry {
+            tree: Id::from_bytes(tree)?,
+            time,
+            generation,
+            position: self.start.checked_add(local)?,
+            first: word(data, 0)?,
+            second,
+            extra,
+        };
         if matches!(self.bytes, Image::Paged(_))
             && (!parents::header(entry.first, second) || entry.has_invalid_parent(self, local))
         {
@@ -629,6 +638,15 @@ impl<H: HashKind> Graph<H> {
 
     pub fn filter(&self, id: Id<H>) -> Option<Filter<'_>> {
         let (layer, local) = self.layers.iter().rev().find_map(|l| Some((l, l.locate(id)?)))?;
+        Self::filter_in(layer, local)
+    }
+
+    pub(crate) fn filter_at(&self, position: usize) -> Option<Filter<'_>> {
+        let (layer, local) = self.resolve_parent(position)?;
+        Self::filter_in(layer, local)
+    }
+
+    fn filter_in(layer: &Layer<H>, local: usize) -> Option<Filter<'_>> {
         let c = &layer.chunks;
         let payload = c.filters.len().checked_sub(12)?;
         let pair = local.checked_sub(1).and_then(|prev| layer.bytes.rows(&c.index, prev..local + 1, 4));

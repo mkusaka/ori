@@ -532,20 +532,22 @@ fn local_haves<H: HashKind>(
     excluded: &ranges::groups::Exclusions,
     seeds: &[Id<H>],
 ) -> Result<Vec<Id<H>>> {
-    let mut haves = seeds.to_vec();
+    // A single ordered scan avoids reopening all remaining loose refs for
+    // each page. Multiple ref names can point at the same negotiation tip.
+    let mut haves: std::collections::HashSet<_> = seeds.iter().copied().collect();
     // rev-list --exclude-hidden=fetch --all filters HEAD by its own name,
     // independently of the branch it may resolve to.
     if matches!(options.source, Source::Fetch | Source::UpdateShallow) && !excluded.excludes(b"HEAD") {
         haves.extend(refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id);
     }
     for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
-        ranges::ref_pages(refs, prefix, |page| {
+        refs.display_pages(prefix, &mut |page| {
             haves.extend(page.rows().filter(|r| r.symbolic.is_none() && !excluded.excludes(r.name)).map(|r| r.id));
             Ok(())
         })?;
     }
+    let mut haves: Vec<_> = haves.into_iter().collect();
     haves.sort_unstable();
-    haves.dedup();
     // A concurrent repack can remove its temporary files even after
     // negotiation. Never offer such a tip or use it to stop connectivity.
     let mut stored = Vec::new();
@@ -658,7 +660,7 @@ fn receive<H: HashKind>(
                 && !options.existing_promises
                 && wants.iter().zip(&present).any(|(id, found)| *found && haves.binary_search(id).is_err())
             {
-                ranges::ref_pages(refs, b"refs/", |page| {
+                refs.display_pages(b"refs/", &mut |page| {
                     local.extend(page.rows().filter(|row| !excluded.excludes(row.name)).map(|row| row.id));
                     Ok(())
                 })?;
@@ -815,8 +817,14 @@ fn receive<H: HashKind>(
     // server's own shallow roots may be far outside the requested history.
     let explicit_http_depth = session.http_legacy() && depth.is_some();
     // Defer peeling and alternate enumeration until there is something to transfer.
-    let mut offers =
-        if negotiate { negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds)? } else { Vec::new() };
+    let mut offers = if negotiate {
+        // The connectivity capture already visited the ordinary refs. Its
+        // HEADs and alternates are separate from this ordered negotiation list.
+        let scanned = trust.as_ref().filter(|_| !hide && depth.is_none()).map(|v| v.ref_tips.as_slice());
+        negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds, scanned)?
+    } else {
+        Vec::new()
+    };
     let mut known = if negotiate
         && depth.is_none()
         && let Some(listing) = listing

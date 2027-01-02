@@ -433,7 +433,7 @@ pub(crate) fn resolve<'a, H: HashKind>(
         let refs = crate::effects::refs::store::<H>(ctx)?;
         let pattern = crate::ranges::groups::pattern(b"refs/", tip);
         let mut matched = false;
-        crate::ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
+        refs.display_pages(b"refs/", &mut |page| {
             for row in page.rows().filter(|row| pattern.matches(row.name)) {
                 matched = true;
                 add(row.id)?;
@@ -571,15 +571,20 @@ fn tips<H: HashKind>(
     refs: &dyn fori_refs::RefStore<H>,
     restricted: Option<&[Id<H>]>,
     seeds: &[Id<H>],
+    scanned: Option<&[Id<H>]>,
 ) -> Result<Vec<Id<H>>> {
     let mut tips = if let Some(tips) = restricted {
         tips.to_vec()
     } else {
         let mut tips = seeds.to_vec();
-        crate::ranges::ref_pages(refs, b"refs/", |page| {
-            tips.extend(page.rows().map(|row| row.id));
-            Ok(())
-        })?;
+        if let Some(scanned) = scanned {
+            tips.extend_from_slice(scanned);
+        } else {
+            refs.display_pages(b"refs/", &mut |page| {
+                tips.extend(page.rows().map(|row| row.id));
+                Ok(())
+            })?;
+        }
         tips
     };
     let config = &ctx.repo.config;
@@ -681,7 +686,7 @@ pub(super) fn complete<H: HashKind>(
     let mut roots = Vec::new();
     let mut buf = Vec::new();
     let mut chain = Vec::new();
-    for id in tips(walk.ctx, store, walk.refs, None, seeds)? {
+    for id in tips(walk.ctx, store, walk.refs, None, seeds, None)? {
         if complete.contains(&id) {
             continue;
         }
@@ -843,10 +848,11 @@ pub(super) fn offers<H: HashKind>(
     refs: &dyn fori_refs::RefStore<H>,
     restricted: Option<&[Id<H>]>,
     seeds: &[Id<H>],
+    scanned: Option<&[Id<H>]>,
 ) -> Result<Vec<Id<H>>> {
     // Equal-date queue entries follow ref or argument order, including
     // the first spelling of a commit reached through an annotated tag.
-    let mut tips = tips(ctx, store, refs, restricted, seeds)?;
+    let mut tips = tips(ctx, store, refs, restricted, seeds, scanned)?;
     let mut seen = HashSet::new();
     tips.retain(|id| seen.insert(*id));
     let mut reader = store.reader();

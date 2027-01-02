@@ -207,7 +207,7 @@ fn compact_prefix<H: HashKind>(
         delta.refs.insert(key, (index, Some(target)));
     }
     for (name, entries) in snapshot.logs {
-        for (index, line) in entries {
+        for (index, line) in entries.into_records() {
             delta.logs.insert((name.clone(), Reverse(index)), Some(line));
         }
     }

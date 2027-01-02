@@ -937,10 +937,20 @@ fn list<H: HashKind>(
         pages.push(std::mem::take(page));
         Ok(())
     })?;
-    let names: Vec<_> = pages.iter().flat_map(RefPage::display_rows).collect();
+    let fields = || q.format.atoms().chain(q.sorts.iter().map(|s| s.atom));
+    let needs_head = branches.is_some() || fields().any(|a| a.key == b"HEAD");
+    let needs_tracking = fields().any(|a| matches!(a.key, b"upstream" | b"push"));
+    let names: Vec<_> = if needs_head
+        || needs_tracking
+        || fields().any(|a| matches!(a.key, b"refname" | b"symref") && a.arg == b"short")
+    {
+        pages.iter().flat_map(RefPage::display_rows).collect()
+    } else {
+        Vec::new()
+    };
     // Reuse the already enumerated direct branch for the checkout marker.
     // Unborn, indirect and detached heads retain normal resolution rules.
-    let head = if branches.is_some() || q.format.has(b"HEAD") || q.sorts.iter().any(|s| s.atom.key == b"HEAD") {
+    let head = if needs_head {
         let listed = ctx.repo.discovered_head().and_then(|raw| {
             let name = raw.strip_prefix(b"ref:")?.trim_ascii();
             let row = names.get(names.binary_search_by(|r| r.name.cmp(name)).ok()?)?;
@@ -976,9 +986,7 @@ fn list<H: HashKind>(
         mailmap.load(ctx)?;
     }
     let objects = Objects { store: &store, minimum, mailmap, raw: Vec::new(), loaded: None };
-    let fields = || q.format.atoms().chain(q.sorts.iter().map(|s| s.atom));
     let dangling: std::collections::BTreeSet<_> = pages.iter().flat_map(RefPage::dangling).collect();
-    let needs_tracking = fields().any(|a| matches!(a.key, b"upstream" | b"push"));
     let counts = fields().any(|a| {
         matches!(a.key, b"upstream" | b"push") && matches!(a.arg, b"track" | b"trackshort" | b"track,nobracket")
     });
@@ -1123,7 +1131,7 @@ fn list<H: HashKind>(
     };
     let mut attempts = 0;
     let mut reachable = None;
-    for reference in extra.iter().chain(&names) {
+    for reference in extra.into_iter().chain(pages.iter().flat_map(RefPage::display_rows)) {
         let name = reference.name;
         if iterative {
             warn_before(Some(name))?;

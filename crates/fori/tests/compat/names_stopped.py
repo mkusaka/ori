@@ -10,13 +10,13 @@ import writers
 from overlap import FORI, Repo, build_trace, check, require_dynamic
 
 
-def fail_close(r, command, lock, error):
+def fail_close(r, command, lock, error, **extra):
     # Index refreshes can change the global close ordinal before the stash locks.
     with TemporaryDirectory(dir=r.base) as tmp:
         events, hit = Path(tmp) / 'events', Path(tmp) / 'hit'
         events.touch()
         with patch.dict(r.env, r.trace, OV_IO_LOG=str(events), OV_IO_OP='close', OV_IO_LEAF=str(lock),
-                        OV_IO_NTH='1', OV_IO_ERR=str(error), OV_IO_HIT=str(hit)):
+                        OV_IO_NTH='1', OV_IO_ERR=str(error), OV_IO_HIT=str(hit), **extra):
             result = r.run(command, exe=FORI)
         check(hit.is_dir() and result.returncode and b'close' in result.stderr, result)
     check(not list(r.dot.rglob('*.lock')), result)
@@ -583,7 +583,8 @@ def pop_close(base, trace, algorithm):
         command, _ = writers.prepare(r, 'pop-untracked')
         log = r.dot / 'logs/refs/stash'
         before = log.read_bytes()
-        result = fail_close(r, command, r.dot / lock, errno.ENOSPC)
+        # One failed close is retried against the verified entry, so this one lasts.
+        result = fail_close(r, command, r.dot / lock, errno.ENOSPC, OV_IO_FULL='1')
         check(result.returncode == 128 and b'Dropped' not in result.stdout, result)
         writers.check_first_failure(r, 'pop-untracked', result)
         check(getattr(r, 'first_stash', None) == r.selected.encode() and log.read_bytes() == before, result)

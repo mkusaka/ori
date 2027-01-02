@@ -147,7 +147,7 @@ fn expiry_may_replace_old_log_keys_but_not_reuse_a_table_range() -> Result<()> {
     for min in [3, 4] {
         assert!(snapshot.apply(&expiry.encode(min, 7, settings)?).is_err());
         assert_eq!((snapshot.min, snapshot.max), (Some(1), 4));
-        assert_eq!(snapshot.logs.get(&name).and_then(|log| log.get(&2)), Some(&entry));
+        assert_eq!(snapshot.logs.get(&name).and_then(|log| log.iter().next()), Some((&2, &entry)));
     }
     snapshot.apply(&expiry.encode(5, 7, settings)?)?;
     assert_eq!((snapshot.min, snapshot.max), (Some(1), 7));

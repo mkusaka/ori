@@ -105,7 +105,64 @@ struct Snapshot<H: HashKind> {
     max: u64,
     tombstones: Option<encode::Delta<H>>,
     refs: BTreeMap<Vec<u8>, (u64, Target<H>)>,
-    logs: BTreeMap<Vec<u8>, BTreeMap<u64, Vec<u8>>>,
+    logs: BTreeMap<Vec<u8>, LogEntries>,
+}
+
+// Most short-lived branches have only their creation log. Avoid allocating
+// a B-tree node for each of them, but keep log update costs bounded as they grow.
+#[derive(Default)]
+enum LogEntries {
+    #[default]
+    Empty,
+    One(u64, Vec<u8>),
+    Many(BTreeMap<u64, Vec<u8>>),
+}
+
+impl LogEntries {
+    fn insert(&mut self, index: u64, line: Vec<u8>) {
+        match self {
+            Self::Empty => *self = Self::One(index, line),
+            Self::One(old, value) if *old == index => *value = line,
+            Self::One(old, value) => {
+                *self = Self::Many(BTreeMap::from([(*old, std::mem::take(value)), (index, line)]));
+            }
+            Self::Many(entries) => {
+                entries.insert(index, line);
+            }
+        }
+    }
+
+    fn remove(&mut self, index: &u64) {
+        match self {
+            Self::One(old, _) if old == index => *self = Self::Empty,
+            Self::Many(entries) => {
+                entries.remove(index);
+            }
+            _ => (),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty) || matches!(self, Self::Many(entries) if entries.is_empty())
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Vec<u8>)> + Clone {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(index, line) => (Some((index, line)), None),
+            Self::Many(entries) => (None, Some(entries)),
+        };
+        one.into_iter().chain(many.into_iter().flat_map(BTreeMap::iter))
+    }
+
+    fn into_records(self) -> impl Iterator<Item = (u64, Vec<u8>)> {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(index, line) => (Some((index, line)), None),
+            Self::Many(entries) => (None, Some(entries)),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -299,7 +356,7 @@ impl<H: HashKind> Reftable<H> {
             reference(name, target)?;
         }
         for (name, entries) in &snapshot.logs {
-            for (position, line) in entries.values().enumerate() {
+            for (position, (_, line)) in entries.iter().enumerate() {
                 let entry = line
                     .strip_suffix(b"\n")
                     .and_then(crate::log::parse)
@@ -315,7 +372,7 @@ impl<H: HashKind> Reftable<H> {
         let snapshot = self.scoped(scope)?;
         let mut data = Vec::new();
         if let Some(entries) = snapshot.logs.get(name.as_bytes()) {
-            for line in entries.values() {
+            for (_, line) in entries.iter() {
                 if crate::log::parse::<H>(line).is_some_and(|e| e.old.is_null() && e.new.is_null()) {
                     continue;
                 }

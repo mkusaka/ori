@@ -119,6 +119,7 @@ struct Row<H: HashKind> {
     generation: u64,
     edges: Range<u32>,
     display_offset: Option<std::num::NonZeroU32>,
+    graph_position: Option<std::num::NonZeroU32>,
 }
 
 // A walk can load more rows between parent visits. Published edges never
@@ -513,6 +514,11 @@ impl<'a, H: HashKind> History<'a, H> {
         self.graph.as_ref()
     }
 
+    pub(crate) fn filter_at(&self, pos: Position) -> Option<crate::graph::Filter<'_>> {
+        let offset = self.rows.get(pos)?.graph_position?.get() - 1;
+        self.graph()?.filter_at(offset as usize)
+    }
+
     /// A display walk can stay in graph positions until it needs an object.
     pub fn is_ancestor_for_display(&mut self, ancestor: Id<H>, tip: Id<H>) -> Result<bool> {
         if self.stops.is_none()
@@ -720,6 +726,10 @@ impl<'a, H: HashKind> History<'a, H> {
                 generation,
                 edges: start..narrow(self.edges.len())?,
                 display_offset: None,
+                graph_position: u32::try_from(entry.position)
+                    .ok()
+                    .and_then(|pos| pos.checked_add(1))
+                    .and_then(std::num::NonZeroU32::new),
             });
         }
         let original = self.overrides.resolve(id)?;
@@ -749,6 +759,7 @@ impl<'a, H: HashKind> History<'a, H> {
             generation: u64::MAX,
             edges: start..narrow(self.edges.len())?,
             display_offset: if self.display_only && dated { commit.metadata_offset() } else { None },
+            graph_position: None,
         })
     }
 

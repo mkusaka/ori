@@ -3,10 +3,11 @@ use crate::{Context, ranges};
 use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
 use fori_history::{History, Overrides, Peel, peel};
 use fori_odb::{ObjectStore, Reader};
-use fori_refs::RefStore;
+use fori_refs::{RefName, RefStore};
 use std::collections::{BTreeSet, HashSet};
 
 pub(super) struct Snapshot<H: HashKind> {
+    pub(super) ref_tips: Vec<Id<H>>,
     commits: Vec<Id<H>>,
     trees: Vec<Id<H>>,
     other: HashSet<(Id<H>, ObjectKind)>,
@@ -20,23 +21,40 @@ impl<H: HashKind> Snapshot<H> {
         local: bool,
     ) -> Result<Self> {
         let mut ids = Vec::new();
+        let mut ref_tips = Vec::new();
+        let mut visited = HashSet::new();
         if local {
             let mut excluded = ranges::groups::Exclusions::default();
             excluded.push(ctx, b"--exclude-hidden=fetch")?;
-            if let Some(all) = ranges::groups::Group::parse(b"--all") {
-                all.visit(ctx, refs, excluded, true, |_, id, _| {
+            let mut add = |name: &[u8], id, ordinary_ref| {
+                if !excluded.excludes(name) && visited.insert(id) {
                     ids.push(id);
-                    Ok(())
-                })?;
+                    if ordinary_ref {
+                        ref_tips.push(id);
+                    }
+                }
+                Ok(())
+            };
+            refs.display_pages(b"refs/", &mut |page| {
+                for row in page.rows() {
+                    add(row.name, row.id, true)?;
+                }
+                Ok(())
+            })?;
+            if !excluded.excludes(b"HEAD")
+                && let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id
+            {
+                add(b"HEAD", id, false)?;
             }
+            ranges::other_heads(ctx, refs, |name, id| add(name, id, false))?;
         }
+        let local_count = ids.len();
         crate::rev_list::alternate_refs(ctx, store, &mut ids)?;
-        let mut visited = HashSet::new();
-        let mut view = Self { commits: Vec::new(), trees: Vec::new(), other: HashSet::new() };
+        let mut view = Self { ref_tips, commits: Vec::new(), trees: Vec::new(), other: HashSet::new() };
         let mut reader = store.reader();
         let mut data = Vec::new();
-        for id in ids {
-            if !visited.insert(id) {
+        for (i, id) in ids.into_iter().enumerate() {
+            if i >= local_count && !visited.insert(id) {
                 continue;
             }
             let kind = reader.stored_header(&id)?.0;

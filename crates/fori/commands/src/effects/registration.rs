@@ -826,9 +826,7 @@ impl Reserved<'_> {
         let dir = pins.root.try_clone().map_err(|e| Error::io("pin", &wt.root, e))?.into();
         check()?;
         // A refresh hook or a peer can change the checkout while we reserve its metadata.
-        if super::clean::Contents::linked(&dir, &self.source.directory)? != contents {
-            return Err(Error::invalid("worktree contents changed during removal"));
-        }
+        contents.verify_linked(&dir, &self.source.directory)?;
         self.check()?;
         pins.check(wt)?;
         // Keep the gitfile until every inventoried checkout entry is gone.
