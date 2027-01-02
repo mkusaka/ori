@@ -479,7 +479,9 @@ impl Journal {
     ) -> Result<Opening> {
         // Do not expose an incomplete journal: even --abort needs orig-head.
         let git_dir = &ctx.repo.layout.git_dir;
-        let draft = crate::effects::claim::Claimed::create(git_dir)?;
+        // The inner directory gets the ordinary mode, as if made in place.
+        let private = crate::effects::claim::Claimed::create(git_dir)?;
+        let draft = private.checkout()?;
         let mut opening = Opening::default();
         self.header(ctx, branch, before, onto, request, |name, bytes| opening.save(draft.path(), name, bytes))?;
         if let Some(todo) = todo {
@@ -487,6 +489,7 @@ impl Journal {
         }
         opening.check_at(draft.path())?;
         draft.publish(&git_dir.join("rebase-merge"))?;
+        private.release_container();
         Ok(opening)
     }
 
