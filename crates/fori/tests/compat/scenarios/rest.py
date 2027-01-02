@@ -117,6 +117,52 @@ def history_rewrite(action):
     return run
 
 
+def history_autosquash(options, messages):
+    def run(r):
+        seed(r)
+        r.setup('tag', 'start')
+        for number, message in enumerate(messages):
+            r.write(f'n{number}', b'x\n')
+            r.setup('add', f'n{number}')
+            r.setup('commit', '-qm', message)
+        r.env['GIT_EDITOR'] = 'cat "$1" >>.git/seen; :'
+        yield step('history', 'squash', *options, 'start..')
+        yield step('log', '--format=%B')
+    return run
+
+
+def history_encoded(r):
+    seed(r)
+    for name, message in (('c', b'caf\xe9\n'), ('d', b'd\xe9j\xe0\n'), ('e', b'last\n')):
+        r.write(name, b'x\n')
+        r.setup('add', name)
+        r.setup('-c', 'i18n.commitEncoding=latin1', 'commit', '-qF', '-', data=message)
+    r.env['GIT_EDITOR'] = ':'
+    yield step('history', 'reword', 'HEAD~3')
+    yield step('history', 'drop', 'HEAD~')
+    yield step('history', 'squash', '--no-edit', 'HEAD~2..')
+
+
+def history_signed(r):
+    seed(r)
+    for name in ('c', 'd', 'e'):
+        r.write(name, b'x\n')
+        r.setup('add', name)
+        r.setup('commit', '-qm', name)
+    r.write('.git/provider', b'#!/bin/sh\ncat >/dev/null\ntest -e .git/broken && exit 1\n'
+            b'echo "[GNUPG:] SIG_CREATED " >&2\n'
+            b'printf -- "-----BEGIN PGP SIGNATURE-----\\n\\nfixture\\n-----END PGP SIGNATURE-----\\n"\n').chmod(0o755)
+    r.setup('config', 'gpg.program', './.git/provider')
+    r.env['GIT_EDITOR'] = ':'
+    yield step('history', 'reword', '-S', 'HEAD~')
+    r.setup('config', 'commit.gpgSign', 'true')
+    yield step('history', 'drop', 'HEAD~')
+    yield step('history', 'squash', '--no-edit', 'HEAD~2..')
+    r.write('.git/broken', b'')
+    yield step('history', 'reword', 'HEAD')
+    yield step('history', 'reword', '--no-gpg-sign', 'HEAD')
+
+
 def aliases(r):
     seed(r)
     yield step('version')
@@ -1304,3 +1350,14 @@ cases = {'rest.submodule-unmerged': submodule_unmerged, 'rest.read-tree-director
          'rest.sparse-index': sparse_index, 'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,
          'rest.sparse-modify': sparse_modify, 'rest.sparse-cleanup': sparse_cleanup, 'rest.sparse-clean': sparse_clean}
 cases.update({f'rest.history-{action}': history_rewrite(action) for action in ('reword', 'split', 'drop', 'squash')})
+cases.update({'rest.history-encoded': history_encoded, 'rest.history-signed': history_signed})
+cases.update({f'rest.history-autosquash-{name}': history_autosquash(options, messages) for name, options, messages in (
+    ('edit', (), ('one\n\nbody', 'two', 'fixup! one', 'squash! two\n\nmore')),
+    ('amend', (), ('one', 'fixup! one', 'amend! one\n\nreplaced', 'squash! one\n\ntail', 'two')),
+    ('amend-plain', ('--no-edit',), ('one', 'amend! one\n\nreplaced', 'two')),
+    ('fixup-plain', ('--no-edit',), ('one', 'fixup! one', 'two')),
+    ('squash-plain', ('--no-edit',), ('one', 'squash! one')),
+    ('amend-later', ('--no-edit',), ('one', 'two', 'amend! two\n\nreplaced')),
+    ('outside', (), ('one', 'fixup! elsewhere')),
+    ('same-target', (), ('fixup! elsewhere', 'squash! elsewhere', 'two')),
+)})

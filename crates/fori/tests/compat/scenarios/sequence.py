@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from . import step
 
 
@@ -5908,6 +5910,105 @@ def octopus_content(mode):
     return run
 
 
+def octopus_paths(spec, options=()):
+    """Each head is a list of (path, body); a body of None removes the path."""
+    def run(r):
+        base, *heads = spec
+        def commit(rows, subject):
+            for path, body in rows:
+                if body is None:
+                    r.setup('rm', '-qr', path)
+                    continue
+                # A file and a directory of one name replace each other.
+                for parent in list(Path(path).parents)[:-1]:
+                    if (r.root / parent).is_file():
+                        r.setup('rm', '-q', str(parent))
+                if (r.root / path).is_dir():
+                    r.setup('rm', '-qr', path)
+                if body.startswith(b'-> '):
+                    (r.root / path).unlink(missing_ok=True)
+                    (r.root / path).symlink_to(body[3:].decode())
+                elif body == b'mode +x':
+                    r.setup('update-index', '--chmod=+x', path)
+                    (r.root / path).chmod(0o755)
+                    continue
+                else:
+                    (r.root / path).parent.mkdir(parents=True, exist_ok=True)
+                    r.write(path, body)
+                r.setup('add', path)
+            r.setup('commit', '-qm', subject, '--allow-empty')
+        commit(base + [('keep', b'keep\n')], 'base')
+        r.setup('branch', 'root')
+        for number, rows in enumerate(heads[1:], 1):
+            r.setup('switch', '-qc', f'h{number}', 'root')
+            commit(rows, f'h{number}')
+        r.setup('switch', '-q', 'main')
+        commit(heads[0] + [('ours', b'ours\n')], 'ours')
+        yield step('merge', '--no-edit', *options, *(f'h{n}' for n in range(1, len(heads))))
+        yield step('status', '--porcelain')
+    return run
+
+
+def octopus_later_change(r):
+    next(merge_octopus_progress(r))
+    r.setup('switch', '-qc', 'later', 'topic')
+    (r.root / 'sub/deep').mkdir(parents=True)
+    r.write('sub/deep/new', b'1\n2\n3\n4\n5\n')
+    r.setup('add', 'sub')
+    r.setup('commit', '-qm', 'add')
+    r.setup('switch', '-qc', 'last', 'later')
+    r.write('sub/deep/new', b'1\n2\n3\n4\nfive\n')
+    r.setup('commit', '-qam', 'change')
+    r.setup('switch', '-q', 'later')
+    r.write('sub/deep/new', b'one\n2\n3\n4\n5\n')
+    r.setup('commit', '-qam', 'other change')
+    r.setup('switch', '-q', 'main')
+    yield step('merge', '--no-edit', 'later', 'last')
+
+
+def octopus_many_bases(r):
+    r.write('file', b'base\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip()
+    bases = [r.setup('commit-tree', '-p', 'HEAD', '-m', f'b{n}', tree).strip() for n in range(7)]
+    parents = [part for base in bases for part in (b'-p', base)]
+    for name in ('main', 'one', 'two'):
+        tip = r.setup('commit-tree', *parents, '-m', name, tree).strip()
+        r.setup('update-ref', 'refs/heads/' + name, tip)
+    yield step('merge', '--no-edit', 'one', 'two')
+
+
+def octopus_strategies(configured, args):
+    def run(r):
+        next(merge_octopus_progress(r))
+        if configured:
+            r.setup('config', 'pull.octopus', configured)
+        yield step('merge', '--no-edit', *args, 'topic', 'other')
+    return run
+
+
+def octopus_signed_tags(options):
+    def run(r):
+        signature_inputs(r)
+        for name in ('one', 'two', 'three'):
+            r.setup('switch', '-qc', name + '-side', 'main')
+            r.write(name, name.encode() + b'\n')
+            r.setup('add', name)
+            r.setup('commit', '-qm', name)
+            if name == 'three':
+                r.setup('tag', '-am', 'plain message', name)
+            else:
+                r.setup('update-ref', 'refs/tags/' + name, signature_object(r, name, tag=True))
+            r.setup('switch', '-q', 'main')
+        r.write('ours', b'ours\n')
+        r.setup('add', 'ours')
+        r.setup('commit', '-qm', 'ours')
+        yield step('merge', '--no-edit', *options, 'one', 'two', 'three')
+        yield step('cat-file', 'commit', 'HEAD')
+    return run
+
+
 def rebase_failed_editor(verb):
     def run(r):
         divergence(r, False)
@@ -8217,6 +8318,29 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.octopus-no-ff': octopus_pending('no-ff'),
          'sequence.octopus-auto': octopus_content('auto'),
          'sequence.octopus-add-add': octopus_add_add,
+         'sequence.octopus-later-change': octopus_later_change,
+         'sequence.octopus-many-bases': octopus_many_bases,
+         'sequence.octopus-signed-tags': octopus_signed_tags(()),
+         'sequence.octopus-signed-message': octopus_signed_tags(('-m', 'joined')),
+         'sequence.octopus-signed-squash': octopus_signed_tags(('--squash',)),
+         'sequence.octopus-list': octopus_strategies(None, ('-s', 'octopus', '-s', 'resolve')),
+         'sequence.octopus-configured-list': octopus_strategies('octopus resolve', ()),
+         **{'sequence.octopus-paths-'+name: octopus_paths(spec) for name, spec in {
+             'modify-delete': ([('f', b'f\n')], [], [('f', b'g\n')], [('f', None)]),
+             'delete-modify': ([('f', b'f\n')], [('f', None)], [('x', b'x\n')], [('f', b'g\n')]),
+             'early-delete': ([('f', b'f\n')], [('f', None)], [('f', b'g\n')], [('x', b'x\n')]),
+             'add-modes': ([], [('f', b'f\n')], [('x', b'x\n')], [('f', b'f\n'), ('f', b'mode +x')]),
+             'mode-content': ([('f', b'f\n')], [('f', b'mode +x')], [('x', b'x\n')], [('f', b'g\n')]),
+             'dir-file': ([], [], [('d/x', b'x\n')], [('d', b'd\n')]),
+             'file-dir': ([], [], [('d', b'd\n')], [('d/x', b'x\n')]),
+             'removed-dir-file': ([('d/x', b'x\n')], [], [('d/x', None)], [('d', b'd\n')]),
+             'file-modified-dir': ([('d/x', b'x\n')], [], [('d', b'd\n')], [('d/x', b'y\n')]),
+             'modified-dir-file': ([('d/x', b'x\n')], [], [('d/x', b'y\n')], [('d', b'd\n')]),
+             'dir-modified-file': ([('d', b'd\n')], [], [('d/x', b'x\n')], [('d', b'e\n')]),
+             'modified-file-dir': ([('d', b'd\n')], [], [('d', b'e\n')], [('d/x', b'x\n')]),
+             'symlink': ([('f', b'f\n')], [('f', b'o\n')], [('x', b'x\n')], [('f', b'-> target')]),
+             'symlinks': ([], [('f', b'-> one')], [('x', b'x\n')], [('f', b'-> two')]),
+         }.items()},
          'sequence.octopus-resolve': octopus_content('resolve'),
          'sequence.octopus-early': octopus_content('early'),
          'sequence.rebase-editor-reword': rebase_failed_editor('reword'),

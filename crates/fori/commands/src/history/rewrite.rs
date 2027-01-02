@@ -179,41 +179,149 @@ pub(super) fn drop_safe<H: HashKind>(
     Ok(safe && image.unchanged(&ctx.repo.layout.index_file))
 }
 
+/// The draft of rebase's squash, with fixup, squash and amend commits moved
+/// behind their targets. A rule Git applies before the editor is returned as
+/// its error text.
 pub(super) fn squash_message<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     range: &[Id<H>],
     edit: bool,
-) -> Result<Vec<u8>> {
-    let comment = String::from_utf8_lossy(editor::comment(ctx)?);
-    let mut body = Vec::new();
+) -> Result<std::result::Result<Vec<u8>, String>> {
+    let comment = editor::comment(ctx)?;
+    let mut messages = Vec::new();
     let mut raw = Vec::new();
-    if edit {
-        writeln!(body, "{comment} This is a combination of {} commits.", range.len()).map_err(crate::output_error)?;
+    for id in range {
+        super::read_commit(store, id, &mut raw)?;
+        messages.push(Commit::<H>::parse(&raw)?.message().trim_ascii_start().to_vec());
     }
-    for (i, id) in range.iter().enumerate() {
-        raw.clear();
-        store.read(id, &mut raw)?;
-        let c = Commit::<H>::parse(&raw)?;
-        let text = c.message().trim_ascii_start();
-        if c.encoding().is_some()
-            || [b"fixup! ".as_slice(), b"squash! ", b"amend! "].iter().any(|p| text.starts_with(p))
-        {
-            return Err(Error::unsupported("encoded or autosquash message in history squash"));
+    let subject = |text: &[u8]| {
+        let line = text.split(|&b| b == b'\n').next().unwrap_or_default();
+        line.trim_ascii_end().to_vec()
+    };
+    let kinds: [&[u8]; 3] = [b"fixup! ", b"squash! ", b"amend! "];
+    let target = |mut line: &[u8]| {
+        while let Some(rest) = kinds.iter().find_map(|k| line.strip_prefix(*k)) {
+            line = rest.trim_ascii_start();
         }
-        if edit {
-            if i == 0 {
-                writeln!(body, "{comment} This is the 1st commit message:\n").map_err(crate::output_error)?;
-            } else {
-                writeln!(body, "{comment} This is the commit message #{}:\n", i + 1).map_err(crate::output_error)?;
+        line.to_vec()
+    };
+    let subjects: Vec<_> = messages.iter().map(|m| subject(m)).collect();
+    let first = kinds.iter().find_map(|k| subjects[0].strip_prefix(*k));
+    // Each commit's kind, and the commit whose group it joins.
+    let mut rows: Vec<(Option<&[u8]>, usize)> = Vec::new();
+    for (i, line) in subjects.iter().enumerate() {
+        let kind = kinds.into_iter().find(|k| i != 0 && line.starts_with(k));
+        let Some(kind) = kind else {
+            rows.push((None, i));
+            continue;
+        };
+        if messages[i].get(line.len()..).is_some_and(|rest| !matches!(rest, [] | [b'\n'] | [b'\n', b'\n', ..])) {
+            return Err(Error::unsupported("autosquash subject of several lines"));
+        }
+        let rest = target(line);
+        let earlier = &subjects[..i];
+        let found = earlier
+            .iter()
+            .position(|s| *s == rest)
+            .or_else(|| range[..i].iter().position(|id| rest.len() >= 4 && id.hex().as_bytes().starts_with(&rest)))
+            .or_else(|| earlier.iter().position(|s| s.starts_with(&rest)));
+        match found {
+            Some(at) => rows.push((Some(kind), rows[at].1)),
+            // Commits for the same outside target as the first stay as they are.
+            // So is one for what the oldest commit itself was made for.
+            None if first.is_some_and(|first| first.starts_with(&rest) || first.starts_with(&line[kind.len()..])) => {
+                rows.push((None, i));
+            }
+            None => {
+                return Ok(Err(format!(
+                    "cannot squash {} ({}): its target is not being squashed",
+                    &range[i].to_string()[..7],
+                    String::from_utf8_lossy(line)
+                )));
             }
         }
-        if edit || i == 0 {
+    }
+    let mut order: Vec<usize> = (0..range.len()).collect();
+    order.sort_by_key(|&i| rows[i].1);
+    // The last amend of a group replaces everything before it.
+    let mut amended = std::collections::BTreeMap::new();
+    for (i, &(kind, root)) in rows.iter().enumerate() {
+        if kind == Some(b"amend! ") {
+            let body = messages[i].get(subjects[i].len()..).unwrap_or_default().trim_ascii();
+            if body.is_empty() {
+                return Err(Error::unsupported("amend commit with an empty message"));
+            }
+            amended.insert(root, i);
+        }
+    }
+    let skipped = |i: usize| {
+        let (kind, root) = rows[i];
+        kind == Some(b"fixup! ") || amended.get(&root).is_some_and(|&last| i < last)
+    };
+    if !edit {
+        let lost = |i: usize| matches!(rows[i].0, Some(b"amend! " | b"squash! ")) && !skipped(i);
+        if let Some(i) = (0..range.len()).find(|&i| lost(i) && rows[i].1 != 0) {
+            return Ok(Err(format!(
+                "cannot squash {} ({}) that does not target base commit without '--edit'",
+                &range[i].to_string()[..7],
+                String::from_utf8_lossy(&subjects[i])
+            )));
+        }
+        if let Some(i) = (0..range.len()).find(|&i| rows[i].0 == Some(b"squash! ") && !skipped(i)) {
+            return Ok(Err(format!(
+                "squashing {} ({}) would discard its message, please combine them using '--edit'",
+                &range[i].to_string()[..7],
+                String::from_utf8_lossy(&subjects[i])
+            )));
+        }
+        let mut body = match amended.get(&0) {
+            Some(&i) => messages[i].get(subjects[i].len()..).unwrap_or_default().trim_ascii_start().to_vec(),
+            None => messages.swap_remove(0),
+        };
+        if !body.ends_with(b"\n") {
+            body.push(b'\n');
+        }
+        return Ok(Ok(body));
+    }
+    let prefix = String::from_utf8_lossy(comment);
+    let mut body = Vec::new();
+    writeln!(body, "{prefix} This is a combination of {} commits.", range.len()).map_err(crate::output_error)?;
+    let commented = |body: &mut Vec<u8>, text: &[u8]| {
+        for line in text.split_inclusive(|&b| b == b'\n') {
+            body.extend_from_slice(comment);
+            if !matches!(line, [b'\n'] | [b'\t', ..]) {
+                body.push(b' ');
+            }
+            body.extend_from_slice(line);
+        }
+    };
+    for (n, &i) in order.iter().enumerate() {
+        if n != 0 {
+            body.push(b'\n');
+        }
+        let skip = skipped(i);
+        match (n, skip) {
+            (0, false) => writeln!(body, "{prefix} This is the 1st commit message:\n"),
+            (0, true) => writeln!(body, "{prefix} The 1st commit message will be skipped:\n"),
+            (_, false) => writeln!(body, "{prefix} This is the commit message #{}:\n", n + 1),
+            (_, true) => writeln!(body, "{prefix} The commit message #{} will be skipped:\n", n + 1),
+        }
+        .map_err(crate::output_error)?;
+        let mut text = messages[i].as_slice();
+        if skip {
+            commented(&mut body, text);
+        } else {
+            if rows[i].0.is_some() {
+                let (line, rest) = text.split_at(text.iter().position(|&b| b == b'\n').map_or(text.len(), |at| at + 1));
+                commented(&mut body, line);
+                text = rest;
+            }
             body.extend_from_slice(text);
-            if !body.ends_with(b"\n") {
-                body.push(b'\n');
-            }
+        }
+        if !body.ends_with(b"\n") {
+            body.push(b'\n');
         }
     }
-    Ok(body)
+    Ok(Ok(body))
 }

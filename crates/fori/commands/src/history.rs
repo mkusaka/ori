@@ -5,6 +5,7 @@ use crate::{Context, ExitStatus, effects::refs, merge, output_error, ranges, rev
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256, hash_object};
 use fori_diff::merge::Plan;
 use fori_history::{Commit, Options, Order};
+use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{collections::BTreeMap, ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -31,6 +32,7 @@ struct Request<'a> {
     head_only: bool,
     dry: bool,
     empty: Empty,
+    signing: Option<&'a [u8]>,
 }
 
 fn failure(message: &str) -> Result<ExitStatus> {
@@ -51,7 +53,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut edit = true;
     let mut head_only = false;
     let mut dry = false;
-    let mut sign = ctx.repo.config.boolean("commit.gpgsign", false)?;
+    let mut signing = ctx.repo.config.boolean("commit.gpgsign", false)?.then(Vec::new);
     let mut empty = Empty::Drop;
     let mut operands = Vec::new();
     let mut flags = true;
@@ -60,7 +62,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--" if flags => flags = false,
             b"-n" | b"--dry-run" if flags => dry = true,
             b"--no-dry-run" if flags => dry = false,
-            b"--no-gpg-sign" if flags => sign = false,
             b"--update-refs=head" if flags => head_only = true,
             b"--update-refs=branches" if flags => head_only = false,
             b"-e" | b"--edit" if flags && action == Action::Squash => edit = true,
@@ -71,7 +72,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             word if flags && word.starts_with(b"--empty=") && matches!(action, Action::Fixup | Action::Drop) => {
                 return failure(&format!("unrecognized --empty value: {}", String::from_utf8_lossy(&word[8..])));
             }
-            word if flags && word.starts_with(b"-") => return Err(Error::unsupported("history option")),
+            word if flags && word.starts_with(b"-") => match crate::sequence::signing_option(word) {
+                Some(value) => signing = value,
+                None => return Err(Error::unsupported("history option")),
+            },
             word => operands.push(word),
         }
     }
@@ -88,17 +92,43 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if action == Action::Fixup && ctx.repo.layout.worktree.is_none() {
         return failure("cannot run fixup in a bare repository");
     }
-    if sign || ctx.repo.config.get("i18n.commitencoding").is_some() {
-        return Err(Error::unsupported("signed or encoded history rewrite"));
+    if ctx.repo.config.get("i18n.commitencoding").is_some() {
+        return Err(Error::unsupported("encoded history rewrite"));
     }
-    let req = Request { action, edit, name, operands: &operands, head_only, dry, empty };
+    let signing = signing.as_deref();
+    let req = Request { action, edit, name, operands: &operands, head_only, dry, empty, signing };
     match ctx.repo.layout.format {
         Format::Sha1 => req.execute::<Sha1>(ctx),
         Format::Sha256 => req.execute::<Sha256>(ctx),
     }
 }
 
+/// Read a commit as Git's rewrite reuses it: in UTF-8 and without the header.
+/// Only UTF-8 and Latin-1 are supported.
+fn read_commit<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>, raw: &mut Vec<u8>) -> Result<()> {
+    raw.clear();
+    store.read(id, raw)?;
+    let Some(encoding) = Commit::<H>::parse(raw)?.encoding().map(<[u8]>::to_vec) else { return Ok(()) };
+    if ![b"utf-8".as_slice(), b"utf8", b"iso-8859-1", b"latin1"].iter().any(|n| encoding.eq_ignore_ascii_case(n)) {
+        return Err(Error::unsupported("history rewrite of this commit encoding"));
+    }
+    let mut buf = Vec::new();
+    let converted = crate::log::Encoding::parse(b"UTF-8")?.convert(Some(&encoding), raw, &mut buf)?;
+    if Commit::<H>::parse(converted)?.encoding().is_some() {
+        return Err(Error::unsupported("history rewrite of an invalid commit encoding"));
+    }
+    *raw = converted.to_vec();
+    Ok(())
+}
+
+/// A failed signer leaves everything unchanged; Git names what it was writing.
+fn unsigned(error: &Error, what: &str) -> Result<ExitStatus> {
+    eprintln!("error: {error}\nerror: {what}");
+    Ok(ExitStatus::Code(255))
+}
+
 fn queue<H: HashKind>(
+    (ctx, signing): (&Context<'_>, Option<&[u8]>),
     commits: &mut Vec<(Id<H>, Vec<u8>)>,
     author: &Commit<'_, H>,
     tree: Id<H>,
@@ -108,6 +138,9 @@ fn queue<H: HashKind>(
 ) -> Result<Id<H>> {
     let mut body = crate::replay::headers(author, tree, parents, None, committer)?;
     body.extend_from_slice(text);
+    if let Some(key) = signing {
+        crate::sequence::sign::<H>(ctx, &mut body, key)?;
+    }
     let id = hash_object(ObjectKind::Commit, &body)?;
     commits.push((id, body));
     Ok(id)
@@ -212,55 +245,92 @@ impl Request<'_> {
         if !changes_trees {
             // Refuse an unsupported descendant before the editor can see a draft.
             for &id in &descendants {
-                raw.clear();
-                store.read(&id, &mut raw)?;
+                read_commit(&store, &id, &mut raw)?;
                 let commit = Commit::<H>::parse(&raw)?;
                 if commit.parents().count() != 1 {
                     return failure("replaying merge commits is not supported yet!");
-                }
-                if commit.encoding().is_some() {
-                    return Err(Error::unsupported("encoded descendant in history rewrite"));
                 }
             }
         }
         if !changes_trees {
             let mut first = Vec::new();
-            store.read(range.first().unwrap_or(&original), &mut first)?;
-            store.read(&original, &mut raw)?;
+            read_commit(&store, range.first().unwrap_or(&original), &mut first)?;
+            read_commit(&store, &original, &mut raw)?;
             let author = Commit::<H>::parse(&first)?;
             let tree = Commit::<H>::parse(&raw)?.tree;
-            if author.encoding().is_some() {
-                return Err(Error::unsupported("encoded history commit"));
-            }
             let parent = author.parents().next();
             let text = author.message().trim_ascii_start();
             let new = match self.action {
                 Action::Reword => {
                     let message = rewrite::edit_message(ctx, &store, "reworded", parent, tree, text.to_vec())?;
-                    queue(&mut commits, &author, tree, author.parents(), &message, &committer)?
+                    match queue(
+                        (ctx, self.signing),
+                        &mut commits,
+                        &author,
+                        tree,
+                        author.parents(),
+                        &message,
+                        &committer,
+                    ) {
+                        Ok(id) => id,
+                        Err(e) => return unsigned(&e, "failed writing reworded commit"),
+                    }
                 }
                 Action::Squash => {
-                    let text = rewrite::squash_message(ctx, &store, &range, self.edit)?;
+                    let text = match rewrite::squash_message(ctx, &store, &range, self.edit)? {
+                        Ok(text) => text,
+                        Err(refused) => {
+                            eprintln!("error: {refused}");
+                            return Ok(ExitStatus::Code(255));
+                        }
+                    };
                     let message = if self.edit {
                         rewrite::edit_message(ctx, &store, "squash", parent, tree, text)?
                     } else {
                         text
                     };
-                    queue(&mut commits, &author, tree, author.parents(), &message, &committer)?
+                    match queue(
+                        (ctx, self.signing),
+                        &mut commits,
+                        &author,
+                        tree,
+                        author.parents(),
+                        &message,
+                        &committer,
+                    ) {
+                        Ok(id) => id,
+                        Err(e) => return unsigned(&e, "failed writing squashed commit"),
+                    }
                 }
                 Action::Split => {
                     if author.parents().count() > 1 {
                         return failure("cannot split up merge commit");
                     }
                     let base = parent.map(|p| revision::tree(&store, p, &mut scratch)).transpose()?;
-                    let part = split::select(ctx, &store, (base, tree), &self.operands[1..], &mut pending)?;
+                    let part = match split::select(ctx, &store, (base, tree), &self.operands[1..], &mut pending) {
+                        Err(error) if matches!(error.reason(), Reason::Invalid(_)) => {
+                            return failure(&error.to_string());
+                        }
+                        part => part?,
+                    };
                     let materialized = stage::Store(&store).materialize(ctx)?;
                     let source = merge::preflight::Proposed { trees: &materialized, plan: Some(&pending) };
                     let mut parent = None;
                     for (old, new) in [(base, part), (Some(part), tree)] {
                         let message = rewrite::edit_trees(ctx, &source, "split-out", old, new, text.to_vec())?;
                         let parents = parent.map_or_else(|| author.parents().collect::<Vec<_>>(), |p| vec![p]);
-                        parent = Some(queue(&mut commits, &author, new, parents, &message, &committer)?);
+                        let what = if parent.is_none() {
+                            "failed writing first commit"
+                        } else {
+                            "failed writing second commit"
+                        };
+                        parent = Some(
+                            match queue((ctx, self.signing), &mut commits, &author, new, parents, &message, &committer)
+                            {
+                                Ok(id) => id,
+                                Err(e) => return unsigned(&e, what),
+                            },
+                        );
                     }
                     parent.ok_or_else(|| Error::invalid("missing split result"))?
                 }
@@ -271,14 +341,10 @@ impl Request<'_> {
         let mut integrate =
             changes_trees.then(|| merge::replay_trees(&ctx.repo, &store, &image.index, disk)).transpose()?;
         for id in changes_trees.then_some(original).into_iter().chain(descendants) {
-            raw.clear();
-            store.read(&id, &mut raw)?;
+            read_commit(&store, &id, &mut raw)?;
             let commit = Commit::<H>::parse(&raw)?;
             let mut parents = commit.parents();
             let parent = parents.next();
-            if commit.encoding().is_some() {
-                return Err(Error::unsupported("encoded commit in history rewrite"));
-            }
             if (id != original || changes_trees) && parents.next().is_some() {
                 if id == original && self.action == Action::Drop {
                     return failure(&format!("cannot drop merge commit: {}", String::from_utf8_lossy(self.name)));
@@ -300,14 +366,18 @@ impl Request<'_> {
                 let Some(&(new, _)) = parent.as_ref().and_then(|p| rewritten.get(p)) else {
                     return Err(Error::unsupported("nonlinear history rewrite"));
                 };
-                let new = queue(
+                let new = match queue(
+                    (ctx, self.signing),
                     &mut commits,
                     &commit,
                     commit.tree,
                     Some(new),
                     commit.message().trim_ascii_start(),
                     &committer,
-                )?;
+                ) {
+                    Ok(id) => id,
+                    Err(e) => return unsigned(&e, "failed to write commit object"),
+                };
                 rewritten.insert(id, (new, commit.tree));
                 order.push(id);
                 continue;
@@ -352,7 +422,12 @@ impl Request<'_> {
                 };
                 parent
             } else {
-                let new = queue(&mut commits, &commit, tree, onto, commit.message().trim_ascii_start(), &committer)?;
+                let text = commit.message().trim_ascii_start();
+                let new = match queue((ctx, self.signing), &mut commits, &commit, tree, onto, text, &committer) {
+                    Ok(id) => id,
+                    Err(e) if id == original => return unsigned(&e, "failed writing fixed-up commit"),
+                    Err(e) => return unsigned(&e, "failed to write commit object"),
+                };
                 pending.trees.extend(merged.plan.trees);
                 pending.blobs.extend(merged.plan.blobs);
                 new

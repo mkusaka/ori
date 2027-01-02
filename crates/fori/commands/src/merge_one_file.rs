@@ -27,6 +27,63 @@ fn direct<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
     apply(ctx, base, path.as_bytes(), stages)
 }
 
+/// The cases git-merge-one-file rejects without looking at the worktree.
+pub(super) fn refused<H: HashKind>(name: &[u8], [old, left, right]: [Option<Item<H>>; 3]) -> Option<String> {
+    let label = String::from_utf8_lossy(name);
+    match (old, left, right) {
+        (Some(ancestor), ours, theirs) if ours.is_none() || theirs.is_none() => {
+            let other = ours.or(theirs);
+            if other.is_some_and(|v| v.id != ancestor.id) {
+                let show = |v: Option<Item<H>>| v.map(|x| x.id.to_string()).unwrap_or_default();
+                let (a, b, c) = (ancestor.id, show(ours), show(theirs));
+                return Some(format!("ERROR: {label}: Not handling case {a} -> {b} -> {c}\n"));
+            }
+            other.is_none_or(|v| v.mode != ancestor.mode).then(|| {
+                format!("ERROR: File {label} deleted on one branch but had its\nERROR: permissions changed on the other.\n")
+            })
+        }
+        (None, Some(ours), Some(theirs)) if ours.id == theirs.id => (ours.mode != theirs.mode).then(|| {
+            format!(
+                "ERROR: File {label} added identically in both branches,\nERROR: but permissions conflict {:o}->{:o}.\n",
+                ours.mode, theirs.mode
+            )
+        }),
+        (_, Some(ours), Some(theirs)) => {
+            [(0o120000, "symbolic link changes"), (0o160000, "conflicting submodule changes")]
+                .into_iter()
+                .find(|&(mode, _)| ours.mode == mode || theirs.mode == mode)
+                .map(|(_, reason)| format!("ERROR: {label}: Not merging {reason}.\n"))
+        }
+        _ => None,
+    }
+}
+
+/// What update-index says when stage zero holds a file or directory in the way.
+pub(super) fn collision(label: &str) -> String {
+    format!(
+        "error: '{label}' appears as both a file and as a directory\nerror: {label}: cannot add to the index - missing --add option?\nfatal: git update-index: --cacheinfo cannot add {label}\n"
+    )
+}
+
+fn collides<H: HashKind>(index: &fori_index::Image<H>, name: &[u8]) -> Result<bool> {
+    let mut cursor = index.cursor();
+    for end in memchr::memchr_iter(b'/', name) {
+        let (parent, _) = name.split_at(end);
+        if cursor.get(parent, 0)?.is_some() {
+            return Ok(true);
+        }
+    }
+    for at in index.directory(name) {
+        let Some(slot) = index.slot(at) else { break };
+        if index.entry(slot)?.stage == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) use content::{failure, style};
+
 fn announce(ctx: &mut Context<'_>, prefix: &[u8], name: &[u8]) -> Result<()> {
     ctx.out.write_all(prefix).map_err(output_error)?;
     ctx.line(name)
@@ -47,7 +104,15 @@ pub(super) fn apply<H: HashKind>(
     let label = String::from_utf8_lossy(name);
     // An ours-only addition is cacheinfo, even for an absent or unrelated
     // index entry. In particular the working file must not be consulted.
+    if let Some(error) = refused(name, stages.0) {
+        eprint!("{error}");
+        return Ok(ExitStatus::Failure);
+    }
     if let [None, Some(ours), None] = stages.0 {
+        if collides(&base.index, name)? {
+            eprint!("{}", collision(&label));
+            return Ok(ExitStatus::Failure);
+        }
         if !matches!(ours.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
             return Err(Error::unsupported("one-file cacheinfo mode"));
         }
@@ -55,6 +120,13 @@ pub(super) fn apply<H: HashKind>(
         updates.push(name, Action::Stage(0, ours.id, ours.mode, Default::default(), Default::default()));
         LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish(ctx)?;
         return Ok(ExitStatus::Success);
+    }
+    if let [None, None, Some(_)] = stages.0
+        && collides(&base.index, name)?
+    {
+        announce(ctx, b"Adding ", name)?;
+        eprint!("{}", collision(&label));
+        return Ok(ExitStatus::Failure);
     }
     if tree.blocker(path)?.is_some() {
         return Err(Error::invalid("unsafe merge destination"));
@@ -69,7 +141,7 @@ pub(super) fn apply<H: HashKind>(
             ObjectKind::Blob => Ok(()),
             _ => Err(Error::corrupt("expected attribute blob")),
         })?;
-    if cleaner.would_convert(name)? {
+    if cleaner.would_convert_observed(name)? {
         return Err(Error::unsupported("one-file conversion"));
     }
     index::preflight_racy(&base, &mut cleaner)?;
@@ -78,19 +150,7 @@ pub(super) fn apply<H: HashKind>(
     let mut index_edit = true;
     let mut body = Vec::new();
     let target = match (old, left, right) {
-        (Some(ancestor), ours, theirs) if ours.is_none() || theirs.is_none() => {
-            let other = ours.or(theirs);
-            if other.is_some_and(|v| v.id != ancestor.id) {
-                let show = |v: Option<Item<H>>| v.map(|x| x.id.to_string()).unwrap_or_default();
-                eprintln!("ERROR: {label}: Not handling case {} -> {} -> {}", ancestor.id, show(ours), show(theirs));
-                return Ok(ExitStatus::Failure);
-            }
-            if other.is_none_or(|v| v.mode != ancestor.mode) {
-                eprintln!(
-                    "ERROR: File {label} deleted on one branch but had its\nERROR: permissions changed on the other."
-                );
-                return Ok(ExitStatus::Failure);
-            }
+        (Some(_), ours, theirs) if ours.is_none() || theirs.is_none() => {
             let mut cursor = base.index.cursor();
             let prior = cursor.get(name, 0)?;
             index_edit = prior.is_some()
@@ -132,15 +192,6 @@ pub(super) fn apply<H: HashKind>(
             None
         }
         (None, ours, Some(theirs)) if ours.is_none_or(|v| v.id == theirs.id) => {
-            if let Some(ours) = ours
-                && ours.mode != theirs.mode
-            {
-                eprintln!(
-                    "ERROR: File {label} added identically in both branches,\nERROR: but permissions conflict {:o}->{:o}.",
-                    ours.mode, theirs.mode
-                );
-                return Ok(ExitStatus::Failure);
-            }
             if ours.is_none()
                 && let Some(actual) = before
             {

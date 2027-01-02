@@ -555,13 +555,15 @@ fn execute<H: HashKind>(
             super::describe::describe(ctx, &objects, &opts, &resolved.name, before, next, source)?;
         let mut output = Vec::new();
         let keep_head = group.as_ref().is_none_or(|g| g.keep_head);
+        let fallback = group.as_ref().is_some_and(|g| g.fallback);
         if let Some(group) = group {
             output = group.progress;
             source.heads = group.raw;
             source.parents = group.heads;
+            source.signed_tags = group.signed_tags;
             message = group.title;
         }
-        if octopus && opts.methods.iter().any(|m| matches!(*m, b"ort" | b"recursive")) {
+        if octopus && !fallback && opts.methods.iter().any(|m| matches!(*m, b"ort" | b"recursive")) {
             // Explicit two-head strategies reject the reduced parent list
             // after creating the autostash, without attempting a checkout.
             verify(ctx, &source.parents)?;
@@ -586,15 +588,24 @@ fn execute<H: HashKind>(
         if requires_staged_refusal(&opts)
             && staged.is_empty()
             && !resolve
-            && !(octopus && opts.methods.as_slice() == [b"octopus"])
+            && !(octopus && (fallback || opts.methods.as_slice() == [b"octopus"]))
         {
             return Err(Error::unsupported("merge strategy"));
+        }
+        if fallback && !staged.is_empty() {
+            return Err(Error::unsupported("merge strategy list with staged changes"));
         }
         let mut automatic = octopus::Automatic::default();
         let (mut merged, label) = if octopus && !opts.ours && staged.is_empty() {
             let (merged, legs) =
-                octopus::fold(ctx, &objects, &snapshot.index, (before, old), &source.parents, &opts, &mut output)?;
+                octopus::fold(ctx, &objects, &snapshot.index, (before, old), &source.parents, &mut output)?;
             automatic = legs;
+            if fallback {
+                if !merged.plan.clean() || !automatic.failed.is_empty() {
+                    return Err(Error::unsupported("another merge strategy after a failed octopus"));
+                }
+                output.splice(0..0, *b"Trying merge strategy octopus...\n");
+            }
             (merged, Vec::new())
         } else if opts.ours || !staged.is_empty() {
             (fori_diff::merge::Merged { root: old, plan: Default::default() }, Vec::new())
@@ -655,7 +666,7 @@ fn execute<H: HashKind>(
                 }
             }
         }
-        if source.signed_tag.is_some() && (!clean || !opts.commit) && !opts.squash {
+        if !source.signed_tags.is_empty() && (!clean || !opts.commit) && !opts.squash {
             return Err(Error::unsupported("pending signed tag merge"));
         }
         // A known lock must not leave a checked-out merge without its recovery files.
@@ -707,12 +718,7 @@ fn execute<H: HashKind>(
             ctx.out.write_all(&output).map_err(crate::output_error)?;
             use std::io::Write;
             let mut stderr = std::io::stderr().lock();
-            for path in &automatic.failed {
-                for part in [b"ERROR: content conflict in ".as_slice(), path, b"\n"] {
-                    stderr.write_all(part).map_err(crate::output_error)?;
-                }
-            }
-            writeln!(stderr, "fatal: merge program failed").map_err(crate::output_error)?;
+            stderr.write_all(&automatic.failed).map_err(crate::output_error)?;
             drop(stderr);
             return failed_strategy(ctx, &objects, backup, &opts, true);
         }

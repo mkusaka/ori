@@ -4,6 +4,36 @@ use fori_core::{FileMode, Reason, TempFile};
 use fori_diff::text::merge::{Merger, Settings, Style};
 use std::io::Write;
 
+pub(crate) fn style(ctx: &Context<'_>) -> Result<Style> {
+    match ctx.repo.config.get("merge.conflictstyle") {
+        None | Some(b"merge") => Ok(Style::Merge),
+        Some(b"diff3") => Ok(Style::Diff3),
+        Some(b"zdiff3") => Ok(Style::ZDiff3),
+        _ => Err(Error::unsupported("merge conflict style")),
+    }
+}
+
+pub(crate) fn failure<H: HashKind>(
+    label: &str,
+    conflict: bool,
+    ancestor: Option<Item<H>>,
+    ours: Item<H>,
+    theirs: Item<H>,
+) -> String {
+    let mut msg = String::new();
+    if conflict {
+        msg.push_str("content conflict");
+    }
+    if ours.mode != theirs.mode {
+        if conflict {
+            msg.push_str(", ");
+        }
+        let prior = ancestor.map(|a| format!("{:o}", a.mode)).unwrap_or_default();
+        msg.push_str(&format!("permissions conflict: {prior}->{:o},{:o}", ours.mode, theirs.mode));
+    }
+    format!("ERROR: {msg} in {label}\n")
+}
+
 pub(super) fn merge<H: HashKind>(
     ctx: &mut Context<'_>,
     base: Snapshot<H>,
@@ -13,18 +43,7 @@ pub(super) fn merge<H: HashKind>(
     theirs: Item<H>,
 ) -> Result<ExitStatus> {
     let label = String::from_utf8_lossy(name);
-    for (mode, reason) in [(0o120000, "symbolic link changes"), (0o160000, "conflicting submodule changes")] {
-        if ours.mode == mode || theirs.mode == mode {
-            eprintln!("ERROR: {label}: Not merging {reason}.");
-            return Ok(ExitStatus::Failure);
-        }
-    }
-    let style = match ctx.repo.config.get("merge.conflictstyle") {
-        None | Some(b"merge") => Style::Merge,
-        Some(b"diff3") => Style::Diff3,
-        Some(b"zdiff3") => Style::ZDiff3,
-        _ => return Err(Error::unsupported("merge conflict style")),
-    };
+    let style = style(ctx)?;
     let path = RepoPath::new(name)?;
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let before = tree.stat(path)?;
@@ -123,18 +142,7 @@ pub(super) fn merge<H: HashKind>(
     }
     announce(ctx)?;
     if failed {
-        let mut msg = String::new();
-        if conflict {
-            msg.push_str("content conflict");
-        }
-        if ours.mode != theirs.mode {
-            if conflict {
-                msg.push_str(", ");
-            }
-            let prior = ancestor.map(|a| format!("{:o}", a.mode)).unwrap_or_default();
-            msg.push_str(&format!("permissions conflict: {prior}->{:o},{:o}", ours.mode, theirs.mode));
-        }
-        eprintln!("ERROR: {msg} in {label}");
+        eprint!("{}", failure(&label, conflict, ancestor, ours, theirs));
         return Ok(ExitStatus::Failure);
     }
     Ok(ExitStatus::Success)

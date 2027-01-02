@@ -110,15 +110,14 @@ pub(super) fn record<H: HashKind>(
     let parents = before.into_iter().chain(source.parents);
     let mut body =
         fori_history::Commit::prefix(tree, parents, &ctx.repo.config.author()?, &ctx.repo.config.committer()?);
-    if let Some(raw) = source.signed_tag {
-        body.extend_from_slice(b"\nmergetag");
-        for line in raw.strip_suffix(b"\n").unwrap_or(&raw).split(|&b| b == b'\n') {
+    body.push(b'\n');
+    for (raw, _) in &source.signed_tags {
+        body.extend_from_slice(b"mergetag");
+        for line in raw.strip_suffix(b"\n").unwrap_or(raw).split(|&b| b == b'\n') {
             body.push(b' ');
             body.extend_from_slice(line);
             body.push(b'\n');
         }
-    } else {
-        body.push(b'\n');
     }
     body.push(b'\n');
     body.extend_from_slice(&message);

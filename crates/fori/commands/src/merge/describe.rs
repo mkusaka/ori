@@ -10,38 +10,45 @@ use std::io::Write;
 pub(super) struct Source<H: HashKind> {
     pub heads: Vec<Id<H>>,
     pub parents: Vec<Id<H>>,
-    pub signed_tag: Option<Vec<u8>>,
-    signature_at: Option<usize>,
+    /// Each signed tag, with where its verification report goes in the draft.
+    pub signed_tags: Vec<(Vec<u8>, Option<usize>)>,
 }
 
 impl<H: HashKind> Source<H> {
     /// Run the configured provider only after the merge preflights. Unlike
     /// --verify-signatures on the tip, a bad tag is reported in the draft.
     pub(super) fn annotate(&self, ctx: &Context<'_>, title: &mut Vec<u8>) -> Result<()> {
-        let (Some(raw), Some(at)) = (&self.signed_tag, self.signature_at) else { return Ok(()) };
-        let tag = Tag::<H>::parse(raw)?;
-        let mut unsigned = Vec::new();
-        let (payload, armor) = crate::verify_signature::split_tag(&tag, raw, &mut unsigned)?;
-        let mut diagnostics = armor.to_vec();
-        if !crate::signature::verify_to(ctx, payload, armor, tag.time, &mut diagnostics)?
-            && diagnostics.len() == armor.len()
-        {
-            diagnostics.extend_from_slice(b"gpg verification failed.\n");
-        }
-        let prefix = crate::config::editor::comment(ctx)?;
-        let mut text = b"\n".to_vec();
-        for line in diagnostics.strip_suffix(b"\n").unwrap_or(&diagnostics).split(|&b| b == b'\n') {
-            text.push(b'\n');
-            text.extend_from_slice(prefix);
-            if !line.is_empty() && !line.starts_with(b"\t") {
-                text.push(b' ');
+        let mut reports = Vec::new();
+        for (raw, at) in &self.signed_tags {
+            let Some(at) = *at else { continue };
+            let tag = Tag::<H>::parse(raw)?;
+            let mut unsigned = Vec::new();
+            let (payload, armor) = crate::verify_signature::split_tag(&tag, raw, &mut unsigned)?;
+            let mut diagnostics = armor.to_vec();
+            if !crate::signature::verify_to(ctx, payload, armor, tag.time, &mut diagnostics)?
+                && diagnostics.len() == armor.len()
+            {
+                diagnostics.extend_from_slice(b"gpg verification failed.\n");
             }
-            text.extend_from_slice(line);
+            let prefix = crate::config::editor::comment(ctx)?;
+            let mut text = b"\n".to_vec();
+            for line in diagnostics.strip_suffix(b"\n").unwrap_or(&diagnostics).split(|&b| b == b'\n') {
+                text.push(b'\n');
+                text.extend_from_slice(prefix);
+                if !line.is_empty() && !line.starts_with(b"\t") {
+                    text.push(b' ');
+                }
+                text.extend_from_slice(line);
+            }
+            if at > title.len() {
+                return Err(Error::corrupt("missing signed tag message"));
+            }
+            reports.push((at, text));
         }
-        if at > title.len() {
-            return Err(Error::corrupt("missing signed tag message"));
+        // Insert from the end so that the earlier positions stay valid.
+        for (at, text) in reports.into_iter().rev() {
+            title.splice(at..at, text);
         }
-        title.splice(at..at, text);
         Ok(())
     }
 }
@@ -69,6 +76,16 @@ fn ancestor_title<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Option<
     }
     let suffix = if early { b"' (early part)".as_slice() } else { b"'" };
     Ok(Some([b"Merge branch '".as_slice(), base, suffix].concat()))
+}
+
+/// Where a signed tag's verification report goes, if the draft takes one.
+pub(super) fn report_at(ctx: &Context<'_>, opts: &Options<'_>, title: &[u8]) -> Result<Option<usize>> {
+    if opts.message.is_some() {
+        return Ok(None);
+    }
+    crate::signature::check_verification(ctx)?;
+    crate::config::editor::comment(ctx)?;
+    Ok(Some(title.len()))
 }
 
 pub(super) fn throwaway<H: HashKind>(
@@ -146,8 +163,7 @@ pub(super) fn describe<H: HashKind>(
         super::append_destination(&ctx.repo.config, dest, &mut title);
         title
     };
-    let mut signed_tag = None;
-    let mut signature_at = None;
+    let mut signed_tags = Vec::new();
     if source.id != next {
         let mut raw = Vec::new();
         if objects.read(&source.id, &mut raw)? != ObjectKind::Tag {
@@ -162,12 +178,8 @@ pub(super) fn describe<H: HashKind>(
             title.extend_from_slice(message.trim_ascii_end());
         }
         if !armor.is_empty() {
-            if opts.message.is_none() && !opts.squash {
-                crate::signature::check_verification(ctx)?;
-                crate::config::editor::comment(ctx)?;
-                signature_at = Some(title.len());
-            }
-            signed_tag = Some(raw);
+            let at = if opts.squash { None } else { report_at(ctx, opts, &title)? };
+            signed_tags.push((raw, at));
         }
     }
     if opts.log != 0 && !opts.squash {
@@ -223,5 +235,5 @@ pub(super) fn describe<H: HashKind>(
     if opts.squash {
         title.clear();
     }
-    Ok((Source { heads: vec![source.id], parents: vec![next], signed_tag, signature_at }, title))
+    Ok((Source { heads: vec![source.id], parents: vec![next], signed_tags }, title))
 }

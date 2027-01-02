@@ -37,7 +37,7 @@ pub(super) fn sparse_conflicts<H: HashKind>(
         if entry.flags.skip_worktree && cleaner.stat_cached(path)?.is_none() {
             continue;
         }
-        if entry.flags.assume_valid || entry.mode & 0o170000 != 0o100000 || cleaner.would_convert(path)? {
+        if entry.flags.assume_valid || entry.mode & 0o170000 != 0o100000 || cleaner.would_convert_observed(path)? {
             if merged.plan.conflicts.contains_key(path) {
                 return Err(Error::unsupported("special sparse merge entry"));
             }
@@ -157,7 +157,7 @@ pub(crate) fn sparse_rebase<H: HashKind>(
     let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
     fori_diff::tree_to_tree(&stage::Store(objects), Some(base), Some(local.tree), |change| {
-        if !replacement(&change) || !rules.includes(change.path) || cleaner.would_convert(change.path)? {
+        if !replacement(&change) || !rules.includes(change.path) || cleaner.would_convert_observed(change.path)? {
             return Err(Error::unsupported("structural, filtered or excluded local rebase edit"));
         }
         Ok(())
@@ -204,7 +204,7 @@ pub(crate) fn sparse_pull<H: HashKind>(
         {
             let path = RepoPath::new(change.path)?;
             if let Some(old) = change.before {
-                if cleaner.would_convert(change.path)?
+                if cleaner.would_convert_observed(change.path)?
                     || !cleaner.read_raw_stat(change.path, &mut bytes)?.is_some_and(|s| {
                         s.mode & 0o170000 == 0o100000
                             && effects::index::mode(&s, Some(old.mode), policy).ok() == Some(old.mode)
