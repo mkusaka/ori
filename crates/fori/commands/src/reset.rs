@@ -962,7 +962,9 @@ fn mixed<H: HashKind>(
                         .map(|_| b'M')
                 } else if file.mode & 0o170000 == 0o040000 {
                     Some(b'D')
-                } else if index::mode(&file, Some(item.mode), policy)? != item.mode {
+                } else if index::mode(&file, Some(item.mode), policy)? != item.mode
+                    || matches!(cached, Some(e) if same && reader.changed_size(&e, &file, false)?)
+                {
                     Some(b'M')
                 } else {
                     data.clear();

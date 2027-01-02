@@ -1116,8 +1116,12 @@ fn create_inner<H: HashKind>(
             {
                 continue;
             }
-            cleaner.preflight(e.path)?;
             index::mode(&file, Some(e.mode), policy)?;
+            // Outside the stash we only refresh clean rows, never save the edited bytes.
+            if !in_scope && cleaner.changed_size(&e, &file, false)? {
+                continue;
+            }
+            cleaner.preflight(e.path)?;
         }
         if let Some(attrs) = &mut attrs {
             // This index already names the reset tree. Only a file which

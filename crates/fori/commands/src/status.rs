@@ -1152,14 +1152,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
                                 store.read(id, buf).map(|_| ())
                             })?),
                         };
-                        if entry.stat.size != 0
-                            && entry.stat.size != file.stat.size
-                            && !(if observing {
-                                cleaner.would_convert_observed(entry.path)?
-                            } else {
-                                cleaner.would_convert(entry.path)?
-                            })
-                        {
+                        if cleaner.changed_size(&entry, file, observing)? {
                             materialize(&mut updates, &entry, entry.stat);
                             changed(slot, b'M', disk, *b"N...");
                             continue;

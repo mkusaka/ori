@@ -9,6 +9,7 @@ pub struct ScanPlan {
     bounds: Vec<Vec<u8>>,
     fold: bool,
     unicode: bool,
+    glob_depth: Option<usize>,
     pub(crate) mask: Vec<bool>,
 }
 
@@ -19,6 +20,7 @@ impl ScanPlan {
         }
         let prefixes = spec.literal_prefixes().unwrap_or_default();
         let mut plan = Self::literals(repo, image, &prefixes)?;
+        plan.glob_depth = spec.glob_parent_depth();
         // Ordered exclusions can be consumed by an earlier exact hit. Keep
         // positives for those callers and for ls-files --error-unmatch.
         let positive = spec.has_exclusions();
@@ -72,7 +74,7 @@ impl ScanPlan {
         let fold = repo.config.boolean("core.ignorecase", false)?;
         let unicode = disk_bounds(&mut bounds, fold, &mut comparisons);
         fori_core::trace::number("work", "selection_comparisons", comparisons);
-        Ok(Self { bounds, fold, unicode, mask })
+        Ok(Self { bounds, fold, unicode, mask, glob_depth: None })
     }
 
     /// A partial commit has already staged the selected names. Git refreshes
@@ -103,11 +105,22 @@ impl ScanPlan {
         let fold = repo.config.boolean("core.ignorecase", false)?;
         compact(&mut bounds, &mut 0);
         let unicode = disk_bounds(&mut bounds, fold, &mut 0);
-        Ok(Self { bounds, fold, unicode, mask: Vec::new() })
+        Ok(Self { bounds, fold, unicode, ..Default::default() })
+    }
+
+    pub fn listing_paths(repo: &Repository, spec: &Pathspec) -> Result<Self> {
+        let mut plan = Self::listing(repo, &spec.literal_prefixes().unwrap_or_default())?;
+        plan.glob_depth = spec.glob_parent_depth();
+        Ok(plan)
+    }
+
+    pub(crate) fn descend(&self, path: &[u8], depth: usize) -> bool {
+        // Even `:(glob)*.txt` selects all descendants of a directory literally named `*.txt`.
+        self.glob_depth.is_none_or(|max| depth <= max) || path.iter().any(|c| matches!(c, b'*' | b'?' | b'[' | b'\\'))
     }
 
     pub fn active(&self) -> bool {
-        !self.bounds.is_empty() || !self.mask.is_empty()
+        self.glob_depth.is_some() || !self.bounds.is_empty() || !self.mask.is_empty()
     }
 
     pub fn selected(&self, slot: fori_index::Slot) -> bool {

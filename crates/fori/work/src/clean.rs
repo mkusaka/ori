@@ -339,6 +339,15 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     pub fn preflight_input(&mut self, name: &[u8]) -> Result<()> {
         crate::encoding::Encoding::select(&self.checkout_attributes(name)?).map(|_| ())
     }
+    /// For index refresh only: zero may be a smudged stat and conversion can change the byte count.
+    pub fn changed_size(&mut self, entry: &fori_index::Entry<'_, H>, file: &FileStat, observing: bool) -> Result<bool> {
+        if entry.stat.size == 0 || entry.stat.size == file.stat.size {
+            return Ok(false);
+        }
+        let converts =
+            if observing { self.would_convert_observed(entry.path)? } else { self.would_convert(entry.path)? };
+        Ok(!converts)
+    }
     pub fn would_convert(&mut self, name: &[u8]) -> Result<bool> {
         self.parent(name)?;
         Ok(self.converts(name))

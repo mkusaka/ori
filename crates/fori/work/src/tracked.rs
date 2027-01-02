@@ -455,15 +455,26 @@ impl<'a> Directory<'a> {
             .ok()
             .map(|i| self.files[i].position)
     }
-    pub(crate) fn has_child(&self, name: &[u8], fold: bool) -> bool {
-        if fold {
-            self.children.iter().any(|d| d.name.eq_ignore_ascii_case(name))
-        } else {
-            self.children
-                .binary_search_by(|d| {
-                    fori_diff::base_name_compare(d.name, fori_diff::DIRECTORY, name, fori_diff::DIRECTORY)
-                })
-                .is_ok()
+    pub(crate) fn child_lookup(&self, fold: bool) -> impl Fn(&[u8]) -> bool + '_ {
+        // Keep children in index order for slot ranges. Sort only borrowed names for the listing.
+        let cmp = |a: &[u8], b: &[u8]| a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase));
+        let folded = (fold && self.children.len() >= 32).then(|| {
+            let mut names: Vec<_> = self.children.iter().map(|d| d.name).collect();
+            names.sort_unstable_by(|a, b| cmp(a, b));
+            names
+        });
+        move |name| {
+            if let Some(names) = &folded {
+                names.binary_search_by(|n| cmp(n, name)).is_ok()
+            } else if fold {
+                self.children.iter().any(|d| d.name.eq_ignore_ascii_case(name))
+            } else {
+                self.children
+                    .binary_search_by(|d| {
+                        fori_diff::base_name_compare(d.name, fori_diff::DIRECTORY, name, fori_diff::DIRECTORY)
+                    })
+                    .is_ok()
+            }
         }
     }
     pub(crate) fn stat_selected(

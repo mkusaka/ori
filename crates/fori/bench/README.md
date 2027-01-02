@@ -31,9 +31,17 @@ Run `python3 -B pruning.py --git "$FORI_GIT" --before "$BEFORE" --fori "$FORI"`
 with two release builds. It compares stdout with Git, reports seven alternating
 wall/CPU samples in milliseconds, and checks the sort/merge comparison count
 on 40k and 80k tracked files. On macOS it also uses `darwin.c` to bound the
-metadata calls for one file. Use Git for all three binaries to check fixtures
-without applying candidate-only gates. For worktree and index comparisons run
-`python3 -B ../tests/compat/path_selection.py --git "$FORI_GIT" --fori "$FORI"`.
+metadata calls for one file and for a dry-run removal with a racy index, directory
+opens for a root-only glob, and bytes read by reset and stash with unrelated edits.
+Use Git for all three binaries to check fixtures without applying candidate-only
+gates. For worktree and index comparisons run `path_selection.py` and
+`refresh_selection.py` from `../tests/compat` with `--git "$FORI_GIT" --fori "$FORI"`.
+
+To isolate process overhead, build `cargo build -p fori-commands --example read_batch`
+and run `read_batch 10 head` in a fixture. Compare its output and elapsed time with
+ten separate `fori --no-optional-locks rev-parse HEAD` calls. `version`, `config`,
+`log`, `index`, and `status` select the other queries in `commands/examples/read_batch.rs`.
+Each dispatch rediscovers the repository; the benchmark shares no index snapshot.
 
 ### Checking loopback HTTP setup
 

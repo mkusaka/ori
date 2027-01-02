@@ -94,7 +94,19 @@ def allowed(r, kind, options):
     yield step('ls-files', '-s')
 
 
+def dry_survivor(r):
+    path, sibling = prepare(r, 'encoding')
+    index = r.root/'.git/index'
+    os.utime(index, (100, 100))
+    before = index.read_bytes()
+    # A racy survivor with an unavailable encoding is not an input to a dry run.
+    yield step('rm', '-nf', 'a')
+    assert index.read_bytes() == before and not (r.root/'.git/index.lock').exists()
+    assert sibling.read_bytes() == b'sibling\n' and path.read_bytes() == b'base\n'
+
+
 cases = {
+    'rm.refresh-dry-survivor': dry_survivor,
     'rm.refresh-clean': lambda r: dormant(r, 'clean'),
     'rm.refresh-transformed': lambda r: dormant(r, 'transformed'),
     'rm.refresh-clean-force': lambda r: dormant(r, 'clean', ('-f',)),

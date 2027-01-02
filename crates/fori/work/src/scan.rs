@@ -457,7 +457,8 @@ impl<H: HashKind> Walk<'_, '_, H> {
             dirs = rest;
             let name = self.scope.directory_name(fd, self.prefix.strip_suffix(b"/").unwrap_or(&self.prefix), sub.name);
             self.prefix.extend_from_slice(name);
-            let selected = self.scope.touches(&self.prefix);
+            let selected = self.scope.plan.is_none_or(|plan| plan.descend(&self.prefix, depth))
+                && self.scope.touches(&self.prefix);
             self.prefix.truncate(len);
             if !selected && !self.scope.all_tracked {
                 continue;
@@ -557,8 +558,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
         let (fd, has_rules) = if let Some(cache) = &self.cache
             && visit.as_ref().is_some_and(|v| v.hit)
         {
+            let has_child = tracked.child_lookup(self.fold);
             cache.replay(|name, dir| {
-                if dir && tracked.has_child(name, self.fold) {
+                if dir && has_child(name) {
                     return Ok(());
                 }
                 if name.contains(&b'/') {
@@ -704,6 +706,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
         let mut has_rules = false;
         let mut empty = tracked.start == tracked.end && !self.prefix.is_empty();
         let lookup = tracked.lookup();
+        let has_child = tracked.child_lookup(self.fold);
         // DirEntry owns a CString on Linux. RawDir lends names from one
         // getdents buffer per worker, reused before descending.
         #[cfg(target_os = "linux")]
@@ -791,7 +794,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     continue;
                 }
             }
-            if directory && tracked.has_child(disk_name, self.fold) {
+            if directory && has_child(disk_name) {
                 continue;
             }
             if directory || matches!(kind, FileType::RegularFile | FileType::Symlink) {
@@ -1040,7 +1043,7 @@ pub fn scan_listing<H: HashKind>(
         && !image.has_sparse_directories()
         && let Some(paths) = listing.paths.filter(|p| !p.needs_attributes())
     {
-        crate::ScanPlan::listing(repo, &paths.literal_prefixes().unwrap_or_default())?
+        crate::ScanPlan::listing_paths(repo, paths)?
     } else {
         Default::default()
     };

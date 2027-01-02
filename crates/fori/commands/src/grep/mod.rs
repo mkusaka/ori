@@ -605,7 +605,7 @@ impl<H: HashKind> Search<'_, H> {
             let plan = if image.has_sparse_directories() || self.paths.needs_attributes() {
                 Default::default()
             } else {
-                fori_work::ScanPlan::listing(self.repo, &self.paths.literal_prefixes().unwrap_or_default())?
+                fori_work::ScanPlan::listing_paths(self.repo, self.paths)?
             };
             let rules = if untracked == Untracked::Unfiltered {
                 fori_repo::Ignore::default()

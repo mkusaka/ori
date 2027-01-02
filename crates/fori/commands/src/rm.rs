@@ -419,7 +419,10 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
     } else {
         None
     };
-    working::preflight_racy(&base, &mut cleaner)?;
+    // A dry run refreshes its targets but never writes or smudges surviving rows.
+    if !opts.dry {
+        working::preflight_racy(&base, &mut cleaner)?;
+    }
     let mut cached = Vec::new();
     let gitfile = root.join(".git");
     let linked = opts.cached

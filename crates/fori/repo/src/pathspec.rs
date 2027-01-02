@@ -580,6 +580,18 @@ impl Pathspec {
     pub fn has_wildcards(&self) -> bool {
         self.items.iter().any(|item| item.pattern.is_some())
     }
+    /// Maximum parent depth of a wildcard hit. Ordinary `*` and glob `**`
+    /// can cross separators. The literal spelling can still name a subtree.
+    pub fn glob_parent_depth(&self) -> Option<usize> {
+        let mut depth = None;
+        for item in self.items.iter().filter(|i| !i.magic.exclude) {
+            if !item.magic.glob || item.pattern.is_none() || item.text.windows(2).any(|w| w == b"**") {
+                return None;
+            }
+            depth = depth.max(Some(memchr::memchr_iter(b'/', &item.text).count()));
+        }
+        depth
+    }
     pub fn single_wildcard(&self) -> bool {
         matches!(self.items.as_slice(), [item] if !item.magic.exclude && item.pattern.is_some())
     }

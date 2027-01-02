@@ -116,6 +116,37 @@ def gates(root, clients, repo, status, batch, files):
         assert 0 < comparisons <= limit
 
 
+def refresh(root, clients, repo, status):
+    def check(label, args):
+        measure(clients, repo, label, args)
+        if sys.platform != 'darwin' or clients[1] == clients[2]:
+            return
+        result = count.darwin([clients[1], '-C', repo, *args], Path(os.devnull), lambda: None, root, calls_only=True)
+        calls = result['syscalls']
+        metadata = sum(calls[k] for k in ('stat', 'fstat', 'lstat', 'fstatat', 'access'))
+        opens = calls['open'] + calls['openat']
+        print(label, 'metadata, opens, bytes read', metadata, opens, result['bytes_read'], flush=True)
+        if label == 'rm-dry':
+            assert 0 < metadata < 250
+        elif label == 'root-glob':
+            assert 0 < opens < 100
+        else:
+            assert 0 < result['bytes_read'] < 16 << 20
+
+    (repo/'new.txt').write_bytes(b'untracked\n')
+    check('root-glob', status+[':(glob)*.txt'])
+    index = repo/'.git/index'
+    stamp = index.stat().st_mtime_ns
+    os.utime(index, (1, 1))
+    check('rm-dry', ['rm', '-nf', '--', 'd0000/f01'])
+    os.utime(index, ns=(stamp, stamp))
+    # Git refreshes the other rows, but different sizes already prove these dirty.
+    for i in range(5000):
+        (repo/f'd{i//100:04}/f{i%100:02}').write_bytes(b'x'*(16 << 20) if i < 4 else b'edit\n')
+    check('reset-dirty', ['reset', '-q', '--', 'd0799/f01'])
+    check('stash-dirty', ['stash', 'push', '-q', '--', 'd0799/f01'])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('--before', '--fori', '--git'):
@@ -149,6 +180,8 @@ def main():
                          ('fsck', ['fsck', '--no-dangling'])]
             for label, args in rows:
                 measure(clients, repo, str(files)+'/'+label, args)
+            if files == 80000:
+                refresh(root, clients, repo, status)
         history = root/'history'
         fixture(git, history, 20000, 5000)
         measure(clients, history, 'log', ['log', '--format=%H', '--', *[f'd0000/f{i:02}' for i in range(100)]])
