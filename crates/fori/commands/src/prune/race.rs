@@ -2,17 +2,6 @@
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-#[cfg_attr(verus_only, verus_spec(ret =>
-    requires checked is Ok ==> unlink.requires(()),
-    ensures checked is Err ==> ret == checked,
-        checked is Ok ==> unlink.ensures((), ret),
-))]
-#[inline]
-pub(super) fn after_stamp<E>(checked: Result<(), E>, unlink: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
-    checked?;
-    unlink()
-}
-
 /// A copy moved aside is removed only if it is still the checked one.
 #[cfg_attr(verus_only, verus_spec(ret =>
     requires unchanged ==> unlink.requires(()), !unchanged ==> restore.requires(()),

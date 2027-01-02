@@ -80,6 +80,10 @@ impl Stamp {
         let before = Self::from_metadata(metadata);
         self == Self { changed: self.changed, ..before }
     }
+    /// The same file, last written at the same time. Renaming changes ctime.
+    pub(super) fn renamed(self, now: Self) -> bool {
+        self == Self { changed: self.changed, ..now }
+    }
     pub(super) fn seconds(self) -> i64 {
         self.modified.0
     }
@@ -349,51 +353,81 @@ pub(super) fn unlink_loose(path: &Path, checked: Option<&fs::Metadata>) -> io::R
 /// A loose object moved aside by a collector. Git and fori treat the name as garbage.
 const ASIDE: &str = "tmp_obj_fori_gone_";
 
-/// Remove the checked copy of an unreachable object. A writer can renew it
-/// after the last look, so it is moved aside first, where no writer finds it,
-/// and looked at once more. False: it changed or a peer took it.
-pub(super) fn retire_loose(path: &Path, checked: Option<&fs::Metadata>, stamp: Stamp) -> io::Result<bool> {
-    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    if !checked.is_some_and(fs::Metadata::is_dir) {
-        return Err(io::ErrorKind::NotADirectory.into());
+/// Remove the checked copies of unreachable objects, given in name order,
+/// adding to `left` those that stay. A writer can renew a copy at any time, so
+/// each is moved aside first, where no writer finds it, and then looked at. One
+/// that changed or that a peer took stays.
+pub(super) fn retire_loose<H: HashKind>(
+    root: &Path,
+    batch: &[(Id<H>, Stamp)],
+    guard: impl Fn() -> Result<()>,
+    left: &mut Vec<Id<H>>,
+) -> Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, open, renameat, statat, unlinkat};
+    use rustix::io::Errno;
+    let mut path = PathBuf::new();
+    let mut aside = String::new();
+    // One open fan-out directory for each run of names that begin alike.
+    let mut open_dir = None;
+    for &(id, stamp) in batch {
+        guard()?;
+        prune::loose_path(root, id, &mut path)?;
+        let failed = |e: Errno| Error::io("prune loose object", &path, e.into());
+        let first = id.as_bytes().first().copied();
+        let dir = match &open_dir {
+            Some((byte, dir)) if *byte == first => dir,
+            _ => {
+                let parent = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
+                let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                match open(parent, flags, Mode::empty()) {
+                    // No longer the directory that was listed.
+                    Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => {
+                        left.push(id);
+                        continue;
+                    }
+                    result => &open_dir.insert((first, result.map_err(failed)?)).1,
+                }
+            }
+        };
+        let hex = id.hex();
+        let leaf = hex.as_str().get(2..).ok_or_else(|| Error::invalid("object name"))?;
+        aside.clear();
+        aside.push_str(ASIDE);
+        aside.push_str(leaf);
+        let removed = match renameat(dir, leaf, dir, aside.as_str()) {
+            Err(Errno::NOENT) => false,
+            result => {
+                result.map_err(failed)?;
+                match statat(dir, aside.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => false,
+                    moved => prune::race::moved(
+                        stamp.renamed(Stamp::from_stat(&moved.map_err(failed)?)),
+                        || match unlinkat(dir, aside.as_str(), AtFlags::empty()) {
+                            Err(Errno::NOENT) => Ok(false),
+                            result => result.map(|()| true),
+                        },
+                        || put_back(dir, Path::new(&aside), Path::new(leaf)).map(|()| false),
+                    )
+                    .map_err(failed)?,
+                }
+            }
+        };
+        if !removed {
+            left.push(id);
+        }
     }
-    let mut name = OsString::from(ASIDE);
-    name.push(leaf);
-    let aside = parent.join(name);
-    let taken = |result: io::Result<()>| match result {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        result => result.map(|()| true),
-    };
-    if !taken(fs::rename(path, &aside))? {
-        return Ok(false);
-    }
-    let moved = match aside.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        moved => moved?,
-    };
-    // Renaming changes ctime, but not mtime or identity.
-    prune::race::moved(
-        stamp.published_from(&moved),
-        || taken(fs::remove_file(&aside)),
-        || put_back(&aside, path).map(|()| false),
-    )
+    Ok(())
 }
 
 /// Give a name back without replacing a copy that a writer made meanwhile.
-fn put_back(aside: &Path, path: &Path) -> io::Result<()> {
-    use rustix::{fs::CWD, io::Errno};
-    let result = match crate::effects::claim::rename_new_at(CWD, aside, CWD, path) {
-        Ok(()) => Ok(()),
-        Err(Errno::EXIST) => fs::remove_file(aside),
+pub(super) fn put_back(dir: impl std::os::fd::AsFd + Copy, aside: &Path, name: &Path) -> rustix::io::Result<()> {
+    use rustix::{fs, io::Errno};
+    match crate::effects::claim::rename_new_at(dir, aside, dir, name) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(Errno::EXIST) => fs::unlinkat(dir, aside, fs::AtFlags::empty()),
         // Without a no-replace rename, another copy has the same content.
-        Err(e) if [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL].contains(&e) => fs::rename(aside, path),
-        Err(e) => Err(e.into()),
-    };
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+        Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => fs::renameat(dir, aside, dir, name),
+        Err(e) => Err(e),
     }
 }
 
@@ -411,7 +445,7 @@ pub(super) fn restore<H: HashKind>(reader: &mut Reader<'_, H>, aside: &Path) -> 
     if path.symlink_metadata().is_ok() || reader.verify_loose_at(aside, &id, None).is_err() {
         return Ok(None);
     }
-    match put_back(aside, &path) {
+    match put_back(rustix::fs::CWD, aside, &path).map_err(io::Error::from) {
         Ok(()) => Ok(Some(id)),
         // A repository that cannot be written can still be read and checked.
         Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem) => Ok(None),

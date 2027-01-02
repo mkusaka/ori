@@ -2392,22 +2392,6 @@ PROOFS = [
         ("", "compat/verify/fori_index_publication.rs", " && pre.draft is Whole", "",
          "could not show invariant `only_complete_images` on the `post` state"),
     ]),
-    ("F232", "verus", "compat/verify/fori_prune_freshen.rs", set(), [
-        ("reused", "crates/fori/odb/src/write/freshen.rs", "    refreshed && named()", "    refreshed",
-         "postcondition not satisfied"),
-        ("reused", "crates/fori/odb/src/write/freshen.rs", "    refreshed && named()", "    named()",
-         "postcondition not satisfied|callee.requires"),
-        ("after_stamp", "crates/fori/commands/src/prune/race.rs", "    checked?;", "",
-         "postcondition not satisfied|callee.requires"),
-        ("next", "compat/verify/fori_prune_freshen.rs", "s.writer is Renewed && s.present =>", "s.writer is Renewed =>",
-         "postcondition not satisfied"),
-        ("next", "compat/verify/fori_prune_freshen.rs", " && s.mtime <= s.cutoff =>", " =>",
-         "postcondition not satisfied"),
-        ("next", "compat/verify/fori_prune_freshen.rs", " && s.plan == Some(s.mtime)", "",
-         "postcondition not satisfied"),
-        ("next", "compat/verify/fori_prune_freshen.rs", "s.scanned && !s.marked && s.present", "s.scanned && s.present",
-         "postcondition not satisfied"),
-    ]),
     *((ident, "kani-file", f"compat/verify/fori_packet.rs::{harness}", set(), [
         (harness, "crates/fori/net/src/packet/frame.rs", before, after, diagnostic),
     ]) for ident, harness, before, after, diagnostic in (
@@ -2474,6 +2458,10 @@ PROOFS = [
          "true =>", "postcondition not satisfied|assertion failed"),
         ("moved", "crates/fori/commands/src/prune/race.rs", "if unchanged { unlink() } else { restore() }",
          "unlink()", "postcondition not satisfied|callee.requires"),
+        ("reused", "crates/fori/odb/src/write/freshen.rs", "    refreshed && named()", "    refreshed",
+         "postcondition not satisfied"),
+        ("reused", "crates/fori/odb/src/write/freshen.rs", "    refreshed && named()", "    named()",
+         "postcondition not satisfied|callee.requires"),
     ]),
     ("F247", "verus", "compat/verify/fori_checkout_stop_steps.rs", {
         "crates/fori/work/src/checkout/preimages.rs", "crates/fori/work/src/checkout/execute.rs",

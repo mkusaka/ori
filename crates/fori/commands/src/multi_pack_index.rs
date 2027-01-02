@@ -1518,7 +1518,7 @@ fn expire_packs<H: HashKind>(
     }
     let published = writer.publish(&retained, None)?;
     for entry in old {
-        entry.retire(repack::ReplacementProof::Retained { packs: &retained, published })?;
+        entry.retire(repack::ReplacementProof::Retained { packs: &retained, published }, None)?;
     }
     Ok(ExitStatus::Success)
 }

@@ -74,6 +74,8 @@ __attribute__((constructor)) static void loaded(void) {
     const char *probe = getenv("OV_PROBE");
     if (probe && mkdir(probe,0700)) _exit(125);
 }
+// prune moves an unreachable loose object aside within its directory.
+#define ASIDE(p) (!strncmp(p,"tmp_obj_fori_gone_",18))
 static void gate(const char *kind, const char *path) {
     int saved = errno;
     const char *fd = getenv("OV_TRACE_FD");
@@ -224,7 +226,7 @@ static const char *at_path(int, const char *, char *);
 WRAP(unlinkat)(int fd, const char *p, int flags) {
     char buf[4096];
     size_t len = strlen(p);
-    const char *path = (getenv("OV_IO_UNLINK_AT") || (len >= 5 && !strcmp(p+len-5,".lock"))) ? at_path(fd,p,buf) : p;
+    const char *path = (getenv("OV_IO_UNLINK_AT") || ASIDE(p) || (len >= 5 && !strcmp(p+len-5,".lock"))) ? at_path(fd,p,buf) : p;
     if (getenv("OV_IO_UNLINK") && event("unlink",path)) {
         if (!strcmp(p,".git")) gate("failed-unlinkat",p);
         return -1;
@@ -233,12 +235,12 @@ WRAP(unlinkat)(int fd, const char *p, int flags) {
     int saved = errno;
     struct stat st;
     if (dir && fstatat(fd,p,&st,AT_SYMLINK_NOFOLLOW)) dir = NULL;
-    if (dir) deletion(dir,"before",p);
+    if (dir) deletion(dir,"before",ASIDE(p) ? path : p);
     errno = saved;
     gate("unlink",path);
     int r = REAL(unlinkat)(fd,p,flags);
     if (!r) { power("unlink",fd,p,0,NULL); gate("after-unlink",path); }
-    if (dir && !r) deletion(dir,"after",p);
+    if (dir && !r) deletion(dir,"after",ASIDE(p) ? path : p);
     return r;
 }
 RECORD(unlinkat)
@@ -255,8 +257,9 @@ RECORD(rmdir)
 WRAP(renameat)(int x,const char *a,int y,const char *b) {
     if (event("rename",b)) return -1;
     boundary("rename","rename-before",b);
+    if (ASIDE(b)) gate("rename",b);
     int r = REAL(renameat)(x,a,y,b);
-    if (!r) { power("rename",y,b,x,a); boundary("rename","rename-after",b); }
+    if (!r) { power("rename",y,b,x,a); if (ASIDE(b)) gate("after-rename",b); boundary("rename","rename-after",b); }
     return r;
 }
 RECORD(renameat)

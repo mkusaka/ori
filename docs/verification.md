@@ -4541,34 +4541,9 @@ between comparison and publication, split-base reclamation, or disk loss.
 
 ### F232 — concurrent loose-object reuse and prune
 
-Status: `partial` (V). `fori_prune_freshen.rs` allows arbitrary interleavings
-of one loose-object writer and one sweep with a fixed cutoff. If the sweep
-sees the published reference in its root scan, it marks the object. If the
-writer refreshes the named object to a time strictly beyond the cutoff,
-the sweep cannot plan it at that later time, nor can an earlier old plan
-pass the final stamp check. A successful freshen on a detached descriptor
-is not evidence for reuse. With grace, reuse is safe in the model unless
-freshening falls between the last successful comparison and unlink.
-
-Production `write::touch_open_loose` checks that the name still identifies
-the inode after `futimens`, via `freshen::reused`. A successful loose hit
-returns through `ObjectStore::freshen` before a caller such as stash
-publishes its reference. `Stamp::older_than_or_equal` uses `decision::old`
-for planning; `prune::execute` passes its final exact stamp comparison to
-`race::after_stamp` immediately before unlink. Controls remove freshening,
-the named-inode check, age, root marking, or the last comparison barrier.
-
-The cutoff is fixed for the sweep, the clock is nondecreasing, and ordinary
-loose objects are immutable except for their stamps. Grace helps only when
-the renewed timestamp is strictly above the cutoff, not when a writer has
-waited past the grace period. The model exhibits a late freshen/reference
-followed by unlink in the last-check window; Git has that same separation
-between `lstat` and `unlink_or_warn` in `prune_object`. It also exhibits a
-same-second immediate expiry even without a late stamp change. Immediate
-expiry and stopped-operation roots are unchanged. Pack retirement,
-multiple objects, filesystem refinement and durable reference publication
-are outside this model. Production no longer unlinks at the checked name;
-F246 covers the move aside and the second look that follow this comparison.
+Status: `superseded`. Its model removed a loose copy straight after a
+comparison at its name, which production no longer does. F246 covers reuse and
+prune, with the controls of `freshen::reused`.
 
 ### F233–F237 — packet framing and sideband parsing
 
@@ -4686,10 +4661,17 @@ a Git writer with loose expiry, duplicate removal and old-pack retirement.
 Prune moves the checked loose copy to a private name in the same directory
 (`prune_packed::retire_loose`), compares identity, size and mtime again and
 removes it or gives the name back through `race::moved`; a later collector
-restores a copy left aside. A writer that has confirmed a refresh keeps a
+restores a copy left aside. Production does not stat the copy again before
+the move, unless a hook or verbose output came between. A writer that has confirmed a refresh keeps a
 readable or restorable copy in every state. The last copy goes only at the
 removal of a checked moved file. Controls drop the replacement index check,
-the second look and the dispatch in `race::moved`.
+the second look, the dispatch in `race::moved` and the name check after a
+refresh.
+
+Repack also moves a pack aside before removing it, and gives it back if its
+time moved after the last look (`remove_unrefreshed`, through `race::moved`).
+The model has no pack ages; that path is covered by
+`tests/compat/prune_last_look.py`, not by this proof.
 
 Counterexample: publishing a root for an old object without writing it (a
 reference or index entry naming an existing ID) renews nothing, so a root

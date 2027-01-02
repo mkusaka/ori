@@ -27,6 +27,7 @@ def survives(repo, oid):
           'the published ref cannot read its object')
     repo.git('fsck')
     check(not list(repo.dot.glob('objects/*/tmp_obj_fori_gone_*')), 'left a moved copy')
+    check(not list(repo.dot.glob('objects/pack/*-retiring')), 'left a retiring pack')
 
 
 def overlap(base, trace, writer, point):
@@ -40,6 +41,24 @@ def overlap(base, trace, writer, point):
     repo.overlap('prune --expire=2.weeks.ago', point + ' tmp_obj_fori_gone_*', 'hash-object -w --stdin',
                  pause_candidate=True, other_input=DATA, receipt=publish)
     check(not repo.errors, repo.errors)
+    survives(repo, oid)
+
+
+def packed(base, trace, writer):
+    # Reused between repack's last look at a pack's age and its removal. The
+    # reference follows when the repack is over, as a command's would.
+    repo = Repo(base, FORI, trace, False)
+    oid = repo.git('hash-object -w --stdin', DATA).decode()
+    repo.git('pack-objects -q .git/objects/pack/pack', (oid + '\n').encode())
+    repo.git('prune-packed')
+    pack, = repo.dot.glob('objects/pack/*.pack')
+    old = int(time.time()) - 30 * 86400
+    os.utime(pack, (old, old))
+    repo.upstream = writer
+    repo.overlap('repack --cruft -dq --cruft-expiration=2.weeks.ago', 'rename .idx-retiring',
+                 'hash-object -w --stdin', pause_candidate=True, other_input=DATA)
+    check(not repo.errors, repo.errors)
+    repo.git(['update-ref', REF, oid])
     survives(repo, oid)
 
 
@@ -64,6 +83,8 @@ if __name__ == '__main__':
         for i, point in enumerate(('rename', 'after-rename', 'unlink')):
             for name, writer in (('git', GIT), ('fori', FORI)):
                 overlap(base / f'{name}-{i}', trace, writer, point)
+        for name, writer in (('git', GIT), ('fori', FORI)):
+            packed(base / f'{name}-pack', trace, writer)
         for command in ('fsck', 'prune', 'gc --no-detach'):
             stopped(base / command.split()[0], trace, command)
     print('ok')

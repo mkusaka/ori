@@ -1501,13 +1501,14 @@ impl Availability {
     fn inventory(&mut self, path: &Path) -> bool {
         let Some(parent) = path.parent() else { return false };
         // Siblings share this planning observation, not permission to delete.
-        // Candidate verification and the final unlink still check each name.
+        // Candidate verification and the look after the move still check each name.
+        // A .keep beside a loose object is seen when its directory is listed.
         if self.parent != parent {
             self.parent.clear();
             self.parent.push(parent);
             self.real_dir = parent.symlink_metadata().is_ok_and(|m| m.is_dir());
         }
-        self.real_dir && self.unkept(path)
+        self.real_dir
     }
 
     fn current(&mut self, path: &Path) -> Option<fs::Metadata> {
@@ -1693,8 +1694,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     let mut ordered = Vec::new();
     let mut available = Availability::default();
     let mut reader = store.reader();
+    let mut kept = Vec::new();
     count_objects::loose_files::<H>(root, |path, id| {
         let Some(id) = id else {
+            if path.extension().is_some_and(|extension| extension == "keep")
+                && let Some((parent, name)) = path.parent().and_then(Path::file_name).zip(path.file_stem())
+                && let Some(id) = Id::<H>::from_hex(&[parent.as_bytes(), name.as_bytes()].concat())
+            {
+                kept.push(id);
+            }
             // GC has restored these before its repack.
             if !opts.dry
                 && horizon.is_none()
@@ -1719,6 +1727,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         }
         Ok(())
     })?;
+    for id in kept {
+        if possible.remove(&id).is_some() {
+            pending.record(Source::Kept, id);
+        }
+    }
     if aged_only {
         if possible.is_empty() {
             return prune_packed::duplicates::<H>(ctx, false);
@@ -1796,13 +1809,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     let mut links = HashMap::new();
     let mut body = Vec::new();
     let mut reader = store.reader();
+    let hooked = ctx.repo.config.raw("gc.recentobjectshook").is_some();
     for id in ordered {
         if live.contains(&id) {
             continue;
         }
         let Some(&stamp) = possible.get(&id) else { continue };
         loose_path(root, id, &mut path)?;
-        if !stamp.matches(&path) || available.current(&path).is_none() {
+        // Only the hook runs a program that can keep an object after it was listed.
+        if hooked && !available.unkept(&path) {
             live.mark(&store, vec![id], &boundaries)?;
             continue;
         }
@@ -1811,7 +1826,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         let kind = if opts.dry {
             Some(reader.header(&id)?.0)
         } else {
-            prune_packed::inspect_candidate(&mut reader, &path, &id, Some(&mut body))?
+            match prune_packed::inspect_candidate(&mut reader, &path, &id, Some(&mut body)) {
+                // A peer removed or replaced it since it was listed.
+                Err(_) if !stamp.matches(&path) => None,
+                result => result?,
+            }
         };
         if let Some(kind) = kind {
             if !opts.dry && kind != ObjectKind::Blob {
@@ -1903,10 +1922,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         settle(ctx, live, &victims, &boundaries)?;
         at("settled");
     }
-    let mut removed = 0;
-    for slot in order {
-        let &(id, stamp, _) = victims.get(slot).ok_or_else(bad_plan)?;
-        loose_path(root, id, &mut path)?;
+    // Removal of one copy is authorized by these and by the look after its move.
+    let guard_plan = || -> Result<()> {
         if let Some((_, pack, ages)) = &archive
             && (!pack.verified_unchanged() || !ages.matches(&pack.path.with_extension("mtimes")))
         {
@@ -1918,25 +1935,28 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         if reused.is_some_and(|pack| !pack.current()) {
             return Err(Error::invalid("verified pack changed during expiration"));
         }
-        if live.contains(&id) {
-            continue;
+        Ok(())
+    };
+    let mut removed = 0;
+    // Each level holds only objects whose users are in earlier ones.
+    for level in order {
+        let mut batch = Vec::with_capacity(level.len());
+        for slot in level {
+            let &(id, stamp, _) = victims.get(slot).ok_or_else(bad_plan)?;
+            if !live.contains(&id) {
+                batch.push((id, stamp));
+            }
         }
-        let dir = available.current(&path);
-        // `None` is a copy that changed since it was planned.
-        let checked = if dir.is_some() && stamp.matches(&path) { Ok(()) } else { Err(None) };
-        match race::after_stamp(checked, || match prune_packed::retire_loose(&path, dir.as_ref(), stamp) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(None),
-            Err(e) => Err(Some(Error::io("prune loose object", &path, e))),
-        }) {
-            Ok(()) => removed += 1,
-            Err(Some(e)) => return Err(e),
-            // Keep a rewritten object with all it names: users come before
-            // their dependencies in this order. A peer may have removed it.
-            Err(None) => {
-                if Stamp::get(&path)?.is_some() {
-                    live.mark(&store, vec![id], Some(&boundaries))?;
-                }
+        // Neighbours share a fan-out directory, which is then opened once.
+        batch.sort_unstable_by_key(|&(id, _)| id);
+        let mut left = Vec::new();
+        prune_packed::retire_loose(root, &batch, guard_plan, &mut left)?;
+        removed += batch.len() - left.len();
+        // Keep a rewritten object with all it names. A peer may have removed it.
+        for id in left {
+            loose_path(root, id, &mut path)?;
+            if Stamp::get(&path)?.is_some() {
+                live.mark(&store, vec![id], Some(&boundaries))?;
             }
         }
     }
@@ -2085,9 +2105,9 @@ fn bad_plan() -> Error {
 fn removal_order<H: HashKind>(
     victims: &[(Id<H>, Stamp, ObjectKind)],
     links: &HashMap<Id<H>, Vec<Id<H>>>,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<Vec<usize>>> {
     if links.is_empty() {
-        return Ok((0..victims.len()).collect());
+        return Ok(vec![(0..victims.len()).collect()]);
     }
     let slots: HashMap<_, _> = victims.iter().enumerate().map(|(i, v)| (v.0, i)).collect();
     let mut users = vec![0usize; victims.len()];
@@ -2104,23 +2124,28 @@ fn removal_order<H: HashKind>(
         let n = users.get_mut(slot).ok_or_else(bad_plan)?;
         *n = n.checked_add(1).ok_or_else(bad_plan)?;
     }
-    let mut order: Vec<_> = users.iter().enumerate().filter_map(|(i, &n)| (n == 0).then_some(i)).collect();
-    let mut next = 0;
-    while let Some(&slot) = order.get(next) {
-        next += 1;
-        let range = ranges.get(slot).ok_or_else(bad_plan)?;
-        for &child in edges.get(range.clone()).ok_or_else(bad_plan)? {
-            let n = users.get_mut(child).ok_or_else(bad_plan)?;
-            *n = n.checked_sub(1).ok_or_else(bad_plan)?;
-            if *n == 0 {
-                order.push(child);
+    let mut level: Vec<_> = users.iter().enumerate().filter_map(|(i, &n)| (n == 0).then_some(i)).collect();
+    let mut levels = Vec::new();
+    let mut placed = 0;
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for &slot in &level {
+            let range = ranges.get(slot).ok_or_else(bad_plan)?;
+            for &child in edges.get(range.clone()).ok_or_else(bad_plan)? {
+                let n = users.get_mut(child).ok_or_else(bad_plan)?;
+                *n = n.checked_sub(1).ok_or_else(bad_plan)?;
+                if *n == 0 {
+                    next.push(child);
+                }
             }
         }
+        placed += level.len();
+        levels.push(std::mem::replace(&mut level, next));
     }
-    if order.len() != victims.len() {
+    if placed != victims.len() {
         return Err(bad_plan());
     }
-    Ok(order)
+    Ok(levels)
 }
 
 pub(super) fn loose_path<H: HashKind>(root: &Path, id: Id<H>, out: &mut PathBuf) -> Result<()> {

@@ -20,6 +20,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2095,13 +2096,10 @@ fn apply<H: HashKind>(
                 continue;
             }
             check_retention()?;
-            prior.keep_refreshed(store, &ctx.repo.layout.objects_dir)?;
-            prior.retire(ReplacementProof::Repacked {
-                packs: &replacements,
-                copies: &copies,
-                published,
-                chain: chain.as_ref(),
-            })?;
+            let seen = prior.keep_refreshed(store, &ctx.repo.layout.objects_dir)?;
+            let proof =
+                ReplacementProof::Repacked { packs: &replacements, copies: &copies, published, chain: chain.as_ref() };
+            prior.retire(proof, seen)?;
         }
         if let Some(chain) = chain {
             chain.cleanup(&dir)?;
@@ -2206,9 +2204,10 @@ impl<H: HashKind> Old<H> {
     /// A writer refreshes a pack's time to say that it uses an object in it.
     /// Read the time again before retirement and give it to loose copies of
     /// what the plan does not reach: neither an expired object that is in use
-    /// again nor a younger age is lost with the pack.
-    fn keep_refreshed(&self, store: &ObjectStore<H>, root: &Path) -> Result<()> {
-        let Some(unreached) = self.unreached.as_ref().filter(|ids| !ids.is_empty()) else { return Ok(()) };
+    /// again nor a younger age is lost with the pack. Returns the time seen
+    /// last, if the pack holds anything that a later refresh would matter to.
+    fn keep_refreshed(&self, store: &ObjectStore<H>, root: &Path) -> Result<Option<i64>> {
+        let Some(unreached) = self.unreached.as_ref().filter(|ids| !ids.is_empty()) else { return Ok(None) };
         let mut reader = store.reader();
         let mut data = Vec::new();
         let mut path = PathBuf::new();
@@ -2232,12 +2231,12 @@ impl<H: HashKind> Old<H> {
             #[cfg(test)]
             prune::at("copied");
         }
-        Ok(())
+        Ok(Some(kept))
     }
     fn age_current(&self) -> bool {
         self.unreached.is_some() || self.pack.same_age()
     }
-    pub(super) fn retire(self, proof: ReplacementProof<'_, H>) -> Result<()> {
+    pub(super) fn retire(self, proof: ReplacementProof<'_, H>, seen: Option<i64>) -> Result<()> {
         let path = &self.pack.path;
         let rev = path.with_extension("rev");
         let ages = path.with_extension("mtimes");
@@ -2284,7 +2283,10 @@ impl<H: HashKind> Old<H> {
                 && self.pack.same_pack()
                 && self.age_current()
             {
-                let removal = fs::remove_file(path);
+                let removal = match seen {
+                    Some(seen) => remove_unrefreshed(path, seen),
+                    None => fs::remove_file(path),
+                };
                 if removal.is_ok()
                     && let Some(stamp) = self.ages
                     && unpublished()?
@@ -2331,6 +2333,16 @@ impl<H: HashKind> Old<H> {
         fs::remove_file(&aside).map_err(|e| Error::io("remove old index", &aside, e))?;
         result
     }
+}
+
+/// A writer refreshes a pack under its name. Take the name away, look once
+/// more and give it back to a pack that was used again after `seen`.
+fn remove_unrefreshed(path: &Path, seen: i64) -> io::Result<()> {
+    let aside = path.with_extension("pack-retiring");
+    fs::rename(path, &aside)?;
+    let give_back = || prune_packed::put_back(rustix::fs::CWD, &aside, path).map_err(io::Error::from);
+    let unused = aside.symlink_metadata().is_ok_and(|meta| meta.mtime() <= seen);
+    prune::race::moved(unused, || fs::remove_file(&aside).or_else(|e| give_back().and(Err(e))), give_back)
 }
 
 fn visit_server_refs<H: HashKind>(

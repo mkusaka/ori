@@ -134,7 +134,7 @@ impl<H: HashKind> Batch<H> {
             replacements.push((replacement, receipt));
         }
         for (old, source_marker) in self.sources {
-            old.retire(ReplacementProof::Promisor { replacements: &replacements, source_marker })?;
+            old.retire(ReplacementProof::Promisor { replacements: &replacements, source_marker }, None)?;
         }
         Ok(())
     }

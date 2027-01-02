@@ -194,18 +194,15 @@ proof fn direct_root_does_not_renew() {
     assert(!lost.roots.is_empty() && !kept(lost) && lost.loose_stamp <= lost.cutoff);
 }
 
-fn gates(old: bool, rooted: bool, same: bool, renewed: bool, named: bool, unchanged: bool)
-    -> (r: (bool, bool, Result<(), u8>, bool))
-    ensures r == (old || rooted, renewed && named, if same { Ok(()) } else { Err(1u8) }, unchanged),
+fn gates(old: bool, rooted: bool, renewed: bool, named: bool, unchanged: bool) -> (r: (bool, bool, bool))
+    ensures r == (old || rooted, renewed && named, unchanged),
 {
     let removed = race::moved(unchanged,
         || -> (r: bool) ensures r { true }, || -> (r: bool) ensures !r { false });
     let candidate = age::candidate(if old { 1 } else { 2 }, 1,
         || -> (r: bool) ensures r == rooted { rooted });
     let reused = freshen::reused(renewed, || -> (r: bool) ensures r == named { named });
-    let remove = race::after_stamp(if same { Ok(()) } else { Err(1u8) },
-        || -> (r: Result<(), u8>) ensures r == Ok(()) { Ok(()) });
-    (candidate, reused, remove, removed)
+    (candidate, reused, removed)
 }
 
 fn retire(current: bool, index_absent: bool, bitmap_absent: bool) -> (r: Result<bool, u8>)
