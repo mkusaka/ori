@@ -1222,25 +1222,25 @@ def folded_interruption(base, trace):
         if reverse:
             r.git('switch -q main')
         source = file if reverse else child
-        before, body = source.stat(), source.read_bytes()
+        body = source.read_bytes()
         head, index = r.oid(), (r.dot/'index').read_bytes()
         cmd = 'switch directory' if reverse else 'checkout main'
         gates = r.base/'moves'
         gates.mkdir()
-        env = dict(r.env, **r.trace, OV_MOVE_DIR=str(gates))
-        saved = None
+        env = dict(r.env, **r.trace, OV_DELETE_DIR=str(gates))
+        removed = False
         peer = child.parent/'extra'
         with subprocess.Popen(argv(FORI, cmd), cwd=r.root, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as proc:
             try:
                 deadline = time.monotonic() + TIMEOUT
-                while proc.poll() is None and (saved is None or obstruct):
+                while proc.poll() is None and (not removed or obstruct):
                     check(time.monotonic() < deadline, cmd)
                     for marker in gates.iterdir():
-                        if saved is None and marker.name.startswith('rename-after-') and Path(os.readlink(marker)).name.isdigit():
-                            saved, = r.dot.glob('.fori-stage-*/*')
+                        target = Path(os.readlink(marker)).name
+                        if not removed and marker.name.startswith('after-') and target == source.name:
+                            removed = True
                             check(not source.exists() and (r.dot/'index.lock').exists(), cmd)
-                            check(os.path.samestat(before, saved.stat()) and saved.read_bytes() == body, cmd)
                             if not obstruct:
                                 break
                             peer.write_bytes(b'peer data\n')
@@ -1250,13 +1250,16 @@ def folded_interruption(base, trace):
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait(timeout=TIMEOUT)
-        check(saved is not None and proc.returncode == (128 if obstruct else -9), (cmd, proc.returncode))
+        check(removed and proc.returncode == (128 if obstruct else -9), (cmd, proc.returncode))
         if obstruct:
             check(peer.read_bytes() == b'peer data\n' and not (r.dot/'index.lock').exists(), cmd)
             check(not list(r.dot.glob('.fori-stage-*')), cmd)
-        original = source if obstruct else saved
-        check(os.path.samestat(before, original.stat()) and original.read_bytes() == body, cmd)
         check(r.oid() == head and (r.dot/'index').read_bytes() == index, cmd)
+        if not obstruct:
+            # A clean file is removed in place; the old index still names its bytes.
+            (r.dot/'index.lock').unlink()
+            r.git(['restore', '--', str(source.relative_to(r.root))])
+        check(source.read_bytes() == body, cmd)
         r.git('fsck --strict')
         print('folded interruption', direction, case, 'PASS original preserved', flush=True)
 

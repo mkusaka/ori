@@ -3999,7 +3999,8 @@ def patch_siblings(base, trace):
     # Once the index was installed, a failed cleanup must not undo the patch.
     site = next(s for s in sites if s[0] == 'unlink' and s[2] == '.git/.fori-stage-#/1')
     r = Repo(base/'installed', FORI, trace, False, seed=seed)
-    p, _ = io_errors.run(trace, r.base, r.root, args, dict(r.env, **watch), answers, (*site, errno.EIO), 'restore')
+    p, _ = io_errors.run(trace, r.base, r.root, args, dict(r.env, **watch, OV_IO_FULL='1'), answers,
+                         (*site, errno.EIO), 'restore')
     saved, = r.dot.glob('.fori-stage-*/*')
     check(p.returncode == 128 and b'patch index was installed' in p.stderr and os.fsencode(saved) in p.stderr, p.stderr)
     check(saved.read_bytes() == b'old\n' and r.git('ls-files -s') == control.git('ls-files -s'), site)
