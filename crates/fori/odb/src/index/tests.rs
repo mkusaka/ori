@@ -45,9 +45,23 @@ fn resident_index_fanout_uses_the_original_wire_bytes() -> Test {
             }
         }
         checksum::<H>(&mut bytes);
-        let index = Index::<H>::parse(PathBuf::new(), bytes)?;
+        let index = Index::<H>::parse(PathBuf::new(), bytes.clone())?;
         index.verify_checksum()?;
         index.verify_names()?;
+        let mut raw = H::Bytes::default();
+        raw.as_mut()[0] = 42;
+        let misplaced = Id::<H>::from_bytes(raw.as_ref()).ok_or_else(invalid)?;
+        let candidates = [name(1)?, misplaced].into_iter().collect();
+        let mut marked = std::collections::HashSet::new();
+        index.mark_members(&candidates, &mut marked)?;
+        assert_eq!(marked, [name(1)?].into_iter().collect());
+        let mut malformed = bytes[..bytes.len() - 2 * H::LEN].to_vec();
+        malformed[index.first..index.first + H::LEN].copy_from_slice(misplaced.as_bytes());
+        checksum::<H>(&mut malformed);
+        let broken = Index::<H>::parse(PathBuf::new(), malformed)?;
+        assert!(broken.verify_names().is_err());
+        broken.mark_members(&candidates, &mut marked)?;
+        assert_eq!(marked, candidates);
         for i in 0..=255u8 {
             assert_eq!(index.find(&name(i)?)?, Some(u64::from(i) + 12));
         }

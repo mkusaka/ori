@@ -115,11 +115,11 @@ impl<H: HashKind> Pack<H> {
         ids: &mut std::collections::HashSet<Id<H>>,
         candidates: Option<&std::collections::HashSet<Id<H>>>,
     ) -> Result<()> {
+        if let Some(candidates) = candidates {
+            return self.catalog.mark_members(candidates, ids);
+        }
         for row in 0..self.catalog.count() {
-            let id = self.catalog.id(row)?;
-            if candidates.is_none_or(|set| set.contains(&id)) {
-                ids.insert(id);
-            }
+            ids.insert(self.catalog.id(row)?);
         }
         Ok(())
     }

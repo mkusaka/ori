@@ -316,6 +316,31 @@ impl<H: HashKind> Index<H> {
         self.bytes.copy(self.first + i * self.stride, id.as_mut())?;
         Id::from_bytes(id.as_ref()).ok_or_else(invalid)
     }
+    /// Intersect names for placement only. This does not prove a usable pack member.
+    pub fn mark_members(
+        &self,
+        candidates: &std::collections::HashSet<Id<H>>,
+        marked: &mut std::collections::HashSet<Id<H>>,
+    ) -> Result<()> {
+        if candidates.len() <= self.count / 8 && self.verify_names().is_ok() {
+            #[allow(clippy::iter_over_hash_type)] // Only membership is returned.
+            for id in candidates {
+                if self.lower_bound(id)?.1 {
+                    marked.insert(*id);
+                }
+            }
+        } else {
+            // Without a proven search order, inspect every name as before.
+            for row in 0..self.count {
+                let id = self.id(row)?;
+                if candidates.contains(&id) {
+                    marked.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn lower_bound(&self, id: &Id<H>) -> Result<(usize, bool)> {
         self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)
     }

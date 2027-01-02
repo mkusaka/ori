@@ -98,6 +98,11 @@ fn directories(
 ) -> Result<()> {
     let start = stack::close(dirs, active, pos, |n| path.get(..n) == prev.get(..n)).ok_or_else(bad)?;
     let tail = path.get(start..).ok_or_else(bad)?;
+    // A sibling without a separator has neither a new range nor a
+    // component error. Leave all separator and depth checks to the scanner.
+    if memchr::memchr2(0, b'/', tail).is_none() {
+        return Ok(());
+    }
     ranges::scan(dirs, active, tail, start, pos, count).map_err(component_error)
 }
 
