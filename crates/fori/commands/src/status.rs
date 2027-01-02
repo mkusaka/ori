@@ -522,15 +522,21 @@ fn collect<H: HashKind>(
         if opts.paths.is_some() && opts.untracked == Untracked::Normal { Untracked::All } else { opts.untracked };
     let timed = opts.long && opts.untracked != Untracked::No && advice(&ctx.repo.config, "advice.statusuoption")?;
     let started = timed.then(std::time::Instant::now);
-    let prefixes =
-        opts.paths.as_ref().filter(|p| !p.needs_attributes()).and_then(|p| p.literal_prefixes()).unwrap_or_default();
+    let plan = if !watch.active
+        && !opts.preview
+        && !opts.stash_refresh
+        && opts.ignored.is_none()
+        && !opts.removing_worktree
+        && let Some(spec) = &opts.paths
+    {
+        fori_work::ScanPlan::paths(&ctx.repo, &base.index, spec)?
+    } else {
+        Default::default()
+    };
     let status_scan = |base: &Snapshot<H>| {
-        if !opts.preview && !opts.stash_refresh && opts.ignored.is_none() && !opts.removing_worktree {
-            let scope = fori_work::ScanScope::new(&ctx.repo, &base.index, &prefixes)?;
-            if scope.active() {
-                let observations = fori_work::scan_scoped(&ctx.repo, &base.index, requested, scope)?;
-                return Ok((observations, fori_work::CacheUpdate::Keep));
-            }
+        if plan.active() {
+            let observations = fori_work::scan_scoped(&ctx.repo, &base.index, requested, plan.scope())?;
+            return Ok((observations, fori_work::CacheUpdate::Keep));
         }
         fori_work::CacheUpdate::scan_status(
             &ctx.repo,
@@ -601,9 +607,9 @@ fn collect<H: HashKind>(
             Some(Refresh::Status {
                 untracked: opts.untracked,
                 ignore: opts.ignore,
-                paths: if opts.preview { None } else { opts.paths.as_ref() },
+                paths: opts.paths.as_ref().filter(|spec| !opts.preview && (!plan.active() || spec.has_exclusions())),
                 observing: !opts.removing_worktree,
-                scope: watch.scope(),
+                scope: if plan.active() { plan.scope() } else { watch.scope() },
             }),
             |slot, y, disk, sub| dirty.push((slot, y, disk, sub)),
             || Ok(()),
@@ -986,7 +992,7 @@ pub(super) fn refresh_unmerged<H: HashKind>(ctx: &Context<'_>, base: Snapshot<H>
         &base,
         &ctx.objects()?,
         &scan,
-        Some(Refresh::Commit { except: &[] }),
+        Some(Refresh::Commit { scope: Default::default() }),
         |_, _, _, _| {},
         || Ok(()),
     )?;
@@ -1022,7 +1028,7 @@ pub(super) enum Refresh<'a> {
         scope: fori_work::ScanScope<'a>,
     },
     Commit {
-        except: &'a [Vec<u8>],
+        scope: fori_work::ScanScope<'a>,
     },
     Checkout,
     UpdateIndex {
@@ -1071,19 +1077,14 @@ pub(super) fn refresh_after<H: HashKind, T>(
         _ => None,
     };
     let scope = match refresh {
-        Some(Refresh::Status { scope, .. }) => scope,
+        Some(Refresh::Status { scope, .. } | Refresh::Commit { scope }) => scope,
         _ => Default::default(),
     };
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
-        if scope.active() && !scope.tracked(base.index.path(slot)?) {
+        if !scope.selected(&base.index, slot)? {
             continue;
         }
         let entry = base.index.entry(slot)?;
-        if let Some(Refresh::Commit { except }) = refresh
-            && except.iter().any(|spec| fori_repo::matches_literal_entry(spec, entry.path, entry.mode == 0o160000))
-        {
-            continue;
-        }
         if let Some(matches) = &mut selected
             && !matches(entry.path, false, entry.mode == 0o160000)?
         {

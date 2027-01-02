@@ -17,6 +17,8 @@ pub use literal::{Literal, ignored_directory, literal};
 pub use pages::{FactsPage, Observation, Selection, scan_pages};
 mod process;
 mod scan;
+mod selection;
+pub use selection::ScanPlan;
 mod snapshot;
 pub use clean::{Cleaned, Cleaner, ObservedRead, compare_racy};
 pub use snapshot::SnapshotAttributes;

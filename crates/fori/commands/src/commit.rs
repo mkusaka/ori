@@ -163,7 +163,7 @@ fn prepare_with_blobs<H: HashKind>(
             base,
             objects,
             &scan,
-            Some(status::Refresh::Commit { except: &[] }),
+            Some(status::Refresh::Commit { scope: Default::default() }),
             |_, _, _, _| {},
             || working::LockedIndex::reserve(ctx, base),
         )?;
@@ -334,6 +334,8 @@ impl<H: HashKind> Selection<H> {
                 }
             }
         }
+        let literals =
+            patterns.is_none().then(|| fori_repo::LiteralSet::new(specs.iter().map(Vec::as_slice))).flatten();
         let mut undo = working::Updates::for_image(&base);
         let mut removed = Vec::new();
         if !include {
@@ -349,6 +351,8 @@ impl<H: HashKind> Selection<H> {
                         .transpose()?;
                     patterns.mark_matches_entry(change.path, directory, rules.as_ref(), &mut hits)?;
                     patterns.matches_entry(change.path, directory, rules.as_ref())?
+                } else if let Some(set) = &literals {
+                    set.matches(change.path)
                 } else {
                     specs.iter().any(|spec| fori_repo::matches_literal_entry(spec, change.path, directory))
                 };
@@ -418,6 +422,8 @@ impl<H: HashKind> Selection<H> {
                 if !entry.flags.skip_worktree
                     && if patterns.is_some() {
                         specs.binary_search_by(|path| path.as_slice().cmp(entry.path)).is_ok()
+                    } else if let Some(set) = &literals {
+                        set.matches(entry.path)
                     } else {
                         specs
                             .iter()
@@ -461,13 +467,14 @@ impl<H: HashKind> Selection<H> {
             add::selected(ctx, base, &specs, &removed)?
         };
         let base = locked.base();
-        let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
+        let remaining = fori_work::ScanPlan::remaining(&base.index, &specs)?;
+        let scan = fori_work::scan_scoped(&ctx.repo, &base.index, fori_work::Untracked::No, remaining.scope())?;
         let (_, refresh) = status::refresh_after(
             ctx,
             base,
             objects,
             &scan,
-            Some(status::Refresh::Commit { except: &specs }),
+            Some(status::Refresh::Commit { scope: remaining.scope() }),
             |_, _, _, _| {},
             || Ok(()),
         )?;

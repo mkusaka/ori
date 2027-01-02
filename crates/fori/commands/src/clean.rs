@@ -197,12 +197,12 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
             rules.push(e.path.strip_suffix(b"/.gitignore").unwrap_or_default(), path.into(), &data);
         }
     }
-    let mut scope = if opts.excludes.is_none() {
-        fori_work::ScanScope::new(&ctx.repo, &base.index, &prefixes)?
+    let plan = if opts.excludes.is_none() && !base.index.has_sparse_directories() {
+        fori_work::ScanPlan::listing(&ctx.repo, &prefixes)?
     } else {
-        fori_work::ScanScope::default()
-    }
-    .with_leading_directory(
+        Default::default()
+    };
+    let mut scope = plan.scope().with_leading_directory(
         opts.patterns.as_ref().map_or(&ctx.repo.layout.prefix, fori_repo::Pathspec::leading_directory),
     );
     if opts.excludes.is_none() && !opts.ignored && base.index.extension(b"sdir").is_none() {

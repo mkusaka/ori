@@ -140,7 +140,23 @@ def ignored_add(r):
     yield step('add', '--', 'ignored/')
 
 
+def excluded_operand(r):
+    # An operand that only an excluded path matches stops a checkout from a
+    # tree, and the edit stays. Without a tree it counts as matched.
+    seed(r)
+    r.write('dir/a', b'base\n')
+    r.write('dir/sub/c', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'directory')
+    names = ('dir', ':(exclude)dir/sub', 'dir/sub/c')
+    for command in (('checkout', 'HEAD'), ('restore', '--source=HEAD'), ('checkout',)):
+        r.write('dir/a', b'longer edit\n')
+        yield step(*command, '--', *names)
+        yield step('status', '--porcelain')
+
+
 cases = {
+    'scoped.excluded-operand': excluded_operand,
     'scoped.sparse-refresh': sparse_refresh,
     'scoped.ignored-add': ignored_add,
     'scoped.partial-refresh': partial_refresh,

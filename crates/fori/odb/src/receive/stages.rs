@@ -57,6 +57,7 @@ impl<H: HashKind> crate::Reader<'_, H> {
         &mut self,
         pack: &std::path::Path,
         index: &crate::PackIndex<H>,
+        loose: Option<&crate::LooseInventory>,
         mut found: impl FnMut(fori_core::Id<H>, fori_core::ObjectKind),
     ) -> Result<Option<Error>> {
         let indexes = self.fsck_indexes()?;
@@ -76,7 +77,7 @@ impl<H: HashKind> crate::Reader<'_, H> {
         // physical scan and the usual collision and recovery diagnostics.
         let options = ReceiveOptions { pack_path: Some(pack.to_owned()), ..Default::default() };
         let received = self.store.receive_file(&options)?;
-        received.inspect_with(indexes, false, |verified, _, _| verified.fsck_index(index, found))
+        received.inspect_with(indexes, false, loose, |verified, _, _| verified.fsck_index(index, found))
     }
 }
 
@@ -150,18 +151,20 @@ impl<'a, H: HashKind> Received<'a, H> {
         report: impl FnOnce(&Verified<'a, H>, bool, &[fori_core::Id<H>]) -> Result<T>,
     ) -> Result<T> {
         let indexes = self.store.inspection_indexes()?;
-        self.inspect_with(indexes, connected, report)
+        self.inspect_with(indexes, connected, None, report)
     }
 
     fn inspect_with<T>(
         self,
         indexes: Catalog<H>,
         connected: bool,
+        loose: Option<&crate::LooseInventory>,
         report: impl FnOnce(&Verified<'a, H>, bool, &[fori_core::Id<H>]) -> Result<T>,
     ) -> Result<T> {
         let mut links = InspectionLinks { store: self.store, indexes: indexes.clone(), external: false };
         let mut checks = super::fsck::Checks::new(self.store);
         checks.inspection = Some(&indexes);
+        checks.loose_inventory = loose;
         let verified = self.verify_inner(&mut checks, &mut links, connected.then_some(&[]), |_| Ok(None))?;
         let output = report(&verified, links.external, &checks.missing_modules)?;
         checks.queued?;
@@ -263,6 +266,7 @@ impl<'a, H: HashKind> Received<'a, H> {
             source,
             self.options.promisor.is_some(),
             checks.inspection,
+            checks.loose_inventory,
         )?;
         drop(collisions);
         // An empty collision catalog also proves that no outgoing tree

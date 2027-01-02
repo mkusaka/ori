@@ -407,9 +407,47 @@ pub enum PathMatch {
     Exact,
 }
 
+/// Exact operands and their original ordinals. Look up the leaf and each
+/// component boundary, never every sibling. Keep duplicate operands for hits.
+pub struct LiteralSet(std::collections::BTreeMap<Vec<u8>, Vec<usize>>);
+
+impl LiteralSet {
+    pub fn new<'a>(names: impl ExactSizeIterator<Item = &'a [u8]>) -> Option<Self> {
+        if names.len() < 2 {
+            return None;
+        }
+        let mut paths = Self(Default::default());
+        for (i, name) in names.enumerate() {
+            if name.is_empty() || name.ends_with(b"/") {
+                return None;
+            }
+            paths.0.entry(name.to_vec()).or_default().push(i);
+        }
+        Some(paths)
+    }
+
+    pub fn hits<'a>(&'a self, path: &'a [u8]) -> impl Iterator<Item = (usize, PathMatch)> + 'a {
+        std::iter::once(path.len()).chain(memchr::memchr_iter(b'/', path)).flat_map(move |end| {
+            let kind = if end == path.len() { PathMatch::Exact } else { PathMatch::Recursive };
+            self.0.get(&path[..end]).into_iter().flatten().map(move |&i| (i, kind))
+        })
+    }
+
+    pub fn matches(&self, path: &[u8]) -> bool {
+        self.hits(path).next().is_some()
+    }
+
+    fn below(&self, dir: &[u8]) -> bool {
+        let mut prefix = dir.to_vec();
+        prefix.push(b'/');
+        self.0.range(prefix.clone()..).next().is_some_and(|(name, _)| name.starts_with(&prefix))
+    }
+}
+
 /// Compiled for one invocation. Paths are repository relative, even below cwd.
 pub struct Pathspec {
     items: Vec<Item>,
+    literals: Option<LiteralSet>,
     only_negative: bool,
     needs_attrs: bool,
 }
@@ -514,7 +552,13 @@ impl Pathspec {
                 Item::new(prefix, raw, magic)?
             })
         }
-        Ok(Self { items, needs_attrs, only_negative })
+        let literals =
+            if !needs_attrs && items.iter().all(|i| !i.magic.exclude && !i.magic.icase && i.pattern.is_none()) {
+                LiteralSet::new(items.iter().map(|i| i.text.as_slice()))
+            } else {
+                None
+            };
+        Ok(Self { items, literals, needs_attrs, only_negative })
     }
     /// Exclusions need not match anything when validating user arguments.
     pub fn only_negative(&self) -> bool {
@@ -689,6 +733,14 @@ impl Pathspec {
         attrs: Option<&Resolved<'_>>,
         hits: &mut [bool],
     ) -> Result<()> {
+        if let Some(set) = &self.literals {
+            for (i, _) in set.hits(path) {
+                if let Some(hit) = hits.get_mut(i) {
+                    *hit = true;
+                }
+            }
+            return Ok(());
+        }
         for (item, hit) in self.items.iter().zip(hits) {
             if !*hit {
                 *hit =
@@ -715,6 +767,15 @@ impl Pathspec {
             return Err(invalid());
         }
         let mut selected = self.only_negative;
+        if let Some(set) = &self.literals {
+            for (i, kind) in set.hits(path) {
+                if seen[i] != Some(PathMatch::Exact) {
+                    seen[i] = seen[i].max(Some(kind));
+                    selected = true;
+                }
+            }
+            return Ok(selected);
+        }
         for (item, hit) in self.items.iter().zip(seen.iter_mut()) {
             if !item.magic.exclude
                 && !(*hit == Some(PathMatch::Exact) && item.pattern.is_none())
@@ -794,6 +855,9 @@ impl Pathspec {
         if self.needs_attrs {
             return Err(Error::unsupported("directory pathspec with attributes"));
         }
+        if let Some(set) = &self.literals {
+            return Ok(set.matches(path) || descend && set.below(path));
+        }
         let mut selected = self.only_negative;
         for item in &self.items {
             let deeper = item.text.split_at_checked(path.len()).is_some_and(|(head, tail)| {
@@ -812,6 +876,9 @@ impl Pathspec {
     /// Tree traversal keeps directories when only the entries inside can
     /// decide the match, including wildcard and attribute pathspecs.
     pub fn matches_tree_directory(&self, path: &[u8], recursive: bool) -> bool {
+        if let Some(set) = &self.literals {
+            return set.matches(path) || set.below(path);
+        }
         let parent = path.iter().rposition(|&b| b == b'/').map_or(b"".as_slice(), |at| &path[..=at]);
         let mut selected = self.only_negative;
         for item in &self.items {
@@ -836,6 +903,9 @@ impl Pathspec {
 
     /// An excluded index row can still satisfy a positive --error-unmatch argument.
     pub fn matches_positive(&self, path: &[u8], directory: bool, attrs: Option<&Resolved<'_>>) -> Result<bool> {
+        if let Some(set) = &self.literals {
+            return Ok(set.matches(path));
+        }
         if self.only_negative {
             return Ok(true);
         }
@@ -908,6 +978,12 @@ impl Pathspec {
         leading: bool,
         directory: bool,
     ) -> Result<bool> {
+        if !leading
+            && depth.is_none()
+            && let Some(set) = &self.literals
+        {
+            return Ok(set.matches(path));
+        }
         let shallow = |tail: &[u8]| depth.is_none_or(|max| memchr::memchr_iter(b'/', tail).count() <= max);
         let mut selected = self.only_negative
             && (leading && prefix.starts_with(path) || path.strip_prefix(prefix).is_some_and(shallow));

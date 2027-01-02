@@ -51,7 +51,8 @@ fn ranges() {
             .unwrap();
             assert_eq!(seen, selected);
             let prefixes = [b"root/m/d09".to_vec(), b"root/a.c".to_vec()];
-            let scope = fori_work::ScanScope::new(&repo, &index, &prefixes).unwrap();
+            let plan = fori_work::ScanPlan::literals(&repo, &image, &prefixes).unwrap();
+            let scope = plan.scope();
             assert!(scope.active());
             let scoped = fori_work::scan_scoped(&repo, &index, mode, scope).unwrap();
             for (slot, observed) in image.slots().zip(&scoped.tracked) {

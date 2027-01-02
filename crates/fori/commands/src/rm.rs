@@ -252,7 +252,8 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
         }
     };
     let objects = ctx.objects::<H>()?;
-    let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
+    let plan = fori_work::ScanPlan::paths(&ctx.repo, &base.index, spec)?;
+    let scan = fori_work::scan_scoped(&ctx.repo, &base.index, Untracked::No, plan.scope())?;
     let mut source = crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, |id, buf| {
         objects.read(id, buf).map(|_| ())
     })?;
@@ -262,6 +263,9 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
     let mut skipped = vec![None; words.len()];
     let mut collapsed = false;
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
+        if !plan.selected(slot) {
+            continue;
+        }
         let entry = base.index.entry(slot)?;
         // Materializing an excluded file can clear its skip-worktree bit.
         let excluded = !opts.sparse

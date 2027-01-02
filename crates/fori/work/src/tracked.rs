@@ -130,12 +130,16 @@ pub(crate) fn tracked_only<H: HashKind>(
     start: usize,
     out: &mut [Option<FileStat>],
     jobs: usize,
+    mask: &[bool],
 ) -> Result<()> {
     if jobs > 1 {
         let n = jobs / 2;
         let mid = out.len() / jobs * n;
         let (a, b) = out.split_at_mut(mid);
-        split(|| tracked_only(index, root, start, a, n), || tracked_only(index, root, start + mid, b, jobs - n))?;
+        split(
+            || tracked_only(index, root, start, a, n, mask),
+            || tracked_only(index, root, start + mid, b, jobs - n, mask),
+        )?;
         return Ok(());
     }
     let mut cursor = index.cursor();
@@ -149,14 +153,14 @@ pub(crate) fn tracked_only<H: HashKind>(
                 cursor.seek(n)?;
             }
             let name = cursor.advance_path()?.ok_or_else(|| Error::corrupt("short index"))?;
-            Ok((!sparse || !name.ends_with(b"/")).then_some(name))
+            Ok(((mask.is_empty() || mask[n]) && (!sparse || !name.ends_with(b"/"))).then_some(name))
         });
     }
     let mut stack = Parents::default();
-    for slot in out {
+    for (offset, slot) in out.iter_mut().enumerate() {
         let name = cursor.advance_path()?.ok_or_else(|| Error::corrupt("short index"))?;
         // sparse() validated collapsed directories before starting workers.
-        if !sparse || !name.ends_with(b"/") {
+        if (mask.is_empty() || mask[start + offset]) && (!sparse || !name.ends_with(b"/")) {
             *slot = stack.stat(root, name)?;
         }
     }
@@ -473,13 +477,19 @@ impl<'a> Directory<'a> {
         let len = prefix.len();
         // A listing has no slots: it needs names only.
         let files = if out.is_empty() { &[][..] } else { &self.files };
+        let mask = scope.mask();
         for file in files {
-            if len != 0 {
-                prefix.push(b'/');
-            }
-            prefix.extend_from_slice(file.name);
-            let selected = scope.tracked(prefix);
-            prefix.truncate(len);
+            let selected = if mask.is_empty() {
+                if len != 0 {
+                    prefix.push(b'/');
+                }
+                prefix.extend_from_slice(file.name);
+                let take = scope.tracked(prefix);
+                prefix.truncate(len);
+                take
+            } else {
+                mask[file.position]
+            };
             if selected {
                 out[file.position - self.start] = measure(fd, file.name)?;
             }

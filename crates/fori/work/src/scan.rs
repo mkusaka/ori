@@ -227,24 +227,29 @@ pub struct Listing<'a> {
 /// Whole-component prefixes are an I/O bound, not a replacement for pathspec matching.
 #[derive(Clone, Copy, Default)]
 pub struct ScanScope<'a> {
+    plan: Option<&'a crate::ScanPlan>,
     prefixes: &'a [Vec<u8>],
     leading: &'a [u8],
     all_tracked: bool,
     watch_paths: Option<&'a [Vec<u8>]>,
 }
 
+impl crate::ScanPlan {
+    pub fn scope(&self) -> ScanScope<'_> {
+        ScanScope { plan: self.active().then_some(self), ..Default::default() }
+    }
+}
+
 impl<'a> ScanScope<'a> {
-    pub fn new<H: HashKind>(repo: &Repository, index: &Index<H>, prefixes: &'a [Vec<u8>]) -> Result<Self> {
-        if prefixes.is_empty()
-            || index.extension(b"sdir").is_some()
-            || repo.config.boolean("core.ignorecase", false)?
-            || prefixes
-                .iter()
-                .any(|p| !p.is_ascii() || fori_core::RepoPath::new(p.strip_suffix(b"/").unwrap_or(p)).is_err())
-        {
-            return Ok(Self::default());
+    pub(crate) fn mask(self) -> &'a [bool] {
+        self.plan.filter(|_| !self.all_tracked).map_or(&[], |p| p.mask.as_slice())
+    }
+
+    pub fn selected<H: HashKind>(self, image: &fori_index::Image<H>, slot: fori_index::Slot) -> Result<bool> {
+        match self.plan {
+            Some(plan) => Ok(plan.selected(slot)),
+            None => Ok(!self.active() || self.tracked(image.path(slot)?)),
         }
-        Ok(Self { prefixes, ..Self::default() })
     }
 
     pub fn with_leading_directory(mut self, leading: &'a [u8]) -> Self {
@@ -301,10 +306,13 @@ impl<'a> ScanScope<'a> {
     }
 
     pub fn active(self) -> bool {
-        !self.prefixes.is_empty()
+        self.plan.is_some() || !self.prefixes.is_empty()
     }
 
     pub fn contains(self, path: &[u8]) -> bool {
+        if let Some(plan) = self.plan {
+            return plan.covers(path, false);
+        }
         if self.watch_paths.is_some() && self.active() {
             let root = watch_root(path);
             return !root.is_ascii() || crate::watch_reports(self.prefixes, root);
@@ -320,6 +328,9 @@ impl<'a> ScanScope<'a> {
     }
 
     pub fn touches(self, path: &[u8]) -> bool {
+        if let Some(plan) = self.plan {
+            return plan.covers(path, true);
+        }
         self.contains(path)
             || path.is_empty()
             || self.watch_paths.is_none() && self.prefixes.iter().any(|p| Self::beneath(p, path))
@@ -501,7 +512,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
         if depth > 256 {
             return Err(Error::unsupported("deep worktree"));
         }
-        if self.scope.all_tracked || self.scope.watch_paths.is_none() && self.scope.contains(&self.prefix) {
+        if self.scope.all_tracked
+            || self.scope.plan.is_none() && self.scope.watch_paths.is_none() && self.scope.contains(&self.prefix)
+        {
             tracked.stat(&fd, slots, self.fold, budget)?;
         } else {
             tracked.stat_selected(&fd, slots, &mut self.prefix, self.scope, self.fold)?;
@@ -760,9 +773,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     continue;
                 }
             }
-            if directory && tracked.has_child(name, self.fold) {
-                continue;
-            }
+            let disk_name = name;
             let name = if directory && !self.scope.leading.is_empty() {
                 self.scope.directory_name(fd()?, &self.prefix, name)
             } else {
@@ -779,6 +790,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 if !selected {
                     continue;
                 }
+            }
+            if directory && tracked.has_child(disk_name, self.fold) {
+                continue;
             }
             if directory || matches!(kind, FileType::RegularFile | FileType::Symlink) {
                 self.only_tracked = false;
@@ -909,24 +923,26 @@ fn scan_inner<H: HashKind>(
     let sparse = crate::tracked::sparse(index, &fd)?;
     let mut tracked = vec![None; index.len()];
     if untracked == Untracked::No {
-        if scope.active() && !scope.all_tracked {
+        if scope.active() && !scope.all_tracked && scope.plan.is_none() {
             let mut parents = crate::tracked::Parents::default();
             let mut cursor = index.cursor();
             for stat in &mut tracked {
-                let name = cursor.advance()?.ok_or_else(|| Error::corrupt("short index"))?.path;
+                let name = cursor.advance_path()?.ok_or_else(|| Error::corrupt("short index"))?;
                 if scope.tracked(name) {
                     *stat = parents.stat(&fd, name)?;
                 }
             }
         } else {
-            let workers = crate::tracked::scan_workers(&repo.layout, index.len());
-            crate::tracked::tracked_only(index, &fd, 0, &mut tracked, workers.jobs)?;
+            let mask = scope.mask();
+            let count = if mask.is_empty() { index.len() } else { mask.iter().filter(|&&take| take).count() };
+            let workers = crate::tracked::scan_workers(&repo.layout, count);
+            crate::tracked::tracked_only(index, &fd, 0, &mut tracked, workers.jobs, mask)?;
         }
         return Ok(Scan { tracked, ..Scan::default() });
     }
     let mut cursor = index.cursor();
     let dirs = Directory::build(
-        (0..index.len()).map(|_| cursor.advance()?.map(|e| e.path).ok_or_else(|| Error::corrupt("short index"))),
+        (0..index.len()).map(|_| cursor.advance_path()?.ok_or_else(|| Error::corrupt("short index"))),
         sparse,
     )?;
     listing_scoped(repo, index, untracked, dirs, (fd, tracked), empty, scope)
@@ -1019,7 +1035,16 @@ pub fn scan_listing<H: HashKind>(
     let mode = if per_directory { Untracked::All } else { Untracked::Unfiltered };
     let leading = listing.paths.map_or(b"".as_slice(), fori_repo::Pathspec::leading_directory);
     let prefix = [leading.to_vec()];
-    let mut scope = ScanScope::default().with_leading_directory(leading);
+    let plan = if listing.ignored.is_none()
+        && !listing.directory
+        && !image.has_sparse_directories()
+        && let Some(paths) = listing.paths.filter(|p| !p.needs_attributes())
+    {
+        crate::ScanPlan::listing(repo, &paths.literal_prefixes().unwrap_or_default())?
+    } else {
+        Default::default()
+    };
+    let mut scope = plan.scope().with_leading_directory(leading);
     if image.is_empty()
         && listing.ignored.is_none()
         && fori_core::RepoPath::new(leading.strip_suffix(b"/").unwrap_or(leading)).is_ok()

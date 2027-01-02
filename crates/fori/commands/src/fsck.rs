@@ -574,9 +574,15 @@ impl<H: HashKind> Inventory<H> {
         let partial = has_promisor(ctx)?;
         let mut reader = store.fsck_reader();
         let mut bytes = Vec::new();
+        // Alternates later in the loop have not been inventoried yet.
+        let mut loose = (opts.full && !connectivity && store.dirs().nth(1).is_none())
+            .then(Box::<fori_odb::LooseInventory>::default);
         for dir in store.dirs().take(if opts.full || connectivity { usize::MAX } else { 1 }) {
             count_objects::loose_files::<H>(dir, |path, id| {
                 let Some(id) = id else { return Ok(()) };
+                if let Some(names) = &mut loose {
+                    names.record(&id);
+                }
                 if connectivity {
                     self.found(id, None);
                 } else {
@@ -646,7 +652,7 @@ impl<H: HashKind> Inventory<H> {
                         continue;
                     }
                     let checked = verify_pack::index(&pack).and_then(|index| {
-                        reader.fsck_pack(&pack, &index, |id, kind| {
+                        reader.fsck_pack(&pack, &index, loose.as_deref(), |id, kind| {
                             self.found(id, Some(kind));
                             if promisor {
                                 let node = lookup(&mut self.nodes, id);

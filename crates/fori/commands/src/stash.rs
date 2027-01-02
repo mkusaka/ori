@@ -914,9 +914,8 @@ fn create_inner<H: HashKind>(
     let mut hits = vec![None; paths.len()];
     if scoped {
         let mut cursor = index.cursor();
-        while (attributes || !hits.iter().all(Option::is_some))
-            && let Some(e) = cursor.advance()?
-        {
+        let mut missing = 0;
+        while let Some(e) = cursor.advance()? {
             let rules =
                 attrs.as_mut().map(|attrs| attrs.resolve_entry(&spec, e.path, e.mode == 0o160000)).transpose()?;
             if spec.match_index(e.path, e.mode == 0o160000, rules.as_ref(), &mut hits)? && attributes {
@@ -924,6 +923,14 @@ fn create_inner<H: HashKind>(
                     return Err(Error::unsupported("attribute stash selecting a submodule"));
                 }
                 attr_tracked.insert(e.path.to_vec());
+            }
+            if !attributes {
+                while hits.get(missing).is_some_and(Option::is_some) {
+                    missing += 1;
+                }
+                if missing == hits.len() {
+                    break;
+                }
             }
         }
         if include.is_none() && hits.iter().any(Option::is_none) {
@@ -990,7 +997,12 @@ fn create_inner<H: HashKind>(
     } else {
         Vec::new()
     };
-    let scope = fori_work::ScanScope::new(&ctx.repo, index, &prefixes)?;
+    let plan = if index.has_sparse_directories() {
+        Default::default()
+    } else {
+        fori_work::ScanPlan::listing(&ctx.repo, &prefixes)?
+    };
+    let scope = plan.scope();
     let (scan, empty_dirs) = if let Some(mode) = include.filter(|_| push && !scoped) {
         fori_work::scan_with_empty(&ctx.repo, index, mode)?
     } else {

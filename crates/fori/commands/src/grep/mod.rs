@@ -602,8 +602,18 @@ impl<H: HashKind> Search<'_, H> {
         let scan;
         if self.opts.source == Source::Untracked {
             let untracked = if self.opts.exclude == Some(false) { Untracked::Unfiltered } else { Untracked::All };
-            scan = fori_work::scan(self.repo, image, untracked)?;
-            for path in scan.untracked.iter() {
+            let plan = if image.has_sparse_directories() || self.paths.needs_attributes() {
+                Default::default()
+            } else {
+                fori_work::ScanPlan::listing(self.repo, &self.paths.literal_prefixes().unwrap_or_default())?
+            };
+            let rules = if untracked == Untracked::Unfiltered {
+                fori_repo::Ignore::default()
+            } else {
+                fori_repo::Ignore::open(self.repo)?
+            };
+            scan = fori_work::list_untracked(self.repo, image, untracked, rules, plan.scope())?;
+            for path in scan.iter() {
                 if !path.ends_with(b"/") && selected(path, &mut scratch)? {
                     paths.push(path);
                 }

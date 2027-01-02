@@ -459,6 +459,7 @@ fn connectivity_only_tree_keeps_link_and_frame_checks() -> Result<()> {
 pub(super) struct Checks<'a, H: HashKind> {
     pub(super) store: &'a crate::ObjectStore<H>,
     pub(super) inspection: Option<&'a crate::pack::Catalog<H>>,
+    pub(super) loose_inventory: Option<&'a crate::LooseInventory>,
     pub(super) index_pack_promisor: Option<&'a dyn Fn() -> Result<bool>>,
     pub(super) missing_modules: Vec<Id<H>>,
     pub(super) queued: Result<()>,
@@ -470,6 +471,7 @@ impl<'a, H: HashKind> Checks<'a, H> {
         Self {
             store,
             inspection: None,
+            loose_inventory: None,
             index_pack_promisor: None,
             missing_modules: Vec::new(),
             queued: Ok(()),

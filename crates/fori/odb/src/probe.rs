@@ -5,6 +5,31 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 
+/// Negative filter for the loose names already enumerated by read-only fsck.
+/// A hit is not proof of a copy. Never used to authorize writes or pruning.
+pub struct LooseInventory([u64; 1024]);
+
+impl Default for LooseInventory {
+    fn default() -> Self {
+        Self([0; 1024])
+    }
+}
+impl LooseInventory {
+    fn bit<H: HashKind>(id: &Id<H>) -> (usize, u64) {
+        let bytes = id.as_bytes();
+        let prefix = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+        (prefix / 64, 1 << (prefix % 64))
+    }
+    pub fn record<H: HashKind>(&mut self, id: &Id<H>) {
+        let (word, bit) = Self::bit(id);
+        self.0[word] |= bit;
+    }
+    pub(super) fn possible<H: HashKind>(&self, id: &Id<H>) -> bool {
+        let (word, bit) = Self::bit(id);
+        self.0[word] & bit != 0
+    }
+}
+
 fn bucket<H: HashKind>(id: &Id<H>) -> u8 {
     id.as_bytes().first().copied().unwrap_or_default()
 }

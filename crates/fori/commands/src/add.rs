@@ -596,7 +596,8 @@ fn patterned<H: HashKind>(
     let ordered = parsed.has_icase_exact();
     let mut tracked_seen = vec![None; if ordered { args.len() } else { 0 }];
     let mut other_seen = tracked_seen.clone();
-    let scope = fori_work::ScanScope::default().with_leading_directory(parsed.leading_directory());
+    let bound = fori_work::ScanPlan::paths(&ctx.repo, &base.index, &parsed)?;
+    let scope = bound.scope().with_leading_directory(parsed.leading_directory());
     let listing = fori_work::scan_scoped(&ctx.repo, &base.index, opts.listing(), scope)?;
     let mut found = parsed.exclusions();
     let mut skipped = vec![false; args.len()];
@@ -606,9 +607,15 @@ fn patterned<H: HashKind>(
         Ok::<_, Error>((entry.path, entry.flags.skip_worktree, entry.mode == 0o160000))
     });
     let others = listing.untracked.iter().map(|name| Ok((name, false, false)));
+    let mut missing = 0;
     for (slot, candidate) in tracked.chain(others).enumerate() {
-        if !ordered && source.is_none() && opts.rules.is_none() && found.iter().all(|hit| *hit) {
-            break;
+        if !ordered && source.is_none() && opts.rules.is_none() {
+            while found.get(missing) == Some(&true) {
+                missing += 1;
+            }
+            if missing == found.len() {
+                break;
+            }
         }
         let (name, skip, directory) = candidate?;
         let outside = skip || opts.rules.as_ref().is_some_and(|r| !r.includes(name));
@@ -983,6 +990,7 @@ fn plan<H: HashKind>(
     let skipped = |file: &Option<FileStat>| {
         !materialized || !file.is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000))
     };
+    let literals = (!opts.picked).then(|| fori_repo::LiteralSet::new(specs.iter().map(Vec::as_slice))).flatten();
     let selected = |name: &[u8], slot: usize, directory: bool| {
         if !included(name) {
             return Ok(false);
@@ -1004,7 +1012,10 @@ fn plan<H: HashKind>(
             Some(Patterns::Observed(selected)) => {
                 selected.get(slot).copied().ok_or_else(|| Error::corrupt("add selection"))
             }
-            None => Ok(specs.is_empty() || specs.iter().any(|s| fori_repo::matches_literal_entry(s, name, directory))),
+            None => Ok(literals.as_ref().map_or_else(
+                || specs.is_empty() || specs.iter().any(|s| fori_repo::matches_literal_entry(s, name, directory)),
+                |set| set.matches(name),
+            )),
         }
     };
     let policy = working::policy(ctx)?;
@@ -1039,7 +1050,8 @@ fn plan<H: HashKind>(
                 Some(scan) => scan,
                 None if incremental => watch.scan_incremental(&ctx.repo, base, listing, true)?,
                 None => {
-                    let scope = fori_work::ScanScope::new(&ctx.repo, &base.index, specs)?;
+                    let bound = fori_work::ScanPlan::literals(&ctx.repo, &base.index, specs)?;
+                    let scope = bound.scope();
                     let scope = if opts.update_index {
                         scope
                     } else {
@@ -1073,15 +1085,25 @@ fn plan<H: HashKind>(
         for actual in &scan.tracked {
             let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
             let skip = entry.flags.skip_worktree && skipped(actual);
-            for (spec, (normal, skipped)) in specs.iter().zip(&mut seen) {
-                if fori_repo::matches_literal_entry(spec, entry.path, entry.mode == 0o160000) {
-                    if skip && opts.sparse && !(materialized && actual.is_none() && entry.path != spec) {
-                        return Err(Error::unsupported("staging a skipped index entry"));
-                    }
-                    if skip || !included(entry.path) {
-                        *skipped = true;
-                    } else {
-                        *normal = true;
+            let mut mark = |i: usize| -> Result<()> {
+                if skip && opts.sparse && !(materialized && actual.is_none() && entry.path != specs[i]) {
+                    return Err(Error::unsupported("staging a skipped index entry"));
+                }
+                if skip || !included(entry.path) {
+                    seen[i].1 = true;
+                } else {
+                    seen[i].0 = true;
+                }
+                Ok(())
+            };
+            if let Some(set) = &literals {
+                for (i, _) in set.hits(entry.path) {
+                    mark(i)?;
+                }
+            } else {
+                for (i, spec) in specs.iter().enumerate() {
+                    if fori_repo::matches_literal_entry(spec, entry.path, entry.mode == 0o160000) {
+                        mark(i)?;
                     }
                 }
             }

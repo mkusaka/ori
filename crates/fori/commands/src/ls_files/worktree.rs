@@ -184,7 +184,15 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
     })?;
     let mut data = Vec::new();
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
-    scan_pages(&ctx.repo, &base.index, Selection::All(Untracked::No), |page| {
+    let plan = fori_work::ScanPlan::paths(&ctx.repo, &base.index, &output.paths)?;
+    let slots;
+    let selection = if plan.active() {
+        slots = base.index.slots().filter(|&s| plan.selected(s)).collect::<Vec<_>>();
+        Selection::Slots(&slots)
+    } else {
+        Selection::All(Untracked::No)
+    };
+    scan_pages(&ctx.repo, &base.index, selection, |page| {
         for (slot, observation) in page.tracked() {
             let entry = base.index.entry(slot)?;
             if entry.flags.skip_worktree && (!sparse || !matches!(observation, Observation::Present(_)))

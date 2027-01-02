@@ -79,13 +79,14 @@ impl<H: HashKind> Resolver<'_, H> {
         source: Option<Id<H>>,
         promisor: bool,
         inspection: Option<&Catalog<H>>,
+        inventory: Option<&crate::LooseInventory>,
     ) -> Result<Vec<CopyState>> {
         let indexes = match inspection {
             Some(indexes) => indexes.clone(),
             None => store.indexes(true)?,
         };
         // An empty receiver has no fanout directories. Avoid one failed stat per incoming object.
-        let fanout = store.fanout()?;
+        let fanout = if inventory.is_some() { [true; 256] } else { store.fanout()? };
         if let Some(first) = indexes.iter().next() {
             // Only the first index is certain to be probed, and only when
             // no loose directory could satisfy the collision check first.
@@ -115,7 +116,9 @@ impl<H: HashKind> Resolver<'_, H> {
         for (key, item) in items.iter().enumerate() {
             let (id, kind) = item.resolved.ok_or_else(invalid)?;
             let first = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
-            let mut found = fanout[first] && store.loose_exists(&id, &mut path)?;
+            let mut found = fanout[first]
+                && inventory.is_none_or(|names| names.possible(&id))
+                && store.loose_exists(&id, &mut path)?;
             if !found {
                 for (n, idx) in indexes.iter().enumerate() {
                     if let Some(offset) = idx.find(&id)?

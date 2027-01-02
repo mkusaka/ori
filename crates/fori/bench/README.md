@@ -25,6 +25,16 @@ below 1.2 or a row median below 0.95 fails a complete panel. Incomplete
 intervals use available valid rows only; a passing panel cannot compensate
 for missing panels. A missing server observation invalidates a network row.
 
+### Path selection
+
+Run `python3 -B pruning.py --git "$FORI_GIT" --before "$BEFORE" --fori "$FORI"`
+with two release builds. It compares stdout with Git, reports seven alternating
+wall/CPU samples in milliseconds, and checks the sort/merge comparison count
+on 40k and 80k tracked files. On macOS it also uses `darwin.c` to bound the
+metadata calls for one file. Use Git for all three binaries to check fixtures
+without applying candidate-only gates. For worktree and index comparisons run
+`python3 -B ../tests/compat/path_selection.py --git "$FORI_GIT" --fori "$FORI"`.
+
 ### Checking loopback HTTP setup
 
 Run `python3 -B test_measure.py LoopbackHTTP -v` from this directory. These

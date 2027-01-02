@@ -198,14 +198,11 @@ pub(super) fn compare<H: HashKind>(
     let mut conflict_item = None;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let timestamp = base.timestamp();
-    let prefixes =
-        // Attributes of every path are looked up, even where that fails.
-        if command == Command::Diff && !output.paths.needs_attributes() {
-            output.paths.literal_prefixes().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-    let scope = fori_work::ScanScope::new(repo, &base.index, &prefixes)?;
+    let scope = if command == Command::Diff {
+        fori_work::ScanPlan::paths(repo, &base.index, output.paths)?
+    } else {
+        Default::default()
+    };
     let mut slots = Vec::new();
     let mut stats = Vec::new();
     let selection = if !verify
@@ -229,7 +226,7 @@ pub(super) fn compare<H: HashKind>(
         Selection::Observed(&slots, &stats)
     } else if scope.active() {
         for slot in base.index.slots() {
-            if scope.contains(base.index.path(slot)?) {
+            if scope.selected(slot) {
                 slots.push(slot);
             }
         }
@@ -675,7 +672,7 @@ pub(super) fn compare<H: HashKind>(
     if scope.active() && refresh && auto {
         slots.clear();
         for slot in base.index.slots() {
-            if !scope.contains(base.index.path(slot)?) {
+            if !scope.selected(slot) {
                 slots.push(slot);
             }
         }

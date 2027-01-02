@@ -646,12 +646,16 @@ fn select<'a, H: HashKind>(
             }
         } else {
             let rules = attrs.as_mut().map(|attrs| attrs.resolve_entry(&spec, path, directory)).transpose()?;
-            spec.mark_matches_entry(path, directory, rules.as_ref(), &mut checks)?;
             let selected = if seen.is_empty() {
                 spec.matches_entry(path, directory, rules.as_ref())?
             } else {
                 spec.match_index(path, directory, rules.as_ref(), &mut seen)?
             };
+            // Laying a tree over the worktree, Git looks only at the paths it
+            // took from the tree. An excluded one does not count as a match.
+            if selected || !opts.overlay || opts.source.is_none() {
+                spec.mark_matches_entry(path, directory, rules.as_ref(), &mut checks)?;
+            }
             if !selected {
                 continue;
             }

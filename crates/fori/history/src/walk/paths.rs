@@ -36,6 +36,7 @@ pub(super) struct Paths<H: HashKind> {
     pub(super) last_hidden: Option<Position>,
     bloom: Option<fori_core::trace::Bloom>,
     bloom_path: Option<Box<crate::graph::BloomPath>>,
+    common: usize,
     pub(super) rewritten: HashMap<Position, std::ops::Range<usize>>,
     pub(super) edges: Vec<Position>,
 }
@@ -50,6 +51,16 @@ impl<H: HashKind> Paths<H> {
         let mut paths = Self { bloom: fori_core::trace::bloom(), ..Default::default() };
         if history.decorated.is_some() || history.tree_filter.is_some() || !options.paths.is_empty() {
             paths.trie = trie::Trie::compile(&options.paths)?;
+            // The same directory negative covers every sibling. A v1 graph
+            // cannot establish this for non-ASCII leaves (writer signedness).
+            let names = if history.tree_filter.is_some() { &history.filter_prefixes } else { &options.paths };
+            if names.len() > 1 && names.iter().all(|p| p.is_ascii()) {
+                let first = &names[0];
+                let n = names[1..]
+                    .iter()
+                    .fold(first.len(), |n, p| first[..n].iter().zip(p).take_while(|(a, b)| a == b).count());
+                paths.common = first[..n].iter().rposition(|&c| c == b'/').unwrap_or(0);
+            }
             paths.irrelevant.clone_from(excluded);
             // Range endpoints still matter when choosing which parent to simplify to.
             for &id in bottom {
@@ -123,6 +134,13 @@ impl<H: HashKind> Paths<H> {
         let old = parent.map(|p| history.get(p).map(|r| r.tree)).transpose()?;
         // A first-parent Bloom lookup precedes the tree comparison, even
         // for empty commits. Otherwise trace statistics miss those probes.
+        if probe_first && self.common != 0 {
+            let names = if history.tree_filter.is_some() { &history.filter_prefixes[..] } else { paths };
+            let ancestor = &names[0][..self.common];
+            if self.probe(history, id, Some(pos), ancestor) == Some(false) {
+                return Ok(true);
+            }
+        }
         if probe_first
             && !history.filter_prefixes.is_empty()
             && history.filter_prefixes.iter().all(|prefix| self.probe(history, id, Some(pos), prefix) == Some(false))
