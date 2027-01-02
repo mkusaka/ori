@@ -857,8 +857,9 @@ if [ "$name" = "$FAIL" ]; then exit 17; fi
         with patch.object(blob_faults.overlap, 'Repo'), patch.object(blob_faults.overlap, 'build_trace'), \
                 patch.object(blob_faults.overlap, 'require_dynamic'):
             for workers in (2, 3, 4):
-                with self.subTest(workers=workers), patch.object(os, 'sched_getaffinity', create=True,
-                                                                return_value=range(workers)):
+                with self.subTest(workers=workers), \
+                        patch.object(blob_faults, 'worker_slots', return_value=workers), \
+                        patch.object(os, 'sched_getaffinity', create=True, return_value=range(workers)):
                     original = sites()
                     split = [trial for mode in ('add', 'commit', 'stash') for trial in sites('--only', mode)]
                     self.assertEqual(split, original)
