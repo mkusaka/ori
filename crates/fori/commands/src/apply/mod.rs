@@ -245,7 +245,11 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
                 files.extend(args);
                 break;
             }
-            b"--build-fake-ancestor" => opts.ancestor = Some(std::ffi::OsStr::from_bytes(required()?).to_owned()),
+            b"--build-fake-ancestor" => {
+                let path = required()?;
+                opts.ancestor = (!path.is_empty()).then(|| std::ffi::OsStr::from_bytes(path).to_owned());
+            }
+            b"--no-build-fake-ancestor" => (),
             b"--check" | b"--no-check" => opts.check = key == b"--check",
             b"--index" | b"--no-index" => index = key == b"--index",
             b"--cached" | b"--no-cached" => cached = key == b"--cached",

@@ -201,9 +201,9 @@ pub(super) fn explicit(
             b"--no-ref-storage-format" | b"--no-ref-format" if value.is_none() => ref_name = None,
             b"--no-object-storage-format" if value.is_none() => object_name = None,
             b"--template" => options.template = Some(path(required()?)),
-            b"--no-template" if value.is_none() => options.template = None,
+            b"--no-template" if value.is_none() => (),
             b"--separate-git-dir" => options.separate = Some(path(required()?)),
-            b"--no-separate-git-dir" if value.is_none() => options.separate = None,
+            b"--no-separate-git-dir" if value.is_none() => (),
             _ => return Err(Error::unsupported("init option")),
         }
     }

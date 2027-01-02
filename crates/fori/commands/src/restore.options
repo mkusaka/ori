@@ -1,7 +1,7 @@
 -s --source=<tree> --no-source|select or clear the source tree
 -S --staged --no-staged|enable or disable index updates
 -W --worktree --no-worktree|enable or disable working file updates
--p --patch|select individual hunks
+-p --patch --no-patch|select individual hunks
 --pathspec-from-file=<file> --pathspec-fr=<file>|read paths from a file or stdin; clear with an empty filename
 --pathspec-file-nul --no-pathspec-file-nul|use NUL or line separators for pathspec input
 -2 --ours -3 --theirs|choose a side of an unmerged entry

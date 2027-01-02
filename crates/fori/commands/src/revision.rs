@@ -522,7 +522,7 @@ pub(super) fn revision_path<'a>(ctx: &Context<'_>, path: &'a [u8]) -> Result<std
     if !path.starts_with(b"./") && !path.starts_with(b"../") {
         return Ok(path.into());
     }
-    if !ctx.cwd.starts_with(ctx.root()?) {
+    if !ctx.repo.layout.worktree.as_deref().is_some_and(|root| ctx.cwd.starts_with(root)) {
         return Err(Error::invalid("relative path syntax can't be used outside working tree"));
     }
     let mut name = prefix_path(&ctx.repo.layout.prefix, path)?;

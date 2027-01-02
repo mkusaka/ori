@@ -449,7 +449,7 @@ fn parent_revisions<H: HashKind>(ctx: &Context<'_>, command: Command, arg: &[u8]
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Result<ExitStatus> {
     let (mut args, dest) = if command == Command::Diff {
-        Destination::extract(Some(ctx), &ctx.cwd, args)?
+        destination::Outputs::extract(Some(ctx), &ctx.cwd, args)?
     } else {
         (std::borrow::Cow::Borrowed(args), None)
     };

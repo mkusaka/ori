@@ -1,7 +1,8 @@
 //! Compare filesystem operands without loading the index or writing objects.
 //! The labels are the arguments, not paths relative to the worktree root.
 use super::{
-    Command, Context, Destination, ExitStatus, Options, Render,
+    Command, Context, ExitStatus, Options, Render,
+    destination::Outputs,
     queue::{Pair, Queue, name},
     render::File,
 };
@@ -27,8 +28,8 @@ fn parse(
     config: &Config,
     cwd: &Path,
     args: &[OsString],
-) -> Result<(Options, Vec<OsString>, Option<Destination>)> {
-    let (args, dest) = Destination::extract(ctx, cwd, args)?;
+) -> Result<(Options, Vec<OsString>, Option<Outputs>)> {
+    let (args, dest) = Outputs::extract(ctx, cwd, args)?;
     let mut flags = Vec::new();
     let mut paths = Vec::new();
     let mut iter = args.iter();
@@ -373,7 +374,7 @@ fn run<H: HashKind>(
     out: &mut dyn Write,
     mut opts: Options,
     paths: &[OsString],
-    dest: Option<Destination>,
+    dest: Option<Outputs>,
 ) -> Result<ExitStatus> {
     opts.filesystem = true;
     let [a, b, rest @ ..] = paths else { return Ok(usage()) };

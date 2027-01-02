@@ -1,32 +1,32 @@
 -a --all --no-all|include tracked changes
 -i --include --no-include|stage named paths before committing
 -o --only --no-only|commit only named paths
--p --patch --interactive|select changes interactively
+-p --patch --no-patch --interactive --no-interactive|select changes interactively
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
 --pathspec-from-file=<file> --no-pathspec-from-file|read pathspecs from file or stdin
 --pathspec-file-nul --no-pathspec-file-nul|read NUL-separated pathspecs
 -m --message <text> --no-message|append or clear message paragraphs
 -F --file <file> --no-file|read the commit message
--C --reuse-message <commit>|reuse message and authorship
--c --reedit-message <commit>|reuse and edit a message
+-C --reuse-message <commit> --no-reuse-message|reuse message and authorship
+-c --reedit-message <commit> --no-reedit-message|reuse and edit a message
 -t --template <file> --no-template|start with a message template
 -e --edit --no-edit|control the message editor
---amend|replace the current tip
+--amend --no-amend|replace the current tip
 --fixup=<commit> --squash=<commit>|prepare an autosquash commit
---author=<identity> --date=<date>|override author or author date
---reset-author|use the current author identity
+--author=<identity> --no-author --date=<date> --no-date|override author or author date
+--reset-author --no-reset-author|use the current author identity
 --cleanup=<mode> --no-cleanup|choose or reset message cleanup rules
---trailer <text>|append a commit trailer
+--trailer <text> --no-trailer|append or clear commit trailers
 -s --signoff --no-signoff|control the sign-off trailer
 -S --gpg-sign[=<key>] --no-gpg-sign|control commit signing
---allow-empty --allow-empty-message|permit an unchanged tree or empty message
+--allow-empty --no-allow-empty --allow-empty-message --no-allow-empty-message|control unchanged trees and empty messages
 -n --no-verify --verify|control commit checks
 --post-rewrite --no-post-rewrite|control the rewrite hook
---dry-run|preview the commit
---short --long --porcelain|choose preview format
--z --null|terminate preview paths with NUL
--b --branch|include branch details
--u --untracked-files[=<mode>]|select untracked paths
+--dry-run --no-dry-run|preview the commit
+--short --no-short --long --no-long --porcelain --no-porcelain|choose preview format
+-z --null --no-null|terminate preview paths with NUL
+-b --branch --no-branch --ahead-behind --no-ahead-behind|control branch details
+-u --untracked-files[=<mode>] --no-untracked-files|select untracked paths
 --status --no-status|include status in the editor
--q --quiet|suppress the commit summary
+-q --quiet --no-quiet|suppress the commit summary
 -v --verbose --no-verbose|show changes in the editor

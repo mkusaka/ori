@@ -516,7 +516,11 @@ fn execute_for<H: HashKind>(
         }
     }
     let mut rest = positional.into_iter();
-    let Some(remote) = resolve(rest.next())? else {
+    let remote = match rest.next() {
+        Some(b"") => None,
+        other => resolve(other)?,
+    };
+    let Some(remote) = remote else {
         if probe {
             return Err(missing_probe_remote());
         }

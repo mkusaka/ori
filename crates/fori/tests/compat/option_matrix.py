@@ -273,6 +273,14 @@ def quick(seed):
               ('main', ('diff',), False, ('--check', '--remerge-diff', 'HEAD')),
               ('main', ('log',), False, ('--count', '--objects', '--oneline', 'HEAD')),
               ('main', ('show',), False, ('--word-diff-regex',)),
+              ('main', ('apply',), True, ('--intent-to-add', 'input.patch')),
+              ('main', ('apply',), True, ('--build-fake-ancestor=', 'input.patch')),
+              ('main', ('commit',), True, ('--no-allow-empty', '--allow-empty', '-m', 'operand')),
+              ('main', ('remote', 'set-url'), True, ('--push', 'origin', '{peer}')),
+              ('main', ('diff',), True, ('--output=out', '--output=patch', 'HEAD')),
+              ('main', ('fetch',), True, ('-q', '', '{peer}', 'main')),
+              ('main', ('reset',), True, ('--quiet', '@')),
+              ('bare', ('bisect', 'start'), True, ('HEAD:./path',)),
               ('main', ('ls-files',), False, ('--exclude-per-directory=custom', '--modified')),
               ('main', ('prune',), False, ('-n', '--end-of-options', 'HEAD')),
               ('main', ('name-rev',), False, ('HEAD', '^HEAD'))]
@@ -282,6 +290,11 @@ def quick(seed):
 
 def prepare(git, root):
     operands.seed(git, root)
+    # Installed Git and a build-tree executable don't share an install prefix.
+    template = root.parent / 'templates'
+    (template / 'info').mkdir(parents=True)
+    (template / 'description').write_bytes(b'Option matrix repository\n')
+    (template / 'info/exclude').write_bytes(b'# Option matrix excludes\n')
     base = root / 'pair/normal'
     peer = root / 'pair/peer.git'
     operands.git(git, base, 'clone', '-q', '--bare', '.', peer)
@@ -306,6 +319,7 @@ def launcher(git):
         peer = root / 'peer.git'
         local = peer if peer.is_dir() else cwd  # only the paired fixture has a second repository
         env = dict(operands.ENV, HOME=str(root), XDG_CONFIG_HOME=str(root), GNUPGHOME=str(root / 'no-keys'),
+                   GIT_TEMPLATE_DIR=str(root.parents[1] / 'templates'),
                    GIT_CONFIG_GLOBAL=str(root / 'global.config'), GIT_CONFIG_SYSTEM=str(root / 'system.config'),
                    GIT_SSH_COMMAND='false', GIT_ASKPASS='false', GIT_PAGER='cat', GIT_MAN_VIEWER='false',
                    PATH=str(git.parent) + os.pathsep + os.defpath)

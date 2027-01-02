@@ -386,6 +386,7 @@ pub(crate) fn requested(target: Target, args: &[OsString]) -> Option<usize> {
         match arg.as_bytes() {
             b"--" => return patch.then_some(i),
             b"--patch" => patch = true,
+            b"--no-patch" if target != Target::Checkout => patch = false,
             [b'-', b'-', name @ ..]
                 if target == Target::Restore && super::SOURCE.starts_with(name) && !super::STAGED.starts_with(name) =>
             {
@@ -449,6 +450,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString], end:
         };
         match flag {
             b"p" | b"--patch" => patch = true,
+            b"--no-patch" if target != Target::Checkout => patch = false,
             raw if let Some(name) = crate::reset::path_input(raw) => {
                 if let Some(status) = input.option(ctx, name, || flags.value())? {
                     return Ok(status);

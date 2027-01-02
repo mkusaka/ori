@@ -309,6 +309,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             }
             _ if literal && list_checkout => opts.paths.push(arg.clone()),
             _ if literal => return Err(Error::unsupported("path checkout option")),
+            b"-p" | b"--patch" | b"--no-patch" if !checkout => (),
             raw if let Some(flag) = crate::reset::path_input(raw) => {
                 if let Some(status) = input.option(ctx, flag, || args.next().map(|a| a.as_bytes()))? {
                     return Ok(status);

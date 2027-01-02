@@ -811,6 +811,19 @@ impl<H: HashKind> CheckedIndex<H> {
     pub(crate) fn publish_after(self, ctx: &Context<'_>, edit: impl FnOnce() -> Result<()>) -> Result<()> {
         self.finish(ctx, false, true, edit)
     }
+
+    /// Apply worktree edits even when there are no index changes to publish.
+    pub(crate) fn publish_worktree(self, ctx: &Context<'_>, edit: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.encoded.is_some() || !self.updates.is_empty() {
+            return self.publish_after(ctx, edit);
+        }
+        let held = self.lock.close()?;
+        self.original.check(held.index_target(&ctx.repo.layout.index_file)?)?;
+        let result = edit();
+        let checked = self.original.check(held.index_target(&ctx.repo.layout.index_file)?);
+        let released = held.unlock();
+        result.and(checked).and(released)
+    }
     /// Renaming changes ctime. Validate the full splice before moving, then
     /// encode the same edits with only the verified destination stat changed.
     pub(crate) fn publish_move(

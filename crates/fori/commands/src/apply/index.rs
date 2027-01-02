@@ -824,7 +824,7 @@ pub(super) fn publish<H: HashKind>(
             }
         }
         let checked = locked.check(ctx, updates)?;
-        return checked.publish_after(ctx, || {
+        return checked.publish_worktree(ctx, || {
             if added {
                 store.write(ObjectKind::Blob, b"")?;
             }

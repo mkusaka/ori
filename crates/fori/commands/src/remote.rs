@@ -420,7 +420,7 @@ fn set_url(ctx: &Context<'_>, mut args: &[&[u8]]) -> Result<ExitStatus> {
     if name.starts_with(b"-") || append && delete || tail.len() > 1 || (append || delete) && !tail.is_empty() {
         return Ok(ExitStatus::Usage);
     }
-    if !names(&ctx.repo.config).contains(*name) {
+    if !configured(ctx, name) {
         return Ok(missing(name));
     }
     let field: &[u8] = if push { b".pushurl" } else { b".url" };

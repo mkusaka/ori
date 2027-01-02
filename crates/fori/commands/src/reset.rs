@@ -55,7 +55,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if let Some(end) = patch::requested(Target::Reset, args) {
         return patch::run(ctx, Target::Reset, args, end);
     }
-    crate::add::patch::check_standalone(args)?;
+    if args.first().is_none_or(|flag| flag != "--no-auto-advance") {
+        crate::add::patch::check_standalone(args)?;
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => apply::<Sha1>(ctx, args),
         Format::Sha256 => apply::<Sha256>(ctx, args),
@@ -185,7 +187,14 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
     ];
     while let Some((arg, rest)) = args.split_first() {
         let (word, value) = crate::options::long_spelling(arg.as_bytes(), LONG)?;
-        if value.is_some() {
+        if let Some(raw) = value {
+            if word == b"--recurse-submodules" {
+                recurse = fori_repo::config_boolean(Some(raw)).map_err(|_| {
+                    Error::invalid(format!("bad recurse-submodules argument: {}", String::from_utf8_lossy(raw)))
+                })?;
+                args = rest;
+                continue;
+            }
             return Err(Error::refused_option("reset", arg.as_bytes()));
         }
         let choice = match word {
@@ -210,7 +219,7 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
                 advance = word == b"--auto-advance";
                 None
             }
-            b"--no-patch" => None,
+            b"-p" | b"--patch" | b"--no-patch" => None,
             b"--no-refresh" => {
                 refresh = false;
                 None
@@ -552,7 +561,8 @@ fn checked<H: HashKind>(
                 report_ref("ORIG_HEAD", &error);
             }
         }
-        let msg = reason(b"updating HEAD", &[b"reset: moving to ".as_slice(), opts.rev].concat());
+        let spelling = if opts.rev == b"@" { b"HEAD" } else { opts.rev };
+        let msg = reason(b"updating HEAD", &[b"reset: moving to ".as_slice(), spelling].concat());
         let edit = Edit {
             name: head,
             change: Change::Set(id),

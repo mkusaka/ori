@@ -120,12 +120,57 @@ impl Options {
         let mut verbose: Option<u8> = None;
         let mut reedit = false;
         let mut only = false;
+        let mut format = None;
+        let mut nul = false;
+        const LONG: &[&[u8]] = &[
+            b"--ahead-behind",
+            b"--all",
+            b"--allow-empty",
+            b"--allow-empty-message",
+            b"--amend",
+            b"--author",
+            b"--branch",
+            b"--cleanup",
+            b"--date",
+            b"--dry-run",
+            b"--edit",
+            b"--file",
+            b"--fixup",
+            b"--gpg-sign",
+            b"--include",
+            b"--interactive",
+            b"--inter-hunk-context",
+            b"--long",
+            b"--message",
+            b"--null",
+            b"--only",
+            b"--patch",
+            b"--pathspec-from-file",
+            b"--pathspec-file-nul",
+            b"--porcelain",
+            b"--quiet",
+            b"--reedit-message",
+            b"--reset-author",
+            b"--reuse-message",
+            b"--short",
+            b"--signoff",
+            b"--squash",
+            b"--status",
+            b"--template",
+            b"--trailer",
+            b"--untracked-files",
+            b"--unified",
+            b"--verbose",
+            b"--verify",
+            b"--post-rewrite",
+        ];
         while let Some(arg) = iter.next() {
-            let mut flag = arg.as_bytes();
+            let (name, attached) = crate::options::long_spelling(arg.as_bytes(), LONG)?;
+            let mut flag = if attached.is_none() { name } else { arg.as_bytes() };
             match flag {
                 b"--all" | b"--no-all" => opts.all = flag == b"--all",
-                b"--interactive" => opts.interactive = true,
-                b"--patch" => opts.patch = true,
+                b"--interactive" | b"--no-interactive" => opts.interactive = flag == b"--interactive",
+                b"--patch" | b"--no-patch" => opts.patch = flag == b"--patch",
                 option if opts.patch_settings.option(option, &mut iter)? => (),
                 b"--pathspec-file-nul" | b"--no-pathspec-file-nul" => path_file.nul = flag == b"--pathspec-file-nul",
                 // Negating OPTION_FILENAME keeps a previous source; an empty value clears it.
@@ -160,7 +205,7 @@ impl Options {
                 }
                 b"--only" | b"--no-only" => only = flag == b"--only",
                 b"--include" | b"--no-include" => opts.include = flag == b"--include",
-                b"--dry-run" => opts.dry = true,
+                b"--dry-run" | b"--no-dry-run" => opts.dry = flag == b"--dry-run",
                 b"--status" | b"--no-status" => opts.include_status = flag == b"--status",
                 b"--no-cleanup" => cleanup = None,
                 b"--cleanup" => {
@@ -170,38 +215,48 @@ impl Options {
                     };
                     cleanup = Some(value.as_bytes());
                 }
-                value if let Some(mode) = value.strip_prefix(b"--cleanup=") => cleanup = Some(mode),
-                b"--short" | b"--porcelain" | b"--long" | b"-z" | b"--null" => {
-                    opts.dry = true;
-                    opts.status.push(if flag == b"--null" { "-z".into() } else { arg.clone() });
+                _ if name == b"--cleanup" => cleanup = attached,
+                b"--short" | b"--porcelain" | b"--long" => format = Some(OsStr::from_bytes(flag).to_owned()),
+                b"--no-short" | b"--no-porcelain" | b"--no-long" => format = None,
+                b"-z" | b"--null" | b"--no-null" => nul = flag != b"--no-null",
+                b"--branch" | b"--no-branch" | b"-b" | b"--ahead-behind" | b"--no-ahead-behind" => {
+                    opts.status.push(OsStr::from_bytes(flag).to_owned());
                 }
-                b"--branch" | b"-b" | b"--untracked-files" => opts.status.push(arg.clone()),
-                value if value.starts_with(b"-u") || value.starts_with(b"--untracked-files=") => {
-                    opts.status.push(arg.clone())
-                }
+                b"--no-untracked-files" => opts.status.retain(|word| {
+                    !word.as_bytes().starts_with(b"-u") && !word.as_bytes().starts_with(b"--untracked-files")
+                }),
+                _ if name == b"--untracked-files" => opts.status.push(attached.map_or_else(
+                    || "--untracked-files".into(),
+                    |value| OsStr::from_bytes(&[b"--untracked-files=".as_slice(), value].concat()).to_owned(),
+                )),
+                value if value.starts_with(b"-u") => opts.status.push(arg.clone()),
                 b"--no-edit" | b"--edit" => editing = Some(flag == b"--edit"),
-                b"--reset-author" => opts.reset_author = true,
+                b"--reset-author" | b"--no-reset-author" => opts.reset_author = flag == b"--reset-author",
+                b"--no-author" => opts.author = None,
+                b"--no-date" => opts.date = None,
+                b"--no-reuse-message" | b"--no-reedit-message" => {
+                    opts.reuse = None;
+                    reedit = false;
+                }
+                b"--no-trailer" => opts.trailers.clear(),
                 b"--signoff" => opts.signoff = true,
                 b"--no-signoff" => opts.signoff = false,
-                arg if matches!(
-                    arg.split(|&b| b == b'=').next(),
-                    Some(
-                        b"--author"
-                            | b"--date"
-                            | b"--reuse-message"
-                            | b"--reedit-message"
-                            | b"--file"
-                            | b"--template"
-                            | b"--message"
-                            | b"--fixup"
-                            | b"--squash"
-                            | b"--trailer"
-                    )
+                _ if matches!(
+                    name,
+                    b"--author"
+                        | b"--date"
+                        | b"--reuse-message"
+                        | b"--reedit-message"
+                        | b"--file"
+                        | b"--template"
+                        | b"--message"
+                        | b"--fixup"
+                        | b"--squash"
+                        | b"--trailer"
                 ) =>
                 {
-                    let mut parts = arg.splitn(2, |&b| b == b'=');
-                    let key = parts.next().unwrap_or_default();
-                    let value = match parts.next() {
+                    let key = name;
+                    let value = match attached {
                         Some(value) => OsStr::from_bytes(value).to_owned(),
                         None => {
                             let Some(value) = iter.next() else {
@@ -245,18 +300,18 @@ impl Options {
                         }
                     }
                 }
-                b"--allow-empty" => opts.allow_empty = true,
-                b"--allow-empty-message" => opts.allow_empty_message = true,
+                b"--allow-empty" | b"--no-allow-empty" => opts.allow_empty = flag == b"--allow-empty",
+                b"--allow-empty-message" | b"--no-allow-empty-message" => {
+                    opts.allow_empty_message = flag == b"--allow-empty-message"
+                }
                 b"--no-gpg-sign" => opts.signing = Signing::Disabled,
                 b"--gpg-sign" => opts.signing = Signing::Key(Vec::new()),
-                arg if arg.starts_with(b"--gpg-sign=") => {
-                    opts.signing = Signing::Key(arg.strip_prefix(b"--gpg-sign=").unwrap_or_default().to_vec());
-                }
-                b"--amend" => opts.amend = true,
+                _ if name == b"--gpg-sign" => opts.signing = Signing::Key(attached.unwrap_or_default().to_vec()),
+                b"--amend" | b"--no-amend" => opts.amend = flag == b"--amend",
                 b"--no-post-rewrite" => opts.skip_rewrite_hook = true,
                 b"--post-rewrite" => opts.skip_rewrite_hook = false,
                 b"--verify" | b"--no-verify" => opts.verify = flag == b"--verify",
-                b"--quiet" => opts.quiet = true,
+                b"--quiet" | b"--no-quiet" => opts.quiet = flag == b"--quiet",
                 b"--verbose" => verbose = Some(verbose.unwrap_or(0).saturating_add(1)),
                 b"--no-verbose" => verbose = Some(0),
                 b"--" | b"--end-of-options" => {
@@ -310,6 +365,11 @@ impl Options {
                 }
                 _ => opts.paths.push(arg.clone()),
             }
+        }
+        opts.dry |= format.is_some() || nul;
+        opts.status.extend(format);
+        if nul {
+            opts.status.push("-z".into());
         }
         opts.patch_settings.check(opts.patch)?;
         let conflict =

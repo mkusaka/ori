@@ -482,6 +482,10 @@ impl<'a> Matcher<'a> {
 
     fn pattern(value: &[u8], negate: bool) -> Result<Self> {
         let invalid = || Error::invalid(format!("invalid pattern: {}", String::from_utf8_lossy(value)));
+        // Git's macOS ERE compiler rejects the empty expression, unlike glibc.
+        if cfg!(target_os = "macos") && value.is_empty() {
+            return Err(invalid());
+        }
         let text = std::str::from_utf8(value).map_err(|_| invalid())?;
         let regex = regex::bytes::RegexBuilder::new(text)
             .unicode(false)

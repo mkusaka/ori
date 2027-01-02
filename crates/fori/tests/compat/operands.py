@@ -205,6 +205,8 @@ def seed(exe, root):
     sub = nested / 'sub'; (sub / 'in').mkdir(parents=True)
     git(exe, sub, 'init', '-qb', 'main', '--object-format=sha1', '--ref-format=files')
     git(exe, sub, 'config', 'core.ignorecase', 'false')
+    git(exe, sub, 'config', 'maintenance.auto', 'false')
+    git(exe, sub, 'config', 'gc.auto', '0')
     for f in ('f', 'in/h'):
         (sub / f).write_bytes(NOTE)
     git(exe, sub, 'add', '-A')

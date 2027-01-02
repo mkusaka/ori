@@ -166,7 +166,12 @@ impl OutputDirectory {
     }
 }
 
-impl Destination {
+pub(super) struct Outputs {
+    earlier: Option<Destination>,
+    last: Destination,
+}
+
+impl Outputs {
     // Required values have already been bound by options::arguments.
     pub(super) fn extract<'a>(
         ctx: Option<&Context<'_>>,
@@ -178,11 +183,17 @@ impl Destination {
             .take_while(|a| !super::options::ends_options(a))
             .enumerate()
             .filter_map(|(i, arg)| arg.as_bytes().strip_prefix(b"--output=").map(|name| (i, name)));
-        let Some((index, name)) = outputs.next() else { return Ok((Cow::Borrowed(args), None)) };
+        let Some((index, mut name)) = outputs.next() else { return Ok((Cow::Borrowed(args), None)) };
+        let mut earlier = None;
         let mut indexes = vec![index];
         for (i, other) in outputs {
             if other != name {
-                return Err(Error::unsupported("multiple diff output files"));
+                // shortcut: Stage at most two distinct outputs; use a bounded publication plan before accepting more.
+                if earlier.is_some_and(|previous| previous != other) {
+                    return Err(Error::unsupported("more than two distinct diff output files"));
+                }
+                earlier = Some(name);
+                name = other;
             }
             indexes.push(i);
         }
@@ -190,9 +201,41 @@ impl Destination {
         for i in indexes.into_iter().rev() {
             filtered.remove(i);
         }
-        Ok((Cow::Owned(filtered), Some(Self::prepare(ctx, cwd, name)?)))
+        let last = Destination::prepare(ctx, cwd, name)?;
+        let earlier =
+            earlier.map(|name| Destination::prepare(ctx, cwd, name)).transpose()?.filter(|out| out.path != last.path);
+        if earlier.as_ref().is_some_and(|out| {
+            let a = out.path.file_name().unwrap_or_default().as_bytes();
+            let b = last.path.file_name().unwrap_or_default().as_bytes();
+            out.parent == last.parent && (!a.is_ascii() || !b.is_ascii() || a.eq_ignore_ascii_case(b))
+        }) {
+            return Err(Error::unsupported("possible aliases among diff output files"));
+        }
+        Ok((Cow::Owned(filtered), Some(Self { earlier, last })))
     }
 
+    pub(super) fn check_input(&self, path: &Path) -> Result<()> {
+        if let Some(earlier) = &self.earlier {
+            earlier.check_input(path)?;
+        }
+        self.last.check_input(path)
+    }
+
+    pub(super) fn publish(&self, bytes: &[u8]) -> Result<()> {
+        if let Some(earlier) = &self.earlier {
+            earlier.publish_pair(b"", &self.last, bytes)
+        } else {
+            self.last.publish(bytes)
+        }
+    }
+
+    pub(super) fn publish_with(&self, write: impl FnOnce(&mut TempFile) -> Result<()>) -> Result<()> {
+        let Some(earlier) = &self.earlier else { return self.last.publish_with(write) };
+        earlier.publish_pair_with(b"", &self.last, write)
+    }
+}
+
+impl Destination {
     pub(crate) fn prepare(ctx: Option<&Context<'_>>, cwd: &Path, name: &[u8]) -> Result<Self> {
         Self::for_repo(ctx.map(|ctx| &ctx.repo), cwd, name)
     }
@@ -342,10 +385,21 @@ impl Destination {
     }
 
     pub(crate) fn publish_pair(&self, bytes: &[u8], other: &Self, second: &[u8]) -> Result<()> {
+        self.publish_pair_with(bytes, other, |file| {
+            file.write_all(second).map_err(|e| Error::io("write output", &other.path, e))
+        })
+    }
+
+    fn publish_pair_with(
+        &self,
+        bytes: &[u8],
+        other: &Self,
+        write: impl FnOnce(&mut TempFile) -> Result<()>,
+    ) -> Result<()> {
         // A known conflict or failed write on either side must not expose the first file.
         other.check()?;
         let first = self.draft(bytes)?;
-        let last = other.draft(second)?;
+        let last = other.stage(write)?;
         other.check()?;
         self.install(first)?;
         other.install(last)
