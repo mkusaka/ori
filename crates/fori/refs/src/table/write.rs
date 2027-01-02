@@ -724,7 +724,7 @@ impl<H: HashKind> Reftable<H> {
     pub(super) fn cut_log(
         &self,
         name: crate::RefName<'_>,
-        cut: crate::LogCut<H>,
+        edit: crate::log::LogEdit<'_, H>,
         rewrite: bool,
         update: bool,
     ) -> Result<()> {
@@ -740,7 +740,8 @@ impl<H: HashKind> Reftable<H> {
         let name = name.as_bytes();
         // Expiry may have listed the log before a final drop. Tombstones alone are not an empty-log marker.
         let Some(records) = snapshot.logs.get(name).filter(|records| !records.is_empty()) else {
-            return if cut.witnessed() || matches!(cut, crate::LogCut::Entry(_)) {
+            return if matches!(&edit, crate::log::LogEdit::Fixed(cut) if cut.witnessed() || matches!(cut, crate::LogCut::Entry(_)))
+            {
                 Err(Error::invalid("reflog disappeared before deletion"))
             } else {
                 Ok(())
@@ -752,9 +753,18 @@ impl<H: HashKind> Reftable<H> {
             let entry = crate::log::parse::<H>(line)?;
             (!entry.old.is_null() || !entry.new.is_null()).then_some(line.as_slice())
         });
-        let cut = cut.verify_witness(visible.clone(), update, || {
-            Ok(snapshot.refs.get(name).map(|(_, target)| target.clone()))
-        })?;
+        let planned;
+        let cut = match edit {
+            crate::log::LogEdit::Fixed(ref cut) => cut.verify_witness(visible.clone(), update, || {
+                Ok(snapshot.refs.get(name).map(|(_, target)| target.clone()))
+            })?,
+            crate::log::LogEdit::Expire(plan) => {
+                let log = crate::Reflog::from_bytes(visible.clone().flatten().copied().collect());
+                let Some(cut) = plan(&log)? else { return Ok(()) };
+                planned = cut;
+                &planned
+            }
+        };
         let cleanup = cut.check_locked(crate::RefName::new(name)?, visible, || {
             Ok(match snapshot.refs.get(name) {
                 Some((_, Target::Direct(id, _))) => Some(*id),

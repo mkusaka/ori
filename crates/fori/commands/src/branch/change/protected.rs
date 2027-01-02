@@ -82,6 +82,15 @@ impl Protected {
         moving: Option<&[u8]>,
         finishing_rebase: bool,
     ) -> Result<Self> {
+        crate::fsck::retry_root_scan(&ctx.repo.layout, || Self::collect_once(ctx, store, moving, finishing_rebase))
+    }
+
+    fn collect_once<H: HashKind>(
+        ctx: &Context<'_>,
+        store: &dyn RefStore<H>,
+        moving: Option<&[u8]>,
+        finishing_rebase: bool,
+    ) -> Result<Self> {
         let layout = &ctx.repo.layout;
         let mut uses = Self {
             root: (layout.ref_storage == fori_repo::RefStorage::Files).then(|| layout.ref_dirs().1.to_owned()),

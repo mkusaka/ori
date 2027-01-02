@@ -23,7 +23,7 @@ pub use transaction::{
     Change, Edit, Expected, Follow, LogPolicy, Phase, Relocation, Transaction, TransactionHook, hook_line,
 };
 mod log;
-pub use log::{LogCut, LogEntry, Reflog};
+pub use log::{LogCut, LogEntry, LogPlanner, Reflog};
 mod page;
 pub use page::{Next, Query, RefPage, RefRow};
 mod store;

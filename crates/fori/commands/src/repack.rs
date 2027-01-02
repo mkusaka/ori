@@ -8,7 +8,7 @@ mod promisor;
 pub(crate) mod retirement;
 mod rollup;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 use crate::multi_pack_index::{Existing, Writer, pack_name};
 use crate::prune_packed::{Pack, Stamp, catalogs};
 use crate::{Context, ExitStatus, count_objects, prune, prune_packed, ranges, revision};
@@ -609,18 +609,42 @@ fn nothing_new(ctx: &mut Context<'_>, quiet: bool) -> Result<()> {
     Ok(())
 }
 
+const SOURCE_CHANGED: &str = "source pack changed before repack";
+
+pub(super) fn source_changed(error: &Error) -> bool {
+    matches!(error.reason(), fori_core::Reason::Invalid(text) if text == SOURCE_CHANGED)
+}
+
+// These failures invalidate an inventory, not the data or the replacement proof.
+// A collector can replan using the full proof; it cannot continue the old retirement.
+pub(super) fn inventory_changed(error: &Error) -> bool {
+    source_changed(error)
+        || matches!(error.reason(),
+            Reason::Io { action: "verify pack" | "mark for repack", source, .. } if source.kind() == io::ErrorKind::Interrupted)
+        || matches!(error.reason(), Reason::Invalid(text) if matches!(text.as_str(),
+            "missing replacement pack" | "replacement changed during repack" | "replacement pack changed"
+            | "pack inventory changed during retention walk"))
+}
+
 pub(super) struct Prepared<H: HashKind> {
     store: ObjectStore<H>,
     options: Options,
     plan: Plan<H>,
 }
 impl<H: HashKind> Prepared<H> {
+    pub(super) fn retires(&self) -> bool {
+        self.options.delete
+    }
+
     pub(super) fn check_sources(&self) -> Result<()> {
         if let Some(batch) = &self.plan.promisor {
             batch.check()?;
         }
-        if self.plan.old.iter().any(|old| !old.pack.planned_unchanged() || !unmarked(&old.pack.path)) {
-            return Err(Error::invalid("source pack changed before repack"));
+        if self.plan.old.iter().any(|old| !unmarked(&old.pack.path)) {
+            return Err(Error::invalid("source pack changed before repack (protection marker)"));
+        }
+        if self.plan.old.iter().any(|old| !old.pack.planned_unchanged()) {
+            return Err(Error::invalid(SOURCE_CHANGED));
         }
         Ok(())
     }
@@ -2152,8 +2176,11 @@ impl<H: HashKind> Old<H> {
         }
         // Stop advertising the old copy first. A crash leaves at worst an
         // unindexed pack whose entire contents have already been replaced.
+        // The index is set aside so that a pack which stays gets it back:
+        // standalone prune refuses to run beside an unindexed pack.
         let idx = path.with_extension("idx");
-        fs::remove_file(&idx).map_err(|e| Error::io("remove old index", &idx, e))?;
+        let aside = path.with_extension("idx-retiring");
+        fs::rename(&idx, &aside).map_err(|e| Error::io("remove old index", &idx, e))?;
         #[cfg(test)]
         tests::after_index(path);
         // Each unlink has a separate check, not a transaction. Once the
@@ -2165,44 +2192,58 @@ impl<H: HashKind> Old<H> {
                 || Ok(Stamp::get(&bitmap)?.is_none()),
             )
         };
-        if unpublished()?
-            && Stamp::get(&ages)? == self.ages
-            && Stamp::get(&rev)? == self.reverse
-            && self.pack.same_pack()
-        {
-            let removal = fs::remove_file(path);
-            if removal.is_ok()
-                && let Some(stamp) = self.ages
-                && unpublished()?
-                && Stamp::get(path)?.is_none()
-                && stamp.matches(&ages)
+        let retire = || -> Result<()> {
+            if unpublished()?
+                && Stamp::get(&ages)? == self.ages
+                && Stamp::get(&rev)? == self.reverse
+                && self.pack.same_pack()
             {
-                let _ = fs::remove_file(&ages);
+                let removal = fs::remove_file(path);
+                if removal.is_ok()
+                    && let Some(stamp) = self.ages
+                    && unpublished()?
+                    && Stamp::get(path)?.is_none()
+                    && stamp.matches(&ages)
+                {
+                    let _ = fs::remove_file(&ages);
+                }
+                // The optional reverse index can retire with the index even if
+                // unlinking the original pack failed. Never discard its ages.
+                if let Some(stamp) = self.reverse
+                    && unpublished()?
+                    && (if removal.is_ok() {
+                        Stamp::get(path)?.is_none()
+                    } else {
+                        self.pack.same_pack() && Stamp::get(&ages)? == self.ages
+                    })
+                    && stamp.matches(&rev)
+                {
+                    let _ = fs::remove_file(rev);
+                }
+                removal.map_err(|e| Error::io("remove old pack", path, e))?;
+                if matches!(proof, ReplacementProof::Promisor { .. })
+                    && Stamp::get(path)?.is_none()
+                    && Stamp::get(&ages)?.is_none()
+                    && unpublished()?
+                {
+                    let marker = path.with_extension("promisor");
+                    fs::remove_file(&marker).map_err(|e| Error::io("remove old promisor marker", &marker, e))?;
+                }
             }
-            // The optional reverse index can retire with the index even if
-            // unlinking the original pack failed. Never discard its ages.
-            if let Some(stamp) = self.reverse
-                && unpublished()?
-                && (if removal.is_ok() {
-                    Stamp::get(path)?.is_none()
-                } else {
-                    self.pack.same_pack() && Stamp::get(&ages)? == self.ages
-                })
-                && stamp.matches(&rev)
-            {
-                let _ = fs::remove_file(rev);
-            }
-            removal.map_err(|e| Error::io("remove old pack", path, e))?;
-            if matches!(proof, ReplacementProof::Promisor { .. })
-                && Stamp::get(path)?.is_none()
-                && Stamp::get(&ages)?.is_none()
-                && unpublished()?
-            {
-                let marker = path.with_extension("promisor");
-                fs::remove_file(&marker).map_err(|e| Error::io("remove old promisor marker", &marker, e))?;
+            Ok(())
+        };
+        let result = retire();
+        if Stamp::get(path)?.is_some() {
+            // Never over an index that a writer has published meanwhile.
+            match fs::hard_link(&aside, &idx) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(Error::io("restore index", &idx, e));
+                }
+                _ => (),
             }
         }
-        Ok(())
+        fs::remove_file(&aside).map_err(|e| Error::io("remove old index", &aside, e))?;
+        result
     }
 }
 

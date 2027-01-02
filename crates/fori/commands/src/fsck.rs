@@ -285,33 +285,61 @@ pub(super) fn worktrees(layout: &Layout) -> Result<Vec<PathBuf>> {
         Ok(dirs)
     })?;
     #[cfg(test)]
-    if let Some(path) = VANISH_AFTER_LIST.take() {
-        assert!(dirs.contains(&path));
-        fs::remove_dir(path).expect("retire listed worktree");
-    }
+    race_point();
     Ok(dirs)
 }
 
 #[cfg(test)]
+type Race = std::collections::VecDeque<Box<dyn FnOnce()>>;
+
+#[cfg(test)]
 thread_local! {
-    static VANISH_AFTER_LIST: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    /// What a peer does at each successive `race_point` of this thread.
+    pub(super) static RACE: std::cell::RefCell<Race> = const { std::cell::RefCell::new(Race::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn race_point() {
+    if let Some(peer) = RACE.with_borrow_mut(Race::pop_front) {
+        peer();
+    }
 }
 
 /// Run again whatever saw worktrees being added or removed meanwhile.
-pub(super) fn while_registered<T>(layout: &Layout, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+pub(super) fn while_registered<T>(layout: &Layout, attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    registration_attempt(layout, true, attempt)
+}
+
+pub(super) fn retry_root_scan<T>(layout: &Layout, attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    registration_attempt(layout, false, attempt)
+}
+
+fn registration_attempt<T>(layout: &Layout, check_parent: bool, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     let parent = layout.common_dir.join("worktrees");
     let stamp = || match parent.symlink_metadata() {
         Ok(meta) => Ok(Some(crate::prune_packed::Stamp::from_metadata(&meta))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::io("inspect worktree registrations", &parent, e)),
     };
-    for _ in 0..40 {
-        let before = stamp()?;
+    for attempt_number in 0..40 {
+        let before = if check_parent { stamp()? } else { None };
         let result = attempt();
         // A new registration is listed before its files are complete.
-        let incomplete = matches!(&result, Err(e)
-            if matches!(e.reason(), fori_core::Reason::Invalid(text) if text.starts_with("worktree ")));
-        if stamp()? == before && !incomplete {
+        let incomplete = result.as_ref().err().is_some_and(|e| match e.reason() {
+            // A worktree being removed loses its table list before its registration.
+            fori_core::Reason::Invalid(text) => {
+                text.starts_with("worktree ") || text.starts_with("reftable stack for worktree ")
+            }
+            fori_core::Reason::Io { action, path, source } => {
+                source.kind() == ErrorKind::NotFound && (path.starts_with(&parent) || *action == "read reflog")
+                    || *action == "read reflog" && source.kind() == ErrorKind::Interrupted
+            }
+            _ => false,
+        });
+        if !incomplete && (!check_parent || stamp()? == before) {
+            return result;
+        }
+        if attempt_number == 39 && result.is_err() {
             return result;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -948,7 +976,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     let mut names = Names::default();
     if tips.is_empty() {
         let files = matches!(ctx.repo.layout.ref_storage, RefStorage::Files);
-        collect_roots(ctx, &dirs, opts.logs && !files, Some(&mut names), false, |id, source, _| {
+        collect_roots(ctx, &dirs, opts.logs && !files, Some(&mut names), false, None, |id, source, _| {
             snapshot.push((id, source));
         })?;
         if opts.logs && files {
@@ -1380,16 +1408,17 @@ pub(super) fn reference_roots<H: HashKind>(
     logs: bool,
     mut visit: impl FnMut(Id<H>, Root),
 ) -> Result<()> {
-    collect_roots(ctx, dirs, logs, None, false, |id, root, _| visit(id, root))
+    collect_roots(ctx, dirs, logs, None, false, None, |id, root, _| visit(id, root))
 }
 
 pub(super) fn retention_roots<H: HashKind>(
     ctx: &Context<'_>,
     dirs: &[PathBuf],
     logs: bool,
+    vanished: Option<&mut HashSet<PathBuf>>,
     mut visit: impl FnMut(Id<H>, crate::prune::root_set::Source),
 ) -> Result<()> {
-    collect_roots(ctx, dirs, logs, None, true, |id, _, source| visit(id, source))
+    collect_roots(ctx, dirs, logs, None, true, vanished, |id, _, source| visit(id, source))
 }
 
 #[cfg(test)]
@@ -1425,19 +1454,20 @@ fn vanished_root_is_skipped_only_for_diagnosis() -> std::result::Result<(), Box<
         author_env: None,
         paging: false,
     };
-    collect_roots::<Sha1>(&ctx, &dirs, true, Some(&mut Names::default()), false, |_, _, _| ())?;
-    assert!(retention_roots::<Sha1>(&ctx, &dirs, true, |_, _| ()).is_err());
+    collect_roots::<Sha1>(&ctx, &dirs, true, Some(&mut Names::default()), false, None, |_, _, _| ())?;
+    assert!(retention_roots::<Sha1>(&ctx, &dirs, true, None, |_, _| ()).is_err());
     let objects = ctx.objects::<Sha1>()?;
     for for_gc in [false, true] {
         fs::create_dir(&dir)?;
-        VANISH_AFTER_LIST.set(Some(dir.clone()));
+        let lost = dir.clone();
+        RACE.with_borrow_mut(|race| race.push_back(Box::new(|| fs::remove_dir(lost).expect("retire listed worktree"))));
         // A lost root is an error for one scan; the next one lists the worktrees again.
         if for_gc {
             crate::prune::mark_for_pack(&objects, &ctx, false, &mut HashSet::new(), true, &[], None)?;
         } else {
             crate::prune::roots(&ctx, &objects)?;
         }
-        assert!(VANISH_AFTER_LIST.take().is_none());
+        assert!(RACE.with_borrow(Race::is_empty));
     }
     Ok(())
 }
@@ -1448,6 +1478,8 @@ fn collect_roots<H: HashKind>(
     logs: bool,
     mut names: Option<&mut Names>,
     strict: bool,
+    // Collects the registrations skipped for a caller that lists them again.
+    mut vanished: Option<&mut HashSet<PathBuf>>,
     mut visit: impl FnMut(Id<H>, Root, crate::prune::root_set::Source),
 ) -> Result<()> {
     use crate::prune::root_set::Source;
@@ -1505,6 +1537,10 @@ fn collect_roots<H: HashKind>(
         let generation = if linked { worktree_id(dir)? } else { None };
         let changed = || Error::invalid("worktree changed during root collection");
         if linked && generation.is_none() {
+            if let Some(vanished) = vanished.as_deref_mut() {
+                vanished.insert(dir.clone());
+                continue;
+            }
             if names.is_some() {
                 continue;
             }
@@ -1513,9 +1549,12 @@ fn collect_roots<H: HashKind>(
         let result = scan(i, dir, &mut names);
         if linked {
             let after = worktree_id(dir)?;
-            if names.is_some() && after.is_none()
-                && result.as_ref().err().is_some_and(|e| matches!(e.reason(), fori_core::Reason::Io { path, .. } if path.starts_with(dir) && e.is_not_found()))
+            if (names.is_some() || vanished.is_some()) && after.is_none()
+                && (result.is_ok() || result.as_ref().err().is_some_and(|e| matches!(e.reason(), fori_core::Reason::Io { path, .. } if path.starts_with(dir) && e.is_not_found())))
             {
+                if let Some(vanished) = vanished.as_deref_mut() {
+                    vanished.insert(dir.clone());
+                }
                 continue;
             }
             if names.is_none() && after != generation {

@@ -51,6 +51,13 @@ pub enum LogCut<H: HashKind> {
     },
 }
 
+pub type LogPlanner<'a, H> = dyn FnMut(&Reflog<H>) -> Result<Option<LogCut<H>>> + 'a;
+
+pub(crate) enum LogEdit<'a, H: HashKind> {
+    Fixed(LogCut<H>),
+    Expire(&'a mut LogPlanner<'a, H>),
+}
+
 impl<H: HashKind> LogCut<H> {
     /// Bind a reported decision to the exact visible log and immediate ref under the writer lock.
     /// Pass `RefStore::read`, not a resolved tip: even an equal-ID redirect changes the target.
@@ -361,7 +368,7 @@ impl<H: HashKind> Reflog<H> {
 }
 
 impl<H: HashKind> Files<H> {
-    pub(crate) fn cut_log(&self, name: RefName<'_>, cut: LogCut<H>, rewrite: bool, update: bool) -> Result<()> {
+    pub(crate) fn cut_log(&self, name: RefName<'_>, edit: LogEdit<'_, H>, rewrite: bool, update: bool) -> Result<()> {
         RefName::new(name.as_bytes())?;
         if !name.is_root() && !name.is_branch_slot() && !name.as_bytes().starts_with(b"refs/") {
             return Err(Error::unsupported("special reflog"));
@@ -371,18 +378,36 @@ impl<H: HashKind> Files<H> {
         crate::publish::check_path(&reference, name, false)?;
         crate::publish::check_path(&path, name, true)?;
         use crate::publish::check_reservation;
-        let mut hold = self.loose_timeout.take_loose(&reference, name, false, self.shared)?;
+        // Expiry must not re-create the private directory of a retired checkout.
+        let mut hold = if matches!(edit, LogEdit::Expire(_)) && name.split_scope().0 == crate::Scope::Current {
+            self.loose_timeout.take(&reference)?
+        } else {
+            self.loose_timeout.take_loose(&reference, name, false, self.shared)?
+        };
         let output_lock = || fori_core::Lock::take(&path, fori_core::FileMode::Normal);
         // Read the witnessed image only after both locks, and rewrite that same image.
         let mut locked = None;
-        let cut = if cut.witnessed() {
-            let lock = output_lock()?;
-            let log = self.reflog_for_edit(name)?;
-            let action = cut.verify_witness(log.0.split_inclusive(|&b| b == b'\n'), update, || self.read(name))?;
-            locked = Some((lock, log));
-            action
-        } else {
-            &cut
+        let planned;
+        let cut = match edit {
+            LogEdit::Fixed(ref cut) if cut.witnessed() => {
+                let lock = output_lock()?;
+                let log = self.reflog_for_edit(name)?;
+                let action = cut.verify_witness(log.0.split_inclusive(|&b| b == b'\n'), update, || self.read(name))?;
+                locked = Some((lock, log));
+                action
+            }
+            LogEdit::Fixed(ref cut) => cut,
+            LogEdit::Expire(plan) => {
+                let lock = output_lock()?;
+                let log = match self.reflog_for_edit(name) {
+                    Err(e) if e.is_not_found() => return Ok(()),
+                    other => other?,
+                };
+                let Some(cut) = plan(&log)? else { return Ok(()) };
+                planned = cut;
+                locked = Some((lock, log));
+                &planned
+            }
         };
         if matches!(cut, LogCut::Drop) {
             if !path.try_exists().map_err(|e| Error::io("inspect reflog", &path, e))? {

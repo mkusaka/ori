@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Phase {
+pub(crate) enum Phase {
+    Refresh,
     Planned,
     Published,
     Verified,
@@ -16,6 +17,7 @@ pub(super) enum Phase {
 
 thread_local! {
     static PAUSE: Cell<Option<(Phase, &'static [&'static str])>> = const { Cell::new(None) };
+    static REPEATS: Cell<u32> = const { Cell::new(0) };
     static AFTER_INDEX: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
@@ -87,7 +89,7 @@ fn reuse_git_and_native_anchors() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub(super) fn pause(phase: Phase, root: Option<&Path>) {
+pub(crate) fn pause(phase: Phase, root: Option<&Path>) {
     if let Some((at, args)) = PAUSE.get()
         && phase == at
     {
@@ -100,9 +102,14 @@ pub(super) fn pause(phase: Phase, root: Option<&Path>) {
             .filter(|file| file.path().extension().is_some_and(|ext| ext == "keep"))
             .count();
         // A repack which reproduces its input installs no pack, and so holds no keep there.
-        assert!(matches!(at, Phase::Bitmap | Phase::Archived) || keeps == usize::from(at != Phase::Planned));
+        let unpublished = matches!(at, Phase::Refresh | Phase::Planned);
+        assert!(matches!(at, Phase::Bitmap | Phase::Archived) || keeps == usize::from(!unpublished));
         git(root, args);
         git(root, &["fsck", "--full"]);
+        if let Some(left) = REPEATS.get().checked_sub(1) {
+            REPEATS.set(left);
+            PAUSE.set(Some((at, args)));
+        }
     }
 }
 
@@ -124,6 +131,322 @@ pub(super) fn after_index(path: &Path) {
             std::fs::rename(copy, index).expect("change index identity");
         }
     }
+}
+
+#[test]
+fn gc_replans_when_a_peer_replaces_its_source() -> Result<(), Box<dyn std::error::Error>> {
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let root = root.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(root, &["commit", "-qm", "initial", "--allow-empty"]);
+    git(root, &["repack", "-ad"]);
+    let old = super::catalogs::<fori_core::Sha1>(&root.join(".git/objects/pack"))?.pop().expect("source pack");
+    git(root, &["commit", "-qm", "later", "--allow-empty"]);
+    let tip = git(root, &["rev-parse", "HEAD"]);
+    // A peer stages an old file while the first plan is pending. That object
+    // came after the loose horizon, so no later attempt may expire it.
+    const STAGE: &str = "alias.peer=!git repack -adq && id=$(echo late | git hash-object -w --stdin) \
+        && touch -t 200001010000 .git/objects/$(echo $id | cut -c1-2)/$(echo $id | cut -c3-)";
+    PAUSE.set(Some((Phase::Planned, &["-c", STAGE, "peer"])));
+    let result = gc(root);
+    assert!(PAUSE.take().is_none() && !old.path.exists(), "peer did not retire the original source");
+    assert_eq!(result?, crate::ExitStatus::Success);
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), tip);
+    // The id of "late\n".
+    git(root, &["cat-file", "-e", "7f39ac4c6e16534411f5d94b2c7b32c8d12e0dd2"]);
+    git(root, &["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+fn gc(root: &Path) -> fori_core::Result<crate::ExitStatus> {
+    crate::options::dispatch(
+        &["-C".into(), root.as_os_str().to_owned(), "gc".into(), "--quiet".into(), "--no-detach".into()],
+        &mut std::io::sink(),
+    )
+}
+
+#[test]
+fn gc_only_packs_loose_objects_while_peers_keep_repacking() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(root, &["commit", "-qm", "initial", "--allow-empty"]);
+    git(root, &["repack", "-ad"]);
+    git(root, &["commit", "-qm", "later", "--allow-empty"]);
+    const CHURN: &str = "alias.peer=!git commit -qm peer --allow-empty && git repack -adq";
+    PAUSE.set(Some((Phase::Planned, &["-c", CHURN, "peer"])));
+    REPEATS.set(2);
+    // Expired and unreachable: only a collection that goes on to expire touches it.
+    std::fs::write(root.join("stale"), "stale\n")?;
+    let loose = String::from_utf8(git(root, &["hash-object", "-w", "stale"]))?;
+    let (prefix, suffix) = loose.trim_end().split_at(2);
+    let copy = root.join(".git/objects").join(prefix).join(suffix);
+    let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+    std::fs::File::open(&copy)?.set_times(std::fs::FileTimes::new().set_modified(past))?;
+    assert_eq!(gc(root)?, crate::ExitStatus::Success);
+    assert!(PAUSE.take().is_none() && REPEATS.get() == 0, "gc stopped replanning early");
+    // The fallback publishes a pack and removes no copy.
+    assert!(copy.exists());
+    git(root, &["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+#[test]
+fn gc_falls_back_when_its_sources_keep_changing_before_it_runs() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(root, &["commit", "-qm", "initial", "--allow-empty"]);
+    git(root, &["repack", "-ad"]);
+    git(root, &["commit", "-qm", "later", "--allow-empty"]);
+    const CHURN: &str = "alias.peer=!git commit -qm peer --allow-empty && git repack -adq";
+    PAUSE.set(Some((Phase::Refresh, &["-c", CHURN, "peer"])));
+    REPEATS.set(2);
+    assert_eq!(gc(root)?, crate::ExitStatus::Success);
+    assert!(PAUSE.take().is_none() && REPEATS.get() == 0, "gc stopped replanning early");
+    git(root, &["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+/// A repository with an expired unreachable commit, its tree and blob, and an
+/// expired blob that no peer touches.
+struct Expired {
+    fixture: crate::effects::claim::Claimed,
+    commit: String,
+    tree: String,
+    blob: String,
+    other: String,
+}
+
+impl Expired {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let fixture = crate::effects::claim::Claimed::scratch(None)?;
+        let root = fixture.path();
+        git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+        git(root, &["commit", "-qm", "initial", "--allow-empty"]);
+        let line = |args: &[&str]| -> Result<String, std::string::FromUtf8Error> {
+            Ok(String::from_utf8(git(root, args))?.trim_end().to_owned())
+        };
+        std::fs::write(root.join("payload"), "payload\n")?;
+        let blob = line(&["hash-object", "-w", "payload"])?;
+        git(root, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},file")]);
+        let tree = line(&["write-tree"])?;
+        let commit = line(&["commit-tree", "-m", "dangling", &tree])?;
+        git(root, &["update-index", "--force-remove", "file"]);
+        std::fs::write(root.join("payload"), "other\n")?;
+        let other = line(&["hash-object", "-w", "payload"])?;
+        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        for id in [&commit, &tree, &blob, &other] {
+            set_modified(root, id, past)?;
+        }
+        Ok(Self { fixture, commit, tree, blob, other })
+    }
+
+    fn prune(&self, point: &'static str, peer: impl FnOnce(&Path) + 'static) -> fori_core::Result<crate::ExitStatus> {
+        let root = self.fixture.path().to_owned();
+        crate::prune::PEERS.with_borrow_mut(|peers| peers.push((point, Box::new(move || peer(&root)))));
+        let result = crate::options::dispatch(
+            &["-C".into(), self.fixture.path().as_os_str().to_owned(), "prune".into(), "--expire=2.weeks.ago".into()],
+            &mut std::io::sink(),
+        );
+        assert!(crate::prune::PEERS.with_borrow(Vec::is_empty), "prune did not reach {point}");
+        result
+    }
+
+    fn has(&self, id: &str) -> bool {
+        loose(self.fixture.path(), id).exists()
+    }
+}
+
+fn loose(root: &Path, id: &str) -> PathBuf {
+    let (prefix, suffix) = id.split_at(2);
+    root.join(".git/objects").join(prefix).join(suffix)
+}
+
+fn set_modified(root: &Path, id: &str, time: std::time::SystemTime) -> std::io::Result<()> {
+    std::fs::File::open(loose(root, id))?.set_times(std::fs::FileTimes::new().set_modified(time))
+}
+
+#[test]
+fn prune_replans_around_what_a_peer_makes_reachable() -> Result<(), Box<dyn std::error::Error>> {
+    let r = Expired::new()?;
+    let id = r.commit.clone();
+    assert_eq!(
+        r.prune("planned", move |root| drop(git(root, &["update-ref", "refs/tags/peer", &id])))?,
+        crate::ExitStatus::Success
+    );
+    assert!(r.has(&r.commit) && r.has(&r.tree) && r.has(&r.blob) && !r.has(&r.other), "ref");
+
+    // While the roots are being read, and after.
+    for point in ["planned", "read"] {
+        let r = Expired::new()?;
+        let entry = format!("100644,{},file", r.blob);
+        let add = move |root: &Path| drop(git(root, &["update-index", "--add", "--cacheinfo", &entry]));
+        assert_eq!(r.prune(point, add)?, crate::ExitStatus::Success);
+        assert!(r.has(&r.blob) && !r.has(&r.commit) && !r.has(&r.other), "index entry at {point}");
+    }
+
+    let r = Expired::new()?;
+    let id = r.commit.clone();
+    let add = move |root: &Path| drop(git(root, &["worktree", "add", "-q", "--detach", "linked", &id]));
+    assert_eq!(r.prune("planned", add)?, crate::ExitStatus::Success);
+    assert!(r.has(&r.commit) && r.has(&r.blob) && !r.has(&r.other), "worktree");
+
+    // Added while the roots were read, at a commit whose tree is already live.
+    let r = Expired::new()?;
+    let root = r.fixture.path();
+    let old = String::from_utf8(git(root, &["commit-tree", "-m", "old", "HEAD^{tree}"]))?.trim_end().to_owned();
+    set_modified(root, &old, std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800))?;
+    let id = old.clone();
+    let add = move |root: &Path| drop(git(root, &["worktree", "add", "-q", "--detach", "linked", &id]));
+    assert_eq!(r.prune("read", add)?, crate::ExitStatus::Success);
+    assert!(r.has(&old) && !r.has(&r.other), "worktree added during the read");
+
+    // A writer that reuses an object refreshes its time: keep it and what it names.
+    let r = Expired::new()?;
+    let id = r.tree.clone();
+    let touch = move |root: &Path| set_modified(root, &id, std::time::SystemTime::now()).expect("rewrite tree");
+    assert_eq!(r.prune("settled", touch)?, crate::ExitStatus::Success);
+    assert!(r.has(&r.tree) && r.has(&r.blob) && !r.has(&r.commit) && !r.has(&r.other), "rewritten");
+    Ok(())
+}
+
+#[test]
+fn prune_waits_for_a_pending_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let r = Expired::new()?;
+    let id = r.commit.clone();
+    let prepare = move |root: &Path| {
+        let lock = root.join(".git/refs/tags/peer.lock");
+        std::fs::write(&lock, format!("{id}\n")).expect("prepare reference");
+        let published = lock.with_extension("");
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::fs::rename(lock, published).expect("publish reference");
+        });
+    };
+    assert_eq!(r.prune("planned", prepare)?, crate::ExitStatus::Success);
+    assert!(r.has(&r.commit) && r.has(&r.tree) && !r.has(&r.other));
+
+    // One that stays pending stops the removal.
+    let r = Expired::new()?;
+    let stuck = |root: &Path| std::fs::write(root.join(".git/refs/tags/peer.lock"), "").expect("hold reference");
+    assert!(r.prune("planned", stuck).is_err());
+    assert!(r.has(&r.commit) && r.has(&r.other));
+    Ok(())
+}
+
+#[test]
+fn prune_waits_for_a_pack_to_get_its_index() -> Result<(), Box<dyn std::error::Error>> {
+    let r = Expired::new()?;
+    let root = r.fixture.path();
+    git(root, &["repack", "-adq"]);
+    let idx = super::catalogs::<fori_core::Sha1>(&root.join(".git/objects/pack"))?
+        .pop()
+        .expect("pack")
+        .path
+        .with_extension("idx");
+    let aside = idx.with_extension("later");
+    std::fs::rename(&idx, &aside)?;
+    let install = move |_: &Path| {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::fs::rename(aside, idx).expect("install index");
+        });
+    };
+    assert_eq!(r.prune("scanned", install)?, crate::ExitStatus::Success);
+    assert!(!r.has(&r.other));
+    Ok(())
+}
+
+#[test]
+fn retention_reads_registrations_that_change_under_the_scan() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::fsck::RACE;
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path().to_owned();
+    git(&root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&root, &["commit", "-qm", "initial", "--allow-empty"]);
+    git(&root, &["worktree", "add", "-q", "--detach", "linked"]);
+    git(&root.join("linked"), &["commit", "-qm", "linked only", "--allow-empty"]);
+    let tree = String::from_utf8(git(&root, &["rev-parse", "HEAD^{tree}"]))?;
+    let dangling = String::from_utf8(git(&root, &["commit-tree", "-m", "added late", tree.trim_end()]))?;
+    let head = |dir: &Path| -> Result<fori_core::Id<fori_core::Sha1>, Box<dyn std::error::Error>> {
+        Ok(fori_core::Id::parse(git(dir, &["rev-parse", "HEAD"]).trim_ascii_end())?)
+    };
+    let mut out = std::io::sink();
+    let ctx = crate::Context {
+        repo: fori_repo::Repository::discover(&root, &[])?,
+        out: &mut out,
+        cwd: root.clone(),
+        optional_locks: false,
+        overrides: Vec::new(),
+        git_dir: None,
+        storage: Default::default(),
+        author_env: None,
+        paging: false,
+    };
+    let objects = ctx.objects::<fori_core::Sha1>()?;
+
+    // Gone while it is scanned and back as the same directory, as a new
+    // registration that reuses the inode would be.
+    let registration = root.join(".git/worktrees/linked");
+    let away = root.join(".git/retired");
+    let (from, to) = (registration.clone(), away.clone());
+    RACE.with_borrow_mut(|race| {
+        race.push_back(Box::new(|| ()));
+        race.push_back(Box::new(move || std::fs::rename(from, to).expect("retire registration")));
+        race.push_back(Box::new(move || std::fs::rename(away, registration).expect("restore registration")));
+    });
+    let roots = crate::prune::roots(&ctx, &objects)?;
+    assert!(roots.contains(&head(&root.join("linked"))?), "reappeared worktree was not read");
+
+    // Added after every listed worktree was scanned.
+    let (dir, id) = (root.clone(), dangling.trim_end().to_owned());
+    RACE.with_borrow_mut(|race| {
+        race.push_back(Box::new(|| ()));
+        race.push_back(Box::new(|| ()));
+        race.push_back(Box::new(move || {
+            git(&dir, &["worktree", "add", "-q", "--detach", "added", &id]);
+        }));
+    });
+    let roots = crate::prune::roots(&ctx, &objects)?;
+    assert!(roots.contains(&fori_core::Id::parse(dangling.trim_end().as_bytes())?), "added worktree was not read");
+    Ok(())
+}
+
+#[test]
+fn expiry_with_nothing_due_ignores_a_locked_table_list() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path();
+    git(root, &["init", "-q", "-b", "main", "--ref-format=reftable"]);
+    git(root, &["commit", "-qm", "initial", "--allow-empty"]);
+    std::fs::write(root.join(".git/reftable/tables.list.lock"), "")?;
+    let status = crate::options::dispatch(
+        &["-C".into(), root.as_os_str().to_owned(), "reflog".into(), "expire".into(), "--all".into()],
+        &mut std::io::sink(),
+    )?;
+    assert_eq!(status, crate::ExitStatus::Success);
+    Ok(())
+}
+
+#[test]
+fn prune_packed_leaves_the_shared_fanout() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = crate::effects::claim::Claimed::scratch(None)?;
+    let root = fixture.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(root, &["commit", "-qm", "initial", "--allow-empty"]);
+    let tip = String::from_utf8(git(root, &["rev-parse", "HEAD"]))?;
+    let (prefix, suffix) = tip.trim_ascii_end().split_at(2);
+    let fanout = root.join(".git/objects").join(prefix);
+    assert_eq!(std::fs::read_dir(&fanout)?.count(), 1);
+    git(root, &["pack-objects", "--all", ".git/objects/pack/pack"]);
+    let status = crate::options::dispatch(
+        &["-C".into(), root.as_os_str().to_owned(), "prune-packed".into()],
+        &mut std::io::sink(),
+    )?;
+    assert_eq!(status, crate::ExitStatus::Success);
+    assert!(!fanout.join(suffix).exists() && fanout.is_dir());
+    git(root, &["fsck", "--full", "--strict"]);
+    Ok(())
 }
 
 #[test]
@@ -203,7 +526,8 @@ fn recheck_between_unlinks() -> Result<(), Box<dyn std::error::Error>> {
         );
         assert!(AFTER_INDEX.take().is_none(), "missed {action}: {result:?}");
         assert_eq!(result.is_err(), action == "replacement");
-        assert!(!old.with_extension("idx").exists());
+        // The pack stays, so it stays indexed.
+        assert!(old.with_extension("idx").exists() && !old.with_extension("idx-retiring").exists());
         assert_eq!(std::fs::read(old)?, bytes);
         git(&root, &["fsck", "--full"]);
         std::fs::remove_dir_all(&root)?;

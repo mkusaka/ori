@@ -107,6 +107,10 @@ pub trait RefStore<H: HashKind> {
     fn reflog_names(&self) -> Result<Vec<Vec<u8>>>;
     fn reflog_exists(&self, name: RefName<'_>) -> Result<bool>;
     fn prune_log(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()>;
+    /// Plan ordinary expiry from the image protected by the backend's writer locks.
+    fn expire_log(&self, _name: RefName<'_>, _plan: &mut crate::LogPlanner<'_, H>) -> Result<()> {
+        Err(Error::unsupported("locked reflog expiry"))
+    }
     /// Also install the last retained log entry as the direct ref under the same lock.
     /// Empty logs and symbolic references leave the ref unchanged.
     fn prune_log_update(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()>;

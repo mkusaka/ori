@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 
 from overlap import FORI, GIT, Repo, build_trace, check, require_dynamic
 from upkeep_faults import locks, private_stamp, receipts, verify
@@ -138,6 +139,36 @@ def accepted(base, seed, trace, table, names, tip, case, cmd, peer):
     print('PASS nonverbose log control', case, flush=True)
 
 
+def replan_age_cut(base, seed, trace, table, tip):
+    r = Repo(base, FORI, trace, table, seed=seed)
+    r.git('config gc.reflogExpire 2.weeks.ago')
+    r.git('config gc.reflogExpireUnreachable never')
+    r.env['GIT_COMMITTER_DATE'] = f'{int(time())} +0000'
+    gate = 'reftable/tables.list.lock' if table else 'refs/heads/main.lock'
+    peer = 'update-ref -m peer refs/heads/main ' + tip
+    result = r.overlap('reflog expire main', 'create ' + gate, peer, pause_candidate=True,
+                       expected_status=0, expected_stdout=b'')
+    check(result == (0, 0) and not r.errors and not r.gated_stderr, (result, r.errors, r.gated_stderr))
+    check(r.oid('main') == tip and r.git('reflog show --format=%gs main') == b'peer', 'lost the late row or retained an expired row')
+    check(not locks(r), 'leaked expiry lock')
+    r.git('fsck --full --strict')
+    print('PASS age-based expiry replans a late append under lock', flush=True)
+
+
+def expire_retired_worktree(base, seed, trace, table):
+    r = Repo(base, FORI, trace, table, seed=seed)
+    r.git('worktree add --detach -q ../peer')
+    r.git('config gc.reflogExpire 2.weeks.ago')
+    r.git('config gc.reflogExpireUnreachable never')
+    gate = 'worktrees/peer/' + ('reftable/tables.list.lock' if table else 'HEAD.lock')
+    result = r.overlap('reflog expire --all', 'create ' + gate, 'worktree remove ../peer', pause_candidate=True,
+                       expected_status=0, expected_stdout=b'')
+    check(result == (0, 0) and not r.errors and not r.gated_stderr, (result, r.errors, r.gated_stderr))
+    check(not (r.dot / 'worktrees/peer').exists() and not locks(r), 'expiry resurrected a removed registration')
+    r.git('fsck --full --strict')
+    print('PASS expiry skips a retired worktree without recreating it', flush=True)
+
+
 def invalid_path(base, seed, part):
     r = Repo(base, FORI, {}, False, seed=seed)
     r.git('branch nested/peer')
@@ -187,6 +218,8 @@ def run(base, kind, native):
             invalid_path(base / part, seed, part)
     trace = build_trace(base)
     require_dynamic(FORI, trace, base)
+    replan_age_cut(base / 'age-replan', seed, trace, table, tip)
+    expire_retired_worktree(base / 'retired-worktree', seed, trace, table)
     for case, cmd in COMMANDS.items():
         if case != 'all-keep':
             contested(base / case, seed, trace, table, names, tip, case, cmd)

@@ -666,7 +666,7 @@ pub(super) fn pack_refs(ctx: &mut Context<'_>, auto: bool, task: Option<&str>) -
     }
     fori_core::trace::builtin("pack-refs", &args);
     // Maintenance reports a failed foreground task, not the child builtin's fatal status.
-    match (task, refs::pack(ctx, &args)) {
+    match (task, refs::pack_maintenance(ctx, &args)) {
         (Some(name), Err(err)) if !matches!(err.reason(), Reason::Unsupported(_)) => {
             let _ = report(format_args!("error: task '{name}' failed: {err}"));
             Ok(ExitStatus::Failure)

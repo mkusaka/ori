@@ -898,15 +898,63 @@ fn finish_collection<H: HashKind>(
     let limit = number(ctx, "gc.autopacklimit", 50)?;
     let bytes = size(ctx, "gc.bigpackthreshold")?;
     let auto_limit = if opts.auto && bytes != 0 { usize::try_from(limit).ok() } else { None };
+    let incremental = !retain
+        && !external
+        && opts.expiry != u64::MAX
+        && opts.archive.is_none()
+        && !opts.aggressive
+        && opts.keep_largest.is_none()
+        && cfg.raw("gc.recentobjectshook").is_none()
+        && cfg.raw("gc.repackfilter").is_none()
+        && !crate::fsck::has_promisor(ctx)?;
+    let preserve_busy = |ctx: &Context<'_>| {
+        let _phase = fori_core::trace::region("fori-gc", "retain contended packs");
+        let store = ctx.objects::<H>()?;
+        prune::roots(ctx, &store)?;
+        // This repack only advertises loose objects; it cannot retire a pack or
+        // transfer prune authority from a superseded inventory.
+        repack::retain_loose::<H>(ctx)
+    };
     let prepare = |ctx: &Context<'_>, plan_expiry| {
-        let bases = match (opts.auto, opts.keep_largest) {
-            (false, Some(true)) => repack::BasePacks::Largest,
-            (false, Some(false)) => repack::BasePacks::None,
-            _ if bytes == 0 => repack::BasePacks::None,
-            _ => repack::BasePacks::Threshold { bytes, auto_limit },
-        };
         let limit = opts.cruft.then_some(opts.cruft_limit);
-        repack::gc::<H>(ctx, full, limit, opts.aggressive, opts.expiry, plan_expiry, bases)
+        let pack_dir = ctx.repo.layout.objects_dir.join("pack");
+        let mut retries = 2;
+        loop {
+            let bases = match (opts.auto, opts.keep_largest) {
+                (false, Some(true)) => repack::BasePacks::Largest,
+                (false, Some(false)) => repack::BasePacks::None,
+                _ if bytes == 0 => repack::BasePacks::None,
+                _ => repack::BasePacks::Threshold { bytes, auto_limit },
+            };
+            match repack::gc::<H>(ctx, full, limit, opts.aggressive, opts.expiry, plan_expiry, bases) {
+                Err(e)
+                    if retries > 0
+                        && ctx.repo.config.raw("gc.recentobjectshook").is_none()
+                        && (repack::inventory_changed(&e)
+                            || matches!(e.reason(), fori_core::Reason::Io { path, source, .. }
+                    if path.parent() == Some(pack_dir.as_path()) && source.kind() == std::io::ErrorKind::NotFound)) =>
+                {
+                    retries -= 1
+                }
+                Err(e) if incremental && repack::inventory_changed(&e) => return preserve_busy(ctx),
+                result => return result,
+            }
+        }
+    };
+    let refresh = |ctx: &Context<'_>, prepared: &mut repack::Prepared<H>, projected| {
+        let mut retries = 2;
+        loop {
+            #[cfg(test)]
+            repack::tests::pause(repack::tests::Phase::Refresh, ctx.repo.layout.worktree.as_deref());
+            match prepared.check_sources() {
+                Err(err) if retries > 0 && !retain && opts.expiry != u64::MAX && repack::source_changed(&err) => {
+                    retries -= 1;
+                    *prepared = prepare(ctx, projected)?;
+                }
+                Err(err) if incremental && repack::source_changed(&err) => *prepared = preserve_busy(ctx)?,
+                result => return result,
+            }
+        }
     };
     let mut plan_expiry = expire_logs;
     // Precious repositories still maintain refs, reflogs and the commit graph.
@@ -969,8 +1017,8 @@ fn finish_collection<H: HashKind>(
         Ok(())
     };
     check_roots(ctx, direct_pid.as_ref())?;
-    if let Some((prepared, ..)) = &objects {
-        prepared.check_sources()?;
+    if let Some((prepared, ..)) = &mut objects {
+        refresh(ctx, prepared, plan_expiry)?;
     }
     let announce = |detached: bool| {
         let where_ = if detached { " in background" } else { "" };
@@ -1024,7 +1072,6 @@ fn finish_collection<H: HashKind>(
             && let Some((prepared, ..)) = &mut objects
         {
             check_roots(ctx, direct_pid.as_ref())?;
-            prepared.check_sources()?;
             *prepared = prepare(ctx, false).map_err(|err| match err.reason() {
                 fori_core::Reason::Unsupported(_) => Error::invalid("repository changed during maintenance"),
                 _ => err,
@@ -1093,14 +1140,37 @@ fn finish_collection<H: HashKind>(
     };
     let owned = || check_owner(Some(&pid));
     let result = (|| {
-        if let Some((prepared, mut horizon, temporary)) = objects {
-            check_roots(ctx, Some(&pid))?;
-            let status = prepared.run(ctx, Some(&mut horizon))?;
+        if let Some((mut prepared, mut horizon, temporary)) = objects {
+            let mut retries = 2;
+            let mut sweep;
+            let status = loop {
+                check_roots(ctx, Some(&pid))?;
+                sweep = prepared.retires();
+                match prepared.run(ctx, Some(&mut horizon)) {
+                    // Keep the original loose-object horizon, but read actual roots after
+                    // foreground expiry. Never replay an external hook or archive work.
+                    Err(err)
+                        if retries > 0
+                            && !retain
+                            && !external
+                            && opts.expiry != u64::MAX
+                            && ctx.repo.config.raw("gc.recentobjectshook").is_none()
+                            && repack::inventory_changed(&err) =>
+                    {
+                        retries -= 1;
+                        prepared = prepare(ctx, false)?;
+                    }
+                    Err(err) if sweep && incremental && repack::inventory_changed(&err) => {
+                        prepared = preserve_busy(ctx)?;
+                    }
+                    result => break result?,
+                }
+            };
             if status != ExitStatus::Success {
                 return Ok(status);
             }
             owned()?;
-            if !retain && !external && opts.expiry != 0 {
+            if sweep && !retain && !external && opts.expiry != 0 {
                 let status = horizon.prune(ctx, opts.expiry)?;
                 if status != ExitStatus::Success {
                     return Ok(status);

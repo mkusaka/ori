@@ -456,10 +456,13 @@ fn log_files(root: &Path, private: Option<bool>, out: &mut Vec<Vec<u8>>) -> Resu
 
 impl<H: HashKind> RefStore<H> for Files<H> {
     fn prune_log(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()> {
-        self.cut_log(name, cut, rewrite, false)
+        self.cut_log(name, crate::log::LogEdit::Fixed(cut), rewrite, false)
     }
     fn prune_log_update(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()> {
-        self.cut_log(name, cut, rewrite, true)
+        self.cut_log(name, crate::log::LogEdit::Fixed(cut), rewrite, true)
+    }
+    fn expire_log(&self, name: RefName<'_>, plan: &mut crate::LogPlanner<'_, H>) -> Result<()> {
+        self.cut_log(name, crate::log::LogEdit::Expire(plan), false, false)
     }
 
     fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
@@ -516,7 +519,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
         let mut bytes = Vec::new();
         file.take(stamp.len().saturating_add(1)).read_to_end(&mut bytes).map_err(read)?;
         if bytes.len() as u64 != stamp.len() {
-            return Err(Error::invalid("reflog changed while reading"));
+            return Err(read(io::Error::new(io::ErrorKind::Interrupted, "reflog changed while reading")));
         }
         Ok(crate::Reflog::from_bytes(bytes))
     }

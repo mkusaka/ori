@@ -196,7 +196,7 @@ fn plan_roots<H: HashKind>(
         roots.record(Source::Recent, id);
     }
     // Roots of a repeated scan only add to those found before.
-    let scan = fsck::while_registered(&ctx.repo.layout, || {
+    let scan = fsck::retry_root_scan(&ctx.repo.layout, || {
         read_roots(ctx, store, expire_logs, &mut roots, incremental.as_deref_mut())
     });
     roots.finish(scan)
@@ -215,13 +215,16 @@ fn read_roots<H: HashKind>(
     let dirs = fsck::worktrees(layout)?;
     let changed = || Error::invalid("worktree changed during retention scan");
     let generations =
-        dirs[1..].iter().map(|dir| fsck::worktree_id(dir)?.ok_or_else(changed)).collect::<Result<Vec<_>>>()?;
-    fsck::retention_roots(ctx, &dirs, !expire_logs, |id, source| roots.record(source, id))?;
+        dirs[1..].iter().map(|dir| Ok((dir.as_path(), fsck::worktree_id(dir)?))).collect::<Result<HashMap<_, _>>>()?;
+    #[cfg(test)]
+    fsck::race_point();
+    let mut vanished = HashSet::new();
+    fsck::retention_roots(ctx, &dirs, !expire_logs, Some(&mut vanished), |id, source| roots.record(source, id))?;
     let mut reader = store.reader();
-    for (i, dir) in dirs.into_iter().enumerate() {
-        operation_ids(&dir, roots)?;
+    let mut scan = |dir: &Path| -> Result<()> {
+        operation_ids(dir, roots)?;
         // Root refs may have no loose file (e.g. AUTO_MERGE in reftable).
-        let refs = fsck::worktree_refs::<H>(layout, &dir);
+        let refs = fsck::worktree_refs::<H>(layout, dir);
         // GC expires logs before repacking. Project the same cuts for planning
         // without changing a log yet. Actual prune always rereads every root.
         if let Some(policy) = &expiry {
@@ -230,8 +233,8 @@ fn read_roots<H: HashKind>(
                 if dir != layout.git_dir && key.split_scope().0 == fori_refs::Scope::Shared {
                     continue;
                 }
-                let cut = policy.cut_with_history(ctx, refs.as_ref(), key, &mut history)?;
                 let log = refs.reflog_for_edit(key)?;
+                let cut = policy.cut_for_image(ctx, refs.as_ref(), key, &log, &mut history)?;
                 for (pos, entry) in log.checked_entries().rev().enumerate() {
                     let entry = entry?;
                     if !cut.removes(pos, &entry) {
@@ -272,11 +275,45 @@ fn read_roots<H: HashKind>(
             roots.record(source, id);
             Ok(())
         };
-        fsck::index_roots(store, &dir, &index, &mut visit)?;
+        fsck::index_roots(store, dir, &index, &mut visit)?;
         if dir == layout.git_dir && layout.index_file != index {
-            fsck::index_roots(store, &dir, &layout.index_file, visit)?;
+            fsck::index_roots(store, dir, &layout.index_file, visit)?;
         }
-        if i != 0 && fsck::worktree_id(&dir)? != Some(generations[i - 1]) {
+        Ok(())
+    };
+    for (i, dir) in dirs.iter().enumerate() {
+        let peer = i != 0 && dir != &layout.git_dir;
+        let before = if peer { fsck::worktree_id(dir)? } else { None };
+        if peer && before.is_none() {
+            vanished.insert(dir.clone());
+            continue;
+        }
+        let result = scan(dir);
+        if peer {
+            let after = fsck::worktree_id(dir)?;
+            if after.is_none()
+                && result.as_ref().is_err_and(|e| {
+                    e.is_not_found()
+                        && matches!(e.reason(), fori_core::Reason::Io { path, .. } if path.starts_with(dir))
+                })
+            {
+                vanished.insert(dir.clone());
+                continue;
+            }
+            if after.is_some() && after != before {
+                return Err(changed());
+            }
+        }
+        result?;
+    }
+    // A new unscanned registration is not interchangeable with one that went away.
+    // Re-list even after a disappearance; only a retired registration may be dropped.
+    // A skipped one that is back is unread, even under the same inode.
+    #[cfg(test)]
+    fsck::race_point();
+    for dir in &fsck::worktrees(layout)?[1..] {
+        let id = fsck::worktree_id(dir)?.ok_or_else(changed)?;
+        if vanished.contains(dir) || generations.get(dir.as_path()).copied().flatten() != Some(id) {
             return Err(changed());
         }
     }
@@ -1229,15 +1266,16 @@ pub(super) fn recent<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> 
 
 // A prepared update can already have validated its target without publishing
 // a ref or reflog entry. Its reservation, not the draft contents, is the signal.
-fn check_ref_writers(ctx: &Context<'_>) -> Result<()> {
+fn ref_drafts(ctx: &Context<'_>) -> Result<Vec<PathBuf>> {
     let layout = &ctx.repo.layout;
-    let busy = || Error::invalid("cannot prune during a reference transaction");
+    let mut found = Vec::new();
     let mut pending = Vec::new();
     for dir in fsck::worktrees(layout)? {
         match layout.ref_storage {
             fori_repo::RefStorage::Reftable => {
-                if Stamp::get(&dir.join("reftable/tables.list.lock"))?.is_some() {
-                    return Err(busy());
+                let lock = dir.join("reftable/tables.list.lock");
+                if Stamp::get(&lock)?.is_some() {
+                    found.push(lock);
                 }
             }
             fori_repo::RefStorage::Files => {
@@ -1245,8 +1283,9 @@ fn check_ref_writers(ctx: &Context<'_>) -> Result<()> {
                 for lock in
                     ["HEAD.lock", "packed-refs.lock", "CHERRY_PICK_HEAD.lock", "REVERT_HEAD.lock", "REBASE_HEAD.lock"]
                 {
-                    if Stamp::get(&dir.join(lock))?.is_some() {
-                        return Err(busy());
+                    let lock = dir.join(lock);
+                    if Stamp::get(&lock)?.is_some() {
+                        found.push(lock);
                     }
                 }
                 pending.push(dir.join("refs"));
@@ -1263,19 +1302,17 @@ fn check_ref_writers(ctx: &Context<'_>) -> Result<()> {
         for entry in fs::read_dir(&dir).map_err(|e| Error::io("list refs", &dir, e))? {
             let entry = entry.map_err(|e| Error::io("list refs", &dir, e))?;
             if entry.file_name().as_bytes().ends_with(b".lock") {
-                return Err(busy());
+                found.push(entry.path());
             }
             if entry.file_type().map_err(|e| Error::io("stat ref", entry.path(), e))?.is_dir() {
                 pending.push(entry.path());
             }
         }
     }
-    Ok(())
+    Ok(found)
 }
 
-// A writer can have stored blobs that only its unpublished index mentions.
-// Don't parse its draft: it can still be empty or partially written.
-fn index_generations(ctx: &Context<'_>) -> Result<Vec<(PathBuf, Option<Stamp>)>> {
+fn index_paths(ctx: &Context<'_>) -> Result<Vec<PathBuf>> {
     let layout = &ctx.repo.layout;
     let mut paths = fsck::worktrees(layout)?;
     for path in &mut paths {
@@ -1284,18 +1321,55 @@ fn index_generations(ctx: &Context<'_>) -> Result<Vec<(PathBuf, Option<Stamp>)>>
     paths.push(layout.index_file.clone());
     paths.sort_unstable();
     paths.dedup();
-    paths
-        .into_iter()
-        .map(|path| {
-            let mut lock = path.as_os_str().to_owned();
-            lock.push(".lock");
-            if Stamp::get(Path::new(&lock))?.is_some() {
-                return Err(Error::invalid("cannot prune while an index is locked"));
-            }
-            let stamp = Stamp::get(&path)?;
-            Ok((path, stamp))
-        })
-        .collect()
+    Ok(paths)
+}
+
+fn published_indexes(ctx: &Context<'_>) -> Result<Vec<(PathBuf, Option<Stamp>)>> {
+    index_paths(ctx)?.into_iter().map(|path| Stamp::get(&path).map(|stamp| (path, stamp))).collect()
+}
+
+// A writer can have stored blobs that only its unpublished index mentions.
+// Don't parse its draft: it can still be empty or partially written.
+fn index_generations(ctx: &Context<'_>) -> Result<()> {
+    let layout = &ctx.repo.layout;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    index_paths(ctx)?.into_iter().try_for_each(|path| {
+        let mut lock = path.as_os_str().to_owned();
+        lock.push(".lock");
+        let foreign = path != layout.index_file && path.parent() != Some(layout.git_dir.as_path());
+        wait_index_lock(Path::new(&lock), foreign.then_some(deadline))
+    })
+}
+
+fn wait_index_lock(path: &Path, deadline: Option<std::time::Instant>) -> Result<()> {
+    use std::time::{Duration, Instant};
+    while Stamp::get(path)?.is_some() {
+        let remaining = deadline.map_or(Duration::ZERO, |end| end.saturating_duration_since(Instant::now()));
+        if remaining.is_zero() {
+            return Err(Error::invalid(format!("cannot prune while an index is locked: '{}'", path.display())));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn foreign_index_reservation_can_finish_but_is_named_at_timeout() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let lock = Lock::take(&root.path().join("index"), fori_core::FileMode::Normal)?;
+    let path = lock.path().to_owned();
+    let error = wait_index_lock(&path, Some(Instant::now() + Duration::from_millis(15)))
+        .expect_err("a persistent reservation prevents prune");
+    assert!(error.to_string().contains(&path.display().to_string()));
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            drop(lock);
+        });
+        wait_index_lock(&path, Some(Instant::now() + Duration::from_secs(1)))
+    })
 }
 
 // Bound GC's later loose scan to the files present before repacking, plus
@@ -1510,10 +1584,17 @@ use liveness::{Marks, Walked};
 fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Option<Horizon<H>>) -> Result<ExitStatus> {
     let mut store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
-    crate::refs::verify_stores::<H>(ctx, false)?;
-    // Git's dry run does not load reachability roots until seeing a loose
-    // object. Keep write-side planning unchanged.
-    let defer_roots = opts.dry && opts.expiry != 0 && opts.tips.is_empty();
+    // For ordinary aged prune, an empty candidate inventory leaves only the
+    // separately verified prune-packed operation. No root decision is used there.
+    let aged_only = !opts.dry
+        && !opts.verbose
+        && (1..u64::MAX).contains(&opts.expiry)
+        && opts.tips.is_empty()
+        && ctx.repo.config.raw("gc.recentobjectshook").is_none();
+    if !aged_only {
+        crate::refs::verify_stores::<H>(ctx, false)?;
+    }
+    let defer_roots = aged_only || opts.dry && opts.expiry != 0 && opts.tips.is_empty();
     let mut pending = if defer_roots { Roots::empty() } else { plan_roots(ctx, &store, false, &[], None)? };
     let shallow = ctx.repo.layout.common_dir.join("shallow");
     let prior = Stamp::get(&shallow)?;
@@ -1544,7 +1625,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     if opts.expiry == 0 {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
-    let indexes = (!opts.dry).then(|| index_generations(ctx)).transpose()?;
+    if !opts.dry && !aged_only {
+        index_generations(ctx)?;
+    }
     let mut loose = 0;
     let mut possible = HashMap::new();
     let mut ordered = Vec::new();
@@ -1566,6 +1649,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         }
         Ok(())
     })?;
+    if aged_only {
+        if possible.is_empty() {
+            return prune_packed::duplicates::<H>(ctx, false);
+        }
+        crate::refs::verify_stores::<H>(ctx, false)?;
+        index_generations(ctx)?;
+    }
     if defer_roots && (loose != 0 || prior.is_some() || partial) {
         let mut normal = plan_roots(ctx, &store, false, &[], None)?;
         normal.ordinary.append(&mut pending.ordinary);
@@ -1594,8 +1684,17 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     if possible.is_empty() {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
+    // A peer installs or retires a pack one name at a time.
+    at("scanned");
+    let mut indexed = storage_roots(&store, &possible, partial, !opts.dry, &mut boundaries, &mut pending)?;
+    let patience = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !indexed && horizon.is_none() && std::time::Instant::now() < patience {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store = ctx.objects::<H>()?;
+        indexed = storage_roots(&store, &possible, partial, !opts.dry, &mut boundaries, &mut pending)?;
+    }
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
-    if !storage_roots(&store, &possible, partial, !opts.dry, &mut boundaries, &mut pending)? {
+    if !indexed {
         // Repack already published replacements and pruned verified duplicates.
         // Keep every loose copy if an unindexed pack could depend on it.
         if horizon.is_some() {
@@ -1669,9 +1768,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     if Stamp::get(&shallow)? != prior {
         return Err(Error::invalid("shallow boundary changed"));
     }
-    if !opts.dry && !victims.is_empty() {
-        check_ref_writers(ctx)?;
-    }
     live.mark(&store, roots(ctx, &store)?, &boundaries)?;
     victims.retain(|(id, _, _)| !live.contains(id));
     let removal = match &mut live {
@@ -1681,7 +1777,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     // Keep Git's enumeration order for reporting, independent of unlink order.
     for &(id, stamp, kind) in &victims {
         loose_path(root, id, &mut path)?;
-        if available.current(&path).is_none() || !stamp.matches(&path) {
+        if (opts.dry || opts.verbose) && (available.current(&path).is_none() || !stamp.matches(&path)) {
             return Err(Error::invalid("prune candidate changed"));
         }
         if opts.verbose || opts.dry {
@@ -1733,13 +1829,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         None
     };
     if !order.is_empty() {
-        check_ref_writers(ctx)?;
-        if indexes.as_ref() != Some(&index_generations(ctx)?) {
-            return Err(Error::invalid("index reachability changed during prune"));
-        }
+        at("planned");
+        settle(ctx, live, &victims, &boundaries)?;
+        at("settled");
     }
-    let removed_all = order.len() == loose;
-    let mut touched = prune_packed::Touched::default();
+    let mut removed = 0;
     for slot in order {
         let &(id, stamp, _) = victims.get(slot).ok_or_else(bad_plan)?;
         loose_path(root, id, &mut path)?;
@@ -1754,14 +1848,27 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         if reused.is_some_and(|pack| !pack.current()) {
             return Err(Error::invalid("verified pack changed during expiration"));
         }
-        let changed = || Error::invalid("prune candidate changed");
-        let dir = available.current(&path).ok_or_else(changed)?;
-        let checked = if stamp.matches(&path) { Ok(()) } else { Err(changed()) };
-        race::after_stamp(checked, || {
-            touched.unlink(&path, Some(&dir)).map_err(|e| Error::io("prune loose object", &path, e))
-        })?;
+        if live.contains(&id) {
+            continue;
+        }
+        let dir = available.current(&path);
+        // `None` is a copy that changed since it was planned.
+        let checked = if dir.is_some() && stamp.matches(&path) { Ok(()) } else { Err(None) };
+        match race::after_stamp(checked, || {
+            prune_packed::unlink_loose(&path, dir.as_ref()).map_err(|e| Some(Error::io("prune loose object", &path, e)))
+        }) {
+            Ok(()) => removed += 1,
+            Err(Some(e)) => return Err(e),
+            // Keep a rewritten object with all it names: users come before
+            // their dependencies in this order. A peer may have removed it.
+            Err(None) => {
+                if Stamp::get(&path)?.is_some() {
+                    live.mark(&store, vec![id], Some(&boundaries))?;
+                }
+            }
+        }
     }
-    touched.finish();
+    let removed_all = removed == loose;
     // Only retire boundaries actually unlinked here and still absent under lock.
     if let Some(mut lock) = guard {
         let fresh = ctx.objects::<H>()?;
@@ -1785,6 +1892,116 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     }
     // New arrivals were not part of this sweep and need not be checked for duplicates.
     if removed_all { Ok(ExitStatus::Success) } else { prune_packed::duplicates::<H>(ctx, opts.dry) }
+}
+
+/// Read the roots again until they agree on the victims. Marks only grow and
+/// nothing is added to the plan. A pending index or ref draft can name an old
+/// object without writing it, so each one seen must be published or dropped
+/// before the roots are read.
+fn settle<H: HashKind>(
+    ctx: &Context<'_>,
+    live: &mut Walked<H>,
+    victims: &[(Id<H>, Stamp, ObjectKind)],
+    bounds: &Boundaries<H>,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let count = |live: &Walked<H>| victims.iter().filter(|victim| !live.contains(&victim.0)).count();
+    for _ in 0..5 {
+        wait_drafts(ctx, deadline)?;
+        let mut seen = published_indexes(ctx)?;
+        let before = count(live);
+        let store = ctx.objects::<H>()?;
+        live.mark(&store, roots(ctx, &store)?, Some(bounds))?;
+        at("read");
+        // Writers replace an index faster than all roots can be read, so
+        // follow only the indexes replaced since. Some are replaced without
+        // pause: what is published after the last round is a later change.
+        let mut gone = false;
+        for _ in 0..3 {
+            let now = published_indexes(ctx)?;
+            if now == seen {
+                break;
+            }
+            let store = ctx.objects::<H>()?;
+            let mut added = Vec::new();
+            for (path, stamp) in &now {
+                if let Some(dir) = path.parent()
+                    && stamp.is_some()
+                    && !seen.iter().any(|(old, known)| old == path && known == stamp)
+                {
+                    let layout = &ctx.repo.layout;
+                    // A checkout or a new worktree can also have moved HEAD to an old commit.
+                    let head = || -> Result<Option<Id<H>>> {
+                        if *path == layout.index_file && dir != layout.git_dir {
+                            return Ok(None);
+                        }
+                        let refs = fsck::worktree_refs::<H>(layout, dir);
+                        Ok(refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id)
+                    };
+                    let index = fsck::index_roots(&store, dir, path, |id, _, _| {
+                        added.push(id);
+                        Ok(())
+                    });
+                    match index.and_then(|()| head()) {
+                        // Its worktree is being removed: list them all again.
+                        Err(e) if e.is_not_found() => gone = true,
+                        other => added.extend(other?),
+                    }
+                }
+            }
+            live.mark(&store, added, Some(bounds))?;
+            seen = now;
+        }
+        if count(live) == before && !gone {
+            return Ok(());
+        }
+    }
+    Err(Error::invalid("reachability kept changing during prune"))
+}
+
+/// Wait for the writers that hold a reservation now, not for later ones.
+fn wait_drafts(ctx: &Context<'_>, deadline: std::time::Instant) -> Result<()> {
+    use std::{
+        os::unix::fs::MetadataExt,
+        time::{Duration, Instant},
+    };
+    let held = |path: &Path| path.symlink_metadata().ok().map(|m| (m.dev(), m.ino()));
+    let mut drafts: Vec<_> = ref_drafts(ctx)?.into_iter().map(|path| (held(&path), path, false)).collect();
+    for mut path in index_paths(ctx)? {
+        path.as_mut_os_string().push(".lock");
+        drafts.push((held(&path), path, true));
+    }
+    let end = deadline.min(Instant::now() + Duration::from_secs(1));
+    loop {
+        drafts.retain(|(id, path, _)| id.is_some() && held(path) == *id);
+        let Some((_, path, index)) = drafts.first() else { return Ok(()) };
+        if Instant::now() >= end {
+            return Err(if *index {
+                Error::invalid(format!("cannot prune while an index is locked: '{}'", path.display()))
+            } else {
+                Error::invalid("cannot prune during a reference transaction")
+            });
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// What a test's peer does at a named point of this thread's prune.
+#[cfg(test)]
+type Peer = (&'static str, Box<dyn FnOnce()>);
+#[cfg(test)]
+thread_local! {
+    pub(super) static PEERS: std::cell::RefCell<Vec<Peer>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+fn at(_point: &str) {
+    #[cfg(test)]
+    {
+        let peer =
+            PEERS.with_borrow_mut(|peers| peers.iter().position(|peer| peer.0 == _point).map(|i| peers.remove(i)));
+        if let Some((_, peer)) = peer {
+            peer();
+        }
+    }
 }
 
 fn bad_plan() -> Error {

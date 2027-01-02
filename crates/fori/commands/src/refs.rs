@@ -183,7 +183,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some((cmd, tail)) if cmd == "verify" => verify::run(ctx, tail),
         Some((cmd, tail)) if cmd == "migrate" => migrate::run(ctx, tail),
         Some((cmd, tail)) if cmd == "list" => crate::for_each_ref::list_command(ctx, tail, "refs list"),
-        Some((cmd, tail)) if cmd == "optimize" => optimize(ctx, tail, "refs optimize"),
+        Some((cmd, tail)) if cmd == "optimize" => optimize(ctx, tail, "refs optimize", false),
         Some((cmd, tail)) if cmd == "exists" => crate::show_ref::exists(ctx, tail),
         Some((cmd, tail)) if cmd == "create" => change::run(ctx, change::Action::Create, tail),
         Some((cmd, tail)) if cmd == "update" => change::run(ctx, change::Action::Update, tail),
@@ -204,7 +204,7 @@ struct Pack {
 }
 
 pub(crate) fn pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    optimize(ctx, args, "pack-refs")
+    optimize(ctx, args, "pack-refs", false)
 }
 
 pub(super) fn pack_usage(out: &mut dyn std::io::Write, command: &str) -> Result<ExitStatus> {
@@ -224,7 +224,11 @@ pub(super) fn pack_usage(out: &mut dyn std::io::Write, command: &str) -> Result<
     Ok(ExitStatus::Success)
 }
 
-fn optimize(ctx: &mut Context<'_>, args: &[OsString], command: &str) -> Result<ExitStatus> {
+pub(crate) fn pack_maintenance(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    optimize(ctx, args, "pack-refs", true)
+}
+
+fn optimize(ctx: &mut Context<'_>, args: &[OsString], command: &str, maintenance: bool) -> Result<ExitStatus> {
     default_config(ctx)?;
     const FLAGS: &[&[u8]] = &[b"all", b"prune", b"auto", b"include", b"exclude"];
     let usage = || {
@@ -282,9 +286,23 @@ fn optimize(ctx: &mut Context<'_>, args: &[OsString], command: &str) -> Result<E
     if positional {
         return usage();
     }
-    let result = match ctx.repo.layout.format {
-        Format::Sha1 => options.apply::<Sha1>(ctx),
-        Format::Sha256 => options.apply::<Sha256>(ctx),
+    let tables = ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable;
+    let retry = maintenance && tables && ctx.repo.config.raw("reftable.locktimeout").is_none();
+    let start = std::time::Instant::now();
+    let result = loop {
+        let result = match ctx.repo.layout.format {
+            Format::Sha1 => options.apply::<Sha1>(ctx),
+            Format::Sha256 => options.apply::<Sha256>(ctx),
+        };
+        if !retry
+            || !result.as_ref().is_err_and(|e| matches!(e.reason(), fori_core::Reason::Locked(_)))
+            || start.elapsed() >= std::time::Duration::from_secs(1)
+        {
+            break result;
+        }
+        // The previous attempt released its list lock. A peer merging those tables
+        // needs that lock before it can publish and release the member locks.
+        std::thread::sleep(std::time::Duration::from_millis(5));
     };
     match result {
         Err(e)

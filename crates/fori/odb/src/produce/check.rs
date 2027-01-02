@@ -126,7 +126,11 @@ impl<H: HashKind> PackIndex<H> {
     pub(super) fn check_pinned(&self, file: &File) -> Result<()> {
         if let Some(source) = self.repack.get() {
             if source.stamp != self.stamp(file)? {
-                return Err(Error::corrupt("repack source changed"));
+                return Err(Error::io(
+                    "verify pack",
+                    &self.path,
+                    io::Error::new(io::ErrorKind::Interrupted, "repack source changed"),
+                ));
             }
             return Ok(());
         }
@@ -293,11 +297,15 @@ impl<H: HashKind> PackIndex<H> {
         }
         let mut trailer = H::Bytes::default();
         file.read_exact(trailer.as_mut()).map_err(io)?;
-        if digest.finish() != receipt.checksum
-            || trailer.as_ref() != receipt.checksum.as_bytes()
-            || before != self.stamp(&file)?
-        {
+        if digest.finish() != receipt.checksum || trailer.as_ref() != receipt.checksum.as_bytes() {
             return Err(Error::corrupt("replacement pack changed"));
+        }
+        if before != self.stamp(&file)? {
+            return Err(Error::io(
+                "verify pack",
+                &self.path,
+                io::Error::new(io::ErrorKind::Interrupted, "replacement pack changed"),
+            ));
         }
         Ok(())
     }

@@ -328,10 +328,13 @@ impl<H: HashKind> Reftable<H> {
 
 impl<H: HashKind> RefStore<H> for Reftable<H> {
     fn prune_log(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()> {
-        self.cut_log(name, cut, rewrite, false)
+        self.cut_log(name, crate::log::LogEdit::Fixed(cut), rewrite, false)
     }
     fn prune_log_update(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()> {
-        self.cut_log(name, cut, rewrite, true)
+        self.cut_log(name, crate::log::LogEdit::Fixed(cut), rewrite, true)
+    }
+    fn expire_log(&self, name: RefName<'_>, plan: &mut crate::LogPlanner<'_, H>) -> Result<()> {
+        self.cut_log(name, crate::log::LogEdit::Expire(plan), false, false)
     }
 
     fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {

@@ -71,12 +71,12 @@ commands/src/multi_pack_index/compact.rs .persist_new Lock::take*2 TempFile::new
 commands/src/mv.rs fs::renameat
 commands/src/mv/sparse/outgoing.rs fs::unlinkat
 commands/src/pack_objects/named.rs TempFile::new
-commands/src/prune.rs .unlink Lock::take fs::remove_file lock.commit writeln!
-commands/src/prune_packed.rs .unlink*4 fs::create_dir*5 fs::remove_dir fs::remove_dir_all*2 fs::remove_file*4 fs::rename*2 fs::symlink fs::write*4
-commands/src/repack.rs .persist*2 .persist_new .set_permissions TempFile::new*2 fs::create_dir fs::create_dir_all fs::remove_file*7 tmp.write_all
+commands/src/prune.rs Lock::take*2 fs::remove_file lock.commit writeln!
+commands/src/prune_packed.rs fs::create_dir*4 fs::remove_dir_all*2 fs::remove_file*3 fs::rename fs::symlink fs::write*3
+commands/src/repack.rs .persist*2 .persist_new .set_permissions TempFile::new*2 fs::create_dir fs::create_dir_all fs::hard_link fs::remove_file*7 fs::rename tmp.write_all
 commands/src/repack/cruft.rs .persist_new .set_modified TempFile::new temp.write_all
 commands/src/repack/rollup.rs Lock::take*4 fs::remove_file lock.commit writeln!
-commands/src/repack/tests.rs .set_modified fs::copy fs::create_dir*9 fs::remove_dir_all*7 fs::rename*2 fs::write*6
+commands/src/repack/tests.rs .set_modified*3 .set_times*2 fs::copy fs::create_dir*9 fs::remove_dir_all*7 fs::rename*7 fs::write*12
 commands/src/signature.rs TempFile::new*2 fs::remove_file temp.write_all
 commands/src/stage.rs fs::create_dir fs::remove_dir_all fs::rename fs::write*2
 commands/src/trace.rs TempFile::new file.write_all

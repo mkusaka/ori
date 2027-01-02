@@ -11,6 +11,7 @@ pub(crate) struct Policy<'a, H: HashKind> {
     objects: OnceCell<fori_odb::ObjectStore<H>>,
     explicit: [Option<u64>; 2],
     defaults: [u64; 2],
+    now: u64,
     // An exact name can only be shadowed by globs declared before its first occurrence.
     exact: BTreeMap<&'a [u8], (usize, [u64; 2])>,
     globs: Vec<Glob<'a>>,
@@ -63,12 +64,13 @@ impl<'a, H: HashKind> Policy<'a, H> {
         Self::from_config(&ctx.repo.config, explicit)
     }
 
-    fn from_config(config: &'a fori_repo::Config, explicit: [Option<u64>; 2]) -> Result<Self> {
+    pub(super) fn from_config(config: &'a fori_repo::Config, explicit: [Option<u64>; 2]) -> Result<Self> {
         let now = current_time()?;
         let mut policy = Self {
             objects: OnceCell::new(),
             explicit,
             defaults: [now.saturating_sub(90 * 86400), now.saturating_sub(30 * 86400)],
+            now,
             exact: BTreeMap::new(),
             globs: Vec::new(),
         };
@@ -166,6 +168,19 @@ impl<'a, H: HashKind> Policy<'a, H> {
         Ok(false)
     }
 
+    /// Never use the moving-image path for immediate expiry, which can consume a peer's new row.
+    pub(super) fn replan(&self, name: RefName<'_>) -> bool {
+        let [total, unreachable] = self.limits(name);
+        (1..self.now).contains(&total.max(unreachable))
+    }
+
+    /// A read-only no-op is safe without a reservation; a due row must be planned again under lock.
+    pub(super) fn might_expire(&self, name: RefName<'_>, log: &fori_refs::Reflog<H>) -> bool {
+        let [total, unreachable] = self.limits(name);
+        let cutoff = total.max(unreachable);
+        cutoff != 0 && log.checked_entries().any(|row| !row.is_ok_and(|row| row.timestamp >= cutoff))
+    }
+
     pub(super) fn needs_settings(&self, name: RefName<'_>) -> bool {
         // Git looks up a non-HEAD tip before comparing the limits, even
         // when every row expires. HEAD only walks for reachability.
@@ -188,6 +203,24 @@ impl<'a, H: HashKind> Policy<'a, H> {
             return Ok(LogCut::Before(total));
         }
         let log = refs.reflog_for_edit(name)?;
+        self.cut_for_image(ctx, refs, name, &log, walk)
+    }
+
+    pub(crate) fn cut_for_image<'p>(
+        &'p self,
+        ctx: &Context<'_>,
+        refs: &dyn RefStore<H>,
+        name: RefName<'_>,
+        log: &fori_refs::Reflog<H>,
+        walk: &mut Option<fori_history::History<'p, H>>,
+    ) -> Result<LogCut<H>> {
+        let [total, unreachable] = self.limits(name);
+        if total == u64::MAX {
+            return Ok(LogCut::All);
+        }
+        if total >= unreachable {
+            return Ok(LogCut::Before(total));
+        }
         let mut candidates = std::collections::BTreeSet::new();
         for entry in log.checked_entries() {
             let entry = entry?;

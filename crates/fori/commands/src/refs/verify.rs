@@ -100,7 +100,7 @@ fn table_name(raw: &[u8]) -> bool {
 
 pub(crate) fn verify<H: HashKind>(ctx: &Context<'_>, verbose: bool) -> Result<()> {
     // Maintenance must not inherit a diagnostic override from `refs verify`.
-    verify_with::<H>(ctx, verbose, Severity::Error)
+    crate::fsck::retry_root_scan(&ctx.repo.layout, || verify_with::<H>(ctx, verbose, Severity::Error))
 }
 
 fn verify_with<H: HashKind>(ctx: &Context<'_>, verbose: bool, bad_name: Severity) -> Result<()> {

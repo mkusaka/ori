@@ -305,40 +305,21 @@ pub(super) fn inspect_candidate<H: HashKind>(
     }
 }
 
-/// Keep a receipt only for directories where we actually removed a loose
-/// object. A pre-existing empty fanout may be a writer's staging target.
-#[derive(Default)]
-pub(super) struct Touched(std::collections::BTreeMap<PathBuf, (u64, u64)>);
-
-impl Touched {
-    pub(super) fn unlink(&mut self, path: &Path, checked: Option<&fs::Metadata>) -> io::Result<()> {
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        if self.0.contains_key(parent) {
-            return fs::remove_file(path);
-        }
-        let fresh;
-        let dir = if let Some(dir) = checked {
-            dir
-        } else {
-            fresh = parent.symlink_metadata()?;
-            &fresh
-        };
-        if !dir.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        fs::remove_file(path)?;
-        self.0.insert(parent.to_owned(), (dir.dev(), dir.ino()));
-        Ok(())
+/// Leave fanouts in place: a writer may already have selected the directory
+/// for a publication from a temporary object store, even while it is empty.
+pub(super) fn unlink_loose(path: &Path, checked: Option<&fs::Metadata>) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let fresh;
+    let dir = if let Some(dir) = checked {
+        dir
+    } else {
+        fresh = parent.symlink_metadata()?;
+        &fresh
+    };
+    if !dir.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
     }
-
-    pub(super) fn finish(self) {
-        for (path, identity) in self.0 {
-            if path.symlink_metadata().is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == identity) {
-                // Nonrecursive rmdir: another writer may have populated it.
-                let _ = fs::remove_dir(path);
-            }
-        }
-    }
+    fs::remove_file(path)
 }
 
 pub(super) fn duplicates<H: HashKind>(ctx: &mut Context<'_>, dry: bool) -> Result<ExitStatus> {
@@ -407,7 +388,6 @@ pub(super) fn duplicates_with<H: HashKind>(
     let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
     let mut path = PathBuf::new();
     let mut marker = PathBuf::new();
-    let mut touched = Touched::default();
     for (id, stamp, slot) in candidates {
         let hex = id.hex();
         let Some((prefix, name)) = hex.as_str().split_at_checked(2) else { continue };
@@ -434,12 +414,11 @@ pub(super) fn duplicates_with<H: HashKind>(
             && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none()
             && stamp.matches(&path)
             && pack.verified_unchanged()
-            && let Err(err) = touched.unlink(&path, None)
+            && let Err(err) = unlink_loose(&path, None)
         {
             crate::maintenance::report(format_args!("warning: cannot remove {}: {err}", path.display()))?;
         }
     }
-    touched.finish();
     Ok(ExitStatus::Success)
 }
 
@@ -449,35 +428,20 @@ mod tests {
     use fori_odb::{ObjectStore, PackOptions, ReceiveOptions, StoreOptions};
 
     #[test]
-    fn only_empty_unchanged_touched_fanouts() -> io::Result<()> {
+    fn loose_unlink_preserves_the_fanout_and_refuses_a_symlink() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!("fori-fanout-{}", std::process::id()));
         fs::create_dir(&root)?;
-        let mut touched = Touched::default();
-        for dir in ["aa", "bb", "cc", "dd"] {
-            let parent = root.join(dir);
-            fs::create_dir(&parent)?;
-            let path = parent.join("a".repeat(38));
-            if dir == "aa" {
-                assert!(touched.unlink(&path, None).is_err());
-                continue;
-            }
-            fs::write(&path, b"test")?;
-            touched.unlink(&path, None)?;
-        }
+        let parent = root.join("aa");
+        fs::create_dir(&parent)?;
+        let path = parent.join("a".repeat(38));
+        fs::write(&path, b"test")?;
+        unlink_loose(&path, None)?;
+        assert!(!path.exists() && parent.is_dir());
         let alias = root.join("alias");
-        std::os::unix::fs::symlink(root.join("aa"), &alias)?;
-        let peer = root.join("aa/peer");
-        fs::write(&peer, b"peer")?;
-        assert!(touched.unlink(&alias.join("peer"), None).is_err());
-        assert_eq!(fs::read(peer)?, b"peer");
-        fs::rename(root.join("bb"), root.join("saved"))?;
-        fs::create_dir(root.join("bb"))?;
-        fs::write(root.join("cc/new"), b"writer")?;
-        touched.finish();
-        assert!(root.join("aa").is_dir());
-        assert!(root.join("bb").is_dir());
-        assert_eq!(fs::read(root.join("cc/new"))?, b"writer");
-        assert!(!root.join("dd").exists());
+        std::os::unix::fs::symlink(&parent, &alias)?;
+        fs::write(&path, b"peer")?;
+        assert!(unlink_loose(&alias.join(path.file_name().expect("file name")), None).is_err());
+        assert_eq!(fs::read(path)?, b"peer");
         fs::remove_dir_all(root)
     }
 

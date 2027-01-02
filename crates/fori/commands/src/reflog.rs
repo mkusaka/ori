@@ -234,6 +234,7 @@ enum Prune {
 }
 
 enum Plan<H: HashKind> {
+    Expire,
     Ready(LogCut<H>),
     Delete(Selection),
 }
@@ -438,7 +439,17 @@ fn prune<H: HashKind>(
         let _ = writeln!(std::io::stderr().lock(), "usage: references specified along with --all");
         return Ok(ExitStatus::Usage);
     }
-    let policy = (!delete && !drop_log).then(|| expire::Policy::new(ctx, [expiry, unreachable])).transpose()?;
+    let policy = (!delete && !drop_log)
+        .then(|| expire::Policy::from_config(&ctx.repo.config, [expiry, unreachable]))
+        .transpose()?;
+    let locked_expiry = policy.is_some()
+        && !dry_run
+        && !verbose
+        && !rewrite
+        && !update
+        && !stale_fix
+        && expiry.is_none()
+        && unreachable.is_none();
     let mut settings_checked = false;
     let mut history = None;
     let mut stores = Vec::new();
@@ -456,7 +467,10 @@ fn prune<H: HashKind>(
         for (wt, current, store) in &stores {
             let changed = || Error::invalid("worktree changed during reflog collection");
             let generation = crate::fsck::worktree_id(&wt.dir)?;
-            let names = if dry_run {
+            let names = if dry_run || locked_expiry {
+                if generation.is_none() && !*current && !wt.is_main() {
+                    continue;
+                }
                 let Some(names) = wt.observe_refs(|| store.reflog_names())? else { continue };
                 names
             } else {
@@ -471,7 +485,8 @@ fn prune<H: HashKind>(
                 // A logs/ tree may contain placeholders left by other tools.
                 // Preserve opaque files rather than treating them as empty logs.
                 // A partly damaged log still fails closed during validation.
-                if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+                let replan = locked_expiry && policy.as_ref().is_some_and(|policy| policy.replan(key));
+                if !replan && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
                     let log = if dry_run {
                         let Some(log) = wt.observe_refs(|| store.reflog_for_edit(key))? else { break };
                         log
@@ -496,23 +511,25 @@ fn prune<H: HashKind>(
                             }
                             settings_checked = true;
                         }
-                        if dry_run {
+                        if replan {
+                            Plan::Expire
+                        } else if dry_run {
                             let Some(cut) =
                                 wt.observe_refs(|| policy.cut_with_history(ctx, &**store, key, &mut history))?
                             else {
                                 break;
                             };
-                            cut
+                            Plan::Ready(cut)
                         } else {
-                            policy.cut_with_history(ctx, &**store, key, &mut history)?
+                            Plan::Ready(policy.cut_with_history(ctx, &**store, key, &mut history)?)
                         }
                     }
-                    None => fori_refs::LogCut::Drop,
+                    None => Plan::Ready(fori_refs::LogCut::Drop),
                 };
                 let registration = generation.filter(|_| !*current && !wt.is_main()).map(|stamp| (wt, stamp));
-                work.push((&**store, name, Plan::Ready(cut), None, registration));
+                work.push((&**store, name, cut, None, registration));
             }
-            if !dry_run && crate::fsck::worktree_id(&wt.dir)? != generation {
+            if !dry_run && !locked_expiry && crate::fsck::worktree_id(&wt.dir)? != generation {
                 return Err(changed());
             }
         }
@@ -567,6 +584,7 @@ fn prune<H: HashKind>(
         }
         let cut = match (selection, &policy) {
             (Some(selection), None) => Plan::Delete(selection),
+            (None, Some(policy)) if locked_expiry && policy.replan(key) => Plan::Expire,
             (None, Some(policy)) => Plan::Ready(policy.cut_with_history(ctx, refs, key, &mut history)?),
             (None, None) if drop_log => {
                 if work.iter().any(|(_, name, ..)| *name == full) {
@@ -584,13 +602,13 @@ fn prune<H: HashKind>(
         work.push((refs, full, cut, Some(name), None));
     }
     drop(history);
-    drop(policy);
+    let mut locked_history = None;
     if stale_fix && !settings_checked {
         crate::gc::check_settings(ctx)?;
     }
     let mut stale = stale_fix.then(|| stale::Check::new(ctx, refs)).transpose()?;
     if stale_fix && verbose {
-        ctx.line(b"Marking reachable objects...")?;
+        ctx.out.write_all(b"Marking reachable objects...\n").map_err(crate::output_error)?;
     }
     let files = ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files;
     let select =
@@ -640,131 +658,187 @@ fn prune<H: HashKind>(
         if dry_run && !same_worktree()? {
             continue;
         }
-        // Reselecting a repeated ordinal or resolving a shorthand can fail
-        // after an earlier edit, even before the next writer is called.
-        let cut = (|| -> Result<_> {
-            let mut cut = match plan {
-                Plan::Ready(cut) => cut,
-                Plan::Delete(selection) => {
-                    let last = prior.remove(name.as_bytes()).ok_or_else(|| Error::invalid("missing prior reflog"))?;
-                    let (cut, log, index) = select(refs, name, &selection, Some(&last))?;
-                    if last_delete.get(name.as_bytes()) != Some(&step) {
-                        prior.insert(name.as_bytes().to_vec(), Deleted::new(log, index, rewrite));
+        let vanished = || -> Result<bool> {
+            let Some((wt, _)) = registration else { return Ok(false) };
+            Ok(crate::fsck::worktree_id(&wt.dir)?.is_none() || crate::worktree::read(&wt.dir.join("gitdir"))?.is_none())
+        };
+        let result = if matches!(plan, Plan::Expire) {
+            if vanished()? || !same_worktree()? {
+                continue;
+            }
+            let policy = policy.as_ref().ok_or_else(|| Error::invalid("missing reflog expiry policy"))?;
+            if files && refs.reflog_for_edit(name).is_ok_and(|log| !policy.might_expire(name, &log)) {
+                continue;
+            }
+            let result = refs.expire_log(name, &mut |log| {
+                if vanished()? || !same_worktree()? {
+                    return Ok(None);
+                }
+                // An opaque placeholder is not a log. A damaged log with real rows still fails closed.
+                if files
+                    && log.checked_entries().next().is_some_and(|entry| entry.is_err())
+                    && log.entries().next().is_none()
+                {
+                    return Ok(None);
+                }
+                let cut = policy.cut_for_image(ctx, refs, name, log, &mut locked_history)?;
+                // Git adds a table for every expired log, whether or not a row goes.
+                if !files {
+                    return Ok(Some(cut));
+                }
+                for (pos, entry) in log.checked_entries().enumerate() {
+                    if cut.removes(pos, &entry?) {
+                        return Ok(Some(cut));
                     }
-                    cut
                 }
-            };
-            // A peer can advance a branch and restore the same rows. Capture
-            // the target and log before stale-fix walks or output can block.
-            let destructive = update || rewrite || stale_fix || !matches!(cut, LogCut::Before(0));
-            let witness = !dry_run && (verbose || (!delete && destructive));
-            if witness || verbose || stale.is_some() {
-                // Plain --all must not scan packed-refs once per log.
-                let target = (witness && (verbose || update)).then(|| refs.read(name)).transpose()?;
-                let log = refs.reflog_for_edit(name)?;
-                if let Some(check) = &mut stale {
-                    cut = check.cut(&log, cut)?;
-                }
-                if verbose {
-                    let mut previous = fori_core::Id::null();
-                    for (pos, entry) in log.checked_entries().enumerate() {
-                        let mut entry = entry?;
-                        if rewrite && files {
-                            entry.old = previous;
+                Ok(None)
+            });
+            if result.as_ref().is_err_and(|e| e.is_not_found() && !e.is_ref_published()) && vanished()? {
+                continue;
+            }
+            // Nothing is due: Git's added table is not worth failing on a peer's lock.
+            if !files
+                && result.as_ref().is_err_and(|e| matches!(e.reason(), fori_core::Reason::Locked(_)))
+                && refs.reflog_for_edit(name).is_ok_and(|log| !policy.might_expire(name, &log))
+            {
+                continue;
+            }
+            result
+        } else {
+            // Reselecting a repeated ordinal or resolving a shorthand can fail
+            // after an earlier edit, even before the next writer is called.
+            let cut = (|| -> Result<_> {
+                let mut cut = match plan {
+                    Plan::Expire => return Err(Error::invalid("unexpected expiry plan")),
+                    Plan::Ready(cut) => cut,
+                    Plan::Delete(selection) => {
+                        let last =
+                            prior.remove(name.as_bytes()).ok_or_else(|| Error::invalid("missing prior reflog"))?;
+                        let (cut, log, index) = select(refs, name, &selection, Some(&last))?;
+                        if last_delete.get(name.as_bytes()) != Some(&step) {
+                            prior.insert(name.as_bytes().to_vec(), Deleted::new(log, index, rewrite));
                         }
-                        let status: &[u8] = if !cut.removes(pos, &entry) {
-                            if !dry_run {
-                                previous = entry.new;
+                        cut
+                    }
+                };
+                // A peer can advance a branch and restore the same rows. Capture
+                // the target and log before stale-fix walks or output can block.
+                let destructive = update || rewrite || stale_fix || !matches!(cut, LogCut::Before(0));
+                let witness = !dry_run && (verbose || (!delete && destructive));
+                if witness || verbose || stale.is_some() {
+                    // Plain --all must not scan packed-refs once per log.
+                    let target = (witness && (verbose || update)).then(|| refs.read(name)).transpose()?;
+                    let log = refs.reflog_for_edit(name)?;
+                    if let Some(check) = &mut stale {
+                        cut = check.cut(&log, cut)?;
+                    }
+                    if verbose {
+                        let mut previous = fori_core::Id::null();
+                        for (pos, entry) in log.checked_entries().enumerate() {
+                            let mut entry = entry?;
+                            if rewrite && files {
+                                entry.old = previous;
                             }
-                            b"keep "
-                        } else if dry_run {
-                            b"would prune "
-                        } else {
-                            b"prune "
-                        };
-                        ctx.line(&[status, entry.message].concat())?;
+                            let status: &[u8] = if !cut.removes(pos, &entry) {
+                                if !dry_run {
+                                    previous = entry.new;
+                                }
+                                b"keep "
+                            } else if dry_run {
+                                b"would prune "
+                            } else {
+                                b"prune "
+                            };
+                            ctx.out
+                                .write_all(&[status, entry.message].concat())
+                                .and_then(|()| ctx.out.write_all(b"\n"))
+                                .map_err(crate::output_error)?;
+                        }
+                        if !dry_run {
+                            ctx.out.flush().map_err(crate::output_error)?;
+                        }
                     }
-                    if !dry_run {
-                        ctx.out.flush().map_err(crate::output_error)?;
+                    if let Some(target) = target {
+                        cut = cut.with_witness(log, target);
+                    } else if witness {
+                        cut = cut.with_log_witness(log);
                     }
                 }
-                if let Some(target) = target {
-                    cut = cut.with_witness(log, target);
-                } else if witness {
-                    cut = cut.with_log_witness(log);
+                Ok(cut)
+            })()
+            .and_then(|cut| {
+                if !dry_run {
+                    if let Some(input) = selector
+                        && edit_log(ctx, refs, input)?.as_deref() != Some(name.as_bytes())
+                    {
+                        return Err(Error::invalid("reflog target changed before update"));
+                    }
+                    if !same_worktree()? {
+                        return Err(Error::invalid("worktree changed before reflog update"));
+                    }
                 }
+                Ok(cut)
+            })
+            .inspect_err(|_| {
+                if completed != 0 {
+                    warn_edit(step + 1, edits, name, "failed");
+                }
+            })?;
+            if dry_run {
+                continue;
             }
-            if !dry_run {
-                if let Some(input) = selector
-                    && edit_log(ctx, refs, input)?.as_deref() != Some(name.as_bytes())
-                {
-                    return Err(Error::invalid("reflog target changed before update"));
+            if update { refs.prune_log_update(name, cut, rewrite) } else { refs.prune_log(name, cut, rewrite) }
+        };
+        if let Err(e) = result {
+            let fori_core::Reason::Locked(path) = e.reason() else {
+                // Retrying a published ordinal can delete a different entry.
+                if e.is_ref_published() || step != 0 {
+                    let outcome = if e.is_ref_published() { "was published" } else { "failed" };
+                    warn_edit(step + 1, edits, name, outcome);
                 }
-                if !same_worktree()? {
-                    return Err(Error::invalid("worktree changed before reflog update"));
-                }
+                return Err(e);
+            };
+            if let Some(last) = prior.get_mut(name.as_bytes()) {
+                last.ordinal = None;
+                last.rewrite = false;
             }
-            Ok(cut)
-        })()
-        .inspect_err(|_| {
-            if completed != 0 {
-                warn_edit(step + 1, edits, name, "failed");
-            }
-        })?;
-        if !dry_run {
-            let result =
-                if update { refs.prune_log_update(name, cut, rewrite) } else { refs.prune_log(name, cut, rewrite) };
-            if let Err(e) = result {
-                let fori_core::Reason::Locked(path) = e.reason() else {
-                    // Retrying a published ordinal can delete a different entry.
-                    if e.is_ref_published() || step != 0 {
-                        let outcome = if e.is_ref_published() { "was published" } else { "failed" };
-                        warn_edit(step + 1, edits, name, outcome);
-                    }
-                    return Err(e);
-                };
-                if let Some(last) = prior.get_mut(name.as_bytes()) {
-                    last.ordinal = None;
-                    last.rewrite = false;
-                }
-                if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
-                    // Git propagates REFTABLE_LOCK_ERROR (-5) as the process status.
-                    status = ExitStatus::Code(status.code() | 251);
-                    if drop_log {
-                        let _ = edit_error(format_args!("{e}"));
-                    }
-                    if !delete {
-                        break;
-                    }
-                    continue;
-                }
+            if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+                // Git propagates REFTABLE_LOCK_ERROR (-5) as the process status.
+                status = ExitStatus::Code(status.code() | 251);
                 if drop_log {
-                    if completed != 0 {
-                        warn_edit(step + 1, edits, name, "failed");
-                    }
-                    return Err(e);
+                    let _ = edit_error(format_args!("{e}"));
                 }
-                let (private, shared) = ctx.repo.layout.ref_dirs();
-                let prefix = if path.starts_with(shared.join("logs")) || path.starts_with(private.join("logs")) {
-                    String::new()
-                } else {
-                    format!("cannot lock ref '{}': ", String::from_utf8_lossy(name.as_bytes()))
-                };
-                status = ExitStatus::Negative;
-                if edit_error(format_args!(
-                    "{prefix}Unable to create '{}': File exists.\n\n{}",
-                    path.display(),
-                    crate::lock_holder(path).as_deref().unwrap_or(
-                        "Another git process seems to be running in this repository, or the lock file may be stale"
-                    )
-                ))
-                .is_err()
-                {
+                if !delete {
                     break;
                 }
-            } else {
-                completed += 1;
+                continue;
             }
+            if drop_log {
+                if completed != 0 {
+                    warn_edit(step + 1, edits, name, "failed");
+                }
+                return Err(e);
+            }
+            let (private, shared) = ctx.repo.layout.ref_dirs();
+            let prefix = if path.starts_with(shared.join("logs")) || path.starts_with(private.join("logs")) {
+                String::new()
+            } else {
+                format!("cannot lock ref '{}': ", String::from_utf8_lossy(name.as_bytes()))
+            };
+            status = ExitStatus::Negative;
+            if edit_error(format_args!(
+                "{prefix}Unable to create '{}': File exists.\n\n{}",
+                path.display(),
+                crate::lock_holder(path).as_deref().unwrap_or(
+                    "Another git process seems to be running in this repository, or the lock file may be stale"
+                )
+            ))
+            .is_err()
+            {
+                break;
+            }
+        } else {
+            completed += 1;
         }
     }
     // Missing operands and lock conflicts can also precede a successful
