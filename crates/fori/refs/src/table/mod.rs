@@ -205,13 +205,20 @@ pub struct Reftable<H: HashKind> {
     common: Option<Box<Self>>,
     settings: Settings,
     cache: Mutex<Arc<Snapshot<H>>>,
+    point_cache: Mutex<Option<Arc<point::Stack<H>>>>,
 }
 
 impl<H: HashKind> Reftable<H> {
     pub fn new(git_dir: impl Into<PathBuf>) -> Self {
         let git_dir = git_dir.into();
         crate::store::opened(&git_dir);
-        Self { dir: git_dir.join("reftable"), common: None, settings: Settings::default(), cache: Mutex::default() }
+        Self {
+            dir: git_dir.join("reftable"),
+            common: None,
+            settings: Settings::default(),
+            cache: Mutex::default(),
+            point_cache: Mutex::default(),
+        }
     }
 
     pub fn with_common_dir(git_dir: impl Into<PathBuf>, common_dir: impl Into<PathBuf>) -> Self {
@@ -223,9 +230,11 @@ impl<H: HashKind> Reftable<H> {
         store
     }
 
-    fn point_view(&self, writing: bool) -> Result<point::Stack<H>> {
-        let points = point::Stack::<H>::open(&self.dir)?;
-        let mut cached = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
+    fn point_view(&self, writing: bool) -> Result<Arc<point::Stack<H>>> {
+        let unavailable = || Error::invalid("reftable cache unavailable");
+        let mut point_cache = self.point_cache.lock().map_err(|_| unavailable())?;
+        let points = point::Stack::<H>::open(&self.dir, point_cache.as_ref())?;
+        let mut cached = self.cache.lock().map_err(|_| unavailable())?;
         if cached.list != points.meta.list {
             // Remember read generations for a later write, without caching unrelated rows.
             *cached = Arc::new(Snapshot {
@@ -237,17 +246,18 @@ impl<H: HashKind> Reftable<H> {
         } else if writing {
             cached.check_members(&points.meta)?;
         }
+        *point_cache = Some(Arc::clone(&points));
         Ok(points)
     }
 
-    fn points(&self, scope: Scope<'_>) -> Result<point::Stack<H>> {
+    fn points(&self, scope: Scope<'_>) -> Result<Arc<point::Stack<H>>> {
         let main = self.common.as_deref().unwrap_or(self);
         match scope {
             Scope::Current => self.point_view(false),
             Scope::Main | Scope::Shared => main.point_view(false),
             Scope::Linked(id) => {
                 let root = main.dir.parent().ok_or_else(|| Error::invalid("missing common directory"))?;
-                point::Stack::open(&root.join("worktrees").join(crate::files::os(id)?).join("reftable"))
+                point::Stack::open(&root.join("worktrees").join(crate::files::os(id)?).join("reftable"), None)
             }
         }
     }

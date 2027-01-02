@@ -1356,7 +1356,7 @@ impl<H: HashKind> Reader<'_, H> {
                     &mut self.scratch,
                 )
                 .map(|(kind, _)| {
-                    let limit = self.store.options.delta_cache_bytes.unwrap_or(96 * 1024 * 1024);
+                    let limit = self.store.options.delta_cache_bytes.unwrap_or(crate::DEFAULT_DELTA_BASE_CACHE);
                     if matches!(role, ordered::Reach::Base(_))
                         && out.len() < limit
                         && let Ok(mut cache) = self.store.packs.cache.lock()
@@ -2017,7 +2017,7 @@ impl<H: HashKind> ObjectStore<H> {
                     .cache
                     .lock()
                     .map_err(|_| invalid())?
-                    .insert(base, self.options.delta_cache_bytes.unwrap_or(96 * 1024 * 1024));
+                    .insert(base, self.options.delta_cache_bytes.unwrap_or(crate::DEFAULT_DELTA_BASE_CACHE));
             }
             pos = offset;
             if stack.is_empty() {

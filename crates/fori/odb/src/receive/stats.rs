@@ -1,6 +1,6 @@
 mod parallel;
 use super::{Batch, Entry, Resolver, Verified, invalid, scan};
-use crate::{PackIndex, index::PackStamp, pack::Region};
+use crate::{DEFAULT_DELTA_BASE_CACHE, PackIndex, index::PackStamp, pack::Region};
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use std::{collections::HashMap, fs::File};
 
@@ -20,7 +20,7 @@ impl<H: HashKind> PackStat<H> {
     /// Never treat the caller's working directory as an object store.
     pub fn verify_file(index: &PackIndex<H>, diagnostic: Option<&mut Option<Vec<Self>>>) -> Result<Vec<Self>> {
         // Diagnostics need the physical scan even if the index is corrupt.
-        let batch = index.scan_file(&index.open_for_scan()?, false, 4, 8 << 20)?;
+        let batch = index.scan_file(&index.open_for_scan()?, false, 4, DEFAULT_DELTA_BASE_CACHE)?;
         let result = batch.verify_index(index);
         if result.is_err()
             && let Some(out) = diagnostic
@@ -54,7 +54,7 @@ impl<H: HashKind> PackIndex<H> {
             self.scan_file(&file, false, 4, receive_cache)?
         } else {
             // Page-local workers already do the parallel part.
-            self.scan_file(&file, true, 1, 8 << 20)?
+            self.scan_file(&file, true, 1, receive_cache)?
         };
         let sidecar = batch.fsck_sidecar(self)?;
         if !self.path.metadata().is_ok_and(|m| PackStamp::from(m) == stamp) || !isolated()? {
@@ -82,7 +82,7 @@ impl<H: HashKind> PackIndex<H> {
         if reuse && self.verified.get().is_some_and(|(stamp, _)| *stamp == before) {
             return Ok(());
         }
-        let batch = self.scan_file(file, true, 4, 8 << 20)?;
+        let batch = self.scan_file(file, true, 4, DEFAULT_DELTA_BASE_CACHE)?;
         let mut blobs = vec![0; batch.items.len().div_ceil(64)];
         batch.check_index(self, Some(&mut blobs), Err)?;
         if !self.same_bytes(&before, file)? {

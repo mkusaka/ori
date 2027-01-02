@@ -54,9 +54,23 @@ impl Verification {
         let path = lock.path().with_file_name("tables.list");
         let stamp = path.symlink_metadata().map_err(|e| Error::io("inspect tables.list", &path, e))?;
         fori_core::verify_file(&path, &stamp, &snapshot.list)?;
+        self.capture_generations(lock, &snapshot.members, stamp)
+    }
+
+    fn capture_point<H: HashKind>(&mut self, lock: &Lock, stack: &super::point::Stack<H>) -> Result<()> {
+        // The point view already read this exact manifest under the lock.
+        self.capture_generations(lock, &stack.meta.members, stack.manifest.clone())
+    }
+
+    fn capture_generations(
+        &mut self,
+        lock: &Lock,
+        members: &[(PathBuf, fs::Metadata)],
+        stamp: fs::Metadata,
+    ) -> Result<()> {
         let owner = lock.file().metadata().map_err(|e| Error::io("inspect list lock", lock.path(), e))?;
-        self.inputs.extend_from_slice(&snapshot.members);
-        self.inputs.push((path, stamp));
+        self.inputs.extend_from_slice(members);
+        self.inputs.push((lock.path().with_file_name("tables.list"), stamp));
         self.locks.push((lock.path().to_owned(), owner));
         Ok(())
     }
@@ -1050,7 +1064,7 @@ impl<H: HashKind> Reftable<H> {
         let line = crate::transaction::limited_record(old, new, tx.committer, message, self.settings.block_size / 2);
         let mut delta = Delta::<H>::default();
         delta.logs.insert((name.as_bytes().to_vec(), Reverse(index)), Some(line));
-        prepared.verified.capture(&list, snapshot)?;
+        prepared.verified.capture_point(&list, &stack)?;
         prepared.publications.push(backend.pending(list, snapshot, index, &delta, self.settings)?);
         prepared.finish_prepare()
     }
@@ -1091,8 +1105,8 @@ impl<H: HashKind> Reftable<H> {
         let linked = self.common.is_some();
         let (need_shared, need_private) = if linked {
             View {
-                current: ReadStack::Point(&self.point_view(true)?),
-                shared: ReadStack::Point(&shared.point_view(true)?),
+                current: ReadStack::Point(self.point_view(true)?.as_ref()),
+                shared: ReadStack::Point(shared.point_view(true)?.as_ref()),
             }
             .stacks(&tx)?
         } else {
@@ -1127,11 +1141,11 @@ impl<H: HashKind> Reftable<H> {
                 let key = if line.is_some() { Reverse(local_index) } else { rev };
                 private.logs.insert((name, key), line);
             }
-            verified.capture(&lock, current)?;
+            verified.capture_point(&lock, current_stack)?;
             publications.push(self.pending(lock, current, local_index, &private, self.settings)?);
         }
         if let Some(list) = list {
-            verified.capture(&list, snapshot)?;
+            verified.capture_point(&list, &shared_stack)?;
             publications.push(shared.pending(list, snapshot, index, &delta, self.settings)?);
         } else if !delta.refs.is_empty() || !delta.logs.is_empty() {
             return Err(Error::invalid("unlocked shared reference update"));

@@ -2,7 +2,7 @@ use super::{
     Batch, Connectivity, Entry, Progress, ReceiveOptions, ReceivePhase, ReceivedPack, Resolver, publish, scan_pages,
     thin,
 };
-use crate::{ObjectStore, pack::Catalog};
+use crate::{DEFAULT_DELTA_BASE_CACHE, ObjectStore, pack::Catalog};
 use fori_core::{Error, FileMode, HashKind, Result, TempFile};
 use std::fs::File;
 use std::io::{self, Read};
@@ -64,8 +64,11 @@ impl<H: HashKind> crate::Reader<'_, H> {
         if indexes.indexes.len() == 1
             && indexes.iter().any(|idx| idx.path == pack)
             && isolated().unwrap_or(false)
-            && let Ok(report) =
-                index.fsck_isolated(self.store.options.delta_cache_bytes.unwrap_or(96 << 20), isolated, &mut found)
+            && let Ok(report) = index.fsck_isolated(
+                self.store.options.delta_cache_bytes.unwrap_or(DEFAULT_DELTA_BASE_CACHE),
+                isolated,
+                &mut found,
+            )
         {
             return Ok(report);
         }
@@ -183,7 +186,7 @@ impl<'a, H: HashKind> Received<'a, H> {
             offsets: progress.offsets,
             ids: progress.ids,
             cache: progress.cache,
-            limit: self.store.options.delta_cache_bytes.unwrap_or(96 << 20),
+            limit: self.store.options.delta_cache_bytes.unwrap_or(DEFAULT_DELTA_BASE_CACHE),
         };
         let compression = self.options.compression.or(self.store.options.compression).unwrap_or(1);
         let items = &mut self.batch.items;
@@ -342,7 +345,7 @@ impl<H: HashKind> Verified<'_, H> {
             offsets: Default::default(),
             ids: Default::default(),
             cache: Default::default(),
-            limit: store.options.delta_cache_bytes.unwrap_or(96 << 20),
+            limit: store.options.delta_cache_bytes.unwrap_or(DEFAULT_DELTA_BASE_CACHE),
         };
         for (key, item) in batch.items.iter().enumerate() {
             let (id, _) = item.resolved.ok_or_else(super::invalid)?;
@@ -473,7 +476,7 @@ impl<H: HashKind> ObjectStore<H> {
         let mut producer = super::flight::Producer::new(
             temp.file(),
             options.workers.unwrap_or(4),
-            self.options.delta_cache_bytes.unwrap_or(96 << 20),
+            self.options.delta_cache_bytes.unwrap_or(DEFAULT_DELTA_BASE_CACHE),
         )?;
         let limit = options.max_input_size;
         let progress = options.progress.map(|report| (report, ReceivePhase::Receiving));

@@ -26,11 +26,31 @@ pub struct Worktree {
     cloning: bool,
     bulk: bool,
     precompose: fori_repo::Precompose,
-    workers: usize,
+    workers: Option<usize>,
+    population_workers: usize,
     threshold: usize,
 }
 
 type WriteSet<'a, H> = [(RepoPath<'a>, Item<H>)];
+
+fn checkout_writer_lease() -> Option<OwnedFd> {
+    let uid = rustix::process::geteuid().as_raw();
+    // Use the system temporary directory, not a per-process TMPDIR. The
+    // private directory itself is the lease; neither abort nor exit leaves a held lock.
+    let tmp = fs::open("/tmp", (flags() - OFlags::NOFOLLOW) | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    let name = format!("fori-checkout-writers-{uid}");
+    match fs::mkdirat(&tmp, &name, Mode::from_raw_mode(0o700)) {
+        Ok(()) | Err(Errno::EXIST) => (),
+        Err(_) => return None,
+    }
+    let dir = fs::openat(&tmp, &name, flags() | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    let stat = fs::fstat(&dir).ok()?;
+    if stat.st_uid != uid || stat.st_mode & 0o777 != 0o700 {
+        return None;
+    }
+    fs::flock(&dir, fs::FlockOperation::NonBlockingLockExclusive).ok()?;
+    Some(dir)
+}
 
 #[test]
 fn collision_keys_share_lowercase_paths() -> Result<()> {
@@ -143,7 +163,12 @@ fn pages_and_workers_prefer_sibling_runs() -> Result<()> {
     }
     assert_eq!(cut(&plan.files, 2), 7);
     let unset = Config::default();
-    assert_eq!(Worktree::open(Path::new("."), &unset)?.writers(512), 1);
+    let automatic = Worktree::open(Path::new("."), &unset)?;
+    assert_eq!(automatic.writers(511), 1);
+    let expected = if cfg!(target_os = "macos") { fori_core::threads(4) } else { 1 };
+    assert_eq!(automatic.writers(512), expected);
+    assert_eq!(automatic.writers(2000), expected);
+    assert_eq!(automatic.writers(15000), expected);
     assert_eq!(Worktree::open(Path::new("."), &unset)?.initial_population(&unset, 4).writers(512), 4);
     assert_eq!(Worktree::open(Path::new("."), &unset)?.initial_population(&unset, 2).writers(512), 2);
     assert_eq!(Worktree::open(Path::new("."), &unset)?.initial_population(&unset, 1).writers(512), 1);
@@ -277,8 +302,9 @@ impl Worktree {
     /// worker startup across larger contiguous runs, respecting explicit limits.
     pub fn initial_population(mut self, config: &Config, workers: usize) -> Self {
         self.bulk = true;
-        if config.get("checkout.workers").is_none() {
-            self.workers = workers.max(1);
+        self.population_workers = workers.max(1);
+        if config.get("checkout.workers").is_none() && config.get("checkout.thresholdforparallelism").is_none() {
+            self.threshold = 100;
         }
         self
     }
@@ -296,10 +322,15 @@ impl Worktree {
     fn open_root(root: &Path, config: &Config, flags: OFlags) -> Result<Self> {
         let root = fs::open(root, flags | OFlags::DIRECTORY, Mode::empty())
             .map_err(|e| Error::io("open worktree", root, e.into()))?;
-        let count = config.integer("checkout.workers", 1)?;
-        let workers =
-            if count < 1 { fori_core::threads(usize::MAX) } else { usize::try_from(count).unwrap_or(usize::MAX) };
-        let threshold = usize::try_from(config.integer("checkout.thresholdforparallelism", 100)?).unwrap_or(0);
+        let workers = if config.get("checkout.workers").is_some() {
+            let count = config.integer("checkout.workers", 1)?;
+            Some(if count < 1 { fori_core::threads(usize::MAX) } else { usize::try_from(count).unwrap_or(usize::MAX) })
+        } else {
+            None
+        };
+        let default_threshold = if workers.is_some() { 100 } else { 512 };
+        let threshold =
+            usize::try_from(config.integer("checkout.thresholdforparallelism", default_threshold)?).unwrap_or(0);
         let cwd = fs::stat(".").map_err(|e| Error::io("stat current directory", ".", e.into()))?;
         Ok(Self {
             root,
@@ -313,6 +344,7 @@ impl Worktree {
             bulk: false,
             precompose: fori_repo::Precompose::new(config)?,
             workers,
+            population_workers: 1,
             threshold,
         })
     }
@@ -888,6 +920,11 @@ impl Worktree {
                 return Ok(true);
             }
             if let Some(mut before) = expected {
+                let saved = self.preimages.as_ref().filter(|_| before.mode & 0o170000 != 0o040000);
+                // Pin the sibling directory's identity before the last check of its leaf.
+                if saved.is_some() && parent_id.is_none() {
+                    *parent_id = Some(super::preimages::identity(&fs::fstat(dir)?));
+                }
                 let input = super::preimages::Input::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?);
                 let current = input.metadata;
                 // Earlier removals change the containing directory and other links to the same file.
@@ -915,8 +952,8 @@ impl Worktree {
                     if current != before {
                         return Ok(false);
                     }
-                    if let Some(saved) = &self.preimages
-                        && saved.save(name, dir, leaf, input, parent_id)?
+                    if let Some((saved, parent)) = saved.zip(*parent_id)
+                        && saved.save(name, dir, leaf, input, parent)?
                     {
                         return Ok(true);
                     }
@@ -1363,7 +1400,21 @@ impl Worktree {
     }
 
     fn writers(&self, files: usize) -> usize {
-        if files < self.threshold { 1 } else { files.max(1).min(self.workers) }
+        if files < self.threshold {
+            return 1;
+        }
+        let workers = self.workers.unwrap_or_else(|| {
+            if self.bulk {
+                self.population_workers
+            } else if cfg!(target_os = "macos") {
+                // Eight reduced wall time on APFS but exceeded the CPU budget.
+                fori_core::threads(4)
+            } else {
+                // Parallel replacement increased both wall and CPU time on btrfs.
+                1
+            }
+        });
+        files.max(1).min(workers)
     }
 
     pub fn execute_pages<H: HashKind>(
@@ -1472,12 +1523,24 @@ impl Worktree {
                 self.prune_until(name.as_bytes(), planned);
             }
         }
-        let mut parent = None;
-        for name in &plan.directories {
-            self.mkdir(name.as_bytes(), &mut parent)?;
+        // Same-name clean replacements have only parents that retirement
+        // already opened. The writer opens them again without following links.
+        if self.clean_replacements.is_empty() {
+            let mut parent = None;
+            for name in &plan.directories {
+                self.mkdir(name.as_bytes(), &mut parent)?;
+            }
         }
-        drop(parent);
-        let workers = self.writers(plan.files.len());
+        let mut workers = self.writers(plan.files.len());
+        let _lease = if workers > 1 && self.workers.is_none() && !self.bulk {
+            let lease = checkout_writer_lease();
+            if lease.is_none() {
+                workers = 1;
+            }
+            lease
+        } else {
+            None
+        };
         let mut failures = Vec::new();
         let mut collisions = Vec::new();
         let mut folded = std::collections::HashMap::new();

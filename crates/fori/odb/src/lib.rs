@@ -54,6 +54,8 @@ pub fn temporary_pack(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name.as_bytes().starts_with(b".tmp-"))
 }
 
+const DEFAULT_DELTA_BASE_CACHE: usize = 96 << 20;
+
 #[derive(Clone, Debug, Default)]
 pub struct StoreOptions {
     pub alternates: Vec<PathBuf>,

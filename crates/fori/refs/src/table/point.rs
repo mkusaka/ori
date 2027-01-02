@@ -9,18 +9,36 @@ use std::{
     cmp::Reverse,
     collections::{BTreeSet, BinaryHeap},
     path::Path,
+    sync::Arc,
 };
 
 pub(super) struct Stack<H: HashKind> {
     pub(super) meta: Snapshot<H>,
+    pub(super) manifest: std::fs::Metadata,
     tables: Vec<Table>,
 }
 
 impl<H: HashKind> Stack<H> {
-    pub(super) fn open(dir: &Path) -> Result<Self> {
+    pub(super) fn open(dir: &Path, cached: Option<&Arc<Self>>) -> Result<Arc<Self>> {
         let path = dir.join("tables.list");
         super::reload(|| {
             let Some((list, stamp)) = super::list_generation(&path)? else { return Ok(None) };
+            let still_listed = || match path.symlink_metadata() {
+                Ok(live) => Ok(crate::files::same_generation(&stamp, &live)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(Error::io("inspect tables.list", &path, e)),
+            };
+            if let Some(previous) = cached
+                && previous.meta.list == list
+                && crate::files::same_generation(&previous.manifest, &stamp)
+                && previous.meta.members.iter().all(|(path, old)| {
+                    path.symlink_metadata().is_ok_and(|live| crate::files::same_generation(old, &live))
+                })
+            {
+                // A compaction can unlink an opened immutable member; only the
+                // still-published generation authorizes returning the pinned view.
+                return Ok(still_listed()?.then(|| Arc::clone(previous)));
+            }
             let mut meta = Snapshot::<H>::default();
             let mut tables = Vec::new();
             let mut previous = None;
@@ -45,13 +63,12 @@ impl<H: HashKind> Stack<H> {
                 meta.members.push((file, generation));
                 tables.push(table);
             }
-            let live = path.symlink_metadata().map_err(|e| Error::io("inspect tables.list", &path, e))?;
-            if !crate::files::same_generation(&stamp, &live) {
+            if !still_listed()? {
                 return Ok(None);
             }
             meta.max = previous.unwrap_or(0);
             meta.list = list;
-            Ok(Some(Self { meta, tables }))
+            Ok(Some(Arc::new(Self { meta, manifest: stamp, tables })))
         })
     }
 

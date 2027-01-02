@@ -1845,6 +1845,7 @@ fn install_checked<H: HashKind>(
     let branch_checkout =
         standalone && matches!(operation, Operation::Checkout | Operation::ForceCheckout | Operation::DiscardChanges);
     let hard_reset = matches!(operation, Operation::HardReset | Operation::StashReset);
+    let reset_backups = operation == Operation::HardReset && recursion.is_none();
     let restore_saved = operation == Operation::RestoreSaved;
     let read_patterns = operation == Operation::Reapply || sparse_update || restore_saved;
     let retain_restored = hard_reset || observed.is_some();
@@ -3088,6 +3089,8 @@ fn install_checked<H: HashKind>(
         && !plan.files.is_empty()
         && std::fs::read_dir(ctx.root()?)
             .is_ok_and(|mut dir| dir.all(|entry| entry.is_ok_and(|e| e.file_name() == ".git")));
+    let same_paths = plan.removals.len() == plan.files.len()
+        && plan.removals.iter().zip(&plan.files).all(|(old, (new, _))| old == new);
     let mut same_raw_rules = false;
     let mut prepared = if local_child {
         let fallback = checkout_index::use_worktree_attributes(base, &plan)?;
@@ -3105,13 +3108,14 @@ fn install_checked<H: HashKind>(
         incoming
     } else {
         let source = overlay.as_ref().map_or(destination, |o| o.attributes(destination));
-        if branch_checkout
+        if (branch_checkout || reset_backups)
             && !collapsed
             && overlay.is_none()
             && obstructions.is_empty()
             && displaced.is_empty()
             && directory_aliases.is_empty()
             && plan.removals.len() == plan.files.len()
+            && (!reset_backups || same_paths)
             && plan.edits.len() == plan.files.len()
             && plan.files.iter().all(|(_, item)| matches!(item.mode, 0o100644 | 0o100755))
             && checkout_index::use_worktree_attributes(base, &plan)?
@@ -3250,11 +3254,13 @@ fn install_checked<H: HashKind>(
             || discard
             || !exclusions.is_empty()
             || !directory_aliases.is_empty());
-    let backed = if branch_checkout && local && !collapsed && !crate::submodule::children::partial(&ctx.repo) {
-        checkout_index::rollback_blobs(ctx, objects, base, &plan, same_raw_rules)?
-    } else {
-        checkout_index::BackedInputs::default()
-    };
+    let backed =
+        if (branch_checkout || reset_backups) && local && !collapsed && !crate::submodule::children::partial(&ctx.repo)
+        {
+            checkout_index::rollback_blobs(ctx, objects, base, &plan, same_raw_rules)?
+        } else {
+            checkout_index::BackedInputs::default()
+        };
     let restore_blobs = |work: &Worktree, unchanged| backed.restore(work, objects, unchanged);
     // A populated gitlink can remain, and a folded rename covers the old name with the new output.
     let guarded = local || standalone && discard && plan.removals.is_empty();
@@ -3296,7 +3302,8 @@ fn install_checked<H: HashKind>(
         Ok(())
     };
     let save_inputs = |work: &mut Worktree| {
-        if same_raw_rules && !ignore_case && plain_branch {
+        let plain_reset = reset_backups && backed.covers(plan.removals.len()) && exclusions.is_empty();
+        if same_raw_rules && !ignore_case && same_paths && (plain_branch || plain_reset) {
             work.track_clean_replacements(plan.removals.len());
             return Ok(());
         }

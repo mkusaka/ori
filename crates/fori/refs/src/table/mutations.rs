@@ -61,6 +61,17 @@ fn lookup_restarts_after_the_open_table_list_is_replaced() -> std::result::Resul
         assert!(REPLACE_LIST.take().is_none(), "lookup must open the armed manifest");
         assert_eq!(got?.id, Some(new), "the old member still exists but is no longer advertised");
     }
+    fs::write(&path, b"old.ref\n")?;
+    let store = super::Reftable::<Sha1>::new(&dir);
+    let first = store.point_view(false)?;
+    assert!(std::sync::Arc::ptr_eq(&first, &store.point_view(false)?));
+    fs::write(&draft, b"new.ref\n")?;
+    REPLACE_LIST.set(Some((path.clone(), draft)));
+    assert_eq!(store.resolve(head)?.id, Some(new));
+    assert!(!std::sync::Arc::ptr_eq(&first, &store.point_view(false)?));
+    // The same list cannot hide an in-place corruption or a replaced member.
+    fs::write(table.join("new.ref"), b"corrupt")?;
+    assert!(store.resolve(head).is_err());
     fs::remove_dir_all(dir)?;
     Ok(())
 }

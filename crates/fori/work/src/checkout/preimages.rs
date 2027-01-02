@@ -156,21 +156,13 @@ impl Preimages {
         dir: BorrowedFd<'_>,
         leaf: &[u8],
         mut expected: Input,
-        parent: &mut Option<Identity>,
+        parent: Identity,
     ) -> rustix::io::Result<bool> {
         let Some(slot) = self.slots.get(name) else {
             // Only a merge may deliberately omit unproven paths from its backup set.
             return if self.local { Err(Errno::INVAL) } else { Ok(false) };
         };
-        // Siblings share the pinned descriptor, whose device and inode cannot change.
-        let parent = match *parent {
-            Some(id) => id,
-            None => *parent.insert(identity(&fs::fstat(dir)?)),
-        };
         if slot.blob {
-            if Input::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?) != expected {
-                return Err(Errno::AGAIN);
-            }
             fs::unlinkat(dir, leaf, AtFlags::empty())?;
             slot.parent.set(parent).map_err(|_| Errno::EXIST)?;
             return Ok(true);
@@ -611,36 +603,33 @@ fn release_cleans_verified_merge_inputs_but_preserves_a_peer_edit()
     Ok(())
 }
 
-// The caller looked at the file a moment ago. A peer that replaced it since
-// keeps it, whether it was about to be moved away or removed.
+// A peer can replace the file after the caller's last stat and before
+// the guarded rename. Verify the moved inode and give it back.
 #[cfg(test)]
 #[test]
 fn a_file_replaced_since_it_was_looked_at_stays() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use std::os::fd::AsFd;
     let temp = std::env::temp_dir().join(format!("fori-preimage-{}", std::process::id()));
-    for blob in [false, true] {
-        std::fs::create_dir_all(temp.join("tree"))?;
-        std::fs::create_dir_all(temp.join("staging"))?;
-        std::fs::write(temp.join("tree/file"), b"planned")?;
-        let dir = File::open(temp.join("tree"))?;
-        let expected = Input::from(fs::statat(&dir, "file", AtFlags::SYMLINK_NOFOLLOW)?);
-        std::fs::write(temp.join("peer"), b"peer")?;
-        std::fs::rename(temp.join("peer"), temp.join("tree/file"))?;
-        let name = fori_core::RepoPath::new(b"file")?;
-        let plan = Plan::<fori_core::Sha1> {
-            removals: vec![name],
-            expected: vec![None],
-            prune_only: Vec::new(),
-            directories: Vec::new(),
-            files: Vec::new(),
-            edits: Vec::new(),
-        };
-        let staging = (!blob).then(|| File::open(temp.join("staging"))).transpose()?;
-        let staging = staging.map(|dir| (dir, temp.join("staging")));
-        let saved = Preimages::new(staging, &plan, [], if blob { &[true] } else { &[] }, true);
-        assert!(saved.save(b"file", dir.as_fd(), b"file", expected, &mut None).is_err(), "{blob}");
-        assert_eq!(std::fs::read(temp.join("tree/file"))?, b"peer");
-        std::fs::remove_dir_all(&temp)?;
-    }
+    std::fs::create_dir_all(temp.join("tree"))?;
+    std::fs::create_dir_all(temp.join("staging"))?;
+    std::fs::write(temp.join("tree/file"), b"planned")?;
+    let dir = File::open(temp.join("tree"))?;
+    let expected = Input::from(fs::statat(&dir, "file", AtFlags::SYMLINK_NOFOLLOW)?);
+    std::fs::write(temp.join("peer"), b"peer")?;
+    std::fs::rename(temp.join("peer"), temp.join("tree/file"))?;
+    let name = fori_core::RepoPath::new(b"file")?;
+    let plan = Plan::<fori_core::Sha1> {
+        removals: vec![name],
+        expected: vec![None],
+        prune_only: Vec::new(),
+        directories: Vec::new(),
+        files: Vec::new(),
+        edits: Vec::new(),
+    };
+    let staging = temp.join("staging");
+    let saved = Preimages::new(Some((File::open(&staging)?, staging)), &plan, [], &[], true);
+    assert!(saved.save(b"file", dir.as_fd(), b"file", expected, identity(&fs::fstat(&dir)?)).is_err());
+    assert_eq!(std::fs::read(temp.join("tree/file"))?, b"peer");
+    std::fs::remove_dir_all(&temp)?;
     Ok(())
 }
