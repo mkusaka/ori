@@ -1498,9 +1498,8 @@ fn collect_roots<H: HashKind>(
         let diagnose = names.is_some();
         let mut record = |name: &[u8]| names.as_deref_mut().map_or(0, |names| names.add(name));
         if logs {
-            for name in refs.reflog_names()? {
-                let log = refs.reflog(RefName::new(&name)?)?;
-                let slot = record(&name);
+            let mut log = |name: &[u8], log: &fori_refs::Reflog<H>| -> Result<()> {
+                let slot = record(name);
                 for row in log.checked_entries() {
                     let row = row?;
                     for (id, time, source) in [(row.old, 0, Source::LogOld), (row.new, row.timestamp, Source::LogNew)] {
@@ -1508,6 +1507,14 @@ fn collect_roots<H: HashKind>(
                             visit(id, Root::Log(slot, time), source);
                         }
                     }
+                }
+                Ok(())
+            };
+            if diagnose && !strict {
+                refs.display_reflogs(&mut log)?;
+            } else {
+                for name in refs.reflog_names()? {
+                    log(&name, &refs.reflog(RefName::new(&name)?)?)?;
                 }
             }
         }

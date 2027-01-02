@@ -4,7 +4,7 @@ use crate::{
     scan::{child, flags, path},
 };
 use fori_core::Id;
-use fori_core::{Error, HashKind, RepoPath, Result};
+use fori_core::{Error, HashKind, ObjectHasher, ObjectKind, RepoPath, Result};
 use fori_index::{Cursor, Index};
 use fori_repo::{Attributes, Repository};
 pub use racy::compare_racy;
@@ -469,6 +469,57 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         self.convert_read(name, stat, out, prove)
     }
 
+    /// A comparison need not keep the bytes of a large unconverted regular file.
+    pub fn hash_large_raw(
+        &mut self,
+        name: &[u8],
+        expected: &FileStat,
+        observing: bool,
+    ) -> Result<Option<(Cleaned, Id<H>)>> {
+        self.large_raw(name, expected, observing, |fd, size| {
+            hash_chunks::<H>(size, name, |buf| rustix::io::read(fd, buf))
+        })
+    }
+
+    /// Lend a stable unconverted input to a private object writer. Its caller
+    /// still owns publication and must not publish if the final stat fails.
+    pub fn stage_large_raw(
+        &mut self,
+        name: &[u8],
+        expected: &FileStat,
+        mut write: impl FnMut(&File, u64) -> Result<Id<H>>,
+    ) -> Result<Option<(Cleaned, Id<H>)>> {
+        self.large_raw(name, expected, false, |fd, size| Ok(Some(write(fd, size as u64)?)))
+    }
+
+    fn large_raw(
+        &mut self,
+        name: &[u8],
+        expected: &FileStat,
+        observing: bool,
+        read: impl FnMut(&File, usize) -> Result<Option<Id<H>>, ReadError>,
+    ) -> Result<Option<(Cleaned, Id<H>)>> {
+        if expected.mode & 0o170000 != 0o100000 || expected.stat.size < 16 << 20 {
+            return Ok(None);
+        }
+        let Some(leaf) = self.find_parent(name)? else { return Ok(None) };
+        if self.converts(name) {
+            return Ok(None);
+        }
+        let accept = |file: &FileStat| file.mode == expected.mode;
+        let result = if observing {
+            self.observe_regular(leaf, name, accept, read)
+        } else {
+            let fd = self.fd()?;
+            stable_regular(fd, leaf, name, accept, read, || fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW))
+        };
+        match result {
+            Ok((stat, id)) => Ok(Some((Cleaned { stat, filter_ran: false }, id))),
+            Err(ReadError::Raced(_)) if observing => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     // A cached parent descriptor may still lead into a renamed directory.
     fn rooted(&mut self, name: &[u8], stat: FileStat) -> Result<bool> {
         if self.base.is_empty() {
@@ -518,18 +569,34 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         accept: impl Fn(&FileStat) -> bool,
         out: &mut Vec<u8>,
     ) -> Result<FileStat, ReadError> {
+        if mode & 0o170000 == 0o100000 {
+            return self
+                .observe_regular(leaf, name, accept, |fd, size| read_bytes(fd, name, size, out))
+                .map(|(stat, ())| stat);
+        }
+        let stat = stable_read(self.fd()?, leaf, name, mode, accept, out)?;
+        if self.rooted(name, stat)? { Ok(stat) } else { Err(ReadError::Raced(changed())) }
+    }
+
+    fn observe_regular<T>(
+        &mut self,
+        leaf: &[u8],
+        name: &[u8],
+        accept: impl Fn(&FileStat) -> bool,
+        read: impl FnMut(&File, usize) -> Result<Option<T>, ReadError>,
+    ) -> Result<(FileStat, T), ReadError> {
         let fd = self.fd()?;
         #[cfg(target_os = "macos")]
-        if mode & 0o170000 == 0o100000
-            && !self.base.is_empty()
+        if !self.base.is_empty()
             && let Some(flags) = crate::scan::nofollow_any()
         {
             let root = &self.dirs.first().ok_or_else(changed)?.fd;
             // One rooted stat checks both the live path and the opened inode.
-            return stable_read_checked(fd, leaf, name, mode, accept, out, || fs::statat(root, name, flags));
+            return stable_regular(fd, leaf, name, accept, read, || fs::statat(root, name, flags));
         }
-        let stat = stable_read(fd, leaf, name, mode, accept, out)?;
-        if self.rooted(name, stat)? { Ok(stat) } else { Err(ReadError::Raced(changed())) }
+        let (stat, value) =
+            stable_regular(fd, leaf, name, accept, read, || fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW))?;
+        if self.rooted(name, stat)? { Ok((stat, value)) } else { Err(ReadError::Raced(changed())) }
     }
 
     /// Observe a file for comparison, not as proof for a destructive write.
@@ -644,55 +711,113 @@ fn stable_read_checked(
     out: &mut Vec<u8>,
     after: impl Fn() -> rustix::io::Result<fs::Stat>,
 ) -> Result<FileStat, ReadError> {
+    if mode & 0o170000 == 0o100000 {
+        return stable_regular(fd, leaf, name, accept, |file, size| read_bytes(file, name, size, out), after)
+            .map(|(stat, ())| stat);
+    }
+    if mode & 0o170000 != 0o120000 {
+        return Err(Error::invalid("not a regular file or symlink").into());
+    }
     let current = || fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| ReadError::lookup("stat", name, e));
     for _ in 0..3 {
         out.clear();
-        match mode & 0o170000 {
-            0o120000 => {
-                let before = current()?;
-                if FileStat::from(before).mode != mode {
-                    return Err(ReadError::Raced(changed()));
-                }
-                *out = fs::readlinkat(fd, leaf, std::mem::take(out))
-                    .map_err(|e| ReadError::lookup("readlink", name, e))?
-                    .into_bytes();
-                if unchanged(before, current()?) {
-                    return Ok(before.into());
-                }
-            }
-            0o100000 => {
-                let file = fs::openat(fd, leaf, flags() | OFlags::NONBLOCK, Mode::empty())
-                    .map_err(|e| ReadError::lookup("open", name, e))?;
-                let raw = fs::fstat(&file).map_err(|e| Error::io("stat", path(name), e.into()))?;
-                let size = usize::try_from(raw.st_size).map_err(|_| Error::invalid("invalid worktree file size"))?;
-                let before = FileStat::from(raw);
-                if before.mode & 0o170000 != 0o100000 || !accept(&before) {
-                    return Err(ReadError::Raced(changed()));
-                }
-                // File::read_to_end queries metadata again. The descriptor's
-                // size is already known, and is verified again after the read.
-                while out.len() < size {
-                    if out.len() == out.capacity() {
-                        out.try_reserve((size - out.len()).min(1024 * 1024))
-                            .map_err(|_| Error::invalid("cannot allocate worktree file buffer"))?;
-                    }
-                    match rustix::io::read(&file, rustix::buffer::spare_capacity(out)) {
-                        Ok(0) => break,
-                        Ok(_) | Err(Errno::INTR) => (),
-                        Err(e) => return Err(ReadError::lookup("read", name, e)),
-                    }
-                }
-                // Keep the descriptor open until the nofollow pathname stat.
-                // Matching full device and inode makes that same observation
-                // the post-read metadata check, without a second fstat.
-                if out.len() == size && unchanged(raw, after().map_err(|e| ReadError::lookup("stat", name, e))?) {
-                    return Ok(before);
-                }
-            }
-            _ => return Err(Error::invalid("not a regular file or symlink").into()),
+        let before = current()?;
+        if FileStat::from(before).mode != mode {
+            return Err(ReadError::Raced(changed()));
+        }
+        *out = fs::readlinkat(fd, leaf, std::mem::take(out))
+            .map_err(|e| ReadError::lookup("readlink", name, e))?
+            .into_bytes();
+        if unchanged(before, current()?) {
+            return Ok(before.into());
         }
     }
     Err(ReadError::Raced(changed()))
+}
+
+fn stable_regular<T>(
+    fd: &OwnedFd,
+    leaf: &[u8],
+    name: &[u8],
+    accept: impl Fn(&FileStat) -> bool,
+    mut read: impl FnMut(&File, usize) -> Result<Option<T>, ReadError>,
+    after: impl Fn() -> rustix::io::Result<fs::Stat>,
+) -> Result<(FileStat, T), ReadError> {
+    for _ in 0..3 {
+        let file = File::from(
+            fs::openat(fd, leaf, flags() | OFlags::NONBLOCK, Mode::empty())
+                .map_err(|e| ReadError::lookup("open", name, e))?,
+        );
+        let raw = fs::fstat(&file).map_err(|e| Error::io("stat", path(name), e.into()))?;
+        let size = usize::try_from(raw.st_size).map_err(|_| Error::invalid("invalid worktree file size"))?;
+        let before = FileStat::from(raw);
+        if before.mode & 0o170000 != 0o100000 || !accept(&before) {
+            return Err(ReadError::Raced(changed()));
+        }
+        // A final name check also verifies the pinned inode's metadata.
+        if let Some(out) = read(&file, size)?
+            && unchanged(raw, after().map_err(|e| ReadError::lookup("stat", name, e))?)
+        {
+            return Ok((before, out));
+        }
+    }
+    Err(ReadError::Raced(changed()))
+}
+
+fn read_bytes(file: &File, name: &[u8], size: usize, out: &mut Vec<u8>) -> Result<Option<()>, ReadError> {
+    out.clear();
+    while out.len() < size {
+        if out.len() == out.capacity() {
+            out.try_reserve((size - out.len()).min(1024 * 1024))
+                .map_err(|_| Error::invalid("cannot allocate worktree file buffer"))?;
+        }
+        match rustix::io::read(file, rustix::buffer::spare_capacity(out)) {
+            Ok(0) => break,
+            Ok(_) | Err(Errno::INTR) => (),
+            Err(e) => return Err(ReadError::lookup("read", name, e)),
+        }
+    }
+    Ok((out.len() == size).then_some(()))
+}
+
+const HASH_BLOCK: usize = 64 * 1024;
+
+fn hash_chunks<H: HashKind>(
+    size: usize,
+    name: &[u8],
+    mut read: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
+) -> Result<Option<Id<H>>, ReadError> {
+    let mut digest = ObjectHasher::<H>::new(ObjectKind::Blob, size as u64);
+    let mut buf = vec![0; HASH_BLOCK];
+    let mut left = size;
+    while left != 0 {
+        fori_core::check_interrupt();
+        match read(&mut buf[..left.min(HASH_BLOCK)]) {
+            Ok(0) => return Ok(None),
+            Ok(n) => {
+                digest.update(&buf[..n]);
+                left -= n;
+            }
+            Err(Errno::INTR) => (),
+            Err(e) => return Err(ReadError::lookup("read", name, e)),
+        }
+    }
+    Ok(Some(digest.finish()?))
+}
+
+#[test]
+fn hash_reads_in_bounded_blocks() -> Result<()> {
+    let size = 2 * HASH_BLOCK + 1;
+    let mut calls = 0;
+    let sha = hash_chunks::<fori_core::Sha1>(size, b"fixture", |out| {
+        calls += 1;
+        assert!(out.len() <= HASH_BLOCK);
+        out.fill(b'a');
+        Ok(out.len())
+    })?;
+    assert_eq!(calls, 3);
+    assert_eq!(sha, Some(fori_core::hash_object(ObjectKind::Blob, &vec![b'a'; size])?));
+    Ok(())
 }
 #[cfg(test)]
 #[test]

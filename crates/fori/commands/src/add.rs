@@ -24,6 +24,23 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
 };
 
+fn stage_large<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>>(
+    opts: &Options<'_>,
+    cleaner: &mut Cleaner<'_, H, F>,
+    transaction: &mut fori_odb::Transaction<'_, H>,
+    path: &[u8],
+    file: &FileStat,
+) -> Result<Option<(fori_work::Cleaned, fori_core::Id<H>)>> {
+    if opts.resolved || opts.renormalize {
+        return Ok(None);
+    }
+    if opts.dry || opts.refresh || opts.info_only {
+        cleaner.hash_large_raw(path, file, false)
+    } else {
+        cleaner.stage_large_raw(path, file, |input, size| transaction.write_blob_stream(size, input))
+    }
+}
+
 pub(super) type Chmods = std::collections::BTreeMap<Vec<u8>, Option<bool>>;
 /// A checked index refresh already planned, with the lock it holds.
 pub(super) type Refreshed<H> = (working::Reservation, Updates<H>);
@@ -1471,14 +1488,14 @@ fn plan<H: HashKind>(
                       out: &mut dyn std::io::Write,
                       (position, mode, stat, racy): (usize, u32, StatData, bool),
                       id,
-                      data: &[u8]|
+                      data: Option<&[u8]>|
      -> Result<()> {
         let slot = base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?;
         let entry = base.index.entry(slot)?;
         if !opts.dry
             && !opts.refresh
             && id != entry.id
-            && let Some(cache) = blobs.as_deref_mut()
+            && let (Some(cache), Some(data)) = (blobs.as_deref_mut(), data)
         {
             cache.remember(id, data);
         }
@@ -1588,9 +1605,18 @@ fn plan<H: HashKind>(
         let prove = opts.resolved && file.mode & 0o170000 == 0o100000;
         let expected =
             prove.then(|| proofs.next().ok_or_else(|| Error::corrupt("missing conflict proof"))).transpose()?;
-        let read = match cleaner.read_for_refresh(entry.path, file, &mut data, prove) {
-            Ok((read, raw)) if raw == expected => read,
-            Ok(_) => return Err(Error::invalid("worktree changed during conflict check")),
+        let read = (|| {
+            if let Some((read, id)) = stage_large(opts, &mut cleaner, &mut transaction, entry.path, file)? {
+                return Ok((read, Some(id)));
+            }
+            let (read, raw) = cleaner.read_for_refresh(entry.path, file, &mut data, prove)?;
+            if raw != expected {
+                return Err(Error::invalid("worktree changed during conflict check"));
+            }
+            Ok((read, None))
+        })();
+        let (read, streamed) = match read {
+            Ok(read) => read,
             Err(e) if opts.ignore_errors && matches!(e.reason(), fori_core::Reason::Io { .. }) => {
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr(), "error: {e}");
@@ -1614,9 +1640,12 @@ fn plan<H: HashKind>(
             updates.compared(base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?);
         }
         let meta = (position, mode, read.stat.stat, racy);
-        if batch {
+        if let Some(id) = streamed {
+            page.flush(&mut transaction, |m, id, bytes| record(&mut updates, ctx.out, m, id, Some(bytes)))?;
+            record(&mut updates, ctx.out, meta, id, None)?;
+        } else if batch {
             if page.push(meta, &mut data, None) {
-                page.flush(&mut transaction, |m, id, bytes| record(&mut updates, ctx.out, m, id, bytes))?;
+                page.flush(&mut transaction, |m, id, bytes| record(&mut updates, ctx.out, m, id, Some(bytes)))?;
             }
         } else {
             let id = if opts.dry || opts.refresh || opts.info_only {
@@ -1624,10 +1653,10 @@ fn plan<H: HashKind>(
             } else {
                 transaction.write(ObjectKind::Blob, &data)?
             };
-            record(&mut updates, ctx.out, meta, id, &data)?;
+            record(&mut updates, ctx.out, meta, id, Some(&data))?;
         }
     }
-    page.flush(&mut transaction, |m, id, bytes| record(&mut updates, ctx.out, m, id, bytes))?;
+    page.flush(&mut transaction, |m, id, bytes| record(&mut updates, ctx.out, m, id, Some(bytes)))?;
     let mut page = crate::stage::BlobPage::new();
     let stage = |updates: &mut Updates<H>, (path, mode, stat): (Vec<u8>, u32, StatData), id| {
         let flags = fori_index::Flags { fsmonitor_valid: mode & 0o170000 == 0o100000, ..Default::default() };
@@ -1667,7 +1696,13 @@ fn plan<H: HashKind>(
             }
             continue;
         }
-        let read = match cleaner.read(path, &file, &mut data) {
+        let read = (|| {
+            if let Some((read, id)) = stage_large(opts, &mut cleaner, &mut transaction, path, &file)? {
+                return Ok((read, Some(id)));
+            }
+            cleaner.read(path, &file, &mut data).map(|read| (read, None))
+        })();
+        let (read, streamed) = match read {
             Ok(read) => read,
             Err(e) if opts.ignore_errors && matches!(e.reason(), fori_core::Reason::Io { .. }) => {
                 use std::io::Write;
@@ -1682,7 +1717,12 @@ fn plan<H: HashKind>(
         if opts.dry || opts.verbose {
             show(ctx.out, path, false)?;
         }
-        if batch {
+        if let Some(id) = streamed {
+            if !opts.dry {
+                page.flush(&mut transaction, |m, id, _| stage(&mut updates, m, id))?;
+                stage(&mut updates, (staged.to_vec(), mode, read.stat.stat), id)?;
+            }
+        } else if batch {
             if page.push((staged.to_vec(), mode, read.stat.stat), &mut data, None) {
                 page.flush(&mut transaction, |m, id, _| stage(&mut updates, m, id))?;
             }

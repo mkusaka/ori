@@ -853,6 +853,11 @@ impl<H: HashKind> ObjectStore<H> {
     }
 }
 impl<H: HashKind> Transaction<'_, H> {
+    /// Stage a blob without buffering its body or publishing before commit.
+    pub fn write_blob_stream(&mut self, size: u64, input: impl Read) -> Result<Id<H>> {
+        self.write_stream(ObjectKind::Blob, size, input, None)
+    }
+
     pub(crate) fn write_stream(
         &mut self,
         kind: ObjectKind,

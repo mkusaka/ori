@@ -91,6 +91,8 @@ impl PreparedUpdate<'_> {
     }
 }
 
+pub type LogVisitor<'a, H> = dyn FnMut(&[u8], &crate::Reflog<H>) -> Result<()> + 'a;
+
 pub trait RefStore<H: HashKind> {
     fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next>;
     /// One ordered display scan. The consumer may take the page. Use read_batch
@@ -115,6 +117,15 @@ pub trait RefStore<H: HashKind> {
     /// Empty logs and symbolic references leave the ref unchanged.
     fn prune_log_update(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()>;
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>>;
+    /// Visit sorted logs for diagnostics. Publication and retirement callers
+    /// must use the generation checks of their own read/lock protocol.
+    fn display_reflogs(&self, visit: &mut LogVisitor<'_, H>) -> Result<()> {
+        for name in self.reflog_names()? {
+            let log = self.reflog(RefName::new(&name)?)?;
+            visit(&name, &log)?;
+        }
+        Ok(())
+    }
     /// Read a log for edit planning without accepting display-only redirects.
     fn reflog_for_edit(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
         self.reflog(name)

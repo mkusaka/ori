@@ -1203,11 +1203,14 @@ pub(super) fn refresh_after<H: HashKind, T>(
     for (slot, file, cmp, racy) in checks {
         let entry = base.index.entry(slot)?;
         let prove = racy && cmp == Comparison::Clean && matches!(refresh, Some(Refresh::Commit { .. }));
-        let (read, raw) = if observing {
-            cleaner.read_observed_for_refresh(entry.path, file, &mut data, prove)?
+        let (read, raw, streamed) = if let Some((read, id)) = cleaner.hash_large_raw(entry.path, file, observing)? {
+            (ObservedRead::Content(read), None, Some(id))
+        } else if observing {
+            let (read, raw) = cleaner.read_observed_for_refresh(entry.path, file, &mut data, prove)?;
+            (read, raw, None)
         } else {
             let (read, raw) = cleaner.read_for_refresh(entry.path, file, &mut data, prove)?;
-            (ObservedRead::Content(read), raw)
+            (ObservedRead::Content(read), raw, None)
         };
         if racy {
             updates.compared(slot);
@@ -1225,7 +1228,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
         }
         if let Some(read) = read
             && disk == entry.mode
-            && hash_object::<H>(ObjectKind::Blob, &data)? == entry.id
+            && streamed.map_or_else(|| hash_object::<H>(ObjectKind::Blob, &data), Ok)? == entry.id
         {
             if entry.flags.skip_worktree {
                 materialize(&mut updates, &entry, read.stat.stat);

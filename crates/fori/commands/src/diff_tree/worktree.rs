@@ -540,7 +540,22 @@ pub(super) fn compare<H: HashKind>(
                         )?;
                         continue;
                     }
-                    let (after, read) = read_side(&mut source.cleaner, path, &f, (e.mode, policy, verify), &mut bytes)?;
+                    // A regular modification is not a rename candidate. If
+                    // the selected output needs only its ID, stream the hash.
+                    let contentless = !opts.bodies()
+                        && !opts.break_rewrites
+                        && (opts.detection == super::Detection::Off
+                            || opts.detection == super::Detection::Renames
+                                && before.is_some_and(|item| item.mode & 0o170000 == 0o100000)
+                                && mode & 0o170000 == 0o100000);
+                    let streamed = if contentless { source.cleaner.hash_large_raw(path, &f, !verify)? } else { None };
+                    let has_body = streamed.is_none();
+                    let (after, read) = if let Some((read, id)) = streamed {
+                        let mode = working::mode(&read.stat, Some(e.mode), policy)?;
+                        (Some(Item { mode, id }), Some(read))
+                    } else {
+                        read_side(&mut source.cleaner, path, &f, (e.mode, policy, verify), &mut bytes)?
+                    };
                     if let Some(item) = after {
                         raced = read.is_none();
                         if refresh
@@ -565,7 +580,8 @@ pub(super) fn compare<H: HashKind>(
                             || item.mode != e.mode
                             || e.flags.intent_to_add
                             || !auto && cmp != Comparison::Clean;
-                        if (before != after || raced)
+                        if has_body
+                            && (before != after || raced)
                             && (output.opts.bodies() || output.opts.detection != super::Detection::Off)
                         {
                             output.queue.remember(item.id, &bytes);
@@ -690,6 +706,12 @@ pub(super) fn compare<H: HashKind>(
     }
     for (slot, file) in outside {
         let entry = base.index.entry(slot)?;
+        if let Ok(Some((read, id))) = source.cleaner.hash_large_raw(entry.path, &file, !verify) {
+            if id == entry.id && working::mode(&read.stat, Some(entry.mode), policy)? == entry.mode {
+                updates.push(entry.path, working::Action::Refresh(read.stat.stat));
+            }
+            continue;
+        }
         let read = if verify {
             source.cleaner.read(entry.path, &file, &mut bytes).map(ObservedRead::Content)
         } else {

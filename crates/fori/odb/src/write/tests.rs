@@ -47,6 +47,33 @@ fn blob_pages_keep_order_and_publish_only_on_commit() -> std::result::Result<(),
 }
 
 #[test]
+fn streamed_blob_keeps_reads_bounded_until_commit() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    struct Count(usize);
+    impl Read for Count {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            assert!(into.len() <= 32 * 1024);
+            self.0 += 1;
+            into.fill(b'x');
+            Ok(into.len())
+        }
+    }
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    fs::create_dir(&root)?;
+    let store = ObjectStore::<Sha256>::open(&root, &Default::default())?;
+    let mut tx = store.transaction();
+    let mut input = Count(0);
+    let size = 64 * 1024 + 1;
+    let id = tx.write_blob_stream(size, &mut input)?;
+    assert_eq!(input.0, 3);
+    assert!(!loose_path(&root, &id).exists());
+    tx.commit()?;
+    assert_eq!(store.header(&id)?, (ObjectKind::Blob, size));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn freshening_a_detached_loose_inode_does_not_authorize_reuse() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
     let root = guard.path().with_extension("objects");

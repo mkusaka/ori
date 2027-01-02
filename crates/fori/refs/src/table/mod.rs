@@ -311,6 +311,7 @@ impl<H: HashKind> Reftable<H> {
     }
 
     fn load_snapshot(&self, verify: bool) -> Result<Arc<Snapshot<H>>> {
+        fori_core::trace::count("reftable", "stack_reads");
         let path = self.dir.join("tables.list");
         let mut cache = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
         reload(|| {
@@ -417,8 +418,12 @@ impl<H: HashKind> Reftable<H> {
                 Self::new(root.join("worktrees").join(crate::files::os(id)?)).snapshot()
             }
         }?;
+        Ok(Self::log(snapshot.logs.get(name.as_bytes())))
+    }
+
+    fn log(entries: Option<&LogEntries>) -> Reflog<H> {
         let mut data = Vec::new();
-        if let Some(entries) = snapshot.logs.get(name.as_bytes()) {
+        if let Some(entries) = entries {
             for (_, line) in entries.iter() {
                 if crate::log::parse::<H>(line).is_some_and(|e| e.old.is_null() && e.new.is_null()) {
                     continue;
@@ -426,7 +431,7 @@ impl<H: HashKind> Reftable<H> {
                 data.extend_from_slice(line);
             }
         }
-        Ok(Reflog::from_bytes(data))
+        Reflog::from_bytes(data)
     }
 }
 
@@ -457,6 +462,30 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
             names.sort_unstable();
         }
         Ok(names)
+    }
+
+    fn display_reflogs(&self, visit: &mut crate::LogVisitor<'_, H>) -> Result<()> {
+        let current = self.snapshot()?;
+        let common = self.common.as_ref().map(|table| table.snapshot()).transpose()?;
+        let mut local = current
+            .logs
+            .iter()
+            .filter(|(name, entries)| !entries.is_empty() && (common.is_none() || crate::name::local(name)))
+            .peekable();
+        let mut shared = common
+            .iter()
+            .flat_map(|snapshot| &snapshot.logs)
+            .filter(|(name, entries)| !entries.is_empty() && !crate::name::local(name))
+            .peekable();
+        while let Some((name, entries)) = match (local.peek(), shared.peek()) {
+            (Some((name, _)), Some((other, _))) if name > other => shared.next(),
+            (Some(_), _) => local.next(),
+            _ => shared.next(),
+        } {
+            fori_core::check_interrupt();
+            visit(RefName::new(name)?.as_bytes(), &Self::log(Some(entries)))?;
+        }
+        Ok(())
     }
 
     fn reflog_exists(&self, name: RefName<'_>) -> Result<bool> {
