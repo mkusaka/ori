@@ -191,7 +191,11 @@ def output_peers(git, fori, kind):
                             writer.close()
                             out, err = child.communicate(timeout=10)
                             assert child.returncode == 128 and not out and b'output' in err, (args, change, err)
-                            assert snapshot(folder) == peer, (args, change)
+                            # A draft is staged and removed again before the refusal,
+                            # so only the time of the directory may differ.
+                            after = snapshot(folder)
+                            after[Path('.')], peer[Path('.')] = after[Path('.')][:2], peer[Path('.')][:2]
+                            assert after == peer, (args, change)
                             if change == 'parent':
                                 assert snapshot(moved) == before
                                 moved.rmdir()

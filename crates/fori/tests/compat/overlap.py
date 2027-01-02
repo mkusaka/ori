@@ -117,7 +117,8 @@ static void gate(const char *kind, const char *path) {
     const char *leaf = strrchr(path,'/');
     leaf = leaf ? leaf+1 : path;
     size_t len = tail ? strlen(tail) : 0;
-    int match = len && (tail[len-1] == '*' ? !strncmp(leaf,tail,len-1) :
+    // An empty tail names every path.
+    int match = !len || (tail[len-1] == '*' ? !strncmp(leaf,tail,len-1) :
         (strlen(path) >= len && (tail[0] != '.' || strstr(path,"pack/pack-")) &&
          !strcmp(path+strlen(path)-len,tail)));
     if (op && match && (!strcmp(op,kind) || (!strcmp(op,"append") && !strcmp(kind,"rename"))) &&

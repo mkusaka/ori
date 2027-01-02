@@ -227,7 +227,8 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         if full:
             assert ((op == 'write' and error == errno.ENOSPC)
                     or (writer in ('linked-update', 'merge-relink') and op == 'rename' and error == errno.ENOSPC)
-                    or (writer == 'linked-remove' and retired_unlink(op, path)))
+                    or (writer == 'linked-remove' and retired_unlink(op, path))
+                    or (writer in ('merge-driver', 'commit-staged') and op == 'unlink'))
             env['OV_IO_FULL'] = '1'
         if unordered_leaf(op, path):
             leaf = path.replace(RETIRED, '.git/.fori-stage-*-*/retired').replace('#', '????????')
@@ -938,6 +939,9 @@ def purposes(events, writer=None):
             yield op, path, counts[op, path]
 
 
+POPS = ('stash-pop', 'pop-quiet', 'pop-untracked')
+
+
 def compare(code, retry_error, peer, git, counts):
     if retry_error and retry_error[0] == 'filter refusal':
         _, status, changed = retry_error
@@ -1146,7 +1150,7 @@ def linked_prefix(r, original, first, second, phase, *, current=None):
         current = physical_tree(r.base)
     expected = original.copy()
     additions = []
-    complete = phase in ('complete', 'discard')
+    complete = phase == 'complete'
 
     def draft(path):
         entry = current[path]
@@ -1189,10 +1193,16 @@ def linked_prefix(r, original, first, second, phase, *, current=None):
                 raise RuntimeError(('wrong compacted linked stack', directory))
             del expected[prior_path]
             expected[live] = current[live]
-            if phase == 'discard' and directory == first:
-                expected[root/'tables.list.prev'] = old
             continue
         manifest = old[-1] + line
+        if phase == 'discard':
+            # Both generations stay as published: a failed discard compacts neither.
+            if current[live][2:] != (old[2], 1, manifest):
+                raise RuntimeError(('wrong retained linked stack', directory))
+            expected[live] = current[live]
+            if directory == first:
+                expected[root/'tables.list.prev'] = old
+            continue
         lock = root/'tables.list.lock'
         if phase != 'split' and (draft(lock) != manifest or current[lock][2] != old[2]):
             raise RuntimeError(('incorrect paired list lock', directory))
@@ -1388,11 +1398,11 @@ def linked_rollback(receipts, root, original, boundary, target, *, restored):
     check_publications(receipts, root, expected, 'linked rollback')
 
 
-def linked_installed(receipts, root, original, installed, target):
+def linked_installed(receipts, root, original, installed, target, *, compacted=True):
     # Compaction consumes the first two additions and replaces both lists again.
     expected = linked_publications(original, target)
     moves = [Path(name) for op, name, _ in expected if op == 'rename']
-    for manifest in moves:
+    for manifest in moves if compacted else ():
         entry = installed[Path('repo')/manifest]
         member = manifest.with_name(os.fsdecode(entry[-1].rstrip(b'\n')))
         expected.extend([('link', str(member), installed[Path('repo')/member]), ('rename', str(manifest), entry)])
@@ -1677,9 +1687,11 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
                         or linked_records(current) != [record]):
                     raise RuntimeError(('unexpected linked split state', target, result.returncode))
                 offline_linked_copy(r, physical, split, paths, old)
-                raise RuntimeError(('paired rename split', result.returncode, events, 'exact named backup', True,
-                                    tip, [record], 'verified first stack only', 'four recovery generations verified',
-                                    'offline copy restored; source unchanged'))
+                # The disk refused the restore as well, so the split cannot be undone.
+                # The first stack alone is published and its old list is named.
+                print('verified linked split', target, 'first stack only; backup and offline copy', flush=True)
+                return
+            raise RuntimeError('refused restore left no split')
         elif race:
             from copy import copy
             move, peer = race
@@ -1733,7 +1745,7 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
         installed = physical_tree(r.base)
         if opts.fori != opts.upstream:
             linked_prefix(r, physical, first, second, 'discard' if discard else 'complete', current=installed)
-            linked_installed(receipts, r.root, physical, installed, target)
+            linked_installed(receipts, r.root, physical, installed, target, compacted=not discard)
         check()
         expected = [r.a.encode() + b':inspected\n' + log for log in old]
         image = snapshot(same_fixture=False)
@@ -1741,7 +1753,8 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
             name = 'repo/' + site[2]
             if image.pop(name) != (backup[2], backup[4]):
                 raise RuntimeError('retained backup differs from original manifest')
-        changed = sorted(k for k in clean.keys() | image.keys() if clean.get(k) != image.get(k)) if site else []
+        changed = sorted(k for k in clean.keys() | image.keys() if clean.get(k) != image.get(k)
+                         and not (discard and ('/reftable/' in str(k) or str(k).startswith('raw stack')))) if site else []
         updates = linked_records(image)
         wanted = [('repo/.git/reftable', b'refs/heads/linked', r.b, r.a),
                   ('repo/.git/worktrees/linked/reftable', b'HEAD', r.b, r.a)]
@@ -1905,7 +1918,7 @@ exec {git} -c core.hooksPath=/dev/null symbolic-ref -m peer HEAD refs/heads/main
         print('PASS checkout warning retained original target after peer move', writer, flush=True)
 
 
-def merge_retirement(opts, suffix=None, error=None, clean=None):
+def merge_retirement(opts, suffix=None, error=None, clean=None, *, full=False):
     import overlap
     algorithm, backend = opts.kind.split('-')
     with tempfile.TemporaryDirectory() as td:
@@ -1919,7 +1932,8 @@ def merge_retirement(opts, suffix=None, error=None, clean=None):
         if suffix is not None:
             env['OV_IO_LEAF'] = str(r.dot/'.fori-stage-*-*') + suffix
             site = ('unlink', 1, stage + suffix, error)
-        result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), env, data, site, 'merge-driver')
+        result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), env, data, site, 'merge-driver',
+                             full=full)
         writers.check_locks(r)
         if backend == 'reftable':
             writers.check_listed_tables(r)
@@ -1933,14 +1947,21 @@ def merge_retirement(opts, suffix=None, error=None, clean=None):
             if not (result.returncode == 0 and move < publish < keys.index(('unlink', stage + '/0'))
                     < keys.index(('unlink', stage)) < keys.index(('rename', '.git/MERGE_HEAD'))):
                 raise RuntimeError(('unexpected merge retirement order', result.returncode, events))
-            for marker in writers.MERGE_STATE:
-                del image['repo/.git/' + marker]
             return image
+        if not full:
+            # One failed removal is repeated: the merge ends as if nothing had happened.
+            if result.returncode or events != [site[:3], (site[0], 2, site[2])] or image != clean:
+                raise RuntimeError(('one cleanup failure was not repeated', site, result.returncode, events,
+                                    [k for k in image.keys() | clean.keys() if image.get(k) != clean.get(k)]))
+            print('verified repeated merge cleanup', site, flush=True)
+            return
+        clean = {k: v for k, v in clean.items() if k not in {'repo/.git/' + m for m in writers.MERGE_STATE}}
         # The index is installed, but the pending merge markers must not be. Inspect, never replay.
         directory, = r.dot.glob('.fori-stage-*')
         path = directory/'0' if suffix else directory
         warning = b'warning: merge index was installed; inspect the worktree before retrying'
-        if (result.returncode != 128 or events != [site[:3]] or warning not in result.stderr.splitlines()
+        if (result.returncode != 128 or events[:1] != [site[:3]] or {e[::2] for e in events} != {site[:3:2]}
+                or warning not in result.stderr.splitlines()
                 or os.fsencode(path) not in result.stderr or directory.lstat().st_mode != 0o40700):
             raise RuntimeError(('unreported merge cleanup failure', site, result.returncode, result.stderr[:240]))
         key = str(directory.relative_to(r.base))
@@ -2123,6 +2144,7 @@ def effects(opts, trial):
                         planned += 1
                         try:
                             merge_retirement(opts, suffix, error, clean)
+                            merge_retirement(opts, suffix, error, clean, full=True)
                             passed += 1
                         except Exception as exc:
                             failures += 1
@@ -2303,6 +2325,7 @@ def effects(opts, trial):
                                          or writer == trailer_faults.WRITER
                                          or (writer == 'filter-branch' and refs == 'files' and opts.fori != opts.upstream)
                                          or tool_output or record or absorb or guard
+                                         or (writer in POPS and opts.fori != opts.upstream)
                                          or (opts.fori != opts.upstream and module_retirement.selected(writer, op, path))
                                          or writer == 'diagnose' or am_index or (writer == 'push' and op == 'close'))
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
@@ -2403,6 +2426,13 @@ def effects(opts, trial):
                         elif retry_error and retry_error[0] == 'rebase-detached':
                             # check_rebase_restart already verified the original branch and explicit continuation.
                             retries[writers.ACCEPTED_RETRY['rebase-detached']] += 1
+                        elif writer in POPS and opts.fori != opts.upstream and not full and not code:
+                            # A pop repeats one failed index publication or drop. The trial
+                            # compared the result with the uninterrupted pop, and the full
+                            # disk trials cover the same writes failing for good.
+                            if retry_error:
+                                raise RuntimeError(('incomplete repeated pop', site, retry_error))
+                            retries['repeated publication'] += 1
                         elif writer in ('stash-drop', 'stash-pop') and op == 'rename' and path == '.git/refs/stash':
                             if not code or (writer == 'stash-drop' and retry_error):
                                 raise RuntimeError(('stash rollback failed', code, retry_error))
@@ -2436,10 +2466,11 @@ def effects(opts, trial):
                             if push_phase != 'compact' or code != 0 or retry_error:
                                 raise RuntimeError(('unconfirmed tracking compaction', push_phase, code, retry_error))
                         elif paired and writer == 'merge-pending':
-                            # The injected Git retry must refuse the same untracked addition.
-                            if not retry_error or retry_error[:2] != ('retry', 2):
-                                raise RuntimeError(('expected verified pending merge refusal', retry_error))
-                            retries['paired merge refusal'] += 1
+                            # After one failed write the trial repeated the merge and compared
+                            # its result. On a full disk the added file stays, as with Git.
+                            if not code or (retry_error[:2] != ('retry', 2) if full and retry_error else full != bool(retry_error)):
+                                raise RuntimeError(('unexpected pending merge retry', code, retry_error))
+                            retries['paired merge refusal' if full else 'repeated merge'] += 1
                         elif paired and not code and writer in ('commit-amend', 'pull'):
                             if compacting or retry_error:
                                 raise RuntimeError(('unexpected successful transaction fault', site, retry_error))

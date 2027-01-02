@@ -560,6 +560,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if reset_phase:
             initial_reset = writers.retry_state(r, opts.kind.split('-')[0])
         merge_pair = writer in ('merge-pending', 'merge-driver') and bool(late)
+        addition = None
         cleanup = bool(late and not compacting and writer in ('commit-amend', 'pull', 'commit-staged'))
         receiver_close = writer == 'push' and io_site and io_site[::2] == ('close', '../'+push_faults.REMOTE_LOG)
         message_receipt = None
@@ -794,7 +795,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if (not oracle and opts.fori != opts.upstream and writer in ('merge-pending', 'merge-driver')
                     and io_site and io_site[0] in ('write', 'close')
                     and io_site[2] in {f'.git/{name}.lock' for name in writers.MERGE_STATE}):
-                if not p.returncode or any(os.path.lexists(r.dot/name) for name in writers.MERGE_STATE):
+                # One failed write leaves the merged checkout visible, so the whole
+                # merge state is then published for --abort; a lasting one leaves none.
+                left = [(r.dot/name).read_bytes() if os.path.lexists(r.dot/name) else None for name in writers.MERGE_STATE]
+                saved = (b'Merge state was saved' in p.stderr and left[:2] == [r.oid('side').encode()+b'\n', b'no-ff']
+                         and (left[2] or b'').startswith(b"Merge branch 'side'"))
+                if not p.returncode or any(data is not None for data in left) and (full or not saved):
                     raise RuntimeError('published incomplete merge state after failed draft')
             if (writer == 'merge-driver' and io_site and io_site[2] == 'driver-output'
                     and not oracle and opts.fori != opts.upstream):
@@ -938,7 +944,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if r.git('ls-files -s -- one') != stage or (r.root / 'one').read_bytes() != work:
                 raise RuntimeError(('lost stage or work', phase))
             writers.check_local(r, writer)
-            if writer == 'repack-rollup' and io_site and io_site[0] == 'rename' and (phase == 'before' or retry_error):
+            # Only a failed chain publication keeps the old chain. Input retirement comes after it.
+            if (writer == 'repack-rollup' and io_site and io_site[0] == 'rename'
+                    and io_site[2].endswith('/multi-pack-index-chain') and (phase == 'before' or retry_error)):
                 if (r.packs/'multi-pack-index.d/multi-pack-index-chain').read_text().splitlines() != r.layers:
                     raise RuntimeError('failed rollup changed the chain')
             if writer == 'merge-images' and (phase == 'before' or retry):
@@ -1009,8 +1017,6 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if compacting and not publication and phase == 'before':
                     merge_before = retry_tables.check_final(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
                                                             p, io_site, tip, original_index, full=full)
-                    if writer == 'merge-pending':
-                        addition = stack.enter_context((r.root/'three').open('rb'))
                 if publication and phase == 'before':
                     retry_tables.check_publication(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
                                                    p, io_site, events, full, tip, compacting, cleanup=cleanup)
@@ -1020,7 +1026,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         if writers.retry_state(r, opts.kind.split('-')[0]) != baseline:
                             raise RuntimeError('successful child guard fault changed the pre-retry fetch image')
                         print('verified exact pre-retry fetch image', io_site, flush=True)
-                if stash_rename and (phase == 'before' or writer == 'stash-pop'):
+                # A pop repeats a failed drop once; success needs no retained entry.
+                if stash_rename and (writer == 'stash-drop' and phase == 'before' or writer == 'stash-pop' and p.returncode):
                     if (r.git('rev-parse refs/stash') != receipts[1][b'refs/stash']
                             or (r.dot/'logs/refs/stash').read_bytes() != stash_log):
                         raise RuntimeError('failed stash rename changed the selected entry or its log')
@@ -1103,6 +1110,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         if writer == 'stash-pop':
                             r.pop_committed = True
                     print(writer, 'deletion committed; verified surviving stash, no second deletion', flush=True)
+                elif interrupted_io and writer in io_errors.POPS and not oracle and not full and not p.returncode:
+                    # The pop repeated the failed step and finished. Nothing is left to
+                    # run again: the state is compared with the uninterrupted pop below.
+                    writers.check_publication(r, writer)
                 elif interrupted_io:
                     # Compare a fresh invocation from the very same interrupted state.
                     detached = (not oracle and writer == 'rebase-ff' and io_site
@@ -1129,6 +1140,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         gc_faults.check_source(gc_inputs.interrupted, r.root)
                     if staged_close:
                         late_retry.staged_unchanged(r.root, staged_files)
+                    if writer == 'merge-pending':
+                        left = r.root/'three'
+                        addition = stack.enter_context(left.open('rb')) if left.exists() else None
                     if filter_phase:
                         if io_errors.physical_tree(r.root) != filter_source:
                             raise RuntimeError('changed filter input before retry')
@@ -1234,7 +1248,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     retry_tables.filter_success(retry, initial_stack)
                     # This native rewrite changes only refs, never the checked-out index.
                     retry_tables.filter_preserved(filter_source, filter_installed, 'guard')
-                refused_merge = merge_pair and writer == 'merge-pending'
+                refused_merge = merge_pair and writer == 'merge-pending' and addition is not None
+                repeated_merge = merge_pair and writer == 'merge-pending' and addition is None
                 if refused_merge:
                     late_retry.check_refusal(retry, r.root/'three', addition)
                 if staged_close:
@@ -1269,6 +1284,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     elif reset_phase and committed_reset:
                         reset_faults.check_image(baseline, image, reset_phase, io_site)
                         print('verified hard reset final image without replay', reset_phase, io_site, flush=True)
+                    elif repeated_merge:
+                        # Git still refuses here over the file its rollback left.
+                        late_retry.check_repeated_merge(baseline, image)
+                        print('verified repeated merge', writer, io_site, flush=True)
                     else:
                         if paired_stack:
                             retry_tables.verify(r, writer, baseline, image, paired_stack)
@@ -1307,7 +1326,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             raise RuntimeError('failed continuation')
         writers.check_peer(r, writer, tip, site or (interrupted and retry_error))
         if io:
-            if stash_rename and writer == 'stash-pop':
+            if stash_rename and writer == 'stash-pop' and p.returncode:
                 # Only this isolated fixture can safely drop the verified entry by position.
                 if p.returncode != 128 or not retry_error or retry_error[1] != 128:
                     raise RuntimeError('expected refused pop retry after restoration')

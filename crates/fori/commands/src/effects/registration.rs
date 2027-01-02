@@ -819,6 +819,8 @@ impl Reserved<'_> {
         self,
         pins: LinkedRoot,
         contents: super::clean::Contents,
+        // False if the check can run a hook or a filter that edits the checkout.
+        listing: bool,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let wt = self.source.wt;
@@ -828,7 +830,7 @@ impl Reserved<'_> {
         check()?;
         // Refuse a changed inventory before deleting any approved siblings,
         // including ignored or forced files that the index cannot restore.
-        contents.verify_linked(&dir, &self.source.directory)?;
+        contents.verify_linked(&dir, &self.source.directory, listing)?;
         self.check()?;
         pins.check(wt)?;
         // Keep the gitfile until every inventoried checkout entry is gone.

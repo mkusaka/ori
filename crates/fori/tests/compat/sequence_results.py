@@ -18,6 +18,9 @@ MAC_CASES = ('detach', 'rebase', 'cherry-pick', 'revert')
 MAC_TRIALS = tuple(t for t in TRIALS if t[1] in MAC_CASES)
 RESTORE = 'Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar'
 KEEPS_TOTAL = 'keeps the original total'
+# After --edit-todo Fori counts at once; Git at the next --continue.
+COUNTS_EDIT = 'counts the edited total at once'
+REBASE = 'repo/.git/rebase-merge/'
 DONE_LOCK = '.git/rebase-merge/done.lock'
 # Match the saved native diagnostic, not just the producer's classification.
 REFUSALS = {
@@ -51,6 +54,20 @@ def first_done(kind, key, site, writes):
             and not any(path == DONE_LOCK for _, path in writes[:n-1]))
 
 
+def counted_total(before, left, right):
+    """Only the total differs: Git kept the one from before the edit, Fori counted the edit."""
+    end = REBASE+'end'
+    if end not in right:
+        return False
+    commands = sum(bool(line.strip()) and not line.startswith(b'#')
+                   for name in ('done', 'git-rebase-todo')
+                   for line in right.get(REBASE+name, (0, b''))[1].splitlines())
+    expected = {k: v for k, v in right.items() if k != end}
+    if end in before:
+        expected[end] = before[end]
+    return right[end][1] == b'%d\n' % commands and left == expected
+
+
 def check_total(row):
     # The live reader checks the entire snapshot and aborts the refused checkout.
     # A first-difference string alone is never evidence for the classification.
@@ -75,7 +92,10 @@ def verdict(values, reason, action):
     require(all(isinstance(s, str) for s in (delta, left, right)), 'invalid recovery difference')
     if reason is None:
         return 'unclassified'
-    if reason in REFUSALS:
+    if reason == COUNTS_EDIT:
+        require(action == 'edit-todo' and not git and not native and delta.startswith("/'"+REBASE+"end'"),
+                'unexpected counted total')
+    elif reason in REFUSALS:
         require(native, 'refusal reported as success')
         if not any(marker in right for marker in REFUSALS[reason]):
             raise ValueError(f'missing native diagnostic for {reason} ({len(right)} saved characters)')

@@ -730,7 +730,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         let source = retirement.reserve(force)?;
         let mut refused = false;
         // A peer can edit the checkout until this point. Check without writing another index.
-        let removed = source.remove(pins, contents, || {
+        let removed = source.remove(pins, contents, !preflight, || {
             if force == 0 && dirty(ctx, wt, false)? {
                 refused = !preflight;
                 return Err(Error::invalid("worktree changed during removal"));

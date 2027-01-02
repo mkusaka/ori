@@ -647,9 +647,12 @@ def stash_difference(r, expected, actual, path):
     saved = old['references'][b'refs/stash'][1]
     if r.first_stash != saved or saved not in r.git('reflog show --format=%H stash').splitlines():
         return None
-    if path == 'two' or (path == '.git/index.lock' and getattr(r, 'saved_tip', '').encode() == saved
+    # The reset of a push can also fail in its index, after the file was written:
+    # the change is then still staged and the next push saves it again.
+    pushed_again = not hasattr(r, 'saved_tip') and len(r.git('reflog show --format=%H stash').splitlines()) == 2
+    if path == 'two' or (path == '.git/index.lock' and (pushed_again or getattr(r, 'saved_tip', '').encode() == saved
                          and r.oid('stash^1') == r.b and r.oid('stash^2^{tree}') == r.oid('HEAD^{tree}')
-                         and r.git('diff --name-status HEAD stash') == b'D\ttwo'):
+                         and r.git('diff --name-status HEAD stash') == b'D\ttwo')):
         if (r.git('reflog show --format=%H stash').splitlines() != [r.git('rev-parse stash'), saved]
                 or new['repo/.git/refs/stash'][0] != old['repo/.git/refs/stash'][0]):
             return None
@@ -754,7 +757,7 @@ def retry_difference(r, writer, path, changed, expected, actual):
             and path in ('.git/reftable/tmp', '.git/reftable/tables.list.lock') and compacted_fetch(expected, actual)):
         return 'fetch-compaction'
     if (writer == 'stash-pop' and getattr(r, 'pop_committed', False)
-            and path in ('.git/reftable/tmp', '.git/reftable/tables.list.lock') and uncompacted_pop(expected, actual)):
+            and path.startswith('.git/reftable/') and uncompacted_pop(expected, actual)):
         return 'pop-compaction'
     if not hasattr(r, 'first_stash'):
         return None

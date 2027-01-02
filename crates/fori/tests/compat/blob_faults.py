@@ -28,6 +28,22 @@ def receipt(repo):
     return repo.git('ls-files -s'), refs, repo.git('status --porcelain=v2 -z')
 
 
+def worker_slots(seed, command, trace):
+    """The threads that create objects, from a trace of the uninterrupted command."""
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        repo = overlap.Repo(base, overlap.FORI, trace, False, seed)
+        log = base/'events'
+        log.touch()
+        env = dict(repo.env, **trace, OV_IO_LOG=str(log), OV_IO_CREATE='1', OV_IO_SLOTS='1', OV_IO_WORKER='0',
+                   OV_IO_OP='create', OV_IO_NTH=str(1 << 30), OV_IO_HIT=str(base/'hit'))
+        sp.run(overlap.argv(repo.exe, command), env=env, cwd=repo.root, capture_output=True, timeout=60, check=True)
+        rows = log.read_bytes()
+    slots = {int(rows[i:i+1024].rstrip(b'\0').split()[-1]) for i in range(0, len(rows), 1024)}
+    assert slots == set(range(1, len(slots)+1)) and slots, (command, slots)
+    return len(slots)
+
+
 def trial(seed, command, site, trace, volume):
     with tempfile.TemporaryDirectory(dir=volume) as tmp:
         base = Path(tmp).resolve()
@@ -45,7 +61,7 @@ def trial(seed, command, site, trace, volume):
             leaf = select(set(ids) - {old})[2:].decode()
             # Prune compares whole seconds. Do not let equal timestamps hide the race.
             repo.upstream = Path('sh')
-            code, _ = repo.overlap(command, 'link ' + leaf, ['-c', 'sleep 2; exec "$0" gc --prune=now', overlap.GIT],
+            code, _ = repo.overlap(command, 'before-exclusive ' + leaf, ['-c', 'sleep 2; exec "$0" gc --prune=now', overlap.GIT],
                                    pause_candidate=True, success=(None, True))
             print('writer/collector exits', repo.detail)
             assert not repo.errors, repo.errors
@@ -68,8 +84,9 @@ def trial(seed, command, site, trace, volume):
             log.touch()
             env = dict(repo.env, **trace, OV_IO_LOG=str(log), OV_IO_CREATE='1', OV_IO_REDACT='1', OV_IO_HIT=str(hit),
                        OV_IO_ERR=str(errno.ENOSPC if mode == 'full' else errno.EIO), OV_IO_OP=op, OV_IO_NTH='1')
-            if op == 'link':
-                # One known blob from each input chunk. Only the publisher links.
+            if op == 'object':
+                # One known blob from each input chunk. Only the publisher renames it into place.
+                env['OV_IO_OP'] = 'rename'
                 env['OV_IO_LEAF'] = repo.git(f'hash-object p{worker:03}')[2:].decode()
             elif op == 'rename':
                 env['OV_IO_LEAF'] = str(repo.dot / worker)
@@ -109,9 +126,10 @@ def main():
             workers = min(4, len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count())
             assert workers >= 2
             chunk = (128 + workers - 1) // workers
-            sites = [(op, n, mode) for mode in ('error', 'kill') for n in range(1, workers + 1)
+            sites = [(op, n, mode) for mode in ('error', 'kill')
+                     for n in range(1, worker_slots(seed, command, trace) + 1)
                      for op in ('create', 'write', 'close')]
-            sites.extend(('link', i+1, mode) for mode in ('error', 'kill') for i in range(0, 128, chunk))
+            sites.extend(('object', i+1, mode) for mode in ('error', 'kill') for i in range(0, 128, chunk))
             targets = {'add': ['index'], 'commit': ['refs/heads/main', 'index'], 'stash': ['refs/stash', 'index']}
             sites.extend(('rename', target, mode) for target in targets[command.split()[0]] for mode in ('error', 'kill'))
             sites.extend([('write', 0, 'full'), 'gc-first', 'gc', 'gc-private', 'duplicate'])

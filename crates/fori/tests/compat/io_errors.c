@@ -40,14 +40,15 @@ static int event_size(const char *op, const char *path, off_t bytes) {
     if (worker) {
         static _Atomic unsigned int next;
         static _Thread_local unsigned int slot;
+        // Any thread that writes a private object: the main one does where no worker pays.
         if (!strstr(path,"/tmp_objdir-fori-")) return 0;
-#ifdef __APPLE__
-        if (pthread_main_np()) return 0;
-#else
-        if (gettid() == getpid()) return 0;
-#endif
         if (!slot) slot = atomic_fetch_add(&next,1) + 1;
         if (*worker != '0' && slot != strtoul(worker,NULL,10)) return 0;
+        if (getenv("OV_IO_SLOTS")) {
+            static _Thread_local char name[16];
+            if (snprintf(name,sizeof name,"%u",slot) < 0) _exit(125);
+            path = name;
+        }
     }
     if (getenv("OV_IO_REDACT")) path = "matched";
     char row[1024] = {0};

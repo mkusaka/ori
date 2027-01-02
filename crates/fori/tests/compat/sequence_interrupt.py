@@ -24,7 +24,7 @@ import overlap
 from run import Repo, difference
 from scenarios.sequence import (AUTO_BODY, AUTO_FULL, direct_rebase_draft, divergence, interrupted, promised_replay, promised_series,
                                 range_stop, rebase_draft, rebase_updates, replay_gitlink)
-from sequence_results import KEEPS_TOTAL, check_total, first_done, require
+from sequence_results import COUNTS_EDIT, KEEPS_TOTAL, check_total, counted_total, first_done, require
 from state import index as parse_index, references, snapshot, verified_subtree
 
 TOOLS = (overlap.GIT, overlap.FORI)
@@ -4889,6 +4889,8 @@ def compare(trace, r, producer, args, data, actions, key, site, *, verify_total=
                     picks = r.setup('log', '--reverse', '--format=pick %H # %s', 'main..topic').splitlines(True)
                     check_retained(before, left, right, picks)
                     reason = KEEPS_TOTAL
+                elif action == 'edit-todo' and not g and not f and counted_total(before, left, right):
+                    reason = COUNTS_EDIT
                 else:
                     reason = classify(before, left, right, action, g, f, fe)
                 if reason:

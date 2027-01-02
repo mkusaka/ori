@@ -30,7 +30,7 @@ pub(crate) mod state;
 pub(crate) mod submodule;
 
 use crate::prune_packed::Stamp;
-use fori_core::{ClosedLock, Error, Lock, Result};
+use fori_core::{ClosedLock, Error, Lock, Reason, Result};
 use std::io::Seek;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
@@ -54,7 +54,7 @@ fn check_draft(lock: &Lock, expected: &[u8], action: &'static str) -> Result<Sta
         }
         offset += chunk.len() as u64;
     }
-    if !stamp.matches(lock.path()) {
+    if Stamp::get(lock.path())?.as_ref() != Some(&stamp) {
         return Err(changed());
     }
     Ok(stamp)
@@ -64,7 +64,11 @@ pub(crate) fn seal_draft(lock: Lock, expected: &[u8], action: &'static str) -> R
     match check_draft(&lock, expected, action) {
         Ok(stamp) => lock.close_sealed_if(|meta| Stamp::from_metadata(meta) == stamp),
         Err(err) => {
-            lock.close_disputed()?;
+            // Only an observed difference is disputed. After an I/O error the
+            // lock is still ours, and dropping it compares the identity first.
+            if matches!(err.reason(), Reason::Invalid(_)) {
+                lock.close_disputed()?;
+            }
             Err(err)
         }
     }

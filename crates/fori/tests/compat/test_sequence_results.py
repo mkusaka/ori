@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import BadZipFile, ZipFile
 
-from sequence_results import (RESTORE, TRIALS, archive, changes, main, recovery_statuses, report_changes,
+from sequence_results import (REBASE, counted_total, RESTORE, TRIALS, archive, changes, main, recovery_statuses, report_changes,
                               review, trace, transitions)
 
 
@@ -143,6 +143,15 @@ class SequenceResults(unittest.TestCase):
         after = read(data)[1]
         self.assertIn('exception', after.values())
         self.assertEqual(changes(before, after), {'no later action': 1})
+
+    def test_counted_total_allows_only_the_total(self):
+        state = {REBASE+'done': (0o644, b'pick a\n'), REBASE+'git-rebase-todo': (0o644, b'pick b\nexec x\n\n# help\n')}
+        git, fori = state | {REBASE+'end': (0o644, b'2\n')}, state | {REBASE+'end': (0o644, b'3\n')}
+        self.assertTrue(counted_total(git, git, fori))
+        self.assertTrue(counted_total(state, state, fori))
+        self.assertFalse(counted_total(git, fori, fori))
+        self.assertFalse(counted_total(git, git, git))
+        self.assertFalse(counted_total(git, git, fori | {REBASE+'done': (0o644, b'pick c\n')}))
 
     def test_retained_total_is_a_distinct_first_write_refusal(self):
         reason = 'keeps the original total'

@@ -119,12 +119,12 @@ fn write_draft(
     original: Option<&fs::Metadata>,
     bytes: &[u8],
 ) -> Result<(ClosedLock, fs::Metadata)> {
-    // Our chmod changes ctime. Check the original reservation first, then seal the empty file again.
+    // No seal of the empty file covers our chmod or write: cleanup of a failed
+    // draft has to accept what we did ourselves.
+    lock.resume_empty()?;
     if let Some(meta) = original {
-        lock.resume_empty()?;
         lock.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod config", path, e))?;
     }
-    lock.protect_empty()?;
     let written = lock.write_all(bytes);
     let sealed = super::seal_draft(lock, bytes, "inspect config draft")?;
     written.map_err(|e| Error::io("write config", path, e))?;

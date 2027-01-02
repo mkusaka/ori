@@ -92,27 +92,32 @@ impl Contents {
 
     fn inventory(dir: &OwnedFd, root: Identity, scope: Scope<'_>, git: fs::Stat) -> Result<Option<Self>> {
         let mut plan = Self { root, names: Vec::new(), entries: Vec::new() };
-        let safe = scan(dir, root, scope, git, |entry| {
-            plan.entries.push(entry.map(|(bytes, id, directory, nested)| {
+        let mut complete = true;
+        let safe = scan(dir, root, scope, git, false, |entry| {
+            plan.entries.push(entry.and_then(|(bytes, id, directory, nested)| {
                 let start = plan.names.len();
                 plan.names.extend_from_slice(bytes);
-                Entry { name: start..plan.names.len(), id, directory, nested }
+                complete &= id.is_some();
+                Some(Entry { name: start..plan.names.len(), id: id?, directory, nested })
             }));
         })?;
-        Ok(safe.then_some(plan))
+        Ok((safe && complete).then_some(plan))
     }
 
-    pub(super) fn verify_linked(&self, dir: &OwnedFd, registration: &std::fs::File) -> Result<()> {
+    /// Find new, missing and replaced names. With `listing` files are not
+    /// compared here: nothing but our own removal follows, and it compares each
+    /// file immediately before it unlinks it.
+    pub(super) fn verify_linked(&self, dir: &OwnedFd, registration: &std::fs::File, listing: bool) -> Result<()> {
         let root = Identity::of(fs::fstat(dir).map_err(|e| Error::io("stat", ".", e.into()))?);
         let git = fs::fstat(registration).map_err(|e| Error::io("stat", "worktree registration", e.into()))?;
         let mut expected = self.entries.iter();
         let mut unchanged = self.root == root;
-        let safe = scan(dir, root, Scope::Linked, git, |entry| {
+        let safe = scan(dir, root, Scope::Linked, git, listing, |entry| {
             unchanged &= match (expected.next(), entry) {
                 (Some(None), None) => true,
                 (Some(Some(before)), Some((name, id, directory, nested))) => {
                     self.names.get(before.name.clone()) == Some(name)
-                        && before.id == id
+                        && id.is_none_or(|id| before.id == id)
                         && before.directory == directory
                         && before.nested == nested
                 }
@@ -129,19 +134,21 @@ impl Contents {
     }
 }
 
-type Observed<'a> = Option<(&'a [u8], Identity, bool, Option<usize>)>;
+/// A listing has no identity for what the directory itself says is no directory.
+type Observed<'a> = Option<(&'a [u8], Option<Identity>, bool, Option<usize>)>;
 
 fn scan(
     dir: &OwnedFd,
     root: Identity,
     scope: Scope<'_>,
     git: fs::Stat,
+    listing: bool,
     mut record: impl FnMut(Observed<'_>),
 ) -> Result<bool> {
     let cwd = fs::stat(".").map_err(|e| Error::io("stat", ".", e.into()))?;
     let protected = [(i128::from(cwd.st_dev), cwd.st_ino), (i128::from(git.st_dev), git.st_ino)];
     let entries = Dir::read_from(dir).map_err(|e| Error::io("read directory", ".", e.into()))?;
-    let mut scan = Scan { device: root.device, scope, protected, count: 0 };
+    let mut scan = Scan { device: root.device, scope, protected, listing, count: 0 };
     if !scan.collect(entries, root, 0, &mut Vec::new(), &mut record)?
         || scan.count <= 1 && !matches!(scope, Scope::Submodule(_) | Scope::Linked)
     {
@@ -155,6 +162,7 @@ struct Scan<'a> {
     device: i128,
     scope: Scope<'a>,
     protected: [(i128, u64); 2],
+    listing: bool,
     count: usize,
 }
 
@@ -215,8 +223,9 @@ impl Scan<'_> {
                 }
             }
             let name = OsStr::from_bytes(bytes);
-            let child = Identity::at(dir, name)?;
-            let kind = child.file.mode & 0o170000;
+            let listed = self.listing && matches!(entry.file_type(), fs::FileType::RegularFile | fs::FileType::Symlink);
+            let child = if listed { None } else { Some(Identity::at(dir, name)?) };
+            let kind = child.map_or(0o100000, |child| child.file.mode & 0o170000);
             let directory = kind == 0o040000;
             if !directory {
                 if !matches!(kind, 0o100000 | 0o120000) {
@@ -224,7 +233,9 @@ impl Scan<'_> {
                 }
                 // A malformed HEAD does not justify removing any other
                 // payload, even in an otherwise unrecognizable repository.
-                if matches!(scope, Scope::InvalidMarker) {
+                if matches!(scope, Scope::InvalidMarker)
+                    && let Some(child) = child
+                {
                     if child.file.nlink != 1 || kind != 0o100000 || !(depth == 0 || depth == 1 && bytes == b"HEAD") {
                         return Ok(false);
                     }
@@ -255,7 +266,10 @@ impl Scan<'_> {
             }
             record(Some((bytes, child, directory, nested)));
             self.count += 1;
-            if directory && nested.is_none() {
+            if let Some(child) = child
+                && directory
+                && nested.is_none()
+            {
                 let sub = child.open(dir, name, OFlags::DIRECTORY)?;
                 let len = prefix.len();
                 prefix.extend_from_slice(bytes);
@@ -360,25 +374,26 @@ fn keeps_what_changed_after_the_inventory() -> std::result::Result<(), Box<dyn s
     // A replaced file.
     let (contents, dir) = plan()?;
     let registration = File::open(root.join("admin"))?;
-    contents.verify_linked(&dir, &registration)?;
+    contents.verify_linked(&dir, &registration, false)?;
     std::fs::write(root.join("peer"), b"peer")?;
     std::fs::rename(root.join("peer"), sub.join("file"))?;
-    assert!(contents.verify_linked(&dir, &registration).is_err());
+    assert!(contents.verify_linked(&dir, &registration, false).is_err());
     assert!(remove(&contents).is_err());
     assert_eq!(std::fs::read(sub.join("file"))?, b"peer");
 
     // Directory times are too coarse on some file systems to show a change, so
     // each recorded part has to count by itself. Alter the record, not the tree.
     let (mut contents, dir) = plan()?;
-    contents.verify_linked(&dir, &registration)?;
+    contents.verify_linked(&dir, &registration, false)?;
     contents.names[0] ^= 1;
-    assert!(contents.verify_linked(&dir, &registration).is_err(), "another name");
+    assert!(contents.verify_linked(&dir, &registration, false).is_err(), "another name");
+    assert!(contents.verify_linked(&dir, &registration, true).is_err(), "a listing finds another name");
     contents.names[0] ^= 1;
     contents.entries.push(None);
-    assert!(contents.verify_linked(&dir, &registration).is_err(), "a recorded entry is gone");
+    assert!(contents.verify_linked(&dir, &registration, false).is_err(), "a recorded entry is gone");
     contents.entries.pop();
     contents.root = Identity::of(fs::stat(root.join("admin"))?);
-    assert!(contents.verify_linked(&dir, &registration).is_err(), "another root");
+    assert!(contents.verify_linked(&dir, &registration, false).is_err(), "another root");
 
     // A new name in a directory: nothing in it may go.
     let (contents, _) = plan()?;

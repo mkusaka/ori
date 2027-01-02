@@ -150,6 +150,17 @@ def pair_merge_files(root, before, n):
             return
 
 
+def drop_cruft_duplicates(r):
+    # Unlike Git, Fori keeps the loose copy of an object it put in a cruft
+    # pack: a cruft row cannot record that a writer used the object again.
+    # Remove exactly those duplicates, so both sides store the same objects.
+    objects = r.root/'.git/objects'
+    for ages in (objects/'pack').glob('pack-*.mtimes'):
+        for row in r.setup('show-index', data=ages.with_suffix('.idx').read_bytes()).splitlines():
+            oid = row.split()[1].decode()
+            (objects/oid[:2]/oid[2:]).unlink(missing_ok=True)
+
+
 def perform(r, inputs, item, mixed, refused, stack):
     r.cwd = r.base/item['tree']
     n, args = item['n'], item['args']
@@ -183,6 +194,8 @@ def perform(r, inputs, item, mixed, refused, stack):
             code, out, err = r.call(r.git, args, data)
     else:
         code, out, err = r.call(r.git, args, data)
+    if mixed and item['fori'] and cmd in ('gc', 'repack', 'maintenance') and not code:
+        drop_cruft_duplicates(r)
     if merge_files is not None and code == 1:
         pair_merge_files(r.cwd, merge_files, n)
     if cmd == 'unpack-file' and not code:

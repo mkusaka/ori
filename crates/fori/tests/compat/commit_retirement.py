@@ -46,7 +46,7 @@ def clean(opts, ref):
         raise RuntimeError(('changed commit or reference hook input', ref))
 
 
-def commit(opts, phase=None, change=None, site=None, expected=None):
+def commit(opts, phase=None, change=None, site=None, expected=None, lasting=False):
     with tempfile.TemporaryDirectory() as td:
         r = overlap.Repo(Path(td).resolve(), opts.fori, {}, False, seed=opts.io_seed)
         r.git('branch keep-tip')
@@ -78,6 +78,7 @@ def commit(opts, phase=None, change=None, site=None, expected=None):
             (r.dot/name).write_bytes(data)
         os.utime(r.dot/'MERGE_MSG', (1700000000,)*2)
         original = (r.dot/'MERGE_MSG').stat()
+        repeated = False
         if phase:
             pre = phase == 'pre-commit'
             hook = r.dot/'hooks'/('pre-commit' if pre else 'reference-transaction')
@@ -126,14 +127,20 @@ def commit(opts, phase=None, change=None, site=None, expected=None):
             if change == 'edit' and (r.dot/'MERGE_MSG').stat().st_mtime_ns != original.st_mtime_ns:
                 raise RuntimeError('did not restore original merge message timestamp')
         else:
+            env, fault = dict(r.env, OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1'), site
+            if lasting:
+                env['OV_IO_LEAF'] = str(r.root/site[2])
+                fault = (site[0], 1, *site[2:])
             p, events = io.run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, COMMAND),
-                               dict(r.env, OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1'), b'', site, 'commit-staged')
-            if site is None or site[2].endswith('.lock') and site[0] == 'unlink':
+                               env, b'', fault, 'commit-staged', full=lasting)
+            # One failed removal of a marker is repeated: the commit ends as usual.
+            repeated = bool(site) and site[0] == 'unlink' and not site[2].endswith('.lock') and not lasting
+            if site is None or repeated or site[2].endswith('.lock') and site[0] == 'unlink':
                 files.clear()
             elif site[2] == '.git/MERGE_MODE':
                 del files['MERGE_MSG']
         moved = not phase or phase == 'committed' or change in ('cleanup', 'last')
-        failed = bool(phase or site)
+        failed = bool(phase) or bool(site) and not repeated
         new = r.oid()
         warnings = [line for line in p.stderr.splitlines() if line.startswith(b'warning: HEAD')]
         warning = f'warning: HEAD was updated to {new} (previously {old}); do not retry'.encode()
@@ -233,3 +240,5 @@ def trials(opts, case):
             for error in io.ERRORS:
                 site = (*event, error)
                 yield site, partial(commit, opts, site=site, expected=expected)
+                if op == 'unlink' and not suffix:
+                    yield (*site, 'lasting'), partial(commit, opts, site=site, expected=expected, lasting=True)

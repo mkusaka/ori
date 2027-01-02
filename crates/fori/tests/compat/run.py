@@ -18,6 +18,7 @@ import traceback
 from state import normalize_trees, snapshot
 from tables import parent_stack
 from scenarios import Pipe, cases
+from sequence_results import counted_total
 
 KINDS = [f'{a}-{r}' for a in ('sha1','sha256') for r in ('files','reftable')]
 
@@ -281,12 +282,13 @@ def run_steps(base, repos, candidate, scenario, row):
     streams = [iter(scenario(repo)) for repo in repos]
     wording = []
     allowed = {}
+    edited = None  # the rebase state before --edit-todo, while only Fori has counted it
     for number in range(1,10000):
         steps = [next(stream,None) for stream in streams]
         timestamps = [] if steps[0] and rename_command(steps[0][0]) else None
         initial = paired_states(repos, row, number, 'before', timestamps=timestamps)
         allow_error_temps(*initial,allowed)
-        before = difference(*initial,'fixture')
+        before = '' if edited is not None and counted_total(edited, *initial) else difference(*initial,'fixture')
         if before:
             return 'failed', before
         if steps[0] != steps[1]:
@@ -361,7 +363,10 @@ def run_steps(base, repos, candidate, scenario, row):
             wording.append(label)
         states = paired_states(repos, row, number, 'after')
         allow_error_temps(*states,allowed,failed=a[0]>0 and a[0]==b[0])
-        deltas.append(difference(*states,'state'))
+        if args[-2:] == ('rebase', '--edit-todo') and not code and not outputs[0][0]:
+            edited = initial[0]
+        counted = edited is not None and counted_total(edited, *states)
+        deltas.append('' if counted else difference(*states,'state'))
         for side, (status, _, _) in zip(('upstream', 'candidate'), outputs):
             if status < 0:
                 deltas.append(f'{side} terminated by signal {-status}')

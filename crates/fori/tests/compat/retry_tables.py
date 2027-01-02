@@ -695,8 +695,12 @@ def check_final(r, writer, initial, clean, algorithm, result, site, tip, index, 
         if clean['repo/three'][1] != b'three\n' or r.git('ls-files --stage -- three'):
             raise RuntimeError('expected the side addition outside the original index')
         required['repo/.git/index'] = initial['repo/.git/index']
+        # The rollback removes the file it created, which Git leaves in the way of
+        # a retry. A disk that stays full stops the rollback before that.
+        if not full:
+            del required['repo/three']
     check_maintenance(r, writer, required, algorithm, before, split)
-    detail = 'original index and two; no merge markers' if driver else 'original index; untracked three; no merge markers'
+    detail = 'original index and two; no merge markers' if driver else 'original index; no merge markers'
     print('verified failed merge publication', site, tree, detail, flush=True)
     return before
 

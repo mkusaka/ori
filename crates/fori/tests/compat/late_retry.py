@@ -342,6 +342,16 @@ def check_refusal(retry, path, held):
         raise RuntimeError(('expected refusal preserving untracked three', retry.returncode, retry.stderr[:200]))
 
 
+def check_repeated_merge(clean, image):
+    # Only the table layout may differ from an uninterrupted merge.
+    def visible(state):
+        return {k: v for k, v in state.items() if not str(k).startswith('repo/.git/reftable/')}
+    changed = sorted(str(k) for k in visible(clean).keys() | visible(image).keys()
+                     if visible(clean).get(k) != visible(image).get(k))
+    if changed:
+        raise RuntimeError(('repeated merge differs from uninterrupted run', changed))
+
+
 def merge_images(writer, initial, before, after, full):
     if writer == 'merge-driver' and not full:
         # check_final requires the exact native index bytes and checks its

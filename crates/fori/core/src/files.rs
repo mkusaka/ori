@@ -692,8 +692,8 @@ impl TempFile {
             let stamp = match self.file.metadata() {
                 Ok(stamp) => stamp,
                 Err(cause) => {
-                    // No trustworthy generation for cleanup. Still check the writer's close.
-                    files.remove(&self.guard.1);
+                    // Still check the writer's close. Cleanup compares the
+                    // identity recorded at creation before removing the name.
                     drop(files);
                     let error = Error::io("inspect draft", self.path(), cause);
                     if let Err(close) = self.close() {
@@ -811,32 +811,39 @@ impl Lock {
     pub fn protect_empty(&self) -> Result<()> {
         let mut files = live();
         let id = self.temp.guard.1;
-        // Leave disputed names disarmed on every error, before releasing LIVE.
-        let mut owner = files.remove(&id).ok_or_else(|| Error::invalid("unregistered lock"))?;
+        // A failed stat proves nothing about another writer: stay armed, and
+        // let cleanup compare the identity before it removes the name.
         let inspect = |e| Error::io("check empty reservation", self.path(), e);
         let stamp = self.file().metadata().map_err(inspect)?;
         if !OwnedFile::fresh(&stamp) {
+            // Another writer's edit. Disarm before releasing LIVE.
+            files.remove(&id);
             return Err(Error::invalid(format!("expected an empty private lock at '{}'", self.path().display())));
         }
+        let owner = files.get_mut(&id).ok_or_else(|| Error::invalid("unregistered lock"))?;
         owner.sealed.get_or_insert_with(|| Box::new(stamp));
         owner.check_identity().map_err(inspect)?;
-        files.insert(id, owner);
         Ok(())
     }
 
     /// Return a protected reservation to ordinary writer cleanup immediately before writing.
     pub fn resume_empty(&self) -> Result<()> {
         let mut files = live();
-        let id = self.temp.guard.1;
-        let mut owner = files.remove(&id).ok_or_else(|| Error::invalid("unregistered lock"))?;
+        // After a failed stat the name stays armed: cleanup compares the
+        // protected generation before it removes anything.
+        let owner = files.get_mut(&self.temp.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
         let inspect = |e| Error::io("resume empty reservation", self.path(), e);
         let meta = self.file().metadata().map_err(inspect)?;
-        if owner.sealed.is_none() || !OwnedFile::fresh(&meta) || identity(meta) != owner.id || owner.moved() {
+        let disputed = owner.sealed.is_none() || !OwnedFile::fresh(&meta) || identity(meta) != owner.id;
+        // A directory that cannot be checked is refused, but is no dispute.
+        if disputed || owner.moved() {
+            if disputed {
+                files.remove(&self.temp.guard.1);
+            }
             return Err(Error::invalid("expected a protected empty reservation"));
         }
         owner.check_identity().map_err(inspect)?;
         owner.sealed = None;
-        files.insert(id, owner);
         Ok(())
     }
 
