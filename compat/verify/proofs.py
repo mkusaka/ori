@@ -2437,6 +2437,63 @@ PROOFS = [
          'if matches!(part, b"" | b".") || git || (protect_hfs && hfs_alias(part, b".git"))',
          "path component assertion failed"),
     ]),
+    ("F242", "verus", "compat/verify/fori_index_lock_steps.rs",
+     {"crates/fori/commands/src/effects/index.rs", "crates/fori/core/src/files.rs"}, [
+        ("", "compat/verify/fori_index_lock_steps.rs", "require(pre.observed == Some(pre.live));", "",
+         "could not show invariant `comparison_stays_current` on the `post` state"),
+        ("", "compat/verify/fori_index_lock_steps.rs", " && (!pre.sync || pre.flushed)", "",
+         "could not show invariant `synced_images` on the `post` state"),
+    ]),
+    ("F243", "verus", "compat/verify/fori_table_file_steps.rs",
+     {"crates/fori/refs/src/table/write.rs", "crates/fori/refs/src/table/compact.rs"}, [
+        ("", "compat/verify/fori_table_file_steps.rs", "require(pre.draft == Some(names) && pre.checked);",
+         "require(pre.draft == Some(names));", "could not show invariant `published_files_present` on the `post` state"),
+        ("", "compat/verify/fori_table_file_steps.rs", " && !pre.list.contains(name)", "",
+         "could not show invariant `published_files_present` on the `post` state"),
+        ("", "compat/verify/fori_table_file_steps.rs", " && !pre.checked", "",
+         "could not show invariant `qualified_draft` on the `post` state"),
+    ]),
+    ("F244", "verus", "compat/verify/fori_lock_progress.rs", {"crates/fori/refs/src/timeout.rs"}, [
+        ("", "compat/verify/fori_lock_progress.rs", "t.wait->Pending_0 < s.wait->Pending_0",
+         "t.wait->Pending_0 <= s.wait->Pending_0", "assertion failed"),
+    ]),
+    ("F245", "loom", "compat/verify/loom/Cargo.toml", {
+        "compat/verify/loom/Cargo.lock", "compat/verify/loom/src/lib.rs",
+        "crates/fori/watch/src/macos.rs", "crates/fori/watch/src/macos/overflow.rs",
+    }, [
+        ("seen", "crates/fori/watch/src/macos/overflow.rs", "lost.load(Ordering::Acquire)",
+         "lost.swap(false, Ordering::AcqRel)", "(?:observed|completed) overflow was forgotten"),
+    ]),
+    ("F246", "verus", "compat/verify/fori_object_retirement_steps.rs", {
+        "crates/fori/commands/src/prune.rs", "crates/fori/commands/src/prune_packed.rs",
+        "crates/fori/commands/src/repack.rs", "crates/fori/odb/src/write.rs",
+    }, [
+        ("", "compat/verify/fori_object_retirement_steps.rs", "s.repacking && s.old_index && s.new_index =>",
+         "s.repacking && s.old_index =>", "postcondition not satisfied"),
+        ("", "compat/verify/fori_object_retirement_steps.rs", "s.plan == Some(s.aside_stamp) =>",
+         "true =>", "postcondition not satisfied|assertion failed"),
+        ("moved", "crates/fori/commands/src/prune/race.rs", "if unchanged { unlink() } else { restore() }",
+         "unlink()", "postcondition not satisfied|callee.requires"),
+    ]),
+    ("F247", "verus", "compat/verify/fori_checkout_stop_steps.rs", {
+        "crates/fori/work/src/checkout/preimages.rs", "crates/fori/work/src/checkout/execute.rs",
+        "crates/fori/commands/src/effects/index.rs",
+    }, [
+        ("", "compat/verify/fori_checkout_stop_steps.rs", "path: Path::Empty, saved: true",
+         "path: Path::Empty, saved: false", "assertion failed"),
+        ("", "compat/verify/fori_checkout_stop_steps.rs", "else { l.durable_saved }",
+         "else { l.saved }", "assertion failed"),
+    ]),
+    ("F248", "verus", "compat/verify/fori_publication_power.rs", {
+        "crates/fori/repo/src/storage.rs", "crates/fori/odb/src/write.rs",
+        "crates/fori/odb/src/produce/install.rs", "crates/fori/refs/src/publish.rs",
+        "crates/fori/refs/src/table/write.rs", "crates/fori/commands/src/effects/index.rs",
+    }, [
+        ("", "compat/verify/fori_publication_power.rs", "File::Ref | File::Index => object(s)",
+         "File::Ref | File::Index => true", "postcondition not satisfied"),
+        ("", "compat/verify/fori_publication_power.rs", "r.names.subset_of(s.visible.names)",
+         "r.names == s.visible.names", "assertion failed"),
+    ]),
     ("F260", "verus", "compat/verify/fori_checkout_plan.rs", set(), [
         ("admit", "crates/fori/work/src/checkout/order.rs", "        protect(disk, overwrite_ignored)?;", "",
          "postcondition not satisfied"),

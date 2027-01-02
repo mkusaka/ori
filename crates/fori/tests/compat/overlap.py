@@ -1004,7 +1004,7 @@ def prune_moved(r):
             os.utime(second, (1100000000, 1100000000))
 
     # A moved shallow boundary changes what is reachable; a touched candidate only leaves the candidates.
-    r.overlap('prune --expire=now', 'after-unlink ' + str(first.relative_to(r.dot)), 'rev-parse HEAD',
+    r.overlap('prune --expire=now', 'after-unlink ' + first.name, 'rev-parse HEAD',
               pause_candidate=True, receipt=peer, success=(r.exe == GIT or r.name == 'prune-candidate-moved', True))
     if r.exe != GIT:
         check(second.read_bytes() == content, 'pruned after its basis changed')
@@ -3818,7 +3818,8 @@ def prune(r):
         else:
             r.overlap('prune-packed', 'unlink ' + path, 'repack -ad --keep-unreachable', pause_candidate=True)
     else:
-        r.overlap('prune --expire=now', 'after-unlink ' + path, 'hash-object -w --stdin',
+        # fori unlinks the copy it moved aside, whose name ends the same way.
+        r.overlap('prune --expire=now', 'after-unlink ' + blob[2:], 'hash-object -w --stdin',
                   pause_candidate=True, other_input=b'receipt')
     r.expect(r.git('cat-file blob ' + blob) == b'receipt', 'LOST blob ' + blob)
 
@@ -3866,7 +3867,7 @@ def acknowledged(r):
         r.git('hash-object -w --stdin', data)
         path = 'objects/' + oid[:2] + '/' + oid[2:]
         os.utime(r.dot / path, (1000000000, 1000000000))
-        cmd, point = 'prune --expire=now', 'after-unlink ' + path
+        cmd, point = 'prune --expire=now', 'after-unlink ' + oid[2:]
     else:
         old = r.git('hash-object -w --stdin', b'old garbage').decode()
         os.utime(r.dot / 'objects' / old[:2] / old[2:], (1000000000, 1000000000))

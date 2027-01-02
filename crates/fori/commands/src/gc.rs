@@ -3,7 +3,7 @@
 use crate::deletion::{MAX_TEMPORARY_BYTES, TemporaryKind};
 use crate::effects::hooks::{Hook, Outcome};
 use crate::maintenance::{GcTask, background, report};
-use crate::prune_packed::{Stamp, catalogs};
+use crate::prune_packed::{Stamp, catalogs, restore_aside};
 use crate::{Context, ExitStatus, commit_graph, maintenance, prune, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
 use rustix::io::Errno;
@@ -963,6 +963,7 @@ fn finish_collection<H: HashKind>(
     } else if retain {
         Some((repack::retain_loose::<H>(ctx)?, prune::Horizon::empty(), Vec::new()))
     } else {
+        restore_aside::<H>(ctx)?;
         // Horizon capture can block in a recent-object hook while a peer starts staging.
         let temporary = stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?;
         let horizon = prune::Horizon::<H>::capture(ctx, opts.expiry, opts.archive)?;

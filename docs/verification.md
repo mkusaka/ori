@@ -50,6 +50,8 @@ used or changed, except for the `rustup` command itself. The same versions are u
 | Verus | 0.2026.12.27.fb52791 (Z3 4.16.0) | 1.100.1 | `verus-0.2026.12.27.fb52791-arm64-macos.zip` | `9aa31006c93e010339b03eabcee58125ea1e92fdf31816a2d50788462eb720cd` |
 | | | | `verus-0.2026.12.27.fb52791-arm64-linux.zip` | `ddbe77ddad5d4b790c0cad567b45a1445baab3bc12335178791467f7e223f7a2` |
 | | | | `verus-0.2026.12.27.fb52791-x86-linux.zip` | `5ba9497f2f90cf652b3aced4b5cb259cac6345b69f47c4c704c6a8702e78ac75` |
+| verus-tla | 0.1.1 | pinned Verus above | `verus_temporal_logic-0.1.1.crate` | `3d6d7fb2a33a24f405117e94fdf1e6297df160e25374a1e941baa58c253b07be` |
+| Loom | 0.7.2 | 1.100.1 | verification-only Cargo package | checksums in `compat/verify/loom/Cargo.lock` |
 
 The releases are those of `model-checking/kani` and `verus-lang/verus` on
 GitHub. The script compares the checksums before it unpacks anything.
@@ -4565,7 +4567,8 @@ between `lstat` and `unlink_or_warn` in `prune_object`. It also exhibits a
 same-second immediate expiry even without a late stamp change. Immediate
 expiry and stopped-operation roots are unchanged. Pack retirement,
 multiple objects, filesystem refinement and durable reference publication
-are outside this model.
+are outside this model. Production no longer unlinks at the checked name;
+F246 covers the move aside and the second look that follow this comparison.
 
 ### F233–F237 — packet framing and sideband parsing
 
@@ -4626,6 +4629,92 @@ of undefined behaviour. These executions exclude file and process I/O and do not
 cover other inputs, concurrency or unexecuted dependency paths. The experimental
 broader selection hit an unsupported hardware-specific intrinsic; it is not part
 of this result. Local confirmation only.
+
+### F242–F243 — index lock and reftable file publication steps
+
+Status: `partial` (V). The index machine separates reservation, final write,
+optional flush, close, comparison, rename, abort and stop. Its two actors model
+an optimistic fori edit and a Git writer reading under `index.lock`. It checks
+that neither replaces a stale base. Recovery with the newest rename visible
+cannot expose torn bytes if both actors fully flush before publishing. It does
+not prove that rename persists, or cover a missing or split index, hook-substituted
+bytes or a peer bypassing the lock. The gate lemma checks production `order::install`;
+the link from `effects/index::write`, `Held::publish` and Git `commit_locked_index`
+to these steps is by inspection, not an I/O refinement proof.
+
+The reftable machine separates final writes, file flushes, install, manifest
+rename, and retirement for one stack. With fresh immutable table names, exclusive
+list reservations, validated draft names drawn from the unchanged live list or
+fresh installs owned by the writer, and retirement respecting that ownership,
+a process stop cannot leave the
+current manifest naming a missing member. `publication::finish` is imported to
+check the gate; the call order in `Publication::prepare`, `Installed::commit_with`,
+`compact_prefix` and the Git stack is related by inspection. F228 separately checks
+logical append and compaction. These are not composed proofs of reftable semantics,
+reader reopen, object availability or directory persistence. Under an abstract
+recovery that can lose one new directory entry while retaining the new list,
+the machine admits a dangling member even if both files' bytes were flushed.
+That is a model witness, not a measured power-failure result. Controls remove
+index freshness/flush requirements or allow premature manifest publication/retirement.
+
+### F244 — finite lock retry progress
+
+Status: `partial` (verus-tla). The released 0.1.1 source verifies directly against
+pinned Verus and its bundled vstd without using the older crates.io vstd pin. The
+model projects `LockTimeout::take_with_mode` by inspection: a resumed failed
+retry consumes at least one positive timer quantum or returns at expiry. With a
+monotone advancing clock, returning system calls and weak fairness of attempts,
+`n` remaining quanta permit at most `n + 1` attempts. Arbitrary occupancy by
+Git, compaction or maintenance cannot prevent termination under those premises;
+a continuously free lock is eventually acquired by a pending scheduled waiter.
+Neither a wall-time scheduler bound nor unconditional acquisition, termination
+of `-1` waits, or maintenance/task fairness is proved. Allowing a non-decreasing retry
+refutes the rank step.
+
+### F245 — watcher overflow is sticky
+
+Status: `partial` (Loom). A two-thread model imports the production mark and read
+operations for one callback and one observer. A seen gap stays seen, and a read
+following the callback's join sees the gap. The control clears on read. No
+preemption/permutation cutoff; queue delivery, multiple callbacks, daemon restart
+and real event ordering are outside the model. No production dependency.
+
+### F246 — object retirement with prune, repack and two writers
+
+Status: `partial` (V). `fori_object_retirement_steps.rs` interleaves a fori and
+a Git writer with loose expiry, duplicate removal and old-pack retirement.
+Prune moves the checked loose copy to a private name in the same directory
+(`prune_packed::retire_loose`), compares identity, size and mtime again and
+removes it or gives the name back through `race::moved`; a later collector
+restores a copy left aside. A writer that has confirmed a refresh keeps a
+readable or restorable copy in every state. The last copy goes only at the
+removal of a checked moved file. Controls drop the replacement index check,
+the second look and the dispatch in `race::moved`.
+
+Counterexample: publishing a root for an old object without writing it (a
+reference or index entry naming an existing ID) renews nothing, so a root
+published after prune's last root read is still lost. A copy left aside is
+unreadable to Git, and to fori until its next prune, gc or fsck. Renaming and
+syscall order are by inspection.
+
+### F247 — checkout stopped between saving and publishing
+
+Status: `partial` (V). `fori_checkout_stop_steps.rs` has four regular files
+with edited bytes. Under a process stop every edit is at its path or in its
+saved copy, and the index is published only when all outputs are in place.
+`checkout::order::release` is the imported decision. Counterexample in the
+model, not reproduced: after power loss the cross-directory move to the saved
+name can persist its removal without the new name.
+
+### F248 — objects and names under power loss
+
+Status: `partial` (V). `fori_publication_power.rs` keeps bytes and names apart
+and lets any unflushed one persist or not. Visible publication order keeps the
+objects of every published name, and a durable object satisfies it after a
+crash. It imports no production code. Counterexamples of the model: with
+unflushed loose objects a reference can survive without its object; a flushed
+pack can lose its name before the names that depend on it; a durable reftable
+can name an unflushed object.
 
 ### F260–F261 — checkout effect admission and displacement
 

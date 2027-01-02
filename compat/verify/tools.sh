@@ -94,3 +94,10 @@ if ! test -x cargo/bin/cargo-kani; then
 	cargo "+$KANI_RUST-$host" install --locked --path "$download/kani-verifier-$KANI" --target-dir "$download/target"
 fi
 ln -sfn "$RUSTUP_HOME/toolchains/$KANI_RUST-$host" "kani-home/kani-$KANI/toolchain"
+
+temporal=verus_temporal_logic-0.1.1
+if ! test -f "$temporal/src/lib.rs"; then
+	fetch "https://static.crates.io/crates/verus_temporal_logic/$temporal.crate" temporal.crate \
+		3d6d7fb2a33a24f405117e94fdf1e6297df160e25374a1e941baa58c253b07be
+	tar xzf "$download/temporal.crate"
+fi

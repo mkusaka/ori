@@ -59,6 +59,8 @@ MIRI_TESTS = (
     'pack::header_tests::ofs_at_the_first_object_keeps_the_exact_cursor_at_both_width_limits',
     'pack::header_tests::only_interrupted_fills_retry',
 )
+TEMPORAL = HERE + 'fori_lock_progress.rs'
+TEMPORAL_CRATE = 'verus_temporal_logic'
 # Time for an item that has none in costs.tsv.
 UNKNOWN = 60
 RESULT_HEADER = 'item\tresult\tmessages\tseconds\tGB\tfiles'
@@ -161,7 +163,7 @@ def affected(items, commit, *, plan=None):
     previous = inputs if before is plan else kani_inputs(before, known)
     result, imports = {}, {}
     for name, item in items.items():
-        ident, tool, harness, _, control = item
+        ident, tool, harness, uses, control = item
         positive = f'{ident} {harness}'
         if tool == 'miri':
             files = {path for path in changed if path.startswith('crates/fori/')}
@@ -174,9 +176,11 @@ def affected(items, commit, *, plan=None):
             if not complete:
                 result[name] = item
                 continue
-            files |= current
+            files |= current | uses
             if control:
                 files.add(control[1])
+        elif tool == 'loom':
+            files = uses | {harness}
         else:
             # Mutation targets supplement, never replace, recorded inputs.
             files = inputs[harness]
@@ -401,8 +405,23 @@ def expected(status, messages, control, tool='verus'):
     return status == ('tested' if tool == 'miri' else 'proved') and not messages
 
 
+def build_temporal(args):
+    lib = LOGS / f'lib{TEMPORAL_CRATE}.rlib'
+    vir = LOGS / f'{TEMPORAL_CRATE}.vir'
+    source = TOOLS / f'{TEMPORAL_CRATE}-0.1.1/src/lib.rs'
+    log = LOGS / 'temporal-library.log'
+    code, text = finish([str(VERUS), '--crate-type=lib', '--edition', '2021', '--num-threads', JOBS,
+                         '--crate-name', TEMPORAL_CRATE, '--compile', '--export', str(vir),
+                         '-o', str(lib), str(source)], {'RUSTUP_TOOLCHAIN': VERUS_TOOLCHAIN}, log, args.timeout)
+    if verus_result(code, text, log)[0] != 'proved':
+        sys.exit(f'Temporal library did not verify: {log}')
+    return ['--extern', f'{TEMPORAL_CRATE}={lib}', '--import', f'{TEMPORAL_CRATE}={vir}']
+
+
 def verus(tree, path, log, args, cache=None):
     argv = [str(VERUS), "--crate-type=lib", "--edition", "2024", "--num-threads", JOBS, str(tree / path)]
+    if path == TEMPORAL:
+        argv += args.temporal
     start = time.monotonic()
     files, complete = verus_files(tree, path)
     inputs = None
@@ -477,6 +496,26 @@ def broken_copy(tree, changes, files=None):
         if not copy.is_file() or copy.read_bytes() != data:
             copy.parent.mkdir(parents=True, exist_ok=True)
             copy.write_bytes(data)
+
+
+def loom(path, files, control, log, args):
+    files = files | {path}
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=log.parent) as directory:
+        tree = Path(directory) if control else ROOT
+        if control:
+            broken_copy(tree, [control[1:4]], files)
+        code, text = finish(['cargo', '+' + VERUS_TOOLCHAIN, 'test', '--locked', '--lib', '--manifest-path',
+                             str(tree / path), '--target-dir', str(WORK / 'verify/loom'), '--', '--test-threads=1'],
+                            {'RUST_BACKTRACE': '0'}, log, args.timeout)
+    if code == 0 and 'test result: ok. 1 passed; 0 failed;' in text:
+        status, messages = 'proved', []
+    elif code == 101 and 'test result: FAILED. 0 passed; 1 failed;' in text and control and (failure := re.search(
+            rf'^{control[4]}$', text, re.M)):
+        status, messages = 'failed', [failure[0]]
+    else:
+        status, messages = f'no result: see {log.name}', []
+    return status, messages, time.monotonic() - start, 0, files
 
 
 def rounds(controls, inputs):
@@ -573,14 +612,20 @@ def main():
         for name, (harness, *_) in some.items():
             report(name, results[harness])
     cache = {}
-    for name, (_, tool, path, _, control) in items.items():
+    if any(item[2] == TEMPORAL for item in items.values()):
+        args.temporal = build_temporal(args)
+    for name, (_, tool, path, uses, control) in items.items():
         log = LOGS / f"{name.split()[0]}.log"
         if tool == 'kani-file':
             report(name, kani_file(path, control, log, args))
         elif tool == 'verus':
-            report(name, verus_control(path, control, log, args) if control else verus(ROOT, path, log, args, cache))
+            status, found, seconds, size, files = (verus_control(path, control, log, args) if control
+                                                   else verus(ROOT, path, log, args, cache))
+            report(name, (status, found, seconds, size, files | uses))
         elif tool == 'miri':
             report(name, miri(control, log, args))
+        elif tool == 'loom':
+            report(name, loom(path, uses, control, log, args))
     print(f"{len(items)} items, {bad} without the expected result")
     sys.exit(bool(bad))
 

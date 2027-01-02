@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod race;
+pub(super) mod race;
 pub(super) mod root_set;
 mod walk;
 use root_set::{Roots, Source};
@@ -1672,8 +1672,18 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     let mut possible = HashMap::new();
     let mut ordered = Vec::new();
     let mut available = Availability::default();
+    let mut reader = store.reader();
     count_objects::loose_files::<H>(root, |path, id| {
-        let Some(id) = id else { return Ok(()) };
+        let Some(id) = id else {
+            // GC has restored these before its repack.
+            if !opts.dry
+                && horizon.is_none()
+                && let Some(id) = prune_packed::restore(&mut reader, path)?
+            {
+                pending.record(Source::Kept, id);
+            }
+            return Ok(());
+        };
         let Some(stamp) = Stamp::get(path)? else { return Ok(()) };
         loose += 1;
         if stamp.older_than_or_equal(opts.expiry)
@@ -1894,8 +1904,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         let dir = available.current(&path);
         // `None` is a copy that changed since it was planned.
         let checked = if dir.is_some() && stamp.matches(&path) { Ok(()) } else { Err(None) };
-        match race::after_stamp(checked, || {
-            prune_packed::unlink_loose(&path, dir.as_ref()).map_err(|e| Some(Error::io("prune loose object", &path, e)))
+        match race::after_stamp(checked, || match prune_packed::retire_loose(&path, dir.as_ref(), stamp) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(None),
+            Err(e) => Err(Some(Error::io("prune loose object", &path, e))),
         }) {
             Ok(()) => removed += 1,
             Err(Some(e)) => return Err(e),

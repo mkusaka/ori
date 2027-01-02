@@ -346,6 +346,91 @@ pub(super) fn unlink_loose(path: &Path, checked: Option<&fs::Metadata>) -> io::R
     fs::remove_file(path)
 }
 
+/// A loose object moved aside by a collector. Git and fori treat the name as garbage.
+const ASIDE: &str = "tmp_obj_fori_gone_";
+
+/// Remove the checked copy of an unreachable object. A writer can renew it
+/// after the last look, so it is moved aside first, where no writer finds it,
+/// and looked at once more. False: it changed or a peer took it.
+pub(super) fn retire_loose(path: &Path, checked: Option<&fs::Metadata>, stamp: Stamp) -> io::Result<bool> {
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if !checked.is_some_and(fs::Metadata::is_dir) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let mut name = OsString::from(ASIDE);
+    name.push(leaf);
+    let aside = parent.join(name);
+    let taken = |result: io::Result<()>| match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        result => result.map(|()| true),
+    };
+    if !taken(fs::rename(path, &aside))? {
+        return Ok(false);
+    }
+    let moved = match aside.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        moved => moved?,
+    };
+    // Renaming changes ctime, but not mtime or identity.
+    prune::race::moved(
+        stamp.published_from(&moved),
+        || taken(fs::remove_file(&aside)),
+        || put_back(&aside, path).map(|()| false),
+    )
+}
+
+/// Give a name back without replacing a copy that a writer made meanwhile.
+fn put_back(aside: &Path, path: &Path) -> io::Result<()> {
+    use rustix::{fs::CWD, io::Errno};
+    let result = match crate::effects::claim::rename_new_at(CWD, aside, CWD, path) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => fs::remove_file(aside),
+        // Without a no-replace rename, another copy has the same content.
+        Err(e) if [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL].contains(&e) => fs::rename(aside, path),
+        Err(e) => Err(e.into()),
+    };
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// A collector that was stopped between moving an object aside and deciding
+/// leaves it there, possibly after a writer has published a reference to it.
+/// Give such a file its name back and say which object it is.
+pub(super) fn restore<H: HashKind>(reader: &mut Reader<'_, H>, aside: &Path) -> Result<Option<Id<H>>> {
+    let (Some(parent), Some(name)) = (aside.parent(), aside.file_name()) else { return Ok(None) };
+    let Some(leaf) = name.as_bytes().strip_prefix(ASIDE.as_bytes()) else { return Ok(None) };
+    let mut hex = parent.file_name().map_or_else(Vec::new, |name| name.as_bytes().to_vec());
+    hex.extend_from_slice(leaf);
+    let Some(id) = Id::<H>::from_hex(&hex) else { return Ok(None) };
+    let path = parent.join(std::ffi::OsStr::from_bytes(leaf));
+    // A damaged copy stays garbage; it must not fail the command.
+    if path.symlink_metadata().is_ok() || reader.verify_loose_at(aside, &id, None).is_err() {
+        return Ok(None);
+    }
+    match put_back(aside, &path) {
+        Ok(()) => Ok(Some(id)),
+        // A repository that cannot be written can still be read and checked.
+        Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem) => Ok(None),
+        Err(e) => Err(Error::io("restore loose object", path, e)),
+    }
+}
+
+pub(super) fn restore_aside<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
+    let store = ctx.objects::<H>()?;
+    let Some(root) = store.dirs().next() else { return Ok(()) };
+    let mut reader = store.reader();
+    count_objects::loose_files::<H>(root, |path, id| {
+        if id.is_none() {
+            restore(&mut reader, path)?;
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn duplicates<H: HashKind>(ctx: &mut Context<'_>, dry: bool) -> Result<ExitStatus> {
     duplicates_with(ctx, dry, Vec::<Pack<H>>::new(), None)
 }

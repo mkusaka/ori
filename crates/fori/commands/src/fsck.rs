@@ -963,6 +963,7 @@ impl<H: HashKind> Inventory<H> {
 }
 
 fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> Result<ExitStatus> {
+    crate::prune_packed::restore_aside::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
     let mut policy = Fsck::default();
     policy.modules = Some(crate::index_pack::modules);

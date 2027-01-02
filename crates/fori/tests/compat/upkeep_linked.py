@@ -159,7 +159,8 @@ def scenario(base, trace, algorithm, table, collector, action, native):
                 check(time.monotonic() < deadline, ('collector timeout', events))
                 for marker in gates.iterdir():
                     phase = marker.name.split('-')[0]
-                    path = os.readlink(marker)
+                    # fori unlinks an unreachable object under the name it moved it aside to.
+                    path = os.readlink(marker).replace('tmp_obj_fori_gone_', '')
                     kind = Path(path).suffix if re.search(r'pack/[^/]+\.(pack|idx|rev|bitmap|mtimes)$', path) else None
                     if re.search(r'(^|/)[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})$', path):
                         kind = 'loose'

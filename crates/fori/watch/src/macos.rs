@@ -12,7 +12,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::AtomicBool,
         mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
@@ -74,6 +74,10 @@ pub(crate) struct Stream {
     events: Receiver<(notify::Result<Event>, Option<Instant>)>,
     overflow: Arc<AtomicBool>,
 }
+
+#[path = "macos/overflow.rs"]
+mod overflow;
+
 impl Stream {
     pub(crate) fn new() -> io::Result<Self> {
         use rustix::process::{Resource, getrlimit, setrlimit};
@@ -93,7 +97,7 @@ impl Stream {
         let watcher = RecommendedWatcher::new(
             move |event| {
                 if send.try_send((event, latency.map(|_| Instant::now()))).is_err() {
-                    lost.store(true, Ordering::Release);
+                    overflow::mark(&lost);
                 }
             },
             Config::default().with_fsevent_latency(Duration::from_micros(latency.unwrap_or_default())),
@@ -143,7 +147,7 @@ impl Stream {
                 delivery.trace_notification(received);
             }
         }
-        if self.overflow.load(Ordering::Acquire) {
+        if overflow::seen(&self.overflow) {
             return Err(gap());
         }
         self.service.check()

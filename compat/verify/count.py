@@ -43,7 +43,7 @@ def accepted(item, rest):
             return status == 'ok failed'
         return status == 'ok proved' and not text
     messages = text.split('; ') if text else []
-    return (not control or tool == 'miri' or run.refuted(messages)) and run.expected(status[3:], messages, control, tool)
+    return (tool != 'verus' or not control or run.refuted(messages)) and run.expected(status[3:], messages, control, tool)
 
 
 def main():
