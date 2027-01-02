@@ -791,7 +791,12 @@ fn prepare_collection<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Resu
     if opts.pack_limit != 0 {
         let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
         if !plan.ids.is_empty() {
-            let parts = prepared.store.indexed_parts(&plan.ids, &opts.pack, (&sources, None), opts.pack_limit)?;
+            let parts = prepared.store.indexed_parts(
+                &plan.ids,
+                &opts.pack,
+                (&sources, None, plan.names.as_ref()),
+                opts.pack_limit,
+            )?;
             plan.parts = partition_ranges(&plan.ids, parts)?;
         }
         if let Some(ids) = &plan.filtered {
@@ -942,6 +947,7 @@ pub(super) struct Old<H: HashKind> {
 #[derive(Default)]
 struct Plan<H: HashKind> {
     ids: Vec<Id<H>>,
+    names: Option<HashMap<Id<H>, u32>>,
     parts: Vec<std::ops::Range<usize>>,
     filtered: Option<Vec<Id<H>>>,
     filtered_parts: Vec<std::ops::Range<usize>>,
@@ -1125,6 +1131,13 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let mut seen = HashSet::new();
     let mut expiry_pack = None;
     let mut duplicate_roots = None;
+    let mut names = (!opts.pack.preserve_order
+        && !opts.pack.reuse_deltas
+        && opts.pack.window != 0
+        && opts.pack.depth != 0
+        && opts.shallow.is_none()
+        && ctx.repo.layout.partial_clone.is_none())
+    .then(HashMap::new);
     // Reserve the largest retiring source early for the pack producer.
     let single = packs.len() == 1;
     let aged = packs.iter().any(|p| p.path.with_extension("mtimes").exists());
@@ -1157,8 +1170,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             retire,
             &recent,
             Some(prune::RepackCheck {
-                roots: &mut duplicate_roots,
+                roots: Some(&mut duplicate_roots),
                 pack: (opts.full_gc && opts.expiry != 0 && single).then_some(&mut expiry_pack),
+                names: names.as_mut(),
             }),
         )?;
         if !pack.planned_unchanged() {
@@ -1167,7 +1181,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         }
         ids
     } else {
-        prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, retire, &recent, None)?
+        let proof = names.as_mut().map(|names| prune::RepackCheck { roots: None, pack: None, names: Some(names) });
+        prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, retire, &recent, proof)?
     };
     let replace_pack_bitmaps = opts.selection == Selection::Incremental && opts.bitmap && opts.midx && !opts.delete;
     for mut pack in packs {
@@ -1422,7 +1437,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         } else {
             let sources = old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
             let tuning = opts.cruft_pack.as_ref().unwrap_or(&opts.pack);
-            let parts = store.indexed_parts(&cruft.ids, tuning, (&sources, ages.blobs.as_ref()), opts.cruft_limit)?;
+            let parts =
+                store.indexed_parts(&cruft.ids, tuning, (&sources, ages.blobs.as_ref(), None), opts.cruft_limit)?;
             let mut start = 0;
             for ids in parts {
                 let mut part = cruft.part(start, ids.len())?;
@@ -1435,6 +1451,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     }
     Ok(Plan {
         ids,
+        names: names.filter(|hints| !hints.is_empty()),
         parts: Vec::new(),
         filtered_parts: Vec::new(),
         loose,
@@ -1812,8 +1829,8 @@ fn apply<H: HashKind>(
         (Some(ids), None) => Some(store.filtered_parts(ids, &opts.pack, Some(&sources), limit)?),
         _ => None,
     };
-    let install =
-        |ids: &[Id<H>]| store.install_repack_bounded(ids, &opts.pack, &options, (&sources, None), limit, |_| Ok(None));
+    let primary = (sources.as_slice(), None, plan.names.as_ref());
+    let install = |ids: &[Id<H>]| store.install_repack_bounded(ids, &opts.pack, &options, primary, limit, |_| Ok(None));
     let mut installed = Vec::new();
     if plan.ids.is_empty() {
         nothing_new(ctx, opts.quiet)?;
@@ -1823,7 +1840,7 @@ fn apply<H: HashKind>(
         installed.push((receipt, plan.ids.as_slice()));
     } else {
         let parts = if plan.parts.is_empty() {
-            store.split_repack(&plan.ids, &opts.pack, &sources, limit)?
+            store.split_repack(&plan.ids, &opts.pack, primary, limit)?
         } else {
             planned_parts(&plan.ids, plan.parts)?
         };
@@ -1906,7 +1923,7 @@ fn apply<H: HashKind>(
                 &cruft.ids,
                 pack,
                 &options,
-                (&sources, plan.blobs.as_ref()),
+                (&sources, plan.blobs.as_ref(), None),
                 opts.cruft_limit,
                 |sum| {
                     // An existing cruft source retains its own ages until the

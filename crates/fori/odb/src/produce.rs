@@ -45,9 +45,13 @@ impl<H: HashKind> PackStats<H> {
 #[derive(Clone, Copy)]
 enum Input<'a, H: HashKind> {
     Received(&'a crate::Verified<'a, H>, &'a std::collections::BTreeMap<Id<H>, ObjectKind>),
-    Indexed(&'a [&'a crate::PackIndex<H>], Option<&'a RepackBlobs<H>>),
+    Indexed(RepackInputs<'a, H>),
     Bitmap(&'a HashMap<Id<H>, Id<H>>),
 }
+
+/// Previous sources, recent loose bodies, and placement hints for a repack.
+pub type RepackInputs<'a, H> =
+    (&'a [&'a crate::PackIndex<H>], Option<&'a RepackBlobs<H>>, Option<&'a HashMap<Id<H>, u32>>);
 
 /// Verified leaves from a recent-object walk. Only the producer can populate them.
 #[derive(Default)]
@@ -164,7 +168,7 @@ fn prepare<H: HashKind>(
     if let Some(bytes) = request.data {
         data.extend_from_slice(bytes);
     } else if !request.external {
-        if reader.read(&request.id, &mut data)? != request.kind || data.len() as u64 != request.size {
+        if reader.read_verified(&request.id, &mut data)? != request.kind || data.len() as u64 != request.size {
             return Err(invalid());
         }
         if options.reuse_objects {
@@ -297,7 +301,9 @@ impl<H: HashKind> Window<H> {
                     let before = other.bytes();
                     if other.data.is_empty() {
                         let reader = reader.as_deref_mut().ok_or_else(invalid)?;
-                        if reader.read(&other.id, &mut other.data)? != other.kind || other.data.len() != other.size {
+                        if reader.read_verified(&other.id, &mut other.data)? != other.kind
+                            || other.data.len() != other.size
+                        {
                             return Err(invalid());
                         }
                     }
@@ -336,9 +342,6 @@ impl<H: HashKind> Window<H> {
                 std::mem::swap(&mut self.encoded, &mut whole);
             }
             let offset = out.pos;
-            if out.rows.is_some() && hash_object(req.kind, &data)? != req.id {
-                return Err(Error::corrupt("object ID mismatch during repack"));
-            }
             location.pos = Some(offset);
             out.entry(req.kind, base, size, &whole, options)?;
             out.encoded_row(req.id, offset, &whole);
@@ -447,11 +450,12 @@ impl<H: HashKind> ObjectStore<H> {
         out: &mut dyn Write,
         input: Option<Input<'_, H>>,
     ) -> Result<Finished<H>> {
-        let (prior, blobs) = match input {
-            Some(Input::Indexed(packs, blobs)) => (Some(packs), blobs),
-            Some(Input::Received(..)) => (Some([].as_slice()), None),
-            _ => (None, None),
+        let (prior, blobs, hints) = match input {
+            Some(Input::Indexed((packs, blobs, hints))) => (Some(packs), blobs, hints),
+            Some(Input::Received(..)) => (Some([].as_slice()), None, None),
+            _ => (None, None, None),
         };
+        let names = hints.unwrap_or(names);
         let indexed = prior.is_some();
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));

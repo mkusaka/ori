@@ -225,7 +225,7 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
         corrupted.verify_checksum()?;
         assert!(corrupted.verify_names().is_err());
     }
-    let midx = Index::encode_multi_pack_index(std::iter::once(&eager), 1, None)?;
+    let midx = Index::encode_multi_pack_index(std::iter::once(&eager), 1, None, None)?;
     fs::write(dir.join("multi-pack-index"), &midx)?;
     let slots = [crate::pack::Slot::<H>::new(index.path.clone())];
     let multi = MultiIndex::load(&dir, &slots)?.ok_or("missing midx")?;

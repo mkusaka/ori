@@ -31,7 +31,7 @@ mod table;
 pub use pack::{ReadPack, Reader};
 pub use page::{Batch, Body, Read};
 pub use probe::{Abbreviations, LooseInventory, TreePresence};
-pub use produce::{OpenPack, PackOptions, PackStats, RepackBlobs, RepackReceipt};
+pub use produce::{OpenPack, PackOptions, PackStats, RepackBlobs, RepackInputs, RepackReceipt};
 pub use table::{open_pack_file, read_pack_index};
 mod receive;
 pub use receive::{

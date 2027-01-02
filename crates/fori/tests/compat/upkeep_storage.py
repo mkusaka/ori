@@ -874,6 +874,24 @@ def check_pack_islands(repo, tool):
     git('fsck', '--full', '--strict')
 
 
+def check_forced_tree_deltas(repo, tool):
+    data = bytearray()
+    for i in range(480):
+        file = i * 17 % 320
+        body = f'file {file} revision {i}\n'.encode()
+        data += (f'commit refs/heads/main\ncommitter Author <author@example.invalid> {1600000000 + i} +0000\n'
+                 f'data 4\nedit\nM 100644 inline dir-{file // 20:02}/file-{file:03}\ndata {len(body)}\n').encode()
+        data += body + b'\n\n'
+    repo.setup('fast-import', '--quiet', data=bytes(data))
+    before = objects(repo)
+    candidate(repo, tool, 'repack', '-adf')
+    idx, = (repo.root / '.git/objects/pack').glob('*.idx')
+    rows = [line.split() for line in repo.setup('verify-pack', '-v', str(idx)).splitlines() if b' tree ' in line]
+    assert sum(len(row) == 7 for row in rows) * 3 > len(rows) * 2
+    assert objects(repo) == before
+    repo.setup('fsck', '--strict', '--full')
+
+
 def check_island_patterns(repo, tool):
     blobs = island_tips(repo)
     def repack(patterns, delta, *opts):
@@ -11735,7 +11753,7 @@ def main():
                   'island-patterns',
                   'island-aliases',
                   'midx-islands',
-                  'shallow-repack', 'loose-removal',
+                  'shallow-repack', 'loose-removal', 'forced-tree-deltas',
                   'shallow-graph',
                   'verify-objects',
                   'loose-encoding',
@@ -11966,6 +11984,8 @@ def main():
                 check_island_aliases(repo, args.fori.resolve())
             elif case == 'island-patterns':
                 check_island_patterns(repo, args.fori.resolve())
+            elif case == 'forced-tree-deltas':
+                check_forced_tree_deltas(repo, args.fori.resolve())
             elif case == 'midx-islands':
                 check_midx_islands(repo, args.fori.resolve())
             elif case == 'delta-islands':

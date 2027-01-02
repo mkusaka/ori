@@ -116,8 +116,9 @@ impl<H: HashKind> CheckedRoots<H> {
 }
 
 pub(super) struct RepackCheck<'a, H: HashKind> {
-    pub(super) roots: &'a mut Option<CheckedRoots<H>>,
+    pub(super) roots: Option<&'a mut Option<CheckedRoots<H>>>,
     pub(super) pack: Option<&'a mut Option<ReadPack<H>>>,
+    pub(super) names: Option<&'a mut HashMap<Id<H>, u32>>,
 }
 
 /// Placement is not permission to expire. Git leaves operation-only objects
@@ -131,27 +132,27 @@ pub(super) fn mark_for_pack<H: HashKind>(
     seen: &mut HashSet<Id<H>>,
     deleting: bool,
     recent: &[Id<H>],
-    proof: Option<RepackCheck<'_, H>>,
+    mut proof: Option<RepackCheck<'_, H>>,
 ) -> Result<Vec<Id<H>>> {
     let roots = {
         let _phase = fori_core::trace::region("fori-repack", "roots");
         plan_roots(ctx, store, expire_logs, recent, None)?
     };
     let _phase = fori_core::trace::region("fori-repack", "walk");
-    let (checked, receipt) = match proof {
-        Some(proof) if deleting && seen.is_empty() => {
-            (Some((proof.roots, CheckedRoots::from_roots(&roots, None))), proof.pack)
-        }
-        _ => (None, None),
-    };
+    let complete = deleting && seen.is_empty();
+    let checked =
+        (complete && proof.as_ref().is_some_and(|p| p.roots.is_some())).then(|| CheckedRoots::from_roots(&roots, None));
+    if !complete && let Some(proof) = &mut proof {
+        proof.pack = None;
+    }
     let mode = if deleting { Bodies::Verified } else { Bodies::RetainedPack };
     let walk = if deleting { Bodies::VerifiedPack } else { mode };
-    let ids = expand_with_receipt(store, roots.ordinary, seen, walk, None, None, receipt)?;
+    let ids = expand_with_receipt(store, roots.ordinary, seen, walk, None, None, proof.as_mut())?;
     for id in expand(store, roots.operations, seen, mode, None, None)? {
         seen.remove(&id);
     }
-    if let Some((slot, checked)) = checked {
-        *slot = Some(checked);
+    if let Some(slot) = proof.and_then(|p| p.roots) {
+        *slot = checked;
     }
     Ok(ids)
 }
@@ -452,8 +453,9 @@ fn expand_with_receipt<H: HashKind>(
     bodies: Bodies,
     boundaries: Option<&Boundaries<H>>,
     incremental: Option<&Incremental<'_, H>>,
-    receipt: Option<&mut Option<ReadPack<H>>>,
+    proof: Option<&mut RepackCheck<'_, H>>,
 ) -> Result<Vec<Id<H>>> {
+    let (receipt, mut names) = proof.map_or((None, None), |p| (p.pack.as_deref_mut(), p.names.as_deref_mut()));
     let mut reader = store.reader();
     let retained = matches!(bodies, Bodies::RetainedPack);
     if (retained || matches!(bodies, Bodies::VerifiedPack)) && !pending.is_empty() {
@@ -581,7 +583,25 @@ fn expand_with_receipt<H: HashKind>(
                 }
                 false
             };
-            if kind == ObjectKind::Tree && strict && !promisor {
+            if kind == ObjectKind::Tree
+                && !promisor
+                && let Some(names) = &mut names
+            {
+                use crate::pack_objects::name_hash;
+                let prefix = names.get(&id).copied().unwrap_or_default();
+                runs.scan(&bytes, |row| {
+                    let kind = match row.item.mode {
+                        0o160000 => return Ok(true),
+                        fori_diff::DIRECTORY => ObjectKind::Tree,
+                        _ => ObjectKind::Blob,
+                    };
+                    names.entry(row.item.id).or_insert_with(|| {
+                        let hash = name_hash(prefix, row.name);
+                        if kind == ObjectKind::Tree { name_hash(hash, b"/") } else { hash }
+                    });
+                    Ok(edge(row.item.id, kind))
+                })?;
+            } else if kind == ObjectKind::Tree && strict && !promisor {
                 runs.scan(&bytes, |row| {
                     Ok(match row.item.mode {
                         0o160000 => true,

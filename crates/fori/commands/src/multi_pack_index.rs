@@ -775,7 +775,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     };
     let obsolete = sidecars(&dir.join("pack"))?;
     let guard = previous.map(|_| Lock::take(&chain, FileMode::Normal)?.close()).transpose()?;
-    let installed = writer.publish_index(&packs, preferred, inherited.as_ref().map(|old| &old.members))?;
+    let installed = writer.publish_index(&packs, preferred, inherited.as_ref().map(|old| &old.members), None)?;
     if guard.is_some() {
         let path = dir.join("pack/multi-pack-index");
         let _flat = Lock::take(&path, FileMode::Normal)?.close()?;
@@ -1159,13 +1159,14 @@ impl Writer {
         })
     }
     pub(super) fn publish<H: HashKind>(self, packs: &[Pack<H>], preferred: Option<&[u8]>) -> Result<Stamp> {
-        self.publish_index(packs, preferred, None)
+        self.publish_index(packs, preferred, None, None)
     }
     fn publish_index<H: HashKind>(
         self,
         packs: &[Pack<H>],
         preferred: Option<&[u8]>,
         batch: Option<&HashSet<OsString>>,
+        counts: Option<&mut Vec<(std::path::PathBuf, usize)>>,
     ) -> Result<Stamp> {
         let Self { path, chain, chain_stamp, prior, version, sync, bitmap, mut old_bitmap } = self;
         let indexes = packs.iter().map(|p| &p.catalog);
@@ -1196,7 +1197,7 @@ impl Writer {
                 None,
             )
         } else {
-            (PackIndex::encode_multi_pack_index(indexes, version, preferred)?, None)
+            (PackIndex::encode_multi_pack_index(indexes, version, preferred, counts)?, None)
         };
         let mut lock = Lock::take(&path, FileMode::Normal)?;
         if let Some(stamp) = prior
@@ -1279,7 +1280,9 @@ pub(super) fn incremental<H: HashKind>(ctx: &Context<'_>, run: crate::maintenanc
         return Err(Error::unsupported("incremental repack with alternates"));
     }
     let writer = Writer::prepare(ctx, dir, false)?;
-    let packs = catalogs::<H>(&dir.join("pack"))?;
+    let pack_dir = dir.join("pack");
+    let mut packs = catalogs::<H>(&pack_dir)?;
+    packs.sort_unstable_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
     // Keep the combined maintenance preflight ahead of any expiry or writes.
     if ctx.repo.config.boolean("repack.usedeltaislands", false)? {
         return Err(Error::unsupported("delta islands"));
@@ -1311,26 +1314,69 @@ pub(super) fn incremental<H: HashKind>(ctx: &Context<'_>, run: crate::maintenanc
     // Each step opens the inventory installed by the preceding step. A
     // different layout appearing after preflight is a race, not a refusal.
     let perform = || -> Result<ExitStatus> {
-        writer.publish(&packs, None)?;
-        let status = execute::<H>(ctx, dir, Action::Expire, !run.quiet)?;
+        let path = writer.path.clone();
+        let mut usage = Vec::new();
+        let written = {
+            let _phase = fori_core::trace::region("maintenance", "midx-write");
+            writer.publish_index(&packs, None, None, Some(&mut usage))?
+        };
+        let limit = batch_limit(packs.iter().map(Pack::size));
+        // The encoder already counted this generation's rows. When nothing
+        // can expire and fewer than two packs fit, neither action can write.
+        if usage.len() == packs.len()
+            && usage.iter().zip(&packs).all(|((path, used), pack)| *path == pack.path && *used != 0)
+            && usage
+                .iter()
+                .zip(&packs)
+                .filter(|((_, used), pack)| {
+                    expected_size(*used as u64, pack.catalog.count() as u64, pack.size()) < u128::from(limit)
+                })
+                .take(2)
+                .count()
+                < 2
+            && written.matches(&path)
+            && crate::prune_packed::index_names(&pack_dir)?.collect::<Result<HashSet<_>>>()?
+                == packs.iter().map(|pack| pack.path.with_extension("idx")).collect()
+            && packs.iter().all(Pack::unchanged)
+        {
+            if !run.quiet {
+                let count = packs.len();
+                let _ = writeln!(io::stderr().lock(), "Finding and deleting unreferenced packfiles: {count}, done.");
+            }
+            return Ok(ExitStatus::Success);
+        }
+        let status = {
+            let _phase = fori_core::trace::region("maintenance", "midx-expire");
+            execute::<H>(ctx, dir, Action::Expire, !run.quiet)?
+        };
         if status != ExitStatus::Success {
             return Ok(status);
         }
         // Git builtin/gc.c:get_auto_pack_size: admit the second largest
         // pack, while avoiding the cost of rewriting a large initial clone.
-        let (mut largest, mut second) = (0, 0);
-        for pack in catalogs::<H>(&dir.join("pack"))? {
-            let size = Stamp::get(&pack.path)?.ok_or_else(|| Error::invalid("missing MIDX pack"))?.len;
-            second = second.max(largest.min(size));
-            largest = largest.max(size);
-        }
-        let limit = second.saturating_add(1).min(i32::MAX as u64);
+        let sizes = catalogs::<H>(&pack_dir)?;
+        let limit = batch_limit(sizes.iter().map(Pack::size));
+        let _phase = fori_core::trace::region("maintenance", "midx-repack");
         execute::<H>(ctx, dir, Action::Repack(limit), !run.quiet)
     };
     perform().map_err(|error| match error.reason() {
         Reason::Unsupported(_) => Error::invalid("pack layout changed during incremental repack"),
         _ => error,
     })
+}
+
+fn batch_limit(sizes: impl Iterator<Item = u64>) -> u64 {
+    let (mut largest, mut second) = (0, 0);
+    for size in sizes {
+        second = second.max(largest.min(size));
+        largest = largest.max(size);
+    }
+    second.saturating_add(1).min(i32::MAX as u64)
+}
+
+fn expected_size(used: u64, count: u64, size: u64) -> u128 {
+    let fraction = (u128::from(used) << 14) / u128::from(count);
+    (fraction * u128::from(size) + (1 << 13)) >> 14
 }
 
 fn maintain<H: HashKind>(
@@ -1404,8 +1450,7 @@ fn maintain<H: HashKind>(
             }
             let used = counts.get(name).copied().unwrap_or(0);
             let size = Stamp::get(&pack.path)?.ok_or_else(|| Error::invalid("missing MIDX pack"))?.len;
-            let fraction = (u128::from(used) << 14) / u128::from(count);
-            let expected = (fraction * u128::from(size) + (1 << 13)) >> 14;
+            let expected = expected_size(used, count, size);
             if expected >= u128::from(limit) {
                 selected.remove(name);
             } else {
@@ -1438,7 +1483,7 @@ fn maintain<H: HashKind>(
     }
     // Only rows pointing into the batch were copied. Keep other rows
     // outside the batch so expire can still retire the old packs.
-    writer.publish_index(&packs, Some(preferred.as_bytes()), Some(&selected))?;
+    writer.publish_index(&packs, Some(preferred.as_bytes()), Some(&selected), None)?;
     drop(installed);
     Ok(ExitStatus::Success)
 }

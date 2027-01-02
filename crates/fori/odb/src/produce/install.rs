@@ -1,4 +1,4 @@
-use super::{ObjectStore, PackOptions, RepackReceipt, invalid};
+use super::{ObjectStore, PackOptions, RepackInputs, RepackReceipt, invalid};
 use crate::DraftWriter;
 use crate::{
     PackIndex, ReceiveOptions, ReceivedPack,
@@ -30,7 +30,7 @@ impl<H: HashKind> ObjectStore<H> {
         options: &ReceiveOptions,
         prior: &[&PackIndex<H>],
     ) -> Result<RepackReceipt<H>> {
-        self.install_repack_bounded(ids, pack, options, (prior, None), 0, |_| Ok(None))?.ok_or_else(invalid)
+        self.install_repack_bounded(ids, pack, options, (prior, None, None), 0, |_| Ok(None))?.ok_or_else(invalid)
     }
 
     /// Include verified endpoints not yet visible to a repository reader.
@@ -55,14 +55,14 @@ impl<H: HashKind> ObjectStore<H> {
         &self,
         ids: &'a [Id<H>],
         pack: &PackOptions,
-        prior: &[&PackIndex<H>],
+        sources: RepackInputs<'_, H>,
         limit: u64,
     ) -> Result<Vec<&'a [Id<H>]>> {
         if ids.len() < 2 || limit == 0 {
             return Err(invalid());
         }
         let (left, right) = ids.split_at(ids.len() / 2);
-        self.bounded_parts(vec![right, left], pack, Some(super::Input::Indexed(prior, None)), limit)
+        self.bounded_parts(vec![right, left], pack, Some(super::Input::Indexed(sources)), limit)
     }
 
     /// Plan the filtered complement before installing a split primary. A
@@ -75,7 +75,7 @@ impl<H: HashKind> ObjectStore<H> {
         prior: Option<&[&PackIndex<H>]>,
         limit: u64,
     ) -> Result<Vec<&'a [Id<H>]>> {
-        let input = prior.map(|indexes| super::Input::Indexed(indexes, None));
+        let input = prior.map(|indexes| super::Input::Indexed((indexes, None, None)));
         self.bounded_parts(vec![ids], pack, input, limit)
     }
 
@@ -84,10 +84,10 @@ impl<H: HashKind> ObjectStore<H> {
         &self,
         ids: &'a [Id<H>],
         pack: &PackOptions,
-        sources: (&[&PackIndex<H>], Option<&super::RepackBlobs<H>>),
+        sources: RepackInputs<'_, H>,
         limit: u64,
     ) -> Result<Vec<&'a [Id<H>]>> {
-        let input = super::Input::Indexed(sources.0, sources.1);
+        let input = super::Input::Indexed(sources);
         self.bounded_parts(vec![ids], pack, Some(input), limit)
     }
 
@@ -125,12 +125,12 @@ impl<H: HashKind> ObjectStore<H> {
         ids: &[Id<H>],
         pack: &PackOptions,
         options: &ReceiveOptions,
-        sources: (&[&PackIndex<H>], Option<&super::RepackBlobs<H>>),
+        sources: RepackInputs<'_, H>,
         limit: u64,
         ages: impl FnOnce(Id<H>) -> Result<Option<Vec<u8>>>,
     ) -> Result<Option<RepackReceipt<H>>> {
         let mut ages = Some(ages);
-        self.install_from(ids, pack, options, super::Input::Indexed(sources.0, sources.1), limit, &mut |id| {
+        self.install_from(ids, pack, options, super::Input::Indexed(sources), limit, &mut |id| {
             ages.take().ok_or_else(invalid)?(id)
         })
     }

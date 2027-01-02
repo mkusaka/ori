@@ -222,6 +222,7 @@ fn compare<H: HashKind>() -> Test {
     let target = dir.join("multi-pack-index");
     let mut ids = Vec::new();
     let mut indexes = Vec::new();
+    let mut paths = Vec::new();
     let mut preferred = String::new();
     for data in [b"one".as_slice(), b"two", b"three"] {
         ids.extend(repo.git(&["hash-object", "-w", "--stdin"], data));
@@ -234,6 +235,7 @@ fn compare<H: HashKind>() -> Test {
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000 + indexes.len() as u64);
         fs::File::open(&path)?.set_modified(time)?;
         indexes.push(PackIndex::<H>::parse(path.clone(), fs::read(path.with_extension("idx"))?)?);
+        paths.push(path);
     }
     repo.git(&["prune-packed"], &[]);
     for version in [1, 2] {
@@ -247,8 +249,16 @@ fn compare<H: HashKind>() -> Test {
             ],
             &[],
         );
-        let ours = PackIndex::encode_multi_pack_index(indexes.iter(), version, Some(preferred.as_bytes()))?;
+        let mut counts = Vec::new();
+        let ours =
+            PackIndex::encode_multi_pack_index(indexes.iter(), version, Some(preferred.as_bytes()), Some(&mut counts))?;
         assert!(ours == fs::read(&target)?, "MIDX v{version} differs");
+        // Overlapping copies count only toward their selected pack, even
+        // when an entire indexed pack loses every row.
+        let counts: std::collections::HashMap<_, _> = counts.into_iter().collect();
+        for (path, expected) in paths.iter().zip([1, 0, 2]) {
+            assert_eq!(counts.get(path), Some(&expected));
+        }
         fs::remove_file(&target)?;
         fs::write(&target, ours)?;
         repo.git(&["multi-pack-index", "verify"], &[]);

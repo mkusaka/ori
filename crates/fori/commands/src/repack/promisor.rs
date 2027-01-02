@@ -82,7 +82,7 @@ impl<H: HashKind> Batch<H> {
         if limit != 0 {
             let inputs = self.sources.iter().map(|(old, _)| &old.pack.catalog).collect::<Vec<_>>();
             let [ids] = self.parts.as_slice() else { return Err(Error::invalid("promisor batch already split")) };
-            let parts = store.indexed_parts(ids, pack, (&inputs, None), limit)?;
+            let parts = store.indexed_parts(ids, pack, (&inputs, None, None), limit)?;
             if parts.len() > 1 {
                 self.parts = parts.into_iter().map(<[_]>::to_vec).collect();
             }
@@ -108,7 +108,7 @@ impl<H: HashKind> Batch<H> {
         let mut receipts = Vec::with_capacity(self.parts.len());
         for ids in &self.parts {
             let receipt = store
-                .install_repack_bounded(ids, pack, &options, (&inputs, None), limit, |_| Ok(None))?
+                .install_repack_bounded(ids, pack, &options, (&inputs, None, None), limit, |_| Ok(None))?
                 .ok_or_else(|| Error::invalid("promisor pack exceeded planned size"))?;
             receipts.push(receipt);
         }

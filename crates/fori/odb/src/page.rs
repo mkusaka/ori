@@ -155,6 +155,11 @@ impl<H: HashKind> Reader<'_, H> {
         self.stream(id, into)
     }
 
+    pub(super) fn read_verified(&mut self, id: &Id<H>, into: &mut Vec<u8>) -> Result<ObjectKind> {
+        into.clear();
+        self.get::<true, _>(id, Some(into), |_, _, _| Ok(())).map(|(kind, _)| kind)
+    }
+
     /// Classify a root or an already walked object without reading a body or delta size.
     pub fn link_kind(&mut self, id: &Id<H>) -> Result<ObjectKind> {
         if let Some(kind) = self.packed_link_kind(id) {

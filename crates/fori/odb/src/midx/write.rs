@@ -434,6 +434,12 @@ fn put(out: &mut Vec<u8>, value: usize) -> Result<()> {
     Ok(())
 }
 
+enum RowUse<'a, H: HashKind> {
+    Ordinary,
+    Count(&'a mut Vec<(PathBuf, usize)>),
+    Compact(&'a HashMap<Id<H>, usize>),
+}
+
 impl<H: HashKind> PackIndex<H> {
     /// Merge sorted pack indexes. The heap holds just one cursor per pack;
     /// copies of the same object are resolved before appending a row.
@@ -441,8 +447,17 @@ impl<H: HashKind> PackIndex<H> {
         indexes: impl Iterator<Item = &'a Self>,
         version: u8,
         preferred: Option<&[u8]>,
+        counts: Option<&mut Vec<(PathBuf, usize)>>,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, version, preferred, None, |_| false, |_| false, None)
+        Self::encode_index(
+            indexes,
+            version,
+            preferred,
+            None,
+            |_| false,
+            |_| false,
+            counts.map_or(RowUse::Ordinary, RowUse::Count),
+        )
     }
 
     /// A layer has its own pack slots, but cannot repeat an object in its base.
@@ -452,7 +467,7 @@ impl<H: HashKind> PackIndex<H> {
         preferred: Option<&[u8]>,
         in_base: impl Fn(Id<H>) -> bool,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, version, preferred, None, |_| false, in_base, None)
+        Self::encode_index(indexes, version, preferred, None, |_| false, in_base, RowUse::Ordinary)
     }
 
     /// Prefer fresh copies over rows inherited from the last index, even
@@ -463,7 +478,7 @@ impl<H: HashKind> PackIndex<H> {
         preferred: Option<&[u8]>,
         inherited: impl Fn(&Path) -> bool,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, version, preferred, None, inherited, |_| false, None)
+        Self::encode_index(indexes, version, preferred, None, inherited, |_| false, RowUse::Ordinary)
     }
 
     /// Return the exact pseudo-pack permutation encoded in RIDX alongside
@@ -490,7 +505,7 @@ impl<H: HashKind> PackIndex<H> {
             Some((base.len(), &mut inverse)),
             |_| false,
             |id| base.contains(&id),
-            None,
+            RowUse::Ordinary,
         )?;
         Ok((bytes, inverse))
     }
@@ -502,7 +517,7 @@ impl<H: HashKind> PackIndex<H> {
         owners: &HashMap<Id<H>, usize>,
         inverse: Option<(usize, &mut Vec<usize>)>,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, 2, None, inverse, |_| false, |_| false, Some(owners))
+        Self::encode_index(indexes, 2, None, inverse, |_| false, |_| false, RowUse::Compact(owners))
     }
 
     fn encode_index<'a>(
@@ -512,7 +527,7 @@ impl<H: HashKind> PackIndex<H> {
         inverse: Option<(usize, &mut Vec<usize>)>,
         inherited: impl Fn(&Path) -> bool,
         in_base: impl Fn(Id<H>) -> bool,
-        owners: Option<&HashMap<Id<H>, usize>>,
+        row_use: RowUse<'_, H>,
     ) -> Result<Vec<u8>> {
         if !matches!(version, 1 | 2) {
             return Err(Error::invalid("unknown MIDX version"));
@@ -521,8 +536,17 @@ impl<H: HashKind> PackIndex<H> {
         if packs.is_empty() {
             return Err(Error::invalid("no pack files to index"));
         }
+        let (owners, mut counts) = match row_use {
+            RowUse::Ordinary => (None, None),
+            RowUse::Count(counts) => (None, Some(counts)),
+            RowUse::Compact(owners) => (Some(owners), None),
+        };
         if owners.is_none() {
             packs.sort_unstable_by_key(|p| p.path.file_name());
+        }
+        if let Some(counts) = &mut counts {
+            counts.clear();
+            counts.extend(packs.iter().map(|pack| (pack.path.clone(), 0)));
         }
         let mut queue = BinaryHeap::new();
         let mut filenames = Vec::new();
@@ -569,6 +593,9 @@ impl<H: HashKind> PackIndex<H> {
                 let bucket = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
                 *fan.get_mut(bucket).ok_or_else(invalid)? += 1;
                 names.extend_from_slice(id.as_bytes());
+                if let Some(counts) = &mut counts {
+                    counts.get_mut(slot).ok_or_else(invalid)?.1 += 1;
+                }
                 put(&mut offsets, slot)?;
                 let offset = pack.offset(row)?;
                 if inverse.is_some() {

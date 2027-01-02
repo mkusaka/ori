@@ -427,7 +427,7 @@ fn repack_split_counts_trailers_and_bounds_live_pins_before_install() -> Test {
         let mut pair = Vec::new();
         store.write_pack(&ids[..2], &[], &tuning, &mut pair)?;
         let size = pair.len() as u64;
-        let split = |count, limit| store.split_repack(&ids[..count], &tuning, &[], limit);
+        let split = |count, limit| store.split_repack(&ids[..count], &tuning, (&[], None, None), limit);
         assert_eq!(split(4, size)?, [&ids[..2], &ids[2..4]]);
         assert_eq!(split(4, size - 1)?.len(), 4);
         let parts = split(16, 1)?;
@@ -436,14 +436,14 @@ fn repack_split_counts_trailers_and_bounds_live_pins_before_install() -> Test {
         assert!(matches!(split(17, 1), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
         // Collection plans the whole primary before ref packing or log expiry,
         // without first trying an install or creating a receipt.
-        let primary = |count, limit| store.indexed_parts(&ids[..count], &tuning, (&[], None), limit);
+        let primary = |count, limit| store.indexed_parts(&ids[..count], &tuning, (&[], None, None), limit);
         assert_eq!(primary(2, size)?, [&ids[..2]]);
         assert_eq!(primary(2, size - 1)?, [&ids[..1], &ids[1..2]]);
         assert_eq!(primary(16, 1)?, parts);
         assert!(matches!(primary(17, 1), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
         let leaves = store.repack_blobs(ids.iter().copied())?;
         assert_eq!(leaves.ids().count(), ids.len());
-        let cruft = |count, limit| store.indexed_parts(&ids[..count], &tuning, (&[], Some(&leaves)), limit);
+        let cruft = |count, limit| store.indexed_parts(&ids[..count], &tuning, (&[], Some(&leaves), None), limit);
         assert_eq!(cruft(2, size)?, [&ids[..2]]);
         assert_eq!(cruft(2, size - 1)?, [&ids[..1], &ids[1..2]]);
         assert_eq!(cruft(16, 1)?, parts);
