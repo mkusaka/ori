@@ -547,10 +547,11 @@ pub(crate) fn pending_merge<H: HashKind>(
         }
         Ok(())
     };
+    crate::prune::at("merge-journal");
     let result = publish(&|| Ok(()));
+    crate::prune::at("merge-recover");
     if result.as_ref().is_err_and(|e| matches!(e.reason(), fori_core::Reason::Io { .. }))
         && originals[0].absent()
-        && originals.iter().all(|entry| entry.unchanged().is_ok_and(|unchanged| unchanged))
         && let (Some(head), Some(stamp)) = (head, stamp)
         && let Ok(_lock) = super::index::LockedIndex::<H>::take(ctx)
     {

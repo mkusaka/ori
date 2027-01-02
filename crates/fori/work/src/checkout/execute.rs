@@ -1641,6 +1641,33 @@ fn rollback_restores_only_what_it_removed() -> std::result::Result<(), Box<dyn s
     Ok(())
 }
 
+// An output that a peer deleted again is not brought back from the old blob.
+#[test]
+fn rollback_does_not_recreate_an_output_a_peer_removed() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp = std::env::temp_dir().join(format!("fori-reopened-{}", std::process::id()));
+    std::fs::create_dir_all(&temp)?;
+    std::fs::write(temp.join("file"), b"planned")?;
+    let mut tree = Worktree::open(&temp, &Config::default())?;
+    let name = RepoPath::new(b"file")?;
+    let planned = tree.stat(name)?.ok_or("missing test path")?;
+    let plan = Plan::<fori_core::Sha1> {
+        removals: vec![name],
+        expected: vec![Some(planned)],
+        prune_only: Vec::new(),
+        directories: Vec::new(),
+        files: Vec::new(),
+        edits: Vec::new(),
+    };
+    tree.save_checkout_inputs(None, &plan, &[], &[true]);
+    assert!(tree.remove_cached(b"file", &mut None, &mut None, Some(planned), 0, None)?);
+    // The checkout wrote its output here, and a peer removed it.
+    tree.preimages.as_ref().ok_or("missing preimages")?.opened(b"file");
+    assert!(tree.restore_retired_blob(0, name, || Ok((0o100644, b"old".to_vec()))).is_err());
+    assert!(!temp.join("file").exists());
+    std::fs::remove_dir_all(temp)?;
+    Ok(())
+}
+
 #[test]
 fn removals_keep_the_startup_directory_and_changed_files() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-removals-{}", std::process::id()));

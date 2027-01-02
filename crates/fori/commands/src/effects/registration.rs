@@ -95,8 +95,10 @@ impl Pending {
                         Errno::IO | Errno::NOSPC | Errno::DQUOT | Errno::ACCESS | Errno::INTR
                     )
                 })
-            }) && self.owned()
-            {
+            }) && {
+                crate::prune::at("unlock-retry");
+                self.owned()
+            } {
                 fs::remove_file(&lock)
             } else {
                 removed
@@ -224,6 +226,7 @@ impl Pending {
                 .ok_or_else(|| Error::invalid("missing worktree link receipt"))?;
             let staged_link = staged.path().join(dot);
             super::claim::move_new_at(handle, dot, source, dot).map_err(|e| inspect(e.into()))?;
+            crate::prune::at("publish");
             let publish = (|| {
                 fori_core::verify_file(&staged_link, meta, bytes)?;
                 if !unchanged(root, handle) || !unchanged(&staged_link, link) {
@@ -278,8 +281,6 @@ impl Pending {
             let name = entry.map_err(inspect)?.file_name();
             super::claim::move_new_at(source, name.as_ref(), handle, name.as_ref())
                 .map_err(|e| Error::io("publish checkout", root.join(name), e.into()))?;
-            // A later publication failure must leave the visible files registered and locked.
-            self.active = false;
         }
         Ok(())
     }

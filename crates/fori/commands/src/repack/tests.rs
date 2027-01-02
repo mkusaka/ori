@@ -21,7 +21,7 @@ thread_local! {
     static AFTER_INDEX: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
-fn command(root: &Path) -> Command {
+pub(crate) fn command(root: &Path) -> Command {
     let git = std::env::var_os("FORI_GIT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));

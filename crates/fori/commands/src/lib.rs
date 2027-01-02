@@ -53,6 +53,8 @@ mod fsck;
 mod gc;
 mod get_tar_commit_id;
 mod grep;
+#[cfg(test)]
+mod guard_tests;
 mod hash_object;
 mod help;
 mod history;

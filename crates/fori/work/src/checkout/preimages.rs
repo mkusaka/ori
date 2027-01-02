@@ -610,3 +610,37 @@ fn release_cleans_verified_merge_inputs_but_preserves_a_peer_edit()
     }
     Ok(())
 }
+
+// The caller looked at the file a moment ago. A peer that replaced it since
+// keeps it, whether it was about to be moved away or removed.
+#[cfg(test)]
+#[test]
+fn a_file_replaced_since_it_was_looked_at_stays() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsFd;
+    let temp = std::env::temp_dir().join(format!("fori-preimage-{}", std::process::id()));
+    for blob in [false, true] {
+        std::fs::create_dir_all(temp.join("tree"))?;
+        std::fs::create_dir_all(temp.join("staging"))?;
+        std::fs::write(temp.join("tree/file"), b"planned")?;
+        let dir = File::open(temp.join("tree"))?;
+        let expected = Input::from(fs::statat(&dir, "file", AtFlags::SYMLINK_NOFOLLOW)?);
+        std::fs::write(temp.join("peer"), b"peer")?;
+        std::fs::rename(temp.join("peer"), temp.join("tree/file"))?;
+        let name = fori_core::RepoPath::new(b"file")?;
+        let plan = Plan::<fori_core::Sha1> {
+            removals: vec![name],
+            expected: vec![None],
+            prune_only: Vec::new(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            edits: Vec::new(),
+        };
+        let staging = (!blob).then(|| File::open(temp.join("staging"))).transpose()?;
+        let staging = staging.map(|dir| (dir, temp.join("staging")));
+        let saved = Preimages::new(staging, &plan, [], if blob { &[true] } else { &[] }, true);
+        assert!(saved.save(b"file", dir.as_fd(), b"file", expected, &mut None).is_err(), "{blob}");
+        assert_eq!(std::fs::read(temp.join("tree/file"))?, b"peer");
+        std::fs::remove_dir_all(&temp)?;
+    }
+    Ok(())
+}

@@ -151,6 +151,7 @@ pub(in crate::effects) fn remove_checked(
     };
     verify()?;
     held.iter().try_for_each(check)?;
+    crate::prune::at("markers");
     for entry in &held {
         fori_core::retry_checked_unlink(|| {
             check(entry).map_err(std::io::Error::other)?;
@@ -161,6 +162,24 @@ pub(in crate::effects) fn remove_checked(
     for (_, _, lock, _) in held {
         lock.unlock()?;
     }
+    Ok(())
+}
+
+// Every marker was checked; one changes before its own turn comes.
+#[cfg(test)]
+#[test]
+fn a_marker_changed_during_removal_is_kept() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    fs::write(&first, b"operation state")?;
+    fs::write(&second, b"operation state")?;
+    let peer = second.clone();
+    crate::prune::PEERS.with_borrow_mut(|peers| {
+        peers.push(("markers", Box::new(move || fs::write(peer, b"a newer operation").expect("peer"))));
+    });
+    assert!(remove([first, second.clone()]).is_err());
+    assert_eq!(fs::read(second)?, b"a newer operation");
     Ok(())
 }
 

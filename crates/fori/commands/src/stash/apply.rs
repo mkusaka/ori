@@ -323,15 +323,18 @@ pub(super) fn run<H: HashKind>(
     if remove {
         let (n, cut) = position.ok_or_else(|| Error::invalid("missing stash position"))?;
         // Retrying the apply could overwrite edits or select the next stash.
-        // Only repeat the drop, and only against the exact pre-drop image.
-        let retry = (verb == b"pop")
-            .then(|| Some(cut.clone().with_witness(store.reflog(name).ok()?, store.read(name).ok()?)))
-            .flatten();
+        // Only repeat the drop: the cut names its row and the tip, and both
+        // are checked again under the lock.
+        let retry = (verb == b"pop").then(|| cut.clone());
+        crate::prune::at("stash-drop");
         let dropped = store.prune_log_update(name, cut, true).or_else(|error| {
             if !error.is_ref_published()
                 && matches!(error.reason(), fori_core::Reason::Io { .. })
                 && let Some(retry) = retry
-                && store.prune_log_update(name, retry, true).is_ok()
+                && {
+                    crate::prune::at("stash-retry");
+                    store.prune_log_update(name, retry, true).is_ok()
+                }
             {
                 return Ok(());
             }
