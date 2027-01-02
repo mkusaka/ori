@@ -12,6 +12,7 @@ pub(super) enum Source {
     File(File),
     Bytes(Vec<u8>),
     Shared { file: Arc<File>, start: u64, len: u64 },
+    Checked { path: std::path::PathBuf, stamp: std::fs::Metadata },
 }
 
 impl Source {
@@ -19,6 +20,13 @@ impl Source {
         let short = || io::Error::from(io::ErrorKind::UnexpectedEof);
         match self {
             Self::File(file) => file.read_exact_at(out, pos),
+            Self::Checked { path, stamp } => {
+                let (file, current) = fori_core::open_regular(path)?;
+                if !crate::files::same_generation(stamp, &current) {
+                    return Err(io::Error::other("reftable member changed"));
+                }
+                file.read_exact_at(out, pos)
+            }
             Self::Bytes(bytes) => {
                 let start = usize::try_from(pos).map_err(|_| short())?;
                 let end = start.checked_add(out.len()).ok_or_else(short)?;

@@ -55,14 +55,10 @@ pub(super) fn verify<H: HashKind>(live: &dyn RefStore<H>, id: Id<H>, expected: &
     if tip(live)? != Some(id) {
         return Err(Error::invalid("refs/stash changed after publication"));
     }
-    if !expected.is_empty() {
-        let log = live.reflog_for_edit(RefName::new(STASH)?)?;
-        let mut entries = log.checked_entries().rev();
-        for &saved in expected.iter().rev() {
-            if entries.next().transpose()?.is_none_or(|entry| entry.new != saved) {
-                return Err(Error::invalid(format!("stash reflog no longer records saved commit {saved}")));
-            }
-        }
+    if !expected.is_empty()
+        && let Some(saved) = live.reflog_tail_mismatch(RefName::new(STASH)?, expected)?
+    {
+        return Err(Error::invalid(format!("stash reflog no longer records saved commit {saved}")));
     }
     Ok(())
 }

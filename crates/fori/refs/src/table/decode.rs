@@ -56,7 +56,23 @@ fn target<H: HashKind>(payload: Payload<'_>) -> Result<Option<Target<H>>> {
     })
 }
 
-fn log<H: HashKind>(data: &mut Input<'_>) -> Result<Vec<u8>> {
+fn log_key(key: &[u8]) -> Result<(&[u8], u64)> {
+    let (name, suffix) = key.split_at_checked(key.len().checked_sub(9).ok_or_else(bad)?).ok_or_else(bad)?;
+    RefName::stored(name)?;
+    let mut suffix = Input(suffix);
+    if suffix.byte()? != 0 {
+        return Err(bad());
+    }
+    Ok((name, !u64::from_be_bytes(suffix.array()?)))
+}
+
+fn log_payload<H: HashKind>(tag: usize, data: &mut Input<'_>, retain: bool) -> Result<(bool, Option<Vec<u8>>)> {
+    if tag == 0 {
+        return Ok((false, None));
+    }
+    if tag != 1 {
+        return Err(bad());
+    }
     let old = data.id::<H>()?;
     let new = data.id::<H>()?;
     let name = data.string()?;
@@ -66,6 +82,9 @@ fn log<H: HashKind>(data: &mut Input<'_>) -> Result<Vec<u8>> {
     let sign = if offset < 0 { '-' } else { '+' };
     let minutes = offset.unsigned_abs();
     let msg = data.string()?;
+    if !retain {
+        return Ok((true, None));
+    }
     let mut line = Vec::new();
     line.extend_from_slice(old.hex().as_bytes());
     line.push(b' ');
@@ -80,7 +99,7 @@ fn log<H: HashKind>(data: &mut Input<'_>) -> Result<Vec<u8>> {
     if !msg.ends_with(b"\n") {
         line.push(b'\n');
     }
-    Ok(line)
+    Ok((true, Some(line)))
 }
 
 // The last table supplies the next transaction index. Reusing an index can
@@ -195,8 +214,13 @@ impl<H: HashKind> Snapshot<H> {
             b'r' => {
                 RefName::stored(key)?;
                 let index = seek::block::update(layout.min, self.max, data.var()?).ok_or_else(bad)?;
-                let Some(target) = target(data.payload::<H>(tag)?)? else {
+                let value = target(data.payload::<H>(tag)?)?;
+                if self.validation_only {
+                    return Ok(());
+                }
+                let Some(target) = value else {
                     self.refs.remove(key);
+                    #[cfg(test)]
                     if let Some(dead) = &mut self.tombstones {
                         dead.refs.insert(key.to_vec(), (index, None));
                     }
@@ -205,25 +229,15 @@ impl<H: HashKind> Snapshot<H> {
                 self.refs.insert(key.to_vec(), (index, target));
             }
             b'g' => {
-                let (name, suffix) = key.split_at_checked(key.len().checked_sub(9).ok_or_else(bad)?).ok_or_else(bad)?;
-                RefName::stored(name)?;
-                let mut suffix = Input(suffix);
-                if suffix.byte()? != 0 {
-                    return Err(bad());
-                }
-                let index = !u64::from_be_bytes(suffix.array()?);
-                let entries = self.logs.entry(name.to_vec()).or_default();
-                match tag {
-                    0 => {
+                let (name, index) = log_key(key)?;
+                let (_, line) = log_payload::<H>(tag, data, !self.validation_only)?;
+                if !self.validation_only {
+                    let entries = self.logs.entry(name.to_vec()).or_default();
+                    if let Some(line) = line {
+                        entries.insert(index, line);
+                    } else {
                         entries.remove(&index);
-                        if let Some(dead) = &mut self.tombstones {
-                            dead.logs.insert((name.to_vec(), std::cmp::Reverse(index)), None);
-                        }
                     }
-                    1 => {
-                        entries.insert(index, log::<H>(data)?);
-                    }
-                    _ => return Err(bad()),
                 }
             }
             b'i' if tag == 0 => {

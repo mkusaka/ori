@@ -3,12 +3,13 @@ mod compact;
 mod decode;
 mod encode;
 mod migrate;
+mod point;
 pub use migrate::Migration;
 #[cfg(test)]
 mod mutations;
 mod write;
 use crate::{RefName, RefStore, Reflog, Scope, Target};
-use fori_core::{Error, HashKind, Result};
+use fori_core::{Error, HashKind, Id, Result};
 use std::{
     collections::BTreeMap,
     fs,
@@ -103,6 +104,8 @@ struct Snapshot<H: HashKind> {
     members: Vec<(PathBuf, fs::Metadata)>,
     min: Option<u64>,
     max: u64,
+    validation_only: bool,
+    #[cfg(test)]
     tombstones: Option<encode::Delta<H>>,
     refs: BTreeMap<Vec<u8>, (u64, Target<H>)>,
     logs: BTreeMap<Vec<u8>, LogEntries>,
@@ -154,14 +157,20 @@ impl LogEntries {
         };
         one.into_iter().chain(many.into_iter().flat_map(BTreeMap::iter))
     }
+}
 
-    fn into_records(self) -> impl Iterator<Item = (u64, Vec<u8>)> {
-        let (one, many) = match self {
-            Self::Empty => (None, None),
-            Self::One(index, line) => (Some((index, line)), None),
-            Self::Many(entries) => (None, Some(entries)),
-        };
-        one.into_iter().chain(many.into_iter().flatten())
+impl<H: HashKind> Snapshot<H> {
+    fn check_members(&self, other: &Self) -> Result<()> {
+        if self.members.len() != other.members.len()
+            || self
+                .members
+                .iter()
+                .zip(&other.members)
+                .any(|((name, old), (other, new))| name != other || !crate::files::same_generation(old, new))
+        {
+            return Err(Error::invalid("reftable member changed"));
+        }
+        Ok(())
     }
 }
 
@@ -214,14 +223,31 @@ impl<H: HashKind> Reftable<H> {
         store
     }
 
-    fn scoped(&self, scope: Scope<'_>) -> Result<Arc<Snapshot<H>>> {
+    fn point_view(&self, writing: bool) -> Result<point::Stack<H>> {
+        let points = point::Stack::<H>::open(&self.dir)?;
+        let mut cached = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
+        if cached.list != points.meta.list {
+            // Remember read generations for a later write, without caching unrelated rows.
+            *cached = Arc::new(Snapshot {
+                list: points.meta.list.clone(),
+                members: points.meta.members.clone(),
+                validation_only: true,
+                ..Snapshot::default()
+            });
+        } else if writing {
+            cached.check_members(&points.meta)?;
+        }
+        Ok(points)
+    }
+
+    fn points(&self, scope: Scope<'_>) -> Result<point::Stack<H>> {
         let main = self.common.as_deref().unwrap_or(self);
         match scope {
-            Scope::Current => self.snapshot(),
-            Scope::Main | Scope::Shared => main.snapshot(),
+            Scope::Current => self.point_view(false),
+            Scope::Main | Scope::Shared => main.point_view(false),
             Scope::Linked(id) => {
                 let root = main.dir.parent().ok_or_else(|| Error::invalid("missing common directory"))?;
-                Self::new(root.join("worktrees").join(crate::files::os(id)?)).snapshot()
+                point::Stack::open(&root.join("worktrees").join(crate::files::os(id)?).join("reftable"))
             }
         }
     }
@@ -279,7 +305,7 @@ impl<H: HashKind> Reftable<H> {
         let mut cache = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
         reload(|| {
             let Some((list, _)) = list_generation(&path)? else { return Ok(None) };
-            if !verify && cache.list == list {
+            if !verify && cache.list == list && !cache.validation_only {
                 return Ok(Some(Arc::clone(&cache)));
             }
             let mut next = Snapshot::default();
@@ -306,6 +332,9 @@ impl<H: HashKind> Reftable<H> {
             // A diagnostic read tolerates noncanonical names. Never cache it for a writer.
             if verify {
                 return Ok(Some(Arc::new(next)));
+            }
+            if cache.list == next.list {
+                cache.check_members(&next)?;
             }
             *cache = Arc::new(next);
             Ok(Some(Arc::clone(&cache)))
@@ -369,7 +398,15 @@ impl<H: HashKind> Reftable<H> {
 
     pub fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
         let (scope, name) = name.split_scope();
-        let snapshot = self.scoped(scope)?;
+        let main = self.common.as_deref().unwrap_or(self);
+        let snapshot = match scope {
+            Scope::Current => self.snapshot(),
+            Scope::Main | Scope::Shared => main.snapshot(),
+            Scope::Linked(id) => {
+                let root = main.dir.parent().ok_or_else(|| Error::invalid("missing common directory"))?;
+                Self::new(root.join("worktrees").join(crate::files::os(id)?)).snapshot()
+            }
+        }?;
         let mut data = Vec::new();
         if let Some(entries) = snapshot.logs.get(name.as_bytes()) {
             for (_, line) in entries.iter() {
@@ -414,7 +451,7 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
 
     fn reflog_exists(&self, name: RefName<'_>) -> Result<bool> {
         let (scope, bare) = name.split_scope();
-        Ok(self.scoped(scope)?.logs.get(bare.as_bytes()).is_some_and(|entries| !entries.is_empty()))
+        Ok(!self.points(scope)?.logs(bare.as_bytes(), true)?.is_empty())
     }
     fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next> {
         self.batch(query, page)
@@ -442,6 +479,10 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
     fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
         self.reflog(name)
     }
+    fn reflog_tail_mismatch(&self, name: RefName<'_>, expected: &[Id<H>]) -> Result<Option<Id<H>>> {
+        let (scope, bare) = name.split_scope();
+        self.points(scope)?.reflog_tail_mismatch(bare.as_bytes(), expected)
+    }
     fn resolve_for_display(&self, name: RefName<'_>) -> Result<crate::Resolved<H>> {
         self.display(name)
     }
@@ -460,15 +501,10 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
             };
             let snapshot = match slot {
                 Some(snapshot) => snapshot,
-                None => slot.insert(self.scoped(scope)?),
+                None => slot.insert(self.points(scope)?),
             };
-            for (key, _) in snapshot.refs.range(prefix.clone()..) {
-                if !key.starts_with(&prefix) {
-                    break;
-                }
-                if !removed.contains(key.as_slice()) {
-                    return Ok(Some(key.clone()));
-                }
+            if let Some(child) = snapshot.first_child(&prefix, |key| removed.contains(key))? {
+                return Ok(Some(child));
             }
         }
         Ok(None)
@@ -483,9 +519,9 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
             }
             let snapshot = match &shared {
                 Some(snapshot) => snapshot,
-                None => shared.insert(self.scoped(Scope::Shared)?),
+                None => shared.insert(self.points(Scope::Shared)?),
             };
-            let value = snapshot.refs.get(name.as_bytes()).map(|(_, value)| value.clone());
+            let value = snapshot.read(name.as_bytes())?;
             result.push(crate::store::observed(name, value, false).is_some());
         }
         Ok(result)
@@ -497,7 +533,7 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
             return Ok(crate::store::observed(name, value, false));
         }
         let (scope, bare) = name.split_scope();
-        let value = self.scoped(scope)?.refs.get(bare.as_bytes()).map(|(_, value)| value.clone());
+        let value = self.points(scope)?.read(bare.as_bytes())?;
         Ok(crate::store::observed(name, value, false))
     }
 }

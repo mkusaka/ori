@@ -1,5 +1,5 @@
 use crate::{Peel, Target, log};
-use fori_core::{Error, HashKind, Result};
+use fori_core::{Error, HashKind, Id, Result};
 use std::{cmp::Reverse, collections::BTreeMap};
 use zlib_rs::{Deflate, DeflateFlush, Status};
 
@@ -55,6 +55,35 @@ fn compress(input: &[u8], dst: &mut Vec<u8>) -> Result<()> {
 }
 
 use super::Settings;
+
+type WriteBlock<'a> = &'a mut dyn FnMut(&[u8]) -> Result<()>;
+
+#[derive(Default)]
+pub(super) struct Output<'a> {
+    pending: Vec<u8>,
+    written: usize,
+    write: Option<WriteBlock<'a>>,
+}
+impl<'a> Output<'a> {
+    pub(super) fn stream(write: WriteBlock<'a>) -> Self {
+        Self { write: Some(write), ..Self::default() }
+    }
+    fn len(&self) -> usize {
+        self.written + self.pending.len()
+    }
+    fn resize(&mut self, size: usize) -> Result<()> {
+        self.pending.resize(size.checked_sub(self.written).ok_or_else(too_large)?, 0);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        if let Some(write) = &mut self.write {
+            write(&self.pending)?;
+            self.written = self.written.checked_add(self.pending.len()).ok_or_else(too_large)?;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Block {
@@ -128,19 +157,22 @@ impl Section {
     fn new(kind: u8, base: usize, settings: Settings) -> Self {
         Self { settings, kind, base, block: Block::default(), index: Vec::new() }
     }
-    fn flush(&mut self, out: &mut Vec<u8>, pad: bool) -> Result<()> {
+    fn flush(&mut self, out: &mut Output<'_>, pad: bool) -> Result<()> {
         let pos = if self.base > 4 { 0 } else { out.len() };
         self.index.push((std::mem::take(&mut self.block.last), pos as u64));
-        std::mem::take(&mut self.block).finish(out, self.kind, self.base)?;
+        std::mem::take(&mut self.block).finish(&mut out.pending, self.kind, self.base)?;
         if pad && self.kind != b'g' {
-            out.resize(pos.checked_add(self.settings.block_size).ok_or_else(too_large)?, 0);
+            out.resize(pos.checked_add(self.settings.block_size).ok_or_else(too_large)?)?;
+        }
+        if out.pending.len() >= 65536 {
+            out.flush()?;
         }
         self.base = 4;
         Ok(())
     }
     fn record(
         &mut self,
-        out: &mut Vec<u8>,
+        out: &mut Output<'_>,
         key: &[u8],
         tag: u64,
         value: impl Fn(&mut Vec<u8>) -> Result<()>,
@@ -156,7 +188,7 @@ impl Section {
         }
         Ok(())
     }
-    fn finish(mut self, out: &mut Vec<u8>) -> Result<u64> {
+    fn finish(mut self, out: &mut Output<'_>) -> Result<u64> {
         let mut pos = 0;
         while self.index.len() >= 3 {
             self.flush(out, true)?;
@@ -173,7 +205,7 @@ impl Section {
                 return Err(too_large());
             }
         }
-        self.block.finish(out, self.kind, self.base)?;
+        self.block.finish(&mut out.pending, self.kind, self.base)?;
         Ok(pos)
     }
 }
@@ -209,7 +241,11 @@ fn log_value<H: HashKind>(out: &mut Vec<u8>, line: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>, settings: Settings) -> Result<(u64, u64)> {
+fn object_blocks<H: HashKind>(
+    out: &mut Output<'_>,
+    mut objects: Vec<(Id<H>, u64)>,
+    settings: Settings,
+) -> Result<(u64, u64)> {
     if objects.is_empty() {
         return Ok((0, 0));
     }
@@ -220,7 +256,8 @@ fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>, settings: Se
         if let [(a, _), (b, _)] = pair
             && a != b
         {
-            width = width.max(a.iter().zip(*b).take_while(|(x, y)| x == y).count().saturating_add(1));
+            width =
+                width.max(a.as_bytes().iter().zip(b.as_bytes()).take_while(|(x, y)| x == y).count().saturating_add(1));
         }
     }
     // The footer reserves five bits for the abbreviation length.
@@ -228,12 +265,12 @@ fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>, settings: Se
         return Ok((0, 0));
     }
     let start = out.len().checked_next_multiple_of(settings.block_size).ok_or_else(too_large)?;
-    out.resize(start, 0);
+    out.resize(start)?;
     let position = (start as u64).checked_mul(32).ok_or_else(too_large)? | width as u64;
     let mut section = Section::new(b'o', 4, settings);
     let mut offsets = Vec::new();
     for group in objects.chunk_by(|a, b| a.0 == b.0) {
-        let key = group.first().and_then(|(id, _)| id.get(..width)).ok_or_else(too_large)?;
+        let key = group.first().and_then(|(id, _)| id.as_bytes().get(..width)).ok_or_else(too_large)?;
         let mut previous = 0;
         offsets.clear();
         for (_, pos) in group {
@@ -259,35 +296,60 @@ fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>, settings: Se
     Ok((position, section.finish(out)?))
 }
 
+type RefRow<H> = (Vec<u8>, u64, Option<Target<H>>);
+type LogRow = (Vec<u8>, Option<Vec<u8>>);
+
 impl<H: HashKind> Delta<H> {
     pub(super) fn encode(&self, min: u64, max: u64, settings: Settings) -> Result<Vec<u8>> {
-        let mut out = b"REFT".to_vec();
-        out.push(if H::LEN == 20 { 1 } else { 2 });
-        u24(&mut out, settings.block_size)?;
-        out.extend_from_slice(&min.to_be_bytes());
-        out.extend_from_slice(&max.to_be_bytes());
+        let refs = self.refs.iter().map(|(key, (index, target))| Ok((key.clone(), *index, target.clone())));
+        let logs = self.logs.iter().map(|((name, Reverse(index)), line)| {
+            let mut key = name.clone();
+            key.push(0);
+            key.extend_from_slice(&(!index).to_be_bytes());
+            Ok((key, line.clone()))
+        });
+        let mut out = Output::default();
+        Self::records(min, max, settings, refs, logs, &mut out)?;
+        Ok(out.pending)
+    }
+
+    pub(super) fn records(
+        min: u64,
+        max: u64,
+        settings: Settings,
+        refs: impl IntoIterator<Item = Result<RefRow<H>>>,
+        logs: impl IntoIterator<Item = Result<LogRow>>,
+        out: &mut Output<'_>,
+    ) -> Result<()> {
+        let mut footer = b"REFT".to_vec();
+        footer.push(if H::LEN == 20 { 1 } else { 2 });
+        u24(&mut footer, settings.block_size)?;
+        footer.extend_from_slice(&min.to_be_bytes());
+        footer.extend_from_slice(&max.to_be_bytes());
         if H::LEN != 20 {
-            out.extend_from_slice(b"s256");
+            footer.extend_from_slice(b"s256");
         }
-        let mut footer = out.clone();
+        out.pending.extend_from_slice(&footer);
         let mut base = out.len() + 4;
         let mut objects = Vec::new();
         let mut ref_index = 0u64;
         let mut object_pos = 0u64;
         let mut object_index = 0u64;
         let mut log_index = 0u64;
-        if !self.refs.is_empty() {
+        let mut refs = refs.into_iter().peekable();
+        if refs.peek().is_some() {
             let mut section = Section::new(b'r', base, settings);
-            for (key, (index, value)) in &self.refs {
-                let tag = match value {
+            for record in refs {
+                let (key, index, value) = record?;
+                let tag = match &value {
                     None => 0,
                     Some(Target::Direct(_, Peel::Peeled(_))) => 2,
                     Some(Target::Direct(..)) => 1,
                     Some(Target::Symbolic(_)) => 3,
                 };
-                section.record(&mut out, key, tag, |data| {
+                section.record(out, &key, tag, |data| {
                     var(data, index.checked_sub(min).ok_or_else(too_large)?);
-                    match value {
+                    match &value {
                         None => (),
                         Some(Target::Direct(id, peel)) => {
                             data.extend_from_slice(id.as_bytes());
@@ -303,38 +365,35 @@ impl<H: HashKind> Delta<H> {
                     && let Some(Target::Direct(id, peel)) = value
                 {
                     let pos = if section.base > 4 { 0 } else { out.len() as u64 };
-                    objects.push((id.as_bytes(), pos));
+                    objects.push((id, pos));
                     if let Peel::Peeled(target) = peel {
-                        objects.push((target.as_bytes(), pos));
+                        objects.push((target, pos));
                     }
                 }
             }
-            ref_index = section.finish(&mut out)?;
+            ref_index = section.finish(out)?;
             if ref_index != 0 {
-                (object_pos, object_index) = object_blocks(&mut out, objects, settings)?;
+                (object_pos, object_index) = object_blocks(out, objects, settings)?;
             }
             base = 4;
         }
         let mut log_pos = 0u64;
-        if !self.logs.is_empty() {
+        let mut logs = logs.into_iter().peekable();
+        if logs.peek().is_some() {
             if base == 4 {
                 log_pos = out.len() as u64;
             }
             let mut section = Section::new(b'g', base, settings);
-            let mut key = Vec::new();
-            for ((name, Reverse(index)), line) in &self.logs {
-                key.clear();
-                key.extend_from_slice(name);
-                key.push(0);
-                key.extend_from_slice(&(!index).to_be_bytes());
-                section.record(&mut out, &key, u64::from(line.is_some()), |data| {
-                    if let Some(line) = line {
+            for record in logs {
+                let (key, line) = record?;
+                section.record(out, &key, u64::from(line.is_some()), |data| {
+                    if let Some(line) = &line {
                         log_value::<H>(data, line)?;
                     }
                     Ok(())
                 })?;
             }
-            log_index = section.finish(&mut out)?;
+            log_index = section.finish(out)?;
         }
         footer.extend_from_slice(&ref_index.to_be_bytes());
         footer.extend_from_slice(&object_pos.to_be_bytes());
@@ -342,8 +401,8 @@ impl<H: HashKind> Delta<H> {
         footer.extend_from_slice(&log_pos.to_be_bytes());
         footer.extend_from_slice(&log_index.to_be_bytes());
         footer.extend_from_slice(&crc32fast::hash(&footer).to_be_bytes());
-        out.extend_from_slice(&footer);
-        Ok(out)
+        out.pending.extend_from_slice(&footer);
+        out.flush()
     }
 }
 
@@ -360,6 +419,7 @@ fn log_order_uses_the_whole_key_across_compressed_blocks() -> Result<()> {
         for (indices, valid) in [([2u64, 1], true), ([2, 2], false), ([1, 2], false)] {
             let mut bytes = Delta::<Sha1>::default().encode(1, 2, settings)?;
             let footer = bytes.split_off(24);
+            let mut bytes = Output { pending: bytes, ..Output::default() };
             let mut section = Section::new(b'g', 28, settings);
             for index in indices {
                 let mut key = b"refs/heads/topic\0".to_vec();
@@ -368,8 +428,8 @@ fn log_order_uses_the_whole_key_across_compressed_blocks() -> Result<()> {
             }
             assert_eq!(section.index.len(), usize::from(size == 64));
             assert_eq!(section.finish(&mut bytes)?, 0);
-            bytes.extend_from_slice(&footer);
-            let result = Snapshot::<Sha1>::default().apply(&bytes);
+            bytes.pending.extend_from_slice(&footer);
+            let result = Snapshot::<Sha1>::default().apply(&bytes.pending);
             if valid {
                 result?;
             } else {

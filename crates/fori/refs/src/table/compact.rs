@@ -1,12 +1,12 @@
 use super::{
-    Reftable, Settings, Snapshot,
-    encode::Delta,
-    write::{require_clear, stage},
+    Reftable, Settings, Snapshot, encode,
+    point::Merge,
+    write::{require_clear, stage_with},
 };
 use crate::files::same_generation;
 use fori_core::{Error, FileMode, HashKind, Lock, Result};
 use std::os::unix::fs::MetadataExt;
-use std::{cmp::Reverse, collections::BTreeSet, fs, io::Write, ops::Range, path::Path};
+use std::{collections::BTreeSet, fs, io::Write, ops::Range, path::Path};
 
 // Git reftable/stack.c:suggest_compaction_segment, default factor two.
 fn segment(sizes: &[u64], factor: u8) -> Option<Range<usize>> {
@@ -187,31 +187,42 @@ fn compact_prefix<H: HashKind>(
     // Writers can append while this segment is being merged. The per-table
     // locks exclude overlapping compactions, not independent new transactions.
     drop(lock.close()?);
-    let mut snapshot = Snapshot::<H>::default();
-    if range.start != 0 {
-        snapshot.tombstones = Some(Delta::default());
-    }
-    // Read the generations that determined the range, not new occupants of those names.
+    let mut snapshot = Snapshot::<H> { validation_only: true, ..Snapshot::default() };
+    let mut tables = Vec::new();
+    // shortcut: validate one encoded member at a time; use a block reader if large members dominate memory.
     let inputs = members.get(range.clone()).ok_or_else(invalid)?;
     for (name, expected) in selected.iter().zip(inputs) {
         let file = dir.join(name);
-        let (bytes, opened) = super::read_regular(&file).map_err(|e| Error::io("read reftable", &file, e))?;
+        let read = |e| Error::io("read reftable", &file, e);
+        let (fd, opened) = fori_core::open_regular(&file).map_err(read)?;
         if !same_generation(expected, &opened) {
             return Err(Error::invalid(format!("compaction input changed: {name}")));
         }
-        snapshot.apply(&bytes)?;
+        snapshot.apply(&super::read_sized(&fd, &opened).map_err(read)?)?;
+        let mut table = super::decode::seek::Table::open::<H>(file, fd, opened.len(), None)?;
+        if tables.len() >= 8 {
+            table.reopen(opened);
+        }
+        tables.push(table);
     }
     let min = snapshot.min.ok_or_else(invalid)?;
-    let mut delta = snapshot.tombstones.unwrap_or_default();
-    for (key, (index, target)) in snapshot.refs {
-        delta.refs.insert(key, (index, Some(target)));
-    }
-    for (name, entries) in snapshot.logs {
-        for (index, line) in entries.into_records() {
-            delta.logs.insert((name.clone(), Reverse(index)), Some(line));
-        }
-    }
-    let publication = stage(dir, min, snapshot.max, &delta.encode(min, snapshot.max, settings)?, settings.sync)?;
+    let tombstones = range.start != 0;
+    let mut refs = Merge::<H>::new(&tables, b"", false, false)?;
+    let mut logs = Merge::<H>::new(&tables, b"", true, false)?;
+    let refs = std::iter::from_fn(|| refs.next().transpose()).filter_map(|row| match row {
+        Ok(row) if tombstones || row.target.is_some() => Some(Ok((row.key, row.index, row.target))),
+        Ok(_) => None,
+        Err(e) => Some(Err(e)),
+    });
+    let logs = std::iter::from_fn(|| logs.next().transpose()).filter_map(|row| match row {
+        Ok(row) if tombstones || row.log.is_some() => Some(Ok((row.key, row.log))),
+        Ok(_) => None,
+        Err(e) => Some(Err(e)),
+    });
+    let publication = stage_with(dir, min, snapshot.max, settings.sync, |write| {
+        encode::Delta::records(min, snapshot.max, settings, refs, logs, &mut encode::Output::stream(write))
+    })?;
+    drop(tables);
     let lock = settings.timeout.take(&path)?;
     require_clear(&path)?;
     let (latest, manifest) = super::read_list(&path)?;

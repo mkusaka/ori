@@ -1,6 +1,21 @@
 use super::{BloomPath, Filter, PAIRS};
 
 #[test]
+fn two_byte_filter_uses_the_same_wrapping_bits() {
+    for bits in 0..=u16::MAX {
+        let bytes = bits.to_le_bytes();
+        let filter = Filter { bits: &bytes, hashes: 7, version: 2 };
+        let a = u32::MAX - u32::from(bits & 15);
+        let b = (u32::from(bits) >> 5) | 1;
+        let expected = (0..7u32).all(|i| {
+            let bit = (a.wrapping_add(i * b) % 16) as usize;
+            bytes[bit / 8] & (1 << (bit % 8)) != 0
+        });
+        assert_eq!(filter.contains((a, b)), expected);
+    }
+}
+
+#[test]
 fn repeated_path_probes_hash_each_component_once() {
     let path = b"src/lib/file";
     let mut fixed = BloomPath::new(path.to_vec());

@@ -119,6 +119,17 @@ pub trait RefStore<H: HashKind> {
     fn reflog_for_edit(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
         self.reflog(name)
     }
+    /// Verify the newest entries, with expected IDs in chronological order.
+    fn reflog_tail_mismatch(&self, name: RefName<'_>, expected: &[Id<H>]) -> Result<Option<Id<H>>> {
+        let log = self.reflog_for_edit(name)?;
+        let mut entries = log.checked_entries().rev();
+        for &id in expected.iter().rev() {
+            if entries.next().transpose()?.is_none_or(|entry| entry.new != id) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>>;
     /// Observe an edit destination before locking, with the writer's path restrictions.
     fn read_for_update(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {

@@ -518,6 +518,9 @@ fn log_creation<H: HashKind>(algo: &str, tables: bool) -> Test {
         if expected_count > 0 {
             let log = store.reflog(key)?;
             assert_eq!(log.entries().count(), expected_count);
+            let expected: Vec<_> = log.entries().map(|entry| entry.new).collect();
+            assert_eq!(store.reflog_tail_mismatch(key, &expected)?, None);
+            assert_eq!(store.reflog_tail_mismatch(key, &[Id::null()])?, Some(Id::null()));
             assert!(
                 log.entries().all(
                     |entry| entry.committer == b"Test <test@example.org>" && entry.message == b"clean this message"

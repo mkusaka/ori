@@ -1230,8 +1230,10 @@ fn verification_rejects_a_cached_member_replaced_under_the_same_name() -> Test {
     fs::write(&list, &original)?;
     let current = repo.git(&["rev-parse", "side"]);
     assert_ne!(old, Id::parse(current.trim_ascii())?);
-    for change in [Change::Verify, Change::Delete] {
-        let edits = [Edit { name, expected: Expected::Id(old), change, follow: Follow::NoDeref, message: b"" }];
+    for (change, expected) in
+        [(Change::Verify, Expected::Id(old)), (Change::Delete, Expected::Id(old)), (Change::Set(old), Expected::Any)]
+    {
+        let edits = [Edit { name, expected, change, follow: Follow::NoDeref, message: b"" }];
         let mut hook = Recorder::default();
         let result = store.prepare(Transaction {
             edits: &edits,

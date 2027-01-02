@@ -92,6 +92,12 @@ impl<'a> Filter<'a> {
     }
 
     fn contains(self, (a, b): Key) -> bool {
+        // The default filter for a one-path change is two bytes. Test its
+        // bits in a register, without dividing or looking up a byte per probe.
+        if let Ok(bits) = <[u8; 2]>::try_from(self.bits) {
+            let bits = u16::from_le_bytes(bits);
+            return (0..self.hashes).all(|i| bits & (1 << (a.wrapping_add(i.wrapping_mul(b)) & 15)) != 0);
+        }
         let Some(width) = self.bits.len().checked_mul(8) else { return true };
         (0..self.hashes).all(|i| {
             let bit = a.wrapping_add(i.wrapping_mul(b)) as usize % width;

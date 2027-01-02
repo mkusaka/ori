@@ -427,39 +427,87 @@ pub(super) fn stage(
     data: &[u8],
     sync: Option<fori_core::FsyncMethod>,
 ) -> Result<Publication> {
+    stage_with(dir, min, max, sync, |write| write(data))
+}
+
+pub(super) fn stage_with(
+    dir: &Path,
+    min: u64,
+    max: u64,
+    sync: Option<fori_core::FsyncMethod>,
+    write: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
+) -> Result<Publication> {
     let mut table = TempFile::new(dir, FileMode::Normal)?;
     let salt = crc32fast::hash(table.path().as_os_str().as_encoded_bytes());
     let name = format!("0x{min:012x}-0x{max:012x}-{salt:08x}.ref");
     let path = dir.join(&name);
-    table.write_all(data).map_err(|e| Error::io("write reftable", &path, e))?;
+    write(&mut |bytes| table.write_all(bytes).map_err(|e| Error::io("write reftable", &path, e)))?;
     if let Some(method) = sync {
         fori_core::fsync_with(table.file(), method).map_err(|e| Error::io("sync reftable", &path, e))?;
     }
     Ok(Publication { table, path, name })
 }
 
-type Chain<'a, H> = (Vec<&'a [u8]>, &'a [u8], Option<Id<H>>);
+type Chain<H> = (Vec<Vec<u8>>, Vec<u8>, Option<Id<H>>);
+
+#[derive(Clone, Copy)]
+enum ReadStack<'a, H: HashKind> {
+    Full(&'a Snapshot<H>),
+    Point(&'a super::point::Stack<H>),
+}
+impl<H: HashKind> ReadStack<'_, H> {
+    fn read(&self, name: &[u8]) -> Result<Option<Target<H>>> {
+        match self {
+            Self::Full(s) => Ok(s.refs.get(name).map(|(_, target)| target.clone())),
+            Self::Point(s) => s.read(name),
+        }
+    }
+    fn child(&self, prefix: &[u8], moving: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Full(s) => Ok(s
+                .refs
+                .range(prefix.to_vec()..)
+                .map(|(n, _)| n)
+                .take_while(|n| n.starts_with(prefix))
+                .find(|n| Some(n.as_slice()) != moving)
+                .cloned()),
+            Self::Point(s) => s.first_child(prefix, |n| Some(n) == moving),
+        }
+    }
+    fn logs(&self, name: &[u8], first_only: bool) -> Result<BTreeSet<u64>> {
+        match self {
+            Self::Full(s) => Ok(s
+                .logs
+                .get(name)
+                .into_iter()
+                .flat_map(|rows| rows.iter().map(|(i, _)| *i))
+                .take(if first_only { 1 } else { usize::MAX })
+                .collect()),
+            Self::Point(s) => s.logs(name, first_only),
+        }
+    }
+}
 
 struct View<'a, H: HashKind> {
-    current: &'a Snapshot<H>,
-    shared: &'a Snapshot<H>,
+    current: ReadStack<'a, H>,
+    shared: ReadStack<'a, H>,
 }
 impl<H: HashKind> View<'_, H> {
-    fn stack(&self, name: &[u8]) -> &Snapshot<H> {
-        if local(name) { self.current } else { self.shared }
+    fn stack(&self, name: &[u8]) -> &ReadStack<'_, H> {
+        if local(name) { &self.current } else { &self.shared }
     }
-    fn follow<'s>(&'s self, mut name: &'s [u8]) -> Result<Chain<'s, H>> {
+    fn follow(&self, name: &[u8]) -> Result<Chain<H>> {
+        let mut name = name.to_vec();
         let mut aliases = Vec::new();
         for _ in 0..5 {
-            match self.stack(name).refs.get(name).map(|(_, t)| t) {
+            match self.stack(&name).read(&name)? {
                 Some(Target::Symbolic(dest)) => {
                     if dest == name {
-                        return Err(crate::transaction::duplicate_via(name, name));
+                        return Err(crate::transaction::duplicate_via(&name, &name));
                     }
-                    aliases.push(name);
-                    name = dest;
+                    aliases.push(std::mem::replace(&mut name, dest));
                 }
-                Some(Target::Direct(id, _)) => return Ok((aliases, name, Some(*id))),
+                Some(Target::Direct(id, _)) => return Ok((aliases, name, Some(id))),
                 None => return Ok((aliases, name, None)),
             }
         }
@@ -471,13 +519,14 @@ impl<H: HashKind> View<'_, H> {
     fn stacks(&self, tx: &Transaction<'_, H>) -> Result<(bool, bool)> {
         let mut shared = false;
         let mut private = false;
+        let head = self.current.read(b"HEAD")?;
         for edit in tx.edits {
             let original = edit.name.as_bytes();
             let name = if edit.follow == Follow::Dereference {
                 let (aliases, terminal, old) = self.follow(original)?;
                 for alias in aliases {
-                    private |= local(alias);
-                    shared |= !local(alias);
+                    private |= local(&alias);
+                    shared |= !local(&alias);
                 }
                 // Git locks explicit edits up front, but queues a dereferenced
                 // target only when it changes. A reset to HEAD can thus write
@@ -487,11 +536,10 @@ impl<H: HashKind> View<'_, H> {
                 }
                 terminal
             } else {
-                original
+                original.to_vec()
             };
-            private |= local(name)
-                || matches!(self.current.refs.get(b"HEAD".as_slice()), Some((_, Target::Symbolic(s))) if s == name);
-            shared |= !local(name);
+            private |= local(&name) || matches!(&head, Some(Target::Symbolic(s)) if *s == name);
+            shared |= !local(&name);
         }
         Ok((shared, private))
     }
@@ -509,6 +557,7 @@ impl<H: HashKind> View<'_, H> {
         let mut names = BTreeSet::new();
         let mut missing = BTreeSet::new();
         let mut checked = Vec::new();
+        let head = self.current.read(b"HEAD")?;
         for (slot, edit) in tx.edits.iter().enumerate() {
             let original = edit.name.as_bytes();
             let (mut aliases, terminal, old) = match self.follow(original) {
@@ -519,61 +568,68 @@ impl<H: HashKind> View<'_, H> {
                             || matches!(edit.change, Change::Symbolic(dest) if dest.as_bytes() == original))
                         && !matches!(edit.expected, Expected::Id(_)) =>
                 {
-                    (Vec::new(), original, None)
+                    (Vec::new(), original.to_vec(), None)
                 }
                 result => result?,
             };
             let name = if edit.follow == Follow::NoDeref {
                 aliases.clear();
-                original
+                original.to_vec()
             } else {
                 terminal
             };
             if edit.change != Change::Delete {
-                crate::RefName::new(name)?;
+                crate::RefName::new(&name)?;
             }
             if let Some(hook) = &tx.hook {
-                hook.check_target(slot, name)?;
+                hook.check_target(slot, &name)?;
             }
-            if !names.insert(name) {
+            if !names.insert(name.clone()) {
                 if !aliases.is_empty() {
-                    return Err(crate::transaction::duplicate_via(name, original));
+                    return Err(crate::transaction::duplicate_via(&name, original));
                 }
                 return Err(Error::invalid("duplicate reference target"));
             }
-            rows.push(aliases.len(), edit, name);
-            let raw = self.stack(name).refs.get(name).map(|(_, t)| t);
-            if !edit.expected.matches(raw, old) {
-                crate::transaction::mismatch(&mut tx.hook, slot, edit, name, old, raw)?;
+            rows.push(aliases.len(), edit, &name);
+            let raw = self.stack(&name).read(&name)?;
+            if !edit.expected.matches(raw.as_ref(), old) {
+                crate::transaction::mismatch(&mut tx.hook, slot, edit, &name, old, raw.as_ref())?;
                 continue;
             }
             if raw.is_none() && tx.edits.len() > 1 && moving.is_none() && rejected.is_none() {
-                missing.insert(name.to_vec());
+                missing.insert(name.clone());
             }
             checked.push((slot, name, aliases, old, raw));
         }
         // All accepted missing names participate, even verification and deletion.
         // Reject in input order and remove each loser from subsequent checks.
         for (slot, name, mut aliases, old, raw) in checked {
+            let name = name.as_slice();
+            let raw = raw.as_ref();
             let edit = &tx.edits[slot];
             let original = edit.name.as_bytes();
             if raw.is_none() || matches!(edit.change, Change::Set(_) | Change::Symbolic(_)) {
-                let refs = &self.stack(name).refs;
+                let stack = self.stack(name);
                 let pending = missing.contains(name);
-                let parent = memchr::memchr_iter(b'/', name)
-                    .map(|pos| &name[..pos])
-                    .find(|key| Some(*key) != moving && (refs.contains_key(*key) || pending && missing.contains(*key)));
-                let mut prefix = name.to_vec();
-                prefix.push(b'/');
-                let other = parent
-                    .or_else(|| {
-                        refs.range(prefix.clone()..)
-                            .map(|(n, _)| n.as_slice())
-                            .take_while(|n| n.starts_with(&prefix))
-                            .find(|n| Some(*n) != moving)
-                    })
-                    .or_else(|| if pending { crate::publish::pending_child(&missing, name) } else { None });
-                if let Some(other) = other {
+                let mut conflict = None;
+                for parent in memchr::memchr_iter(b'/', name).map(|pos| &name[..pos]) {
+                    if Some(parent) != moving {
+                        let exists = stack.read(parent)?.is_some();
+                        if exists || pending && missing.contains(parent) {
+                            conflict = Some((parent.to_vec(), exists));
+                            break;
+                        }
+                    }
+                }
+                if conflict.is_none() {
+                    let mut prefix = name.to_vec();
+                    prefix.push(b'/');
+                    conflict = stack.child(&prefix, moving)?.map(|child| (child, true));
+                    if conflict.is_none() && pending {
+                        conflict = crate::publish::pending_child(&missing, name).map(|child| (child.to_vec(), false));
+                    }
+                }
+                if let Some((other, exists)) = conflict {
                     if let Some(rows) = rejected.as_deref_mut()
                         && edit.follow == Follow::NoDeref
                         && matches!(edit.change, Change::Set(_))
@@ -581,10 +637,10 @@ impl<H: HashKind> View<'_, H> {
                         rows.push(crate::Rejection::NameConflict(name.to_vec()));
                         continue;
                     }
-                    let error = if refs.contains_key(other) {
-                        crate::publish::conflict(name, other, None)
+                    let error = if exists {
+                        crate::publish::conflict(name, &other, None)
                     } else {
-                        crate::publish::pending_conflict(name, other)
+                        crate::publish::pending_conflict(name, &other)
                     };
                     let Some(hook) = &mut tx.hook else { return Err(error) };
                     hook.reject(slot, name, "refname conflict", error)?;
@@ -596,11 +652,9 @@ impl<H: HashKind> View<'_, H> {
                 Change::Verify => continue,
                 Change::Delete if raw.is_none() => continue,
                 Change::Delete => {
-                    if !matches!(raw, Some(Target::Symbolic(_)))
-                        && let Some(entries) = self.stack(name).logs.get(name)
-                    {
-                        for (i, _) in entries.iter() {
-                            delta.logs.insert((name.to_vec(), Reverse(*i)), None);
+                    if !matches!(raw, Some(Target::Symbolic(_))) {
+                        for i in self.stack(name).logs(name, false)? {
+                            delta.logs.insert((name.to_vec(), Reverse(i)), None);
                         }
                     }
                     (None, Some(Id::null()))
@@ -625,19 +679,19 @@ impl<H: HashKind> View<'_, H> {
                 delta.refs.insert(name.to_vec(), (index, target));
             }
             if let Some(id) = new {
-                if matches!(self.current.refs.get(b"HEAD".as_slice()), Some((_,Target::Symbolic(s))) if s == name)
-                    && !aliases.contains(&b"HEAD".as_slice())
+                if matches!(&head, Some(Target::Symbolic(s)) if s == name)
+                    && !aliases.iter().any(|alias| alias == b"HEAD")
                 {
                     crate::transaction::check_implicit_head(tx.edits, name)?;
-                    aliases.push(b"HEAD");
+                    aliases.push(b"HEAD".to_vec());
                 }
                 if !unchanged && (edit.change != Change::Delete || matches!(raw, Some(Target::Symbolic(_)))) {
-                    aliases.push(name);
+                    aliases.push(name.to_vec());
                 }
                 for n in aliases {
-                    if creates(tx.logs, n) || self.stack(n).logs.get(n).is_some_and(|entries| !entries.is_empty()) {
+                    if creates(tx.logs, &n) || !self.stack(&n).logs(&n, true)?.is_empty() {
                         delta.logs.insert(
-                            (n.to_vec(), Reverse(index)),
+                            (n, Reverse(index)),
                             // Git refs/reftable-backend.c limits normalized messages to half a block.
                             Some(crate::transaction::limited_record(
                                 old.unwrap_or_else(Id::null),
@@ -704,7 +758,7 @@ impl<H: HashKind> Reftable<H> {
         let list = self.settings.timeout.take(&self.dir.join("tables.list"))?;
         let snapshot = self.snapshot()?;
         let verified = Verification::locked(&list, &snapshot)?;
-        let view = View { current: &snapshot, shared: &snapshot };
+        let view = View { current: ReadStack::Full(&snapshot), shared: ReadStack::Full(&snapshot) };
         let overflow = || Error::corrupt("reftable index overflow");
         let next = snapshot.max.checked_add(1).ok_or_else(overflow)?;
         let last = next.checked_add(1).ok_or_else(overflow)?;
@@ -877,7 +931,7 @@ impl<H: HashKind> Reftable<H> {
         let snapshot = backend.snapshot()?;
         let overflow = || Error::corrupt("update index overflow");
         let min = snapshot.max.checked_add(1).ok_or_else(overflow)?;
-        let view = View { current: &snapshot, shared: &snapshot };
+        let view = View { current: ReadStack::Full(&snapshot), shared: ReadStack::Full(&snapshot) };
         let moving = match pairs {
             [[source, _]] if mode == crate::Relocation::Branch && source.change == Change::Delete => {
                 Some(source.name.as_bytes())
@@ -981,13 +1035,14 @@ impl<H: HashKind> Reftable<H> {
             lines: Vec::new(),
         };
         let list = self.settings.timeout.take(&backend.dir.join("tables.list"))?;
-        let snapshot = backend.snapshot()?;
+        let stack = backend.point_view(true)?;
+        let snapshot = &stack.meta;
         let index = snapshot.max.checked_add(1).ok_or_else(|| Error::corrupt("reftable index overflow"))?;
         let line = crate::transaction::limited_record(old, new, tx.committer, message, self.settings.block_size / 2);
         let mut delta = Delta::<H>::default();
         delta.logs.insert((name.as_bytes().to_vec(), Reverse(index)), Some(line));
-        prepared.verified.capture(&list, &snapshot)?;
-        prepared.publications.push(backend.pending(list, &snapshot, index, &delta, self.settings)?);
+        prepared.verified.capture(&list, snapshot)?;
+        prepared.publications.push(backend.pending(list, snapshot, index, &delta, self.settings)?);
         prepared.finish_prepare()
     }
 
@@ -1026,7 +1081,11 @@ impl<H: HashKind> Reftable<H> {
         let shared = self.common.as_deref().unwrap_or(self);
         let linked = self.common.is_some();
         let (need_shared, need_private) = if linked {
-            View { current: self.snapshot()?.as_ref(), shared: shared.snapshot()?.as_ref() }.stacks(&tx)?
+            View {
+                current: ReadStack::Point(&self.point_view(true)?),
+                shared: ReadStack::Point(&shared.point_view(true)?),
+            }
+            .stacks(&tx)?
         } else {
             (true, false)
         };
@@ -1035,10 +1094,12 @@ impl<H: HashKind> Reftable<H> {
         let current_lock =
             need_private.then(|| self.settings.timeout.take(&self.dir.join("tables.list"))).transpose()?;
         let list = need_shared.then(|| self.settings.timeout.take(&shared.dir.join("tables.list"))).transpose()?;
-        let snapshot = shared.snapshot()?;
-        let current = linked.then(|| self.snapshot()).transpose()?;
-        let current = current.as_ref().unwrap_or(&snapshot);
-        let view = View { current, shared: &snapshot };
+        let shared_stack = shared.point_view(true)?;
+        let current_stack = linked.then(|| self.point_view(true)).transpose()?;
+        let current_stack = current_stack.as_ref().unwrap_or(&shared_stack);
+        let view = View { current: ReadStack::Point(current_stack), shared: ReadStack::Point(&shared_stack) };
+        let snapshot = &shared_stack.meta;
+        let current = &current_stack.meta;
         if linked && view.stacks(&tx)? != (need_shared, need_private) {
             return Err(Error::invalid("reference target changed during update"));
         }
@@ -1061,8 +1122,8 @@ impl<H: HashKind> Reftable<H> {
             publications.push(self.pending(lock, current, local_index, &private, self.settings)?);
         }
         if let Some(list) = list {
-            verified.capture(&list, &snapshot)?;
-            publications.push(shared.pending(list, &snapshot, index, &delta, self.settings)?);
+            verified.capture(&list, snapshot)?;
+            publications.push(shared.pending(list, snapshot, index, &delta, self.settings)?);
         } else if !delta.refs.is_empty() || !delta.logs.is_empty() {
             return Err(Error::invalid("unlocked shared reference update"));
         }
