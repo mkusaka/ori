@@ -981,8 +981,11 @@ impl<H: HashKind> CheckedIndex<H> {
             }
             self.encode(ctx, None)?;
         }
-        let encoded = self.encoded.take().ok_or_else(|| Error::corrupt("index encoding"))?;
-        let retired = split::write(ctx, &mut self.lock, &self.base.index, self.base.split_request, Some(encoded))?;
+        let retired = order::write_encoded(
+            self.encoded.take(),
+            || Error::corrupt("index encoding"),
+            |encoded| split::write(ctx, &mut self.lock, &self.base.index, self.base.split_request, encoded),
+        )?;
         let (held, _) = self.lock.close_sealed()?;
         self.original.check(held.index_target(&ctx.repo.layout.index_file)?)?;
         publication::finish(

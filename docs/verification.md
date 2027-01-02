@@ -4627,6 +4627,80 @@ cover other inputs, concurrency or unexecuted dependency paths. The experimental
 broader selection hit an unsupported hardware-specific intrinsic; it is not part
 of this result. Local confirmation only.
 
+### F260–F261 — checkout effect admission and displacement
+
+F260 checks `admit` in `work/src/checkout/order.rs` using F240, and the
+production `collect` and `record` in `work/src/checkout/plan.rs`. For an
+arbitrarily long finite stream, every accumulated leaf removal or file
+write has a row supplied by the observer, and its disk classification
+permits that effect. Index-only rows do not license worktree effects.
+Absent leaves do not produce removals. An already-kept key cannot occur
+in either output if the observer issues no replacement row for that key.
+Controls remove the protection gate or drop the write from a replacement.
+
+The callback contract consumes one observation at a time, can return no
+replacement, and supplies only admissible replacements. The production
+closure derives those from `PathState::decide`, which calls `admit`; the
+harness composes this gate with `record`. The outer closure's resolution,
+path ordering and observations are not mechanically checked. In particular
+`VacatedDirectory` relies on the caller accounting for the children; the
+proof does not establish that fact or prove the parent-prune and directory
+creation logic. No claim is made about execution-time identity or races.
+
+F261 checks the production append step for `Plan::displace`: only the
+provided, preflighted pathname is added, without dropping earlier paths.
+A control skips that append. The guarantee assumes the caller's selected
+names are authorized; path parsing, sort/dedup and the caller's child walk
+and final identity matching are not verified here.
+
+### F262–F263 — direct worktree effect gates
+
+F262 checks the decision in `work_path/guard.rs` used by
+`apply/files.rs::write` when publishing a replacement. The expected target
+must still match, and the private draft must still be owned. Only an
+observed existing target permits replacement rather than a no-replace move.
+The control ignores draft ownership. Unlink-only, gitlink and error-cleanup
+paths do not use this gate.
+
+F263 checks `move_after`, used in `mv.rs::rename` for files and in `batch`.
+A source error is propagated before reopening the destination. A move can
+succeed only with successful reopen observations, and replacement requires
+force and a destination observed before the lock. The control omits the
+pre-lock destination condition. Slot equality, pathname races, syscalls,
+rollback and the ordinary directory path are not covered.
+
+### F264 — forward the retained index payload to the writer
+
+F56 and F132 establish ordered logical retention and replay for their cut
+and row-image bounds. F264 checks `effects/index/order.rs::write_encoded`:
+`CheckedIndex::finish` passes its exact encoded candidate to the split/index
+writer and cannot substitute an absent payload. A witness writer receives
+the result of production `cuts::build`, including its exact ordered piece
+sequence. The control substitutes no payload. F231 separately checks the
+install gate. This does not prove edit-to-cut conversion for every index,
+the actual writer callback or the equality of published bytes across split,
+hook and alternate publication paths.
+
+### F265 — recover a missing loose name after publication
+
+`odb/src/write/recovery.rs::recover` accepts an observed present name, or
+requires a successful rebuild after moving the draft, or a successful
+relink while the draft still has its original name. Reversing the moved
+bit fails. `Transaction::commit_with` supplies the stat and operations; the
+rebuild checks the recovered bytes' ID. This is a per-name dispatch proof,
+not an end-of-batch presence guarantee. The stat, rename result, hash and
+callback effects, pack reuse, and a peer pruning after the last check are
+outside the proof.
+
+### F266 — select an uncontested three-way entry
+
+`diff/src/merge/select.rs` selects the shared side or the only changed side;
+three distinct stages are unresolved. A selected absence requires deletion
+on a side. The control chooses the wrong side when only ours changed.
+Equality must describe the compared entry or field. This is not a proof of
+the subsequent directory, rename or content handling: an unresolved triple
+can still merge cleanly or be recorded as a conflict.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

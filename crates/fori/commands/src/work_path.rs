@@ -8,6 +8,8 @@ use rustix::{
 };
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
+pub(super) mod guard;
+
 pub(super) fn unmatched(arg: &OsStr) -> Result<()> {
     use std::io::Write;
     let mut err = std::io::stderr().lock();

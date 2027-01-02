@@ -190,13 +190,12 @@ pub(super) fn write(
             .is_ok_and(|s| s.st_nlink == 1 && Identity::from(s) == written)
     };
     let published = ready.and_then(|()| {
-        if inspect(&p, link)? != expected || !ours() {
-            return Err(changed());
-        }
-        if expected.is_none() {
-            crate::effects::claim::move_new_at(&p.dir, leaf.as_ref(), &p.dir, p.leaf.as_ref())
-        } else {
+        let replace = crate::work_path::guard::patch(inspect(&p, link)? == expected, ours, expected.is_some())
+            .ok_or_else(changed)?;
+        if replace {
             fs::renameat(&p.dir, leaf, &p.dir, p.leaf)
+        } else {
+            crate::effects::claim::move_new_at(&p.dir, leaf.as_ref(), &p.dir, p.leaf.as_ref())
         }
         .map_err(|e| Error::io("publish patch target", p.leaf, e.into()))
     });

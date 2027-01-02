@@ -2437,6 +2437,36 @@ PROOFS = [
          'if matches!(part, b"" | b".") || git || (protect_hfs && hfs_alias(part, b".git"))',
          "path component assertion failed"),
     ]),
+    ("F260", "verus", "compat/verify/fori_checkout_plan.rs", set(), [
+        ("admit", "crates/fori/work/src/checkout/order.rs", "        protect(disk, overwrite_ignored)?;", "",
+         "postcondition not satisfied"),
+        ("record", "crates/fori/work/src/checkout/plan.rs", "        files.push((path, item));", "",
+         "postcondition not satisfied|assertion failed"),
+    ]),
+    ("F261", "verus", "compat/verify/fori_checkout_plan.rs", set(), [
+        ("append_preflighted", "crates/fori/work/src/checkout/plan.rs", "    removals.push(path);\n}\n\n#[cfg(verus_only)]",
+         "}\n\n#[cfg(verus_only)]", "postcondition not satisfied"),
+    ]),
+    ("F262", "verus", "compat/verify/fori_work_path_guards.rs", set(), [
+        ("patch", "crates/fori/commands/src/work_path/guard.rs", "if !same || !ours()", "if !same",
+         "postcondition not satisfied"),
+    ]),
+    ("F263", "verus", "compat/verify/fori_work_path_guards.rs", set(), [
+        ("move_after", "crates/fori/commands/src/work_path/guard.rs", "rename(source, destination, force && existed)",
+         "rename(source, destination, force)", "Call to non-static function fails to satisfy `callee.requires\\(args\\)`|postcondition not satisfied"),
+    ]),
+    ("F264", "verus", "compat/verify/fori_index_retention.rs", set(), [
+        ("write_encoded", "crates/fori/commands/src/effects/index/order.rs", "    write(Some(bytes))",
+         "    write(None)", "postcondition not satisfied|Call to non-static function fails to satisfy `callee.requires\\(args\\)`"),
+    ]),
+    ("F265", "verus", "compat/verify/fori_loose_recovery.rs", set(), [
+        ("recover", "crates/fori/odb/src/write/recovery.rs", "} else if moved() {", "} else if !moved() {",
+         "postcondition not satisfied|Call to non-static function fails to satisfy `callee.requires\\(args\\)`"),
+    ]),
+    ("F266", "verus", "compat/verify/fori_tree_selection.rs", set(), [
+        ("select", "crates/fori/diff/src/merge/select.rs", "        Some(ours)\n    } else if", "        Some(theirs)\n    } else if",
+         "postcondition not satisfied"),
+    ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
         ("prune", DECISION, "mtime > expire", "mtime < expire", "postcondition not satisfied"),

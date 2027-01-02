@@ -10,6 +10,7 @@ mod recursive;
 pub use recursive::{Base, recursive};
 mod rename;
 mod scores;
+mod select;
 mod submodule;
 mod subtree;
 mod tree;
@@ -24,9 +25,10 @@ pub use content::{Attributes, DriverInput, MergeDriver};
 pub use directory::DirectoryRenames;
 use fori_core::{Error, HashKind, Id, Result};
 pub use rename::Renames;
+use select::trivial;
 use std::collections::BTreeMap;
 pub use submodule::Submodule;
-use tree::{Entries, Scan, trivial};
+use tree::{Entries, Scan};
 
 /// Preflight for callers updating an index. Refuse a nonempty list even
 /// when the merge would be a no-op. Compare with the supplied side, which

@@ -1,7 +1,7 @@
 //! Open only contested directories. Keep their common entries packed, not
 //! as owned paths. A one-sided directory is one change until rename search
 //! needs to see its children.
-use super::{Objects, Plan, Stages};
+use super::{Objects, Plan, Stages, trivial};
 use crate::{DIRECTORY, Item, TreeEntry, TreeIter, append_entry, base_name_compare};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use std::collections::BTreeMap;
@@ -18,16 +18,6 @@ pub(super) struct Scan<H: HashKind> {
     pub(super) dirs: BTreeMap<Vec<u8>, [bool; 3]>,
     pub(super) deferred: std::collections::BTreeSet<Vec<u8>>,
     pub(super) common: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
-pub(super) fn trivial<T: Eq + Copy>([base, ours, theirs]: [T; 3]) -> Option<T> {
-    if ours == theirs || base == theirs {
-        Some(ours)
-    } else if base == ours {
-        Some(theirs)
-    } else {
-        None
-    }
 }
 
 pub(super) fn split(path: &[u8]) -> (&[u8], &[u8]) {

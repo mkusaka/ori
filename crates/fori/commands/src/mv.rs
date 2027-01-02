@@ -373,10 +373,13 @@ fn batch<H: HashKind>(
         }
         let mut stats = Vec::new();
         for (Candidate { from, dest, src, dst }, (original, refresh)) in selected.iter().zip(moves) {
-            let overwrite = opts.force && dst.file.is_some();
-            let src = src.reopen(&root, from, "move source changed")?;
-            let dst = dst.reopen(&root, dest, "move destination changed")?;
-            move_file(&src, &dst, overwrite)?;
+            let dst = work_path::guard::move_after(
+                src.reopen(&root, from, "move source changed"),
+                || dst.reopen(&root, dest, "move destination changed"),
+                opts.force,
+                dst.file.is_some(),
+                |src, dst, overwrite| move_file(&src, &dst, overwrite).map(|()| dst),
+            )?;
             moved += 1;
             if let Some((cached, clean)) = refresh
                 && let Some(stat) = refreshed(&dst, original, cached, clean, policy, timestamp)
@@ -594,11 +597,16 @@ fn rename<H: HashKind>(
     let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
     checked.publish_move(ctx, dest, || {
         // Force authorizes only the destination observed before taking the lock.
-        let overwrite = opts.force && dst.file.is_some();
-        let src = src.reopen(&root, from, "move source changed")?;
-        let dst = dst.reopen(&root, dest, "move destination changed")?;
-        move_file(&src, &dst, overwrite)?;
-        Ok(refreshed(&dst, original, cached, clean, policy, timestamp))
+        work_path::guard::move_after(
+            src.reopen(&root, from, "move source changed"),
+            || dst.reopen(&root, dest, "move destination changed"),
+            opts.force,
+            dst.file.is_some(),
+            |src, dst, overwrite| {
+                move_file(&src, &dst, overwrite)?;
+                Ok(refreshed(&dst, original, cached, clean, policy, timestamp))
+            },
+        )
     })?;
     Ok(ExitStatus::Success)
 }

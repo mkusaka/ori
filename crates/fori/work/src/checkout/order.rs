@@ -16,6 +16,14 @@ pub enum Disk {
 
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    IndexOnly,
+    Protect { overwrite_ignored: bool },
+    Discard,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     Staged,
     Modified,
@@ -35,6 +43,37 @@ pub(super) fn protect(disk: Disk, overwrite_ignored: bool) -> Result<(), Refusal
         Disk::Ignored if !overwrite_ignored => Err(Refusal::Untracked),
         _ => Ok(()),
     }
+}
+
+#[cfg(verus_only)]
+verus! {
+    pub(super) open spec fn allowed(mode: Mode, disk: Disk) -> bool {
+        match mode {
+            Mode::Protect { overwrite_ignored } =>
+                disk is Missing || disk is Clean || disk is VacatedDirectory || (disk is Ignored && overwrite_ignored),
+            _ => true,
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret == Ok(true) ==> !keep && allowed(mode, disk),
+        keep ==> ret == Ok(false),
+        !keep && same ==> ret == Ok(mode is Discard && present && !(disk is Clean)),
+        !keep && !same ==> (ret == Ok(true) <==> allowed(mode, disk)),
+))]
+#[inline]
+pub(super) fn admit(mode: Mode, disk: Disk, keep: bool, same: bool, present: bool) -> Result<bool, Refusal> {
+    if keep {
+        return Ok(false);
+    }
+    if same {
+        return Ok(matches!(mode, Mode::Discard) && present && !matches!(disk, Disk::Clean));
+    }
+    if let Mode::Protect { overwrite_ignored } = mode {
+        protect(disk, overwrite_ignored)?;
+    }
+    Ok(true)
 }
 
 #[cfg_attr(verus_only, verus_spec(ret =>

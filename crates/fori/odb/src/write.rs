@@ -1,5 +1,6 @@
 mod freshen;
 mod private;
+mod recovery;
 #[cfg(test)]
 mod tests;
 mod tiny;
@@ -623,17 +624,18 @@ impl<H: HashKind> Transaction<'_, H> {
         // the retained bytes after a move, or relink the original draft.
         for (id, source) in &self.pending {
             let dest = loose_path(&store.root, id);
-            if !dest.try_exists().map_err(|e| Error::io("stat", &dest, e))? {
-                if source.moved() {
+            recovery::recover(
+                dest.try_exists().map_err(|e| Error::io("stat", &dest, e))?,
+                || source.moved(),
+                || {
                     let (kind, data) = recover(id).ok_or_else(|| id.missing())?;
                     if hash_object(kind, data)? != *id {
                         return Err(Error::corrupt("loose object recovery ID mismatch"));
                     }
-                    store.encode(kind, data, *id, &dest, None, None)?;
-                } else {
-                    store.publish_pending(id, source, &dest, true)?;
-                }
-            }
+                    store.encode(kind, data, *id, &dest, None, None)
+                },
+                || store.publish_pending(id, source, &dest, true).map(|_| ()),
+            )?;
         }
         for id in &self.reused_loose {
             if !self.store.freshen(id)? {

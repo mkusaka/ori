@@ -9,16 +9,9 @@ pub use delay::Delayed;
 pub use execute::{BatchWriter, Worktree, Written};
 use fori_core::{HashKind, RepoPath};
 use fori_diff::Item;
-pub use order::{Disk, Refusal};
+pub use order::{Disk, Mode, Refusal};
 pub use plan::{Decision, Plan, plan};
 pub use smudge::Smudge;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Mode {
-    IndexOnly,
-    Protect { overwrite_ignored: bool },
-    Discard,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Trees<H: HashKind> {
@@ -94,20 +87,12 @@ impl<H: HashKind> PathState<'_, H> {
 
     pub fn decide(self, mode: Mode) -> Result<Change<H>, Refusal> {
         let change = self.resolve()?;
-        match change {
-            Change::Keep => return Ok(change),
-            Change::Replace(next) if self.index == next => {
-                if mode == Mode::Discard && next.is_some() && self.disk != Disk::Clean {
-                    return Ok(change);
-                }
-                return Ok(Change::Keep);
-            }
-            _ => {}
-        }
-        if let Mode::Protect { overwrite_ignored } = mode {
-            order::protect(self.disk, overwrite_ignored)?;
-        }
-        Ok(change)
+        let (keep, same, present) = match change {
+            Change::Keep => (true, false, false),
+            Change::Replace(next) => (false, self.index == next, next.is_some()),
+            Change::Conflict { .. } => (false, false, false),
+        };
+        if order::admit(mode, self.disk, keep, same, present)? { Ok(change) } else { Ok(Change::Keep) }
     }
 }
 
