@@ -155,6 +155,24 @@ impl Pattern {
         }
     }
 
+    /// Count matching lines without searching each line separately.
+    pub(super) fn count_literal_lines(&self, mut data: &[u8], limit: usize) -> Option<usize> {
+        let Engine::Literal(finder) = &self.engine else { return None };
+        let needle = finder.needle();
+        if self.word || needle.is_empty() || needle.contains(&b'\n') {
+            return None;
+        }
+        let mut count = 0;
+        while count < limit {
+            let Some(at) = finder.find(data) else { break };
+            count += 1;
+            let rest = &data[at + needle.len()..];
+            let Some(end) = memchr::memchr(b'\n', rest) else { break };
+            data = &rest[end + 1..];
+        }
+        Some(count)
+    }
+
     pub(crate) fn find(&self, line: &[u8], mut start: usize) -> Result<Option<Range<usize>>> {
         // Highlighting and -o resume a line already checked at offset zero.
         if start == 0 {
@@ -733,6 +751,19 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
         return Err(Error::invalid("unfinished regular expression"));
     }
     Ok(result)
+}
+
+#[test]
+fn literal_count_counts_lines_not_occurrences() -> Result<()> {
+    let data = b"miss\nabab\n\nmiss\nab";
+    let pattern = Pattern::compile(b"ab", Settings::default())?;
+    assert_eq!(pattern.count_literal_lines(data, usize::MAX), Some(2));
+    assert_eq!(pattern.count_literal_lines(data, 1), Some(1));
+    assert_eq!(pattern.count_literal_lines(data, 0), Some(0));
+    for needle in [b"".as_slice(), b"b\na"] {
+        assert_eq!(Pattern::compile(needle, Settings::default())?.count_literal_lines(data, 2), None);
+    }
+    Ok(())
 }
 
 #[test]

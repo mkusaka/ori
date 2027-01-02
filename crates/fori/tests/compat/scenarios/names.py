@@ -1616,6 +1616,15 @@ def branch_display_options(r):
     yield step('branch', '--quiet', '--no-quiet', '--no-force', '--no-create-reflog')
 
 
+def branch_detached_only(r):
+    r.setup('config', 'core.ignorecase', 'false')
+    seed(r)
+    r.setup('switch', '--detach')
+    r.setup('branch', '-D', 'main')
+    (r.root / '.git/worktrees/incomplete/gitdir').mkdir(parents=True)
+    yield step('branch', '--list')
+
+
 def branch_filter_resets(r):
     seed(r)
     r.setup('branch', 'base')
@@ -5388,6 +5397,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-formats': ref_formats, 'names.ref-expansions': ref_expansions,
          'names.ref-languages': ref_languages, 'names.branch-options': branch_options,
          'names.branch-display-options': branch_display_options,
+         'names.branch-detached-only': branch_detached_only,
          'names.branch-filter-resets': branch_filter_resets,
          'names.branch-switch-values': branch_switch_values,
          'names.branch-prefixes': branch_prefixes, 'names.branch-ambiguous': branch_ambiguous,

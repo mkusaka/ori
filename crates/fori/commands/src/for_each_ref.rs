@@ -989,7 +989,10 @@ fn list<H: HashKind>(
         Vec::new()
     };
     let mut worktrees = std::collections::BTreeMap::new();
-    if branches.is_some() || q.format.has(b"worktreepath") || q.sorts.iter().any(|s| s.atom.key == b"worktreepath") {
+    // A detached-only or remote-only listing cannot show a linked checkout marker.
+    if branches.is_some_and(|b| names.iter().any(|r| r.name.starts_with(b"refs/heads/") && b.accepts(r.name)))
+        || fields().any(|a| a.key == b"worktreepath")
+    {
         for wt in crate::worktree::registrations(ctx)? {
             if wt.bare {
                 continue;

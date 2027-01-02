@@ -26,6 +26,8 @@ pub enum Untracked {
 pub struct Scan {
     pub tracked: Vec<Option<FileStat>>,
     pub untracked: crate::Paths,
+    /// A complete physical listing found no paths for ignore rules to classify.
+    pub only_tracked: bool,
 }
 #[cfg(target_os = "macos")]
 const DARWIN_O_NOFOLLOW_ANY: u32 = 0x2000_0000;
@@ -345,6 +347,7 @@ struct Walk<'r, 'a, H: HashKind> {
     candidates: Vec<(std::ops::Range<usize>, bool, bool)>,
     ignore: Ignore,
     local_rules: Option<bool>,
+    only_tracked: bool,
     mode: Untracked,
     fold: bool,
     #[cfg(target_os = "macos")]
@@ -394,6 +397,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 visible: false,
                 ignore: self.ignore.clone(),
                 local_rules: self.local_rules,
+                only_tracked: self.only_tracked,
                 mode: self.mode,
                 fold: self.fold,
                 #[cfg(target_os = "macos")]
@@ -417,6 +421,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if other.local_rules == Some(false) {
                 self.local_rules = Some(false);
             }
+            self.only_tracked &= other.only_tracked;
             self.paths.append(other.paths);
             if let (Some(left), Some(right)) = (&mut self.empty, other.empty) {
                 left.append(right);
@@ -740,7 +745,12 @@ impl<H: HashKind> Walk<'_, '_, H> {
             let directory = kind == FileType::Directory;
             let indexed = lookup(key);
             if let Some(position) = indexed {
-                if !directory || self.mode == Untracked::Normal {
+                if !directory {
+                    continue;
+                }
+                if self.mode == Untracked::Normal {
+                    // An ignored listing examines directories that replace tracked files.
+                    self.only_tracked = false;
                     continue;
                 }
                 // Only a directory in place of a tracked file needs its mode.
@@ -771,6 +781,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 }
             }
             if directory || matches!(kind, FileType::RegularFile | FileType::Symlink) {
+                self.only_tracked = false;
                 if collapse && !directory {
                     let len = self.prefix.len();
                     self.prefix.push(b'/');
@@ -899,7 +910,7 @@ fn scan_inner<H: HashKind>(
             let workers = crate::tracked::scan_workers(&repo.layout, index.len());
             crate::tracked::tracked_only(index, &fd, 0, &mut tracked, workers.jobs)?;
         }
-        return Ok(Scan { tracked, untracked: Default::default() });
+        return Ok(Scan { tracked, ..Scan::default() });
     }
     let mut cursor = index.cursor();
     let dirs = Directory::build(
@@ -940,7 +951,7 @@ fn listing_scoped<H: HashKind>(
         *output = dirs;
     }
     walk.paths.sort();
-    Ok(Scan { tracked, untracked: walk.paths })
+    Ok(Scan { tracked, untracked: walk.paths, ..Scan::default() })
 }
 pub(crate) fn image_listing<'a, H: HashKind>(
     repo: &Repository,
@@ -1035,13 +1046,14 @@ fn image_walk<'a, H: HashKind>(
     walk.scope = scope;
     walk.local_rules = local_rules;
     walk.cache = cache.as_ref().map(|c| c.fork());
+    walk.only_tracked = cache.is_none() && listing.is_none() && !scope.active();
     let workers = crate::tracked::scan_workers(&repo.layout, image.len());
     walk.visit(fd, &mut dirs, &mut tracked, 0, workers.jobs)?;
     if let (Some(cache), Some(next)) = (cache, walk.cache) {
         cache.join(next)
     }
     walk.paths.sort();
-    Ok((Scan { tracked, untracked: walk.paths }, walk.local_rules == Some(true)))
+    Ok((Scan { tracked, untracked: walk.paths, only_tracked: walk.only_tracked }, walk.local_rules == Some(true)))
 }
 impl<'r, 'a, H: HashKind> Walk<'r, 'a, H> {
     fn collapse(&self) -> bool {
@@ -1063,6 +1075,7 @@ impl<'r, 'a, H: HashKind> Walk<'r, 'a, H> {
             candidates: Vec::new(),
             ignore,
             local_rules: None,
+            only_tracked: false,
             mode: untracked,
             fold: repo.config.boolean("core.ignorecase", false)?,
             #[cfg(target_os = "macos")]

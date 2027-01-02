@@ -812,7 +812,8 @@ fn collect<H: HashKind>(
         monitored,
         patch,
     };
-    if opts.ignored.is_some() && opts.untracked != Untracked::No {
+    // The physical listing already rules out ignored paths in a tracked-only checkout.
+    if opts.ignored.is_some() && opts.untracked != Untracked::No && (!observed.only_tracked || updates.filter_ran) {
         let attrs = opts.paths.as_ref().filter(|spec| spec.needs_attributes());
         let traditional = opts.ignored == Some(Ignored::Traditional);
         let options = fori_work::Listing {

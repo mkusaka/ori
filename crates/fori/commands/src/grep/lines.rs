@@ -198,7 +198,17 @@ impl Options {
         let mut display =
             Display { options: self, name, out, last: 0, attempted: false, signature: None, finder: kind.finder };
         let mut in_body = false;
-        if possible {
+        if possible
+            && self.output == Output::Count
+            && !self.invert
+            && let [group] = self.groups.as_slice()
+            && let [(false, Term::Leaf(id))] = group.as_slice()
+            && let Some(pattern) = self.patterns.get(*id)
+            && let Some(fast) = pattern
+                .count_literal_lines(data, self.max.unwrap_or(usize::MAX).min(if self.quiet { 1 } else { usize::MAX }))
+        {
+            count = fast;
+        } else if possible {
             for (index, (offset, line)) in lines(data).enumerate() {
                 let n = index.saturating_add(1);
                 let limited = self.max.is_some_and(|max| count >= max);

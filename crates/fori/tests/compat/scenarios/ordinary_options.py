@@ -183,14 +183,18 @@ def status_ignored(r):
 
 
 def status_ignored_index(r):
+    r.setup('config', 'core.ignorecase', 'false')
     # Keep the same-size edit outside Git's racy index timestamp window.
     for path in ('tracked.cache/keep', 'visible/keep', 'swap'):
         os.utime(r.write(path, b'tracked\n'), (1600000000,) * 2)
     r.setup('add', '.')
     r.setup('commit', '-qm', 'tracked')
     r.write('.git/info/exclude', b'*.cache/\n*.tmp\nswap/\n')
+    yield step('status', '-s', '--ignored')
     (r.root / 'swap').unlink()
-    for path in ('swap/new', 'tracked.cache/extra', 'tracked.cache/dir/a',
+    r.write('swap/new', b'other\n')
+    yield step('status', '-s', '--ignored')
+    for path in ('tracked.cache/extra', 'tracked.cache/dir/a',
                  'tracked.cache/dir/b.tmp', 'visible/extra.tmp', 'visible/cache.tmp'):
         r.write(path, b'other\n')
     r.write('tracked.cache/keep', b'changed\n')
