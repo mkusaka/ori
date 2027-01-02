@@ -2543,10 +2543,32 @@ fn install_checked<H: HashKind>(
                     } else if directory {
                         let mut cursor = base.index.cursor();
                         let mut failure = None;
+                        let mut stale = None;
                         let vacant = work.vacant_after(candidate, |leaf| {
                             let mut allowed = || -> Result<bool> {
-                                Ok(cursor.get(leaf, 0)?.is_some()
-                                    || !preserve_ignored && is_ignored(RepoPath::checked(leaf, hfs, ntfs)?, false)?)
+                                let Some(entry) = cursor.get(leaf, 0)? else {
+                                    return Ok(
+                                        !preserve_ignored && is_ignored(RepoPath::checked(leaf, hfs, ntfs)?, false)?
+                                    );
+                                };
+                                // Git also wants the entries below an old file that
+                                // is now a directory to be up to date.
+                                if operation == Operation::ReadTree
+                                    && entry.mode != 0o160000
+                                    && work.stat(RepoPath::checked(leaf, hfs, ntfs)?)?.is_some_and(|file| {
+                                        entry.stat.compare(
+                                            entry.mode,
+                                            &file.stat,
+                                            file.mode,
+                                            policy,
+                                            entry.id == empty,
+                                            false,
+                                        ) != Comparison::Clean
+                                    })
+                                {
+                                    stale = Some(leaf.to_vec());
+                                }
+                                Ok(true)
                             };
                             allowed().unwrap_or_else(|err| {
                                 failure = Some(err);
@@ -2555,6 +2577,10 @@ fn install_checked<H: HashKind>(
                         })?;
                         if let Some(err) = failure {
                             return Err(err);
+                        }
+                        if let Some(name) = stale {
+                            eprintln!("error: Entry '{}' not uptodate. Cannot merge.", String::from_utf8_lossy(&name));
+                            return Ok(false);
                         }
                         !vacant
                     } else {

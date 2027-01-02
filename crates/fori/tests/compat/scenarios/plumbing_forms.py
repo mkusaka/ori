@@ -67,6 +67,30 @@ def read_tree_obstructions(r):
     assert (r.root/'only').read_bytes() == b'untracked\n'
 
 
+def read_tree_ancestors(r):
+    seed(r)
+    r.setup('config', 'core.ignorecase', 'false')
+    trees = []
+    for text in (b'one\n', b'two\n', b'three\n'):
+        r.write('a', text)
+        r.setup('add', 'a')
+        r.setup('commit', '-qm', 'next')
+        trees.append(r.setup('rev-parse', 'HEAD').strip().decode())
+    one, two, three = trees
+    # A side that any ancestor has is unchanged.
+    yield step('read-tree', '-m', one, two, three, one)
+    yield step('ls-files', '--stage')
+    r.setup('read-tree', 'HEAD')
+    yield step('read-tree', '-m', '-u', one, two, three, three)
+    # Each side is some ancestor: neither wins.
+    yield step('read-tree', '--reset', '-i', three, two, three, two)
+    yield step('ls-files', '--stage')
+    r.setup('reset', '-q', '--hard')
+    r.setup('sparse-checkout', 'set', 'in')
+    yield step('read-tree', '--prefix=p/', '-u', 'HEAD')
+    yield step('ls-files', '-t', '--stage')
+
+
 def update_index(r):
     seed(r)
     r.write('local', b'not stored yet\n')
@@ -131,4 +155,5 @@ def legacy_merge_tree(r):
 cases = {'plumbing.read-tree': read_tree, 'plumbing.checkout-index': checkout_index,
          'plumbing.update-index': update_index, 'plumbing.merge-tree': legacy_merge_tree,
          'plumbing.sparse-index': sparse_index, 'plumbing.sparse-merge': sparse_merge,
-         'plumbing.obstructions': read_tree_obstructions}
+         'plumbing.obstructions': read_tree_obstructions,
+         'plumbing.ancestors': read_tree_ancestors}

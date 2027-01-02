@@ -86,6 +86,14 @@ impl<H: HashKind> Updates<H> {
         self.items.push((start..self.names.len(), action));
     }
 
+    /// Drop a queued conflict row that an entry below its path replaces.
+    pub(crate) fn retract(&mut self, path: &[u8], stage: u8) {
+        self.items.retain(|(name, action)| {
+            !matches!(action, Action::Stage(queued, ..) if *queued == stage)
+                || self.names.get(name.clone()) != Some(path)
+        });
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
             && !self.force_write

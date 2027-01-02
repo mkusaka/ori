@@ -77,13 +77,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     opts.recurse = recurse;
     let sparse = opts.update && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     if opts.prefix.is_some() {
-        if opts.merge
-            || opts.reset
-            || opts.recurse
-            || opts.aggressive
-            || !opts.earlier.is_empty()
-            || sparse && !ctx.repo.config.boolean("index.sparse", false)?
-        {
+        if opts.merge || opts.reset || opts.recurse || opts.aggressive || !opts.earlier.is_empty() {
             return Err(Error::unsupported("read-tree prefix combination"));
         }
         opts.merge = true;
@@ -91,12 +85,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.update && (index_only || !(opts.merge || opts.reset)) {
         return Err(Error::invalid("invalid read-tree -u combination"));
     }
-    if opts.earlier.len() > if opts.merge || opts.reset { 2 } else { 7 } {
+    if opts.earlier.len() > 7 {
         return Err(Error::unsupported("read-tree combination"));
     }
     if opts.update
         && (opts.dry_run && opts.recurse
-            || sparse && (opts.recurse || opts.aggressive && opts.earlier.len() == 2)
+            || sparse && opts.recurse
             || (opts.earlier.len() > 1 || opts.reset && !opts.earlier.is_empty()) && opts.recurse)
     {
         return Err(Error::unsupported("read-tree worktree options"));
@@ -216,9 +210,9 @@ fn apply<H: HashKind>(
         {
             return sparse_update(ctx, &objects, &earlier, to, &opts, verify);
         }
-        if earlier.len() == 2 || !earlier.is_empty() && (opts.reset || config.boolean("core.sparsecheckout", false)?) {
+        if earlier.len() > 1 || !earlier.is_empty() && (opts.reset || config.boolean("core.sparsecheckout", false)?) {
             let ours = earlier.pop().flatten();
-            return multi(ctx, &objects, earlier.pop(), ours, root.filter(|id| *id != empty), &opts);
+            return multi(ctx, &objects, &earlier, ours, root.filter(|id| *id != empty), &opts);
         }
         let from = earlier.pop().flatten();
         let applied = unpack_transition(ctx, &objects, from, to, op, (opts.recurse, opts.dry_run), verify)?;
@@ -228,10 +222,10 @@ fn apply<H: HashKind>(
     let plain = !opts.merge && !opts.reset;
     if !plain && !earlier.is_empty() {
         let ours = earlier.pop().flatten();
-        return multi(ctx, &objects, earlier.pop(), ours, root, &opts);
+        return multi(ctx, &objects, &earlier, ours, root, &opts);
     }
     if opts.verify_worktree {
-        return multi(ctx, &objects, None, None, root, &opts);
+        return multi(ctx, &objects, &[], None, root, &opts);
     }
     let store = Store(&objects).materialize(ctx)?;
     let snapshot = crate::stage::Snapshot::<H>::read_for_replacement(&ctx.repo.layout.index_file, plain)?;
@@ -350,6 +344,12 @@ fn prefix_update<H: HashKind>(
     let prefix = prefix.strip_suffix(b"/").unwrap_or(prefix);
     let path = (!prefix.is_empty()).then(|| RepoPath::checked(prefix, hfs, true)).transpose()?;
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    // With a sparse index Git stores each directory below the prefix that
+    // is outside the cone as excluded.
+    let excludes = (!opts.update && snapshot.index.extension(b"sdir").is_some())
+        .then(|| crate::sparse_checkout::Rules::open(ctx))
+        .transpose()?
+        .flatten();
     let snapshot = if !opts.update { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
     if path.is_none() && (opts.update || !snapshot.index.is_empty()) {
         return Err(Error::unsupported("read-tree empty prefix with existing destinations"));
@@ -358,7 +358,11 @@ fn prefix_update<H: HashKind>(
         ctx.root()?;
     }
     if opts.update {
-        crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
+        if ctx.repo.config.boolean("core.sparsecheckout", false)? {
+            crate::merge::preflight::sparse_merge(ctx, &snapshot.index)?;
+        } else {
+            crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
+        }
     }
     if !ctx.repo.layout.prefix.is_empty()
         || snapshot.index.extension(b"sdir").is_some()
@@ -411,7 +415,11 @@ fn prefix_update<H: HashKind>(
             updates.discard_undo = true;
             for i in 0.. {
                 let Some((name, item)) = rows.get(i)? else { break };
-                updates.push(name, Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
+                let skip_worktree = excludes.as_ref().is_some_and(|rules| {
+                    name.get(base_len..).is_some_and(|tail| tail.contains(&b'/')) && !rules.includes(name)
+                });
+                let flags = fori_index::Flags { skip_worktree, ..Default::default() };
+                updates.push(name, Action::Stage(0, item.id, item.mode, Default::default(), flags));
             }
             if !snapshot.index.racy().is_empty() && ctx.repo.layout.worktree.is_some() {
                 let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
@@ -439,10 +447,18 @@ fn prefix_update<H: HashKind>(
     {
         return Err(Error::unsupported("occupied read-tree prefix"));
     }
+    let sparse = crate::sparse_checkout::Rules::snapshot(&ctx.repo)?;
+    let patterns = sparse.as_ref().map(|(_, data)| data.as_slice());
+    let excluded = |name: &[u8]| sparse.as_ref().is_some_and(|(rules, _)| !rules.includes(name));
     let mut paths = Vec::new();
-    while let Some((name, item)) = rows.get(paths.len())? {
-        let path = RepoPath::checked(name, hfs, true)?;
-        paths.push(PathState { path, trees: Trees::One, index: None, target: Some(item), disk: Disk::Missing });
+    let mut rows_len = 0;
+    for i in 0.. {
+        let Some((name, item)) = rows.get(i)? else { break };
+        rows_len += 1;
+        if !excluded(name) {
+            let path = RepoPath::checked(name, hfs, true)?;
+            paths.push(PathState { path, trees: Trees::One, index: None, target: Some(item), disk: Disk::Missing });
+        }
     }
     let Decision::Ready(plan) = plan(paths, Mode::Protect { overwrite_ignored: false })? else {
         return Err(Error::unsupported("unsafe prefixed read-tree addition"));
@@ -476,7 +492,7 @@ fn prefix_update<H: HashKind>(
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
     prepared.prefilter(ctx, &snapshot, &plan, |id, data| crate::merge::read_blob(objects, id, data))?;
     let cleanup = prepared.cleanup_for_unpack(&snapshot, &plan);
-    verify_rules(ctx, None)?;
+    verify_rules(ctx, patterns)?;
     if work.stat(path)? != present {
         return Err(Error::invalid("read-tree prefix changed during preflight"));
     }
@@ -495,8 +511,22 @@ fn prefix_update<H: HashKind>(
     for ((name, item), &stat) in plan.files.iter().zip(&stats) {
         updates.push(name.as_bytes(), Action::Stage(0, item.id, item.mode, stat, Default::default()));
     }
+    for i in 0.. {
+        let Some((name, item)) = rows.get(i)? else { break };
+        if excluded(name) {
+            let flags = fori_index::Flags { skip_worktree: true, ..Default::default() };
+            updates.push(name, Action::Stage(0, item.id, item.mode, Default::default(), flags));
+        }
+    }
+    // The plan's cache tree does not count the excluded rows.
+    let cache = if plan.files.len() == rows_len {
+        cache
+    } else {
+        let image = updates.project(ctx, &snapshot)?;
+        crate::switch::repair_cache(&Store(objects), &image.splice(&[], &Default::default())?, None)?
+    };
     (|| {
-        verify_rules(ctx, None)?;
+        verify_rules(ctx, patterns)?;
         if !snapshot.unchanged(&ctx.repo.layout.index_file) {
             return Err(Error::invalid(crate::effects::index::STALE_PLAN));
         }
@@ -760,7 +790,7 @@ fn file_parent<H: HashKind>(tree: &crate::restore::Leaves<H>, end: usize, path: 
 fn multi<H: HashKind>(
     ctx: &Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
-    ancestor: Option<Option<Id<H>>>,
+    ancestors: &[Option<Id<H>>],
     ours: Option<Id<H>>,
     theirs: Option<Id<H>>,
     opts: &Options<'_>,
@@ -769,11 +799,8 @@ fn multi<H: HashKind>(
     use fori_work::checkout::{Change, Decision, Disk, Mode, PathState, Trees, Worktree, plan};
     let store = &Store(objects).materialize(ctx)?;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let snapshot = if opts.dry_run || !opts.update && !opts.verify_worktree {
-        crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0
-    } else {
-        snapshot
-    };
+    let snapshot =
+        if opts.dry_run || !opts.update { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
     if snapshot.index.conflicts().len() != 0 && !opts.reset {
         return Err(Error::invalid("you need to resolve your current index first"));
     }
@@ -799,8 +826,8 @@ fn multi<H: HashKind>(
         None
     };
     let mut verifier = if opts.verify_worktree || opts.update {
-        if opts.recurse || opts.verify_worktree && ctx.repo.config.boolean("core.sparsecheckout", false)? {
-            return Err(Error::unsupported("recursive or sparse read-tree verification"));
+        if opts.recurse {
+            return Err(Error::unsupported("recursive read-tree verification"));
         }
         Some((fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?, crate::effects::index::policy(ctx)?))
     } else {
@@ -815,15 +842,18 @@ fn multi<H: HashKind>(
     let mut cursor = snapshot.index.cursor();
     let mut entry = cursor.advance()?;
     let mut exact = true;
+    let mut rows = std::collections::BTreeSet::new();
+    let mut ignore = None;
     let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
-    let common = Leaves::read(store, ancestor.flatten())?;
+    let common = ancestors.iter().map(|&tree| Leaves::read(store, tree)).collect::<Result<Vec<_>>>()?;
     let left = Leaves::read(store, ours)?;
     let right = Leaves::read(store, theirs)?;
-    let (mut i, mut j, mut k) = (0, 0, 0);
+    let mut at = vec![0usize; common.len()];
+    let (mut j, mut k) = (0, 0);
     loop {
-        let (a, b, c) = (common.get(i)?, left.get(j)?, right.get(k)?);
-        let Some(path) =
-            [a.map(|e| e.0), b.map(|e| e.0), c.map(|e| e.0), entry.map(|e| e.path)].into_iter().flatten().min()
+        let a = common.iter().zip(&at).map(|(tree, &i)| tree.get(i)).collect::<Result<Vec<_>>>()?;
+        let (b, c) = (left.get(j)?, right.get(k)?);
+        let Some(path) = a.iter().copied().chain([b, c]).flatten().map(|e| e.0).chain(entry.map(|e| e.path)).min()
         else {
             break;
         };
@@ -833,7 +863,7 @@ fn multi<H: HashKind>(
                 e.1
             })
         };
-        let base = take(a, &mut i);
+        let bases: Vec<_> = a.iter().zip(&mut at).map(|(&e, i)| take(e, i)).collect();
         let old = take(b, &mut j);
         let target = take(c, &mut k);
         let cached = entry.filter(|e| e.path == path);
@@ -857,13 +887,45 @@ fn multi<H: HashKind>(
             }
             file_parent(tree, end, path)
         };
-        let trees = if ancestor.is_some() {
+        let first = bases.iter().copied().flatten().next();
+        let aggressive = opts.aggressive;
+        // Several ancestors: a side is unchanged when any of them has it.
+        // An ancestor with a file or directory in the way of this path differs
+        // from a side that merely lacks it.
+        let mut absent = false;
+        if bases.len() > 1 || first.is_none() {
+            for ((tree, &e), (item, &i)) in common.iter().zip(&a).zip(bases.iter().zip(&at)) {
+                absent |= item.is_none() && !directory(tree, e, i)?;
+            }
+        }
+        let has = |side: Option<Item<H>>| if side.is_some() { bases.contains(&side) } else { absent };
+        let ours_match = old != target && has(old);
+        let theirs_match = old != target && has(target);
+        let base = if bases.len() < 2 {
+            first
+        } else if target.is_some() && ours_match && !theirs_match {
+            old
+        } else if old.is_some() && theirs_match && !ours_match {
+            target
+        } else if old.is_none() && target.is_none() && bases.contains(&None) {
+            None
+        } else if aggressive && target.is_none() && ours_match {
+            old
+        } else if aggressive && old.is_none() && theirs_match {
+            target
+        } else {
+            first
+        };
+        // Both sides are old versions: neither wins and no ancestor is kept.
+        let both_old =
+            bases.len() > 1 && ours_match && theirs_match && !(aggressive && (old.is_none() || target.is_none()));
+        let trees = if !ancestors.is_empty() {
             Trees::Three {
                 base,
                 ours: old,
                 ours_directory: old.is_none() && target.is_some() && directory(&left, b, j)?,
                 theirs_directory: target.is_none() && old.is_some() && directory(&right, c, k)?,
-                aggressive: opts.aggressive,
+                aggressive,
             }
         } else if opts.earlier.is_empty() {
             Trees::One
@@ -871,19 +933,40 @@ fn multi<H: HashKind>(
             Trees::Two { old, initial: snapshot.metadata.is_none() }
         };
         let state = PathState { path: RepoPath::checked(path, hfs, true)?, trees, index, target, disk: Disk::Missing };
-        if [base, old, target].into_iter().flatten().any(|item| item.mode == 0o120000) {
+        if bases.iter().copied().chain([old, target]).flatten().any(|item| item.mode == 0o120000) {
             state.path.check_symlink(hfs, true)?;
         }
+        // Without -u a replaced entry keeps its skip bit, and Git reads no
+        // file for an entry that has it.
+        let skipped = !opts.update && cached.is_some_and(|e| e.stage == 0 && e.flags.skip_worktree);
         let stage = |n, item: Item<H>| {
+            let skip_worktree = excluded || skipped && n == 0;
             Action::Stage(
                 n,
                 item.id,
                 item.mode,
                 StatData::default(),
-                fori_index::Flags { skip_worktree: excluded, ..Default::default() },
+                fori_index::Flags { skip_worktree, ..Default::default() },
             )
         };
-        let change = match if conflicted { Ok(Change::Replace(target)) } else { state.decide(Mode::IndexOnly) } {
+        // One side alone is an addition only where no ancestor has a file or
+        // directory in its way.
+        let in_the_way = !bases.is_empty() && first.is_none() && !absent && old.is_none() != target.is_none();
+        let decision = if conflicted {
+            Ok(Change::Replace(target))
+        } else if both_old || in_the_way {
+            if index.is_none() || index == old {
+                Ok(Change::Conflict { base: None, ours: old, theirs: target })
+            } else {
+                Err(())
+            }
+        } else {
+            state.decide(Mode::IndexOnly).map_err(drop).map(|change| match change {
+                Change::Conflict { ours, theirs, .. } => Change::Conflict { base: first, ours, theirs },
+                other => other,
+            })
+        };
+        let change = match decision {
             Ok(change) => change,
             Err(_) if opts.update => {
                 eprintln!(
@@ -902,9 +985,10 @@ fn multi<H: HashKind>(
         if let Some(work) = &work
             && !matches!(change, Change::Keep)
         {
-            if [base, old, target, index].into_iter().flatten().any(|e| !matches!(e.mode, 0o100644 | 0o100755))
-                || path.rsplit(|&b| b == b'/').next() == Some(b".gitattributes")
-                || work.blocker(state.path)?.is_some()
+            if !matches!(change, Change::Conflict { .. })
+                && ([base, old, target, index].into_iter().flatten().any(|e| e.mode == 0o160000)
+                    || path.rsplit(|&b| b == b'/').next() == Some(b".gitattributes")
+                    || work.blocker(state.path)?.is_some())
             {
                 return Err(Error::unsupported("special or obstructed read-tree update"));
             }
@@ -912,11 +996,28 @@ fn multi<H: HashKind>(
                 return Err(Error::unsupported("conflicted or populated excluded read-tree entry"));
             }
         }
+        // A two-tree update also refuses to "remove" an untracked file that
+        // only the old tree still names, even though nothing would be written.
+        if let Some(work) = &work
+            && !opts.reset
+            && matches!(trees, Trees::Two { old: Some(_), .. })
+            && index.is_none()
+            && target.is_none()
+            && !crate::switch::below_removal(path, &paths)
+        {
+            let blocker = work.blocker(state.path)?;
+            let candidate = blocker.unwrap_or(state.path);
+            if work.stat(candidate)?.is_some_and(|file| file.mode & 0o170000 != 0o040000) {
+                crate::switch::report_untracked_removal(candidate);
+                return Ok(ExitStatus::Fatal);
+            }
+        }
         let mut disk = Disk::Missing;
         // Without -u Git checks replaced entries, but never checks for
         // untracked obstructions: no working files will be written.
         if let (Some((cleaner, policy)), Some(e)) = (&mut verifier, cached)
             && !excluded
+            && !skipped
             && !matches!(change, Change::Keep)
         {
             if e.flags.assume_valid || e.mode == 0o160000 {
@@ -953,8 +1054,10 @@ fn multi<H: HashKind>(
             && let Change::Replace(next) = change
         {
             // Borrow the name from a tree, not the snapshot consumed by the index lock.
-            let name = [a, b, c]
-                .into_iter()
+            let name = a
+                .iter()
+                .copied()
+                .chain([b, c])
                 .flatten()
                 .find(|e| e.0 == path)
                 .map(|e| e.0)
@@ -974,7 +1077,15 @@ fn multi<H: HashKind>(
                 && index.is_none()
                 && let Some(file) = work.stat(path)?
             {
-                if !opts.reset || file.mode & 0o170000 != 0o100000 {
+                // As in Git, -u may replace a file that the ignore rules name.
+                let expendable = !opts.reset && matches!(file.mode & 0o170000, 0o100000 | 0o120000) && {
+                    let global = match &ignore {
+                        Some(global) => global,
+                        None => ignore.insert(fori_repo::Ignore::open(&ctx.repo)?),
+                    };
+                    work.ignored(global, path, false)?
+                };
+                if !expendable && (!opts.reset || file.mode & 0o170000 != 0o100000) {
                     crate::switch::report_untracked(name, false);
                     return Ok(ExitStatus::Fatal);
                 }
@@ -997,6 +1108,15 @@ fn multi<H: HashKind>(
                 updates.discard_tree = true;
                 for (n, item) in [(1, base), (2, ours), (3, theirs)] {
                     if let Some(item) = item {
+                        // As in Git, the later entry of one stage replaces a
+                        // file that is in the way of its directory.
+                        for (end, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+                            let parent = path.get(..end).unwrap_or_default();
+                            if rows.remove(&(parent.to_vec(), n)) {
+                                updates.retract(parent, n);
+                            }
+                        }
+                        rows.insert((path.to_vec(), n));
                         updates.push(path, stage(n, item));
                     }
                 }
