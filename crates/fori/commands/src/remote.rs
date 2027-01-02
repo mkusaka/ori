@@ -265,32 +265,45 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
     let mut head = None;
     let mut positional = Vec::new();
     let mut args = args.iter().copied();
+    const LONG: &[&[u8]] = &[b"--fetch", b"--tags", b"--track", b"--master", b"--mirror"];
     while let Some(arg) = args.next() {
-        match arg {
-            b"--" => {
+        let (word, value) = crate::options::long_spelling(arg, LONG)?;
+        if value.is_some() && (matches!(word, b"--fetch" | b"--tags") || word.starts_with(b"--no-")) {
+            let key = word.strip_prefix(b"--").unwrap_or(word);
+            return crate::options::no_value(key.strip_prefix(b"no-").unwrap_or(key), !key.starts_with(b"no-"));
+        }
+        match word {
+            b"--" | b"--end-of-options" => {
                 positional.extend(args);
                 break;
             }
-            b"--no-tags" | b"--tags" => tags = Some(arg),
+            b"--no-tags" | b"--tags" => tags = Some(word),
             b"--no-no-tags" => {
                 eprintln!("error: unknown option `no-no-tags'");
                 return Ok(ExitStatus::Usage);
             }
             b"-f" | b"--fetch" => fetch = true,
             b"--no-fetch" => fetch = false,
-            b"--mirror" => {
-                eprintln!(
-                    "warning: --mirror is dangerous and deprecated; please\n\t use --mirror=fetch or --mirror=push instead"
-                );
-                (mirror_fetch, mirror_push) = (true, true);
-            }
-            b"--mirror=fetch" => (mirror_fetch, mirror_push) = (true, false),
-            b"--mirror=push" => (mirror_fetch, mirror_push) = (false, true),
+            b"--mirror" => match value {
+                None => {
+                    eprintln!(
+                        "warning: --mirror is dangerous and deprecated; please\n\t use --mirror=fetch or --mirror=push instead"
+                    );
+                    (mirror_fetch, mirror_push) = (true, true);
+                }
+                Some(b"fetch") => (mirror_fetch, mirror_push) = (true, false),
+                Some(b"push") => (mirror_fetch, mirror_push) = (false, true),
+                Some(_) => return Err(Error::invalid("invalid remote mirror mode")),
+            },
             b"--no-mirror" => (mirror_fetch, mirror_push) = (false, false),
-            b"-t" | b"--track" => tracking.push(args.next().ok_or_else(|| Error::invalid("missing branch to track"))?),
-            b"-m" | b"--master" => head = Some(args.next().ok_or_else(|| Error::invalid("missing remote branch"))?),
-            _ if let Some(branch) = arg.strip_prefix(b"--track=") => tracking.push(branch),
-            _ if let Some(branch) = arg.strip_prefix(b"--master=") => head = Some(branch),
+            b"-t" | b"--track" => {
+                tracking.push(value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing branch to track"))?)
+            }
+            b"-m" | b"--master" => {
+                head = Some(value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing remote branch"))?)
+            }
+            b"--no-master" => head = None,
+            b"--no-track" => tracking.clear(),
             [b'-', ..] => return Err(Error::unsupported("remote add option")),
             _ => positional.push(arg),
         }

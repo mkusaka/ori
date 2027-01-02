@@ -1157,7 +1157,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 opts.tips.extend(args.map(|s| s.as_bytes()));
                 break;
             }

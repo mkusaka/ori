@@ -257,7 +257,25 @@ def quick(seed):
               ('main', ('update-index', '--add'), True, ('s*/',)),
               ('main', ('diff',), True, ('--output=out', '--output=out', 'HEAD')),
               ('main', ('merge', '--no-edit'), True, ('--end-of-options', 'HEAD')),
-              ('bare', ('restore', '--staged'), True, ('path',))]
+              ('bare', ('restore', '--staged'), True, ('path',)),
+              ('main', ('apply',), True, ('--ad', 'input.patch')),
+              ('main', ('init',), True, ('--b', '--template=', 'initialized')),
+              ('main', ('diff-tree',), False, ('HEAD', 'old..HEAD')),
+              ('main', ('diff',), False, ('--name-status', '^HEAD', 'old')),
+              ('main', ('rev-list',), False, ('--count', '--bisect-all', 'HEAD')),
+              ('main', ('checkout',), True, ('--end-of-options', 'path')),
+              ('main', ('switch',), True, ('--detach', '--end-of-options', 'HEAD')),
+              ('main', ('commit',), True, ('--dry-run', '--short', '--end-of-options', 'path')),
+              ('bare', ('update-ref',), True, ('refs/heads/operand', '@{0}')),
+              ('unborn', ('reset',), True, ('--no-refresh', '-N', '--', 'path')),
+              ('main', ('apply',), True, ('--no-add', 'input.patch')),
+              ('main', ('apply',), True, ('--stat', '--no-stat', 'input.patch')),
+              ('main', ('diff',), False, ('--check', '--remerge-diff', 'HEAD')),
+              ('main', ('log',), False, ('--count', '--objects', '--oneline', 'HEAD')),
+              ('main', ('show',), False, ('--word-diff-regex',)),
+              ('main', ('ls-files',), False, ('--exclude-per-directory=custom', '--modified')),
+              ('main', ('prune',), False, ('-n', '--end-of-options', 'HEAD')),
+              ('main', ('name-rev',), False, ('HEAD', '^HEAD'))]
     random.Random(seed).shuffle(cases)
     return cases
 

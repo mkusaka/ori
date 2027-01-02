@@ -29,6 +29,7 @@ struct Options<'a> {
     kind: Kind,
     quiet: bool,
     refresh: bool,
+    intent: bool,
     rev: &'a [u8],
     paths: &'a [OsString],
 }
@@ -164,6 +165,8 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
     let mut kind = None;
     let mut quiet = false;
     let mut refresh = true;
+    let mut intent = false;
+    let mut advance = true;
     let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
     const LONG: &[&[u8]] = &[
         b"--soft",
@@ -199,6 +202,15 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
                 recurse = word == b"--recurse-submodules";
                 None
             }
+            b"-N" | b"--intent-to-add" | b"--no-intent-to-add" => {
+                intent = word != b"--no-intent-to-add";
+                None
+            }
+            b"--auto-advance" | b"--no-auto-advance" => {
+                advance = word == b"--auto-advance";
+                None
+            }
+            b"--no-patch" => None,
             b"--no-refresh" => {
                 refresh = false;
                 None
@@ -218,8 +230,15 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
         kind = choice.or(kind);
         args = rest;
     }
+    if !advance {
+        return Err(Error::invalid("the option '--no-auto-advance' requires '--patch'"));
+    }
+    let kind = kind.unwrap_or(Kind::Mixed);
+    if intent && kind != Kind::Mixed {
+        return Err(Error::invalid("the option '-N' requires '--mixed'"));
+    }
     let (rev, paths) = operands::<H>(ctx, args)?;
-    Ok(Options { recurse, kind: kind.unwrap_or(Kind::Mixed), quiet, refresh, rev, paths })
+    Ok(Options { recurse, kind, quiet, refresh, intent, rev, paths })
 }
 
 pub(super) fn operands<'a, H: HashKind>(
@@ -740,6 +759,9 @@ fn mixed<H: HashKind>(
         Ok(())
     })?;
     drop(attrs);
+    if opts.intent && sparse.is_some() && changes.iter().any(|(_, target)| target.is_none()) {
+        return Err(Error::unsupported("reset intent-to-add outside a full index"));
+    }
     let rebuild = expand_at == Some(0)
         && physical.index.extension(b"sdir").is_some()
         && physical.index.cache_tree()?.is_none_or(|tree| tree.valid.is_none());
@@ -783,6 +805,7 @@ fn mixed<H: HashKind>(
     let mut cleaner = None;
     let mut data = Vec::new();
     let mut report = Vec::new();
+    let mut write_intent = false;
     let mut slots = base.index.slots();
     let mut current = slots.next();
     let mut entry = current.map(|slot| base.index.entry(slot)).transpose()?;
@@ -839,7 +862,27 @@ fn mixed<H: HashKind>(
         let item = if selected { target } else { cached.map(|e| fori_diff::Item { id: e.id, mode: e.mode }) };
         let Some(item) = item else {
             if cached.is_some() {
-                updates.push(path, Action::Remove);
+                if opts.intent {
+                    let flags = fori_index::Flags { intent_to_add: true, ..Default::default() };
+                    updates.push(path, Action::Stage(0, empty, 0o100644, StatData::default(), flags));
+                    write_intent = true;
+                    if !opts.quiet
+                        && let (Some(scan), Some(slot)) = (&scan, position)
+                    {
+                        let code = if scan
+                            .tracked
+                            .get(slot.index())
+                            .is_some_and(|file| file.is_some_and(|f| f.mode & 0o170000 != 0o040000))
+                        {
+                            b'A'
+                        } else {
+                            b'D'
+                        };
+                        report.push([&[code, b'\t'][..], path].concat());
+                    }
+                } else {
+                    updates.push(path, Action::Remove);
+                }
             }
             continue;
         };
@@ -974,7 +1017,14 @@ fn mixed<H: HashKind>(
         let lock = LockedIndex::after_preflight(ctx, base)?;
         let checked = lock.check(ctx, updates)?;
         verify()?;
-        checked.publish(ctx)?;
+        if write_intent {
+            checked.publish_after(ctx, || {
+                objects.write(ObjectKind::Blob, b"")?;
+                verify()
+            })?;
+        } else {
+            checked.publish(ctx)?;
+        }
     }
     if !report.is_empty() {
         ctx.line(b"Unstaged changes after reset:")?;

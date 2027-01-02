@@ -179,6 +179,7 @@ fn path_arguments<'a>(args: &'a [OsString], ordered: &'a mut Vec<OsString>) -> O
             continue;
         }
         match raw {
+            b"--end-of-options" => (),
             b"--quiet"
             | b"--no-quiet"
             | b"--no-progress"
@@ -203,6 +204,12 @@ fn path_arguments<'a>(args: &'a [OsString], ordered: &'a mut Vec<OsString>) -> O
             ordered.extend_from_slice(&args[i..end]);
         }
         count += end - i;
+        if raw == b"--end-of-options" {
+            if !ordered.is_empty() {
+                paths.extend_from_slice(&args[end..]);
+            }
+            break;
+        }
     }
     if ordered.is_empty() {
         return Some((args, count));
@@ -309,8 +316,9 @@ fn branch_option(arg: &[u8], checkout: bool) -> Option<&[u8]> {
     let raw = arg.strip_prefix(b"--")?;
     let name = raw.split(|&b| b == b'=').next()?;
     let name = name.strip_prefix(b"no-").unwrap_or(name);
-    let matches =
-        ORPHAN.starts_with(name) || !checkout && [CREATE, REPLACE, DISCARD, DETACH].iter().any(|n| n.starts_with(name));
+    let matches = ORPHAN.starts_with(name)
+        || checkout && b"force".starts_with(name)
+        || !checkout && [CREATE, REPLACE, DISCARD, DETACH].iter().any(|n| n.starts_with(name));
     (!name.is_empty() && matches).then_some(raw)
 }
 
@@ -323,17 +331,28 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     let (mut replace, mut orphan) = (None, None);
     let mut conflicts = conflict::Choice::default();
     let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
+    let mut literal = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--" if args.len() == 0 => {
+            b"--" if !literal && args.len() == 0 => {
                 opts.branch_only = true;
                 break;
+            }
+            b"--" | b"--end-of-options" if !literal => literal = true,
+            name if literal => {
+                if opts.name.is_none() {
+                    opts.name = Some(name);
+                } else if checkout && opts.detach {
+                    return Err(detach_path(name));
+                } else {
+                    return Err(Error::unsupported("checkout paths"));
+                }
             }
             b"--quiet" => opts.quiet = true,
             b"--no-quiet" => opts.quiet = false,
             // No progress meter. Branch messages are controlled separately.
-            b"--no-progress" if checkout => (),
+            b"--progress" | b"--no-progress" => (),
             flag if let Some(ignore) = occupancy_option(flag) => opts.ignore_other_worktrees = ignore,
             flag if let Some(guess) = guess_option(flag) => opts.guess = Some(guess),
             b"--no-recurse-submodules" => recurse = false,
@@ -352,7 +371,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             flag if let Some(raw) = branch_option(flag, checkout) => {
                 // Keep competing names in table order. Exact --force is handled above.
                 let names: &[&[u8]] = if checkout {
-                    &[ORPHAN, b"overwrite-ignore", b"ours"]
+                    &[ORPHAN, b"overwrite-ignore", b"ours", b"force"]
                 } else {
                     &[CREATE, REPLACE, DISCARD, DETACH, b"force", ORPHAN, b"overwrite-ignore"]
                 };
@@ -373,6 +392,10 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                     }
                     DETACH => {
                         opts.detach = enabled;
+                        continue;
+                    }
+                    b"force" => {
+                        opts.force = enabled;
                         continue;
                     }
                     _ => return Err(Error::unsupported("branch checkout option")),
@@ -453,7 +476,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         })?;
         opts.create = Some(short);
     }
-    if opts.create_log && (opts.orphan || opts.create.is_none()) {
+    if opts.create_log && opts.orphan {
         return Err(Error::unsupported("checkout reflog without branch creation"));
     }
     opts.discard |= opts.force;

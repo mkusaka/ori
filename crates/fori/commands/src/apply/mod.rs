@@ -191,49 +191,95 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
         };
     }
     let mut files = Vec::new();
-    let mut unsafe_paths = false;
     let (mut index, mut cached) = (false, false);
-    let mut filter_additions = false;
-    let explicit_space = args.iter().any(|arg| arg.as_bytes().starts_with(b"--whitespace="));
+    let mut explicit_space = false;
+    const LONG: &[&[u8]] = &[
+        b"--add",
+        b"--allow-empty",
+        b"--allow-binary-replacement",
+        b"--allow-overlap",
+        b"--apply",
+        b"--binary",
+        b"--build-fake-ancestor",
+        b"--cached",
+        b"--check",
+        b"--directory",
+        b"--exclude",
+        b"--include",
+        b"--index",
+        b"--intent-to-add",
+        b"--3way",
+        b"--unsafe-paths",
+        b"--ours",
+        b"--theirs",
+        b"--union",
+        b"--stat",
+        b"--numstat",
+        b"--summary",
+        b"--reverse",
+        b"--recount",
+        b"--reject",
+        b"--ignore-space-change",
+        b"--ignore-whitespace",
+        b"--inaccurate-eof",
+        b"--unidiff-zero",
+        b"--quiet",
+        b"--verbose",
+        b"--whitespace",
+    ];
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        match arg.as_bytes() {
+        let (key, value) = crate::options::long_spelling(arg.as_bytes(), LONG)?;
+        let takes_value =
+            matches!(key, b"--build-fake-ancestor" | b"--directory" | b"--include" | b"--exclude" | b"--whitespace");
+        if value.is_some() && !takes_value {
+            return Err(Error::unsupported("apply option with a value"));
+        }
+        let mut required = || {
+            value
+                .or_else(|| args.next().map(|a| a.as_bytes()))
+                .ok_or_else(|| Error::invalid(format!("option `{}' requires a value", String::from_utf8_lossy(key))))
+        };
+        match key {
             b"--" | b"--end-of-options" => {
                 files.extend(args);
                 break;
             }
-            b"--build-fake-ancestor" => {
-                opts.ancestor = Some(args.next().ok_or_else(|| Error::invalid("missing ancestor path"))?.clone());
-            }
-            s if let Some(path) = s.strip_prefix(b"--build-fake-ancestor=") => {
-                opts.ancestor = Some(std::ffi::OsStr::from_bytes(path).to_owned());
-            }
-            b"--check" | b"--no-check" => opts.check = arg == "--check",
-            b"--index" | b"--no-index" => index = arg == "--index",
-            b"--cached" | b"--no-cached" => cached = arg == "--cached",
-            b"--no-add" | b"--add" => filter_additions = arg == "--no-add",
-            b"-N" | b"--intent-to-add" => opts.intent = true,
-            b"-3" | b"--3way" => opts.three = true,
-            b"--unsafe-paths" | b"--no-unsafe-paths" => unsafe_paths = arg == "--unsafe-paths",
+            b"--build-fake-ancestor" => opts.ancestor = Some(std::ffi::OsStr::from_bytes(required()?).to_owned()),
+            b"--check" | b"--no-check" => opts.check = key == b"--check",
+            b"--index" | b"--no-index" => index = key == b"--index",
+            b"--cached" | b"--no-cached" => cached = key == b"--cached",
+            b"--no-add" | b"--add" | b"--no-no-add" => opts.rules.no_add = key == b"--no-add",
+            b"-N" | b"--intent-to-add" | b"--no-intent-to-add" => opts.intent = key != b"--no-intent-to-add",
+            b"-3" | b"--3way" | b"--no-3way" => opts.three = key != b"--no-3way",
+            // shortcut: All targets still pass the repository path checks; support escaped destinations only with an equally checked writer.
+            b"--unsafe-paths" | b"--no-unsafe-paths" => (),
             b"--ours" => opts.favor = Favor::Ours,
             b"--theirs" => opts.favor = Favor::Theirs,
             b"--union" => opts.favor = Favor::Union,
-            b"--stat" => opts.stats.stat = true,
-            b"--numstat" => opts.stats.numstat = true,
-            b"--summary" => opts.stats.summary = true,
+            b"--stat" | b"--no-stat" => opts.stats.stat = key == b"--stat",
+            b"--numstat" | b"--no-numstat" => opts.stats.numstat = key == b"--numstat",
+            b"--summary" | b"--no-summary" => opts.stats.summary = key == b"--summary",
             b"-z" => opts.stats.zero = true,
-            b"--apply" => opts.apply = true,
-            b"-R" | b"--reverse" | b"--no-reverse" => opts.reverse = arg != "--no-reverse",
-            b"--recount" => opts.recount = true,
-            b"--allow-empty" => opts.allow_empty = true,
-            b"--reject" | b"--no-reject" => opts.reject = arg == "--reject",
-            b"--binary" | b"--allow-binary-replacement" => (),
+            b"--apply" | b"--no-apply" => opts.apply = key == b"--apply",
+            b"-R" | b"--reverse" | b"--no-reverse" => opts.reverse = key != b"--no-reverse",
+            b"--recount" | b"--no-recount" => opts.recount = key == b"--recount",
+            b"--allow-empty" | b"--no-allow-empty" => opts.allow_empty = key == b"--allow-empty",
+            b"--reject" | b"--no-reject" => opts.reject = key == b"--reject",
+            b"--binary" | b"--no-binary" | b"--allow-binary-replacement" | b"--no-allow-binary-replacement" => (),
             b"--ignore-space-change" | b"--ignore-whitespace" => opts.rules.ignore_space = true,
             b"--no-ignore-space-change" | b"--no-ignore-whitespace" => opts.rules.ignore_space = false,
-            b"--inaccurate-eof" => opts.inaccurate_eof = true,
-            b"--allow-overlap" => opts.rules.overlap = true,
-            b"--unidiff-zero" => opts.rules.zero = true,
-            b"--quiet" | b"-q" => opts.quiet = true,
+            b"--inaccurate-eof" | b"--no-inaccurate-eof" => opts.inaccurate_eof = key == b"--inaccurate-eof",
+            b"--allow-overlap" | b"--no-allow-overlap" => opts.rules.overlap = key == b"--allow-overlap",
+            b"--unidiff-zero" | b"--no-unidiff-zero" => opts.rules.zero = key == b"--unidiff-zero",
+            b"--quiet" | b"-q" => {
+                opts.quiet = true;
+                opts.verbose = false;
+            }
+            b"--no-verbose" | b"--no-quiet" => {
+                opts.verbose = false;
+                opts.quiet = false;
+            }
             b"--verbose" | b"-v" => {
                 opts.verbose = true;
                 opts.quiet = false;
@@ -258,28 +304,17 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
                     opts.rules.context = Some(n);
                 }
             }
-            s if s == b"--include"
-                || s == b"--exclude"
-                || s.starts_with(b"--include=")
-                || s.starts_with(b"--exclude=") =>
-            {
-                let glob = match s.strip_prefix(b"--include=").or_else(|| s.strip_prefix(b"--exclude=")) {
-                    Some(value) => value,
-                    None => args.next().ok_or_else(|| Error::invalid("missing path pattern"))?.as_bytes(),
-                };
-                opts.limits.push((fori_repo::Pattern::new(glob, false, false), s.starts_with(b"--include")));
+            b"--include" | b"--exclude" => {
+                opts.limits.push((fori_repo::Pattern::new(required()?, false, false), key == b"--include"));
             }
-            b"--directory" => {
-                opts.directory = args.next().ok_or_else(|| Error::invalid("missing directory"))?.as_bytes().to_vec()
+            b"--directory" => opts.directory = required()?.to_vec(),
+            b"--whitespace" => {
+                explicit_space = true;
+                opts.rules.whitespace = whitespace(required()?)?;
             }
-            s if let Some(dir) = s.strip_prefix(b"--directory=") => opts.directory = dir.to_vec(),
-            s if let Some(value) = s.strip_prefix(b"--whitespace=") => opts.rules.whitespace = whitespace(value)?,
             [b'-', _, ..] => return Err(Error::unsupported("apply option")),
             _ => files.push(arg),
         }
-    }
-    if filter_additions {
-        return Err(Error::unsupported("apply --no-add"));
     }
     opts.target = if cached {
         Target::Cached
@@ -306,9 +341,6 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
         }
     } else if opts.favor != Favor::Conflict {
         return Err(Error::invalid("--ours, --theirs, and --union require --3way"));
-    }
-    if unsafe_paths && opts.target == Target::Worktree {
-        return Err(Error::unsupported("worktree apply outside the repository"));
     }
     if opts.check && !opts.apply && config.get("apply.whitespace").is_none() && !explicit_space {
         opts.rules.whitespace = Whitespace::Ignore;

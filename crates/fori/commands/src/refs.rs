@@ -411,7 +411,11 @@ pub(crate) fn previous<H: HashKind>(ctx: &Context<'_>, count: usize) -> Result<O
 }
 
 pub(super) fn previous_in<H: HashKind>(refs: &dyn fori_refs::RefStore<H>, count: usize) -> Result<Option<Vec<u8>>> {
-    let log = refs.reflog(RefName::new(b"HEAD")?)?;
+    let head = RefName::new(b"HEAD")?;
+    if !refs.reflog_exists(head)? {
+        return Ok(None);
+    }
+    let log = refs.reflog(head)?;
     let mut moves = log.entries().rev().filter_map(|entry| {
         let tail = entry.message.strip_prefix(b"checkout: moving from ")?;
         let end = tail.windows(4).position(|w| w == b" to ")?;

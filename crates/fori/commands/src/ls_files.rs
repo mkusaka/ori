@@ -12,7 +12,7 @@ pub(crate) use worktree::gitlink;
 #[derive(Default)]
 struct Options {
     ignored: bool,
-    per_directory: bool,
+    per_directory: Option<OsString>,
     excludes: Vec<OsString>,
     eol: bool,
     cached: bool,
@@ -52,6 +52,7 @@ const LONG: &[&[u8]] = &[
     b"--stage",
     b"--directory",
     b"--no-empty-directory",
+    b"--empty-directory",
     b"--unmerged",
     b"--killed",
     b"--resolve-undo",
@@ -103,11 +104,17 @@ impl Options {
                 b"--killed" | b"--no-killed" => opts.killed = bytes == b"--killed",
                 b"--deduplicate" | b"--no-deduplicate" => opts.deduplicate = bytes == b"--deduplicate",
                 b"--ignored" | b"--no-ignored" => opts.ignored = bytes == b"--ignored",
-                b"--exclude-per-directory=.gitignore" => opts.per_directory = true,
-                b"--exclude-per-directory" if args.as_slice().first().is_some_and(|arg| arg == ".gitignore") => {
-                    args.next();
-                    opts.per_directory = true;
+                b"--exclude-per-directory" | b"--no-exclude-per-directory" => {
+                    opts.per_directory = if bytes == b"--no-exclude-per-directory" {
+                        None
+                    } else {
+                        Some(args.next().ok_or_else(|| Error::invalid("missing per-directory exclude name"))?.clone())
+                    };
                 }
+                _ if let Some(name) = bytes.strip_prefix(b"--exclude-per-directory=") => {
+                    opts.per_directory = Some(std::ffi::OsStr::from_bytes(name).to_owned());
+                }
+                b"--no-exclude" => opts.excludes.clear(),
                 b"--exclude" | b"-x" => {
                     opts.excludes.push(args.next().ok_or_else(|| Error::invalid("missing exclude pattern"))?.clone())
                 }
@@ -131,6 +138,7 @@ impl Options {
                 }
                 b"--error-unmatch" | b"--no-error-unmatch" => opts.error_unmatch = bytes == b"--error-unmatch",
                 b"--full-name" | b"--no-full-name" => opts.full = bytes == b"--full-name",
+                b"--no-with-tree" => opts.with_tree = None,
                 b"--with-tree" => {
                     opts.with_tree = Some(args.next().ok_or_else(|| Error::invalid("missing tree-ish"))?.clone());
                 }
@@ -198,9 +206,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if !opts.cached && !opts.others {
             return Err(Error::invalid("ls-files -i must be used with either -o or -c"));
         }
-        if !opts.exclude && !opts.per_directory && opts.exclude_files.is_empty() && opts.excludes.is_empty() {
+        if !opts.exclude && opts.per_directory.is_none() && opts.exclude_files.is_empty() && opts.excludes.is_empty() {
             return Err(Error::invalid("ls-files --ignored needs some exclude pattern"));
         }
+    }
+    if opts.ignored || opts.others || opts.killed {
+        if opts.per_directory.as_ref().is_some_and(|name| name != ".gitignore") {
+            return Err(Error::unsupported("custom per-directory excludes for worktree listings"));
+        }
+    } else {
+        opts.per_directory = None;
     }
     opts.stage |= opts.unmerged;
     opts.deduplicate &= !opts.stage && !opts.tags;
@@ -709,7 +724,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     }
     let rules = worktree::excludes(ctx, &opts, &base, &store)?;
     let dirty = worktree::observe(ctx, &base, &mut output, &rules)?;
-    let ignored = (opts.ignored && opts.cached && (opts.exclude || opts.per_directory))
+    let ignored = (opts.ignored && opts.cached && (opts.exclude || opts.per_directory.is_some()))
         .then(|| fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config))
         .transpose()?;
     output.flush(ctx.out)?;

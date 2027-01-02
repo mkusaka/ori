@@ -282,6 +282,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     // List checkout passes the whole command, not a pre-split path suffix.
     let list_checkout = count && matches!(paths, Some([]));
     let mut args_has_separator = false;
+    let mut literal = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -301,6 +302,13 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 opts.paths.extend(args.cloned());
                 break;
             }
+            b"--end-of-options" if !literal => literal = true,
+            name if literal && opts.source.is_none() => {
+                opts.source = Some(crate::switch::checkout_name(name));
+                opts.staged = true;
+            }
+            _ if literal && list_checkout => opts.paths.push(arg.clone()),
+            _ if literal => return Err(Error::unsupported("path checkout option")),
             raw if let Some(flag) = crate::reset::path_input(raw) => {
                 if let Some(status) = input.option(ctx, flag, || args.next().map(|a| a.as_bytes()))? {
                     return Ok(status);

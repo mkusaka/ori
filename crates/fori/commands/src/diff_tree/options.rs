@@ -826,7 +826,8 @@ impl Options {
                     options.combined_tree = false;
                     options.combined_paths = false;
                 }
-                b"--remerge-diff" if command == Command::Tree => {
+                b"-m" | b"--dd" | b"--no-diff-merges" if command == Command::Diff => (),
+                b"--remerge-diff" if matches!(command, Command::Tree | Command::Diff) => {
                     options.remerge = true;
                     options.combined_paths = false;
                 }
@@ -926,6 +927,7 @@ impl Options {
                     options.stat = true;
                     options.compact_summary = true;
                 }
+                b"--no-compact-summary" => options.compact_summary = false,
                 b"--summary" => options.merge_summary = Some(config.boolean("core.quotepath", true)?),
                 b"--numstat" => options.numstat = true,
                 b"--shortstat" => options.shortstat = true,
@@ -1016,7 +1018,7 @@ impl Options {
                 b"--full-index" | b"--no-full-index" => options.full_index = arg == b"--full-index",
                 b"--binary" => options.binary_level = Some(binary_level(config)?),
                 b"--no-binary" if command == Command::Log => options.binary_level = None,
-                b"-a" | b"--text" => options.unified.force_text = true,
+                b"-a" | b"--text" | b"--no-text" => options.unified.force_text = arg != b"--no-text",
                 b"-w" | b"--ignore-all-space" => options.unified.diff.whitespace = Whitespace::IgnoreAll,
                 b"-b" | b"--ignore-space-change" => {
                     if options.unified.diff.whitespace != Whitespace::IgnoreAll {
@@ -1060,6 +1062,7 @@ impl Options {
                 b"--color=auto" => options.colour = options.colour.auto(),
                 b"--no-ext-diff" => external = false,
                 b"--ext-diff" => external = true,
+                b"--unified" => options.patch = true,
                 [b'-', b'U', n @ ..] => {
                     options.patch = true;
                     if !n.is_empty() {

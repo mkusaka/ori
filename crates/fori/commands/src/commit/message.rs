@@ -259,7 +259,7 @@ impl Options {
                 b"--quiet" => opts.quiet = true,
                 b"--verbose" => verbose = Some(verbose.unwrap_or(0).saturating_add(1)),
                 b"--no-verbose" => verbose = Some(0),
-                b"--" => {
+                b"--" | b"--end-of-options" => {
                     opts.paths.extend(iter.cloned());
                     break;
                 }

@@ -31,7 +31,10 @@ impl Options {
     fn exclude(&mut self, ctx: &Context<'_>, pattern: &[u8]) -> Result<()> {
         // Keep exclusions component-local: a path-relative or negative rule
         // would require descending into otherwise excluded directories.
-        if pattern.is_empty() || !pattern.iter().all(|b| b.is_ascii_alphanumeric() || b"._-*?".contains(b)) {
+        if pattern.is_empty()
+            || pattern.starts_with(b"!")
+            || !pattern.iter().all(|b| b.is_ascii_alphanumeric() || b"._-*?@!".contains(b))
+        {
             return Err(Error::unsupported("clean exclude pattern"));
         }
         let fold = ctx.repo.config.boolean("core.ignorecase", false)?;
@@ -45,11 +48,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     use crate::options::Argument::{Flag, Operand};
     let mut patterns = Vec::new();
     let mut args = crate::options::Flags::new(args);
-    while let Some(arg) = args.next() {
+    while let Some(arg) = args.next_with_end_of_options() {
         match arg {
             Flag(b"f" | b"--force") => opts.force = opts.force.saturating_add(1),
+            Flag(b"--no-force") => opts.force = 0,
             Flag(b"n" | b"--dry-run") => opts.dry = true,
+            Flag(b"--no-dry-run") => opts.dry = false,
             Flag(b"q" | b"--quiet") => opts.quiet = true,
+            Flag(b"--no-quiet") => opts.quiet = false,
             Flag(b"i" | b"--interactive") => opts.interactive = true,
             Flag(b"--no-interactive") => opts.interactive = false,
             Flag(b"e" | b"--exclude") => {

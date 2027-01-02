@@ -774,9 +774,8 @@ fn parent_tree<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, data: &mut Vec<u8
     Err(Error::invalid(format!("unable to parse commit {id}")))
 }
 
-pub(super) fn validate_revisions<H: HashKind>(ctx: &Context<'_>, revs: &[&[u8]], explicit: bool) -> Result<()> {
-    initial(ctx, &ctx.display_objects::<H>()?, revs, explicit, &mut HashSet::new())?;
-    Ok(())
+pub(super) fn validate_revisions<H: HashKind>(ctx: &Context<'_>, revs: &[&[u8]], explicit: bool) -> Result<usize> {
+    initial(ctx, &ctx.display_objects::<H>()?, revs, explicit, &mut HashSet::new()).map(|ids| ids.len())
 }
 
 // diff-tree dispatches by pending object count, not by revision walk order.

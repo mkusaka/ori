@@ -119,9 +119,9 @@ pub(super) fn run_with_boundary(
     while let Some(arg) = words.next() {
         match if options { arg.as_bytes() } else { b"" } {
             b"--" | b"--end-of-options" => options = false,
-            b"--stdout" => plan.stdout = true,
-            b"--revs" => plan.revs = true,
-            b"--shallow" => plan.shallow = true,
+            b"--stdout" | b"--no-stdout" => plan.stdout = arg == "--stdout",
+            b"--revs" | b"--no-revs" => plan.revs = arg == "--revs",
+            b"--shallow" | b"--no-shallow" => plan.shallow = arg == "--shallow",
             b"--sparse" => plan.sparse = true,
             b"--no-sparse" => plan.sparse = false,
             b"--use-bitmap-index" => plan.bitmaps = true,
@@ -174,20 +174,16 @@ pub(super) fn run_with_boundary(
                 plan.pack_loose = arg == "--pack-loose-unreachable"
             }
             b"--incremental" => plan.incremental = true,
-            b"--thin" => {
-                opts.thin = true;
-                plan.revs = true;
-            }
+            b"--thin" | b"--no-thin" => opts.thin = arg == "--thin",
             b"--delta-islands" | b"--no-delta-islands" => plan.islands = arg == "--delta-islands",
             b"--delta-base-offset" => opts.delta_base_offset = true,
             b"--no-delta-base-offset" => opts.delta_base_offset = false,
-            b"--no-reuse-delta" => opts.reuse_deltas = false,
-            b"--no-reuse-object" => {
-                opts.reuse_objects = false;
-                opts.reuse_deltas = false;
-            }
-            b"--quiet" | b"-q" | b"--no-progress" => plan.progress = false,
-            b"--progress" => plan.progress = true,
+            b"--reuse-delta" | b"--no-reuse-delta" => opts.reuse_deltas = arg == "--reuse-delta",
+            b"--reuse-object" | b"--no-reuse-object" => opts.reuse_objects = arg == "--reuse-object",
+            b"--quiet" | b"-q" | b"--no-progress" | b"--no-all-progress" => plan.progress = false,
+            b"--progress" | b"--all-progress" => plan.progress = true,
+            // The single progress mode already includes writing.
+            b"--all-progress-implied" | b"--no-all-progress-implied" => (),
             b"--include-tag" => plan.include_tag = true,
             b"--no-include-tag" => plan.include_tag = false,
             b"--no-filter" => plan.filter = None,
@@ -225,7 +221,13 @@ pub(super) fn run_with_boundary(
                     usize::try_from(fori_repo::config_integer(value)?).map_err(|_| Error::invalid("window memory"))?;
             }
             bytes if let Some(value) = bytes.strip_prefix(b"--depth=") => opts.depth = nonnegative(value)?,
-            bytes if bytes.starts_with(b"--threads=") => opts.threads = revision::number(&bytes[10..])?,
+            bytes if bytes == b"--threads" || bytes.starts_with(b"--threads=") => {
+                let value = bytes
+                    .strip_prefix(b"--threads=")
+                    .or_else(|| words.next().map(|a| a.as_bytes()))
+                    .ok_or_else(|| Error::invalid("missing pack thread count"))?;
+                opts.threads = revision::number(value)?;
+            }
             bytes if bytes.starts_with(b"--compression=") => {
                 opts.compression = std::str::from_utf8(&bytes[14..])
                     .ok()
@@ -244,6 +246,8 @@ pub(super) fn run_with_boundary(
             _ => return Ok(ExitStatus::Usage),
         }
     }
+    opts.reuse_deltas &= opts.reuse_objects;
+    plan.revs |= opts.thin;
     if write_bitmap && !plan.stdout && plan.name_hash_v2 {
         let _ =
             writeln!(io::stderr().lock(), "warning: currently, --write-bitmap-index requires --name-hash-version=1");

@@ -338,7 +338,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     let mut cleanup = None;
     while let Some(arg) = args.next() {
         match arg {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 names.extend(args);
                 break;
             }

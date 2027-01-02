@@ -9,7 +9,7 @@
 --raw --patch-with-raw --patch-with-stat|include raw records or statistics
 --name-only --name-status|list changed paths
 -z|terminate path records with NUL
---summary --compact-summary|summarize file and mode changes
+--summary --compact-summary --no-compact-summary|summarize file and mode changes
 --stat --shortstat --numstat|show change counts
 --stat-width=<n> --stat-count=<n>|limit diffstat width and rows
 --stat-name-width=<n> --stat-graph-width=<n>|size diffstat columns
@@ -25,8 +25,9 @@
 --ignore-space-at-eol --ignore-cr-at-eol|ignore line-ending differences
 --ignore-blank-lines|skip blank-only changes
 -I --ignore-matching-lines=<regex>|skip changes matching a pattern
--a --text --binary --no-binary|control binary file handling
+-a --text --no-text --binary --no-binary|control binary file handling
 --textconv --no-textconv --ext-diff --no-ext-diff|control external conversions
+--dd --no-diff-merges|select merge diff display
 --word-diff[=<mode>] --word-diff-regex=<regex>|highlight word changes
 --color-words[=<regex>] --color[=<when>] --no-color|control output colors
 --color-moved[=<mode>] --no-color-moved|highlight moved lines

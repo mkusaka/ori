@@ -25,7 +25,7 @@ pub(crate) use reflog::{show as show_reflog, show_stash};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
 };
 
 // Rename modifiers are validated even without patch output. Bind -l before its
@@ -432,6 +432,13 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 diff.push(a.clone());
             }
             b"--clear-decorations" => refs = DecorationRefs { all: true, ..Default::default() },
+            b"--no-decorate-refs" => refs.include.clear(),
+            b"--no-decorate-refs-exclude" => refs.exclude.clear(),
+            b"--decorate-refs" | b"--decorate-refs-exclude" => {
+                let value = iter.next().ok_or_else(|| Error::invalid("missing decoration pattern"))?;
+                let patterns = if arg == b"--decorate-refs" { &mut refs.include } else { &mut refs.exclude };
+                patterns.push(ref_pattern(value.as_bytes()));
+            }
             _ if arg.starts_with(b"--decorate-refs=") => {
                 refs.include.push(ref_pattern(arg.strip_prefix(b"--decorate-refs=").unwrap_or_default()))
             }
@@ -439,7 +446,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 refs.exclude.push(ref_pattern(arg.strip_prefix(b"--decorate-refs-exclude=").unwrap_or_default()))
             }
             b"--simplify-by-decoration" => simplify = true,
-            b"--no-decorate" | b"--decorate=no" | b"--decorate=auto" => {
+            b"--no-decorate" | b"--decorate=" | b"--decorate=no" | b"--decorate=auto" => {
                 explicit_decorate = true;
                 fmt.decorate = arg == b"--decorate=auto" && auto;
             }
@@ -447,6 +454,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 explicit_decorate = true;
                 fmt.decorate = true;
                 fmt.full = arg == b"--decorate=full";
+            }
+            _ if let Some(mode) = arg.strip_prefix(b"--decorate=") => {
+                return Err(Error::invalid(format!("invalid --decorate option: {}", String::from_utf8_lossy(mode))));
             }
             b"--encode-email-headers" | b"--no-encode-email-headers" => {
                 encode_headers = Some(arg == b"--encode-email-headers")
@@ -541,6 +551,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"--check"
             | b"--name-only"
             | b"--name-status"
+            | b"--unified"
             | [b'-', b'U', ..] => {
                 if matches!(arg, b"--name-only" | b"--name-status" | b"--check") {
                     names = true;
@@ -550,6 +561,12 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 output = true;
                 formats.push(diff.len());
                 diff.push(a.clone());
+            }
+            _ if let Some(lines) = arg.strip_prefix(b"--unified=") => {
+                suppress_diff = Some(false);
+                output = true;
+                formats.push(diff.len());
+                diff.push(OsString::from_vec([b"-U".as_slice(), lines].concat()));
             }
             _ if let Some(path) = arg.strip_prefix(b"--output=") => destination = Some(path),
             b"--output-indicator-new" | b"--output-indicator-old" | b"--output-indicator-context" => {
@@ -567,6 +584,20 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 || arg.starts_with(b"--ws-error-highlight=") =>
             {
                 diff.push(a.clone())
+            }
+            b"--anchored"
+            | b"--word-diff-regex"
+            | b"--diff-algorithm"
+            | b"--src-prefix"
+            | b"--dst-prefix"
+            | b"--inter-hunk-context" => {
+                let Some(value) = iter.next() else {
+                    return crate::diff_tree::option_error(Error::invalid(format!(
+                        "option `{}' requires a value",
+                        String::from_utf8_lossy(&arg[2..])
+                    )));
+                };
+                diff.push(OsString::from_vec([arg, b"=", value.as_bytes()].concat()));
             }
             _ if arg.starts_with(b"--word-diff") || arg.starts_with(b"--color-words") => {
                 if arg.starts_with(b"--color-words") || arg == b"--word-diff=color" {
@@ -587,7 +618,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             {
                 diff.push(a.clone())
             }
-            b"--no-ext-diff" => diff.push(a.clone()),
+            b"--ext-diff" | b"--no-ext-diff" => diff.push(a.clone()),
             b"--textconv" | b"--no-textconv" => {
                 blob_textconv = arg == b"--textconv";
                 diff.push(a.clone());
@@ -612,6 +643,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"-R"
             | b"-a"
             | b"--text"
+            | b"--no-text"
             | b"-b"
             | b"--ignore-space-change"
             | b"--ignore-space-at-eol"
@@ -622,7 +654,12 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"--indent-heuristic"
             | b"--no-indent-heuristic"
             | b"--no-binary"
-            | b"--full-index" => diff.push(a.clone()),
+            | b"--full-index"
+            | b"--no-full-index"
+            | b"--no-compact-summary"
+            | b"--relative"
+            | b"--no-relative" => diff.push(a.clone()),
+            _ if arg.starts_with(b"--relative=") => diff.push(a.clone()),
             _ if arg.starts_with(b"--src-prefix=") || arg.starts_with(b"--dst-prefix=") => diff.push(a.clone()),
             _ if arg.starts_with(b"--inter-hunk-context=")
                 || arg.starts_with(b"--stat=")
@@ -782,9 +819,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         fmt.map.load_once(ctx)?;
     } else if fmt.mapped_identities() || fmt.use_map && filter.as_ref().is_some_and(search::Filter::identities) {
         fmt.map.load(ctx)?;
-    }
-    if list.count || list.objects {
-        return Err(Error::unsupported("log count or objects"));
     }
     if follow && list.has_paths() {
         for arg in &walk {

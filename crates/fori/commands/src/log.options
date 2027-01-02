@@ -25,6 +25,7 @@
 --object-names --no-object-names|control names for object output
 --objects-edge --objects-edge-aggressive|show excluded commit hints with rev-list object output
 --full-history --dense --sparse|control history simplification
+--remove-empty|accepted without path limiting
 --simplify-merges --simplify-by-decoration --show-pulls|select meaningful merges and tips
 --follow --no-follow|follow a path across renames
 -L<range>:<file>|trace a line range
@@ -44,7 +45,7 @@
 --notes[=<ref>] --show-notes --no-notes|show attached notes
 --standard-notes --no-standard-notes --show-notes-by-default|select default note refs
 --decorate[=<style>] --no-decorate|show refs pointing to each commit
---decorate-refs=<pattern> --decorate-refs-exclude=<pattern>|filter decorations
+--decorate-refs=<pattern> --decorate-refs-exclude=<pattern> --no-decorate-refs --no-decorate-refs-exclude|filter decorations
 --clear-decorations|reset decoration filters
 --parents --children --source --no-source|include relatives and source refs
 --graph --no-graph --graph-lane-limit=<n>|draw the commit graph
@@ -57,7 +58,7 @@
 --name-only --name-status --summary|list changed paths
 --check|report whitespace problems
 --exit-code --no-exit-code|control whether changes affect the exit status
---stat --numstat --shortstat --compact-summary|show change counts
+--stat --numstat --shortstat --compact-summary --no-compact-summary|show change counts
 --stat-width=<n> --stat-count=<n>|limit diffstat width and rows
 --stat-name-width=<n> --stat-graph-width=<n>|size diffstat columns
 -X --dirstat --dirstat-by-file --cumulative|summarize directories
@@ -65,17 +66,19 @@
 --diff-algorithm=<name> --minimal --patience --histogram|select a comparison algorithm
 --indent-heuristic --no-indent-heuristic|control where a change is placed
 --anchored=<text>|align changes at matching lines
+--unified[=<lines>]|show a patch with the requested context
 -w --ignore-all-space -b --ignore-space-change|ignore whitespace differences
 --ignore-space-at-eol --ignore-cr-at-eol --ignore-blank-lines|ignore line-ending or blank changes
 -I --ignore-matching-lines=<regex>|skip matching changes
--a --text --binary --no-binary --full-index|control binary patches and object IDs
+-a --text --no-text --binary --no-binary --full-index --no-full-index|control binary patches and object IDs
 --textconv --no-textconv|control text conversion
---no-ext-diff|disable external diff drivers
+--ext-diff --no-ext-diff|control external diff drivers
 --ita-invisible-in-index --ita-visible-in-index|accepted, without effect between commits
 --word-diff[=<mode>] --word-diff-regex=<regex> --color-words|highlight word changes
 --color[=<when>] --no-color --ws-error-highlight=<kind>|configure output colors
 --color-moved --no-color-moved|highlight moved lines
 --src-prefix=<text> --dst-prefix=<text> --line-prefix=<text>|set path and line prefixes
+--relative[=<path>] --no-relative|control relative diff paths
 --default-prefix --no-prefix|reset or remove prefixes
 --output-indicator-new=<c> --output-indicator-old=<c>|choose added and deleted line markers
 --output-indicator-context=<c>|choose the context marker

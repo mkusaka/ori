@@ -45,7 +45,17 @@ pub(super) struct Preflight<'a> {
 }
 
 pub(super) fn detached(arg: &[u8]) -> bool {
-    matches!(arg, b"--glob" | b"--grep" | b"--author" | b"--committer" | b"--filter" | b"--exclude-hidden" | b"--date")
+    matches!(
+        arg,
+        b"--glob"
+            | b"--grep"
+            | b"--author"
+            | b"--committer"
+            | b"--filter"
+            | b"--exclude-hidden"
+            | b"--date"
+            | b"--encoding"
+    )
 }
 
 fn bad_number(arg: &[u8]) -> bool {
@@ -144,6 +154,8 @@ impl<'a> Preflight<'a> {
             b"--default"
             | b"--show-signature"
             | b"--no-show-signature"
+            | b"--no-notes"
+            | b"--no-standard-notes"
             | b"--commit-header"
             | b"--no-commit-header"
             | b"-z"
@@ -172,6 +184,7 @@ impl<'a> Preflight<'a> {
                             | b"--author"
                             | b"--committer"
                             | b"--progress"
+                            | b"--encoding"
                     );
                 return;
             }

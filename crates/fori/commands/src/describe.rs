@@ -37,7 +37,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args = args.iter().map(|a| a.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 o.commits.extend(args);
                 break;
             }

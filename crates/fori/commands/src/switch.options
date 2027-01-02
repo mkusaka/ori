@@ -11,4 +11,5 @@
 --overwrite-ignore --no-overwrite-ignore|control replacement of ignored files
 --ignore-other-worktrees --no-ignore-other-worktrees|control the branch occupancy check
 --recurse-submodules --no-recurse-submodules|update populated submodules
--q --quiet --no-quiet|control checkout messages
+-q --progress --no-progress|control progress reporting
+--quiet --no-quiet|control checkout messages

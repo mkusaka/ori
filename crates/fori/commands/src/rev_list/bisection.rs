@@ -65,7 +65,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             {
                 display.push(arg.clone());
             }
-            opt if [b"--branches=".as_slice(), b"--remotes=", b"--tags=", b"--exclude="]
+            opt if [b"--branches=".as_slice(), b"--remotes=", b"--tags=", b"--exclude=", b"--exclude-hidden="]
                 .iter()
                 .any(|prefix| opt.starts_with(prefix)) =>
             {
@@ -75,7 +75,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             _ => revisions.push(arg.clone()),
         }
     }
-    if (all || vars) && (count || timestamp || limit.is_some() || !selection.is_empty() || !display.is_empty()) {
+    if (all || vars) && (timestamp || limit.is_some() || !selection.is_empty() || !display.is_empty()) {
         return Err(Error::unsupported("count, limit or timestamp with bisect ranking or variables"));
     }
     let store = ctx.display_objects::<H>()?;
@@ -91,11 +91,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let options = fori_history::Options { first_parent, rewrite_parents: limited, ..list.walk };
     let (ids, edges) = weights::walk(&mut history, &range.tips, &range.negative, options)?;
     // The output limit does not participate in ranking the midpoint.
-    if count && display.is_empty() {
-        ctx.line(if ids.is_empty() || limit == Some(0) { b"0" } else { b"1" })?;
+    if count && !vars && display.is_empty() {
+        let count = if all { ids.len() } else { usize::from(!ids.is_empty() && limit != Some(0)) };
+        ctx.line(count.to_string().as_bytes())?;
         return Ok(ExitStatus::Success);
     }
-    if limit == Some(0) || ids.is_empty() && count {
+    if limit == Some(0) || ids.is_empty() && count && !vars {
         if count {
             ctx.line(b"0")?;
         }
@@ -122,7 +123,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             .collect();
         ranking.sort_unstable();
         best = ranking.first().ok_or_else(|| Error::corrupt("empty bisect ranking"))?.2;
-        for (std::cmp::Reverse(distance), id, _) in ranking {
+        for (std::cmp::Reverse(distance), id, _) in ranking.into_iter().filter(|_| !count) {
             write!(ctx.out, "{id} (").map_err(output_error)?;
             if let Some(label) = labels.get(id) {
                 ctx.out.write_all(label).map_err(output_error)?;

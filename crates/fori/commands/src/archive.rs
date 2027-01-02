@@ -170,6 +170,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.paths.extend(args.cloned());
                 break;
             }
+            [b'-', b'o', path @ ..] if !path.is_empty() => opts.output = Some(OsStr::from_bytes(path)),
             b"-o" | b"--output" => {
                 opts.output = Some(OsStr::from_bytes(
                     value

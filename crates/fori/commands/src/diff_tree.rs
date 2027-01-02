@@ -532,8 +532,12 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             return Ok(ExitStatus::Usage);
         }
     }
-    if command == Command::Tree && revs.len() > 2 {
-        validate(ctx, &revs)?;
+    if command == Command::Tree
+        && (revs.len() > 2
+            || revs.len() == 2
+                && revs.iter().any(|arg| !crate::ranges::object_path(arg) && crate::ranges::dots(arg).is_some()))
+        && validate(ctx, &revs)? > 2
+    {
         return Ok(ExitStatus::Success);
     }
     if command == Command::Diff && !opts.cached {
@@ -590,7 +594,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }
     opts.prepare_quick();
     if command == Command::Diff && revs.len() >= 3 {
-        if dest.is_some() || !opts.anchors.is_empty() {
+        if dest.is_some() || !opts.anchors.is_empty() || opts.remerge {
             return Err(Error::unsupported("combined diff options"));
         }
         let diff =
@@ -1307,6 +1311,24 @@ fn compare_with_ancestry<H: HashKind>(
         }
     };
     let mut work_blob = None;
+    let one;
+    let two;
+    let revs = match revs {
+        [name] if let Some(plain) = name.strip_prefix(b"^") => {
+            one = [plain];
+            one.as_slice()
+        }
+        [a, b] if a.starts_with(b"^") || b.starts_with(b"^") => {
+            let left = a.strip_prefix(b"^");
+            let right = b.strip_prefix(b"^");
+            two = match (left, right) {
+                (None, Some(right)) => [right, *a],
+                (left, right) => [left.unwrap_or(a), right.unwrap_or(b)],
+            };
+            two.as_slice()
+        }
+        _ => revs,
+    };
     let (before, after) = match (command, revs, opts.cached) {
         (_, [first, rest @ ..], _) if opts.merge_base => {
             let mut scratch = Vec::new();

@@ -262,6 +262,7 @@ impl<'a> Listing<'a> {
         let prefix = &ctx.repo.layout.prefix;
         let explicit = self.explicit_paths;
         let mut first_path = None;
+        let mut remove_empty = false;
         let list = self;
         let opts = &mut list.walk;
         let original = args;
@@ -282,6 +283,7 @@ impl<'a> Listing<'a> {
             match arg {
                 b"--" => break,
                 b"--count" => list.count = true,
+                b"--remove-empty" => remove_empty = true,
                 b"--objects" => list.objects = true,
                 b"--objects-edge" | b"--objects-edge-aggressive" => {
                     list.objects = true;
@@ -380,6 +382,9 @@ impl<'a> Listing<'a> {
             crate::rev_parse::verify_paths(ctx, args.clone())?;
         }
         let paths = first_path.into_iter().chain(args);
+        if remove_empty && paths.clone().next().is_some() {
+            return Err(Error::unsupported("--remove-empty with path limiting"));
+        }
         if paths.clone().next().is_some() && ctx.repo.config.pathspec_defaults.icase()?
             || paths.clone().any(|path| path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b)))
         {
@@ -784,6 +789,7 @@ pub(super) fn run_with_boundary(
     }
     let mut abbrev_commit = false;
     let mut date = None;
+    let mut encoding = None;
     let mut colour = None;
     let mut abbrev = None;
     let mut query = crate::log::MessageQuery::default();
@@ -863,7 +869,8 @@ pub(super) fn run_with_boundary(
                 b"--header" | b"--parents" | b"--timestamp" | b"--children" | b"--filter-provided-objects" => (),
                 b"--use-bitmap-index" | b"--test-bitmap" | b"--disk-usage" | b"--disk-usage=human" => (),
                 // rev-list verifies explicit pretty atoms only, not log's signature report.
-                b"--show-signature" | b"--no-show-signature" => (),
+                b"--show-signature" | b"--no-show-signature" | b"--no-notes" | b"--no-standard-notes" => (),
+                value if let Some(name) = value.strip_prefix(b"--encoding=") => encoding = Some(name),
                 b"--no-commit-header" => no_commit_header = true,
                 b"--commit-header" => no_commit_header = false,
                 b"--color" | b"--color=always" => colour = Some(true),
@@ -1069,8 +1076,10 @@ pub(super) fn run_with_boundary(
     list.abbrev = abbrev;
     if header || list.pretty.is_some() {
         let config = &ctx.repo.config;
-        let encoding =
-            config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8");
+        let encoding = encoding
+            .or_else(|| config.get("i18n.logoutputencoding"))
+            .or_else(|| config.get("i18n.commitencoding"))
+            .unwrap_or(b"UTF-8");
         list.header = Some(crate::log::Encoding::parse(encoding)?);
     }
     if exclude_promisor && missing != objects::Missing::Error {
@@ -1247,15 +1256,13 @@ fn show<H: HashKind>(
                 ignore_missing = true;
                 continue;
             }
-            if ignore_missing && !arg.starts_with(b"-") {
-                // Limit the exemption to an absent explicit object, never
-                // missing parents, broken tags, or corrupt object contents.
-                let Some(id) = fori_core::Id::<H>::from_hex(arg.strip_prefix(b"^").unwrap_or(arg)) else {
-                    return Err(Error::refused("rev-list --ignore-missing with non-ID revisions"));
-                };
-                if !store.contains(&id)? {
-                    continue;
-                }
+            // Exempt absent explicit IDs only; resolve names and walk their
+            // ancestry normally, so corrupt or dangling refs still fail.
+            if ignore_missing
+                && let Some(id) = fori_core::Id::<H>::from_hex(arg.strip_prefix(b"^").unwrap_or(arg))
+                && !store.contains(&id)?
+            {
+                continue;
             }
             if range.exclusions.incompatible(arg) {
                 return usage_error();

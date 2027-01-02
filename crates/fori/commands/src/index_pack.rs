@@ -229,6 +229,7 @@ fn dispatch(location: Location<'_, '_>, args: &[OsString], shallow: Option<&std:
     let mut stdin = false;
     let mut format = None;
     let mut fsck = Vec::new();
+    let mut progress_title = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let bytes = arg.as_bytes();
@@ -248,6 +249,15 @@ fn dispatch(location: Location<'_, '_>, args: &[OsString], shallow: Option<&std:
             b"--verify-stat" => mode.verify = Some(Verify::Details),
             b"--verify-stat-only" => mode.verify = Some(Verify::Summary),
             b"-v" => mode.verbose = true,
+            b"--progress-title" => {
+                if progress_title.is_some() {
+                    return crate::help::usage_error(b"index-pack");
+                }
+                progress_title = args.next();
+                if progress_title.is_none() {
+                    return crate::help::usage_error(b"index-pack");
+                }
+            }
             b"--check-self-contained-and-connected" => mode.connected = true,
             _ if let Some(limit) = bytes.strip_prefix(b"--max-input-size=") => {
                 opts.max_input_size = crate::revision::number(limit)? as u64;

@@ -142,7 +142,20 @@ pub(super) fn explicit(
     let mut options = Options { overrides: &ctx.overrides, ..Options::default() };
     let mut args = args.iter().map(|s| s.as_bytes());
     let mut destination = None;
+    let (mut hash_name, mut ref_name, mut object_name) = (None, None, None);
     let mut parse = true;
+    const LONG: &[&[u8]] = &[
+        b"--quiet",
+        b"--bare",
+        b"--shared",
+        b"--initial-branch",
+        b"--object-format",
+        b"--ref-storage-format",
+        b"--ref-format",
+        b"--object-storage-format",
+        b"--template",
+        b"--separate-git-dir",
+    ];
     while let Some(arg) = args.next() {
         if !parse || !arg.starts_with(b"-") || arg == b"-" {
             if destination.replace(arg).is_some() {
@@ -172,24 +185,33 @@ pub(super) fn explicit(
             }
             continue;
         }
-        let mut parts = arg.splitn(2, |b| *b == b'=');
-        let key = parts.next().unwrap_or_default();
-        let value = parts.next();
+        let (key, value) = crate::options::long_spelling(arg, LONG)?;
         let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("option needs a value"));
         match key {
-            b"--" if value.is_none() => parse = false,
-            b"--quiet" if value.is_none() => options.quiet = true,
+            b"--" | b"--end-of-options" if value.is_none() => parse = false,
+            b"--quiet" | b"--no-quiet" if value.is_none() => options.quiet = key == b"--quiet",
             b"--bare" | b"--no-bare" if value.is_none() => options.bare = key == b"--bare",
             b"--shared" => options.shared = Some(value.unwrap_or(b"group")),
             b"--initial-branch" => options.branch = Some(required()?),
-            b"--object-format" => options.hash = Some(hash(required()?)?),
-            b"--ref-storage-format" | b"--ref-format" => options.set_storage(required()?)?,
-            b"--object-storage-format" => options.object_storage = Some(object_storage(required()?)?),
+            b"--no-initial-branch" if value.is_none() => options.branch = None,
+            b"--object-format" => hash_name = Some(required()?),
+            b"--ref-storage-format" | b"--ref-format" => ref_name = Some(required()?),
+            b"--object-storage-format" => object_name = Some(required()?),
+            b"--no-object-format" if value.is_none() => hash_name = None,
+            b"--no-ref-storage-format" | b"--no-ref-format" if value.is_none() => ref_name = None,
+            b"--no-object-storage-format" if value.is_none() => object_name = None,
             b"--template" => options.template = Some(path(required()?)),
+            b"--no-template" if value.is_none() => options.template = None,
             b"--separate-git-dir" => options.separate = Some(path(required()?)),
+            b"--no-separate-git-dir" if value.is_none() => options.separate = None,
             _ => return Err(Error::unsupported("init option")),
         }
     }
+    options.hash = hash_name.map(hash).transpose()?;
+    if let Some(name) = ref_name {
+        options.set_storage(name)?;
+    }
+    options.object_storage = object_name.map(object_storage).transpose()?;
     let mut root = destination.map_or_else(|| cwd.to_owned(), |name| cwd.join(path(name)));
     if options.bare && options.separate.is_some() {
         return Err(Error::invalid("options '--separate-git-dir' and '--bare' cannot be used together"));

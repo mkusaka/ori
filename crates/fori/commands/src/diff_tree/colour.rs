@@ -4,6 +4,9 @@ use fori_core::Result;
 use std::cell::RefCell;
 
 pub(super) fn highlight(value: &[u8]) -> Result<u8> {
+    if value.is_empty() {
+        return Ok(0);
+    }
     let mut mask = 0;
     for token in value.split(|&b| b == b',') {
         match token {

@@ -17,9 +17,6 @@ impl<H: HashKind> Found<H> {
 }
 
 pub(crate) fn previous<H: HashKind>(refs: &dyn RefStore<H>, index: usize) -> Result<Vec<u8>> {
-    if !refs.reflog_exists(RefName::new(b"HEAD")?)? {
-        return Err(missing());
-    }
     crate::refs::previous_in(refs, index)?.ok_or_else(missing)
 }
 

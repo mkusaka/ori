@@ -368,7 +368,11 @@ fn base<H: HashKind>(
         };
         if let Some(selector) = log {
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
-            id = selector.select(&*store, id, name, log_ref, warn_reflog)?;
+            id = if name.is_empty() && !store.reflog_exists(log_ref)? {
+                selector.empty(id, log_ref.as_bytes())?
+            } else {
+                selector.select(&*store, id, name, log_ref, warn_reflog)?
+            };
         }
         let warn = shorthand.is_some() || display && matches!(hint, Hint::Committish);
         if (matches!(source, Source::Parse(_, Some(_), _)) || warn)

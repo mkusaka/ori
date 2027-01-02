@@ -15,6 +15,7 @@ pub(crate) struct Rules {
     pub zero: bool,
     pub overlap: bool,
     pub ignore_space: bool,
+    pub no_add: bool,
     pub context: Option<usize>,
     pub whitespace: Whitespace,
     pub style: super::space::Style,
@@ -184,6 +185,7 @@ impl<'a> Image<'a> {
         let mut blank = 0usize;
         for line in lines {
             let bytes = match line.kind {
+                Kind::Add if rules.no_add => continue,
                 Kind::Remove => {
                     if current.next().is_none() && !line.bytes.trim_ascii().is_empty() {
                         return Err(invalid());

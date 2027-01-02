@@ -50,7 +50,7 @@ pub(super) fn excludes<H: HashKind>(
         }
         excludes.push(b"", path, &data);
     }
-    if opts.per_directory || opts.exclude && (opts.others || opts.ignored) {
+    if opts.per_directory.is_some() || opts.exclude && (opts.others || opts.ignored) {
         let mut data = Vec::new();
         let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
         for slot in base.index.slots() {
@@ -113,8 +113,13 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
         } else {
             &base.index
         };
-        let scan =
-            fori_work::scan_listing(&ctx.repo, index, rules.clone(), opts.exclude || opts.per_directory, listing)?;
+        let scan = fori_work::scan_listing(
+            &ctx.repo,
+            index,
+            rules.clone(),
+            opts.exclude || opts.per_directory.is_some(),
+            listing,
+        )?;
         if opts.others {
             for path in scan.untracked.iter() {
                 output.other(path, b"? ")?;

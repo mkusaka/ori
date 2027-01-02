@@ -26,7 +26,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 o.args.extend(args);
                 break;
             }
@@ -333,7 +333,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSta
             }
             let rev = match revision::resolve::<H>(ctx, arg) {
                 Ok(rev) => rev,
-                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_)) => {
+                Err(e)
+                    if revision::unresolved_operand(&e)
+                        || matches!(e.reason(), fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_)) =>
+                {
                     eprintln!("Could not get sha1 for {}. Skipping.", String::from_utf8_lossy(arg));
                     continue;
                 }
