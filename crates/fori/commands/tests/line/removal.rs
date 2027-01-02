@@ -118,6 +118,45 @@ impl Fixture {
         Ok(())
     }
 
+    pub(super) fn prune_packed_checks_only_the_replacement(&self) -> Test {
+        let objects = self.dir.join(".git/objects");
+        let packed = |name, data| -> Test<String> {
+            self.write(name, data)?;
+            let id = String::from_utf8(self.setup(&["hash-object", "-w", name])?.stdout)?.trim().to_owned();
+            self.setup(&["update-ref", &format!("refs/tags/{name}"), &id])?;
+            Ok(id)
+        };
+        let good = packed("good", b"good copy")?;
+        let bad = packed("bad", b"damaged copy")?;
+        let loose = |id: &str| objects.join(&id[..2]).join(&id[2..]);
+        let pack = self.setup(&["pack-objects", "--all", "--window=0", ".git/objects/pack/pack"])?;
+        let digest = String::from_utf8(pack.stdout)?;
+        let idx = format!(".git/objects/pack/pack-{}.idx", digest.trim());
+        let rows = String::from_utf8(self.setup(&["verify-pack", "-v", &idx])?.stdout)?;
+        let offset: usize = rows
+            .lines()
+            .find(|line| line.starts_with(&bad))
+            .and_then(|line| line.split_whitespace().nth(4))
+            .ok_or("no offset for damaged object")?
+            .parse()?;
+        let path = self.dir.join(idx).with_extension("pack");
+        let mut bytes = fs::read(&path)?;
+        *bytes.get_mut(offset).ok_or("invalid pack offset")? = 0;
+        fs::remove_file(&path)?;
+        fs::write(&path, bytes)?;
+        let saved = fs::read(loose(&bad))?;
+        fs::remove_file(loose(&bad))?;
+        fs::File::open(loose(&good))?.set_modified(std::time::UNIX_EPOCH)?;
+        self.driver(&["prune-packed"])?;
+        assert!(!loose(&good).exists());
+        let path = loose(&bad);
+        fs::create_dir_all(path.parent().ok_or("missing fanout")?)?;
+        fs::write(&path, &saved)?;
+        assert!(!self.command(true)?.arg("prune-packed").output()?.status.success());
+        assert_eq!(fs::read(path)?, saved);
+        Ok(())
+    }
+
     pub(super) fn nested_clean(&self) -> Test {
         self.setup(&["init", "-q", "nested"])?;
         self.write("nested/item", b"child\n")?;

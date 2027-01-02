@@ -1142,6 +1142,39 @@ fn pack_end<H: HashKind>(
 }
 
 impl<H: HashKind> Reader<'_, H> {
+    /// Prove the named objects decode and hash correctly using only this pack, including their delta chains.
+    /// This checks pack framing, not unrelated entries or the whole-pack digest.
+    /// Pass offsets from the checked index in pack order and recheck both file identities before using the proof.
+    pub fn verify_pack_entries(
+        &mut self,
+        index: &Index<H>,
+        entries: impl IntoIterator<Item = (u64, Id<H>)>,
+        current: impl Fn(&fs::Metadata) -> bool,
+    ) -> Result<()> {
+        let io = |e| Error::io("verify pack", &index.path, e);
+        let (file, metadata) = crate::open_pack_file(&index.path).map_err(io)?;
+        let changed = || io(io::Error::new(io::ErrorKind::Interrupted, "pack changed during verification"));
+        if !current(&metadata) {
+            return Err(changed());
+        }
+        let (end, stamp) = pack_end(&file, metadata, index, None, &Frames::Required)?;
+        let opened = OpenedPack { file, end, stamp };
+        for (offset, id) in entries {
+            self.store.resolve::<true, false, _>(
+                (index, &opened, 0),
+                (offset, &id, false),
+                None,
+                Some(&mut io::sink()),
+                |_, _, _| Ok(()),
+                &mut self.scratch,
+            )?;
+        }
+        if !current(&opened.file.metadata().map_err(io)?) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     // Packed output is dead by the time a lookup falls back to loose input.
     pub(super) fn loose_scratch(&mut self) -> (&mut std::path::PathBuf, &mut Vec<u8>, &mut Option<zlib_rs::Inflate>) {
         (&mut self.scratch.loose_path, &mut self.scratch.output, &mut self.scratch.state)

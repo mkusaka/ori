@@ -337,6 +337,7 @@ pub(super) fn duplicates_with<H: HashKind>(
     let mut packs =
         (!dry).then(|| inventory(&pack_dir, std::mem::take(&mut replacements), Names::Standard)).transpose()?;
     let mut candidates = Vec::new();
+    let mut entries = Vec::new();
     let mut reader = store.reader();
     count_objects::loose_files::<H>(root, |path, id| {
         let Some(id) = id else { return Ok(()) };
@@ -348,32 +349,47 @@ pub(super) fn duplicates_with<H: HashKind>(
         if packs.is_none() {
             packs = Some(inventory(&pack_dir, std::mem::take(&mut replacements), Names::Standard)?);
         }
-        for (slot, pack) in packs.iter_mut().flatten().enumerate() {
-            if pack.catalog.find(&id)?.is_none() {
-                continue;
-            }
+        for (slot, pack) in packs.iter().flatten().enumerate() {
+            let Some(offset) = pack.catalog.find(&id)? else { continue };
             let Some(stamp) = Stamp::get(path)? else { break };
             // A writer may freshen the loose copy even after the last stat.
             // A cruft row cannot record that later use.
             if Stamp::get(&pack.path.with_extension("mtimes"))?.is_some() {
                 continue;
             }
-            if pack.verification != Verification::RepackOutput
-                && let Err(err) = pack.verify()
+            if inspect_candidate(&mut reader, path, &id, None)?.is_some()
+                && (!dry || stamp.matches(path) && directory(parent))
             {
-                if !pack.unchanged() {
-                    // No longer a basis for deletion. Leave the loose copy alone.
-                    break;
-                }
-                return Err(err);
-            }
-            if inspect_candidate(&mut reader, path, &id, None)?.is_some() && stamp.matches(path) && directory(parent) {
+                entries.push((slot, offset, id));
                 candidates.push((id, stamp, slot));
             }
             break;
         }
         Ok(())
     })?;
+    let packs = packs.unwrap_or_default();
+    let mut verified = vec![false; packs.len()];
+    entries.sort_unstable_by_key(|&(slot, offset, _)| (slot, offset));
+    for batch in entries.chunk_by(|a, b| a.0 == b.0) {
+        let Some(&(slot, _, _)) = batch.first() else { continue };
+        let Some((pack, verified)) = packs.get(slot).zip(verified.get_mut(slot)) else { continue };
+        if !pack.unchanged() {
+            continue;
+        }
+        if !matches!(pack.verification, Verification::Full | Verification::RepackOutput) {
+            let result = reader.verify_pack_entries(
+                &pack.catalog,
+                batch.iter().map(|&(_, offset, id)| (offset, id)),
+                |metadata| Stamp::from_metadata(metadata) == pack.pack,
+            );
+            if !pack.unchanged() {
+                continue;
+            }
+            result?;
+        }
+        *verified = true;
+    }
+    candidates.retain(|&(_, _, slot)| verified.get(slot) == Some(&true));
     // A concurrent full repack may drop a pack containing a writer's
     // not-yet-referenced object. Keep its fresh loose copy through publication.
     let expiry = prune::expiry(ctx.repo.config.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago")).unwrap_or(0);
@@ -407,13 +423,13 @@ pub(super) fn duplicates_with<H: HashKind>(
         marker.clear();
         marker.push(&path);
         marker.set_extension("keep");
-        let Some(pack) = packs.as_ref().and_then(|packs| packs.get(slot)) else { continue };
+        let Some(pack) = packs.get(slot) else { continue };
         if directory(&pack_dir)
             && path.parent().is_some_and(directory)
             && Stamp::get(&marker).is_ok_and(|m| m.is_none())
             && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none()
             && stamp.matches(&path)
-            && pack.verified_unchanged()
+            && pack.unchanged()
             && let Err(err) = unlink_loose(&path, None)
         {
             crate::maintenance::report(format_args!("warning: cannot remove {}: {err}", path.display()))?;
