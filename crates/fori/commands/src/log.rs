@@ -1838,6 +1838,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut patch = Vec::new();
     let mut diff_ids = Vec::new();
     let mut converted = Vec::new();
+    let mut grep_converted = Vec::new();
+    let custom = opts.fmt.custom().is_some();
     let mut highlighted = Vec::new();
     let mut grep_line = Vec::new();
     // Empty --format= suppresses the entire heading, including the
@@ -2034,13 +2036,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 opts.fmt.graph_margin = g.indent(id, parents(&original, graft).count());
             }
             let encoding = original.encoding();
-            let bytes = opts.encoding.convert(encoding, raw, &mut converted)?;
-            // User formats expand in UTF-8 even when final recoding fails.
-            let bytes = if encoding.is_some() && opts.fmt.custom().is_some() && std::ptr::eq(raw, bytes) {
-                Encoding::parse(b"UTF-8")?.convert(encoding, raw, &mut converted)?
-            } else {
-                bytes
-            };
+            let bytes = opts.encoding.pretty_input(custom, encoding, raw, &mut converted)?;
             let commit = if std::ptr::eq(raw, bytes) { original } else { Commit::<H>::parse(bytes)? };
             if !sources.is_empty() {
                 let tip = match &walk {
@@ -2102,8 +2098,15 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 }
             }
             if let Some(filter) = &opts.filter {
-                let message = note_buf.render(&store, &mut notes, id, &opts.encoding, true, commit.message())?;
-                if !filter.matches(raw, message, &opts.fmt, &mut grep_line)? {
+                let grep_raw =
+                    if custom { opts.encoding.convert(encoding, signed_bytes, &mut grep_converted)? } else { raw };
+                let message = if std::ptr::eq(raw, grep_raw) {
+                    commit.message()
+                } else {
+                    Commit::<H>::parse(grep_raw)?.message()
+                };
+                let message = note_buf.render(&store, &mut notes, id, &opts.encoding, true, message)?;
+                if !filter.matches(grep_raw, message, &opts.fmt, &mut grep_line)? {
                     continue;
                 }
             }
@@ -2321,7 +2324,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 }
             }
             let start = out.len();
-            let note = note_buf.render(&store, &mut notes, id, &opts.encoding, opts.fmt.custom().is_some(), b"")?;
+            let note_codec = if custom { &Encoding::UTF8 } else { &opts.encoding };
+            let note = note_buf.render(&store, &mut notes, id, note_codec, custom, b"")?;
             if let Some(description) = &mut description {
                 description.render(&store, id, opts.fmt.description.get_or_insert_with(Vec::new))?;
             }
@@ -2363,6 +2367,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                         entry.render_fields(&opts.fmt, out, display_parents, Some(&mut fields), None)?
                     };
                     finish_notes(&opts.fmt.style, note, out);
+                    if custom {
+                        opts.encoding.recode_pretty(out, start);
+                    }
                     if opts.log_size {
                         let size = format!("log size {}\n", out.len() - body);
                         out.splice(body..body, size.bytes());

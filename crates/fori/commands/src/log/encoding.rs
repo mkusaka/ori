@@ -74,6 +74,8 @@ fn unrepresentable_commit_keeps_header_and_message() -> Result<()> {
 }
 
 impl Encoding {
+    pub(crate) const UTF8: Self = Self { label: Vec::new(), codec: Codec::Utf8 };
+
     pub(crate) fn configured(config: &fori_repo::Config) -> Result<Self> {
         Self::parse(
             config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8"),
@@ -92,6 +94,31 @@ impl Encoding {
         }
         let bytes = raw.split(|&b| b == 0).next()?;
         self.codec.encode(std::str::from_utf8(bytes).ok()?)
+    }
+
+    /// User formats measure columns in UTF-8 before converting the rendered text.
+    pub(crate) fn pretty_input<'a>(
+        &self,
+        custom: bool,
+        source: Option<&[u8]>,
+        raw: &'a [u8],
+        buf: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8]> {
+        if custom { Self::UTF8.convert(source, raw, buf) } else { self.convert(source, raw, buf) }
+    }
+
+    pub(crate) fn recode_pretty(&self, out: &mut Vec<u8>, start: usize) {
+        if matches!(self.codec, Codec::Original | Codec::Utf8) {
+            return;
+        }
+        if let Some(field) = out.get(start..)
+            && !field.is_ascii()
+            && let Ok(text) = std::str::from_utf8(field)
+            && let Some(Cow::Owned(encoded)) = self.codec.encode(text)
+        {
+            out.truncate(start);
+            out.extend_from_slice(&encoded);
+        }
     }
 
     pub(crate) fn convert<'a>(&self, source: Option<&[u8]>, raw: &'a [u8], buf: &'a mut Vec<u8>) -> Result<&'a [u8]> {

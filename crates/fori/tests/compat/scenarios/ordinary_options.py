@@ -233,6 +233,11 @@ def status_ignored_paths(r):
         yield step('-C', 'mixed', 'status', '--porcelain=v2', '--ignored=' + mode, '--', '.')
         yield step('status', '-suall', '--ignored=' + mode, '--', 'hidden.cache/deep/file')
 
+    (r.root / 'hidden.cache' / 'nested').mkdir()
+    r.setup('-C', 'hidden.cache/nested', 'init', '-q')
+    for path in ('hidden.cache/ne', 'hidden.cache/nested', 'hidden.cache/nested/inside'):
+        yield step('status', '-suall', '--ignored', '--', path)
+
 
 def status_rename_score(r):
     r.write('original', b'1\n')

@@ -461,6 +461,14 @@ def export_sources(r):
     yield step('fast-export', '--all')
 
 
+def export_dash_ref(r):
+    r.write('note', b'one revision\n')
+    r.setup('add', 'note')
+    r.setup('commit', '-qm', 'write note')
+    r.setup('update-ref', 'refs/heads/--topic', 'HEAD')
+    yield step('fast-export', '--end-of-options', '--topic')
+
+
 def export_replacement(r):
     r.write('original', b'content\n')
     r.setup('add', '.')
@@ -613,7 +621,7 @@ def pairs(r):
 
 cases = {'streams.export-tagger': export_tagger, 'streams.modified': modified, 'streams.ingest': ingest,
          'streams.invalid-tag-signatures': invalid_tag_signatures,
-         'streams.export-replacement': export_replacement,
+         'streams.export-replacement': export_replacement, 'streams.export-dash-ref': export_dash_ref,
          'streams.export-moves': export_moves,
          'streams.replacement-objects': replacement_objects,
          'streams.export-anonymous': export_anonymous,

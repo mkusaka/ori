@@ -1235,12 +1235,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
                 pack.mark_within(&mut skip, incremental_walk.then_some(&seen))?;
             }
         } else {
-            if opts.selection == Selection::Cruft
-                || times.is_some()
-                || opts.selection == Selection::Loosen && opts.expiry != 0
-            {
-                // Loosening an old cruft pack also retires its age sidecar;
-                // do not retire either file if its provenance is in doubt.
+            if opts.selection == Selection::Cruft || times.is_some() || retire && opts.selection == Selection::Loosen {
+                // Preserve ages when loosening, even without an expiry cutoff.
                 ages.packed(&pack, times, &seen)?;
             }
             if retire {

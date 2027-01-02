@@ -827,6 +827,18 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 }
                 None => traditional || self.prefix.starts_with(&self.layout.prefix),
             };
+        // A nested repository is an opaque leaf: a leading pathspec match only permits descent.
+        if nested
+            && traditional
+            && let Some(paths) = self.listing.paths
+        {
+            self.prefix.push(b'/');
+            let selected = paths.matches_directory(&self.prefix, false);
+            self.prefix.pop();
+            if !selected? {
+                return Ok(false);
+            }
+        }
         let show = directory && self.listing.include_empty && ignored == show_ignored;
         let previous = std::mem::take(&mut self.visible);
         if !nested && !show {

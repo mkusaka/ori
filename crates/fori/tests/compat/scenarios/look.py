@@ -86,6 +86,16 @@ def encodings(r):
         yield step('show', '--format=%e %s', '-s')
 
 
+def encoded_padding(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'R\u00f8dt lys i tunnelen')
+    r.setup('config', 'i18n.logOutputEncoding', 'ISO-8859-1')
+    fmt = '--format=%<(8,trunc)%s/%>(8,ltrunc)%s'
+    yield step('log', '-1', fmt)
+    yield step('rev-list', '-1', fmt, 'HEAD')
+    yield step('reflog', 'show', '-1', fmt)
+
+
 def implicit_paths(r):
     seed(r)
     r.write('subdir/file', b'one\n')
@@ -1116,8 +1126,28 @@ def real_calls(r):
     yield step('archive', '--worktree-attributes', 'HEAD')
 
 
+def graph_existing_lanes(r):
+    tree = r.setup('mktree', data=b'').strip().decode()
+    tick = 1000000000
+
+    def commit(label, *parents):
+        nonlocal tick
+        tick += 1
+        r.env['GIT_AUTHOR_DATE'] = r.env['GIT_COMMITTER_DATE'] = f'@{tick} +0000'
+        args = [arg for parent in parents for arg in ('-p', parent)]
+        return r.setup('commit-tree', tree, *args, '-m', label).strip().decode()
+
+    base = commit('base')
+    tail, west, east, bypass = (commit(label, base) for label in ('tail', 'west', 'east', 'bypass'))
+    second = commit('second', west, east)
+    first = commit('first', bypass, second)
+    tip = commit('tip', first, second, tail)
+    yield step('log', '--date-order', '--graph', '--format=%s', tip)
+
+
 cases = {'look.real-calls': real_calls, 'look.gitlink-paths': gitlink_paths, 'look.mapped-objects': mapped_objects, 'look.blame-repeats': blame_repeats, 'look.batch-ahead': batch_ahead, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.full-diff': full_diff, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
-         'look.rename-matrix': rename_matrix,
+         'look.rename-matrix': rename_matrix, 'look.encoded-padding': encoded_padding,
+         'look.graph-existing-lanes': graph_existing_lanes,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

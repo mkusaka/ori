@@ -263,6 +263,10 @@ impl<H: HashKind> Files<H> {
         self
     }
 
+    pub(crate) fn linked_root(&self) -> Option<&Path> {
+        (self.git != self.common).then_some(self.git.as_path())
+    }
+
     pub(crate) fn path(&self, name: RefName<'_>, log: bool) -> Result<PathBuf> {
         let (scope, bare) = name.split_scope();
         let mut path = match scope {
@@ -467,7 +471,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
 
     fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
         let mut names = Vec::new();
-        let linked = self.git != self.common;
+        let linked = self.linked_root().is_some();
         log_files(&self.common.join("logs"), linked.then_some(false), &mut names)?;
         if linked {
             log_files(&self.git.join("logs"), Some(true), &mut names)?;

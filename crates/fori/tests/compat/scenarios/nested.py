@@ -503,6 +503,22 @@ def reconnect(r):
     yield step('status', '-su')
 
 
+def reconnect_after_branch_switch(r):
+    r.setup('commit', '--allow-empty', '-qm', 'without child')
+    r.setup('branch', 'without-child')
+    r.setup('init', '-q', '--object-format=' + r.algo, 'child')
+    r.write('child/note', b'keep this checkout\n')
+    r.setup('-C', 'child', 'add', 'note')
+    r.setup('-C', 'child', 'commit', '-qm', 'child content')
+    r.setup('submodule', 'add', './child', 'child')
+    r.setup('submodule', 'absorbgitdirs', 'child')
+    r.setup('commit', '-qm', 'with child')
+    r.setup('switch', '--recurse-submodules', 'without-child')
+    r.setup('switch', 'main')
+    yield step('submodule', 'update', '--init')
+    assert (r.root / 'child/note').read_bytes() == b'keep this checkout\n'
+
+
 def recursive_checkout(r):
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
     for text in ('first', 'second'):
@@ -691,6 +707,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.relative-add': relative_add, 'nested.file-add': file_add,
          'nested.partial-mapping': partial_mapping,
          'nested.gitdirs': gitdirs, 'nested.gitdir-clones': gitdir_clones, 'nested.reconnect': reconnect,
+         'nested.reconnect-after-branch-switch': reconnect_after_branch_switch,
          'push.partial-child': lambda r: recursive_push(r, True),
          'nested.recursive-autostash': recursive_autostash,
          'nested.configured-autostash': lambda r: recursive_autostash(r, True),

@@ -927,6 +927,8 @@ fn display<H: HashKind>(
     super::mail_options(ctx, &mut standard, encoding, None)?;
     let output_encoding = super::Encoding::parse(encoding)?;
     let mut converted = Vec::new();
+    let mut grep_converted = Vec::new();
+    let custom = standard.custom().is_some();
     let mut stamp = Vec::new();
     // Merge the next visible entry of each log, not all its entries sorted
     // by date. Clocks can run backwards. Ties retain ref iteration order.
@@ -1045,14 +1047,20 @@ fn display<H: HashKind>(
             continue;
         }
         let encoding = original.encoding();
-        let bytes = output_encoding.convert(encoding, &raw, &mut converted)?;
+        let bytes = output_encoding.pretty_input(custom, encoding, &raw, &mut converted)?;
         let commit = if std::ptr::eq(bytes, raw.as_slice()) { original } else { fori_history::Commit::parse(bytes)? };
         if !at_edge && let Some(filter) = &filter {
             if !filter.matches_reflog(record.message)? {
                 continue;
             }
-            let message = note_buf.render(&store, &mut notes, id, &output_encoding, true, commit.message())?;
-            if !filter.matches(bytes, message, &standard, &mut identity)? {
+            let grep_raw = if custom { output_encoding.convert(encoding, &raw, &mut grep_converted)? } else { bytes };
+            let message = if std::ptr::eq(bytes, grep_raw) {
+                commit.message()
+            } else {
+                fori_history::Commit::<H>::parse(grep_raw)?.message()
+            };
+            let message = note_buf.render(&store, &mut notes, id, &output_encoding, true, message)?;
+            if !filter.matches(grep_raw, message, &standard, &mut identity)? {
                 continue;
             }
         }
@@ -1163,7 +1171,8 @@ fn display<H: HashKind>(
                 line.extend_from_slice(standard.colour.reset());
             }
         }
-        let note = note_buf.render(&store, &mut notes, id, &output_encoding, standard.custom().is_some(), b"")?;
+        let note_codec = if custom { &super::Encoding::UTF8 } else { &output_encoding };
+        let note = note_buf.render(&store, &mut notes, id, note_codec, custom, b"")?;
         let entry = pretty::Entry {
             encoding,
             width: None,
@@ -1181,7 +1190,11 @@ fn display<H: HashKind>(
         let mut signatures = super::signatures::Fields::new(ctx, &raw);
         if rev_list {
             // rev-list uses the normal commit formatter, without log's %g fields.
+            let start = line.len();
             entry.render_fields(&standard, &mut line, rewritten, Some(&mut signatures), None)?;
+            if custom {
+                output_encoding.recode_pretty(&mut line, start);
+            }
             if rev_oneline || !line.is_empty() {
                 ctx.line(&line)?;
             }
@@ -1222,7 +1235,11 @@ fn display<H: HashKind>(
                 Ok(())
             },
         };
+        let start = line.len();
         entry.render_fields(&standard, &mut line, rewritten, Some(&mut signatures), (!reference).then_some(log))?;
+        if custom {
+            output_encoding.recode_pretty(&mut line, start);
+        }
         let mut heading_end = 0;
         if multiline.is_some() {
             body.clear();

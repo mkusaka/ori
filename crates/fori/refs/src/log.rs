@@ -379,8 +379,11 @@ impl<H: HashKind> Files<H> {
         crate::publish::check_path(&path, name, true)?;
         use crate::publish::check_reservation;
         // Expiry must not re-create the private directory of a retired checkout.
-        let mut hold = if matches!(edit, LogEdit::Expire(_)) && name.split_scope().0 == crate::Scope::Current {
-            self.loose_timeout.take(&reference)?
+        let mut hold = if matches!(edit, LogEdit::Expire(_))
+            && name.split_scope().0 == crate::Scope::Current
+            && let Some(root) = self.linked_root()
+        {
+            self.loose_timeout.take_worktree(root, &reference, name, self.shared)?
         } else {
             self.loose_timeout.take_loose(&reference, name, false, self.shared)?
         };

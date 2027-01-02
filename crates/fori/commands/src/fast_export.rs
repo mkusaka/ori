@@ -180,7 +180,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if opts.paths.is_none() {
         for (i, &arg) in opts.args.iter().enumerate() {
-            if !matches!(arg, b"--all" | b"--branches" | b"--tags" | b"--remotes") && arg.starts_with(b"-") {
+            if opts.literal_after.is_none_or(|start| i < start)
+                && !matches!(arg, b"--all" | b"--branches" | b"--tags" | b"--remotes")
+                && arg.starts_with(b"-")
+            {
                 return crate::help::usage_error(b"fast-export");
             }
             if crate::rev_parse::implicit_path(ctx, arg)? {

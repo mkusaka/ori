@@ -278,6 +278,18 @@ impl<H: HashKind> Retained<H> {
         if index.metadata.is_none() {
             return Ok(());
         }
+        // Recursive checkout leaves a disconnected child with an empty index
+        // and a valid empty-tree cache. Do not treat it like staged deletions
+        // or accept it if there are other index extensions to preserve.
+        if index.index.is_empty()
+            && let Some(cache) = index.index.extension(b"TREE")
+            && index.index.as_bytes().len() == 12 + 8 + cache.len() + H::LEN
+            && index.index.original_bytes() == index.index.as_bytes()
+            && index.index.cache_tree()?.and_then(|tree| tree.valid)
+                == Some((0, fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?))
+        {
+            return index.index.verify_checksum();
+        }
         for slot in index.index.slots() {
             let entry = index.index.entry(slot)?;
             if entry.stage != 0 || entry.flags.skip_worktree || entry.flags.assume_valid || entry.flags.intent_to_add {

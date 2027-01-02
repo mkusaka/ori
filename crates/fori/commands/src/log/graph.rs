@@ -28,7 +28,8 @@ pub(crate) struct Graph<H: HashKind> {
     color: usize,
     limit: usize,
     prior: usize,
-    spreading: bool,
+    // Whether a visible post-merge row added edges, if it is the latest row.
+    spreading: Option<bool>,
     last: Vec<Option<usize>>,
     separate: bool,
     skipped: bool,
@@ -81,7 +82,7 @@ impl<H: HashKind> Graph<H> {
             colors,
             limit: if settings.limit == 0 { usize::MAX } else { settings.limit },
             prior: 0,
-            spreading: false,
+            spreading: None,
             last: Vec::new(),
             separate: false,
             skipped: false,
@@ -172,7 +173,7 @@ impl<H: HashKind> Graph<H> {
             self.peek = None;
             self.prior = 0;
             self.last.clear();
-            self.spreading = false;
+            self.spreading = None;
             for (i, line) in body.split_inclusive(|&c| c == b'\n').enumerate() {
                 out.extend_from_slice(prefix);
                 if i == 0 {
@@ -296,7 +297,7 @@ impl<H: HashKind> Graph<H> {
         if std::mem::take(&mut self.separate) && !self.skipped && (at + 1 >= size || dashes == 0) && connector.is_none()
         {
             self.last.clear();
-            self.spreading = false;
+            self.spreading = None;
             let mut row = Row::default();
             for (i, lane) in self.lanes.iter().enumerate() {
                 if i >= self.limit {
@@ -324,7 +325,7 @@ impl<H: HashKind> Graph<H> {
                         row.truncate();
                         break;
                     }
-                    let slant = i > at && (n > 0 || self.spreading && i > self.prior);
+                    let slant = i > at && (n > 0 || self.spreading.is_some() && i > self.prior);
                     self.edge(&mut row, lane.color, if slant { b'\\' } else { b'|' });
                     row.spaces(1 + if i == at { n } else { 0 });
                 }
@@ -363,7 +364,7 @@ impl<H: HashKind> Graph<H> {
                 break;
             } else if let Some(lane) = self.lanes.get(i) {
                 let c = if i > at && added > 0 {
-                    if added > 1 || self.spreading && i > self.prior { b'\\' } else { b'|' }
+                    if added > 1 || self.spreading == Some(true) && i > self.prior { b'\\' } else { b'|' }
                 } else if self.last.get(i * 2 + 1) == Some(&Some(i))
                     && route.get(i * 2).copied().flatten().is_none_or(|n| n < i)
                 {
@@ -391,8 +392,9 @@ impl<H: HashKind> Graph<H> {
         emit(row.finish(width));
         self.prior = at;
         self.last.clear();
-        self.spreading = merge && (at < self.limit || destinations.first().is_some_and(|&n| n < self.limit));
-        if self.spreading {
+        let post_merge = merge && (at < self.limit || destinations.first().is_some_and(|&n| n < self.limit));
+        self.spreading = post_merge.then_some(added > 0);
+        if post_merge {
             let mut row = Row::default();
             let mut bridge = None;
             'outer: for i in 0..size {
@@ -455,7 +457,7 @@ impl<H: HashKind> Graph<H> {
             budget -= 1;
             let jump = self.collapse(&mut route)?;
             self.last.clone_from(&route);
-            self.spreading = false;
+            self.spreading = None;
             let mut row = Row::default();
             let mut horizontal = false;
             for (pos, slot) in route.iter_mut().enumerate() {
@@ -555,6 +557,20 @@ fn octopus_expansion_continues_preceding_post_merge_lanes() -> Result<()> {
     out.clear();
     graph.draw(oid(2), &[oid(5), oid(6), oid(7)], b'*', b"", Some(b"two\n"), &mut out)?;
     assert!(out.starts_with(b"| | \\"), "{}", String::from_utf8_lossy(&out));
+    Ok(())
+}
+
+#[test]
+fn first_line_of_a_two_parent_merge_keeps_unshifted_lanes_vertical() -> Result<()> {
+    use fori_core::Sha1;
+    let oid = |n| Id::<Sha1>::from_bytes(&[n; 20]).expect("SHA-1 width");
+    let mut graph = Graph::new(&Settings::default(), false, None);
+    graph.lanes = (1..=3).map(|n| Lane { id: oid(n), merged: false, color: 0 }).collect();
+    let mut out = Vec::new();
+    graph.draw(oid(1), &[oid(4), oid(2)], b'*', b"", Some(b"one\n"), &mut out)?;
+    out.clear();
+    graph.draw(oid(2), &[oid(5), oid(6)], b'*', b"", Some(b"two\n"), &mut out)?;
+    assert!(out.starts_with(b"| * |"), "{}", String::from_utf8_lossy(&out));
     Ok(())
 }
 

@@ -1818,7 +1818,8 @@ fn render<'s, H: HashKind>(
                 let fmt = list.pretty.as_ref().unwrap_or(&plain);
                 let encoding = commit.encoding();
                 let mut fields = crate::log::signatures::Fields::new(ctx, raw);
-                let raw = codec.convert(encoding, raw, &mut converted)?;
+                let custom = fmt.custom().is_some();
+                let raw = codec.pretty_input(custom, encoding, raw, &mut converted)?;
                 let entry = crate::pretty::Entry {
                     id: *id,
                     raw,
@@ -1847,6 +1848,9 @@ fn render<'s, H: HashKind>(
                     // Git emits the commit prefix before verifying the pretty fields.
                     ctx.out.write_all(&bytes).map_err(output_error)?;
                     return Err(error);
+                }
+                if custom {
+                    codec.recode_pretty(&mut formatted, 0);
                 }
                 if oneline || !formatted.is_empty() {
                     bytes.extend_from_slice(&formatted);

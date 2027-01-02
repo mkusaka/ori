@@ -559,6 +559,22 @@ def repack(r):
     yield step('fsck', '--unreachable')
 
 
+def repack_loosen_age(r):
+    seed(r)
+    data = b'only in the old pack'
+    oid = r.setup('hash-object', '-w', '--stdin', data=data).strip().decode()
+    pack = r.setup('pack-objects', '.git/objects/pack/pack', data=(oid + '\n').encode()).strip().decode()
+    r.setup('prune-packed')
+    old_pack = r.root / '.git/objects/pack' / f'pack-{pack}.pack'
+    old_loose = r.root / '.git/objects' / oid[:2] / oid[2:]
+    os.utime(old_pack, (1600000000, 1600000000))
+    assert not old_loose.exists()
+    yield step('repack', '-Adn')
+    assert old_loose.stat().st_mtime == 1600000000
+    assert not old_pack.exists()
+    assert r.setup('cat-file', 'blob', oid) == data
+
+
 def incremental_packed_tip(graph):
     def scenario(r):
         seed(r)
@@ -801,6 +817,28 @@ def maintain_refs(r):
     r.setup('commit-graph', 'verify')
 
 
+def expire_private_log(r):
+    r.setup('init', '-q', '--ref-format=files', '--object-format=' + r.algo, 'side')
+    r.setup('-C', 'side', 'commit', '--allow-empty', '-qm', 'record')
+    r.setup('-C', 'side', 'worktree', 'add', '-qb', 'copy', '../linked')
+    r.setup('-C', 'side', 'config', 'gc.reflogExpire', '2002-01-01')
+    r.env['GIT_COMMITTER_DATE'] = '@1000000000 +0000'
+    ref = 'refs/worktree/archive'
+    locations = [('side', r.root / 'side/.git'), ('linked', r.root / 'side/.git/worktrees/linked')]
+    for checkout, gitdir in locations:
+        for log in (gitdir / 'logs').rglob('*'):
+            if log.is_file():
+                log.unlink()
+        r.setup('-C', checkout, 'update-ref', '--create-reflog', ref, 'HEAD')
+        tip = gitdir / ref
+        tip.unlink()
+        tip.parent.rmdir()
+    yield step('-C', 'side', 'reflog', 'expire', '--all')
+    for _, gitdir in locations:
+        assert (gitdir / 'logs' / ref).read_bytes() == b''
+        assert not (gitdir / ref).exists()
+
+
 def maintain_auto(r):
     seed(r)
     r.setup('config', 'gc.auto', '6700')
@@ -1030,13 +1068,15 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify, 'upkeep.reverse-reader'
          'upkeep.graph-overflow': graph_overflow,
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
          'upkeep.offset-tables': offset_tables, 'upkeep.midx': midx, 'upkeep.midx-reader': midx_reader, 'upkeep.bitmap-errors': bitmap_errors,
-         'upkeep.repack': repack, 'upkeep.local-repack': local_repack, 'upkeep.prune': prune,
+         'upkeep.repack': repack, 'upkeep.repack-loosen-age': repack_loosen_age,
+         'upkeep.local-repack': local_repack, 'upkeep.prune': prune,
          'upkeep.incremental-packed-tip': incremental_packed_tip(False),
          'upkeep.incremental-packed-tip-graph': incremental_packed_tip(True),
          'upkeep.prune-dry-packed-only': prune_dry_packed_only,
          'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,
          'upkeep.maintain-refs': maintain_refs, 'upkeep.maintain-register': register,
+         'upkeep.expire-private-log': expire_private_log,
          'upkeep.maintain-auto': maintain_auto, 'upkeep.commit-auto-fallback': commit_auto_fallback,
          'upkeep.modules-tree': special_file(b'.gitmodules', 'gitmodulesBlob'),
          'upkeep.attributes-tree': special_file(b'.gitattributes', 'gitattributesBlob'),

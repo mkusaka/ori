@@ -589,10 +589,21 @@ fn check_components(path: &Path, depth: usize, log: bool) -> Result<()> {
 // Retry only creation, never a transaction, an append or a hook. A peer can prune
 // an empty parent between mkdir and open, or replace it before the retry.
 fn create_in<T>(path: &Path, depth: usize, log: bool, shared: i32, create: impl Fn() -> Result<T>) -> Result<T> {
+    create_in_below(path, depth, log, shared, None, create)
+}
+
+fn create_in_below<T>(
+    path: &Path,
+    depth: usize,
+    log: bool,
+    shared: i32,
+    boundary: Option<&Path>,
+    create: impl Fn() -> Result<T>,
+) -> Result<T> {
     let mut retries = 3;
     loop {
         check_components(path, depth, log)?;
-        match parents(path, shared, None).and_then(|()| create()) {
+        match parents(path, shared, None, boundary).and_then(|()| create()) {
             Err(e) if retries > 0 && e.is_not_found() => retries -= 1,
             result => {
                 let value = result?;
@@ -607,18 +618,40 @@ impl crate::LockTimeout {
     pub(crate) fn take_loose(self, path: &Path, name: RefName<'_>, log: bool, shared: i32) -> Result<Lock> {
         create_in(path, depth(name, log), log, shared, || self.take(path))
     }
+
+    /// Create missing ref subdirectories, but never recreate a retired worktree.
+    pub(crate) fn take_worktree(self, root: &Path, path: &Path, name: RefName<'_>, shared: i32) -> Result<Lock> {
+        use std::os::unix::fs::MetadataExt;
+        if !path.starts_with(root) {
+            return Err(Error::invalid("reference outside worktree storage"));
+        }
+        let identity = || {
+            let m = root.symlink_metadata().map_err(|e| Error::io("inspect worktree reference root", root, e))?;
+            if !m.is_dir() {
+                return Err(Error::invalid("worktree reference root is not a directory"));
+            }
+            Ok((m.dev(), m.ino()))
+        };
+        let before = identity()?;
+        let lock = create_in_below(path, depth(name, false), false, shared, Some(root), || self.take(path))?;
+        if identity()? != before {
+            return Err(Error::invalid("worktree reference root changed"));
+        }
+        Ok(lock)
+    }
 }
 
-fn parents(path: &Path, shared: i32, mut rewrite: Option<&mut BranchRewrite>) -> Result<()> {
+fn parents(path: &Path, shared: i32, mut rewrite: Option<&mut BranchRewrite>, boundary: Option<&Path>) -> Result<()> {
     let parent = path.parent().ok_or_else(|| Error::invalid("missing reference parent"))?;
-    if shared == 0 && rewrite.is_none() {
+    if shared == 0 && rewrite.is_none() && boundary.is_none() {
         return fs::create_dir_all(parent).map_err(|e| Error::io("create reference directory", parent, e));
     }
     // Only adjust directories we create, never an existing ancestor or a
     // directory created by a concurrent writer after our existence check.
     let mut missing = Vec::new();
     for dir in parent.ancestors() {
-        if dir.as_os_str().is_empty()
+        if boundary == Some(dir)
+            || dir.as_os_str().is_empty()
             || dir.try_exists().map_err(|e| Error::io("inspect reference directory", dir, e))?
         {
             break;
@@ -1823,9 +1856,9 @@ impl<H: HashKind> Files<H> {
                         && let Some(pair) = &mut prepared.rewrite
                     {
                         // Track only directories we actually created, including the backup namespace.
-                        parents(&path, self.shared, Some(pair))?;
+                        parents(&path, self.shared, Some(pair), None)?;
                         if creates(tx.logs, name.as_bytes()) {
-                            parents(&self.path(name, true)?, self.shared, Some(pair))?;
+                            parents(&self.path(name, true)?, self.shared, Some(pair), None)?;
                         }
                     } else {
                         prepared.created.remember(&path, name)?;
