@@ -67,6 +67,15 @@ pub(crate) fn scan_workers(layout: &fori_repo::Layout, files: usize) -> ScanWork
     }
 }
 
+pub(crate) fn listing_workers(layout: &fori_repo::Layout, files: usize) -> ScanWorkers {
+    let mut workers = scan_workers(layout, files);
+    if cfg!(target_os = "macos") && files >= 32768 && layout.git_dir == layout.common_dir {
+        // Listing and metadata waits benefit more than a tracked-only scan.
+        workers.jobs = fori_core::threads(6);
+    }
+    workers
+}
+
 #[cfg(target_os = "macos")]
 fn lead_scan(common: &std::path::Path) -> Option<OwnedFd> {
     use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};

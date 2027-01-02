@@ -917,6 +917,7 @@ fn scan_inner<H: HashKind>(
     empty: Option<&mut crate::Paths>,
     scope: ScanScope<'_>,
 ) -> Result<Scan> {
+    let _phase = fori_core::trace::region("worktree", "scan");
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open worktree", root, e.into()))?;
@@ -975,7 +976,11 @@ fn listing_scoped<H: HashKind>(
     let mut walk = Walk::new(repo, index, untracked, rules)?;
     walk.scope = scope;
     walk.empty = empty.as_ref().map(|_| crate::Paths::default());
-    let workers = crate::tracked::scan_workers(&repo.layout, index.len());
+    let workers = if scope.active() {
+        crate::tracked::scan_workers(&repo.layout, index.len())
+    } else {
+        crate::tracked::listing_workers(&repo.layout, index.len())
+    };
     walk.visit(fd, &mut dirs, &mut tracked, 0, workers.jobs)?;
     if let (Some(output), Some(mut dirs)) = (empty, walk.empty) {
         dirs.sort();
@@ -1087,7 +1092,11 @@ fn image_walk<'a, H: HashKind>(
     walk.local_rules = local_rules;
     walk.cache = cache.as_ref().map(|c| c.fork());
     walk.only_tracked = cache.is_none() && listing.is_none() && !scope.active();
-    let workers = crate::tracked::scan_workers(&repo.layout, image.len());
+    let workers = if scope.active() {
+        crate::tracked::scan_workers(&repo.layout, image.len())
+    } else {
+        crate::tracked::listing_workers(&repo.layout, image.len())
+    };
     walk.visit(fd, &mut dirs, &mut tracked, 0, workers.jobs)?;
     if let (Some(cache), Some(next)) = (cache, walk.cache) {
         cache.join(next)

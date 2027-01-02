@@ -832,7 +832,7 @@ pub(super) fn selected_with_blobs<H: HashKind>(
     base: Snapshot<H>,
     specs: &[Vec<u8>],
     removed: &[Vec<u8>],
-    blobs: Option<&mut crate::commit::summary::Blobs<H>>,
+    blobs: Option<&mut crate::commit::summary::Bodies<H>>,
 ) -> Result<(working::LockedIndex<H>, Updates<H>)> {
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse &= removed.is_empty();
@@ -990,7 +990,7 @@ fn plan<H: HashKind>(
     specs: &[Vec<u8>],
     preview: Option<fori_work::Scan>,
     mut watch: crate::monitor::Observation,
-    mut blobs: Option<&mut crate::commit::summary::Blobs<H>>,
+    mut blobs: Option<&mut crate::commit::summary::Bodies<H>>,
     held: Option<working::Reservation>,
     review: Option<IndexReview<'_, H>>,
 ) -> Result<(working::Reservation, Updates<H>, ExitStatus)> {

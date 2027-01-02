@@ -1486,6 +1486,7 @@ fn create_inner<H: HashKind>(
     }
     // The reference transaction can run user code. A fresh reset or checkout
     // would otherwise adopt edits made after the saved trees were built.
+    let _phase = fori_core::trace::region("stash", "cleanup");
     verify_saved(ctx, stash)?;
     if !snapshot.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("index changed after saving stash"));

@@ -128,8 +128,16 @@ pub fn scan_pages<H: HashKind>(
     let mut emit = |part: &[Slot]| {
         stats.resize(part.len(), None);
         {
+            let _phase = fori_core::trace::region("worktree", "probe-page");
             let workers = scan_workers(&repo.layout, part.len());
-            probe(image, &fd, part, &mut stats, workers.jobs)?;
+            let jobs = if cfg!(target_os = "linux") && matches!(selection, Selection::All(Untracked::No)) {
+                // Full tracked pages saturate metadata lookup before sixteen
+                // workers; the wider budget adds CPU without useful overlap.
+                workers.jobs.min(8)
+            } else {
+                workers.jobs
+            };
+            probe(image, &fd, part, &mut stats, jobs)?;
         }
         consume(FactsPage { slots: part, stats: &stats, paths: &paths, range: 0..0 })
     };

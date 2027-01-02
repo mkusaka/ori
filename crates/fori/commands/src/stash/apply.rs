@@ -4,7 +4,6 @@ use super::{
 use crate::{
     effects::index::{Action, LockedIndex, Updates},
     merge,
-    restore::Leaves,
 };
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -153,6 +152,7 @@ pub(super) fn run<H: HashKind>(
         return Ok(ExitStatus::Fatal);
     }
     if verb != b"drop" {
+        let preflight = fori_core::trace::region("stash", "apply-preflight");
         let super::Validated { parent, base, staged, extra, .. } = commit;
         let extra = extra.map(|id| revision::tree(&objects, id, &mut Vec::new())).transpose()?;
         let mut local = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -207,11 +207,19 @@ pub(super) fn run<H: HashKind>(
         }
         let rerere = crate::rerere::enabled(ctx)?;
         let mut options = merge::settings(&ctx.repo.config)?;
-        // sparse_apply checked every checkout delta against the exact base.
-        // Only untracked files still need a whole-tree conversion check.
-        for tree in [(!sparse).then_some(commit.tree), (!sparse).then_some(staged), extra].into_iter().flatten() {
+        // The merge preflight checks the actual checkout delta before installing
+        // it. Only a branch switch can publish earlier; --index and untracked
+        // restoration have separate targets not covered by that merge.
+        if !sparse && branch.is_some() {
+            crate::checkout_index::preflight_tree(ctx, &objects, commit.tree)?;
+        }
+        if !sparse && (index || branch.is_some()) {
+            crate::checkout_index::preflight_tree(ctx, &objects, staged)?;
+        }
+        if let Some(tree) = extra {
             crate::checkout_index::preflight_tree(ctx, &objects, tree)?;
         }
+        drop(preflight);
         if let Some(branch) = branch {
             let args = [OsString::from("-b"), branch.clone(), OsString::from(parent.hex().as_str())];
             let status = crate::switch::checkout(ctx, &args)?;
@@ -248,14 +256,18 @@ pub(super) fn run<H: HashKind>(
             checked.publish(ctx)?;
             ctx.line(b"Already up to date.")?;
         } else {
+            let merge = fori_core::trace::region("stash", "merge");
             let (result, _) =
                 merge::integrate(ctx, &objects, merge::Input::Trees([base, ours, commit.tree]), &options)?;
+            drop(merge);
             let mut messages = Vec::new();
             if !quiet {
                 let [_, ours, theirs] = options.labels;
                 merge::display(&mut messages, &result.plan, [ours, theirs], false)?;
             }
+            let phase = fori_core::trace::region("stash", "checkout");
             let installed = merge::checkout::publish(ctx, &objects, ours, &result, options.labels)?;
+            drop(phase);
             if installed {
                 ctx.out.write_all(&messages).map_err(crate::output_error)?;
             }
@@ -372,22 +384,47 @@ pub(super) fn run<H: HashKind>(
 // Keep newly added files staged; restore old index entries (including
 // deleted paths) with invalidated stat information for changed contents.
 pub(crate) fn unstage<H: HashKind>(ctx: &Context<'_>, store: &Store<'_, H>, tree: Id<H>) -> Result<()> {
+    let _phase = fori_core::trace::region("stash", "restore-index");
     let lock = LockedIndex::<H>::take(ctx)?;
     let index = &ctx.repo.layout.index_file;
     let original = lock.base().metadata.as_ref().map(crate::prune_packed::Stamp::from_metadata);
     let write = |lock: LockedIndex<H>| {
         let base = lock.base();
-        let saved = Leaves::explicit(&store.materialize(ctx)?, Some(tree), &base.index)?;
         let mut updates = Updates::for_image(base);
-        let mut cursor = base.index.cursor();
-        let mut n = 0;
-        while let Some((path, item)) = saved.get(n)? {
-            n = n.saturating_add(1);
-            if cursor.get(path, 0)?.is_some_and(|entry| entry.id == item.id && entry.mode == item.mode) {
-                continue;
-            }
-            updates.push(path, Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
+        let trees = store.materialize(ctx)?;
+        if base.index.extension(b"sdir").is_none() && trees.can_skip_subtrees() {
+            // Like do_diff_cache, skip intact cache-tree ranges, but leave
+            // new entries staged and verify the index again before replacing it.
+            fori_diff::staged(&trees, Some(tree), &base.index, fori_diff::Intent::Show, |change| {
+                if let Some(item) = change.before {
+                    updates.push(
+                        change.path,
+                        Action::Stage(0, item.id, item.mode, Default::default(), Default::default()),
+                    );
+                }
+                Ok(())
+            })?;
+            return lock.check(ctx, updates)?.publish(ctx);
         }
+        let mut cursor = base.index.cursor();
+        let mut dirs = base.index.cursor();
+        crate::read_tree::unpack_except(
+            &trees,
+            Some(tree),
+            |path, item| {
+                if !cursor.get(path, 0)?.is_some_and(|entry| entry.id == item.id && entry.mode == item.mode) {
+                    updates.push(path, Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
+                }
+                Ok(())
+            },
+            |dir, id| {
+                let Some(entry) = dirs.get(dir, 0)? else { return Ok(false) };
+                if entry.id != id {
+                    return Err(Error::unsupported("checkout changes collapsed directory"));
+                }
+                Ok(true)
+            },
+        )?;
         lock.check(ctx, updates)?.publish(ctx)
     };
     let result = write(lock);

@@ -534,6 +534,11 @@ impl<H: HashKind> Transaction<'_, H> {
         self.commit_with(|_| None)
     }
 
+    /// Read-only access to trees already named by this transaction.
+    pub fn tree_drafts(&self) -> impl Iterator<Item = (Id<H>, &[u8])> {
+        self.trees.0.iter().map(|(id, bytes)| (*id, bytes.as_slice()))
+    }
+
     /// Publish while the caller still has the bytes needed to recover a pruned name.
     pub fn commit_one(self, id: Id<H>, kind: ObjectKind, data: &[u8]) -> Result<()> {
         self.commit_with(|key| (*key == id).then_some((kind, data)))

@@ -32,6 +32,7 @@ impl<H: HashKind, T> BlobPage<H, T> {
         if self.rows.is_empty() {
             return Ok(());
         }
+        let _phase = fori_core::trace::region("odb", "stage-blobs");
         let input: Vec<_> = self.rows.iter().map(|(_, bytes, old)| (bytes.as_slice(), *old)).collect();
         let ids = transaction.write_blobs(&input)?;
         for ((meta, data, _), id) in self.rows.drain(..).zip(ids) {
@@ -465,7 +466,18 @@ pub(super) fn build_trees<H: HashKind>(
     objects: &ObjectStore<H>,
     plan: &fori_index::Splice<'_, H>,
 ) -> Result<(Id<H>, Vec<u8>)> {
+    build_trees_with(objects, plan, |_, _| {})
+}
+
+pub(super) fn build_trees_with<H: HashKind>(
+    objects: &ObjectStore<H>,
+    plan: &fori_index::Splice<'_, H>,
+    mut remember: impl FnMut(Id<H>, &[u8]),
+) -> Result<(Id<H>, Vec<u8>)> {
     let pending = prepare_trees(objects, plan)?;
+    for (id, bytes) in pending.objects.tree_drafts() {
+        remember(id, bytes);
+    }
     pending.objects.commit()?;
     Ok((pending.root, pending.payload))
 }

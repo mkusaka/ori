@@ -12,6 +12,7 @@ use std::{
     process::Command,
 };
 fn random_ignores(repo: &Repository, index: &Index<Sha1>, run: impl Fn(&[&str]) -> Vec<u8>, mut seed: u32) {
+    assert!(fs::create_dir_all(".git/info").is_ok());
     let patterns = [
         "*.txt",
         "*.bin",
@@ -114,6 +115,20 @@ fn porcelain() {
         );
     }
     let repo = Repository::discover(Path::new("."), &[]).unwrap();
+    let image = fori_index::Image::<Sha1>::open_for_scan(fs::read(".git/index").unwrap(), Default::default(), |_| {
+        unreachable!("ordinary index fixture")
+    })
+    .unwrap();
+    let mut pages = Vec::new();
+    fori_work::scan_pages(&repo, &image, fori_work::Selection::All(Untracked::No), |page| {
+        pages.extend(page.tracked().map(|(_, fact)| match fact {
+            fori_work::Observation::Missing => None,
+            fori_work::Observation::Present(stat) => Some(stat),
+        }));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(pages, scan(&repo, &index, Untracked::No).unwrap().tracked);
     assert_eq!(fori_core::file_threads(index.len()), 1);
     for dir in ["tracked/empty", "blank/leaf", "hidden", "occupied"] {
         fs::create_dir_all(dir).unwrap();

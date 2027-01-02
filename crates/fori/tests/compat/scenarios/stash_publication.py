@@ -1,4 +1,6 @@
 """Verify ordinary stash publication, including no-op and repeated updates."""
+import os
+
 from . import seed, step
 
 
@@ -62,7 +64,24 @@ def cleanup(r, options):
     yield step('status', '--porcelain=v2')
 
 
+def pop_leaves_unrelated_encoding_alone(r):
+    seed(r)
+    r.write('untouched', b'original\n')
+    os.utime(r.root/'untouched', (1234567890, 1234567890))
+    r.setup('add', 'untouched')
+    r.setup('commit', '-qm', 'keep a separate file')
+    r.write('.gitattributes', b'untouched working-tree-encoding=unsupported-encoding\n')
+    r.setup('add', '.gitattributes')
+    r.setup('commit', '-qm', 'set encoding for other files')
+    r.write('a', b'from stash\n')
+    r.setup('stash', 'push', '-qm', 'save one path')
+    yield step('stash', 'pop', '-q')
+    assert (r.root/'a').read_bytes() == b'from stash\n'
+    assert (r.root/'untouched').read_bytes() == b'original\n'
+
+
 cases = {
+    'stash.publication-unused-encoding': pop_leaves_unrelated_encoding_alone,
     'stash.publication-repeat': repeated,
     'stash.publication-import': lambda r: transfer(r, 'normal'),
     'stash.publication-duplicate': lambda r: transfer(r, 'duplicate'),

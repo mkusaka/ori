@@ -132,12 +132,12 @@ fn prepare_with_blobs<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
     all: bool,
-    blobs: Option<&mut summary::Blobs<H>>,
+    mut blobs: Option<&mut summary::Bodies<H>>,
 ) -> Result<Candidate<H>> {
     let snapshot = Snapshot::<H>::read_for_scan(&ctx.repo.layout.index_file)?;
     let scan_phase = fori_core::trace::region("commit", "scan");
     let (locked, updates) = if all {
-        add::selected_with_blobs(ctx, snapshot, &[], &[], blobs)?
+        add::selected_with_blobs(ctx, snapshot, &[], &[], blobs.as_deref_mut())?
     } else {
         let base = &snapshot;
         let mut previous = None;
@@ -174,7 +174,10 @@ fn prepare_with_blobs<H: HashKind>(
     };
     let mut checked = if all { locked.check(ctx, updates)? } else { locked.check_observed(ctx, updates)? };
     drop(scan_phase);
-    let tree = checked.tree(ctx, objects)?;
+    let tree = match blobs {
+        Some(bodies) => checked.tree_with(ctx, objects, |id, data| bodies.remember(id, data))?,
+        None => checked.tree(ctx, objects)?,
+    };
     let _index = fori_core::trace::region("commit", "index-write");
     let held = if all {
         Some(checked.close(ctx)?)
@@ -786,7 +789,7 @@ fn record<H: HashKind>(
     } else {
         editor::Draft::default()
     };
-    let mut blobs = summary::Blobs::default();
+    let mut blobs = summary::Bodies::default();
     let (mut candidate, temporary) = if opts.patch || opts.interactive {
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let selected = if opts.patch {

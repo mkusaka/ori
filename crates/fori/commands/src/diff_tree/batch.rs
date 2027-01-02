@@ -113,6 +113,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
         out: &mut Render,
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
+        let _phase = fori_core::trace::region("diff", "render");
         let workers = parallel::workers(q, opts);
         // Worker-local renderers do not own the remerge conflict headers.
         if workers > 1 && !out.remerge_order && out.conflicts.is_empty() {

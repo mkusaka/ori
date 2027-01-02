@@ -574,6 +574,7 @@ fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
 }
 
 fn write(ctx: &Context<'_>, lock: &mut Lock, bytes: &[u8]) -> Result<()> {
+    let _phase = fori_core::trace::region("index", "write");
     lock.write_all(bytes).map_err(|e| Error::io("write index", lock.path(), e))?;
     let storage = ctx.storage()?;
     if storage.fsync_index {
@@ -695,9 +696,18 @@ pub(crate) struct CheckedIndex<H: HashKind> {
 
 impl<H: HashKind> CheckedIndex<H> {
     pub(crate) fn tree(&mut self, ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<Id<H>> {
+        self.tree_with(ctx, objects, |_, _| {})
+    }
+
+    pub(crate) fn tree_with(
+        &mut self,
+        ctx: &Context<'_>,
+        objects: &fori_odb::ObjectStore<H>,
+        remember: impl FnMut(Id<H>, &[u8]),
+    ) -> Result<Id<H>> {
         let previous = self.encoded.take();
         let (tree, encoded) = self.updates.splice(ctx, &self.base, |plan| {
-            let (tree, payload) = crate::stage::build_trees(objects, plan)?;
+            let (tree, payload) = crate::stage::build_trees_with(objects, plan, remember)?;
             let encoded = if !self.updates.is_empty() || self.base.index.extension(b"TREE") != Some(payload.as_slice())
             {
                 let mut bytes = previous.unwrap_or_else(fori_index::buffers::take_bytes);
