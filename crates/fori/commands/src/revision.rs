@@ -423,7 +423,7 @@ pub(super) fn tree_id<H: HashKind>(kind: ObjectKind, id: Id<H>, buf: &[u8]) -> R
 }
 
 fn peel<H: HashKind>(
-    objects: &ObjectStore<H>,
+    read: &mut impl FnMut(&Id<H>, &mut Vec<u8>) -> Result<ObjectKind>,
     replacements: &Overrides<H>,
     mut id: Id<H>,
     expression: Option<&[u8]>,
@@ -434,7 +434,7 @@ fn peel<H: HashKind>(
     for _ in 0..64 {
         // The replacement supplies bytes, not the name printed for ^0.
         let physical = replacements.resolve(id)?;
-        let kind = objects.read(&physical, buf)?;
+        let kind = read(&physical, buf)?;
         if kind == ObjectKind::Commit {
             on_commit(id)?;
         }
@@ -473,14 +473,14 @@ fn peel<H: HashKind>(
 }
 
 fn parent<H: HashKind>(
-    objects: &ObjectStore<H>,
+    read: &mut impl FnMut(&Id<H>, &mut Vec<u8>) -> Result<ObjectKind>,
     replacements: &Overrides<H>,
     id: Id<H>,
     n: usize,
     buf: &mut Vec<u8>,
     on_commit: &mut impl FnMut(Id<H>) -> Result<()>,
 ) -> Result<Id<H>> {
-    let id = peel(objects, replacements, id, None, b"commit", buf, on_commit)?;
+    let id = peel(read, replacements, id, None, b"commit", buf, on_commit)?;
     let Some(index) = n.checked_sub(1) else { return Ok(id) };
     if let Some(parents) = replacements.parents(id) {
         return parents.get(index).copied().ok_or_else(missing);
@@ -883,6 +883,31 @@ fn resolve_tracking<H: HashKind>(
         owned = ctx.objects()?;
         &owned
     };
+    // Only rev-parse can use graph positions for a long first-parent peel.
+    // The endpoint still goes through the ordinary peel.
+    if let Source::Parse(loaded, _, Logs::Listing) = &mut source
+        && path.is_none()
+        && ctx.repo.local_env("GIT_COMMIT_GRAPH_PARANOIA").is_none()
+        && let Some(digits) = suffix.strip_prefix(b"~").and_then(|tail| tail.strip_suffix(b"^{tree}"))
+        && !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+        && let depth = number(digits)?
+        && depth > 1
+    {
+        let graph = crate::ranges::commit_graph(ctx, &replacements)?;
+        **loaded = true;
+        if let Some(id) = graph.and_then(|graph| graph.nth_first_parent(rev.id, depth)) {
+            rev.id = id;
+            suffix = b"^{tree}";
+        }
+    }
+    // Pin only read-only rev-parse's pack snapshot. Writers keep the
+    // shared resolver's fresh-descriptor checks and verified object reads.
+    let mut reader = matches!(source, Source::Parse(_, _, Logs::Listing)).then(|| objects.reader());
+    let mut read = |id: &Id<H>, buf: &mut Vec<u8>| match reader.as_mut() {
+        Some(reader) => reader.read(id, buf),
+        None => objects.read(id, buf),
+    };
     let mut buf = Vec::new();
     let report_peel = report || matches!(source, Source::Parse(..));
     let mut on_commit = |id| {
@@ -905,10 +930,10 @@ fn resolve_tracking<H: HashKind>(
             suffix = rest;
             let expression = if report_peel { spec.strip_suffix(suffix) } else { None };
             rev.id = if let Some(pattern) = want.strip_prefix(b"/") {
-                let tip = peel(objects, &replacements, rev.id, expression, b"commit", &mut buf, &mut |_| Ok(()))?;
+                let tip = peel(&mut read, &replacements, rev.id, expression, b"commit", &mut buf, &mut |_| Ok(()))?;
                 search(ctx, objects, Some(tip), pattern)?
             } else {
-                peel(objects, &replacements, rev.id, expression, want, &mut buf, &mut on_commit)?
+                peel(&mut read, &replacements, rev.id, expression, want, &mut buf, &mut on_commit)?
             };
             continue;
         }
@@ -916,8 +941,10 @@ fn resolve_tracking<H: HashKind>(
         let (count, rest) = tail.split_at(digits);
         let n = if count.is_empty() { 1 } else { number(count)? };
         match op {
-            b'^' => rev.id = parent(objects, &replacements, rev.id, n, &mut buf, &mut on_commit)?,
-            b'~' if n == 0 => rev.id = peel(objects, &replacements, rev.id, None, b"commit", &mut buf, &mut on_commit)?,
+            b'^' => rev.id = parent(&mut read, &replacements, rev.id, n, &mut buf, &mut on_commit)?,
+            b'~' if n == 0 => {
+                rev.id = peel(&mut read, &replacements, rev.id, None, b"commit", &mut buf, &mut on_commit)?;
+            }
             b'~' => {
                 // A replacement may point back into its own ancestry.
                 let mut seen = std::collections::HashMap::new();
@@ -932,7 +959,7 @@ fn resolve_tracking<H: HashKind>(
                             break;
                         }
                     }
-                    rev.id = parent(objects, &replacements, rev.id, 1, &mut buf, &mut on_commit)?;
+                    rev.id = parent(&mut read, &replacements, rev.id, 1, &mut buf, &mut on_commit)?;
                     remaining -= 1;
                 }
             }
@@ -946,7 +973,7 @@ fn resolve_tracking<H: HashKind>(
     }
     if let Some(path) = path {
         let path = revision_path(ctx, path)?;
-        rev.id = peel(objects, &replacements, rev.id, None, b"tree", &mut buf, &mut |_| Ok(()))?;
+        rev.id = peel(&mut read, &replacements, rev.id, None, b"tree", &mut buf, &mut |_| Ok(()))?;
         let mut parts = path.split(|b| *b == b'/').peekable();
         while let Some(part) = parts.next() {
             if part.is_empty() {

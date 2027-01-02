@@ -1075,6 +1075,26 @@ second fori built with `-p fori -p fori-odb --features fori-odb/inflate-count`.
 This build appends decoder output sizes to `FORI_INFLATE_LOG` in the separate
 pass. The ordinary binary supplied with `--b` is used for all other metrics.
 A dash means no counter event was recorded; it does not mean zero.
+
+**Compare two commits on one Linux runner.**
+
+From `crates/fori`, run:
+
+```sh
+printf '%s\n' 'repack -d' 'fsck --connectivity-only' 'rev-list --objects --all --count' \
+  'write-tree' 'rev-parse HEAD~100^{tree}' > rows.txt
+bash bench/compare_commits.sh BEFORE AFTER "$FORI_GIT" ../.. \
+  --rows rows.txt --json compare.json --trace-dir traces
+```
+
+Use a full checkout containing both commits and a local Git reference binary.
+The script builds ordinary releases serially, then rotates Git, BEFORE and
+AFTER on the same disposable fixture with and without a commit-graph. It
+reports median user/system CPU separately from child-inclusive Cachegrind Ir
+(not hardware instructions). `--rows` accepts exact lines from `sweep.py`;
+`--filter` also works. `--trace-dir` records separate pack and Trace2 traces,
+and timed syscall traces when strace is installed. Trace runs are not CPU samples.
+
 For worktree grep, zero is reported only after a separate positive control:
 the same instrumented executable must inflate data for `grep -F needle HEAD
 -- bench-history`. Its `control_bytes_inflated` are not part of the count.

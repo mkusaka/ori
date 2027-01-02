@@ -6,11 +6,16 @@ import tempfile
 import unittest
 
 from many_worktrees import ROUNDS, reference_sample, run
-from sweep import GRAPHS, ROWS, row_name
+from sweep import GRAPHS, ROWS, instruction_total, row_name
 from sweep_summary import ARCHES, CALLS, SHARDS, joined
 
 
 class SweepResults(unittest.TestCase):
+    def test_cachegrind_counts_include_children(self):
+        self.assertEqual(13023, instruction_total(b'==1== I   refs:   12,023\n==2== I   refs:    1,000\n'))
+        with self.assertRaises(RuntimeError):
+            instruction_total(b'valgrind: error')
+
     def test_reference_retry_recovers_between_attempts_and_can_be_missing(self):
         attempted, recovered = [], []
 

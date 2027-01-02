@@ -85,7 +85,7 @@ fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Roots<Id<H>>) -> Result<()
 }
 
 pub(super) fn roots<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Id<H>>> {
-    Ok(plan_roots(ctx, store, false, &[])?.into_all())
+    Ok(plan_roots(ctx, store, false, &[], None)?.into_all())
 }
 
 /// Placement is not permission to expire. Git leaves operation-only objects
@@ -103,7 +103,7 @@ pub(super) fn mark_for_pack<H: HashKind>(
 ) -> Result<Vec<Id<H>>> {
     let Roots { ordinary: roots, operations } = {
         let _phase = fori_core::trace::region("fori-repack", "roots");
-        plan_roots(ctx, store, expire_logs, recent)?
+        plan_roots(ctx, store, expire_logs, recent, None)?
     };
     let _phase = fori_core::trace::region("fori-repack", "walk");
     let mode = if deleting { Bodies::Verified } else { Bodies::Headers };
@@ -124,13 +124,17 @@ pub(super) fn mark_unpacked<H: HashKind>(
     expire_logs: bool,
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
+    let packed = store.pack_membership()?;
+    let mut incremental = Incremental { packed: &packed, graph: None, index_trees: HashSet::new() };
     let roots = {
         let _phase = fori_core::trace::region("fori-repack", "incremental-roots");
-        plan_roots(ctx, store, expire_logs, &[])?.ordinary
+        plan_roots(ctx, store, expire_logs, &[], Some(&mut incremental))?.ordinary
     };
     let _phase = fori_core::trace::region("fori-repack", "incremental-walk");
-    let packed = store.pack_membership()?;
-    expand(store, roots, seen, Bodies::Headers, None, Some(&packed))
+    if ctx.repo.config.boolean("core.commitgraph", true)? {
+        incremental.graph = fori_history::Graph::open_for_repack(&ctx.repo.layout.objects_dir);
+    }
+    expand(store, roots, seen, Bodies::Headers, None, Some(&incremental))
 }
 
 pub(super) fn mark_shallow<H: HashKind>(
@@ -141,7 +145,7 @@ pub(super) fn mark_shallow<H: HashKind>(
     recent: &[Id<H>],
 ) -> Result<Vec<Id<H>>> {
     let boundaries = repack_boundaries(ctx, stamp)?;
-    let Roots { ordinary: roots, operations } = plan_roots(ctx, store, false, recent)?;
+    let Roots { ordinary: roots, operations } = plan_roots(ctx, store, false, recent, None)?;
     let ids = expand(store, roots, seen, Bodies::VerifiedPack, Some(&boundaries), None)?;
     for id in expand(store, operations, seen, Bodies::Verified, Some(&boundaries), None)? {
         seen.remove(&id);
@@ -185,13 +189,16 @@ fn plan_roots<H: HashKind>(
     store: &ObjectStore<H>,
     expire_logs: bool,
     recent: &[Id<H>],
+    mut incremental: Option<&mut Incremental<'_, H>>,
 ) -> Result<Roots<Id<H>>> {
     let mut roots = Roots::empty();
     for &id in recent {
         roots.record(Source::Recent, id);
     }
     // Roots of a repeated scan only add to those found before.
-    let scan = fsck::while_registered(&ctx.repo.layout, || read_roots(ctx, store, expire_logs, &mut roots));
+    let scan = fsck::while_registered(&ctx.repo.layout, || {
+        read_roots(ctx, store, expire_logs, &mut roots, incremental.as_deref_mut())
+    });
     roots.finish(scan)
 }
 
@@ -200,6 +207,7 @@ fn read_roots<H: HashKind>(
     store: &ObjectStore<H>,
     expire_logs: bool,
     roots: &mut Roots<Id<H>>,
+    mut incremental: Option<&mut Incremental<'_, H>>,
 ) -> Result<()> {
     let expiry = expire_logs.then(|| crate::reflog::expire::Policy::new(ctx, [None, None])).transpose()?;
     let mut history = None;
@@ -246,6 +254,17 @@ fn read_roots<H: HashKind>(
         }
         let index = dir.join("index");
         let mut visit = |id: Id<H>, kind: ObjectKind, source: fsck::IndexSource<'_>| {
+            if let Some(selection) = &mut incremental {
+                if kind == ObjectKind::Blob && (selection.packed)(&id)? {
+                    return Ok(());
+                }
+                if kind == ObjectKind::Tree {
+                    // Check the type when opening the tree, not also at discovery.
+                    selection.index_trees.insert(id);
+                    roots.record(Source::CacheTree, id);
+                    return Ok(());
+                }
+            }
             walk::checked_kind(kind as u8, reader.link_kind(&id).map(|actual| actual as u8), || {
                 Error::corrupt("object type disagrees with index")
             })?;
@@ -292,8 +311,12 @@ struct Boundaries<H: HashKind> {
     promisor: HashSet<Id<H>>,
 }
 
-/// Whether a commit is already in a pack.
-type Lookup<'a, H> = &'a dyn Fn(&Id<H>) -> Result<bool>;
+/// Only placement may omit packed leaves and use graph parents.
+struct Incremental<'a, H: HashKind> {
+    packed: &'a dyn Fn(&Id<H>) -> Result<bool>,
+    graph: Option<fori_history::Graph<H>>,
+    index_trees: HashSet<Id<H>>,
+}
 
 struct Walk<'a, H: HashKind, F> {
     seen: &'a mut HashSet<Id<H>>,
@@ -334,9 +357,9 @@ fn expand<H: HashKind>(
     seen: &mut HashSet<Id<H>>,
     bodies: Bodies,
     boundaries: Option<&Boundaries<H>>,
-    packed_commit: Option<Lookup<'_, H>>,
+    incremental: Option<&Incremental<'_, H>>,
 ) -> Result<Vec<Id<H>>> {
-    expand_with_receipt(store, pending, seen, bodies, boundaries, packed_commit, None)
+    expand_with_receipt(store, pending, seen, bodies, boundaries, incremental, None)
 }
 
 fn expand_with_receipt<H: HashKind>(
@@ -345,12 +368,12 @@ fn expand_with_receipt<H: HashKind>(
     seen: &mut HashSet<Id<H>>,
     bodies: Bodies,
     boundaries: Option<&Boundaries<H>>,
-    packed_commit: Option<Lookup<'_, H>>,
+    incremental: Option<&Incremental<'_, H>>,
     receipt: Option<&mut Option<ReadPack<H>>>,
 ) -> Result<Vec<Id<H>>> {
     let mut reader = store.reader();
     if matches!(bodies, Bodies::VerifiedPack) && !pending.is_empty() {
-        let track = receipt.is_some() && seen.is_empty() && boundaries.is_none() && packed_commit.is_none();
+        let track = receipt.is_some() && seen.is_empty() && boundaries.is_none() && incremental.is_none();
         reader.prepare_links(track)?;
     }
     // Prune queues the whole pack in physical order. Keep those reads
@@ -369,6 +392,15 @@ fn expand_with_receipt<H: HashKind>(
     let mut kinds = HashMap::new();
     let mismatch = || Error::corrupt("object type disagrees with traversal input");
     let links = |id, visited: &HashSet<Id<H>>, queued: &mut Option<HashSet<Id<H>>>, pending: &mut Vec<Id<H>>| {
+        let index_tree = incremental.is_some_and(|selection| selection.index_trees.contains(&id));
+        if let Some(selection) = incremental
+            && !index_tree
+            && let Some(graph) = &selection.graph
+            && (selection.packed)(&id)?
+            && graph.repack_parents(id, pending)
+        {
+            return Ok(());
+        }
         let kind = if strict {
             let packed = reader.packed_link_kind(&id);
             // The checked header scan already classified this leaf. A GC
@@ -381,6 +413,8 @@ fn expand_with_receipt<H: HashKind>(
                 walk::checked_kind(expected as u8, Ok(kind as u8), mismatch)?;
             }
             kind
+        } else if incremental.is_some() {
+            reader.read_links(&id, &mut bytes)?
         } else {
             let kind = reader.header(&id)?.0;
             if walk::has_links(kind == ObjectKind::Blob) {
@@ -388,10 +422,15 @@ fn expand_with_receipt<H: HashKind>(
             }
             kind
         };
+        if index_tree {
+            walk::checked_kind(ObjectKind::Tree as u8, Ok(kind as u8), || {
+                Error::corrupt("object type disagrees with index")
+            })?;
+        }
         if walk::has_links(kind == ObjectKind::Blob) {
             let parents_only = kind == ObjectKind::Commit
-                && match packed_commit {
-                    Some(packed) => packed(&id)?,
+                && match incremental {
+                    Some(selection) => (selection.packed)(&id)?,
                     None => false,
                 };
             let promisor = boundaries.is_some_and(|b| b.promisor.contains(&id));
@@ -446,6 +485,19 @@ fn expand_with_receipt<H: HashKind>(
                 }
                 if visited.contains(&child) {
                     return true;
+                }
+                if let Some(selection) = incremental
+                    && kind == ObjectKind::Tree
+                    && expected == ObjectKind::Blob
+                {
+                    match (selection.packed)(&child) {
+                        Ok(true) => return true,
+                        Ok(false) => (),
+                        Err(err) => {
+                            error = Some(err);
+                            return false;
+                        }
+                    }
                 }
                 if queued.as_mut().is_none_or(|queued| queued.insert(child)) {
                     pending.push(child);
@@ -1462,7 +1514,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     // Git's dry run does not load reachability roots until seeing a loose
     // object. Keep write-side planning unchanged.
     let defer_roots = opts.dry && opts.expiry != 0 && opts.tips.is_empty();
-    let mut pending = if defer_roots { Roots::empty() } else { plan_roots(ctx, &store, false, &[])? };
+    let mut pending = if defer_roots { Roots::empty() } else { plan_roots(ctx, &store, false, &[], None)? };
     let shallow = ctx.repo.layout.common_dir.join("shallow");
     let prior = Stamp::get(&shallow)?;
     if horizon.as_ref().is_some_and(|h| h.shallow != prior) {
@@ -1515,7 +1567,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         Ok(())
     })?;
     if defer_roots && (loose != 0 || prior.is_some() || partial) {
-        let mut normal = plan_roots(ctx, &store, false, &[])?;
+        let mut normal = plan_roots(ctx, &store, false, &[], None)?;
         normal.ordinary.append(&mut pending.ordinary);
         normal.operations.append(&mut pending.operations);
         pending = normal;

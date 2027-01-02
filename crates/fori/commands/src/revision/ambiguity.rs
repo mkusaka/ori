@@ -54,7 +54,7 @@ impl Hint {
                 Some(ObjectKind::Commit) => true,
                 Some(ObjectKind::Tree) => matches!(self, Self::Treeish),
                 Some(ObjectKind::Tag) => super::peel(
-                    store,
+                    &mut |id, buf| store.read(id, buf),
                     &fori_history::Overrides::default(),
                     id,
                     None,

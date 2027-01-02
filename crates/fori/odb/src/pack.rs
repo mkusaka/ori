@@ -21,7 +21,7 @@ use entry::SIZE_BYTES;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use headers::Header;
 use ordered::Link;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry as CacheEntry};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -198,23 +198,19 @@ struct Base<H: HashKind> {
     offset: u64,
     kind: ObjectKind,
     data: Arc<Vec<u8>>,
-    used: u64,
+    recent: bool,
 }
 #[derive(Default)]
 pub(super) struct Cache<H: HashKind> {
     bytes: usize,
-    /// Keys by the time of their last use, the longest unused first, as in Git.
-    queue: BTreeMap<u64, (Id<H>, u64)>,
-    clock: u64,
+    /// Give hits a second chance when evicting, without moving a queue row on every read.
+    queue: VecDeque<(Id<H>, u64)>,
     entries: HashMap<(Id<H>, u64), Base<H>>,
 }
 impl<H: HashKind> Cache<H> {
     fn get(&mut self, key: (Id<H>, u64), stamp: &PackStamp) -> Option<(ObjectKind, Arc<Vec<u8>>)> {
         let base = self.entries.get_mut(&key).filter(|base| base.stamp == *stamp)?;
-        self.queue.remove(&base.used);
-        self.clock += 1;
-        base.used = self.clock;
-        self.queue.insert(self.clock, key);
+        base.recent = true;
         Some((base.kind, base.data.clone()))
     }
     fn insert(&mut self, mut base: Base<H>, limit: usize) {
@@ -228,19 +224,22 @@ impl<H: HashKind> Cache<H> {
             let remaining = self.bytes - old.data.capacity() - size_of::<Base<H>>();
             if old.stamp != base.stamp && remaining <= limit - cost {
                 self.bytes = remaining + cost;
-                base.used = old.used;
+                base.recent = old.recent;
                 *old = base;
             }
             return;
         }
         while self.bytes > limit - cost {
-            let Some(old) = self.queue.pop_first().and_then(|(_, k)| self.entries.remove(&k)) else { return };
-            self.bytes -= old.data.capacity() + size_of::<Base<H>>();
+            let Some(key) = self.queue.pop_front() else { return };
+            let CacheEntry::Occupied(mut old) = self.entries.entry(key) else { continue };
+            if std::mem::take(&mut old.get_mut().recent) {
+                self.queue.push_back(key);
+            } else {
+                self.bytes -= old.remove().data.capacity() + size_of::<Base<H>>();
+            }
         }
         self.bytes += cost;
-        self.clock += 1;
-        base.used = self.clock;
-        self.queue.insert(self.clock, key);
+        self.queue.push_back(key);
         self.entries.insert(key, base);
     }
 }
@@ -261,7 +260,7 @@ mod tests {
             offset,
             kind: ObjectKind::Blob,
             data: Arc::new(Vec::with_capacity(capacity)),
-            used: 0,
+            recent: false,
         };
         cache.insert(base(12, file.clone(), 100), limit);
         cache.insert(base(30, file.clone(), 100), limit);
@@ -289,11 +288,12 @@ mod tests {
             offset,
             kind: ObjectKind::Blob,
             data: Arc::new(Vec::with_capacity(100)),
-            used: 0,
+            recent: false,
         };
         cache.insert(base(12), limit);
         cache.insert(base(30), limit);
         assert!(cache.get((Id::null(), 12), &stamp).is_some());
+        assert_eq!(cache.queue.front(), Some(&(Id::null(), 12)));
         cache.insert(base(60), limit);
         assert!(cache.entries.contains_key(&(Id::null(), 12)));
         assert!(!cache.entries.contains_key(&(Id::null(), 30)));
@@ -308,7 +308,7 @@ mod tests {
         for offset in 12..44 {
             let data = Arc::new(Vec::with_capacity(400));
             cache.insert(
-                Base { pack: Id::null(), stamp: stamp.clone(), offset, kind: ObjectKind::Blob, data, used: 0 },
+                Base { pack: Id::null(), stamp: stamp.clone(), offset, kind: ObjectKind::Blob, data, recent: false },
                 limit,
             );
             let retained: usize =
@@ -325,7 +325,7 @@ mod tests {
                 offset: 44,
                 kind: ObjectKind::Blob,
                 data: Arc::new(vec![1; limit + 1]),
-                used: 0,
+                recent: false,
             },
             limit,
         );
@@ -1283,7 +1283,7 @@ impl<H: HashKind> Reader<'_, H> {
                                 offset,
                                 kind,
                                 data: Arc::new(out.clone()),
-                                used: 0,
+                                recent: false,
                             },
                             limit,
                         );
@@ -1925,7 +1925,8 @@ impl<H: HashKind> ObjectStore<H> {
             }
             delta::apply(&data, delta, &mut scratch.result)?;
             if !RECOVER {
-                let base = Base { pack: idx.checksum, stamp: opened.stamp.clone(), offset: pos, kind, data, used: 0 };
+                let base =
+                    Base { pack: idx.checksum, stamp: opened.stamp.clone(), offset: pos, kind, data, recent: false };
                 self.packs
                     .cache
                     .lock()

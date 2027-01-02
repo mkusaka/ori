@@ -13,7 +13,7 @@ use crate::multi_pack_index::{Existing, Writer, pack_name};
 use crate::prune_packed::{Pack, Stamp, catalogs};
 use crate::{Context, ExitStatus, count_objects, prune, prune_packed, ranges, revision};
 use fori_core::{Error, FileMode, Format, HashKind, Id, Reason, Result, Sha1, Sha256, TempFile};
-use fori_history::{Peel, peel};
+use fori_history::{Peel, peel_with_reader};
 use fori_odb::{ObjectStore, PackOptions, ReceiveOptions, ReceivedPack};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -2213,12 +2213,14 @@ fn visit_server_refs<H: HashKind>(
 ) -> Result<()> {
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
     let mut scratch = Vec::new();
+    let mut reader = store.reader();
     ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
         for row in page.rows() {
-            let (target, _) = peel(store, row.id, Peel::Tags, &mut scratch).map_err(|err| match err.reason() {
-                Reason::Missing(_) => Error::invalid(format!("bad object {}", String::from_utf8_lossy(row.name))),
-                _ => err,
-            })?;
+            let (target, _) =
+                peel_with_reader(&mut reader, row.id, Peel::Tags, &mut scratch).map_err(|err| match err.reason() {
+                    Reason::Missing(_) => Error::invalid(format!("bad object {}", String::from_utf8_lossy(row.name))),
+                    _ => err,
+                })?;
             emit(row.name, row.id, target);
         }
         Ok(())

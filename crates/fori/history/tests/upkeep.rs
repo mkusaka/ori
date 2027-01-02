@@ -30,6 +30,8 @@ impl Fixture {
                 "gc.auto=0",
                 "-c",
                 "maintenance.auto=false",
+                "-c",
+                "core.ignorecase=false",
             ])
             .args(args)
             .current_dir(&self.0)
@@ -204,6 +206,12 @@ fn compare<H: HashKind>(backend: &str) -> Test {
             pending.iter().map(ToString::to_string).collect::<Vec<_>>(),
             [&tree, &left, &right, &third].map(String::as_str)
         );
+        pending.clear();
+        let tip_id = Id::parse(tip.as_bytes())?;
+        assert!(checked.repack_parents(tip_id, &mut pending));
+        assert_eq!(pending, [Id::parse(left.as_bytes())?, Id::parse(right.as_bytes())?, Id::parse(third.as_bytes())?]);
+        assert_eq!(checked.nth_first_parent(tip_id, 1), pending.first().copied());
+        assert_eq!(checked.nth_first_parent(tip_id, usize::MAX), None);
         let mut damaged = fs::read(&single)?;
         *damaged.last_mut().ok_or("short graph")? ^= 1;
         fs::write(&single, &damaged)?;

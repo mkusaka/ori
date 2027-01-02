@@ -571,6 +571,7 @@ def check_cruft(repo, tool):
 
 
 def check_graph_links(repo, tool):
+    repo.setup('config', 'core.ignorecase', 'false')
     seed(repo)
     for name in ('middle', 'tip'):
         repo.write('a', name.encode())
@@ -581,6 +582,8 @@ def check_graph_links(repo, tool):
     repo.setup('commit-graph', 'verify')
     path = repo.root / '.git/objects/info/commit-graph'
     valid = path.read_bytes()
+    expected = repo.setup('-c', 'core.commitGraph=false', 'rev-parse', 'HEAD~2^{tree}')
+    assert repo.call(tool, ['rev-parse', 'HEAD~2^{tree}'])[:2] == (0, expected)
     width = 20 if repo.algo == 'sha1' else 32
     def chunk(name):
         i = next(i for i in range(8, 8 + valid[6] * 12, 12) if valid[i:i + 4] == name)
@@ -9742,6 +9745,39 @@ def check_pack_loose(repo, tool):
     git('verify-pack', index.name)
 
 
+def check_repack_unpacked(repo, tool):
+    repo.setup('config', 'core.ignorecase', 'false')
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adn')
+    git('commit-graph', 'write', '--reachable')
+    stem = '.git/objects/pack/pack'
+
+    def branch(name, pack, body):
+        blob = git('hash-object', '-w', '--stdin', data=body).strip()
+        tree = git('mktree', data=b'100644 blob ' + blob + b'\tleaf\n').strip()
+        tip = git('commit-tree', tree.decode(), '-p', 'HEAD', '-m', name).strip()
+        git('update-ref', f'refs/heads/{name}', tip.decode())
+        git('pack-objects', stem, data=(tree if pack == 'tree' else tip) + b'\n')
+        return blob, tree, tip
+
+    skipped_blob, skipped_tree, _ = branch('packed-tip', 'commit', b'only below packed tip')
+    live_blob, live_tree, live_tip = branch('loose-tip', 'tree', b'below a packed tree of a loose tip')
+    orphan_parent = git('commit-tree', live_tree.decode(), '-p', 'HEAD', '-m', 'loose parent').strip()
+    bridge = git('commit-tree', live_tree.decode(), '-p', orphan_parent.decode(), '-m', 'packed bridge').strip()
+    git('pack-objects', stem, data=bridge + b'\n')
+    git('update-ref', 'refs/heads/packed-bridge', bridge.decode())
+    git('prune-packed')
+    # Exercise a graph covering the old history and physical traversal for new tips.
+    expected = objects(repo)
+    candidate(repo, tool, 'repack', '-dn')
+    packed = {line.split()[1] for idx in (repo.root/'.git/objects/pack').glob('*.idx')
+              for line in git('show-index', data=idx.read_bytes()).splitlines()}
+    assert {live_blob, live_tip, orphan_parent} <= packed and not ({skipped_blob, skipped_tree} & packed)
+    assert objects(repo) == expected
+    git('fsck', '--full')
+
+
 def check_repack_walk(repo, tool):
     seed(repo)
     git = repo.setup
@@ -10920,7 +10956,7 @@ def main():
                   'snapshot-bitmap',
                   'loosen',
                   'bitmap-walk',
-                  'repack-walk',
+                  'repack-walk', 'repack-unpacked',
                   'pack-loose',
                   'combine-cruft',
                   'combine-expiration',
@@ -12113,6 +12149,8 @@ def main():
                 check_pack_loose(repo, args.fori.resolve())
             elif case == 'repack-walk':
                 check_repack_walk(repo, args.fori.resolve())
+            elif case == 'repack-unpacked':
+                check_repack_unpacked(repo, args.fori.resolve())
             elif case == 'pack-window':
                 check_pack_window(repo, args.fori.resolve())
             elif case == 'combine-cruft':

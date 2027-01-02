@@ -448,9 +448,20 @@ impl<H: HashKind> Graph<H> {
     /// Append in the same order as the stored commit parser. A miss leaves
     /// the pending stack untouched for object-backed fallback.
     pub fn repack_links(&self, id: Id<H>, pending: &mut Vec<Id<H>>) -> bool {
+        self.append_links(id, pending, true)
+    }
+
+    /// Append only the parents of a packed commit during incremental placement.
+    pub fn repack_parents(&self, id: Id<H>, pending: &mut Vec<Id<H>>) -> bool {
+        self.append_links(id, pending, false)
+    }
+
+    fn append_links(&self, id: Id<H>, pending: &mut Vec<Id<H>>, tree: bool) -> bool {
         let Ok(Some(entry)) = self.find(id) else { return false };
         let start = pending.len();
-        pending.push(entry.tree);
+        if tree {
+            pending.push(entry.tree);
+        }
         for parent in self.parents(&entry) {
             let Some(id) = parent else {
                 pending.truncate(start);
@@ -599,6 +610,21 @@ impl<H: HashKind> Graph<H> {
             }
         }
         Ok(None)
+    }
+
+    /// Follow graph positions for display only; the caller still checks the endpoint.
+    pub fn nth_first_parent(&self, id: Id<H>, mut depth: usize) -> Option<Id<H>> {
+        let last = self.layers.last()?;
+        if depth >= last.end {
+            return None;
+        }
+        let (mut layer, mut local) = self.layers.iter().rev().find_map(|layer| Some((layer, layer.locate(id)?)))?;
+        while depth != 0 {
+            let parent = layer.entry(local, self.corrected)?.parents().next()?;
+            (layer, local) = self.resolve_parent(parent)?;
+            depth -= 1;
+        }
+        Id::from_bytes(layer.id(local)?)
     }
 
     pub fn filter(&self, id: Id<H>) -> Option<Filter<'_>> {

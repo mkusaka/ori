@@ -142,6 +142,9 @@ def row_name(graph, row):
 def measure(args, selected, root):
     repo = bench.clone_checkout(args.git, args.source, root, no_local=True)
     os.chdir(repo)
+    if args.baseline:
+        bench.git('config', 'core.ignorecase', 'false')
+        bench.git('config', 'gc.autoDetach', 'false')
     if any(Path('.git/objects/info').glob('commit-graph*')):
         raise ValueError('unexpected commit-graph in fresh clone')
     for graph in GRAPHS if args.graph == 'both' else (args.graph,):
@@ -151,26 +154,45 @@ def measure(args, selected, root):
         yield from measure_rows(args, selected, root, repo, graph)
 
 
+def instruction_total(stderr):
+    # Include exec'd children (e.g. pack-objects), not just the top-level process.
+    counts = re.findall(rb'(?m)^==\d+== I\s+refs:\s+([\d,]+)\s*$', stderr)
+    if not counts:
+        raise RuntimeError(f'Cachegrind did not report instruction counts: {stderr[-1500:]!r}')
+    return sum(int(count.replace(b',', b'')) for count in counts)
+
+
 def measure_rows(args, selected, root, repo, graph):
     pack, = sorted(Path('.git/objects/pack').glob('*.idx'))
     restore = bench.snapshot(root, 'base')
-    clients = [args.git, args.fori]
+    clients = {'git': args.git, 'fori': args.fori}
+    if args.baseline:
+        clients = {'git': args.git, 'before': args.baseline, 'fori': args.fori}
     dest = root / 'dest'
+
+    def words_for(row):
+        return shlex.split(row.replace('@pack@', shlex.quote(str(pack))).replace('@dest@', shlex.quote(str(dest))))
+
+    def prepare(row):
+        restore()
+        if dest.exists():
+            shutil.rmtree(dest)
+        if row == 'gc --auto':
+            bench.git('config', '--unset', 'gc.auto')
+        if row == 'index-pack --stdin':
+            bench.git('init', '-q', dest)
+            return dest, pack.with_suffix('.pack').resolve()
+        return repo, Path(os.devnull)
+
     for row in selected:
-        words = shlex.split(row.replace('@pack@', str(pack)).replace('@dest@', shlex.quote(str(dest))))
-        samples = [[], []]
-        statuses = [set(), set()]
+        words = words_for(row)
+        samples = {arm: [] for arm in clients}
+        statuses = {arm: set() for arm in clients}
         for i in range(args.rounds + 1):
-            for arm in (i % 2, 1 - i % 2):
-                restore()
-                if dest.exists():
-                    shutil.rmtree(dest)
-                if row == 'gc --auto':
-                    bench.git('config', '--unset', 'gc.auto')
-                cwd, data = repo, Path(os.devnull)
-                if words[0] == 'index-pack':
-                    bench.git('init', '-q', dest)
-                    cwd, data = dest, pack.with_suffix('.pack')
+            arms = list(clients)
+            start_arm = i % len(arms)
+            for arm in arms[start_arm:] + arms[:start_arm]:
+                cwd, data = prepare(row)
                 with data.open('rb') as stream:
                     before = resource.getrusage(resource.RUSAGE_CHILDREN)
                     start = time.perf_counter_ns()
@@ -182,25 +204,50 @@ def measure_rows(args, selected, root, repo, graph):
                 if i:
                     samples[arm].append(sample)
                     statuses[arm].add(proc.returncode)
-        a, b = [tuple(map(median, zip(*arm))) for arm in samples]
         label = row_name(graph, row)
-        print(f'{a[0]/b[0]:6.2f}x  ' + '  '.join(f'{v:9.3f}' for v in (*a, *b)) +
-              f'  {sorted(statuses[0])}/{sorted(statuses[1])}  {label}', flush=True)
-        yield label, dict(git=a, fori=b, exits=list(map(sorted, statuses)))
+        medians = {arm: tuple(map(median, zip(*times))) for arm, times in samples.items()}
+        result = dict(medians, exits=list(map(sorted, statuses.values())))
+        if args.baseline:
+            counts = {}
+            for arm, binary in clients.items():
+                cwd, data = prepare(row)
+                command = ['valgrind', '--tool=cachegrind', '--trace-children=yes',
+                           '--cachegrind-out-file=/dev/null', binary, *words]
+                with data.open('rb') as stream:
+                    probe = sp.run(command, cwd=cwd, stdin=stream, stdout=sp.DEVNULL, stderr=sp.PIPE, timeout=900)
+                if statuses[arm] != {probe.returncode}:
+                    raise RuntimeError(f'{label} ({arm}): exit {probe.returncode} under Cachegrind, '
+                                       f'expected {sorted(statuses[arm])}: {probe.stderr[-1500:]!r}')
+                counts[arm] = instruction_total(probe.stderr)
+            result.update(instructions=counts, samples=samples)
+            print('  '.join(f'{arm}: {t[1]:.3f}/{t[2]:.3f} ms, {counts[arm]:,} Ir'
+                            for arm, t in medians.items()) + f'  {label}', flush=True)
+        else:
+            a, b = medians.values()
+            print(f'{a[0]/b[0]:6.2f}x  ' + '  '.join(f'{v:9.3f}' for v in (*a, *b)) +
+                  f'  {sorted(statuses["git"])}/{sorted(statuses["fori"])}  {label}', flush=True)
+        yield label, result
     if args.trace_dir:
         # Trace separate invocations on the same fixture, never a timed arm.
         for row in selected:
-            if row not in TRACE_ROWS:
+            if not args.baseline and row not in TRACE_ROWS:
                 continue
-            for client, binary in zip(('git', 'fori'), clients):
-                restore()
+            for client, binary in clients.items():
+                cwd, data = prepare(row)
                 name = f'{graph}-{ROWS.index(row):03}-{client}'
                 trace = args.trace_dir / f'{name}.jsonl'
                 env = dict(os.environ, GIT_TRACE2_EVENT=str(trace), FORI_TRACE_PACK_RANGES='1')
-                with (args.trace_dir / f'{name}.txt').open('w') as meta:
+                command = [binary, *words_for(row)]
+                if args.baseline:
+                    if client == 'git':
+                        env['GIT_TRACE_PACK_ACCESS'] = str(trace.with_suffix('.pack-access'))
+                    if bench.LINUX and shutil.which('strace'):
+                        command = ['strace', '-f', '-tt', '-T', '-yy', '-s', '0', '-o', trace.with_suffix('.strace'),
+                                   *command]
+                with (args.trace_dir / f'{name}.txt').open('w') as meta, data.open('rb') as stream:
                     print(row, file=meta, flush=True)
                     try:
-                        result = sp.run([binary, *shlex.split(row)], cwd=repo, env=env, stdin=sp.DEVNULL,
+                        result = sp.run(command, cwd=cwd, env=env, stdin=stream,
                                         stdout=sp.DEVNULL, stderr=meta, timeout=120)
                         print(f'exit={result.returncode}', file=meta)
                     except sp.TimeoutExpired:
@@ -213,6 +260,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('git', 'fori', 'source'):
         parser.add_argument(name, type=lambda path: Path(path).resolve(strict=True))
+    parser.add_argument('--baseline', type=lambda path: Path(path).resolve(strict=True),
+                        help='third client; compare CPU and Cachegrind instruction counts (requires Valgrind)')
+    parser.add_argument('--rows', type=Path, help='file of exact sweep command lines, one per line')
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--graph', choices=(*GRAPHS, 'both'), default='both', help='fixture commit-graph mode')
     parser.add_argument('--filter', default='', help='regular expression on command lines')
@@ -225,10 +275,19 @@ def main():
         args.trace_dir.mkdir(parents=True, exist_ok=True)
     if args.rounds < 1 or not 0 <= args.shard < args.shards:
         parser.error('expected positive rounds and 0 <= shard < shards')
-    selected = [row for row in ROWS[args.shard::args.shards] if re.search(args.filter, row)]
+    requested = ROWS if args.rows is None else args.rows.read_text().splitlines()
+    requested = [row for row in requested if row]
+    if unknown := set(requested).difference(ROWS):
+        parser.error(f'unknown sweep rows: {sorted(unknown)}')
+    selected = [row for row in requested[args.shard::args.shards] if re.search(args.filter, row)]
     if not selected:
         parser.error('no rows selected')
-    print('Git/fori wall ratio; Git wall/user/system and fori wall/user/system in ms; exit codes', flush=True)
+    if args.baseline:
+        if not shutil.which('valgrind'):
+            parser.error('--baseline requires Valgrind with Cachegrind')
+        print('Median user/system CPU; separate Cachegrind Ir including child processes', flush=True)
+    else:
+        print('Git/fori wall ratio; Git wall/user/system and fori wall/user/system in ms; exit codes', flush=True)
     original = Path.cwd()
     with tempfile.TemporaryDirectory(prefix='fori-sweep-') as scratch:
         try:
