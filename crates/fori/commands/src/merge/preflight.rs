@@ -261,12 +261,17 @@ pub(crate) fn sparse_merge<H: HashKind>(ctx: &Context<'_>, image: &fori_index::I
     check(ctx, image, false, true)
 }
 
+pub(super) fn fetch_before_ff_only<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
+    // Even a divergent pull records FETCH_HEAD. Actual checkout still validates its own index.
+    validate(ctx, image, true, false, true)
+}
+
 pub(crate) fn patch_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
-    validate(ctx, image, false, false, Some(fori_core::hash_object(ObjectKind::Blob, b"")?))
+    validate(ctx, image, false, false, true)
 }
 
 fn check<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: bool, sparse: bool) -> Result<()> {
-    validate(ctx, image, pull, sparse, None)
+    validate(ctx, image, pull, sparse, false)
 }
 
 fn validate<H: HashKind>(
@@ -274,7 +279,7 @@ fn validate<H: HashKind>(
     image: &fori_index::Image<H>,
     pull: bool,
     sparse: bool,
-    intent_blob: Option<Id<H>>,
+    allow_intent: bool,
 ) -> Result<()> {
     effects::index::check_write_config(ctx)?;
     let config = &ctx.repo.config;
@@ -290,8 +295,12 @@ fn validate<H: HashKind>(
     }
     ctx.repo.policies()?;
     ctx.root()?;
+    let mut intent_blob = None;
     for slot in image.slots() {
         let entry = image.entry(slot)?;
+        if entry.flags.intent_to_add && allow_intent && intent_blob.is_none() {
+            intent_blob = Some(fori_core::hash_object(ObjectKind::Blob, b"")?);
+        }
         if entry.flags.skip_worktree && !sparse
             || entry.flags.assume_valid
             || entry.flags.intent_to_add

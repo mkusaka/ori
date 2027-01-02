@@ -1301,7 +1301,11 @@ fn plan<H: HashKind>(
             }
         }
         if opts.intent && entry.stage != 0 {
-            return Err(Error::unsupported("intent to add unmerged entry"));
+            if !file.is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000)) {
+                return Err(Error::unsupported("intent to add a missing or directory conflict"));
+            }
+            pending.push(offset);
+            continue;
         }
         if let Some(file) = file {
             match file.mode & 0o170000 {
@@ -1550,6 +1554,21 @@ fn plan<H: HashKind>(
             continue;
         };
         if opts.intent {
+            if entry.stage != 0 {
+                if file.mode & 0o170000 == 0o120000 {
+                    check_link(entry.path)?;
+                    opts.check_chmod(entry.path, &mut status);
+                }
+                if opts.dry || opts.verbose {
+                    show(ctx.out, entry.path, false)?;
+                }
+                if !opts.dry {
+                    let id = transaction.write(ObjectKind::Blob, b"")?;
+                    let mode = opts.mode(entry.path, working::mode(file, Some(entry.mode), policy)?);
+                    let flags = fori_index::Flags { intent_to_add: true, ..Default::default() };
+                    updates.push(entry.path, Action::Stage(0, id, mode, StatData::default(), flags));
+                }
+            }
             continue;
         }
         if file.mode & 0o170000 != 0o100000 {

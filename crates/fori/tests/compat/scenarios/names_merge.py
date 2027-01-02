@@ -214,6 +214,43 @@ def unborn(r):
     yield step('merge', 'main')
 
 
+def squash_conflict(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.write('a', b'main\n')
+    r.setup('commit', '-qam', 'main')
+    r.setup('switch', '-q', 'topic')
+    r.write('a', b'topic\n')
+    r.setup('commit', '-qam', 'topic')
+    r.setup('switch', '-q', 'main')
+    yield step('merge', '--squash', 'topic')
+
+
+def squash_intent_to_add(r):
+    yield from squash_conflict(r)
+    yield step('add', '-N', '--', 'a')
+    yield step('ls-files', '-s', '--debug', '--', 'a')
+
+
+def squash_commit_selected_conflict(r):
+    yield from squash_conflict(r)
+    r.write('a', b'resolution\n')
+    yield step('commit', '-qm', 'resolve', '--', 'a')
+    yield step('ls-files', '-s')
+
+
+def patch_revision_matching_path(r):
+    seed(r)
+    r.write('same', b'old\n')
+    r.setup('add', 'same')
+    r.setup('commit', '-qm', 'old')
+    r.setup('branch', 'same')
+    r.write('same', b'new\n')
+    r.setup('commit', '-qam', 'new')
+    yield step('checkout', '-p', 'same', data=b'y\n')
+    yield step('diff', '--cached', '--name-only')
+
+
 def integrated_options(r):
     seed(r)
     yield step('merge', '--no-progress', '--no-edit', '@{0}', 'HEAD')
@@ -223,6 +260,9 @@ def integrated_options(r):
         yield step(command, '--no-edit', 'HEAD', '--', '')
 
 
-cases = {'names.merge-integrated-options': integrated_options, 'names.far-date': far_date, 'names.merge-cache': cache, 'names.merge-driver': driver, 'names.merge-compact': compact, 'names.merge-recursive': recursive, 'names.merge-divergent': divergent,
+cases = {'names.merge-integrated-options': integrated_options,
+         'names.squash-commit-selected-conflict': squash_commit_selected_conflict,
+         'names.squash-intent-to-add': squash_intent_to_add,
+         'names.patch-revision-matching-path': patch_revision_matching_path, 'names.far-date': far_date, 'names.merge-cache': cache, 'names.merge-driver': driver, 'names.merge-compact': compact, 'names.merge-recursive': recursive, 'names.merge-divergent': divergent,
          'names.merge-fetched-tag': fetched_tag, 'names.merge-verify': verify, 'names.merge-scissors': scissors,
          'names.merge-early': early, 'names.merge-unborn': unborn}

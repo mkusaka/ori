@@ -64,7 +64,11 @@ struct Options {
 }
 
 impl Options {
-    fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Self>> {
+    fn parse<H: HashKind>(
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        args: &[OsString],
+    ) -> Result<Option<(Self, Option<Id<H>>)>> {
         let mut opts = Self {
             email: ctx.repo.config.boolean("blame.showemail", false)?,
             date: ctx.repo.config.get("blame.date").unwrap_or(b"iso").to_vec(),
@@ -91,11 +95,11 @@ impl Options {
         let mut words = Vec::new();
         let mut selection = colour::Selection::default();
         let mut textconv = true;
-        let mut separator = false;
+        let mut separator = None;
         while let Some(arg) = args.next() {
             match arg.as_bytes() {
                 b"--" => {
-                    separator = true;
+                    separator = Some(words.len());
                     words.extend(args.map(|arg| arg.as_bytes()));
                     break;
                 }
@@ -225,16 +229,15 @@ impl Options {
         if opts.progress == Some(true) && opts.mode != Mode::Normal {
             return Err(Error::invalid("--progress can't be used with --incremental or porcelain formats"));
         }
-        // The historical annotate spelling puts the revision after the file.
-        if opts.annotate
-            && !separator
-            && let [_, last] = words.as_slice()
-        {
-            let revision = match ctx.repo.layout.format {
-                Format::Sha1 => crate::revision::resolve::<Sha1>(ctx, last).is_ok(),
-                Format::Sha256 => crate::revision::resolve::<Sha256>(ctx, last).is_ok(),
-            };
-            if revision {
+        // Blame, like annotate, accepts the older path-first spelling.
+        let mut resolved = None;
+        if let [_, last] = words.as_slice() {
+            if separator == Some(0) {
+                words.reverse();
+            } else if separator.is_none()
+                && let Ok(id) = ranges::display_commit(ctx, store, last)
+            {
+                resolved = Some(id);
                 words.reverse();
             }
         }
@@ -278,7 +281,7 @@ impl Options {
             opts.drivers =
                 crate::diff_tree::drivers::Drivers::build(Some(ctx), &ctx.repo.config, ctx.root()?, false, true)?;
         }
-        Ok(Some(opts))
+        Ok(Some((opts, resolved)))
     }
 
     fn convert<H: HashKind>(&self, path: &[u8], data: &mut Vec<u8>, mode: u32, id: Id<H>) -> Result<()> {
@@ -541,8 +544,13 @@ fn select<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options
     opts.selected(data, finder)
 }
 
-fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
+fn blame<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let store = ctx.display_objects::<H>()?;
+    let Some((opts, resolved)) = Options::parse(ctx, &store, args)? else {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>");
+        return Ok(ExitStatus::Usage);
+    };
     let revision = opts.revision.as_deref().unwrap_or(b"HEAD");
     let mut history = ranges::history(ctx, &store)?;
     let mut excluded = std::collections::HashSet::new();
@@ -589,7 +597,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     } else {
         (revision, None)
     };
-    let id = match shorthand {
+    let id = match shorthand.or(resolved) {
         Some(id) => id,
         None => ranges::display_commit(ctx, &store, start)?,
     };
@@ -714,13 +722,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         usage::help(&mut err, b"blame", false)?;
         return Ok(ExitStatus::Usage);
     }
-    let Some(opts) = Options::parse(ctx, args)? else {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr().lock(), "usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>");
-        return Ok(ExitStatus::Usage);
-    };
     match ctx.repo.layout.format {
-        Format::Sha1 => blame::<Sha1>(ctx, opts),
-        Format::Sha256 => blame::<Sha256>(ctx, opts),
+        Format::Sha1 => blame::<Sha1>(ctx, args),
+        Format::Sha256 => blame::<Sha256>(ctx, args),
     }
 }

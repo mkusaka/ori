@@ -10,6 +10,37 @@ def diff_operands(r):
         yield step('diff', *args)
 
 
+def diff_right_parent_suffix(r):
+    seed(r)
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    r.write('a', b'third\n')
+    r.setup('commit', '-qam', 'third')
+    yield step('diff', 'HEAD', 'HEAD^!')
+    yield step('diff', 'HEAD', 'HEAD^^!')
+    yield step('diff-tree', 'HEAD', 'HEAD^!')
+
+
+def symmetric_mail(r):
+    seed(r)
+    r.setup('branch', 'left')
+    r.write('a', b'right\n')
+    r.setup('commit', '-qam', 'right')
+    r.setup('switch', '-q', 'left')
+    r.write('a', b'left\n')
+    r.setup('commit', '-qam', 'left')
+    yield step('format-patch', '--stdout', 'left...main')
+    yield step('format-patch', '--stdout', 'main...left')
+    yield step('format-patch', '--stdout', 'HEAD...HEAD')
+
+
+def blame_path_first(r):
+    seed(r)
+    r.write('dir/child', b'child\n')
+    yield step('-C', 'dir', 'blame', '--porcelain', '../a', 'HEAD')
+    yield step('-C', 'dir', 'blame', '--porcelain', '--', '../a', 'HEAD')
+
+
 def diff_blob_types(r):
     seed(r)
     os.symlink('a', r.root / 'link')
@@ -149,6 +180,9 @@ def history_limits(r):
 
 cases = {
     'diff.operands': diff_operands,
+    'diff.right-parent-suffix': diff_right_parent_suffix,
+    'mail.symmetric-range': symmetric_mail,
+    'blame.path-first': blame_path_first,
     'diff.word-regex': diff_word_regex,
     'diff.blob-types': diff_blob_types,
     'diff.intent-options': diff_intent,

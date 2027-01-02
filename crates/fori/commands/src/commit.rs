@@ -324,8 +324,15 @@ impl<H: HashKind> Selection<H> {
                 .map(|arg| add::normalize(&ctx.repo.layout.prefix, arg.as_bytes()))
                 .collect::<Result<Vec<_>>>()?
         };
-        if base.index.conflicts().next().is_some() {
-            return Err(Error::unsupported("partial commit with unmerged index"));
+        let mut conflicts = Vec::new();
+        for slot in base.index.conflicts() {
+            let path = base.index.path(slot)?;
+            if conflicts.last() != Some(&path) {
+                if !specs.iter().any(|spec| add::matches(spec, path)) {
+                    return Err(Error::unsupported("partial commit with unselected unmerged entries"));
+                }
+                conflicts.push(path);
+            }
         }
         if base.index.extension(b"sdir").is_some() {
             if !include {
@@ -362,7 +369,7 @@ impl<H: HashKind> Selection<H> {
                 let skipped =
                     recollapse.is_some() && cursor.get(change.path, 0)?.is_some_and(|entry| entry.flags.skip_worktree);
                 if selected && !skipped {
-                    if change.after.is_none() {
+                    if change.after.is_none() && !change.unmerged {
                         if recollapse.as_ref().is_some_and(|rules| !rules.includes(change.path)) {
                             return Err(Error::unsupported(
                                 "partial commit with a staged deletion outside sparse checkout",
@@ -403,6 +410,7 @@ impl<H: HashKind> Selection<H> {
                         .cursor()
                         .get(leaf, 0)?
                         .is_some_and(|entry| fori_repo::matches_literal_entry(spec, entry.path, entry.mode == 0o160000))
+                    && conflicts.binary_search(&leaf).is_err()
                     && base.index.directory(spec).is_empty()
                     && !removed.iter().any(|p| add::matches(spec, p))
                 {

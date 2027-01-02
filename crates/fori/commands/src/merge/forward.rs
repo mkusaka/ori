@@ -57,6 +57,8 @@ impl PullDefaults {
                 return Err(Error::unsupported("sparse pull strategy"));
             }
             super::preflight::index(ctx, index)?;
+        } else if opts.ff == FastForward::Only && !opts.autostash {
+            super::preflight::fetch_before_ff_only(ctx, &snapshot.index)?;
         } else {
             super::preflight::checked_index(ctx, &snapshot.index, true)?;
         }

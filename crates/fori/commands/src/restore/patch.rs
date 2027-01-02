@@ -576,7 +576,9 @@ fn parse<'a, H: HashKind>(
         if explicit || name.windows(3).any(|w| w == b"...") || crate::switch::checkout_revision::<H>(ctx, name).is_ok()
         {
             if !explicit {
-                crate::switch::verify_non_filename(ctx, name)?;
+                if !rest.is_empty() || input.specified {
+                    crate::switch::verify_non_filename(ctx, name)?;
+                }
                 if input.specified {
                     kind = super::Source::BeforeList { detach: selection.conflicts.detach };
                 }

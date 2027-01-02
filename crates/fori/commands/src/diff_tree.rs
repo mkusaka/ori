@@ -417,8 +417,8 @@ fn capture(
     {
         if arg.ends_with(b"^!") || arg.ends_with(b"^@") || crate::ranges::parent_range(arg)?.is_some() {
             expanded = match ctx.repo.layout.format {
-                Format::Sha1 => parent_revisions::<Sha1>(ctx, Command::Diff, arg)?,
-                Format::Sha256 => parent_revisions::<Sha256>(ctx, Command::Diff, arg)?,
+                Format::Sha1 => parent_revisions::<Sha1>(ctx, Command::Diff, arg, false)?,
+                Format::Sha256 => parent_revisions::<Sha256>(ctx, Command::Diff, arg, false)?,
             };
             revs = expanded.iter().map(String::as_bytes).collect();
         } else if let Some(name) = arg.strip_prefix(b"^")
@@ -433,10 +433,19 @@ fn capture(
     }
 }
 
-fn parent_revisions<H: HashKind>(ctx: &Context<'_>, command: Command, arg: &[u8]) -> Result<Vec<String>> {
+fn parent_revisions<H: HashKind>(
+    ctx: &Context<'_>,
+    command: Command,
+    arg: &[u8],
+    after_other: bool,
+) -> Result<Vec<String>> {
     let store = ctx.objects::<H>()?;
     let mut range = crate::ranges::Range::default();
     range.add(ctx, &store, &mut crate::ranges::history(ctx, &store)?, arg)?;
+    if after_other {
+        // The preceding operand is the combined result; preserve B^!'s pending order.
+        return Ok(range.negative.into_iter().chain(range.tips).map(|id| id.to_string()).collect());
+    }
     match range.negative.as_slice() {
         [] => (),
         [parent] => range.tips.insert(0, *parent),
@@ -464,14 +473,27 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         opts.replace_blobs(ctx)?;
     }
     let expanded;
-    if matches!(command, Command::Diff | Command::Tree | Command::Index)
+    if matches!(command, Command::Diff | Command::Tree)
+        && !opts.merge_base
+        && let [first, arg] = revs.as_slice()
+        && !crate::ranges::object_path(arg)
+        && arg.ends_with(b"^!")
+        && !first.starts_with(b"^")
+        && crate::ranges::dots(first).is_none()
+    {
+        expanded = match ctx.repo.layout.format {
+            Format::Sha1 => parent_revisions::<Sha1>(ctx, command, arg, true)?,
+            Format::Sha256 => parent_revisions::<Sha256>(ctx, command, arg, true)?,
+        };
+        revs = std::iter::once(*first).chain(expanded.iter().map(String::as_bytes)).collect();
+    } else if matches!(command, Command::Diff | Command::Tree | Command::Index)
         && let [arg] = revs.as_slice()
         && !arg.contains(&b':')
         && (arg.ends_with(b"^!") || arg.ends_with(b"^@") || crate::ranges::parent_range(arg)?.is_some())
     {
         expanded = match ctx.repo.layout.format {
-            Format::Sha1 => parent_revisions::<Sha1>(ctx, command, arg)?,
-            Format::Sha256 => parent_revisions::<Sha256>(ctx, command, arg)?,
+            Format::Sha1 => parent_revisions::<Sha1>(ctx, command, arg, false)?,
+            Format::Sha256 => parent_revisions::<Sha256>(ctx, command, arg, false)?,
         };
         revs = expanded.iter().map(String::as_bytes).collect();
         if opts.tree_levels.is_some() && command == Command::Diff {

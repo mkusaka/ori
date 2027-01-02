@@ -886,7 +886,10 @@ fn series<H: HashKind>(
     if no_walk && opts.graph {
         return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
     }
-    if !range.left.is_empty() {
+    if opts.cherry_pick || opts.right_only {
+        if range.left.is_empty() {
+            return Err(Error::unsupported("side selection without a symmetric patch range"));
+        }
         let ([left], [_, right]) = (range.left.as_slice(), range.tips.as_slice()) else {
             return Err(Error::unsupported("multiple symmetric patch ranges"));
         };
@@ -899,8 +902,6 @@ fn series<H: HashKind>(
         // Right-only reachability is right minus every ancestor of left.
         range.tips = vec![*right];
         range.negative = vec![*left];
-    } else if opts.cherry_pick || opts.right_only {
-        return Err(Error::unsupported("side selection without a symmetric patch range"));
     }
     let head = || {
         let head = revision::head::<H>(&ctx.repo.layout)?;
@@ -929,7 +930,12 @@ fn series<H: HashKind>(
         if range.tips.is_empty() && !opts.revs.iter().any(|rev| rev.ends_with(b"^@")) {
             range.tips.push(head()?);
         }
-        if !opts.root && opts.walk.max_count.is_none() && range.negative.is_empty() && range.tips.len() == 1 {
+        if !opts.root
+            && opts.walk.max_count.is_none()
+            && range.left.is_empty()
+            && range.negative.is_empty()
+            && range.tips.len() == 1
+        {
             range.negative.append(&mut range.tips);
             range.tips.push(head()?);
         }
