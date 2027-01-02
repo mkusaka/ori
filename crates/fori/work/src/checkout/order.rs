@@ -77,6 +77,15 @@ pub(super) fn admit(mode: Mode, disk: Disk, keep: bool, same: bool, present: boo
 }
 
 #[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret is Some <==> count <= files.len(),
+        ret is Some ==> ret->Some_0.0@ == files@.take(count as int) && ret->Some_0.1@ == files@.skip(count as int),
+))]
+#[inline]
+pub(super) fn prefix<T>(files: &[T], count: usize) -> Option<(&[T], &[T])> {
+    files.split_at_checked(count)
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
     requires checked is Ok ==> next.requires(()),
     ensures checked is Err ==> ret == Err(checked->Err_0),
         checked is Ok ==> next.ensures((), ret),

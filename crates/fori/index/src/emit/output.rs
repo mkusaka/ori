@@ -2,6 +2,31 @@
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
+#[cfg(verus_only)]
+verus! {
+    pub(super) open spec fn be(n: u32) -> Seq<u8> {
+        seq![(n >> 24u32) as u8, (n >> 16u32) as u8, (n >> 8u32) as u8, n as u8]
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret => ensures ret@ == be(n)))]
+#[inline]
+fn word(n: u32) -> [u8; 4] {
+    [(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]
+}
+
+#[cfg_attr(verus_only, verus_spec(
+    requires count <= u32::MAX,
+    ensures final(out)@ == old(out)@ + b"DIRC"@ +
+        be(version) + be(count as u32),
+))]
+#[inline]
+pub(super) fn header(out: &mut Vec<u8>, version: u32, count: usize) {
+    out.extend_from_slice(b"DIRC");
+    out.extend_from_slice(&word(version));
+    out.extend_from_slice(&word(count as u32));
+}
+
 #[cfg_attr(verus_only, verus_spec(ret =>
     requires n < rows@.len() ==> offset.requires((&rows@[n as int],)),
     ensures ret is Some <==> n <= rows@.len(),

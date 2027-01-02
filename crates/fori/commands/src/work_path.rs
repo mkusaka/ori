@@ -159,19 +159,25 @@ impl Siblings {
             }
             Err(error) => return Err(error),
         };
-        match fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat)
-                if matches!(expected, Removal::File(file) if {
-                    let now = fori_work::FileStat::from(stat);
-                    now.mode == file.mode && now.stat == file.stat
-                }) =>
-            {
+        let observed = match fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Some(stat),
+            Err(Errno::NOENT) => None,
+            Err(e) => return Err(Error::io("stat", leaf, e.into())),
+        };
+        let file = match expected {
+            Removal::File(file) => Some(file),
+            Removal::Absent(_) => None,
+        };
+        match guard::leaf(observed, file, |stat, file| {
+            let now = fori_work::FileStat::from(stat);
+            now.mode == file.mode && now.stat == file.stat
+        }) {
+            guard::Leaf::Remove => {
                 fs::unlinkat(dir, leaf, AtFlags::empty()).map_err(|e| Error::io("remove", leaf, e.into()))?
             }
-            Err(Errno::NOENT) if matches!(expected, Removal::File(_)) => return Ok(()),
-            Err(Errno::NOENT) => (),
-            Err(e) => return Err(Error::io("stat", leaf, e.into())),
-            Ok(_) => return Err(Error::invalid("file changed before removal")),
+            guard::Leaf::AlreadyRemoved => return Ok(()),
+            guard::Leaf::PruneOnly => (),
+            guard::Leaf::Changed => return Err(Error::invalid("file changed before removal")),
         }
         // A tracked leaf already absent on disk still leaves empty parents to prune.
         if !name.contains(&b'/') {
@@ -192,7 +198,7 @@ impl Siblings {
             let Ok(p) = parent(root, path) else { break };
             let Ok(next) = fs::fstat(&p.dir) else { break };
             if !fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|found| directory_id(&found) == directory_id(&directory))
+                .is_ok_and(|found| guard::same_directory(directory_id(&found), directory_id(&directory), || true))
                 || fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR).is_err()
             {
                 break;

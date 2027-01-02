@@ -84,17 +84,20 @@ impl Directory {
         let p = work_path::parent(root, &self.name)?;
         let stat = fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|e| Error::io("stat directory", p.leaf, e.into()))?;
-        if i128::from(stat.st_dev) != self.device
-            || stat.st_ino != self.inode
-            || FileType::from_raw_mode(stat.st_mode) != FileType::Directory
-        {
+        if !work_path::guard::same_directory(work_path::directory_id(&stat), (self.device, self.inode), || {
+            FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+        }) {
             return Err(Error::invalid("directory changed before removal"));
         }
         if let Some(contents) = &self.contents {
             contents.remove(&p.dir, p.leaf)?;
             let after = fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|e| Error::io("stat directory", p.leaf, e.into()))?;
-            if after.st_dev != stat.st_dev || after.st_ino != stat.st_ino {
+            if !work_path::guard::same_directory(
+                work_path::directory_id(&after),
+                work_path::directory_id(&stat),
+                || true,
+            ) {
                 return Err(Error::invalid("nested repository replaced during clean"));
             }
         }

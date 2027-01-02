@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 #![feature(proc_macro_hygiene)]
 
+#[path = "../../crates/fori/work/src/checkout/decision.rs"]
+mod decision;
 #[path = "../../crates/fori/work/src/checkout/order.rs"]
 mod order;
 #[path = "../../crates/fori/work/src/checkout/plan.rs"]

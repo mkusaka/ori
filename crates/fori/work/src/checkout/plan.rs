@@ -1,3 +1,4 @@
+use super::decision::Change as Resolution;
 #[cfg(verus_only)]
 use super::order::allowed;
 use super::order::{Disk, Mode};
@@ -90,7 +91,7 @@ pub fn plan<'a, H: HashKind>(paths: impl IntoIterator<Item = PathState<'a, H>>, 
         |(paths, previous, edits, prune_only, directories, refusals), files| {
             let Some(state) = paths.next() else { return Ok(None) };
             let path = state.path;
-            if previous.replace(path).is_some_and(|p| p >= path) {
+            if !advance(previous, path, |a, b| a < b) {
                 return Err(Error::invalid("checkout paths not in index order"));
             }
             let change = match state.decide(mode) {
@@ -102,12 +103,8 @@ pub fn plan<'a, H: HashKind>(paths: impl IntoIterator<Item = PathState<'a, H>>, 
                 Ok(change) => change,
             };
             edits.push((path, change));
-            let Change::Replace(next) = change else { return Ok(Some(None)) };
-            if mode == Mode::IndexOnly {
-                return Ok(Some(None));
-            }
-            if state.disk == Disk::Missing && next.is_none() && state.index.is_some() && path.as_bytes().contains(&b'/')
-            {
+            let Some(next) = worktree(mode, change) else { return Ok(Some(None)) };
+            if prune_only_path(state.disk, next.is_none(), state.index.is_some(), || path.as_bytes().contains(&b'/')) {
                 prune_only.push(path);
             }
             if next.is_some() {
@@ -116,7 +113,7 @@ pub fn plan<'a, H: HashKind>(paths: impl IntoIterator<Item = PathState<'a, H>>, 
                 for (i, &byte) in bytes.iter().enumerate() {
                     if byte == b'/' {
                         let (parent, _) =
-                            bytes.split_at_checked(i).ok_or_else(|| Error::invalid("checkout directory"))?;
+                            super::order::prefix(bytes, i).ok_or_else(|| Error::invalid("checkout directory"))?;
                         if !prior.strip_prefix(parent).is_some_and(|tail| tail.starts_with(b"/")) {
                             directories.push(RepoPath::new(parent)?);
                         }
@@ -131,6 +128,41 @@ pub fn plan<'a, H: HashKind>(paths: impl IntoIterator<Item = PathState<'a, H>>, 
     }
     plan.removals.sort_by_cached_key(|p| Reverse(p.as_bytes().iter().filter(|&&b| b == b'/').count()));
     Ok(Decision::Ready(plan))
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires (*old(previous)) is Some ==> less.requires(((*old(previous))->Some_0, path)),
+    ensures *final(previous) == Some(path), (*old(previous)) is None ==> ret,
+        (*old(previous)) is Some ==> less.ensures(((*old(previous))->Some_0, path), ret),
+))]
+#[inline]
+fn advance<P: Copy>(previous: &mut Option<P>, path: P, less: impl FnOnce(P, P) -> bool) -> bool {
+    let saved = *previous;
+    *previous = Some(path);
+    match saved {
+        None => true,
+        Some(prior) => less(prior, path),
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures ret is Some <==> !(mode is IndexOnly) && change is Replace,
+        ret is Some ==> change == Resolution::Replace(ret->Some_0),
+))]
+#[inline]
+pub(super) fn worktree<T>(mode: Mode, change: Resolution<T>) -> Option<Option<T>> {
+    let Resolution::Replace(next) = change else { return None };
+    if matches!(mode, Mode::IndexOnly) { None } else { Some(next) }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires disk is Missing && deletion && tracked ==> nested.requires(()),
+    ensures ret ==> disk is Missing && deletion && tracked && nested.ensures((), true),
+        disk is Missing && deletion && tracked ==> nested.ensures((), ret),
+))]
+#[inline]
+fn prune_only_path(disk: Disk, deletion: bool, tracked: bool, nested: impl FnOnce() -> bool) -> bool {
+    matches!(disk, Disk::Missing) && deletion && tracked && nested()
 }
 
 type Row<P, T> = (P, Disk, Option<T>);

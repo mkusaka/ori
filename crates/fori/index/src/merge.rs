@@ -75,6 +75,8 @@ fn validate<H: HashKind>(edits: &[Edit<'_, H>], sparse: bool) -> Result<()> {
     Ok(())
 }
 
+mod range;
+
 impl<T> Cut<T> {
     fn delete(range: Range<usize>) -> Self {
         Self { range, entry: None, smudge: false }
@@ -292,9 +294,13 @@ impl<H: HashKind> Index<H> {
                 Edit::Put(e) if e.stage != 0 => {
                     self.displace(e, &mut cuts, &mut undo)?;
                     let merged = self.matches(first, path, 0);
-                    let n = if merged { first } else { self.lower(path, e.stage) };
-                    let end = n + usize::from(merged || self.matches(n, path, e.stage));
-                    cuts.push(Cut::put(n..end, e));
+                    let cut = range::numbered(
+                        first,
+                        merged,
+                        || self.lower(path, e.stage),
+                        |n| self.matches(n, path, e.stage),
+                    );
+                    cuts.push(Cut::put(cut, e));
                 }
                 Edit::Remove(_) | Edit::Put(_) => {
                     let range = first..self.lower(path, 4);

@@ -72,14 +72,14 @@ fn inspect(
     if depth >= 128 {
         return Err(Error::unsupported("checkout directory nesting"));
     }
-    let mut dir = fs::Dir::read_from(&fd).map_err(|e| Error::io("inspect directory", path(name), e.into()))?;
+    let dir = fs::Dir::read_from(&fd).map_err(|e| Error::io("inspect directory", path(name), e.into()))?;
     let prefix = name.len();
-    let mut scratch = String::new();
-    while let Some(entry) = dir.read() {
+    super::observe::all(&mut (dir, name, removing, String::new()), |(dir, name, removing, scratch)| {
+        let Some(entry) = dir.read() else { return Ok(None) };
         let entry = entry.map_err(|e| Error::io("read directory", path(name), e.into()))?;
         let child = entry.file_name().to_bytes();
         if matches!(child, b"." | b"..") {
-            continue;
+            return Ok(Some(true));
         }
         if child.eq_ignore_ascii_case(b".git") {
             if let Some(expected) = disconnect
@@ -89,29 +89,26 @@ fn inspect(
                 let st = fs::statat(&fd, child, AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(|e| Error::io("inspect gitfile", path(name), e.into()))?;
                 if fs::FileType::from_raw_mode(st.st_mode) == expected {
-                    continue;
+                    return Ok(Some(true));
                 }
             }
-            return Ok(false);
+            return Ok(Some(false));
         }
         name.truncate(prefix);
         name.push(b'/');
-        name.extend_from_slice(precompose.name(child, &mut scratch));
+        name.extend_from_slice(precompose.name(child, scratch));
         let st =
             fs::statat(&fd, child, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", path(name), e.into()))?;
         if fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory {
-            let Some(next) = crate::scan::child(&fd, child)? else { return Ok(false) };
+            let Some(next) = crate::scan::child(&fd, child)? else { return Ok(Some(false)) };
             let size = name.len();
-            if !inspect(next, name, removing, None, depth + 1, precompose)? {
-                return Ok(false);
+            if !inspect(next, name, *removing, None, depth + 1, precompose)? {
+                return Ok(Some(false));
             }
             name.truncate(size);
         }
-        if !removing(name, st.into()) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+        Ok(Some(removing(name, st.into())))
+    })
 }
 
 /// A command can lend a page of object data for exactly the duration of the
@@ -239,7 +236,7 @@ impl<H: HashKind> BatchWriter<'_, H> {
     /// the end of a page. Return the writer for the remaining suffix only.
     pub fn write_prefix(mut self, bodies: &[impl AsRef<[u8]> + Sync]) -> Result<Self> {
         let bad = || Error::invalid("checkout batch length");
-        let (files, rest) = self.files.split_at_checked(bodies.len()).ok_or_else(bad)?;
+        let (files, rest) = super::order::prefix(self.files, bodies.len()).ok_or_else(bad)?;
         let (stats, remaining) = self.stats.split_at_mut_checked(bodies.len()).ok_or_else(bad)?;
         let error = self.tree.write_batch(files, bodies, stats, self.workers, self.directories)?;
         self.failures.extend(error);

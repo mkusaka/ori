@@ -36,10 +36,8 @@ impl<H: HashKind> Splice<'_, H> {
             };
         }
         let start = out.len();
-        out.extend_from_slice(b"DIRC");
         let version = if self.compressed { 4 } else { self.plain_version };
-        out.extend_from_slice(&version.to_be_bytes());
-        out.extend_from_slice(&(self.len() as u32).to_be_bytes());
+        output::header(out, version, self.len());
         let mut dirty = Vec::new();
         let mut blocks = super::offsets::Blocks::new(self.len(), self.blocks);
         super::splice::visit(&self.pieces, b"".as_slice(), |mut previous, first_row, source| {

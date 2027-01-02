@@ -2524,6 +2524,42 @@ PROOFS = [
         ("select", "crates/fori/diff/src/merge/select.rs", "        Some(ours)\n    } else if", "        Some(theirs)\n    } else if",
          "postcondition not satisfied"),
     ]),
+    ("F267", "verus", "compat/verify/fori_checkout_observation.rs", set(), [
+        ("resolve", "crates/fori/work/src/checkout/decision.rs", "else if same(index, old) {", "else if true {",
+         "postcondition not satisfied"),
+        ("decide", "crates/fori/work/src/checkout/decision.rs", "if admit(mode, disk, keep, same, present)?",
+         "if true", "postcondition not satisfied"),
+    ]),
+    ("F268", "verus", "compat/verify/fori_checkout_observation.rs", set(), [
+        ("advance", "crates/fori/work/src/checkout/plan.rs", "Some(prior) => less(prior, path)", "Some(prior) => less(path, prior)",
+         "postcondition not satisfied|Call to non-static function fails to satisfy `callee.requires\\(args\\)`"),
+        ("prune_only_path", "crates/fori/work/src/checkout/plan.rs", "matches!(disk, Disk::Missing) && deletion && tracked && nested()",
+         "deletion && tracked && nested()", "postcondition not satisfied|Call to non-static function fails to satisfy `callee.requires\\(args\\)`"),
+        ("prefix", "crates/fori/work/src/checkout/order.rs", "    files.split_at_checked(count)", "    files.split_at_checked(0)",
+         "postcondition not satisfied"),
+    ]),
+    ("F269", "verus", "compat/verify/fori_checkout_directory.rs", set(), [
+        ("all", "crates/fori/work/src/checkout/observe.rs", "if !ok {", "if ok {",
+         "postcondition not satisfied|invariant not satisfied at end of loop body"),
+    ]),
+    ("F270", "verus", "compat/verify/fori_work_path_guards.rs", set(), [
+        ("leaf", "crates/fori/commands/src/work_path/guard.rs", "(None, None) => Leaf::PruneOnly", "(None, None) => Leaf::Remove",
+         "postcondition not satisfied"),
+    ]),
+    ("F271", "verus", "compat/verify/fori_work_path_guards.rs", set(), [
+        ("same_directory", "crates/fori/commands/src/work_path/guard.rs", "observed.0 == expected.0 && observed.1 == expected.1 && directory()",
+         "observed.1 == expected.1 && directory()", "postcondition not satisfied|Call to non-static function fails to satisfy `callee.requires\\(args\\)`"),
+        ("publish", "crates/fori/commands/src/work_path/guard.rs", "if overwrite { replace() } else { create() }",
+         "if !overwrite { replace() } else { create() }", "postcondition not satisfied|Call to non-static function fails to satisfy `callee.requires\\(args\\)`"),
+    ]),
+    ("F272", "verus", "compat/verify/fori_index_emit_count.rs", set(), [
+        ("numbered", "crates/fori/index/src/merge/range.rs", "if merged || matches(n) { 1 } else { 0 }",
+         "if merged && matches(n) { 1 } else { 0 }", "postcondition not satisfied|Call to non-static function fails to satisfy `callee.requires\\(args\\)`"),
+    ]),
+    ("F273", "verus", "compat/verify/fori_index_emit_count.rs", set(), [
+        ("header", "crates/fori/index/src/emit/output.rs", "out.extend_from_slice(&word(count as u32));",
+         "out.extend_from_slice(&word(version));", "postcondition not satisfied"),
+    ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
         ("prune", DECISION, "mtime > expire", "mtime < expire", "postcondition not satisfied"),

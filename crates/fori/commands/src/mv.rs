@@ -652,11 +652,11 @@ impl Slot {
 }
 
 fn move_file(src: &work_path::Parent<'_>, dst: &work_path::Parent<'_>, overwrite: bool) -> Result<()> {
-    if overwrite {
-        fs::renameat(&src.dir, src.leaf, &dst.dir, dst.leaf)
-    } else {
-        crate::effects::claim::move_new_at(&src.dir, src.leaf.as_ref(), &dst.dir, dst.leaf.as_ref())
-    }
+    work_path::guard::publish(
+        overwrite,
+        || fs::renameat(&src.dir, src.leaf, &dst.dir, dst.leaf),
+        || crate::effects::claim::move_new_at(&src.dir, src.leaf.as_ref(), &dst.dir, dst.leaf.as_ref()),
+    )
     .map_err(|e| Error::io("rename", src.leaf, e.into()))
 }
 

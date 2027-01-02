@@ -251,6 +251,24 @@ F265 compat/verify/fori_loose_recovery.rs	1	0.0	compat/verify/fori_loose_recover
 F265-control1 compat/verify/fori_loose_recovery.rs	1	0.0	compat/verify/fori_loose_recovery.rs crates/fori/odb/src/write/recovery.rs
 F266 compat/verify/fori_tree_selection.rs	1	0.0	compat/verify/fori_tree_selection.rs crates/fori/diff/src/merge/select.rs
 F266-control1 compat/verify/fori_tree_selection.rs	1	0.0	compat/verify/fori_tree_selection.rs crates/fori/diff/src/merge/select.rs
+F267 compat/verify/fori_checkout_observation.rs	2	0.0	compat/verify/fori_checkout_observation.rs crates/fori/work/src/checkout/decision.rs crates/fori/work/src/checkout/order.rs crates/fori/work/src/checkout/plan.rs
+F267-control1 compat/verify/fori_checkout_observation.rs	1	0.0	compat/verify/fori_checkout_observation.rs crates/fori/work/src/checkout/decision.rs crates/fori/work/src/checkout/order.rs crates/fori/work/src/checkout/plan.rs
+F267-control2 compat/verify/fori_checkout_observation.rs	1	0.0	compat/verify/fori_checkout_observation.rs crates/fori/work/src/checkout/decision.rs crates/fori/work/src/checkout/order.rs crates/fori/work/src/checkout/plan.rs
+F268 compat/verify/fori_checkout_observation.rs	1	0.0	compat/verify/fori_checkout_observation.rs crates/fori/work/src/checkout/decision.rs crates/fori/work/src/checkout/order.rs crates/fori/work/src/checkout/plan.rs
+F268-control1 compat/verify/fori_checkout_observation.rs	1	0.0	compat/verify/fori_checkout_observation.rs crates/fori/work/src/checkout/decision.rs crates/fori/work/src/checkout/order.rs crates/fori/work/src/checkout/plan.rs
+F268-control2 compat/verify/fori_checkout_observation.rs	1	0.0	compat/verify/fori_checkout_observation.rs crates/fori/work/src/checkout/decision.rs crates/fori/work/src/checkout/order.rs crates/fori/work/src/checkout/plan.rs
+F268-control3 compat/verify/fori_checkout_observation.rs	1	0.0	compat/verify/fori_checkout_observation.rs crates/fori/work/src/checkout/decision.rs crates/fori/work/src/checkout/order.rs crates/fori/work/src/checkout/plan.rs
+F269 compat/verify/fori_checkout_directory.rs	1	0.0	compat/verify/fori_checkout_directory.rs crates/fori/work/src/checkout/observe.rs
+F269-control1 compat/verify/fori_checkout_directory.rs	1	0.0	compat/verify/fori_checkout_directory.rs crates/fori/work/src/checkout/observe.rs
+F270 compat/verify/fori_work_path_guards.rs	1	0.0	compat/verify/fori_work_path_guards.rs crates/fori/commands/src/work_path/guard.rs
+F270-control1 compat/verify/fori_work_path_guards.rs	1	0.0	compat/verify/fori_work_path_guards.rs crates/fori/commands/src/work_path/guard.rs
+F271 compat/verify/fori_work_path_guards.rs	0	0.0	compat/verify/fori_work_path_guards.rs crates/fori/commands/src/work_path/guard.rs
+F271-control1 compat/verify/fori_work_path_guards.rs	1	0.0	compat/verify/fori_work_path_guards.rs crates/fori/commands/src/work_path/guard.rs
+F271-control2 compat/verify/fori_work_path_guards.rs	1	0.0	compat/verify/fori_work_path_guards.rs crates/fori/commands/src/work_path/guard.rs
+F272 compat/verify/fori_index_emit_count.rs	1	0.0	compat/verify/fori_index_emit_count.rs crates/fori/index/src/emit/output.rs crates/fori/index/src/merge/range.rs crates/fori/index/src/splice/cuts.rs crates/fori/index/src/splice/plan.rs
+F272-control1 compat/verify/fori_index_emit_count.rs	1	0.0	compat/verify/fori_index_emit_count.rs crates/fori/index/src/emit/output.rs crates/fori/index/src/merge/range.rs crates/fori/index/src/splice/cuts.rs crates/fori/index/src/splice/plan.rs
+F273 compat/verify/fori_index_emit_count.rs	0	0.0	compat/verify/fori_index_emit_count.rs crates/fori/index/src/emit/output.rs crates/fori/index/src/merge/range.rs crates/fori/index/src/splice/cuts.rs crates/fori/index/src/splice/plan.rs
+F273-control1 compat/verify/fori_index_emit_count.rs	1	0.0	compat/verify/fori_index_emit_count.rs crates/fori/index/src/emit/output.rs crates/fori/index/src/merge/range.rs crates/fori/index/src/splice/cuts.rs crates/fori/index/src/splice/plan.rs
 I02 hash_lookup::proofs::i02_fanout	103	5.0	crates/gitcore/src/bswap.rs crates/gitcore/src/hash_lookup.rs
 I02 hash_lookup::proofs::i02_search_in_names	61	1.4	crates/gitcore/src/bswap.rs crates/gitcore/src/hash.rs crates/gitcore/src/hash_lookup.rs crates/gitcore/src/lib.rs crates/gitcore/src/read_cache/order.rs
 I02 hash_lookup::proofs::i02_search_in_names_from_the_first	48	1.4	crates/gitcore/src/bswap.rs crates/gitcore/src/hash.rs crates/gitcore/src/hash_lookup.rs crates/gitcore/src/lib.rs crates/gitcore/src/read_cache/order.rs

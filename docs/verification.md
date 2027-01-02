@@ -4790,6 +4790,57 @@ Equality must describe the compared entry or field. This is not a proof of
 the subsequent directory, rename or content handling: an unresolved triple
 can still merge cleanly or be recorded as a conflict.
 
+### F267–F269 — from checkout observations to admitted effects
+
+F267 checks the actual `PathState::decide` logic in `checkout/decision.rs`.
+Two-tree changes preserve an unrelated staged entry; three-tree decisions
+require the expected stage or the fast-forward exception. Returned conflict
+entries preserve all three inputs. Only a mode-authorized observation yields
+a worktree replacement, composed with the production `plan::worktree` selector
+and F260's collection contract. This does not verify that the driver observed
+or classified the right inode; equality must compare whole index entries.
+
+F268 checks the planner's adjacent comparison/state update, absent-leaf
+parent-prune admission and slice prefixes. It verifies that parent-name bytes
+come from the selected child and that a streamed checkout-index chunk consumes
+exactly the matching-length prefix in writer order. Actual path comparisons,
+slash discovery, name-to-index lookup, body-to-object retrieval, and final
+mkdir/rmdir syscalls are not verified by these contracts.
+
+F269 verifies the production `inspect` loop driver from `checkout/observe.rs`:
+acceptance requires all visits to accept. The production visitor rejects on
+a failed recursive descent before approving the directory itself. The proof
+assumes complete enumeration with the intended exclusions and accurate
+callback observations. It does not prove descriptor traversal, ignored-file
+classification, or the switch driver's mapping of tracked descendants to
+future deletions. A peer may change the directory after observation.
+
+### F270–F271 — bypass effect admission
+
+F270 verifies that a matched existing leaf alone selects unlink. An absent
+leaf is either an already-completed removal or parent-prune-only. The gate
+is shared by apply and `Siblings::remove_observed`; the enclosing commands
+supply the equality comparisons and handle an already-absent leaf differently.
+F271 checks directory device/inode/type admission for clean and parent-pruning
+identity checks, and the existing replace versus exclusive-install dispatch
+for apply and mv. Correct stat values, file contents, atomicity between stat
+and syscall, unobserved paths, and the final held-prefix exclusion are not
+proved here. The temporary checkout-index path uses exclusive creation rather
+than overwriting a worktree pathname; its lifecycle is not proved here.
+
+### F272–F273 — numbered cuts and encoded index count
+
+F272 checks the production numbered-stage range. It consumes an existing
+stage-zero row or the exact numbered row, otherwise inserts at an empty
+range. The lower-bound and exact-match callbacks must identify that row.
+F273 checks the changed-splice header and decodes its big-endian count back
+to the production compiler's output ordinal count. F56/F57/F132 establish
+separate cut retention, visitation and v4 row replay results. Cut generation
+for other edit forms, path-to-ordinal correspondence, the real byte encoder's
+callbacks, and extension data are not verified as one chain. The existing
+index-entry and pack-header proofs include F42/F46/F47 and F145, respectively;
+there is no duplicate parser harness in this round.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -147,11 +147,13 @@ pub(super) fn write(
 ) -> Result<Option<fori_index::StatData>> {
     let Some(p) = parent(root, name, result.is_some())? else { return Err(changed()) };
     let link = expected.is_some_and(|id| id.mode() == 0o120000);
-    if inspect(&p, link)? != expected {
+    use crate::work_path::guard::{self, Leaf};
+    let leaf = guard::leaf(inspect(&p, link)?, expected, |observed, expected| observed == expected);
+    if matches!(leaf, Leaf::AlreadyRemoved | Leaf::Changed) {
         return Err(changed());
     }
     let Some((bytes, mode)) = result else {
-        if expected.is_some() {
+        if matches!(leaf, Leaf::Remove) {
             fs::unlinkat(&p.dir, p.leaf, AtFlags::empty())
                 .map_err(|e| Error::io("unlink patch target", p.leaf, e.into()))?;
         }
@@ -190,13 +192,12 @@ pub(super) fn write(
             .is_ok_and(|s| s.st_nlink == 1 && Identity::from(s) == written)
     };
     let published = ready.and_then(|()| {
-        let replace = crate::work_path::guard::patch(inspect(&p, link)? == expected, ours, expected.is_some())
-            .ok_or_else(changed)?;
-        if replace {
-            fs::renameat(&p.dir, leaf, &p.dir, p.leaf)
-        } else {
-            crate::effects::claim::move_new_at(&p.dir, leaf.as_ref(), &p.dir, p.leaf.as_ref())
-        }
+        let replace = guard::patch(inspect(&p, link)? == expected, ours, expected.is_some()).ok_or_else(changed)?;
+        guard::publish(
+            replace,
+            || fs::renameat(&p.dir, leaf, &p.dir, p.leaf),
+            || crate::effects::claim::move_new_at(&p.dir, leaf.as_ref(), &p.dir, p.leaf.as_ref()),
+        )
         .map_err(|e| Error::io("publish patch target", p.leaf, e.into()))
     });
     if published.is_err() && ours() {

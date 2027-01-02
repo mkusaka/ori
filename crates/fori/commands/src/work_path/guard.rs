@@ -15,6 +15,63 @@ pub(crate) fn patch(same: bool, ours: impl FnOnce() -> bool, existed: bool) -> O
     if !same || !ours() { None } else { Some(existed) }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) enum Leaf {
+    Remove,
+    AlreadyRemoved,
+    PruneOnly,
+    Changed,
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires forall|a: A, b: B| #[trigger] matches.requires((a, b)),
+    ensures match (observed, expected) {
+        (Some(a), Some(b)) => (ret is Remove || ret is Changed) && matches.ensures((a, b), ret is Remove),
+        (None, Some(_)) => ret is AlreadyRemoved,
+        (None, None) => ret is PruneOnly,
+        _ => ret is Changed,
+    },
+))]
+#[inline]
+pub(crate) fn leaf<A, B>(observed: Option<A>, expected: Option<B>, matches: impl FnOnce(A, B) -> bool) -> Leaf {
+    match (observed, expected) {
+        (Some(a), Some(b)) => {
+            if matches(a, b) {
+                Leaf::Remove
+            } else {
+                Leaf::Changed
+            }
+        }
+        (None, Some(_)) => Leaf::AlreadyRemoved,
+        (None, None) => Leaf::PruneOnly,
+        _ => Leaf::Changed,
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires observed == expected ==> directory.requires(()),
+    ensures ret ==> observed == expected && directory.ensures((), true),
+        observed != expected ==> !ret,
+        observed == expected ==> directory.ensures((), ret),
+))]
+#[inline]
+pub(crate) fn same_directory(observed: (i128, u64), expected: (i128, u64), directory: impl FnOnce() -> bool) -> bool {
+    observed.0 == expected.0 && observed.1 == expected.1 && directory()
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires overwrite ==> replace.requires(()), !overwrite ==> create.requires(()),
+    ensures overwrite ==> replace.ensures((), ret), !overwrite ==> create.ensures((), ret),
+))]
+#[inline]
+pub(crate) fn publish<T, E>(
+    overwrite: bool,
+    replace: impl FnOnce() -> Result<T, E>,
+    create: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if overwrite { replace() } else { create() }
+}
+
 #[cfg_attr(verus_only, verus_spec(ret =>
     requires
         source is Ok ==> destination.requires(()),

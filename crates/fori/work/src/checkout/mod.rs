@@ -1,6 +1,8 @@
 //! Checkout decisions consume facts gathered by the driver under the index lock.
+mod decision;
 mod delay;
 mod execute;
+mod observe;
 mod order;
 mod plan;
 mod preimages;
@@ -13,21 +15,8 @@ pub use order::{Disk, Mode, Refusal};
 pub use plan::{Decision, Plan, plan};
 pub use smudge::Smudge;
 
-#[derive(Clone, Copy, Debug)]
-pub enum Trees<H: HashKind> {
-    One,
-    Two {
-        old: Option<Item<H>>,
-        initial: bool,
-    },
-    Three {
-        base: Option<Item<H>>,
-        ours: Option<Item<H>>,
-        ours_directory: bool,
-        theirs_directory: bool,
-        aggressive: bool,
-    },
-}
+pub type Trees<H> = decision::Trees<Item<H>>;
+pub type Change<H> = decision::Change<Item<H>>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PathState<'a, H: HashKind> {
@@ -38,61 +27,9 @@ pub struct PathState<'a, H: HashKind> {
     pub disk: Disk,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Change<H: HashKind> {
-    Keep,
-    Replace(Option<Item<H>>),
-    Conflict { base: Option<Item<H>>, ours: Option<Item<H>>, theirs: Option<Item<H>> },
-}
-
 impl<H: HashKind> PathState<'_, H> {
-    // The staged deletion case is distinct from an initial checkout with no index.
-    fn resolve(self) -> Result<Change<H>, Refusal> {
-        let Self { trees, index, target, .. } = self;
-        match trees {
-            Trees::One => Ok(Change::Replace(target)),
-            Trees::Two { old, initial } => {
-                if initial && index.is_none() && target.is_some() {
-                    Ok(Change::Replace(target))
-                } else if old == target || index == target {
-                    Ok(Change::Keep)
-                } else if index == old {
-                    Ok(Change::Replace(target))
-                } else {
-                    Err(Refusal::Staged)
-                }
-            }
-            Trees::Three { base, ours, ours_directory, theirs_directory, aggressive } => {
-                // Only a fast-forward can also accept an index already at theirs.
-                let forward = target.is_some() && !ours_directory && ours == base && ours != target;
-                if index.is_some() && index != ours && !(forward && index == target) {
-                    return Err(Refusal::Staged);
-                }
-                if forward {
-                    Ok(Change::Replace(target))
-                } else if ours.is_some() && (ours == target || (!theirs_directory && base == target)) {
-                    Ok(Change::Replace(ours))
-                } else if base.is_none() && ours.is_none() && target.is_none() {
-                    Ok(Change::Keep)
-                } else if aggressive
-                    && ((ours.is_none() && (target.is_none() || target == base)) || (target.is_none() && ours == base))
-                {
-                    Ok(Change::Replace(None))
-                } else {
-                    Ok(Change::Conflict { base, ours, theirs: target })
-                }
-            }
-        }
-    }
-
     pub fn decide(self, mode: Mode) -> Result<Change<H>, Refusal> {
-        let change = self.resolve()?;
-        let (keep, same, present) = match change {
-            Change::Keep => (true, false, false),
-            Change::Replace(next) => (false, self.index == next, next.is_some()),
-            Change::Conflict { .. } => (false, false, false),
-        };
-        if order::admit(mode, self.disk, keep, same, present)? { Ok(change) } else { Ok(Change::Keep) }
+        decision::decide(self.trees, self.index, self.target, mode, self.disk, |a, b| a == b)
     }
 }
 
