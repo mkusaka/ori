@@ -187,34 +187,18 @@ fn tree_modes_match_exact_spellings_and_normalize_historical_modes() {
     }
 }
 
-fn tree_name_end(data: &[u8]) -> Option<usize> {
-    let mut tail = data;
-    for offset in [0, 8] {
-        let Some((word, rest)) = tail.split_first_chunk::<8>() else { break };
-        let word = u64::from_le_bytes(*word);
-        const ONES: u64 = u64::from_le_bytes([1; 8]);
-        const HIGH: u64 = u64::from_le_bytes([0x80; 8]);
-        let zero = |n: u64| n.wrapping_sub(ONES) & !n & HIGH;
-        let hit = zero(word) | zero(word ^ u64::from_le_bytes([b'/'; 8]));
-        // A borrow can mark a later byte, but never before the first match.
-        if hit != 0 {
-            return Some(offset + (hit.trailing_zeros() as usize / 8));
-        }
-        tail = rest;
-    }
-    memchr::memchr2(0, b'/', tail).map(|at| data.len() - tail.len() + at)
-}
-
 #[test]
-fn short_tree_name_search_matches_reference() {
-    for pair in 0..=u16::MAX {
-        let mut data = [b'a'; 25];
-        for at in [0, 7, 8, 15, 16, 23] {
-            data[at..at + 2].copy_from_slice(&pair.to_le_bytes());
-            assert_eq!(tree_name_end(&data), memchr::memchr2(0, b'/', &data));
-            data[at..at + 2].fill(b'a');
-        }
+fn tree_names_stop_at_nul_and_reject_slashes() -> Result<()> {
+    use fori_core::Sha1;
+    for at in [0, 1, 7, 8, 15, 16, 31, 32, 63, 64] {
+        let name = vec![0xff; at + 1];
+        let mut tree = Vec::new();
+        append_entry(&mut tree, TreeEntry { name: &name, item: Item::<Sha1> { mode: 0o100644, id: Id::null() } })?;
+        assert_eq!(TreeIter::<Sha1>::new(&tree).next().transpose()?.expect("entry").name, name);
+        tree[7 + at] = b'/';
+        assert!(TreeIter::<Sha1>::new(&tree).next().expect("invalid entry").is_err());
     }
+    Ok(())
 }
 
 #[test]
@@ -276,7 +260,7 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
         }
         let (mode, rest) = tree_mode(self.data)?;
         // Find the terminator and reject embedded separators in one scan.
-        let (name, tail) = rest.split_at_checked(tree_name_end(rest)?)?;
+        let (name, tail) = rest.split_at_checked(memchr::memchr2(0, b'/', rest)?)?;
         let tail = tail.strip_prefix(&[0])?;
         if !valid_component(name) || !self.ordered(name, mode) {
             return None;
