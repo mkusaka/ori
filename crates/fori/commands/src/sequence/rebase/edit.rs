@@ -369,13 +369,27 @@ pub(super) fn ongoing<H: HashKind>(ctx: &Context<'_>, todo: &[u8]) -> Result<Exi
         state::state(ctx, "rebase-merge/git-rebase-todo.backup", &backup)?;
         backup
     };
+    use crate::{prune_packed::Stamp, sequence::resume::read};
+    let end = dir.join("end");
+    let prior = Stamp::get(&end)?;
+    let done = read(&dir, "done")?;
     let updates = super::updates::Updates::<H>::load(ctx)?;
     let Edited::Ready(full) = checked(ctx, &objects, &baseline, &template)? else { return Ok(ExitStatus::Failure) };
+    let (edited, _, _) = super::Journal::resume::<H>(done.clone().unwrap_or_default(), &full)?;
     if repair {
         state::discard(ctx, "rebase-merge/dropped")?;
     }
     updates.edit(ctx, todo, &full)?;
     state::state(ctx, "rebase-merge/git-rebase-todo", &full)?;
+    state::edit_rebase_total(ctx, format!("{}\n", edited.count()).as_bytes(), || {
+        if Stamp::get(&end)? != prior
+            || read(&dir, "done")? != done
+            || read(&dir, "git-rebase-todo")?.as_deref() != Some(full.as_slice())
+        {
+            return Err(Error::invalid("rebase journal changed while editing todo"));
+        }
+        Ok(())
+    })?;
     Ok(ExitStatus::Success)
 }
 

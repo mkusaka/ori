@@ -501,7 +501,7 @@ def intent_outside(version, collapsed, sibling=True):
     return scenario
 
 
-def explicit_outside(version):
+def explicit_outside(version, intent=False):
     def scenario(r):
         for name in ('inside/a', 'outside/b', 'outside/sub/c', 'other/d'):
             os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
@@ -509,6 +509,12 @@ def explicit_outside(version):
         r.setup('commit', '-qm', 'base')
         r.setup('update-index', f'--index-version={version}')
         r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+        if intent:
+            os.utime(r.write('outside/newita', b'new\n'), (1577880010,) * 2)
+            yield step('add', '--sparse', '-N', 'outside/newita')
+            yield step('status', '--porcelain', '--', 'outside/newita')
+            assert r.setup('show', ':outside/newita') == b''
+            return
         yield step('add', '--sparse', 'outside/b')
         os.utime(r.write('outside/b', b'changed\n'), (1577880010,) * 2)
         yield step('add', '--sparse', 'outside/b')
@@ -2017,6 +2023,7 @@ cases.update({f'split.write.v{v}': split_write(v) for v in (2, 4)})
 cases.update({f'split.cached.v{v}': cached_split(v) for v in (2, 4)})
 cases.update({f'sparse.sibling-refresh.v{v}': sibling_refresh(v) for v in (2, 4)})
 cases.update({f'sparse.explicit-outside.v{v}': explicit_outside(v) for v in (2, 4)})
+cases.update({f'sparse.explicit-outside-intent.v{v}': explicit_outside(v, intent=True) for v in (2, 4)})
 cases.update({f'sparse.index-objects.v{v}': index_objects(v) for v in (2, 4)})
 for v in (2, 4):
     for form, collapsed in [('full', False), ('collapsed', True)]:

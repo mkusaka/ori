@@ -491,9 +491,6 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             || (!opts.paths.is_empty() && ctx.repo.config.pathspec_defaults.icase()?);
     let sparse::Selection { base, recollapse, advise } = sparse::select::<H>(ctx, &mut opts, patterns)?;
     guard_gitlinks(&base, &ctx.repo.layout.prefix, None)?;
-    if recollapse.is_some() && opts.intent {
-        return Err(Error::unsupported("sparse intent-to-add"));
-    }
     if patterns {
         return patterned(ctx, opts, base, recollapse.as_ref(), advise);
     }

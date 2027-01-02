@@ -876,6 +876,7 @@ pub(super) fn output_check<H: HashKind>(
     }
     move |tree, stats| {
         let mut probe = tree.candidates(true);
+        let mut outputs = None;
         let mut start = 0;
         for &(end, slot) in &checks {
             let name = &names[start..end];
@@ -902,7 +903,30 @@ pub(super) fn output_check<H: HashKind>(
                 // An omitted filter response or missing blob left this slot unwritten.
                 Some(i) if partial && stats.get(i) == Some(&StatData::default()) => current.is_none(),
                 Some(i) => current.is_some_and(|f| f.nlink == 1 && stats.get(i) == Some(&f.stat)),
-                None => current.is_none(),
+                None => match current {
+                    None => true,
+                    Some(file) => {
+                        // A removed spelling can now resolve to a just-written output.
+                        let aliases = outputs.get_or_insert_with(|| {
+                            let mut start = 0;
+                            checks
+                                .iter()
+                                .filter_map(|&(end, slot)| {
+                                    let name = &names[start..end];
+                                    start = end;
+                                    let stat = stats.get(slot?)?;
+                                    (*stat != StatData::default()).then_some(((stat.dev, stat.ino), (name, stat)))
+                                })
+                                .collect::<std::collections::HashMap<_, _>>()
+                        });
+                        match aliases.get(&(file.stat.dev, file.stat.ino)) {
+                            Some(&(alias, stat)) if *stat == file.stat => {
+                                tree.same_file(path, RepoPath::new(alias)?)?
+                            }
+                            _ => false,
+                        }
+                    }
+                },
             };
             if !valid {
                 return Err(Error::invalid(format!(

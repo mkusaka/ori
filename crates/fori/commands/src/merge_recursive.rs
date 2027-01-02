@@ -5,7 +5,10 @@ mod automatic;
 pub(crate) mod octopus;
 use crate::{Context, ExitStatus, merge, output_error, ranges, revision, stage};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
-use fori_diff::text::merge::Favor;
+use fori_diff::{
+    merge::Renames,
+    text::{Whitespace, merge::Favor},
+};
 use std::{
     env,
     ffi::OsString,
@@ -91,6 +94,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], strategy: Stra
     if resolve {
         settings.renames = None;
     }
+    let renames = settings.renames.unwrap_or_default();
     let mut shift = (strategy == Strategy::Subtree).then_some(b"".as_slice());
     let mut bases = Vec::new();
     for arg in before {
@@ -98,6 +102,19 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], strategy: Stra
             b"--ours" => settings.favor = Favor::Ours,
             b"--theirs" => settings.favor = Favor::Theirs,
             b"--no-renames" => settings.renames = None,
+            b"--find-renames" => settings.renames = Some(renames),
+            a if let Some(score) =
+                a.strip_prefix(b"--find-renames=").or_else(|| a.strip_prefix(b"--rename-threshold=")) =>
+            {
+                settings.renames = Some(Renames {
+                    minimum: crate::diff_tree::options::score(score, "invalid rename threshold")?,
+                    ..renames
+                });
+            }
+            b"--ignore-space-change" => settings.whitespace = Whitespace::IgnoreChange,
+            b"--ignore-all-space" => settings.whitespace = Whitespace::IgnoreAll,
+            b"--ignore-space-at-eol" => settings.whitespace = Whitespace::IgnoreSpaceAtEol,
+            b"--ignore-cr-at-eol" => settings.whitespace = Whitespace::IgnoreCrAtEol,
             b"--subtree" => shift = Some(b""),
             a if a.starts_with(b"--subtree=") => shift = a.strip_prefix(b"--subtree="),
             a if a.starts_with(b"--") => return Err(Error::unsupported("merge-recursive strategy option")),

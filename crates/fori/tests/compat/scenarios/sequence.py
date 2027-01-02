@@ -208,6 +208,49 @@ def divergence(r, conflict):
     r.setup('commit', '-qam', 'main')
 
 
+def checkout_blocked_removal(r):
+    r.write('base', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('tracked/leaf', b'keep\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tracked leaf')
+    (r.root / 'tracked').rename(r.root / 'untracked')
+    (r.root / 'tracked').symlink_to('untracked')
+    yield step('checkout', '-f', 'HEAD^')
+    assert (r.root / 'untracked/leaf').read_bytes() == b'keep\n'
+    assert r.setup('ls-files', '--', 'tracked/leaf') == b''
+
+
+def reset_missing_case_alias(r):
+    r.write('sample', b'preserved\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'lower case')
+    r.setup('mv', 'sample', 'intermediate')
+    r.setup('mv', 'intermediate', 'Sample')
+    r.setup('commit', '-qm', 'upper case')
+    (r.root / 'Sample').unlink()
+    yield step('reset', '--hard', 'HEAD^')
+    assert (r.root / 'sample').read_bytes() == b'preserved\n'
+    assert r.setup('ls-files') == b'sample\n'
+
+
+def recursive_space_option(r):
+    r.write('file', b'left right\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'side')
+    r.write('file', b'left  right\n')
+    r.setup('commit', '-qam', 'space only')
+    r.setup('switch', '-q', 'main')
+    r.write('file', b'new right\n')
+    r.setup('commit', '-qam', 'content')
+    head = r.setup('rev-parse', 'HEAD')
+    yield step('merge-recursive', '--ignore-space-change', 'HEAD^', '--', 'HEAD', 'side')
+    assert r.setup('rev-parse', 'HEAD') == head
+    assert r.setup('show', ':file') == b'new right\n'
+
+
 def ignored(mode):
     def run(r):
         r.write('.gitignore', b'ignored\n')
@@ -4409,7 +4452,14 @@ def update_checkpoints(mode):
             yield step('rebase', '--edit-todo')
             state = (r.root / '.git/rebase-merge/update-refs').read_bytes()
             assert b'refs/heads/mid' not in state and b'refs/heads/unseen' in state
-            yield step('rebase', '--abort')
+            if mode == 'edit-continue':
+                prior = r.setup('rev-parse', 'refs/heads/mid')
+                yield step('rebase', '--continue')
+                assert not (r.root / '.git/rebase-merge').exists()
+                assert r.setup('rev-parse', 'refs/heads/new') == r.setup('rev-parse', 'HEAD')
+                assert r.setup('rev-parse', 'refs/heads/mid') == prior
+            else:
+                yield step('rebase', '--abort')
     return run
 
 
@@ -8253,7 +8303,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.rebase-launch-'+k: rebase_exec_launch(k) for k in ('builtin', 'missing', 'option', 'retry', 'denied')},
          'sequence.short-exec': short_exec(False), 'sequence.attached-exec': short_exec(True),
          'sequence.rebase-exec-fast-forward': rebase_exec_fast_forward,
-         **{'sequence.checkpoints-' + m: update_checkpoints(m) for m in ('fold', 'edit')},
+         **{'sequence.checkpoints-' + m: update_checkpoints(m) for m in ('fold', 'edit', 'edit-continue')},
+         'sequence.checkout-blocked-removal': checkout_blocked_removal,
+         'sequence.reset-missing-case-alias': reset_missing_case_alias,
+         'sequence.recursive-space-option': recursive_space_option,
          **{'sequence.resume-checkpoint-'+m: resume_checkpoint(m) for m in (
              'initial', 'pick', 'reword', 'siblings', 'before', 'after', 'reset', 'fork', 'repeat', 'pending',
              'exec', 'exec-pair', 'before-exec', 'new')},

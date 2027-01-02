@@ -224,6 +224,12 @@ pub(crate) fn fresh_rebase_total(ctx: &Context<'_>, data: &[u8], check: impl FnO
     fresh_rebase_file(&ctx.repo.layout.git_dir, "rebase-merge/end", data, check).map(drop)
 }
 
+pub(crate) fn edit_rebase_total(ctx: &Context<'_>, data: &[u8], check: impl FnOnce() -> Result<()>) -> Result<()> {
+    let lock = draft(&ctx.repo.layout.git_dir, "rebase-merge/end", data)?;
+    check()?;
+    lock.commit()
+}
+
 pub(crate) fn fresh_apply_mapping(ctx: &Context<'_>, check: impl FnOnce() -> Result<()>) -> Result<()> {
     fresh_rebase_file(&ctx.repo.layout.git_dir, "rebase-apply/rewritten", b"", check).map(drop)
 }
