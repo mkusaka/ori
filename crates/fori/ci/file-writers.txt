@@ -139,5 +139,5 @@ watch/src/tests.rs fs::create_dir*3 fs::create_dir_all*4 fs::hard_link fs::remov
 work/src/checkout/execute.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::create_dir_all fs::mkdirat*2 fs::remove_dir_all fs::symlinkat*2 fs::unlinkat*5 fs::write*3
 work/src/checkout/preimages.rs fs::create_dir fs::linkat fs::mkdirat fs::remove_dir_all fs::renameat_with*3 fs::unlinkat*4 fs::write*2
 work/src/checkout/tests.rs fs::create_dir*4 fs::create_dir_all*2 fs::remove_dir fs::remove_dir_all fs::remove_file*3 fs::write*12 import:symlink symlink*3
-work/src/clean.rs .set_len TempFile::new temp.write_all
+work/src/clean.rs .set_len TempFile::new*2 fs::create_dir*4 fs::create_dir_all fs::remove_dir_all fs::rename fs::write*4 temp.write_all
 work/src/tracked/tests.rs fs::create_dir_all*2 fs::remove_dir_all fs::rename fs::symlink fs::write*2 symlink*3

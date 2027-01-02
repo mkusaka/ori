@@ -501,6 +501,28 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         }
     }
 
+    fn stable_observation(
+        &mut self,
+        leaf: &[u8],
+        name: &[u8],
+        mode: u32,
+        accept: impl Fn(&FileStat) -> bool,
+        out: &mut Vec<u8>,
+    ) -> Result<FileStat, ReadError> {
+        let fd = self.fd()?;
+        #[cfg(target_os = "macos")]
+        if mode & 0o170000 == 0o100000
+            && !self.base.is_empty()
+            && let Some(flags) = crate::scan::nofollow_any()
+        {
+            let root = &self.dirs.first().ok_or_else(changed)?.fd;
+            // One rooted stat checks both the live path and the opened inode.
+            return stable_read_checked(fd, leaf, name, mode, accept, out, || fs::statat(root, name, flags));
+        }
+        let stat = stable_read(fd, leaf, name, mode, accept, out)?;
+        if self.rooted(name, stat)? { Ok(stat) } else { Err(ReadError::Raced(changed())) }
+    }
+
     /// Observe a file for comparison, not as proof for a destructive write.
     /// Reopen from the root once when the scan no longer describes the path.
     pub fn read_observed(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<ObservedRead> {
@@ -520,12 +542,12 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             if matches!(expected.mode & 0o170000, 0o100000 | 0o120000)
                 && let Some(leaf) = self.find_parent(name)?
             {
-                match stable_read(self.fd()?, leaf, name, expected.mode, |f| f.mode == expected.mode, out) {
-                    Ok(stat) if self.rooted(name, stat)? => {
+                match self.stable_observation(leaf, name, expected.mode, |f| f.mode == expected.mode, out) {
+                    Ok(stat) => {
                         let (read, raw) = self.convert_read(name, stat, out, prove)?;
                         return Ok((ObservedRead::Content(read), raw));
                     }
-                    Ok(_) | Err(ReadError::Raced(_)) => (),
+                    Err(ReadError::Raced(_)) => (),
                     Err(ReadError::Other(e)) => return Err(e),
                 }
             }
@@ -704,6 +726,48 @@ fn shortening_after_fstat_retries_the_read() -> Result<()> {
     );
     assert!(matches!(read, Err(ReadError::Raced(_))));
     Ok(())
+}
+
+#[test]
+fn rooted_observation_rejects_a_replaced_parent() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    let unique = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
+    let root = unique.path().with_extension("worktree");
+    fs::create_dir(&root)?;
+    let result = (|| -> std::result::Result<_, Box<dyn std::error::Error>> {
+        fs::create_dir_all(root.join(".git/objects"))?;
+        fs::create_dir(root.join(".git/refs"))?;
+        fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main\n")?;
+        fs::write(root.join(".git/config"), b"[core]\nignorecase = false\n")?;
+        fs::create_dir(root.join("parent"))?;
+        fs::write(root.join("parent/file"), b"old")?;
+        let repo = Repository::discover(&root, &[])?;
+        let image = Index::<fori_core::Sha1>::empty();
+        let mut cleaner = Cleaner::new(&repo, &image)?;
+        let name = b"parent/file";
+        let leaf = cleaner.parent(name)?;
+        let mode = crate::tracked::measure(cleaner.fd()?, leaf)?.ok_or_else(changed)?.mode;
+        let moved = std::cell::Cell::new(false);
+        let read = cleaner.stable_observation(
+            leaf,
+            name,
+            mode,
+            |_| {
+                if !moved.replace(true) {
+                    fs::rename(root.join("parent"), root.join("old-parent")).unwrap();
+                    fs::create_dir(root.join("parent")).unwrap();
+                    fs::write(root.join("parent/file"), b"new").unwrap();
+                }
+                true
+            },
+            &mut Vec::new(),
+        );
+        assert!(matches!(read, Err(ReadError::Raced(_))));
+        assert_eq!(fs::read(root.join("parent/file"))?, b"new");
+        Ok(())
+    })();
+    fs::remove_dir_all(root)?;
+    result
 }
 
 fn unchanged(a: fs::Stat, b: fs::Stat) -> bool {

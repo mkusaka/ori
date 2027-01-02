@@ -54,41 +54,19 @@ pub fn compare_racy<H: HashKind, T: Sync>(
                     && entry.stat.compare(entry.mode, &file.stat, file.mode, policy, true, false) == Comparison::Clean
             };
             let leaf = cleaner.parent(entry.path)?;
-            if cleaner.converts(entry.path)
-                || !read_stable(&mut cleaner, leaf, entry.path, entry.mode, clean, &mut data, observing)?
-            {
+            if cleaner.converts(entry.path) {
                 return Ok(false);
+            }
+            if observing {
+                cleaner.stable_observation(leaf, entry.path, entry.mode, clean, &mut data)?;
+            } else {
+                stable_read(cleaner.fd()?, leaf, entry.path, entry.mode, clean, &mut data)?;
             }
             *matched = hash_object::<H>(ObjectKind::Blob, &data)? == entry.id;
         }
         Ok(true)
     };
     split(&run, jobs, 0, &ends, &mut matches).ok()?.then_some(matches)
-}
-
-fn read_stable<H: HashKind>(
-    cleaner: &mut Cleaner<'_, H>,
-    leaf: &[u8],
-    name: &[u8],
-    mode: u32,
-    accept: impl Fn(&FileStat) -> bool,
-    out: &mut Vec<u8>,
-    observing: bool,
-) -> Result<bool> {
-    let fd = cleaner.fd()?;
-    #[cfg(target_os = "macos")]
-    if observing
-        && !cleaner.base.is_empty()
-        && let Some(flags) = crate::scan::nofollow_any()
-    {
-        let root = &cleaner.dirs.first().ok_or_else(|| fori_core::Error::invalid("missing worktree directory"))?.fd;
-        // This checks both the open file's full identity and its reachability
-        // through the current tree, without following any replaced parent.
-        super::stable_read_checked(fd, leaf, name, mode, accept, out, || rustix::fs::statat(root, name, flags))?;
-        return Ok(true);
-    }
-    let stat = stable_read(fd, leaf, name, mode, accept, out)?;
-    Ok(!observing || cleaner.rooted(name, stat)?)
 }
 
 fn split(
