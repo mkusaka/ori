@@ -4,6 +4,7 @@ import argparse
 import collections
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import mmap
 import os
 from pathlib import Path
 import random
@@ -13,6 +14,7 @@ import signal
 import socket
 import struct
 import subprocess as sp
+import sys
 import tempfile
 import time
 
@@ -78,6 +80,7 @@ class Fixture:
         algo = 'sha256' if seed & 1 else 'sha1'
         refs = 'reftable' if seed & 2 else 'files'
         self.g('init', '-q', '-b', 'main', '--object-format=' + algo, '--ref-format=' + refs)
+        (self.root / '.git/info').mkdir(exist_ok=True)
         for key, value in [('user.name', 'Watch'), ('user.email', 'watch@example.org'),
                            ('maintenance.auto', 'false'), ('gc.auto', '0')]:
             self.g('config', key, value)
@@ -499,6 +502,73 @@ cat .git/reported
                 if (self.root / '.git/worktrees' / root.name / 'fsmonitor--daemon.ipc').is_socket():
                     self.g('-C', str(root), *BUILTIN, 'fsmonitor--daemon', 'stop', ok=(0, 1, 128))
 
+    def mapped_write(self):
+        with (self.root / 'tracked').open('r+b') as fd:
+            data = mmap.mmap(fd.fileno(), 0, access=mmap.ACCESS_WRITE)
+        with data:
+            # The mapping is already open when a clean baseline is saved.
+            before = self.traces['watch private empty reuse=true']
+            for _ in range(4):
+                self.compare('warm mapped baseline', [])
+                if self.traces['watch private empty reuse=true'] > before:
+                    break
+            else:
+                raise AssertionError(('no reusable baseline for mapped edit', self.traces))
+            data[0] = ord('o')
+            data.flush()
+            content = data[:]
+        time.sleep(2)
+        self.compare('mapping closed', ['tracked'])
+        self.f(*PRIVATE, 'add', '-A')
+        assert self.g('diff', '--cached', '--name-only') == b'tracked\n'
+        self.g('reset', '-q', 'HEAD', '--', 'tracked')
+        self.f(*PRIVATE, 'commit', '-qam', 'mapped write')
+        assert self.g('show', 'HEAD:tracked') == content
+        print('closed mapping detected and staged by both commands', flush=True)
+
+    def changed_index(self):
+        self.g('update-index', '--index-version=4')
+        self.compare('compressed index anchor', [])
+        self.compare('live compressed index', [])
+        self.g('rm', '-q', '--cached', 'd/y')
+        before = self.traces['watch private partial']
+        self.compare('index-only deletion exposes an untracked path', [])
+        assert self.traces['watch private partial'] > before, self.traces
+        self.g('add', 'd/y')
+        self.compare('restored index row', [])
+
+    def refresh_diff(self):
+        self.compare('anchor', [])
+        staged = self.root / 'd/y'
+        staged.write_text('staged for diff HEAD\n')
+        os.utime(staged, (1000000001, 1000000001))
+        self.f(*PRIVATE, 'add', 'd/y')
+        self.compare('staged anchor', ['d/y'])
+        self.compare('live staged anchor', [])
+        (self.root / 'tracked').write_text('updated for diff\n')
+        for argv in [('diff',), ('diff', '--stat'), ('diff', 'HEAD')]:
+            before = self.traces['watch private partial']
+            assert self.f('--no-optional-locks', *PRIVATE, *argv) == self.g(*FULL, *argv)
+            assert self.traces['watch private partial'] > before, (argv, self.traces)
+        before = self.traces['watch private partial']
+        self.f(*PRIVATE, 'commit', '-qam', 'diff edit')
+        assert self.traces['watch private partial'] > before, self.traces
+        self.g(*FULL, 'diff-files', '--quiet')
+
+    def linux_topology(self):
+        self.compare('topology anchor', [])
+        before = self.traces['watch private unavailable reuse=false']
+        (self.root / 'new').mkdir()
+        (self.root / 'new/file').write_text('created before subscription\n')
+        self.compare('created and filled', ['new/file'])
+        assert self.traces['watch private unavailable reuse=false'] > before, self.traces
+        self.compare('fresh subscription', [])
+        (self.root / 'd/x').rename(self.root / 'new/x')
+        self.compare('move between watched directories', ['d/x', 'new/x'])
+        self.g('reset', '--hard', 'HEAD')
+        shutil.rmtree(self.root / 'new')
+        self.start()
+
     def refresh_writes(self):
         self.compare('anchor', [])
         for argv in [('add', '-A'), ('commit', '-qam', 'edit'), ('stash', 'push', '-qm', 'edit'),
@@ -611,12 +681,20 @@ def main():
     parser.add_argument('--linked', type=int)
     parser.add_argument('--private-only', action='store_true')
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     for seed in range(args.first, args.first + args.seeds):
         with tempfile.TemporaryDirectory(prefix='fw-', dir='/tmp') as tmp:
             with contextlib.closing(Fixture(args, Path(tmp).resolve())) as test:
                 test.setup(seed)
                 if args.private_only:
-                    test.refresh_writes()
+                    if seed == args.first:
+                        test.mapped_write()
+                        test.changed_index()
+                    test.refresh_diff()
+                    if sys.platform.startswith('linux'):
+                        test.linux_topology()
+                    else:
+                        test.refresh_writes()
                 else:
                     test.smoke()
                     test.edges()

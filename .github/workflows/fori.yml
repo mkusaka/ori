@@ -182,6 +182,16 @@ jobs:
         env: *functional
         with:
           http: true
+      - name: Build the watcher for the Linux compatibility probe
+        if: runner.os == 'Linux'
+        working-directory: crates/fori
+        run: cargo build --locked --release --jobs 3 -p fori-watch
+      - name: Compare deterministic inotify histories with full scans
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: >-
+          python3 -B crates/fori/watch/tests/compare.py --git "$FORI_GIT" --fori "$FORI"
+          --private-only --first 0 --seeds 4 --steps 64
       - id: package
         run: bash crates/fori/ci/compat_clients.sh pack
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

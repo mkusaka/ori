@@ -36,6 +36,9 @@ impl Span {
     pub(super) fn path(self, names: &[u8]) -> Result<&[u8]> {
         storage::path(self, names).ok_or_else(bad)
     }
+    pub(super) fn fixed_len<H: HashKind>(self) -> usize {
+        42 + H::LEN + 2 * usize::from(flags::extended(self.bits))
+    }
     // The fixed fields stay in the image. Project only when a consumer needs them.
     #[inline(always)]
     pub(super) fn entry<'a, H: HashKind>(self, bytes: &[u8], path: &'a [u8], valid: bool) -> Result<Entry<'a, H>> {

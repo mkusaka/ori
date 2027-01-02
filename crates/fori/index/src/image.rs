@@ -187,6 +187,13 @@ impl<H: HashKind> Image<H> {
         let Entry { path, mode, id, stage, flags, .. } = span.entry(&self.bytes, span.path(self.names())?, false)?;
         Ok(DiffEntry { path, mode, id, stage, skip_worktree: flags.skip_worktree, intent_to_add: flags.intent_to_add })
     }
+    /// Decoded name and all fixed fields, excluding compressed names and padding.
+    pub fn evidence_row(&self, s: Slot) -> Result<(&[u8], &[u8])> {
+        let row = self.layout.rows.get(self.checked(s)?).ok_or_else(bad)?;
+        let start = row.offset as usize;
+        let fixed = self.bytes.get(start..start + row.fixed_len::<H>()).ok_or_else(bad)?;
+        Ok((row.path(self.names())?, fixed))
+    }
     pub fn path(&self, s: Slot) -> Result<&[u8]> {
         self.layout.rows.get(self.checked(s)?).ok_or_else(bad)?.path(self.names())
     }

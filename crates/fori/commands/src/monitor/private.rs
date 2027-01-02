@@ -12,6 +12,10 @@ pub(super) struct Client<'a>(pub(super) &'a Path);
 
 fn connect() -> io::Result<UnixStream> {
     let socket = watch::private_dir()?.join("socket");
+    // Isolated fixtures own their watcher, including startup and teardown.
+    if std::env::var_os("FORI_TEST_WATCH_ID").is_some() {
+        return watch::connect(&socket);
+    }
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut started = false;
     loop {
@@ -29,7 +33,6 @@ fn connect() -> io::Result<UnixStream> {
             let _daemon = Command::new(program)
                 .current_dir("/")
                 .env_clear()
-                .envs(std::env::var_os("FORI_TEST_WATCH_ID").map(|id| ("FORI_TEST_WATCH_ID", id)))
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -43,6 +46,7 @@ fn connect() -> io::Result<UnixStream> {
 
 impl Client<'_> {
     fn query(&self, root: &Path, since: Option<Cursor>) -> io::Result<Coverage<Cursor>> {
+        let _region = fori_core::trace::region("watch", "delivery_barrier");
         let stream = connect()?;
         let q = Query { root: root.canonicalize()?, git_dir: self.0.canonicalize()?, since };
         let mut request = BufWriter::new(&stream);

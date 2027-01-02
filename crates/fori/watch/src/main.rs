@@ -20,7 +20,7 @@ use std::{
     fs::{self, OpenOptions},
     io,
     os::unix::{
-        fs::{FileTypeExt, OpenOptionsExt},
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
         net::UnixListener,
     },
     time::Duration,
@@ -70,7 +70,14 @@ fn main() -> io::Result<()> {
         fs::remove_file(&socket)?;
     }
     let listener = UnixListener::bind(&socket)?;
+    let bound = fs::symlink_metadata(&socket)?;
     let result = serve(&listener, Duration::from_secs(300));
-    let _ = fs::remove_file(socket);
+    if bound.file_type().is_socket()
+        && fs::symlink_metadata(&socket).is_ok_and(|current| {
+            current.file_type().is_socket() && (current.dev(), current.ino()) == (bound.dev(), bound.ino())
+        })
+    {
+        let _ = fs::remove_file(socket);
+    }
     result
 }

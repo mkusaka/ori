@@ -66,6 +66,25 @@ fn unsupported_and_nested_mounts_are_gaps() {
     assert!(local(b"", root).is_err());
 }
 
+fn coverage_lost(mask: EventMask) -> bool {
+    mask.intersects(
+        EventMask::Q_OVERFLOW
+            | EventMask::IGNORED
+            | EventMask::UNMOUNT
+            | EventMask::MOVE_SELF
+            | EventMask::DELETE_SELF
+            | EventMask::ISDIR,
+    )
+}
+
+#[test]
+fn overflow_and_unsubscribed_directories_are_not_deltas() {
+    assert!(coverage_lost(EventMask::Q_OVERFLOW));
+    assert!(coverage_lost(EventMask::ISDIR | EventMask::CREATE));
+    assert!(coverage_lost(EventMask::ISDIR | EventMask::MOVED_TO));
+    assert!(!coverage_lost(EventMask::MOVED_FROM | EventMask::MOVED_TO));
+}
+
 // A directory watch alone misses link-count changes and writes made
 // through a name outside the worktree. Watch for a new alias on the inode
 // itself. For an existing alias also catch writes through any other name.
@@ -158,14 +177,7 @@ impl Stream {
                 return Err(gap());
             }
             for event in self.queue.read_events(&mut buf)? {
-                if event.mask.intersects(
-                    EventMask::Q_OVERFLOW
-                        | EventMask::IGNORED
-                        | EventMask::UNMOUNT
-                        | EventMask::MOVE_SELF
-                        | EventMask::DELETE_SELF
-                        | EventMask::ISDIR,
-                ) {
+                if coverage_lost(event.mask) {
                     return Err(gap());
                 }
                 let base = self.dirs.get(&event.wd).ok_or_else(gap)?;

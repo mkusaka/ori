@@ -15,7 +15,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 // There may be no dropped-event flag when the system service itself dies.
@@ -71,7 +71,7 @@ impl Service {
 pub(crate) struct Stream {
     service: Service,
     watcher: RecommendedWatcher,
-    events: Receiver<notify::Result<Event>>,
+    events: Receiver<(notify::Result<Event>, Option<Instant>)>,
     overflow: Arc<AtomicBool>,
 }
 impl Stream {
@@ -89,13 +89,14 @@ impl Stream {
         let (send, events) = mpsc::sync_channel(8192);
         let overflow = Arc::new(AtomicBool::new(false));
         let lost = overflow.clone();
+        let latency = std::env::var("FORI_TEST_WATCH_LATENCY_US").ok().and_then(|s| s.parse::<u64>().ok());
         let watcher = RecommendedWatcher::new(
             move |event| {
-                if send.try_send(event).is_err() {
+                if send.try_send((event, latency.map(|_| Instant::now()))).is_err() {
                     lost.store(true, Ordering::Release);
                 }
             },
-            Config::default(),
+            Config::default().with_fsevent_latency(Duration::from_micros(latency.unwrap_or_default())),
         )
         .map_err(io::Error::other)?;
         Ok(Self { service, watcher, events, overflow })
@@ -115,7 +116,8 @@ impl Stream {
     pub(crate) fn drain(&mut self, delivery: &mut Delivery<'_>, deadline: Instant) -> io::Result<()> {
         while !delivery.delivered() {
             let remaining = deadline.checked_duration_since(Instant::now()).ok_or_else(gap)?;
-            let e = self.events.recv_timeout(remaining).map_err(io::Error::other)?.map_err(io::Error::other)?;
+            let (e, received) = self.events.recv_timeout(remaining).map_err(io::Error::other)?;
+            let e = e.map_err(io::Error::other)?;
             if e.need_rescan() || matches!(e.info(), Some("root changed" | "mount")) || e.paths.is_empty() {
                 return Err(gap());
             }
@@ -135,6 +137,11 @@ impl Stream {
                     return Err(gap());
                 }
             }
+            if let Some(received) = received
+                && delivery.delivered()
+            {
+                delivery.trace_notification(received);
+            }
         }
         if self.overflow.load(Ordering::Acquire) {
             return Err(gap());
@@ -147,7 +154,7 @@ impl Stream {
 fn changed_device_is_a_gap() -> io::Result<()> {
     let root = std::env::temp_dir().canonicalize()?;
     let other_device = root.symlink_metadata()?.dev() ^ 1;
-    let result = check_directories(&root, other_device, 0, Instant::now() + std::time::Duration::from_secs(60));
+    let result = check_directories(&root, other_device, 0, Instant::now() + Duration::from_secs(60));
     assert!(result.is_err_and(|e| e.get_ref().is_some_and(|e| e.is::<crate::roots::Gap>())));
     Ok(())
 }

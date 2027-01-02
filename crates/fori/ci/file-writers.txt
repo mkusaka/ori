@@ -134,8 +134,8 @@ refs/src/table/write/pair.rs TempFile::create fs::hard_link fs::remove_file fs::
 refs/src/timeout.rs Lock::take
 repo/src/includes.rs fs::create_dir fs::remove_dir_all fs::write
 watch/src/main.rs .create .truncate .write fs::remove_file*2
-watch/src/roots.rs OFlags::CREATE OFlags::WRONLY fs::unlinkat
-watch/src/tests.rs fs::create_dir*2 fs::create_dir_all*4 fs::hard_link fs::remove_dir_all fs::rename fs::write*6
+watch/src/roots.rs OFlags::CREATE OFlags::WRONLY fs::remove_file fs::unlinkat fs::write
+watch/src/tests.rs fs::create_dir*3 fs::create_dir_all*4 fs::hard_link fs::remove_dir_all fs::rename fs::write*8
 work/src/checkout/execute.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::create_dir_all fs::mkdirat*2 fs::remove_dir_all fs::symlinkat fs::unlinkat*4 fs::write*3
 work/src/checkout/preimages.rs fs::create_dir fs::linkat fs::mkdirat fs::remove_dir_all fs::renameat_with*3 fs::unlinkat*3 fs::write*2
 work/src/checkout/tests.rs fs::create_dir*3 fs::create_dir_all*2 fs::remove_dir fs::remove_dir_all fs::remove_file*3 fs::write*9 import:symlink symlink*2

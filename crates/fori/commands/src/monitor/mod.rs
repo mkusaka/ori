@@ -4,6 +4,7 @@ mod git;
 mod private;
 mod refresh;
 mod state;
+mod summary;
 
 use crate::{stage::Snapshot, working::Updates};
 use fori_core::{Error, HashKind, ObjectKind, Result, hash_object, watch::Cursor};

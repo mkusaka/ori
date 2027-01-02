@@ -39,7 +39,13 @@ struct Identity(u64, u64);
 impl Identity {
     fn read(path: &Path) -> io::Result<Self> {
         let meta = path.symlink_metadata()?;
-        if !meta.is_dir() || path.canonicalize()? != path || meta.uid() != rustix::process::geteuid().as_raw() {
+        if path.canonicalize()? != path {
+            return Err(gap());
+        }
+        Self::directory(&meta)
+    }
+    fn directory(meta: &std::fs::Metadata) -> io::Result<Self> {
+        if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(gap());
         }
         Ok(Self(meta.dev(), meta.ino()))
@@ -70,35 +76,68 @@ pub(crate) struct Roots {
 
 struct Cookie {
     parent: File,
+    file: rustix::fd::OwnedFd,
     name: String,
     path: PathBuf,
     key: u128,
 }
 impl Cookie {
-    fn create(dir: &Path, key: u128) -> io::Result<Self> {
+    fn create(dir: &Path, identity: &Identity, key: u128) -> io::Result<Self> {
         let parent = File::from(fs::open(
             dir,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
+        if Identity::directory(&parent.metadata()?)? != *identity {
+            return Err(gap());
+        }
         let name = format!("fori-cookie-{key:032x}");
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-        drop(fs::openat(&parent, name.as_str(), flags, Mode::RUSR | Mode::WUSR)?);
-        Ok(Self { path: dir.join(&name), parent, name, key })
+        let file = fs::openat(&parent, name.as_str(), flags, Mode::RUSR | Mode::WUSR)?;
+        Ok(Self { path: dir.join(&name), parent, file, name, key })
     }
 }
 impl Drop for Cookie {
     fn drop(&mut self) {
-        let _ = fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::empty());
+        if let Ok(created) = fs::fstat(&self.file)
+            && let Ok(current) = fs::statat(&self.parent, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            && (created.st_dev, created.st_ino) == (current.st_dev, current.st_ino)
+        {
+            let _ = fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::empty());
+        }
     }
+}
+
+#[test]
+fn cookie_does_not_remove_a_replacement() -> io::Result<()> {
+    let scratch = crate::tests::Scratch::new("cookie-replacement")?;
+    let identity = Identity::read(&scratch.0)?;
+    let cookie = Cookie::create(&scratch.0, &identity, 0)?;
+    let path = cookie.path.clone();
+    std::fs::remove_file(&path)?;
+    std::fs::write(&path, b"replacement")?;
+    drop(cookie);
+    assert_eq!(std::fs::read(&path)?, b"replacement");
+    Ok(())
 }
 
 pub(crate) struct Delivery<'a> {
     roots: &'a mut [Root],
     target: usize,
     cookie: &'a Cookie,
+    #[cfg(target_os = "macos")]
+    posted: Instant,
 }
 impl Delivery<'_> {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn trace_notification(&self, received: Instant) {
+        eprintln!(
+            "watch barrier callback={}us handover={}us",
+            received.saturating_duration_since(self.posted).as_micros(),
+            received.elapsed().as_micros()
+        );
+    }
+
     pub(crate) fn delivered(&self) -> bool {
         self.roots.get(self.target).is_some_and(|r| r.log.delivered())
     }
@@ -162,10 +201,17 @@ impl Roots {
         let n = self.subscribe(q.root, q.git_dir, deadline)?;
         let key = self.nonce()?;
         let root = self.subscriptions.get_mut(n).ok_or_else(gap)?;
-        root.unchanged()?;
         root.log.begin(key);
-        let cookie = Cookie::create(&root.git, key)?;
-        let mut delivery = Delivery { roots: &mut self.subscriptions, target: n, cookie: &cookie };
+        // Bind creation to the subscribed directory itself. Verify the
+        // canonical spellings and both identities before answering.
+        let cookie = Cookie::create(&root.git, &root.git_id, key)?;
+        let mut delivery = Delivery {
+            roots: &mut self.subscriptions,
+            target: n,
+            cookie: &cookie,
+            #[cfg(target_os = "macos")]
+            posted: Instant::now(),
+        };
         self.stream.drain(&mut delivery, deadline)?;
         let root = self.subscriptions.get_mut(n).ok_or_else(gap)?;
         root.unchanged()?;

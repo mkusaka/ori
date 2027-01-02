@@ -1,13 +1,13 @@
 use crate::stage::Snapshot;
 use fori_core::{HashKind, ObjectKind, Result, hash_object, watch::Cursor};
-use fori_index::{
-    Image,
-    changes::{Event, Events},
-};
+use fori_index::changes::{Event, Events};
 use fori_repo::Repository;
 use fori_work::{Scan, ScanScope, watch_include, watch_root};
 
-use super::state::{State, Witness};
+use super::{
+    state::{MAX_WITNESS, State, Witness},
+    summary,
+};
 
 const MAX_ROOTS: usize = 64;
 
@@ -15,7 +15,7 @@ const MAX_ROOTS: usize = 64;
 pub(super) struct Refresh {
     roots: Vec<Vec<u8>>,
     paths: Vec<Vec<u8>>,
-    same_image: bool,
+    summary: Option<Vec<u8>>,
 }
 
 fn include(roots: &mut Vec<Vec<u8>>, path: &[u8]) -> Option<()> {
@@ -46,27 +46,15 @@ impl Refresh {
                 return None;
             }
         }
-        let same_image = previous.is_none();
-        if let Some(image) = previous {
-            // Compare both sides: an index deletion can expose an untracked
-            // file, even when the worktree has not generated any event.
-            let old = Image::<H>::open_for_diff(image).ok()?;
-            let (mut a, mut b) = (old.cursor(), base.index.cursor());
-            let (mut left, mut right) = (a.advance().ok()?, b.advance().ok()?);
-            while left.is_some() || right.is_some() {
-                if left == right {
-                    (left, right) = (a.advance().ok()?, b.advance().ok()?);
-                } else if let Some(l) = left
-                    && right.is_none_or(|r| l.path <= r.path)
-                {
-                    include(&mut paths, l.path)?;
-                    left = a.advance().ok()?;
-                } else if let Some(r) = right {
-                    include(&mut paths, r.path)?;
-                    right = b.advance().ok()?;
-                }
-            }
-        }
+        let summary = if let Some(old) = previous {
+            // Include removed components too: an index deletion can expose an
+            // untracked file without generating a worktree event.
+            let current = summary::build(&base.index, MAX_WITNESS)?;
+            summary::changes(&old, &current, |path| include(&mut paths, path))?;
+            Some(current)
+        } else {
+            None
+        };
         let nanos = repo.policies().ok()?.stat.nanoseconds;
         for &slot in base.index.racy() {
             let e = base.index.entry(slot).ok()?;
@@ -78,7 +66,7 @@ impl Refresh {
         for path in &paths {
             include(&mut roots, path)?;
         }
-        Some(Self { roots, paths, same_image })
+        Some(Self { roots, paths, summary })
     }
 
     pub(super) fn scope(&self) -> ScanScope<'_> {
@@ -104,7 +92,7 @@ impl Refresh {
         }
         // Keep the old cursor while using the same image. The union of its
         // exceptions and its subsequent events covers work still dirty.
-        if plan.is_some_and(|p| p.same_image && p.scope().active()) {
+        if plan.is_some_and(|p| p.summary.is_none() && p.scope().active()) {
             return Ok(());
         }
         let mut roots = Vec::new();
@@ -137,7 +125,11 @@ impl Refresh {
             dirty.extend_from_slice(&root);
             dirty.push(0);
         }
-        let _ = state.save_private(cursor, &dirty, base.index.as_bytes());
+        if let Some(table) = plan.and_then(|p| p.summary.as_deref()) {
+            let _ = state.save_private(cursor, &dirty, base.index.as_bytes(), table);
+        } else if let Some(table) = summary::build(&base.index, MAX_WITNESS) {
+            let _ = state.save_private(cursor, &dirty, base.index.as_bytes(), &table);
+        }
         Ok(())
     }
 }

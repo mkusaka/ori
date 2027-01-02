@@ -17,6 +17,7 @@ const PAGE: usize = 65536;
 pub enum Selection<'a> {
     All(Untracked),
     Slots(&'a [Slot]),
+    Observed(&'a [Slot], &'a [Option<FileStat>]),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Observation {
@@ -76,7 +77,12 @@ pub fn scan_pages<H: HashKind>(
     selection: Selection<'_>,
     mut consume: impl FnMut(FactsPage<'_>) -> Result<()>,
 ) -> Result<()> {
-    if let Selection::Slots(s) = selection {
+    if let Selection::Observed(slots, stats) = selection
+        && slots.len() != stats.len()
+    {
+        return Err(Error::invalid("observations do not match scan slots"));
+    }
+    if let Selection::Slots(s) | Selection::Observed(s, _) = selection {
         // Reject a foreign slot even in the last page before probing or
         // allowing the consumer to observe any earlier page.
         if s.iter().any(|&slot| !image.owns(slot)) || s.windows(2).any(|w| w[0] >= w[1]) {
@@ -85,6 +91,13 @@ pub fn scan_pages<H: HashKind>(
         if s.is_empty() {
             return Ok(());
         }
+    }
+    if let Selection::Observed(slots, stats) = selection {
+        let paths = Paths::default();
+        for (slots, stats) in slots.chunks(PAGE).zip(stats.chunks(PAGE)) {
+            consume(FactsPage { slots, stats, paths: &paths, range: 0..0 })?;
+        }
+        return Ok(());
     }
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let fd = open(root, scan::flags() | OFlags::DIRECTORY, Mode::empty())
@@ -121,6 +134,7 @@ pub fn scan_pages<H: HashKind>(
         consume(FactsPage { slots: part, stats: &stats, paths: &paths, range: 0..0 })
     };
     match selection {
+        Selection::Observed(..) => unreachable!(),
         Selection::Slots(selected) => {
             for part in selected.chunks(PAGE) {
                 emit(part)?

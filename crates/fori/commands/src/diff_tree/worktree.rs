@@ -159,8 +159,8 @@ pub(super) fn compare<H: HashKind>(
     if let Some(links) = &mut output.links {
         links.check_index(&base.index)?;
     }
-    let watch = crate::monitor::query(repo, &base)?;
-    if watch.reuse && tree.is_none() && !output.paths.has_object_mode() {
+    let mut watch = crate::monitor::query(repo, &base)?;
+    if watch.reuse && !verify && tree.is_none() && !output.paths.has_object_mode() {
         return Ok(plans);
     }
     let auto = command == Command::Diff && repo.config.boolean("diff.autorefreshindex", true)?;
@@ -206,7 +206,27 @@ pub(super) fn compare<H: HashKind>(
         };
     let scope = fori_work::ScanScope::new(repo, &base.index, &prefixes)?;
     let mut slots = Vec::new();
-    let selection = if scope.active() {
+    let mut stats = Vec::new();
+    let selection = if !verify
+        && !empty_tree
+        && command == Command::Diff
+        && !scope.active()
+        && !output.paths.needs_attributes()
+        && !output.paths.has_object_mode()
+        && watch.scope().active()
+    {
+        // An omitted ordinary clean slot's worktree side equals the index.
+        // The ordered staged-delta merge below still emits its tree-side changes.
+        let scan = watch.scan_incremental(repo, &base, Untracked::No, true)?;
+        let watched = watch.scope();
+        for (slot, stat) in base.index.slots().zip(scan.tracked) {
+            if watched.tracked(base.index.path(slot)?) {
+                slots.push(slot);
+                stats.push(stat);
+            }
+        }
+        Selection::Observed(&slots, &stats)
+    } else if scope.active() {
         for slot in base.index.slots() {
             if scope.contains(base.index.path(slot)?) {
                 slots.push(slot);

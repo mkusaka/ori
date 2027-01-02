@@ -18,6 +18,11 @@ use std::{
 };
 
 type Digest = <Sha256 as HashKind>::File;
+fn fingerprint(bytes: &[u8]) -> Id<Sha256> {
+    let mut d = Digest::default();
+    d.update(bytes);
+    d.finish()
+}
 fn field(d: &mut Digest, bytes: &[u8]) {
     d.update(&(bytes.len() as u64).to_be_bytes());
     d.update(bytes);
@@ -63,8 +68,7 @@ impl State {
             }
         }
         let mut d = Digest::default();
-        d.update(b"fori-clean-v2");
-        d.update(&[u8::from(git)]);
+        d.update(if git { b"fori-clean-v2\x01" } else { b"fori-summary-v1" });
         for path in [root, &layout.git_dir, &layout.common_dir, &layout.index_file] {
             field(&mut d, path.as_os_str().as_bytes());
         }
@@ -140,61 +144,64 @@ impl State {
     }
 
     pub(super) fn read_private(&self, image: &[u8]) -> Option<Witness> {
+        let _region = fori_core::trace::region("watch", "witness_read");
         let mut file = File::open(&self.file).ok()?;
         let len = file.metadata().ok()?.len();
-        if len > MAX_WITNESS {
+        if len > MAX_WITNESS as u64 {
             return None;
         }
-        let mut header = [0; 28];
+        let mut header = [0; 92];
         file.read_exact(&mut header).ok()?;
         let cursor = Cursor::read(&mut &header[..24]).ok()?;
-        let n = u32::from_be_bytes(header[24..].try_into().ok()?) as usize;
+        let n = u32::from_be_bytes(header[24..28].try_into().ok()?) as usize;
         let start = header.len() as u64 + n as u64;
         let bytes = len.checked_sub(start + 32)?;
         let mut roots = vec![0; n];
         file.read_exact(&mut roots).ok()?;
+        let mut seal = [0; 32];
+        file.read_exact_at(&mut seal, len - 32).ok()?;
+        if self.check(&[&header, &roots]).as_bytes() != seal {
+            return None;
+        }
         let dirty = roots.split(|&b| b == 0).filter(|r| !r.is_empty()).map(<[u8]>::to_vec).collect();
-        // Match the current image to the old seal before reading the archive.
-        if bytes == image.len() as u64 {
-            let mut seal = [0; 32];
-            file.read_exact_at(&mut seal, len - 32).ok()?;
-            if self.check(&[&header, &roots, image]).as_bytes() == seal {
-                return Some(Witness { cursor, dirty, previous: None });
-            }
-        }
-        let mut old = Vec::with_capacity(bytes as usize + 32);
-        file.take(bytes + 33).read_to_end(&mut old).ok()?;
-        let (index, seal) = old.split_at_checked(bytes as usize)?;
-        if self.check(&[&header, &roots, index]).as_bytes() != seal {
-            return None;
-        }
-        old.truncate(bytes as usize);
-        Some(Witness { cursor, dirty, previous: Some(old) })
+        // A matching image doesn't need to read the table of previous directory digests.
+        let previous = if fingerprint(image).as_bytes() == &header[28..60] {
+            None
+        } else {
+            let mut table = vec![0; bytes as usize];
+            file.read_exact(&mut table).ok()?;
+            (fingerprint(&table).as_bytes() == &header[60..]).then_some(())?;
+            Some(table)
+        };
+        Some(Witness { cursor, dirty, previous })
     }
 
-    pub(super) fn save_private(&self, cursor: Cursor, dirty: &[u8], index: &[u8]) -> Option<()> {
-        if (dirty.len() + index.len()) as u64 > MAX_WITNESS - 60 {
+    pub(super) fn save_private(&self, cursor: Cursor, dirty: &[u8], index: &[u8], table: &[u8]) -> Option<()> {
+        let _region = fori_core::trace::region("watch", "witness_save");
+        if dirty.len() + table.len() > MAX_WITNESS - 124 {
             return None;
         }
-        let mut header = Vec::with_capacity(4 + dirty.len());
+        let mut header = Vec::with_capacity(68 + dirty.len());
         header.extend_from_slice(&(dirty.len() as u32).to_be_bytes());
+        header.extend_from_slice(fingerprint(index).as_bytes());
+        header.extend_from_slice(fingerprint(table).as_bytes());
         header.extend_from_slice(dirty);
-        self.publish(cursor, &header, index)
+        self.publish(cursor, &header, table)
     }
 
-    fn publish(&self, cursor: Cursor, header: &[u8], index: &[u8]) -> Option<()> {
+    fn publish(&self, cursor: Cursor, header: &[u8], table: &[u8]) -> Option<()> {
         let mut tmp = TempFile::new(self.file.parent()?, FileMode::Private).ok()?;
         let mut token = Vec::with_capacity(24);
         cursor.write(&mut token).ok()?;
-        let payload = [&token[..], header, index];
-        for bytes in payload.into_iter().chain([self.check(&payload).as_bytes()]) {
+        let seal = self.check(&[&token, header]);
+        for bytes in [&token[..], header, table, seal.as_bytes()] {
             tmp.write_all(bytes).ok()?;
         }
         tmp.persist(&self.file).ok()
     }
 }
 
-const MAX_WITNESS: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_WITNESS: usize = 64 * 1024 * 1024;
 
 /// Only a whole, ordinary clean scan can seed reuse. In particular neither
 /// an assumed-clean flag nor a content conversion is evidence for a slot.

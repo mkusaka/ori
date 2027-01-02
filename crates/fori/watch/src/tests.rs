@@ -5,9 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 impl Scratch {
-    fn new(case: &str) -> io::Result<Self> {
+    pub(super) fn new(case: &str) -> io::Result<Self> {
         let path = std::env::temp_dir().join(format!("fw-{case}-{}", std::process::id()));
         fs::create_dir(&path)?;
         Ok(Self(path.canonicalize()?))
@@ -106,6 +106,37 @@ fn outside_link_requires_a_new_baseline() -> io::Result<()> {
     fs::write(&alias, b"again")?;
     let error = ask(&mut roots, &root, Some(second)).unwrap_err();
     assert!(error.get_ref().is_some_and(|e| e.is::<roots::Gap>()));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn queue_overflow_requires_a_new_epoch() -> io::Result<()> {
+    let cap: usize =
+        fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")?.trim().parse().map_err(io::Error::other)?;
+    if cap > 65536 {
+        eprintln!("Skipping overflow fixture above bounded queue budget");
+        return Ok(());
+    }
+    let dir = Scratch::new("overflow")?;
+    fs::create_dir(dir.0.join(".git"))?;
+    let paths = [dir.0.join("a"), dir.0.join("b")];
+    for path in &paths {
+        fs::write(path, b"initial")?;
+    }
+    let mut roots = Roots::new()?;
+    let (prior, _) = ask(&mut roots, &dir.0, None)?;
+    // Alternate names so adjacent notifications cannot be coalesced.
+    for n in 0..=cap {
+        fs::write(&paths[n % 2], b"modified")?;
+    }
+    let error = ask(&mut roots, &dir.0, Some(prior)).unwrap_err();
+    assert!(error.get_ref().is_some_and(|e| e.is::<roots::Gap>()));
+    drop(roots);
+    let mut roots = Roots::new()?;
+    let (fresh, suffix) = ask(&mut roots, &dir.0, Some(prior))?;
+    assert_ne!(fresh.epoch, prior.epoch);
+    assert!(suffix.is_none());
     Ok(())
 }
 
