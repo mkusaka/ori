@@ -9752,6 +9752,8 @@ git rev-parse -q --verify HEAD >>.git/seen || echo absent >>.git/seen
     assert r.setup('rev-parse', 'empty').strip() == tip
     assert r.setup('reflog', '-1', '--format=%gs') == b'initial pull\n'
     assert (r.root/'incoming').read_bytes() == b'initial content\n'
+    # A status may refresh a racy index here and run the hook once more.
+    (r.root/'.git/hooks/post-index-change').unlink()
     assert not r.setup('status', '--porcelain')
     r.setup('--no-lazy-fetch', 'fsck', '--strict', '--full')
 
