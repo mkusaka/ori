@@ -982,7 +982,7 @@ fn intermediate_delta_links_never_supply_target_headers() -> Test {
         }
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
         let mut reader = store.reader();
-        reader.prepare_links(true)?;
+        reader.prepare_links(true, false)?;
         let mut links = Vec::new();
         assert_eq!(reader.read_links(&tip, &mut links)?, ObjectKind::Blob);
         assert!(reader.completed_link_pack().is_none());
@@ -1013,15 +1013,25 @@ fn prepared_links_only_use_a_disjoint_large_pack() -> Test {
         blobs.extend_from_slice(&n.to_be_bytes());
         blobs.push(b'\n');
     }
+    blobs.extend_from_slice(
+        b"commit refs/heads/main\ncommitter Author <author@example.invalid> 1600000000 +0000\ndata 4\nroot\n\n",
+    );
     repo.git(&["fast-import", "--quiet"], &blobs);
+    let tip =
+        Id::<Sha1>::from_hex(repo.git(&["rev-parse", "refs/heads/main"], &[]).trim_ascii()).ok_or("missing tip")?;
     let store = ObjectStore::<Sha1>::open(repo.objects(), &Default::default())?;
     let pack = |ids: &[u8]| repo.git(&["pack-objects", "--window=0", ".git/objects/pack/pack"], ids);
     let first = fori_core::hash_object::<Sha1>(ObjectKind::Blob, &[0; 4])?;
     let other = store.write(ObjectKind::Blob, b"other pack")?;
     pack(format!("{other}\n").as_bytes());
     let mut reader = store.reader();
-    reader.prepare_links(false)?;
+    reader.prepare_links(false, true)?;
     assert_eq!(reader.packed_link_kind(&first), Some(ObjectKind::Blob));
+    assert_eq!(reader.packed_link_state(&tip), Some((ObjectKind::Commit, false)));
+    let mut links = Vec::new();
+    assert_eq!(reader.read_links(&tip, &mut links)?, ObjectKind::Commit);
+    assert_eq!(reader.packed_link_state(&tip), Some((ObjectKind::Commit, true)));
+    assert_eq!(links, repo.git(&["cat-file", "commit", "refs/heads/main"], &[]));
     assert!(reader.packed_link_kind(&other).is_none());
     assert!(reader.completed_link_pack().is_none());
     // A writer that uses an object again refreshes the time of its pack only.
@@ -1035,7 +1045,7 @@ fn prepared_links_only_use_a_disjoint_large_pack() -> Test {
     pack(format!("{first}\n{overlapping}\n").as_bytes());
     assert!(reader.check_link_pack().is_err());
     let mut reader = store.reader();
-    reader.prepare_links(false)?;
+    reader.prepare_links(false, true)?;
     assert!(reader.packed_link_kind(&first).is_none());
     Ok(())
 }

@@ -443,40 +443,60 @@ pub(super) fn duplicates_with<H: HashKind>(
     }
     #[cfg(test)]
     prune::at("proved");
-    let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
-    let mut path = PathBuf::new();
-    let mut marker = PathBuf::new();
-    for (id, stamp, slot) in candidates {
-        let hex = id.hex();
-        let Some((prefix, name)) = hex.as_str().split_at_checked(2) else { continue };
-        path.clear();
-        path.push(root);
-        path.push(prefix);
-        path.push(name);
-        if dry {
+    if dry {
+        let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
+        let mut path = PathBuf::new();
+        for (id, _, _) in candidates {
+            prune::loose_path(root, id, &mut path)?;
             let display = path.strip_prefix(base).unwrap_or(&path);
             ctx.out.write_all(b"rm -f ").map_err(crate::output_error)?;
             ctx.out
                 .write_all(display.as_os_str().as_bytes())
                 .and_then(|()| ctx.out.write_all(b"\n"))
                 .map_err(crate::output_error)?;
-            continue;
         }
-        marker.clear();
-        marker.push(&path);
-        marker.set_extension("keep");
-        let Some(pack) = packs.get(slot) else { continue };
-        if directory(&pack_dir)
-            && Stamp::get(&marker).is_ok_and(|m| m.is_none())
-            && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none()
-            && stamp.matches(&path)
-            && pack.unchanged()
-            && (stamp.older_than_or_equal(expiry) || shallow.as_ref().is_none_or(|(path, stamp)| stamp.matches(path)))
-            && let Some(parent) = path.parent().and_then(|p| p.symlink_metadata().ok()).filter(fs::Metadata::is_dir)
-            && let Err(err) = unlink_loose(&path, Some(&parent))
-        {
-            crate::maintenance::report(format_args!("warning: cannot remove {}: {err}", path.display()))?;
+        return Ok(ExitStatus::Success);
+    }
+    let remove = |batch: &[(Id<H>, Stamp, usize)]| -> Result<()> {
+        let mut path = PathBuf::new();
+        let mut marker = PathBuf::new();
+        for &(id, stamp, slot) in batch {
+            prune::loose_path(root, id, &mut path)?;
+            marker.clear();
+            marker.push(&path);
+            marker.set_extension("keep");
+            let Some(pack) = packs.get(slot) else { continue };
+            if directory(&pack_dir)
+                && Stamp::get(&marker).is_ok_and(|m| m.is_none())
+                && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none()
+                && stamp.matches(&path)
+                && pack.unchanged()
+                && (stamp.older_than_or_equal(expiry)
+                    || shallow.as_ref().is_none_or(|(path, stamp)| stamp.matches(path)))
+                && let Some(parent) = path.parent().and_then(|p| p.symlink_metadata().ok()).filter(fs::Metadata::is_dir)
+                && let Err(err) = unlink_loose(&path, Some(&parent))
+            {
+                crate::maintenance::report(format_args!("warning: cannot remove {}: {err}", path.display()))?;
+            }
         }
+        Ok(())
+    };
+    // Keep neighboring fanouts together, but never pin a directory per candidate.
+    let workers = if cfg!(target_os = "macos") { fori_core::threads(candidates.len() / 256).min(4) } else { 1 };
+    if workers <= 1 {
+        remove(&candidates)?;
+    } else {
+        std::thread::scope(|scope| {
+            let jobs = candidates
+                .chunks(candidates.len().div_ceil(workers))
+                .map(|batch| std::thread::Builder::new().spawn_scoped(scope, || remove(batch)))
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(|e| Error::io("start loose removal", root, e))?;
+            for job in jobs {
+                job.join().map_err(|_| Error::invalid("loose removal worker panicked"))??;
+            }
+            Ok::<_, Error>(())
+        })?;
     }
     Ok(ExitStatus::Success)
 }

@@ -144,7 +144,7 @@ pub(super) fn mark_for_pack<H: HashKind>(
         }
         _ => (None, None),
     };
-    let mode = if deleting { Bodies::Verified } else { Bodies::Headers };
+    let mode = if deleting { Bodies::Verified } else { Bodies::RetainedPack };
     let walk = if deleting { Bodies::VerifiedPack } else { mode };
     let ids = expand_with_receipt(store, roots.ordinary, seen, walk, None, None, receipt)?;
     for id in expand(store, roots.operations, seen, mode, None, None)? {
@@ -175,7 +175,7 @@ pub(super) fn mark_unpacked<H: HashKind>(
     if ctx.repo.config.boolean("core.commitgraph", true)? {
         incremental.graph = fori_history::Graph::open_for_repack(&ctx.repo.layout.objects_dir);
     }
-    expand(store, roots, seen, Bodies::Headers, None, Some(&incremental))
+    expand(store, roots, seen, Bodies::RetainedPack, None, Some(&incremental))
 }
 
 pub(super) fn mark_shallow<H: HashKind>(
@@ -429,6 +429,7 @@ impl<H: HashKind, F: FnMut(Id<H>, &HashSet<Id<H>>, &mut Option<HashSet<Id<H>>>, 
 #[derive(Clone, Copy)]
 enum Bodies {
     Headers,
+    RetainedPack,
     Verified,
     VerifiedPack,
 }
@@ -454,9 +455,10 @@ fn expand_with_receipt<H: HashKind>(
     receipt: Option<&mut Option<ReadPack<H>>>,
 ) -> Result<Vec<Id<H>>> {
     let mut reader = store.reader();
-    if matches!(bodies, Bodies::VerifiedPack) && !pending.is_empty() {
+    let retained = matches!(bodies, Bodies::RetainedPack);
+    if (retained || matches!(bodies, Bodies::VerifiedPack)) && !pending.is_empty() {
         let track = receipt.is_some() && seen.is_empty() && boundaries.is_none() && incremental.is_none();
-        reader.prepare_links(track)?;
+        reader.prepare_links(track, retained)?;
     }
     // Prune queues the whole pack in physical order. Keep those reads
     // sequential instead of pulling a later, already queued child forward.
@@ -468,8 +470,7 @@ fn expand_with_receipt<H: HashKind>(
     }
     let mut bytes = Vec::new();
     let mut runs = fori_diff::TreeRuns::default();
-    let strict = !matches!(bodies, Bodies::Headers);
-    let track_reads = receipt.is_some();
+    let strict = matches!(bodies, Bodies::Verified | Bodies::VerifiedPack);
     // Before a visit this is a claim; after a visit it is the checked stored kind.
     let mut kinds = HashMap::new();
     let mismatch = || Error::corrupt("object type disagrees with traversal input");
@@ -485,17 +486,12 @@ fn expand_with_receipt<H: HashKind>(
         }
         let kind = if strict {
             let packed = reader.packed_link_kind(&id);
-            // The checked header scan already classified this leaf. A GC
-            // receipt still counts each completed read explicitly.
-            if !track_reads && packed.is_some_and(|kind| !walk::has_links(kind == ObjectKind::Blob)) {
-                return Ok(());
-            }
             let kind = reader.read_links(&id, &mut bytes)?;
             if let Some(expected) = packed.or_else(|| kinds.insert(id, kind)) {
                 walk::checked_kind(expected as u8, Ok(kind as u8), mismatch)?;
             }
             kind
-        } else if incremental.is_some() {
+        } else if retained {
             reader.read_links(&id, &mut bytes)?
         } else {
             let kind = reader.header(&id)?.0;
@@ -532,13 +528,12 @@ fn expand_with_receipt<H: HashKind>(
                         Err(err) => error = Some(err),
                     }
                 }
-                let packed = reader.packed_link_kind(&child);
-                if let Some(kind) = packed {
+                if let Some((kind, read)) = reader.packed_link_state(&child) {
                     if let Err(err) = walk::checked_kind(expected as u8, Ok(kind as u8), mismatch) {
                         error = Some(err);
                         return false;
                     }
-                    if whole_pack {
+                    if whole_pack || read {
                         return true;
                     }
                 } else if strict {

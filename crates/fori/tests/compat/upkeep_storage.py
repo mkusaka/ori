@@ -273,6 +273,27 @@ def check_loose(repo, tool):
     repo.setup('fsck', '--full')
 
 
+def check_loose_removal(repo, tool):
+    seed(repo)
+    root = repo.root / '.git/objects'
+    ids = []
+    for i in range(1536):
+        data = f'duplicate {i}'.encode()
+        raw = f'blob {len(data)}\0'.encode() + data
+        oid = hashlib.new(repo.algo, raw).hexdigest()
+        loose = root / oid[:2] / oid[2:]
+        loose.parent.mkdir(exist_ok=True)
+        loose.write_bytes(zlib.compress(raw))
+        os.utime(loose, (1000000000, 1000000000))
+        ids.append(oid)
+    repo.setup('pack-objects', '.git/objects/pack/pack', data=('\n'.join(ids) + '\n').encode())
+    before = objects(repo)
+    candidate(repo, tool, 'prune-packed')
+    assert all(not (root / oid[:2] / oid[2:]).exists() for oid in ids)
+    assert objects(repo) == before
+    repo.setup('fsck', '--full')
+
+
 def check_auto_retention(repo, tool):
     seed(repo)
     git = repo.setup
@@ -11714,7 +11735,7 @@ def main():
                   'island-patterns',
                   'island-aliases',
                   'midx-islands',
-                  'shallow-repack',
+                  'shallow-repack', 'loose-removal',
                   'shallow-graph',
                   'verify-objects',
                   'loose-encoding',
@@ -12252,6 +12273,8 @@ def main():
                 check_auto_retention(repo, args.fori.resolve())
             elif case == 'loose':
                 check_loose(repo, args.fori.resolve())
+            elif case == 'loose-removal':
+                check_loose_removal(repo, args.fori.resolve())
             elif case == 'detach':
                 check_detach(repo, args.fori.resolve())
             elif case == 'cruft':

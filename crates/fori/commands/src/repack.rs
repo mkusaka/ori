@@ -2046,8 +2046,13 @@ fn apply<H: HashKind>(
             }
             new.verify_output(receipt)?;
             let _coverage = fori_core::trace::region("fori-repack", "replacement-coverage");
-            for id in ids {
-                if new.catalog.find(id)?.is_none() {
+            if new.catalog.count() != ids.len() {
+                return Err(Error::corrupt("replacement missing object"));
+            }
+            let mut expected = ids.to_vec();
+            expected.sort_unstable();
+            for (row, id) in expected.into_iter().enumerate() {
+                if new.catalog.id(row)? != id {
                     return Err(Error::corrupt("replacement missing object"));
                 }
             }

@@ -887,6 +887,7 @@ struct LinkPack<H: HashKind> {
     peers: Vec<(std::path::PathBuf, PackStamp)>,
     entries: HashMap<Id<H>, (u64, ordered::Reach, bool)>,
     unread: Option<usize>,
+    verify_links: bool,
 }
 
 impl<H: HashKind> LinkPack<H> {
@@ -1241,9 +1242,9 @@ impl<H: HashKind> Reader<'_, H> {
         Ok(())
     }
 
-    /// Classify a large pack in physical order. Only stored blob kinds can
-    /// bypass a body read, and only for this pack generation.
-    pub fn prepare_links(&mut self, track: bool) -> Result<()> {
+    /// Classify a large pack in physical order. Stored blobs never need a body read.
+    /// Use `retained` only for placement that will not retire source packs.
+    pub fn prepare_links(&mut self, track: bool, retained: bool) -> Result<()> {
         let catalog = self.store.catalog(false)?;
         let multiple = catalog.indexes.len() > 1;
         if multiple && (track || catalog.indexes.len() > PINNED) {
@@ -1306,6 +1307,8 @@ impl<H: HashKind> Reader<'_, H> {
             entries.insert(index.id(row)?, (offset, role, false));
         }
         let local = self.store.dirs().next().is_some_and(|dir| path.parent() == Some(dir.join("pack").as_path()));
+        let verify_links =
+            !local || (!retained || track) && !index.verified.get().is_some_and(|(verified, _)| *verified == stamp);
         let proof = LinkPack {
             catalog: catalog.clone(),
             path,
@@ -1314,6 +1317,7 @@ impl<H: HashKind> Reader<'_, H> {
             slot: number,
             peers,
             unread: (track && local).then_some(entries.len()),
+            verify_links,
             entries,
         };
         proof.check()?;
@@ -1328,10 +1332,16 @@ impl<H: HashKind> Reader<'_, H> {
     }
 
     pub fn packed_link_kind(&self, id: &Id<H>) -> Option<ObjectKind> {
+        self.packed_link_state(id).map(|(kind, _)| kind)
+    }
+
+    /// A completed read belongs to this reader's prepared pack, not its peers.
+    pub fn packed_link_state(&self, id: &Id<H>) -> Option<(ObjectKind, bool)> {
         if *id == self.store.empty_tree {
             return None;
         }
-        Some(self.active_link_pack()?.entries.get(id)?.1.kind())
+        let &(_, role, read) = self.active_link_pack()?.entries.get(id)?;
+        Some((role.kind(), read))
     }
 
     pub fn covers_link_pack(&self, roots: &HashSet<Id<H>>) -> bool {
@@ -1348,46 +1358,47 @@ impl<H: HashKind> Reader<'_, H> {
             return Some(Ok(ObjectKind::Blob));
         }
         let index = proof.catalog.indexes.get(proof.slot)?.loaded()?;
-        Some(
-            self.store
-                .resolve::<true, false, _>(
-                    (index, &proof.opened, proof.slot),
-                    (offset, id, true),
-                    Some(&mut self.headers),
-                    Some(out),
-                    |_, _, _| Ok(()),
-                    &mut self.scratch,
-                )
-                .map(|(kind, _)| {
-                    let limit = self.store.options.delta_cache_bytes.unwrap_or(crate::DEFAULT_DELTA_BASE_CACHE);
-                    if matches!(role, ordered::Reach::Base(_))
-                        && out.len() < limit
-                        && let Ok(mut cache) = self.store.packs.cache.lock()
-                    {
-                        cache.insert(
-                            Base {
-                                pack: index.checksum,
-                                stamp: proof.opened.stamp.clone(),
-                                offset,
-                                kind,
-                                data: Arc::new(out.clone()),
-                                recent: false,
-                            },
-                            limit,
-                        );
-                    }
-                    kind
-                }),
-        )
+        let mut resolve = |verify: bool| {
+            let source = (index, &proof.opened, proof.slot);
+            let entry = (offset, id, true);
+            let headers = Some(&mut self.headers);
+            let body = Some(&mut *out);
+            let prefix = |_: &mut Vec<u8>, _, _| Ok(());
+            if verify {
+                self.store.resolve::<true, false, _>(source, entry, headers, body, prefix, &mut self.scratch)
+            } else {
+                self.store.resolve::<false, false, _>(source, entry, headers, body, prefix, &mut self.scratch)
+            }
+        };
+        Some(resolve(proof.verify_links).map(|(kind, _)| {
+            let limit = self.store.options.delta_cache_bytes.unwrap_or(crate::DEFAULT_DELTA_BASE_CACHE);
+            if matches!(role, ordered::Reach::Base(_))
+                && out.len() < limit
+                && let Ok(mut cache) = self.store.packs.cache.lock()
+            {
+                cache.insert(
+                    Base {
+                        pack: index.checksum,
+                        stamp: proof.opened.stamp.clone(),
+                        offset,
+                        kind,
+                        data: Arc::new(out.clone()),
+                        recent: false,
+                    },
+                    limit,
+                );
+            }
+            kind
+        }))
     }
 
     pub(super) fn note_link_read(&mut self, id: &Id<H>, pinned: bool) {
         let Some(proof) = &mut self.link_pack else { return };
-        let Some(unread) = &mut proof.unread else { return };
         if !pinned {
             proof.unread = None;
         } else if let Some((_, _, done)) = proof.entries.get_mut(id)
             && !std::mem::replace(done, true)
+            && let Some(unread) = &mut proof.unread
         {
             *unread -= 1;
         }

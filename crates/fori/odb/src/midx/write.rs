@@ -345,6 +345,7 @@ impl<H: HashKind> ObjectStore<H> {
         let large = body.get(midx.large.clone()).ok_or_else(invalid)?;
         let fan = midx.chunk(b"OIDF", 1024)?;
         let names = body.get(midx.names.clone()).ok_or_else(invalid)?;
+        let mut next_rows = vec![None; indexes.len()];
         let mut last = None;
         let mut cursor = 0;
         for bucket in 0..256 {
@@ -368,7 +369,22 @@ impl<H: HashKind> ObjectStore<H> {
                 })?;
                 let offset = object_offset(offsets, large, at)?;
                 let index = indexes.get(pack).and_then(super::Slot::loaded).ok_or_else(invalid)?;
-                let actual = index.find(&id)?.unwrap_or(0);
+                let next = next_rows.get_mut(pack).ok_or_else(invalid)?;
+                // Dense MIDX runs have the same order as their pack index.
+                // A misplaced or unsorted name must still use the normal lookup.
+                let row = next.get_or_insert_with(|| if index.verify_names().is_ok() { 0 } else { usize::MAX });
+                let actual = if *row < index.count() && index.id(*row)? == id {
+                    let actual = index.offset(*row)?;
+                    *row += 1;
+                    actual
+                } else if let Some((found, actual)) = index.find_row(&id)? {
+                    if *row != usize::MAX {
+                        *row = found + 1;
+                    }
+                    actual
+                } else {
+                    0
+                };
                 if actual != offset || actual == 0 {
                     return Err(Error::corrupt(format!(
                         "incorrect object offset for oid[{cursor}] = {id}: {offset:x} != {actual:x}"
