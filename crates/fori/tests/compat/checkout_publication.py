@@ -3315,6 +3315,8 @@ def sparse_outputs(base, trace, table):
             local.parent.mkdir()
             local.write_bytes(b'unsaved\n')
             paths.append(local)
+        # The copied fixture has new inodes, and a stat-dirty file stays in the worktree.
+        r.git('update-index -q --refresh')
         return r, {p: (p.stat(), p.read_bytes()) for p in paths}
 
     def settings(r):
@@ -3436,6 +3438,8 @@ def sparse_outputs(base, trace, table):
             check(not list(r.dot.glob('.fori-stage-*')), site)
             verify(r)
             (r.dot/'calls').unlink()
+            # Moving the file aside and back advanced its ctime.
+            r.git('update-index -q --refresh')
             r.run(cmd, exe=FORI).check_returncode()
             check(settings(r) == settings(control) and r.git('ls-files -t') == control.git('ls-files -t'), site)
             check((r.root/'next/first').read_bytes() == b'NEXT/FIRST\n', site)
